@@ -754,3 +754,169 @@ function sampler_sample(sampler::MeshSurfaceSampler; color::Color3=Color3(1.0, 1
     end
     return (position=position, normal=normal, color=out_color, uv=out_uv)
 end
+
+# ========================== utils/BufferGeometryUtils.js ==========================
+
+"""
+    merge_attributes(attributes) -> BufferAttribute
+
+Concatenate the data of several attributes into one (three.js
+`BufferGeometryUtils.mergeAttributes`). Every attribute must have the same
+`item_size` and element type; where three.js logs an error and returns
+`null` (or throws, for an empty list), this raises `ArgumentError`.
+"""
+function merge_attributes(attributes::AbstractVector{<:BufferAttribute})
+    isempty(attributes) && throw(ArgumentError("merge_attributes needs at least one attribute"))
+    first_attr = first(attributes)
+    T = eltype(first_attr.data)
+    item_size = first_attr.item_size
+    total = 0
+    for attr in attributes
+        eltype(attr.data) === T ||
+            throw(ArgumentError("merge_attributes: element types differ ($T and $(eltype(attr.data)))"))
+        attr.item_size == item_size ||
+            throw(ArgumentError("merge_attributes: item sizes differ ($item_size and $(attr.item_size))"))
+        total = _geometry_checked_add(total, length(attr.data), "merge_attributes length")
+    end
+    data = Vector{T}(undef, total)
+    offset = 1
+    for attr in attributes
+        copyto!(data, offset, attr.data, 1, length(attr.data))
+        offset += length(attr.data)
+    end
+    return BufferAttribute(data, item_size)
+end
+
+"""
+    interleave_attributes(attributes) -> (array, stride, offsets, item_sizes)
+
+Interleave attributes into one packed buffer (three.js
+`BufferGeometryUtils.interleaveAttributes`). Diff3D geometries store each
+attribute in its own array and have no interleaved attribute type, so the
+result is the packed representation three.js's `InterleavedBuffer` holds:
+`array` (element type of the inputs), the `stride` (sum of the item sizes),
+and for attribute `j` its 0-based `offsets[j]` within a stride and
+`item_sizes[j]`. Component `k` of vertex `i` of attribute `j` is
+`array[(i - 1) * stride + offsets[j] + k]`. Convert back with
+[`deinterleave_attribute`](@ref) or [`deinterleave_geometry!`](@ref).
+
+All attributes must have the same element type, the same vertex count and at
+most four components (three.js copies through `getX`..`getW`); an empty list
+or any other mismatch raises `ArgumentError`.
+"""
+function interleave_attributes(attributes::AbstractVector{<:BufferAttribute})
+    isempty(attributes) && throw(ArgumentError("interleave_attributes needs at least one attribute"))
+    T = eltype(first(attributes).data)
+    count = -1
+    stride = 0
+    for attr in attributes
+        eltype(attr.data) === T ||
+            throw(ArgumentError("interleave_attributes: element types differ ($T and $(eltype(attr.data)))"))
+        1 <= attr.item_size <= 4 ||
+            throw(ArgumentError("interleave_attributes supports 1 to 4 components, got $(attr.item_size)"))
+        rem(length(attr.data), attr.item_size) == 0 ||
+            throw(ArgumentError("interleave_attributes: attribute data length must be a multiple of its item size"))
+        n = length(attr.data) ÷ attr.item_size
+        count < 0 && (count = n)
+        n == count ||
+            throw(ArgumentError("interleave_attributes: vertex counts differ ($count and $n)"))
+        stride += attr.item_size
+    end
+    array = Vector{T}(undef, _geometry_checked_mul(count, stride, "interleave_attributes length"))
+    offsets = Vector{Int}(undef, length(attributes))
+    item_sizes = Vector{Int}(undef, length(attributes))
+    offset = 0
+    for (j, attr) in enumerate(attributes)
+        k = attr.item_size
+        offsets[j] = offset
+        item_sizes[j] = k
+        src = attr.data
+        @inbounds for i in 0:(count - 1), c in 1:k
+            array[i * stride + offset + c] = src[i * k + c]
+        end
+        offset += k
+    end
+    return (array=array, stride=stride, offsets=offsets, item_sizes=item_sizes)
+end
+
+"""
+    deinterleave_attribute(array, stride, offset, item_size) -> BufferAttribute
+    deinterleave_attribute(packed, j) -> BufferAttribute
+
+Copy one attribute out of a packed interleaved buffer (three.js
+`BufferGeometryUtils.deinterleaveAttribute`): vertex `i` takes the
+`item_size` elements starting after `array[(i - 1) * stride + offset]`
+(`offset` is 0-based). The second form reads attribute `j` of the result of
+[`interleave_attributes`](@ref). `length(array)` must be a multiple of
+`stride` and the attribute must fit inside a stride; otherwise
+`ArgumentError`.
+"""
+function deinterleave_attribute(array::AbstractVector, stride::Integer, offset::Integer,
+                                item_size::Integer)
+    stride >= 1 || throw(ArgumentError("deinterleave_attribute stride must be positive"))
+    1 <= item_size <= 4 ||
+        throw(ArgumentError("deinterleave_attribute supports 1 to 4 components, got $item_size"))
+    0 <= offset && offset + item_size <= stride ||
+        throw(ArgumentError("deinterleave_attribute: offset $offset and item size $item_size do not fit a stride of $stride"))
+    rem(length(array), stride) == 0 ||
+        throw(ArgumentError("deinterleave_attribute: the array length is not a multiple of the stride"))
+    count = length(array) ÷ stride
+    k = Int(item_size)
+    data = Vector{eltype(array)}(undef, count * k)
+    @inbounds for i in 0:(count - 1), c in 1:k
+        data[i * k + c] = array[i * stride + offset + c]
+    end
+    return BufferAttribute(data, k)
+end
+
+function deinterleave_attribute(packed::NamedTuple, j::Integer)
+    1 <= j <= length(packed.offsets) ||
+        throw(ArgumentError("deinterleave_attribute: the buffer has $(length(packed.offsets)) attributes, not $j"))
+    return deinterleave_attribute(packed.array, packed.stride, packed.offsets[j], packed.item_sizes[j])
+end
+
+"""
+    deinterleave_geometry!(geometry, packed, names) -> geometry
+
+Give `geometry` separate attributes from a packed interleaved buffer (three.js
+`BufferGeometryUtils.deinterleaveGeometry`, which replaces a geometry's
+interleaved attributes with plain ones). `packed` is the result of
+[`interleave_attributes`](@ref) and `names[j]` the attribute that its
+attribute `j` becomes: `:position` and `:normal` (3 components) and `:uv`
+(2 components) set those arrays as `Float64`, and any other name sets a
+named attribute. A geometry without vertices takes its vertex count from the
+buffer; otherwise the buffer must have `n_vertices` vertices. Mismatched
+names, counts or item sizes raise `ArgumentError` before anything changes.
+"""
+function deinterleave_geometry!(geometry::BufferGeometry, packed::NamedTuple,
+                                names::AbstractVector{Symbol})
+    length(names) == length(packed.offsets) ||
+        throw(ArgumentError("deinterleave_geometry!: $(length(names)) names for $(length(packed.offsets)) attributes"))
+    allunique(names) || throw(ArgumentError("deinterleave_geometry!: attribute names must be distinct"))
+    attrs = [deinterleave_attribute(packed, j) for j in eachindex(names)]
+    count = isempty(attrs) ? 0 : length(first(attrs).data) ÷ first(attrs).item_size
+    vertex_count = geometry.n_vertices
+    if vertex_count == 0 && :position in names
+        vertex_count = count
+    end
+    count == vertex_count ||
+        throw(ArgumentError("deinterleave_geometry!: the buffer has $count vertices, the geometry $vertex_count"))
+    for (name, attr) in zip(names, attrs)
+        expected = name === :position || name === :normal ? 3 : name === :uv ? 2 : attr.item_size
+        attr.item_size == expected ||
+            throw(ArgumentError("deinterleave_geometry!: :$name needs $expected components, got $(attr.item_size)"))
+    end
+    for (name, attr) in zip(names, attrs)
+        if name === :position
+            geometry.positions = Vector{Float64}(attr.data)
+        elseif name === :normal
+            geometry.normals = Vector{Float64}(attr.data)
+        elseif name === :uv
+            geometry.uvs = Vector{Float64}(attr.data)
+        else
+            geometry.attributes[name] = attr
+        end
+    end
+    geometry.n_vertices = vertex_count
+    return geometry
+end

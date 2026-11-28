@@ -394,3 +394,58 @@ end
         @test (@allocated sampler_sample_count(sampler, 1000)) == 0
     end
 end
+
+# ---------------------------------------------------------------------------
+# utils/BufferGeometryUtils.js
+# ---------------------------------------------------------------------------
+
+audit_box() = BoxGeometry(width=1.3, height=0.7, depth=2.1, width_segments=2, height_segments=1,
+                          depth_segments=3)
+
+@testset "merge_attributes and the packed interleave conversions match three.js" begin
+    box = audit_box()
+    sphere = SphereGeometry(radius=0.8, width_segments=7, height_segments=5)
+    @test box.n_vertices == 52 && sphere.n_vertices == 48
+    # mergeAttributes([box.position, sphere.position]) with Float64Array data:
+    # 300 values; entries 154-159 straddle the seam.
+    merged = Diff3D.merge_attributes([BufferAttribute(box.positions, 3), BufferAttribute(sphere.positions, 3)])
+    @test merged.item_size == 3 && length(merged.data) == 300
+    @test merged.data[154:159] == [-0.65, -0.35, -1.05, 0.0, 0.8, 0.0]
+    @test merged.data == vcat(box.positions, sphere.positions)
+    # mergeAttributes returns null for mismatched item sizes or array types.
+    @test_throws ArgumentError Diff3D.merge_attributes([BufferAttribute(box.positions, 3), BufferAttribute(box.uvs, 2)])
+    @test_throws ArgumentError Diff3D.merge_attributes([BufferAttribute(box.positions, 3),
+                                                        BufferAttribute(Float32.(box.positions), 3)])
+    @test_throws ArgumentError Diff3D.merge_attributes(BufferAttribute{Float64}[])
+
+    # interleaveAttributes([position, normal, uv]) of the box: stride 8,
+    # offsets 0, 3, 6; InterleavedBuffer.array (416 values) begins and ends:
+    packed = Diff3D.interleave_attributes([BufferAttribute(box.positions, 3),
+                                           BufferAttribute(box.normals, 3), BufferAttribute(box.uvs, 2)])
+    @test packed.stride == 8 && packed.offsets == [0, 3, 6] && packed.item_sizes == [3, 3, 2]
+    @test length(packed.array) == 416
+    @test packed.array[1:16] == [0.65, 0.35, 1.05, 1.0, 0.0, 0.0, 0.0, 1.0,
+                                 0.65, 0.35, 0.35, 1.0, 0.0, 0.0, 0.3333333333333333, 1.0]
+    @test packed.array[end-7:end] == [-0.65, -0.35, -1.05, 0.0, 0.0, -1.0, 1.0, 0.0]
+    # deinterleaveAttribute recovers each attribute.
+    @test Diff3D.deinterleave_attribute(packed, 1).data == box.positions
+    @test Diff3D.deinterleave_attribute(packed, 2).data == box.normals
+    uv = Diff3D.deinterleave_attribute(packed.array, 8, 6, 2)
+    @test uv.item_size == 2 && uv.data == box.uvs
+    # deinterleaveGeometry on a geometry holding the three interleaved attributes.
+    rebuilt = Diff3D.deinterleave_geometry!(BufferGeometry(), packed, [:position, :normal, :uv])
+    @test rebuilt.n_vertices == 52 && rebuilt.positions == box.positions &&
+          rebuilt.normals == box.normals && rebuilt.uvs == box.uvs
+    colored = Diff3D.deinterleave_geometry!(audit_box(), packed, [:audit_a, :audit_b, :audit_c])
+    @test get_attribute(colored, :audit_c).data == box.uvs
+    # Mismatches three.js cannot represent or would read past the buffer.
+    @test_throws ArgumentError Diff3D.interleave_attributes([BufferAttribute(box.positions, 3),
+                                                            BufferAttribute(sphere.positions, 3)])
+    @test_throws ArgumentError Diff3D.interleave_attributes([BufferAttribute(zeros(10), 5)])
+    @test_throws ArgumentError Diff3D.deinterleave_attribute(packed.array, 8, 6, 3)
+    @test_throws ArgumentError Diff3D.deinterleave_attribute(packed.array[1:end-1], 8, 0, 3)
+    @test_throws ArgumentError Diff3D.deinterleave_attribute(packed, 4)
+    @test_throws ArgumentError Diff3D.deinterleave_geometry!(BufferGeometry(), packed, [:position, :uv, :normal])
+    @test_throws ArgumentError Diff3D.deinterleave_geometry!(sphere, packed, [:position, :normal, :uv])
+    @test_throws ArgumentError Diff3D.deinterleave_geometry!(BufferGeometry(), packed, [:position, :normal])
+end
