@@ -498,6 +498,10 @@ end
     @test Diff3D.shape_uuid(c) != Diff3D.shape_uuid(shape)
     id = Diff3D.shape_uuid(c)
     @test Diff3D.shape_uuid(c) === id
+    # Concurrent first reads agree on one value.
+    fresh = Shape()
+    ids = fetch.([Threads.@spawn Diff3D.shape_uuid(fresh) for _ in 1:16])
+    @test all(==(ids[1]), ids)
     d = Shape()
     did = Diff3D.shape_uuid(d)
     @test copy!(d, shape) === d
@@ -529,6 +533,12 @@ end
     @atomic t.user_data = Dict{String,Any}("nested" => Dict{String,Any}("a" => 1), "b" => [1, 2])
     id = Diff3D.texture_uuid(t)
     @test Diff3D.texture_uuid(t) === id && occursin(r"^[0-9a-f-]{36}$", id)
+    # Concurrent first reads agree on one value (uuid and user data).
+    fresh = Texture(img)
+    ids = fetch.([Threads.@spawn Diff3D.texture_uuid(fresh) for _ in 1:16])
+    @test all(==(ids[1]), ids)
+    dicts = fetch.([Threads.@spawn Diff3D.texture_user_data(fresh) for _ in 1:16])
+    @test all(d -> d === dicts[1], dicts)
     c = clone(t)
     @test c isa Texture && c.name == "albedo" && Diff3D.texture_uuid(c) != id
     @test c.data === t.data
