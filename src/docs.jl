@@ -170,9 +170,7 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :Cylindrical => "Cylindrical coordinate triple.",
     :Frustum => "Camera frustum represented by six planes.",
     :Raycaster => "Scene-picking helper that intersects rays with meshes, lines, points, sprites, and layers.",
-    :FlyControls => "Free-flight translation and rotation control state.",
     :PointerLockControls => "Pointer-lock camera control state.",
-    :DragControls => "State for dragging managed scene objects.",
     :TransformControls => "Translate/rotate/scale manipulator state for an attached object.",
     :KeyframeTrack => "Generic keyframe track over scalar/vector-like values.",
     :NumberKeyframeTrack => "Scalar keyframe track.",
@@ -181,7 +179,6 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :CubicSplineKeyframeTrack => "Cubic Hermite spline keyframe track.",
     :CubicSplineQuaternionKeyframeTrack => "Cubic spline quaternion keyframe track.",
     :CubicSplineMorphWeightsKeyframeTrack => "Cubic spline morph-weight keyframe track.",
-    :AnimationClip => "Named collection of animation tracks with duration metadata.",
     :GLTFAsset => "Structured result from `load_gltf_asset`/`load_glb_asset` with `scene` and `animations` fields.",
     :WebGLExportCase => "Named scene/camera case exported by `save_webgl_html`.",
 )
