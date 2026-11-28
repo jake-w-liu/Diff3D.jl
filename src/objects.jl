@@ -1784,7 +1784,9 @@ _cloned_geometry_attributes(attributes::Dict{Symbol, BufferAttribute}) =
 
 Replace the contents of `dest` with copies of the position, normal, uv and
 index buffers, named attributes, groups and draw range of `source` (three.js
-`BufferGeometry.copy`). No array is shared afterwards.
+`BufferGeometry.copy`). No array is shared afterwards. The `name` and the
+generator `parameters` are copied and the `user_data` dictionary is shared,
+as three.js `copy` shares `userData`; `dest` keeps its own uuid.
 """
 function Base.copy!(dest::BufferGeometry, source::BufferGeometry)
     dest === source && return dest
@@ -1797,6 +1799,7 @@ function Base.copy!(dest::BufferGeometry, source::BufferGeometry)
     dest.attributes = _cloned_geometry_attributes(source.attributes)
     dest.groups = copy(source.groups)
     dest.draw_range = source.draw_range
+    _copy_geometry_metadata!(dest, source)
     return dest
 end
 

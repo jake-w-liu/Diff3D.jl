@@ -386,3 +386,70 @@ function Uint8ClampedBufferAttribute(array::Union{Integer,AbstractVector}, item_
     return BufferAttribute(_typed_attribute_values(UInt8, array, Val(:clamped)), item_size, normalized)
 end
 
+# ============================ BufferGeometry ============================
+
+"""
+    geometry_uuid(geometry::BufferGeometry) -> String
+
+The geometry's UUID (three.js `BufferGeometry.uuid`). It is generated with
+[`generate_uuid`](@ref) on first use and stays the same afterwards; concurrent
+first calls agree on one value. [`copy!`](@ref) keeps the destination's UUID
+and [`clone`](@ref) gives a new one, as in three.js. Assign a specific UUID
+with `@atomic geometry.uuid = id`.
+"""
+function geometry_uuid(g::BufferGeometry)
+    current = @atomic g.uuid
+    current === nothing || return current
+    fresh = generate_uuid()
+    old, ok = @atomicreplace g.uuid nothing => fresh
+    return ok ? fresh : old::String
+end
+
+"""
+    geometry_user_data(geometry::BufferGeometry) -> Dict{String,Any}
+
+The geometry's user data dictionary (three.js `BufferGeometry.userData`),
+created empty on first use. [`copy!`](@ref) and [`clone`](@ref) share it with
+the source, as three.js `copy` assigns `userData` by reference. Replace it
+with `@atomic geometry.user_data = dict`.
+"""
+function geometry_user_data(g::BufferGeometry)
+    current = @atomic g.user_data
+    current === nothing || return current
+    fresh = Dict{String,Any}()
+    old, ok = @atomicreplace g.user_data nothing => fresh
+    return ok ? fresh : old::Dict{String,Any}
+end
+
+"""
+    geometry_parameters(geometry::BufferGeometry) -> Union{NamedTuple,Nothing}
+
+The arguments the geometry generator was called with (three.js
+`parameters`), keyed by the generator's argument names and holding the values
+as passed (defaults filled in), or `nothing` for a geometry not built by a
+generator. For a keyword generator, `BoxGeometry(; geometry_parameters(g)...)`
+rebuilds the geometry. Generators record them: `BoxGeometry`,
+`CapsuleGeometry`, `CircleGeometry`, `ConeGeometry`, `CylinderGeometry`,
+`DodecahedronGeometry`, `IcosahedronGeometry`, `OctahedronGeometry`,
+`TetrahedronGeometry`, `PolyhedronGeometry` (`vertices`, `faces`, `radius`,
+`detail`), `PlaneGeometry`, `RingGeometry`, `SphereGeometry`,
+`TorusGeometry`, `TorusKnotGeometry`, `LatheGeometry` (`points`, ...),
+`TubeGeometry` (`path`, ...), `ShapeGeometry` and `ExtrudeGeometry`
+(`shape`, ...), `ParametricGeometry` (`func`, `slices`, `stacks`),
+`RoundedBoxGeometry`, `wireframe_geometry` and `edges_geometry`
+(`geometry`, ...). As in three.js, in-place operations keep the parameters,
+[`clone`](@ref) and [`copy!`](@ref) copy them, and operations that return a
+new geometry (`to_non_indexed`, `merge_geometries`, ...) have none.
+"""
+geometry_parameters(g::BufferGeometry) = g.parameters
+
+# three.js BufferGeometry.copy (src/core/BufferGeometry.js:1357-1462) copies
+# `name`, assigns `userData` by reference and keeps the destination's uuid;
+# each generator's copy() copies `parameters` (e.g. BoxGeometry.js:194-200).
+function _copy_geometry_metadata!(dest::BufferGeometry, source::BufferGeometry)
+    dest.name = source.name
+    dest.parameters = source.parameters
+    @atomic dest.user_data = geometry_user_data(source)
+    return dest
+end
+

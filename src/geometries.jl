@@ -93,29 +93,47 @@ mutable struct BufferGeometry
     # Draw entries are the exported/rendered index list, or vertices for
     # unindexed line/point geometry.
     draw_range::Union{Nothing,NTuple{2,Int}}
+    # three.js BufferGeometry.name (metadata).
+    name::String
+    # Constructor arguments of a generator (three.js `parameters`), as a
+    # NamedTuple keyed by the generator's argument names; `nothing` for a
+    # hand-built geometry. Read with `geometry_parameters`.
+    parameters::Union{Nothing,NamedTuple}
+    # three.js `uuid` and `userData`, created on first use by `geometry_uuid`
+    # and `geometry_user_data` (atomic, so concurrent first reads agree).
+    @atomic uuid::Union{Nothing,String}
+    @atomic user_data::Union{Nothing,Dict{String,Any}}
 
     # Inner constructors keep every existing positional/0-arg/6-arg call working
-    # by defaulting `attributes`, `groups`, and `draw_range`. New fields are LAST so prior
-    # callers that pass 6 or 7 positional arguments are unaffected.
+    # by defaulting the later fields. New fields are LAST so prior
+    # callers that pass 6 to 9 positional arguments are unaffected.
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces) =
         new(positions, normals, uvs, indices, n_vertices, n_faces,
-            Dict{Symbol, BufferAttribute}(), NTuple{3,Int}[], nothing)
+            Dict{Symbol, BufferAttribute}(), NTuple{3,Int}[], nothing,
+            "", nothing, nothing, nothing)
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces, attributes) =
         new(positions, normals, uvs, indices, n_vertices, n_faces,
-            attributes, NTuple{3,Int}[], nothing)
+            attributes, NTuple{3,Int}[], nothing, "", nothing, nothing, nothing)
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces, attributes, groups) =
-        new(positions, normals, uvs, indices, n_vertices, n_faces, attributes, groups, nothing)
+        new(positions, normals, uvs, indices, n_vertices, n_faces, attributes, groups, nothing,
+            "", nothing, nothing, nothing)
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces,
                    attributes, groups, draw_range) =
         new(positions, normals, uvs, indices, n_vertices, n_faces,
-            attributes, groups, draw_range)
+            attributes, groups, draw_range, "", nothing, nothing, nothing)
 end
 
 function BufferGeometry()
     BufferGeometry(Float64[], Float64[], Float64[], Int[], 0, 0)
+end
+
+# Record a generator's constructor arguments (three.js `parameters`).
+@inline function _with_parameters(geo::BufferGeometry, parameters::NamedTuple)
+    geo.parameters = parameters
+    return geo
 end
 
 function _validate_geometry_vertex_count(geo::BufferGeometry, context::String)
@@ -1377,6 +1395,7 @@ not added.
 """
 function BoxGeometry(; width=1.0, height=1.0, depth=1.0,
                      width_segments=1, height_segments=1, depth_segments=1)
+    params = (; width, height, depth, width_segments, height_segments, depth_segments)
     width = _geometry_finite_float(width, "BoxGeometry width")
     height = _geometry_finite_float(height, "BoxGeometry height")
     depth = _geometry_finite_float(depth, "BoxGeometry depth")
@@ -1410,7 +1429,8 @@ function BoxGeometry(; width=1.0, height=1.0, depth=1.0,
                                     u, v, w, udir, vdir, sw, sh, sd, gx, gy)
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # Coerce a segment-count keyword to an Int >= lo, finite-safe. A non-finite
@@ -1435,6 +1455,8 @@ _clamp_seg(s, lo::Int, label::String) = throw(ArgumentError("$label must be nume
 
 function SphereGeometry(; radius=1.0, width_segments=32, height_segments=16,
                         phi_start=0.0, phi_length=2π, theta_start=0.0, theta_length=π)
+    params = (; radius, width_segments, height_segments, phi_start, phi_length, theta_start,
+                theta_length)
     radius = _geometry_finite_float(radius, "SphereGeometry radius")
     phi_start = _geometry_finite_float(phi_start, "SphereGeometry phi_start")
     phi_length = _geometry_finite_float(phi_length, "SphereGeometry phi_length")
@@ -1535,12 +1557,14 @@ function SphereGeometry(; radius=1.0, width_segments=32, height_segments=16,
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Plane Geometry ==========================
 
 function PlaneGeometry(; width=1.0, height=1.0, width_segments=1, height_segments=1)
+    params = (; width, height, width_segments, height_segments)
     width = _geometry_finite_float(width, "PlaneGeometry width")
     height = _geometry_finite_float(height, "PlaneGeometry height")
     # Clamp segment counts (matching SphereGeometry/three.js) so a 0 cannot make
@@ -1597,7 +1621,8 @@ function PlaneGeometry(; width=1.0, height=1.0, width_segments=1, height_segment
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Cylinder Geometry ==========================
@@ -1605,6 +1630,8 @@ end
 function CylinderGeometry(; radius_top=1.0, radius_bottom=1.0, height=1.0,
                            radial_segments=32, height_segments=1, open_ended=false,
                            theta_start=0.0, theta_length=2π)
+    params = (; radius_top, radius_bottom, height, radial_segments, height_segments,
+                open_ended, theta_start, theta_length)
     theta_start = _geometry_finite_float(theta_start, "CylinderGeometry theta_start")
     theta_length = _geometry_finite_float(theta_length, "CylinderGeometry theta_length")
     radius_top = _geometry_finite_float(radius_top, "CylinderGeometry radius_top")
@@ -1763,25 +1790,31 @@ function CylinderGeometry(; radius_top=1.0, radius_bottom=1.0, height=1.0,
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, vi, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, vi, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Cone Geometry ==========================
 
 function ConeGeometry(; radius=1.0, height=1.0, radial_segments=32, height_segments=1,
                        open_ended=false, theta_start=0.0, theta_length=2π)
+    params = (; radius, height, radial_segments, height_segments, open_ended, theta_start,
+                theta_length)
     radius = _geometry_finite_float(radius, "ConeGeometry radius")
     height = _geometry_finite_float(height, "ConeGeometry height")
-    CylinderGeometry(; radius_top=0.0, radius_bottom=radius, height=height,
-                      radial_segments=radial_segments, height_segments=height_segments,
-                      open_ended=open_ended, theta_start=theta_start,
-                      theta_length=theta_length)
+    geo = CylinderGeometry(; radius_top=0.0, radius_bottom=radius, height=height,
+                           radial_segments=radial_segments, height_segments=height_segments,
+                           open_ended=open_ended, theta_start=theta_start,
+                           theta_length=theta_length)
+    _with_parameters(geo, params)
 end
 
 # ========================== Torus Geometry ==========================
 
 function TorusGeometry(; radius=1.0, tube=0.4, radial_segments=12, tubular_segments=48,
                        arc=2π, theta_start=0.0, theta_length=2π)
+    params = (; radius, tube, radial_segments, tubular_segments, arc, theta_start,
+                theta_length)
     radius = _geometry_finite_float(radius, "TorusGeometry radius")
     tube = _geometry_finite_float(tube, "TorusGeometry tube")
     arc = _geometry_finite_float(arc, "TorusGeometry arc")
@@ -1861,7 +1894,8 @@ function TorusGeometry(; radius=1.0, tube=0.4, radial_segments=12, tubular_segme
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== TorusKnot Geometry ==========================
@@ -1973,6 +2007,7 @@ end
 
 function TorusKnotGeometry(; radius=1.0, tube=0.4, tubular_segments=64,
                             radial_segments=8, p_val=2, q_val=3)
+    params = (; radius, tube, tubular_segments, radial_segments, p_val, q_val)
     radius = _geometry_finite_float(radius, "TorusKnotGeometry radius")
     tube = _geometry_finite_float(tube, "TorusKnotGeometry tube")
     abs(radius) <= (floatmax(Float64) - abs(tube)) / 1.5 ||
@@ -2064,13 +2099,16 @@ function TorusKnotGeometry(; radius=1.0, tube=0.4, tubular_segments=64,
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Ring Geometry ==========================
 
 function RingGeometry(; inner_radius=0.5, outer_radius=1.0, theta_segments=32, phi_segments=1,
                       theta_start=0.0, theta_length=2π)
+    params = (; inner_radius, outer_radius, theta_segments, phi_segments, theta_start,
+                theta_length)
     inner_radius = _geometry_finite_float(inner_radius, "RingGeometry inner_radius")
     outer_radius = _geometry_finite_float(outer_radius, "RingGeometry outer_radius")
     theta_start = _geometry_finite_float(theta_start, "RingGeometry theta_start")
@@ -2134,12 +2172,14 @@ function RingGeometry(; inner_radius=0.5, outer_radius=1.0, theta_segments=32, p
         end
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Circle Geometry ==========================
 
 function CircleGeometry(; radius=1.0, segments=32, theta_start=0.0, theta_length=2π)
+    params = (; radius, segments, theta_start, theta_length)
     radius = _geometry_finite_float(radius, "CircleGeometry radius")
     theta_start = _geometry_finite_float(theta_start, "CircleGeometry theta_start")
     theta_length = _geometry_finite_float(theta_length, "CircleGeometry theta_length")
@@ -2188,7 +2228,8 @@ function CircleGeometry(; radius=1.0, segments=32, theta_start=0.0, theta_length
         out += 3
     end
 
-    BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals_arr, uvs_arr, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Icosahedron Geometry ==========================
@@ -2219,10 +2260,11 @@ const _ICOSAHEDRON_BASE_FACES = NTuple{3,Int}[
 ]
 
 function IcosahedronGeometry(; radius=1.0, detail=0)
+    params = (; radius, detail)
     radius = _geometry_finite_float(radius, "IcosahedronGeometry radius")
     detail = _geometry_nonnegative_int(detail, "IcosahedronGeometry detail")
-    PolyhedronGeometry(_ICOSAHEDRON_BASE_VERTS, _ICOSAHEDRON_BASE_FACES;
-                       radius=radius, detail=detail)
+    _with_parameters(PolyhedronGeometry(_ICOSAHEDRON_BASE_VERTS, _ICOSAHEDRON_BASE_FACES;
+                                        radius=radius, detail=detail), params)
 end
 
 # ========================== Utility ==========================

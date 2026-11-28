@@ -155,3 +155,109 @@ end
     @test_throws ArgumentError interleave_attributes([Diff3D.Uint8BufferAttribute([1], 1, true)])
 end
 
+@testset "BufferGeometry name, uuid, user_data (BufferGeometry.js)" begin
+    g = BoxGeometry(width=2.0, height=3.0)
+    @test g.name == ""                        # BufferGeometry.js:88
+    @test (@atomic g.uuid) === nothing        # generated on first use
+    id = Diff3D.geometry_uuid(g)
+    @test occursin(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", id)
+    @test Diff3D.geometry_uuid(g) === id      # stable once read
+    # Concurrent first reads agree on one value.
+    h = BufferGeometry()
+    ids = fetch.([Threads.@spawn Diff3D.geometry_uuid(h) for _ in 1:16])
+    @test all(==(ids[1]), ids)
+    g.name = "box"
+    Diff3D.geometry_user_data(g)["tag"] = 1
+    # BoxGeometry.clone(): name copied, userData shared by reference
+    # (BufferGeometry.js:1456), a new uuid, parameters copied
+    # (BoxGeometry.js:194-200). Node: clone_userdata_shared = true.
+    c = clone(g)
+    @test c.name == "box"
+    @test Diff3D.geometry_user_data(c) === Diff3D.geometry_user_data(g)
+    @test Diff3D.geometry_uuid(c) != id
+    # copy! keeps the destination's uuid (three.js copy does not touch uuid).
+    d = BufferGeometry()
+    did = Diff3D.geometry_uuid(d)
+    copy!(d, g)
+    @test Diff3D.geometry_uuid(d) == did && d.name == "box"
+    @test Diff3D.geometry_user_data(d)["tag"] == 1
+    # toNonIndexed returns a new geometry with the default name and no
+    # parameters (Node: nonindexed_name = "", parameters undefined).
+    n = to_non_indexed(g)
+    @test n.name == "" && Diff3D.geometry_parameters(n) === nothing
+    @test isempty(Diff3D.geometry_user_data(BufferGeometry()))
+end
+
+@testset "Generator parameters (each geometry's constructor and copy())" begin
+    g = BoxGeometry(width=2.0, height=3.0)
+    # Node: new BoxGeometry(2, 3).parameters
+    @test Diff3D.geometry_parameters(g) == (width=2.0, height=3.0, depth=1.0,
+                                            width_segments=1, height_segments=1,
+                                            depth_segments=1)
+    @test Diff3D.geometry_parameters(clone(g)) == Diff3D.geometry_parameters(g)
+    # In-place operations keep them (three.js applyMatrix4 leaves parameters).
+    scale_geometry!(g, 2.0, 2.0, 2.0)
+    @test Diff3D.geometry_parameters(g).width == 2.0
+    rebuilt = BoxGeometry(; Diff3D.geometry_parameters(g)...)
+    @test rebuilt.positions == BoxGeometry(width=2.0, height=3.0).positions
+    # Node: new SphereGeometry().parameters (defaults filled in). Values are
+    # kept as passed, so the default theta_length is the constant π.
+    @test Diff3D.geometry_parameters(SphereGeometry()) ==
+          (radius=1.0, width_segments=32, height_segments=16, phi_start=0.0,
+           phi_length=6.283185307179586, theta_start=0.0, theta_length=π)
+    # ConeGeometry overrides CylinderGeometry's parameters (ConeGeometry.js).
+    @test Diff3D.geometry_parameters(ConeGeometry(radius=2.0)) ==
+          (radius=2.0, height=1.0, radial_segments=32, height_segments=1,
+           open_ended=false, theta_start=0.0, theta_length=6.283185307179586)
+    # The polyhedra keep only radius and detail (IcosahedronGeometry.js).
+    @test Diff3D.geometry_parameters(IcosahedronGeometry(radius=2.0, detail=1)) == (radius=2.0, detail=1)
+    for G in (OctahedronGeometry, TetrahedronGeometry, DodecahedronGeometry)
+        @test Diff3D.geometry_parameters(G(radius=0.5)) == (radius=0.5, detail=0)
+    end
+    for (G, names) in ((PlaneGeometry, (:width, :height, :width_segments, :height_segments)),
+                      (CylinderGeometry, (:radius_top, :radius_bottom, :height, :radial_segments,
+                                          :height_segments, :open_ended, :theta_start, :theta_length)),
+                      (TorusGeometry, (:radius, :tube, :radial_segments, :tubular_segments, :arc,
+                                       :theta_start, :theta_length)),
+                      (TorusKnotGeometry, (:radius, :tube, :tubular_segments, :radial_segments,
+                                           :p_val, :q_val)),
+                      (RingGeometry, (:inner_radius, :outer_radius, :theta_segments, :phi_segments,
+                                      :theta_start, :theta_length)),
+                      (CircleGeometry, (:radius, :segments, :theta_start, :theta_length)),
+                      (CapsuleGeometry, (:radius, :length, :cap_segments, :radial_segments,
+                                         :height_segments)),
+                      (RoundedBoxGeometry, (:width, :height, :depth, :segments, :radius)))
+        @test keys(Diff3D.geometry_parameters(G())) == names
+    end
+    @test Diff3D.geometry_parameters(RoundedBoxGeometry(segments=0)).segments == 0
+    pts = [Vec2(0.5, -0.5), Vec2(1.0, 0.0), Vec2(0.5, 0.5)]
+    @test Diff3D.geometry_parameters(LatheGeometry(pts; segments=6)) ==
+          (points=pts, segments=6, phi_start=0.0, phi_length=2π)
+    path = [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(1.0, 1.0, 0.0)]
+    @test Diff3D.geometry_parameters(TubeGeometry(path; radius=0.1)).path === path
+    curve = LineCurve3(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0))
+    @test keys(Diff3D.geometry_parameters(TubeGeometry(curve))) ==
+          (:path, :tubular_segments, :radius, :radial_segments, :closed)
+    shape = Shape()
+    move_to!(shape, 0.0, 0.0); line_to!(shape, 1.0, 0.0); line_to!(shape, 0.0, 1.0)
+    @test Diff3D.geometry_parameters(ShapeGeometry(shape)) ==
+          (shape=shape, curve_segments=12, triangulation=:ear_clip)
+    @test Diff3D.geometry_parameters(ExtrudeGeometry(shape; depth=2.0)) ==
+          (shape=shape, curve_segments=12, depth=2.0)
+    tri = [Vec2(0.0, 0.0), Vec2(1.0, 0.0), Vec2(0.0, 1.0)]
+    @test Diff3D.geometry_parameters(ExtrudeGeometry(tri; triangulation=:earcut)).triangulation == :earcut
+    @test Diff3D.geometry_parameters(ShapeGeometry(tri)).shape === tri
+    box = BoxGeometry()
+    @test Diff3D.geometry_parameters(wireframe_geometry(box)).geometry === box
+    @test Diff3D.geometry_parameters(edges_geometry(box; threshold_angle=0.2)) ==
+          (geometry=box, threshold_angle=0.2)
+    f = (u, v) -> Vec3(u, v, 0.0)
+    @test Diff3D.geometry_parameters(ParametricGeometry(f, 3, 4)) == (func=f, slices=3, stacks=4)
+    # Hand-built and derived geometries have none.
+    @test Diff3D.geometry_parameters(BufferGeometry()) === nothing
+    @test Diff3D.geometry_parameters(merge_geometries([BoxGeometry(), BoxGeometry()])) === nothing
+    # The pre-existing positional constructors keep working.
+    @test BufferGeometry(Float64[], Float64[], Float64[], Int[], 0, 0,
+                         Dict{Symbol,BufferAttribute}(), NTuple{3,Int}[], (1, 2)).draw_range == (1, 2)
+end
+
