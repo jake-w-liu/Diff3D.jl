@@ -229,3 +229,162 @@ end
     @test_throws ArgumentError json([(blending=:custom, blend_src=:one,
                                       blend_dst=:src_alpha_saturate)])
 end
+
+# ---------------------------------------------------------------------------
+# (b) envMap on MeshBasic/Lambert/Phong
+# ---------------------------------------------------------------------------
+
+# Solid 4×4 faces +x red, -x green, +y blue, -y yellow, +z cyan, -z magenta,
+# nearest filtered, linear (three.js NoColorSpace) texels.
+function _env_cube()
+    face(c) = Texture(repeat(reshape(Float64[c...], 1, 1, 3), 4, 4, 1); filter=:nearest)
+    return CubeTexture((face((1, 0, 0)), face((0, 1, 0)), face((0, 0, 1)),
+                        face((1, 1, 0)), face((0, 1, 1)), face((1, 0, 1))))
+end
+
+# Oracle scenes: an orthographic camera at z = 5 looking down -z at a 4×4 plane
+# rotated by (angle_x, angle_y), linear background (0.2, 0.4, 0.6), colour
+# (0.5, 0.6, 0.7), optional white AmbientLight; three.js r186 readPixels(4, 4).
+const _ENV_CASES = [
+    # name, material kind, keywords, ambient, angle_x, angle_y, three.js bytes
+    ("b_mul_z", :basic, (;), 0.0, 0.0, 0.0, [0, 153, 178]),
+    ("b_mul_px", :basic, (;), 0.0, 0.0, pi / 4, [0, 153, 0]),
+    ("b_mul_nx", :basic, (;), 0.0, 0.0, -pi / 4, [128, 0, 0]),
+    ("b_mul_py", :basic, (;), 0.0, -pi / 4, 0.0, [0, 0, 178]),
+    ("b_mul_ny", :basic, (;), 0.0, pi / 4, 0.0, [128, 153, 0]),
+    ("b_mix_half", :basic, (combine=:mix, reflectivity=0.5), 0.0, 0.0, 0.0, [64, 204, 217]),
+    ("b_add", :basic, (combine=:add, reflectivity=0.25), 0.0, 0.0, pi / 4, [128, 217, 178]),
+    ("b_refr", :basic, (envmap_mode=:refraction,), 0.0, 0.0, 0.0, [128, 0, 178]),
+    ("b_refr80", :basic, (envmap_mode=:refraction, refraction_ratio=0.5), 0.0, 0.0,
+     deg2rad(80), [128, 0, 0]),
+    ("l_mul", :lambert, (;), 1.0, 0.0, pi / 4, [0, 49, 0]),
+    ("l_mix", :lambert, (combine=:mix, reflectivity=0.3), 0.5, -pi / 4, 0.0, [14, 17, 96]),
+    ("p_mix", :phong, (combine=:mix, reflectivity=0.7), 0.5, 0.0, pi / 4, [6, 186, 9]),
+    ("p_add", :phong, (combine=:add, reflectivity=0.4), 0.5, 0.0, -pi / 4, [122, 24, 28]),
+]
+
+function _env_scene(kind, keywords, ambient, angle_x, angle_y; envmap=_env_cube())
+    color = Color3(0.5, 0.6, 0.7)
+    material = kind === :basic ? MeshBasicMaterial(; color=color, envmap=envmap, keywords...) :
+               kind === :lambert ? MeshLambertMaterial(; color=color, envmap=envmap, keywords...) :
+               MeshPhongMaterial(; color=color, specular=Color3(0.0, 0.0, 0.0),
+                                 envmap=envmap, keywords...)
+    scene = Scene(background=Color3(0.2, 0.4, 0.6))
+    ambient > 0 && add!(scene, AmbientLight(intensity=ambient))
+    mesh = Mesh(PlaneGeometry(width=4.0, height=4.0), material)
+    mesh.rotation = Euler(angle_x, angle_y, 0.0)
+    add!(scene, mesh)
+    camera = OrthographicCamera(left=-1.0, right=1.0, top=1.0, bottom=-1.0,
+                                near=0.1, far=10.0)
+    camera.position = Vec3(0.0, 0.0, 5.0)
+    return scene, camera
+end
+
+@testset "envmap keywords on MeshBasic/Lambert/Phong" begin
+    # MeshBasicMaterial.js:146-185: envMap null, combine MultiplyOperation,
+    # reflectivity 1, refractionRatio 0.98; reflection mapping by default.
+    for Material in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial)
+        m = Material()
+        @test m.envmap === nothing
+        @test m.combine === :multiply
+        @test m.reflectivity == 1.0
+        @test m.refraction_ratio == 0.98
+        @test m.envmap_mode === :reflection
+        @test_throws ArgumentError Material(combine=:screen)
+        @test_throws ArgumentError Material(envmap_mode=:equirect)
+        @test_throws ArgumentError Material(reflectivity=NaN)
+        @test_throws ArgumentError Material(refraction_ratio=Inf)
+        @test_throws ArgumentError Material(envmap=Texture(ones(2, 2, 3)))
+        # Per-instance colour copies keep the environment settings.
+        env = _env_cube()
+        tinted = Diff3D._with_vertex_color(
+            Material(envmap=env, combine=:add, reflectivity=0.3, refraction_ratio=0.7,
+                     envmap_mode=:refraction), Color3(0.5, 0.5, 0.5))
+        @test tinted.envmap === env && tinted.combine === :add &&
+              tinted.reflectivity == 0.3 && tinted.refraction_ratio == 0.7 &&
+              tinted.envmap_mode === :refraction
+    end
+    # Positional constructors of the 2.0 field layout still build materials.
+    old = MeshBasicMaterial(Color3(1.0, 0.0, 0.0), 1.0, false, false, :front, nothing,
+                            nothing, nothing, nothing, 1.0, 1.0, false, 0.0, true, true,
+                            Plane{Float64}[])
+    @test old.envmap === nothing && old.combine === :multiply
+end
+
+@testset "CPU envmap combine matches three.js envmap_fragment" begin
+    for (name, kind, keywords, ambient, ax, ay, expected) in _ENV_CASES
+        scene, camera = _env_scene(kind, keywords, ambient, ax, ay)
+        for (shading, msaa) in ((:flat, false), (:smooth, false), (:flat, true))
+            target = RenderTarget(8, 8)
+            msaa ? render_msaa!(target, scene, camera; samples=4, shading=shading) :
+                   render!(target, scene, camera; shading=shading)
+            got = Int.(render_to_rgb8(target)[4, 5, :])
+            @test maximum(abs.(got .- expected)) <= 1 ||
+                  (println("env case $name $shading msaa=$msaa: $got vs $expected"); false)
+        end
+        # render_pooled!/render_tiled! shade flat opaque meshes the same way.
+        flat = RenderTarget(8, 8)
+        render!(flat, scene, camera)
+        pooled = RenderTarget(8, 8)
+        render_pooled!(pooled, scene, camera, RenderCache())
+        tiled = RenderTarget(8, 8)
+        render_tiled!(tiled, scene, camera; tiles=2)
+        @test pooled.color == flat.color
+        @test tiled.color == flat.color
+    end
+    # soft_render_scene shades faces through the same flat path. Pixel (2, 2)
+    # lies inside one triangle; on the shared diagonal of the tilted plane the
+    # tiny-gamma depth softmax favours the background.
+    scene, camera = _env_scene(:basic, (;), 0.0, 0.0, pi / 4)
+    soft = soft_render_scene(scene, camera, 8, 8; sigma=1e-4, gamma=1e-4)
+    @test isapprox(soft[2, 2, :], [0.0, 0.6, 0.0]; atol=1e-3)
+    # Without an envmap the combine settings do not change the image.
+    plain, camera = _env_scene(:phong, (combine=:add, reflectivity=0.4), 0.5, 0.0, 0.0;
+                               envmap=nothing)
+    reference, _ = _env_scene(:phong, (;), 0.5, 0.0, 0.0; envmap=nothing)
+    a = RenderTarget(8, 8); render!(a, plain, camera; shading=:smooth)
+    b = RenderTarget(8, 8); render!(b, reference, camera; shading=:smooth)
+    @test a.color == b.color
+end
+
+@testset "WebGL export carries classic envmap settings" begin
+    scene, camera = _env_scene(:basic, (combine=:mix, reflectivity=0.25,
+                                        envmap_mode=:refraction, refraction_ratio=0.5),
+                               0.0, 0.0, 0.0)
+    json = Diff3D._web_case_json(WebGLExportCase("e", "E", "", scene; camera=camera))
+    @test occursin("\"envCombine\":2,\"reflectivity\":0.25,\"refractionRatio\":0.5,\"envRefraction\":true", json)
+    plain, _ = _env_scene(:basic, (;), 0.0, 0.0, 0.0; envmap=nothing)
+    @test !occursin("envCombine", Diff3D._web_case_json(
+        WebGLExportCase("e", "E", "", plain; camera=camera)))
+end
+
+function _blend_pixel_allocations(rt, state)
+    col = Color3(0.2, 0.4, 0.6)
+    Diff3D._blend_pixel!(rt, 1, 1, col, 0.5, state)
+    return @allocated Diff3D._blend_pixel!(rt, 1, 1, col, 0.5, state)
+end
+
+function _classic_env_allocations(material, env)
+    color = Color3(0.5, 0.6, 0.7)
+    n = Vec3(0.0, 0.0, 1.0)
+    v = normalize(Vec3(0.3, 0.1, 1.0))
+    Diff3D._classic_env_combine(color, env, n, v, material, 1.0)
+    return @allocated Diff3D._classic_env_combine(color, env, n, v, material, 1.0)
+end
+
+@testset "Blend and classic envmap fragments are allocation-free" begin
+    if Base.JLOptions().opt_level > 0
+        rt = RenderTarget(2, 2)
+        for keywords in ((;), (blending=:additive,), (blending=:multiply, premultiplied_alpha=true),
+                         (blending=:custom, blend_equation=:max, blend_src=:constant_color,
+                          blend_color=Color3(0.25, 0.5, 1.0)))
+            state = Diff3D._blend_state(MeshBasicMaterial(; transparent=true, keywords...))
+            @test _blend_pixel_allocations(rt, state) == 0
+        end
+        env = _env_cube()
+        for combine in (:multiply, :mix, :add), mode in (:reflection, :refraction)
+            material = MeshPhongMaterial(envmap=env, combine=combine, envmap_mode=mode)
+            @test _classic_env_allocations(material, env) == 0
+        end
+    end
+end

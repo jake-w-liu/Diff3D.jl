@@ -967,12 +967,15 @@ end
                             material, roughness_map, metalness_map,
                             u, v, u2, v2)
                     end
-                    col = col + _mapped_environment_contribution(
-                        env_map, wn, _direction_between(wp, cam_pos),
+                    col = _apply_environment_map(
+                        col, ao_factor, env_map, wn,
+                        _direction_between(wp, cam_pos),
                         material, env_material, mapped_kind,
                         use_surface_color, surface_color,
                         standard_metalness, standard_roughness,
-                        physical_terms) * ao_factor
+                        physical_terms,
+                        _env_specular_strength(material, specular_map,
+                                               u, v, u2, v2))
                 end
             else
                 vd = _direction_between(wp, cam_pos)

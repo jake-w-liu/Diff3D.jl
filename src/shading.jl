@@ -245,7 +245,9 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       alpha_test=m.alpha_test, depth_test=m.depth_test,
                       depth_write=m.depth_write,
                       clipping_planes=m.clipping_planes,
-                      blending=m.blending)
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -263,7 +265,9 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                         alpha_test=m.alpha_test, depth_test=m.depth_test,
                         depth_write=m.depth_write,
                         clipping_planes=m.clipping_planes,
-                      blending=m.blending)
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -283,7 +287,9 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -321,7 +327,9 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
@@ -988,6 +996,80 @@ function _mapped_environment_contribution(
         _material_scalar(eff_mat, :env_map_intensity)
 end
 
+const _ClassicEnvMaterial = Union{MeshBasicMaterial,MeshLambertMaterial,MeshPhongMaterial}
+
+# The outgoing light after the environment map. PBR materials add their
+# image-based specular, attenuated by ambient occlusion like other indirect
+# light. MeshBasic/Lambert/Phong combine the cube texel with the outgoing light
+# by `combine`, weighted by specularStrength · reflectivity
+# (envmap_fragment.glsl.js:16-50; ambient occlusion does not reach it).
+@inline function _apply_environment_map(
+        color::Color3, ao_factor, env_map, normal, view_dir, material, eff_mat,
+        mapped_kind::Int, use_surface_color::Bool, surface_color,
+        standard_metalness, standard_roughness, physical_terms, specular_strength)
+    return color + _mapped_environment_contribution(
+        env_map, normal, view_dir, material, eff_mat,
+        mapped_kind, use_surface_color, surface_color,
+        standard_metalness, standard_roughness, physical_terms) * ao_factor
+end
+@inline function _apply_environment_map(
+        color::Color3, ao_factor, env_map, normal, view_dir,
+        material::_ClassicEnvMaterial, eff_mat, mapped_kind::Int,
+        use_surface_color::Bool, surface_color, standard_metalness,
+        standard_roughness, physical_terms, specular_strength)
+    env_map === nothing && return color
+    return _classic_env_combine(color, env_map, normal, view_dir, material,
+                                specular_strength)
+end
+
+# specularmap_fragment.glsl.js: specularStrength is the specular map's red
+# channel (1 without a map). Only MeshPhongMaterial carries a specular map here.
+@inline _env_specular_strength(material, specular_map, u, v, u2, v2) = 1.0
+@inline function _env_specular_strength(material::MeshPhongMaterial, specular_map,
+                                        u, v, u2, v2)
+    specular_map === nothing && return 1.0
+    su, sv = _map_uv(specular_map, u, v, u2, v2)
+    return sample_texture_linear(specular_map, su, sv).r
+end
+
+# GLSL refract(I, N, eta) (GLSL ES 1.00 section 8.4): the zero vector on total
+# internal reflection.
+@inline function _glsl_refract(incident::Vec3, normal::Vec3, eta)
+    d = dot(normal, incident)
+    k = 1 - eta * eta * (1 - d * d)
+    k < 0 && return incident * zero(k)
+    return incident * eta - normal * (eta * d + sqrt(k))
+end
+
+# envmap_fragment.glsl.js:16-50 with ENV_WORLDPOS: the incident ray runs from
+# the camera to the fragment (`-view_dir`), is reflected (CubeReflectionMapping)
+# or refracted by `refraction_ratio` (CubeRefractionMapping) about the shading
+# normal, and samples the cube along envMapRotation · ray. For a CubeTexture
+# three.js premultiplies envMapRotation by diag(-1, 1, 1)
+# (WebGLMaterials.js:9 and :248-252), so the lookup mirrors x.
+function _classic_env_combine(color::Color3, env::CubeTexture, normal::Vec3,
+                              view_dir::Vec3, material::_ClassicEnvMaterial,
+                              specular_strength)
+    incident = -view_dir
+    ray = material.envmap_mode === :refraction ?
+        _glsl_refract(incident, normal, material.refraction_ratio) :
+        incident - normal * (2 * dot(normal, incident))
+    texel = sample_cube(env, Vec3(-ray.x, ray.y, ray.z))
+    k = specular_strength * material.reflectivity
+    combine = material.combine
+    if combine === :multiply
+        # mix(outgoingLight, outgoingLight * envColor, k)
+        return Color3(color.r * (1 - k) + color.r * texel.r * k,
+                      color.g * (1 - k) + color.g * texel.g * k,
+                      color.b * (1 - k) + color.b * texel.b * k)
+    elseif combine === :mix
+        return Color3(color.r * (1 - k) + texel.r * k,
+                      color.g * (1 - k) + texel.g * k,
+                      color.b * (1 - k) + texel.b * k)
+    end
+    return Color3(color.r + texel.r * k, color.g + texel.g * k, color.b + texel.b * k)
+end
+
 function _shade_depth_faces!(colors::Vector{Color3{Float64}},
                              geo::BufferGeometry, modelview::Mat4,
                              material::MeshDepthMaterial)
@@ -1445,10 +1527,12 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 standard_roughness, physical_terms, camera_view, clearcoat_n) :
             Color3(0.0, 0.0, 0.0)
         ao_factor = 1.0
+        specular_strength = 1.0
 
         if use_maps
             u, v = _face_centroid_uv(geo, i1, i2, i3)
             u2, v2 = uv2_attr === nothing ? (u, v) : _face_centroid_uv_attr(uv2_attr, i1, i2, i3)
+            specular_strength = _env_specular_strength(material, specular_map, u, v, u2, v2)
             # three.js keeps emission OUT of the diffuse map chain: remove the
             # base `emissive · intensity` added by `shade_face` before the
             # multiplicative maps below, and add the modulated form
@@ -1501,13 +1585,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
             end
         end
 
-        # Environment reflection is indirect, so AO attenuates it while direct
-        # lighting and emission remain untouched.
-        color = color + _mapped_environment_contribution(
-            env_map, face_n, view_dir, material, eff_mat,
+        # Environment reflection is indirect, so AO attenuates the PBR lobe
+        # while direct lighting and emission remain untouched.
+        color = _apply_environment_map(
+            color, ao_factor, env_map, face_n, view_dir, material, eff_mat,
             mapped_kind, use_surface_color, surface_color,
-            standard_metalness, standard_roughness, physical_terms) *
-            ao_factor
+            standard_metalness, standard_roughness, physical_terms,
+            specular_strength)
 
         colors[fi] = clamp_color(color)
     end
@@ -1655,7 +1739,8 @@ function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
            env_c.b * Fb * spec_scale)
 end
 
-# Dispatch helper: only MeshStandardMaterial / MeshPhysicalMaterial carry envmap.
+# The material's environment cube map (MeshStandard/Physical and, combined by
+# `_classic_env_combine`, MeshBasic/Lambert/Phong).
 @inline _envmap_field(m) = hasfield(typeof(m), :envmap) ? getfield(m, :envmap) : nothing
 
 # --------------------------------------------------------------------------

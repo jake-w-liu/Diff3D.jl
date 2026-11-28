@@ -283,6 +283,50 @@ material_blending(m::AbstractMaterial) =
 @inline _material_forces_blending(m::AbstractMaterial) =
     material_blending(m).mode !== :normal
 
+# ---------------- Environment maps on MeshBasic/Lambert/Phong ----------------
+# three.js envmap_fragment.glsl.js: the cube-map texel along the reflected (or
+# refracted) view ray is combined with the outgoing light by `combine`
+# (Multiply/Mix/AddOperation) weighted by `reflectivity`.
+const _ENV_COMBINE_MODES = (:multiply, :mix, :add)
+const _ENVMAP_MODES = (:reflection, :refraction)
+
+@noinline _throw_classic_envmap() = throw(ArgumentError(
+    "envmap must be a CubeTexture or nothing; three.js envmap_fragment samples only cube maps here"))
+
+@inline function _validated_classic_envmap(envmap)
+    envmap === nothing || envmap isa CubeTexture || _throw_classic_envmap()
+    return envmap
+end
+
+function _validated_env_combine(combine)
+    combine isa Symbol && combine in _ENV_COMBINE_MODES ||
+        throw(ArgumentError("combine must be one of $(_ENV_COMBINE_MODES); got $(repr(combine))"))
+    return combine
+end
+
+function _validated_envmap_mode(mode)
+    mode isa Symbol && mode in _ENVMAP_MODES ||
+        throw(ArgumentError("envmap_mode must be one of $(_ENVMAP_MODES); got $(repr(mode))"))
+    return mode
+end
+
+function _validated_env_scalar(value, name::Symbol)
+    value isa Real && !(value isa Bool) && isfinite(value) ||
+        throw(ArgumentError("$name must be a finite real number"))
+    return Float64(value)
+end
+
+@inline function _validate_classic_env_fields(material)
+    _validated_classic_envmap(material.envmap)
+    _validated_env_combine(material.combine)
+    _validated_env_scalar(material.reflectivity, :reflectivity)
+    _validated_env_scalar(material.refraction_ratio, :refraction_ratio)
+    _validated_envmap_mode(material.envmap_mode)
+    return nothing
+end
+
+const _CLASSIC_ENV_DEFAULTS = (nothing, :multiply, 1.0, 0.98, :reflection)
+
 # ========================== MeshBasicMaterial ==========================
 # Unlit, flat color
 
@@ -304,6 +348,11 @@ struct MeshBasicMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
+    envmap::Any               # CubeTexture or nothing (envmap_fragment.glsl.js)
+    combine::Symbol           # :multiply | :mix | :add (MultiplyOperation...)
+    reflectivity::Float64
+    refraction_ratio::Float64
+    envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -317,7 +366,9 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                            blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
                            blend_src_alpha=nothing, blend_dst_alpha=nothing,
                            blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-                           premultiplied_alpha=false)
+                           premultiplied_alpha=false,
+        envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
+        envmap_mode=:reflection)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -331,7 +382,11 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                       _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
                                                   blend_equation_alpha, blend_src_alpha,
                                                   blend_dst_alpha, blend_color, blend_alpha,
-                                                  premultiplied_alpha))
+                                                  premultiplied_alpha),
+        _validated_classic_envmap(envmap), _validated_env_combine(combine),
+        _validated_env_scalar(reflectivity, :reflectivity),
+        _validated_env_scalar(refraction_ratio, :refraction_ratio),
+        _validated_envmap_mode(envmap_mode))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -350,11 +405,14 @@ MeshBasicMaterial(args::Vararg{Any,15}) =
     MeshBasicMaterial(args..., Plane{Float64}[])
 MeshBasicMaterial(args::Vararg{Any,16}) =
     MeshBasicMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshBasicMaterial(args::Vararg{Any,17}) =
+    MeshBasicMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
     _validated_material_color(material.color, :color)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
+    _validate_classic_env_fields(material)
     return nothing
 end
 
@@ -436,10 +494,17 @@ struct MeshLambertMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
+    envmap::Any               # CubeTexture or nothing (envmap_fragment.glsl.js)
+    combine::Symbol           # :multiply | :mix | :add (MultiplyOperation...)
+    reflectivity::Float64
+    refraction_ratio::Float64
+    envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
     MeshLambertMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshLambertMaterial(args::Vararg{Any,22}) =
+    MeshLambertMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -456,7 +521,9 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
+        envmap_mode=:reflection)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -473,7 +540,11 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                         _material_clipping_planes(clipping_planes),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _validated_classic_envmap(envmap), _validated_env_combine(combine),
+        _validated_env_scalar(reflectivity, :reflectivity),
+        _validated_env_scalar(refraction_ratio, :refraction_ratio),
+        _validated_envmap_mode(envmap_mode))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -548,6 +619,7 @@ end
     _validated_material_emissive_intensity(material.emissive_intensity)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
+    _validate_classic_env_fields(material)
     return nothing
 end
 
@@ -653,10 +725,17 @@ struct MeshPhongMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
+    envmap::Any               # CubeTexture or nothing (envmap_fragment.glsl.js)
+    combine::Symbol           # :multiply | :mix | :add (MultiplyOperation...)
+    reflectivity::Float64
+    refraction_ratio::Float64
+    envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
     MeshPhongMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshPhongMaterial(args::Vararg{Any,27}) =
+    MeshPhongMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -680,7 +759,9 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
+        envmap_mode=:reflection)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -702,7 +783,11 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                       depth_test, depth_write,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _validated_classic_envmap(envmap), _validated_env_combine(combine),
+        _validated_env_scalar(reflectivity, :reflectivity),
+        _validated_env_scalar(refraction_ratio, :refraction_ratio),
+        _validated_envmap_mode(envmap_mode))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -846,6 +931,7 @@ end
     _validated_material_emissive_intensity(material.emissive_intensity)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
+    _validate_classic_env_fields(material)
     return nothing
 end
 
