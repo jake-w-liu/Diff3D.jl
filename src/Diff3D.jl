@@ -92,6 +92,7 @@ include("jpeg.jl")
 include("loaders_extra.jl")
 
 # ========================== API documentation ==========================
+include("utils_extra.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
