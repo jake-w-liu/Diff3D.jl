@@ -402,3 +402,517 @@ Alias for [`load_bvh`](@ref), matching three.js `BVHLoader` naming; the
 keywords are `BVHLoader.animateBonePositions` and `animateBoneRotations`.
 """
 BVHLoader(path::AbstractString; kwargs...) = load_bvh(path; kwargs...)
+
+# ========================== Shared mesh helpers ==========================
+
+# three.js BufferGeometry.computeVertexNormals (src/core/BufferGeometry.js):
+# every triangle adds (C - B) x (A - B) to its three vertices, then each sum is
+# normalized; a zero sum stays zero (Vector3.normalize divides by length || 1).
+function _mf_threejs_vertex_normals(positions::Vector{Float64}, indices::Vector{Int},
+                                    nv::Int)
+    normals = zeros(3nv)
+    @inbounds for t in 1:(length(indices) ÷ 3)
+        a, b, c = indices[3t - 2], indices[3t - 1], indices[3t]
+        ax, ay, az = positions[3a - 2], positions[3a - 1], positions[3a]
+        bx, by, bz = positions[3b - 2], positions[3b - 1], positions[3b]
+        cx, cy, cz = positions[3c - 2], positions[3c - 1], positions[3c]
+        ux, uy, uz = cx - bx, cy - by, cz - bz
+        vx, vy, vz = ax - bx, ay - by, az - bz
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        for v in (a, b, c)
+            normals[3v - 2] += nx; normals[3v - 1] += ny; normals[3v] += nz
+        end
+    end
+    @inbounds for i in 1:nv
+        x, y, z = normals[3i - 2], normals[3i - 1], normals[3i]
+        len = sqrt(x * x + y * y + z * z)
+        len == 0.0 && continue
+        normals[3i - 2] = x / len; normals[3i - 1] = y / len; normals[3i] = z / len
+    end
+    return normals
+end
+
+# Load an image a model file references, relative to `base`, as three.js
+# TextureLoader does for the loaders that resolve maps (a missing or
+# undecodable image is an ArgumentError).
+function _mf_load_texture(base::AbstractString, name::AbstractString, label::String;
+                          kwargs...)
+    file = isempty(base) ? String(name) : joinpath(base, name)
+    isfile(file) || throw(ArgumentError("$label: texture file $(repr(file)) does not exist"))
+    try
+        return TextureLoader(file; kwargs...)
+    catch err
+        err isa ErrorException || rethrow()
+        throw(ArgumentError("$label: texture file $(repr(file)): $(err.msg)"))
+    end
+end
+
+# ========================== 3DS (Autodesk 3D Studio) ==========================
+# three.js TDSLoader (examples/jsm/loaders/TDSLoader.js): a tree of chunks,
+# each a little-endian u16 id and a u32 size that counts its 6-byte header.
+# TDSLoader descends only into the chunk kinds it reads, so the nesting depth
+# is fixed by the format; other chunks are skipped by their size.
+
+@noinline _tds_error(msg::AbstractString) = throw(ArgumentError("3DS: " * msg))
+
+# Chunk ids (TDSLoader.js:925-1071).
+const _TDS_M3DMAGIC = 0x4D4D
+const _TDS_MLIBMAGIC = 0x3DAA
+const _TDS_CMAGIC = 0xC23D
+const _TDS_COLOR_F = 0x0010
+const _TDS_COLOR_24 = 0x0011
+const _TDS_LIN_COLOR_24 = 0x0012
+const _TDS_LIN_COLOR_F = 0x0013
+const _TDS_INT_PERCENTAGE = 0x0030
+const _TDS_FLOAT_PERCENTAGE = 0x0031
+const _TDS_MDATA = 0x3D3D
+const _TDS_MASTER_SCALE = 0x0100
+const _TDS_MAT_ENTRY = 0xAFFF
+const _TDS_MAT_NAME = 0xA000
+const _TDS_MAT_AMBIENT = 0xA010
+const _TDS_MAT_DIFFUSE = 0xA020
+const _TDS_MAT_SPECULAR = 0xA030
+const _TDS_MAT_SHININESS = 0xA040
+const _TDS_MAT_TRANSPARENCY = 0xA050
+const _TDS_MAT_TWO_SIDE = 0xA081
+const _TDS_MAT_ADDITIVE = 0xA083
+const _TDS_MAT_WIRE = 0xA085
+const _TDS_MAT_TEXMAP = 0xA200
+const _TDS_MAT_SPECMAP = 0xA204
+const _TDS_MAT_OPACMAP = 0xA210
+const _TDS_MAT_BUMPMAP = 0xA230
+const _TDS_MAT_MAPNAME = 0xA300
+const _TDS_MAT_MAP_USCALE = 0xA354
+const _TDS_MAT_MAP_VSCALE = 0xA356
+const _TDS_MAT_MAP_UOFFSET = 0xA358
+const _TDS_MAT_MAP_VOFFSET = 0xA35A
+const _TDS_NAMED_OBJECT = 0x4000
+const _TDS_N_TRI_OBJECT = 0x4100
+const _TDS_POINT_ARRAY = 0x4110
+const _TDS_FACE_ARRAY = 0x4120
+const _TDS_MSH_MAT_GROUP = 0x4130
+const _TDS_TEX_VERTS = 0x4140
+const _TDS_MESH_MATRIX = 0x4160
+
+# A chunk's payload bytes[first:last] and the read position inside it.
+mutable struct _TDSChunk
+    id::UInt16
+    first::Int
+    last::Int
+    pos::Int
+end
+
+_tds_hex(id) = "0x" * string(id; base=16, pad=4)
+
+# The chunk whose header starts at `p` inside a parent ending at `stop`.
+# Sizes count the header, so every chunk moves the reader forward; a size
+# past the parent is a truncated or corrupt file (three.js logs "Bad chunk
+# size" and reads on).
+function _tds_chunk_at(bytes::Vector{UInt8}, p::Int, stop::Int)
+    p + 5 <= stop || _tds_error("chunk header at byte $(p - 1) is truncated")
+    id = _rd_le16(bytes, p)
+    size = _rd_le32(bytes, p + 2)
+    size >= 6 || _tds_error("chunk $(_tds_hex(id)) at byte $(p - 1) has invalid size $size")
+    size <= stop - p + 1 ||
+        _tds_error("chunk $(_tds_hex(id)) at byte $(p - 1) is truncated: its size $size exceeds its parent")
+    return _TDSChunk(id, p + 6, p + size - 1, p + 6)
+end
+
+# The next sub-chunk after the read position of `c`, or nothing at its end
+# (Chunk.readChunk).
+function _tds_next(bytes::Vector{UInt8}, c::_TDSChunk)
+    c.pos > c.last && return nothing
+    sub = _tds_chunk_at(bytes, c.pos, c.last)
+    c.pos = sub.last + 1
+    return sub
+end
+
+@inline function _tds_need(c::_TDSChunk, n::Int, what::String)
+    c.last - c.pos + 1 >= n || _tds_error("chunk $(_tds_hex(c.id)) ends inside its $what")
+    return nothing
+end
+
+function _tds_u8!(bytes::Vector{UInt8}, c::_TDSChunk, what::String)
+    _tds_need(c, 1, what)
+    v = bytes[c.pos]
+    c.pos += 1
+    return v
+end
+
+function _tds_u16!(bytes::Vector{UInt8}, c::_TDSChunk, what::String)
+    _tds_need(c, 2, what)
+    v = Int(_rd_le16(bytes, c.pos))
+    c.pos += 2
+    return v
+end
+
+function _tds_i16!(bytes::Vector{UInt8}, c::_TDSChunk, what::String)
+    _tds_need(c, 2, what)
+    v = Int(reinterpret(Int16, _rd_le16(bytes, c.pos)))
+    c.pos += 2
+    return v
+end
+
+function _tds_f32!(bytes::Vector{UInt8}, c::_TDSChunk, what::String)
+    _tds_need(c, 4, what)
+    v = Float64(_rd_f32(bytes, c.pos))
+    c.pos += 4
+    isfinite(v) || _tds_error("chunk $(_tds_hex(c.id)) has a non-finite $what")
+    return v
+end
+
+# Chunk.readString: the bytes up to a NUL, each byte one character
+# (String.fromCharCode, so Latin-1).
+function _tds_string!(bytes::Vector{UInt8}, c::_TDSChunk, what::String)
+    p = c.pos
+    while p <= c.last && bytes[p] != 0x00
+        p += 1
+    end
+    p <= c.last || _tds_error("chunk $(_tds_hex(c.id)) ends inside its $what")
+    s = String(map(Char, @view bytes[c.pos:(p - 1)]))
+    c.pos = p + 1
+    return s
+end
+
+# readColor (TDSLoader.js:640): the first sub-chunk; 24-bit colours are
+# divided by 255 and, like float colours, stored without conversion
+# (Color.setRGB in the working colour space).
+function _tds_color(bytes::Vector{UInt8}, c::_TDSChunk)
+    sub = _tds_next(bytes, c)
+    sub === nothing && _tds_error("colour chunk $(_tds_hex(c.id)) holds no colour")
+    if sub.id == _TDS_COLOR_24 || sub.id == _TDS_LIN_COLOR_24
+        r = _tds_u8!(bytes, sub, "colour")
+        g = _tds_u8!(bytes, sub, "colour")
+        b = _tds_u8!(bytes, sub, "colour")
+        return Color3(r / 255, g / 255, b / 255)
+    elseif sub.id == _TDS_COLOR_F || sub.id == _TDS_LIN_COLOR_F
+        r = _tds_f32!(bytes, sub, "colour")
+        g = _tds_f32!(bytes, sub, "colour")
+        b = _tds_f32!(bytes, sub, "colour")
+        return Color3(r, g, b)
+    end
+    return Color3(1.0, 1.0, 1.0)              # new Color() for another chunk
+end
+
+# readPercentage (TDSLoader.js:675): an integer percent or a float fraction;
+# another chunk reads as 0.
+function _tds_percentage(bytes::Vector{UInt8}, c::_TDSChunk)
+    sub = _tds_next(bytes, c)
+    sub === nothing && _tds_error("percentage chunk $(_tds_hex(c.id)) holds no value")
+    sub.id == _TDS_INT_PERCENTAGE && return _tds_i16!(bytes, sub, "percentage") / 100
+    sub.id == _TDS_FLOAT_PERCENTAGE && return _tds_f32!(bytes, sub, "percentage")
+    return 0.0
+end
+
+# readMap (TDSLoader.js:549): MAT_MAPNAME loads the image into a new texture;
+# the offset and scale chunks after it set that texture's UV offset and repeat.
+function _tds_map(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
+    name = nothing
+    ou, ov, ru, rv = 0.0, 0.0, 1.0, 1.0
+    while (sub = _tds_next(bytes, c)) !== nothing
+        id = sub.id
+        if id == _TDS_MAT_MAPNAME
+            name = _tds_string!(bytes, sub, "map file name")
+            ou, ov, ru, rv = 0.0, 0.0, 1.0, 1.0
+        elseif id == _TDS_MAT_MAP_UOFFSET || id == _TDS_MAT_MAP_VOFFSET ||
+               id == _TDS_MAT_MAP_USCALE || id == _TDS_MAT_MAP_VSCALE
+            # three.js sets these on the texture MAT_MAPNAME made and fails
+            # with a TypeError when no file name came first.
+            name === nothing &&
+                _tds_error("a texture map sets its offset or scale before its file name")
+            v = _tds_f32!(bytes, sub, "map offset or scale")
+            id == _TDS_MAT_MAP_UOFFSET ? (ou = v) : id == _TDS_MAT_MAP_VOFFSET ? (ov = v) :
+            id == _TDS_MAT_MAP_USCALE ? (ru = v) : (rv = v)
+        end
+    end
+    name === nothing && _tds_error("a texture map has no file name")
+    # TextureLoader leaves colorSpace at NoColorSpace: texels are used as stored.
+    return _mf_load_texture(base, name, "3DS"; colorspace=:linear,
+                            offset=Vec2(ou, ov), repeat=Vec2(ru, rv))
+end
+
+# readMaterialEntry (TDSLoader.js:262): a MeshPhongMaterial per MAT_ENTRY.
+function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
+    name = ""
+    kw = Dict{Symbol,Any}()
+    while (sub = _tds_next(bytes, c)) !== nothing
+        id = sub.id
+        if id == _TDS_MAT_NAME
+            name = _tds_string!(bytes, sub, "material name")
+        elseif id == _TDS_MAT_WIRE
+            kw[:wireframe] = true
+        elseif id == _TDS_MAT_TWO_SIDE
+            kw[:side] = :double
+        elseif id == _TDS_MAT_ADDITIVE
+            kw[:blending] = :additive
+        elseif id == _TDS_MAT_DIFFUSE || id == _TDS_MAT_AMBIENT
+            # Both set `color` (TDSLoader.js:297-313); the later chunk wins.
+            kw[:color] = _tds_color(bytes, sub)
+        elseif id == _TDS_MAT_SPECULAR
+            kw[:specular] = _tds_color(bytes, sub)
+        elseif id == _TDS_MAT_SHININESS
+            kw[:shininess] = _tds_percentage(bytes, sub) * 100
+        elseif id == _TDS_MAT_TRANSPARENCY
+            opacity = 1 - _tds_percentage(bytes, sub)
+            kw[:opacity] = opacity
+            kw[:transparent] = opacity < 1
+        elseif id == _TDS_MAT_TEXMAP
+            kw[:map] = _tds_map(bytes, sub, base)
+        elseif id == _TDS_MAT_BUMPMAP
+            kw[:bump_map] = _tds_map(bytes, sub, base)
+        elseif id == _TDS_MAT_OPACMAP
+            kw[:alpha_map] = _tds_map(bytes, sub, base)
+        elseif id == _TDS_MAT_SPECMAP
+            kw[:specular_map] = _tds_map(bytes, sub, base)
+        end
+    end
+    material = try
+        MeshPhongMaterial(; kw...)
+    catch err
+        err isa ArgumentError || rethrow()
+        _tds_error("material $(repr(name)): $(err.msg)")
+    end
+    return name, material
+end
+
+struct _TDSMeshRecord
+    mesh::Mesh
+    group_names::Vector{String}
+end
+
+# MESH_MATRIX (TDSLoader.js:470-505): the twelve floats placed in the
+# elements three.js assigns them to, then transposed.
+_tds_mesh_matrix(v::Vector{Float64}) =
+    Mat4((v[1], v[3], v[2], 0.0,
+          v[7], v[9], v[8], 0.0,
+          v[4], v[6], v[5], 0.0,
+          v[10], v[12], v[11], 1.0))
+
+function _tds_read_floats!(out::Vector{Float64}, bytes::Vector{UInt8}, c::_TDSChunk,
+                           what::String)
+    _tds_need(c, 4 * length(out), what)
+    @inbounds for i in eachindex(out)
+        v = Float64(_rd_f32(bytes, c.pos))
+        isfinite(v) || _tds_error("chunk $(_tds_hex(c.id)) has a non-finite $what")
+        out[i] = v
+        c.pos += 4
+    end
+    return out
+end
+
+# readMesh (TDSLoader.js:384) and readFaceArray (TDSLoader.js:525).
+function _tds_mesh(bytes::Vector{UInt8}, c::_TDSChunk, name::String)
+    positions = Float64[]
+    uvs = Float64[]
+    face_vertices = Int[]                  # 0-based, three per face
+    group_names = String[]
+    group_faces = Vector{Int}[]            # 0-based face numbers per group
+    have_faces = false
+    matrix = nothing
+    while (sub = _tds_next(bytes, c)) !== nothing
+        if sub.id == _TDS_POINT_ARRAY
+            n = _tds_u16!(bytes, sub, "vertex count")
+            positions = _tds_read_floats!(Vector{Float64}(undef, 3n), bytes, sub, "vertex list")
+        elseif sub.id == _TDS_TEX_VERTS
+            n = _tds_u16!(bytes, sub, "texture vertex count")
+            uvs = _tds_read_floats!(Vector{Float64}(undef, 2n), bytes, sub, "texture vertex list")
+        elseif sub.id == _TDS_FACE_ARRAY
+            # A second face list would replace the index but add its groups
+            # and materials to those of the first in three.js.
+            have_faces && _tds_error("object $(repr(name)) has more than one face list")
+            have_faces = true
+            n = _tds_u16!(bytes, sub, "face count")
+            _tds_need(sub, 8n, "face list")
+            face_vertices = Vector{Int}(undef, 3n)
+            @inbounds for f in 1:n
+                p = sub.pos + 8 * (f - 1)
+                face_vertices[3f - 2] = _rd_le16(bytes, p)
+                face_vertices[3f - 1] = _rd_le16(bytes, p + 2)
+                face_vertices[3f] = _rd_le16(bytes, p + 4)
+                # the u16 at p + 6 holds edge visibility flags
+            end
+            sub.pos += 8n
+            while (g = _tds_next(bytes, sub)) !== nothing
+                g.id == _TDS_MSH_MAT_GROUP || continue
+                push!(group_names, _tds_string!(bytes, g, "material group name"))
+                k = _tds_u16!(bytes, g, "material group face count")
+                _tds_need(g, 2k, "material group face list")
+                faces = Vector{Int}(undef, k)
+                for i in 1:k
+                    faces[i] = _rd_le16(bytes, g.pos + 2 * (i - 1))
+                    faces[i] < n || _tds_error(
+                        "object $(repr(name)) has a material group with face $(faces[i]) of $n")
+                end
+                push!(group_faces, faces)
+            end
+        elseif sub.id == _TDS_MESH_MATRIX
+            m = _tds_mesh_matrix(_tds_read_floats!(Vector{Float64}(undef, 12), bytes, sub,
+                                                   "local coordinate matrix"))
+            # three.js inverts a singular matrix to zeros and collapses the mesh.
+            mat4_determinant(m) != 0.0 ||
+                _tds_error("object $(repr(name)) has a singular local coordinate matrix")
+            # geometry.applyMatrix4(inverse) on the vertices read so far.
+            inverse = mat4_inverse(m)
+            @inbounds for i in 1:(length(positions) ÷ 3)
+                p = mat4_transform_point(inverse, Vec3(positions[3i - 2], positions[3i - 1],
+                                                       positions[3i]))
+                positions[3i - 2] = p.x; positions[3i - 1] = p.y; positions[3i] = p.z
+            end
+            matrix = m
+        end
+    end
+    nv = length(positions) ÷ 3
+    for v in face_vertices
+        v < nv || _tds_error("object $(repr(name)) has a face on vertex $v of $nv")
+    end
+    isempty(uvs) || length(uvs) == 2nv ||
+        _tds_error("object $(repr(name)) has $(length(uvs) ÷ 2) texture vertices for $nv vertices")
+    nfaces = length(face_vertices) ÷ 3
+    # Material groups list their faces. three.js assumes each group holds the
+    # faces after the previous group's (TDSLoader.js:578); here the faces are
+    # reordered so that each group is contiguous, and faces in no group follow.
+    order = Int[]
+    if isempty(group_faces)
+        order = collect(0:(nfaces - 1))
+    else
+        listed = falses(nfaces)
+        for faces in group_faces, f in faces
+            push!(order, f)
+            listed[f + 1] = true
+        end
+        for f in 0:(nfaces - 1)
+            listed[f + 1] || push!(order, f)
+        end
+    end
+    indices = Vector{Int}(undef, 3 * length(order))
+    @inbounds for (k, f) in enumerate(order)
+        indices[3k - 2] = face_vertices[3f + 1] + 1
+        indices[3k - 1] = face_vertices[3f + 2] + 1
+        indices[3k] = face_vertices[3f + 3] + 1
+    end
+    normals = _mf_threejs_vertex_normals(positions, indices, nv)
+    geo = BufferGeometry(positions, normals, uvs, indices, nv, length(order))
+    start = 1
+    for (k, faces) in enumerate(group_faces)
+        add_group!(geo, start, length(faces), k - 1)
+        start += length(faces)
+    end
+    mesh = Mesh(geo, MeshPhongMaterial(); name=name)
+    if matrix !== nothing
+        position, quaternion, scale = mat4_decompose(matrix)
+        mesh.position = position
+        mesh.rotation = euler_from_quaternion(quaternion)
+        mesh.scale = scale
+    end
+    return _TDSMeshRecord(mesh, group_names)
+end
+
+function _tds_parse(bytes::Vector{UInt8}, base::String)
+    top = _tds_chunk_at(bytes, 1, length(bytes))
+    top.id in (_TDS_M3DMAGIC, _TDS_MLIBMAGIC, _TDS_CMAGIC) ||
+        _tds_error("not a 3DS file (first chunk $(_tds_hex(top.id)))")
+    group = Group(; name="")
+    materials = Dict{String,MeshPhongMaterial}()
+    records = _TDSMeshRecord[]
+    while (c = _tds_next(bytes, top)) !== nothing
+        c.id == _TDS_MDATA || continue
+        while (m = _tds_next(bytes, c)) !== nothing
+            if m.id == _TDS_MASTER_SCALE
+                s = _tds_f32!(bytes, m, "master scale")
+                group.scale = Vec3(s, s, s)
+            elseif m.id == _TDS_NAMED_OBJECT
+                name = _tds_string!(bytes, m, "object name")
+                while (o = _tds_next(bytes, m)) !== nothing
+                    o.id == _TDS_N_TRI_OBJECT && push!(records, _tds_mesh(bytes, o, name))
+                end
+            elseif m.id == _TDS_MAT_ENTRY
+                name, material = _tds_material(bytes, m, base)
+                materials[name] = material
+            end
+        end
+    end
+    # Group materials are looked up by name once every material is known
+    # (three.js looks them up while reading the faces and skips names not
+    # defined yet, which hands the later groups the wrong materials).
+    for r in records
+        if !isempty(r.group_names)
+            list = MeshPhongMaterial[]
+            for g in r.group_names
+                haskey(materials, g) ||
+                    _tds_error("object $(repr(r.mesh.name)) uses the undefined material $(repr(g))")
+                push!(list, materials[g])
+            end
+            r.mesh.material = length(list) == 1 ? list[1] : list
+        end
+        # A fresh tree: link directly rather than through `add!`.
+        push!(group.children, r.mesh)
+        r.mesh.parent = group
+    end
+    return (group=group, materials=materials)
+end
+
+"""
+    parse_3ds(bytes, path=""; resource_path=nothing) -> (group = Group, materials = Dict)
+
+Parse Autodesk 3D Studio (`.3ds`) data as three.js `TDSLoader.parse(data, path)`
+does. `group` (a [`Group`](@ref) named `""`, scaled by the file's master
+scale) holds a [`Mesh`](@ref) per triangle object, named after the object, in
+file order; `materials` maps the file's material names to their
+[`MeshPhongMaterial`](@ref)s (three.js `TDSLoader.materials`).
+
+A mesh's geometry has the object's vertices and texture coordinates, a 1-based
+face index and vertex normals computed as `computeVertexNormals` does. A local
+coordinate matrix (`MESH_MATRIX`) becomes the mesh's position, rotation and
+scale, and its inverse is applied to the vertices read before it, as in
+`TDSLoader`. Each material group becomes a draw group (counted in faces, see
+[`add_group!`](@ref)) for the next 0-based material slot; a mesh with one group
+gets that material, with several the vector of their materials, and with none
+a default `MeshPhongMaterial()`.
+
+Materials take their colour from the diffuse or ambient chunk (the later one,
+as in `TDSLoader`), the specular colour, shininess (100 times the
+percentage), transparency (`opacity = 1 - transparency`, `transparent` below
+1), two-sidedness (`side = :double`), wireframe and additive blending. Colours
+are stored as read, as `Color.setRGB` does. Colour, bump, opacity and specular
+maps load the named image from `resource_path`, or else `path`, with
+[`TextureLoader`](@ref), with the map's UV offset and scale and
+`colorspace = :linear` (three.js leaves them at `NoColorSpace`).
+
+Differences from three.js: a material group covers the faces it lists, which
+are reordered to be contiguous (three.js assumes that each group continues
+where the previous one ended, TDSLoader.js:578, and colours the wrong faces
+when the lists interleave); group materials are looked up among all materials
+of the file; a mesh without a face list has no triangles; `MAT_WIRE_SIZE` is
+not read (WebGL, like Diff3D, draws one-pixel wireframes). Truncated files,
+chunk sizes below 6 bytes or beyond their parent, reads past the end of a
+chunk, non-finite numbers, face and group indices out of range, a texture
+coordinate count that differs from the vertex count, more than one face list
+in an object, a singular local matrix, an undefined group material, a missing
+or undecodable image and data that is not 3DS raise `ArgumentError` (three.js
+logs most of these and returns what it read).
+"""
+function parse_3ds(bytes::AbstractVector{UInt8}, path::AbstractString="";
+                   resource_path::Union{Nothing,AbstractString}=nothing)
+    base = resource_path === nothing || isempty(resource_path) ? String(path) :
+           String(resource_path)
+    return _tds_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes), base)
+end
+
+"""
+    load_3ds(path; resource_path=nothing) -> (group = Group, materials = Dict)
+
+Read a `.3ds` file and parse it with [`parse_3ds`](@ref); texture maps are
+resolved against `resource_path`, or else the file's directory.
+"""
+load_3ds(path::AbstractString; resource_path::Union{Nothing,AbstractString}=nothing) =
+    parse_3ds(read(path), dirname(path); resource_path=resource_path)
+
+"""
+    TDSLoader(path; resource_path=nothing) -> (group = Group, materials = Dict)
+
+Alias for [`load_3ds`](@ref), matching three.js `TDSLoader` naming;
+`resource_path` is `TDSLoader.resourcePath`.
+"""
+TDSLoader(path::AbstractString; kwargs...) = load_3ds(path; kwargs...)
