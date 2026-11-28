@@ -706,3 +706,258 @@ end
     end
     @test seen == ["r", "a", "c", "late", "d", "f", "b", "e"]
 end
+
+# ---------------------------------------------------------------------------
+# utils/SkeletonUtils.js
+# ---------------------------------------------------------------------------
+
+function skel_bone(name, p, r=(0.0, 0.0, 0.0), s=(1.0, 1.0, 1.0))
+    bone = Bone(name=name)
+    bone.position = Vec3(Float64.(p)...); bone.rotation = Euler(Float64.(r)...); bone.scale = Vec3(Float64.(s)...)
+    return bone
+end
+
+# SkinnedMesh at (p, r, s) holding the bone tree `root`, bound like
+# three.js `mesh.bind( new Skeleton( bones ) )`.
+function skel_mesh(bones, root, name, p, r, s)
+    geometry = BoxGeometry()
+    n = geometry.n_vertices
+    mesh = SkinnedMesh(geometry, MeshBasicMaterial(), Skeleton(bones), fill((1, 1, 1, 1), n),
+                       fill((1.0, 0.0, 0.0, 0.0), n); name=name)
+    mesh.position = Vec3(Float64.(p)...); mesh.rotation = Euler(Float64.(r)...); mesh.scale = Vec3(Float64.(s)...)
+    add!(mesh, root)
+    bind_skeleton!(mesh, Skeleton(bones))
+    return mesh
+end
+
+function skel_source()
+    hip = skel_bone("sHip", (0, 1, 0)); spine = skel_bone("sSpine", (0, 0.5, 0), (0.05, 0, 0))
+    head = skel_bone("sHead", (0, 0.4, 0.05)); arm = skel_bone("sArm", (0.3, 0.3, 0), (0, 0, -0.4), (1, 1.1, 1))
+    add!(hip, spine); add!(spine, head); add!(spine, arm)
+    return skel_mesh([hip, spine, head, arm], hip, "src", (0.5, 0, -0.3), (0, 0.3, 0), (1, 1, 1))
+end
+
+function skel_target()
+    hips = skel_bone("tHips", (0, 0.9, 0.1)); chest = skel_bone("tChest", (0, 0.6, 0), (0.1, 0, 0))
+    neck = skel_bone("tNeck", (0, 0.3, 0)); arm = skel_bone("tArmL", (0.25, 0.35, 0), (0, 0, -0.6))
+    tail = skel_bone("tTail", (0, -0.2, -0.3), (0.4, 0, 0))
+    add!(hips, chest); add!(chest, neck); add!(chest, arm); add!(hips, tail)
+    return skel_mesh([hips, chest, neck, arm, tail], hips, "tgt", (-1, 0, 0), (0, -0.2, 0), (1.2, 1.2, 1.2))
+end
+
+function skel_pose_source!(source)
+    hip, spine, head, arm = source.skeleton.bones
+    hip.position = Vec3(0.1, 1.05, 0.2); hip.rotation = Euler(0.1, 0.4, -0.05)
+    spine.rotation = Euler(0.3, -0.2, 0.1); head.rotation = Euler(-0.2, 0.5, 0.0)
+    arm.rotation = Euler(0.2, 0.1, -1.1)
+    return source
+end
+
+skel_quaternion(b) = quat_from_euler(b.rotation.x, b.rotation.y, b.rotation.z; order=b.rotation.order)
+
+# Largest difference to three.js's [position, quaternion, scale] per bone; q
+# and -q are the same rotation (Diff3D stores bone rotations as Euler angles).
+function skel_state_error(mesh, expected)
+    worst = 0.0
+    for (bone, e) in zip(mesh.skeleton.bones, expected)
+        q = skel_quaternion(bone)
+        qv = [q.x, q.y, q.z, q.w]
+        worst = max(worst, maximum(abs.([bone.position.x, bone.position.y, bone.position.z] .- e[1:3])),
+                    min(maximum(abs.(qv .- e[4:7])), maximum(abs.(qv .+ e[4:7]))),
+                    maximum(abs.([bone.scale.x, bone.scale.y, bone.scale.z] .- e[8:10])))
+    end
+    return worst
+end
+
+const SKEL_NAMES = Dict("tHips" => "sHip", "tChest" => "sSpine", "tNeck" => "sHead", "tArmL" => "sArm")
+
+# Target bone states (position, quaternion, scale) after SkeletonUtils.retarget
+# (SkeletonUtils.js:39-212) with the options shown.
+const SKEL_RETARGET = Dict(
+    "basic" => [
+        [0.6546376902448285, 1.05, -0.13848472284101274, 0.041340270121566804, 0.34361004613136614, -0.02095538858709916, 0.9379680111565852, 1.0, 0.9999999999999999, 1.0],
+        [-2.220446049250313e-16, 0.6000000000000008, 1.6653345369377348e-16, 0.14357217502739192, -0.10602051106179569, 0.034270798550482096, 0.9833474432563557, 0.9999999999999999, 1.0, 0.9999999999999999],
+        [1.1102230246251565e-16, 0.2999999999999996, 1.3877787807814457e-17, -0.09672983749092602, 0.2461679699645254, -0.02469918254433168, 0.9640718953917106, 1.0, 1.0000000000000002, 1.0],
+        [0.25, 0.34999999999999876, -2.7755575615628914e-17, 0.05901110499554271, 0.09451204095932493, -0.5151722615082256, 0.8498133351350803, 1.0, 1.0, 1.0],
+        [0.0, -0.19999999999999984, -0.2999999999999999, 0.19866933079506122, 0.0, 1.770005747770547e-18, 0.9800665778412415, 0.9999999999999996, 0.9999999999999999, 0.9999999999999996]],
+    "nopreserve" => [
+        [1.8376205818730622, 0.7291666666666667, -0.7015988471422127, 0.03635302403792705, 0.5231061991074926, -0.028750719779830427, 0.8510063208994113, 0.8333333333333335, 0.8333333333333334, 0.8333333333333335],
+        [-2.220446049250313e-16, 0.6000000000000008, 1.6653345369377348e-16, 0.14357217502739192, -0.10602051106179582, 0.03427079855048212, 0.9833474432563557, 1.0, 1.0000000000000002, 1.0],
+        [1.1102230246251565e-16, 0.2999999999999996, 1.3877787807814457e-17, -0.09672983749092609, 0.2461679699645254, -0.024699182544331684, 0.9640718953917106, 1.0, 0.9999999999999999, 1.0000000000000002],
+        [0.25, 0.34999999999999876, -2.7755575615628914e-17, 0.059011104995542615, 0.09451204095932497, -0.5151722615082256, 0.8498133351350803, 0.9999999999999998, 1.0, 0.9999999999999999],
+        [0.0, -0.19999999999999984, -0.2999999999999999, 0.19866933079506122, 3.1441618158299645e-33, 8.850028738852732e-18, 0.9800665778412415, 1.0, 1.0, 0.9999999999999998]],
+    "hipopts" => [
+        [0.6037101521958628, 0.26, 0.24, 0.041340270121566804, 0.34361004613136614, -0.02095538858709916, 0.9379680111565852, 1.0, 0.9999999999999999, 1.0],
+        [0.27486853364456876, 1.2661531947113547, -0.32772072104375116, 0.14357217502739192, -0.10602051106179569, 0.034270798550482096, 0.9833474432563557, 0.9999999999999999, 1.0, 0.9999999999999999],
+        [0.0, 0.40000000000000036, 0.04999999999999982, -0.09672983749092602, 0.2461679699645254, -0.02469918254433168, 0.9640718953917106, 1.0, 1.0000000000000002, 1.0],
+        [0.29999999999999993, 0.30000000000000027, -2.220446049250313e-16, 0.05901110499554271, 0.09451204095932493, -0.5151722615082256, 0.8498133351350803, 1.0, 1.0, 1.0],
+        [-5.551115123125783e-17, -0.1999999999999999, -0.29999999999999993, 0.19866933079506122, 0.0, 1.770005747770547e-18, 0.9800665778412415, 0.9999999999999996, 0.9999999999999999, 0.9999999999999996]],
+    "offsets" => [
+        [0.6546376902448285, 1.05, -0.13848472284101274, 0.041340270121566804, 0.34361004613136614, -0.02095538858709916, 0.9379680111565852, 1.0, 0.9999999999999999, 1.0],
+        [-2.220446049250313e-16, 0.6000000000000008, 1.6653345369377348e-16, 0.28890961975637486, -0.0997086508721388, 0.049729481601460464, 0.950850353742972, 0.9999999999999999, 0.9999999999999999, 0.9999999999999999],
+        [1.1102230246251565e-16, 0.2999999999999996, 1.3877787807814457e-17, -0.23971276930210156, 0.23971276930210159, -0.06120871905481366, 0.9387912809451863, 1.0, 1.0000000000000004, 1.0000000000000002],
+        [0.25, 0.34999999999999876, -2.7755575615628914e-17, 0.0043758510674956255, 0.10231986781440244, -0.3497103622542365, 0.9312433404378734, 1.0000000000000004, 1.0000000000000002, 1.0000000000000004],
+        [0.0, -0.19999999999999984, -0.2999999999999999, 0.19866933079506122, 0.0, 1.770005747770547e-18, 0.9800665778412415, 0.9999999999999996, 0.9999999999999999, 0.9999999999999996]],
+    "getname" => [
+        [-1.0238403196954071, 1.0799999999999998, 0.11760798934094892, 0.0, -0.09983341664682815, 0.0, 0.9950041652780257, 1.2, 1.1999999999999997, 1.2],
+        [-2.220446049250313e-16, 0.6000000000000008, 1.6653345369377348e-16, 0.1797377545753641, 0.32804697119921467, -0.060422970596687005, 0.9254342704328059, 0.8333333333333335, 0.8333333333333335, 0.8333333333333335],
+        [1.1102230246251565e-16, 0.2999999999999996, 1.3877787807814457e-17, -1.387778780781446e-17, -1.387778780781446e-17, 6.93889390390723e-18, 1.0, 0.9999999999999999, 0.9999999999999999, 0.9999999999999998],
+        [0.25, 0.34999999999999876, -2.7755575615628914e-17, 0.05901110499554269, 0.09451204095932488, -0.5151722615082256, 0.8498133351350803, 1.0, 0.9999999999999998, 0.9999999999999999],
+        [0.0, -0.19999999999999984, -0.2999999999999999, 0.19866933079506127, 7.080022991082187e-18, 3.488398379338319e-18, 0.9800665778412415, 0.9999999999999998, 0.9999999999999999, 0.9999999999999994]],
+    "nonames" => [
+        [-1.0238403196954071, 1.0799999999999998, 0.11760798934094892, 0.0, -0.09983341664682815, 0.0, 0.9950041652780257, 1.2, 1.1999999999999997, 1.2],
+        [-2.220446049250313e-16, 0.6000000000000008, 1.6653345369377348e-16, 0.049979169270678324, -6.947576565500136e-18, 1.1288363058275327e-18, 0.9987502603949663, 1.0000000000000002, 1.0000000000000004, 1.0],
+        [1.1102230246251565e-16, 0.2999999999999996, 1.3877787807814457e-17, -6.938893903907228e-18, 6.938893903907227e-18, 8.673617379884035e-19, 1.0, 1.0000000000000002, 1.0, 1.0],
+        [0.25, 0.34999999999999876, -2.7755575615628914e-17, -2.1789894920453256e-17, 0.0, -0.2955202066613395, 0.9553364891256061, 0.9999999999999994, 0.9999999999999998, 0.9999999999999999],
+        [0.0, -0.19999999999999984, -0.2999999999999999, 0.19866933079506127, 7.080022991082187e-18, 3.488398379338319e-18, 0.9800665778412415, 0.9999999999999998, 0.9999999999999999, 0.9999999999999994]],
+    "skeleton" => [
+        [1.3284520261943518, 0.8750000000000001, -0.3870416758560917, 0.03904169292486563, 0.43553397839127606, -0.024977839340522064, 0.8989783130988794, 0.8333333333333334, 0.8333333333333334, 0.8333333333333335],
+        [0.0, 0.6, 0.0, 0.14357217502739192, -0.10602051106179568, 0.0342707985504821, 0.9833474432563557, 1.0, 1.0, 1.0],
+        [0.0, 0.3, 0.0, -0.09672983749092602, 0.2461679699645253, -0.024699182544331667, 0.9640718953917106, 1.0000000000000002, 1.0000000000000002, 1.0],
+        [0.25, 0.35, 0.0, 0.05901110499554275, 0.09451204095932489, -0.5151722615082256, 0.8498133351350803, 1.0, 1.0000000000000002, 1.0],
+        [0.0, -0.2, -0.3, 0.19866933079506127, 2.832009196432874e-17, -5.3100172433116404e-18, 0.9800665778412415, 1.0, 0.9999999999999999, 1.0]],
+)
+
+@testset "retarget! poses the target bones as three.js SkeletonUtils.retarget does" begin
+    rotation(x, y, z) = mat4_rotation_from_quaternion(quat_from_euler(x, y, z))
+    cases = (
+        "basic" => (; names=SKEL_NAMES, hip="sHip"),
+        "nopreserve" => (; names=SKEL_NAMES, hip="sHip", preserve_bone_matrix=false),
+        # useTargetMatrix gives the "basic" result when the target matrix is held at identity.
+        "basic" => (; names=SKEL_NAMES, hip="sHip", use_target_matrix=true),
+        "hipopts" => (; names=SKEL_NAMES, hip="sHip", scale=0.8, hip_influence=Vec3(1.0, 0.5, 0.0),
+                      hip_position=Vec3(0.1, -0.2, 0.3), preserve_bone_positions=false),
+        "offsets" => (; names=SKEL_NAMES, hip="sHip",
+                      local_offsets=Dict("tChest" => rotation(0.3, 0.0, 0.0), "tArmL" => rotation(0.0, 0.2, 0.4))),
+        "getname" => (; get_bone_name=b -> get(Dict("tChest" => "sSpine", "tArmL" => "sArm"), b.name, nothing),
+                      hip="sHip"),
+        # Without names nothing is matched (getBoneName returns undefined,
+        # SkeletonUtils.js:25), so the target is left in its bind pose.
+        "nonames" => (; hip="sHip"),
+    )
+    for (key, options) in cases
+        source = skel_pose_source!(skel_source())
+        target = skel_target()
+        @test Diff3D.retarget!(target, source; options...) === target
+        # three.js matches up to rounding (measured 1.1e-15).
+        @test skel_state_error(target, SKEL_RETARGET[key]) < 1e-13
+    end
+    # A Skeleton target uses the source world matrices (SkeletonUtils.js:66-69).
+    source = skel_pose_source!(skel_source())
+    target = skel_target()
+    Diff3D.retarget!(target.skeleton, source; names=SKEL_NAMES, hip="sHip")
+    @test skel_state_error(target, SKEL_RETARGET["skeleton"]) < 1e-13
+
+    source = skel_pose_source!(skel_source())
+    source.skeleton.bones[2].scale = Vec3(1.0, 0.0, 1.0)  # NaN rotation in three.js
+    @test_throws ArgumentError Diff3D.retarget!(skel_target(), source; names=SKEL_NAMES, hip="sHip")
+    @test_throws ArgumentError Diff3D.retarget!(Group(), source; names=SKEL_NAMES)
+end
+
+# The source clip of the three.js oracle: KeyframeTrack values are stored in
+# Float32Array, so the inputs are rounded to Float32 the same way.
+function skel_source_clip(source)
+    hip, spine, _, arm = source.skeleton.bones
+    f32(x) = Float64(Float32(x))
+    q(x, y, z) = (p = quat_from_euler(Float64(x), Float64(y), Float64(z));
+                  Quaternion(f32(p.x), f32(p.y), f32(p.z), f32(p.w)))
+    t11 = [f32(i / 10) for i in 0:10]
+    tracks = AbstractKeyframeTrack[
+        KeyframeTrack(hip, :position, [0.0, 0.5, 1.0],
+                      [Vec3(0.0, 1.0, 0.0), Vec3(f32(0.1), f32(1.05), f32(0.2)), Vec3(0.0, 1.0, f32(0.4))]),
+        QuaternionKeyframeTrack(hip, :quaternion, [0.0, 0.5, 1.0], [q(0, 0, 0), q(0, 0.4, 0.1), q(0, 0.8, 0)]),
+        QuaternionKeyframeTrack(spine, :quaternion, t11,
+                                [q(0.3 * sin(2π * (i / 10)), 0, 0.1 * (i / 10)) for i in 0:10]),
+        QuaternionKeyframeTrack(arm, :quaternion, [0.0, 1.0], [q(0, 0, -0.4), q(0.5, 0, -1.2)]),
+    ]
+    return AnimationClip("walk", tracks)
+end
+
+skel_track_values(t) = t.property === :position ? [[v.x, v.y, v.z] for v in t.values] :
+                       [[v.x, v.y, v.z, v.w] for v in t.values]
+skel_close(a, b, tol) = maximum(abs.(a .- b)) <= tol ||
+                        (length(a) == 4 && maximum(abs.(a .+ b)) <= tol)
+
+@testset "retarget_clip bakes the clip three.js SkeletonUtils.retargetClip bakes" begin
+    # (first, middle, last) keyframe values of each track; three.js stores
+    # them in Float32Array (SkeletonUtils.js:295-323), so they agree to
+    # Float32 rounding (measured 5.6e-8).
+    expected = Dict(
+        "basic" => (11, 1.0, [
+            ("tHips", :position, [0.5, 1.0, -0.30000001192092896], [0.6546376943588257, 1.0499999523162842, -0.13848471641540527], [0.618208110332489, 1.0, 0.08213455975055695]),
+            ("tHips", :quaternion, [0.0, 0.14943812787532806, 0.0, 0.9887710809707642], [0.017137747257947922, 0.3424692749977112, 0.04694906622171402, 0.9381987452507019], [3.4519296310264735e-09, 0.5226871967315674, 9.456603500268557e-09, 0.8525245785713196]),
+            ("tChest", :quaternion, [0.0, 0.0, 0.0, 1.0], [-3.9381796435034033e-11, -2.4023866229683222e-11, 0.024997396394610405, 0.9996874928474426], [-8.838815546141632e-08, 3.926696745537583e-09, 0.04997916519641876, 0.9987502694129944]),
+            ("tNeck", :quaternion, [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+            ("tArmL", :quaternion, [0.0, 0.0, -0.19866932928562164, 0.9800665974617004], [0.10495728999376297, 0.07180514186620712, -0.38333067297935486, 0.9148145318031311], [0.20419126749038696, 0.13969476521015167, -0.5470890402793884, 0.7996779680252075])]),
+        "fps" => (7, 1.0, [
+            ("tHips", :position, [0.0, 0.0, 0.0], [0.15463769435882568, 0.04999995231628418, 0.1615152806043625], [0.11820809543132782, 9.999990169262674e-09, 0.3821345567703247])]),
+        "trim" => (11, 0.5263158082962036, [
+            ("tHips", :position, [0.5773188471794128, 1.024999976158142, -0.21924236416816711], [0.6536790132522583, 1.0486841201782227, -0.13267895579338074], [0.634505569934845, 1.0223684310913086, -0.01656356081366539]),
+            ("tChest", :quaternion, [0.1421639770269394, -0.0017771422863006592, 0.012372695840895176, 0.9897642135620117], [-0.011595589108765125, 0.00034797206171788275, 0.025651678442955017, 0.9996036291122437], [-0.14206799864768982, 0.005517251789569855, 0.03841182962059975, 0.98909592628479]),
+            ("tArmL", :quaternion, [0.05284005030989647, 0.03614982217550278, -0.29300403594970703, 0.9539653062820435], [0.10766670107841492, 0.07365874946117401, -0.38794994354248047, 0.9124018549919128], [0.16086162626743317, 0.11005135625600815, -0.477016419172287, 0.8570108413696289])]),
+    )
+    options = Dict("basic" => (; names=SKEL_NAMES, hip="sHip"),
+                   "fps" => (; names=SKEL_NAMES, hip="sHip", fps=7, use_first_frame_position=true),
+                   "trim" => (; names=SKEL_NAMES, hip="sHip", fps=20, trim=(0.25, 0.8)))
+    second_times = Dict("basic" => 0.10000000149011612, "fps" => 0.1666666716337204, "trim" => 0.05263157933950424)
+    for key in ("basic", "fps", "trim")
+        source = skel_source()
+        target = skel_target()
+        rest = [(b.position, b.rotation, b.scale) for b in source.skeleton.bones]
+        frames, duration, tracks = expected[key]
+        clip = Diff3D.retarget_clip(target, source, skel_source_clip(source); options[key]...)
+        @test clip.name == "walk"
+        @test isapprox(clip.duration, duration; atol=1e-7)
+        # Hip position track, then one quaternion track per matched bone, in bone order.
+        @test [(t.target.name, t.property) for t in clip.tracks] ==
+              [("tHips", :position), ("tHips", :quaternion), ("tChest", :quaternion),
+               ("tNeck", :quaternion), ("tArmL", :quaternion)]
+        @test all(t -> t.target in target.skeleton.bones && length(t.times) == frames, clip.tracks)
+        @test isapprox(clip.tracks[1].times[2], second_times[key]; atol=1e-8)
+        for (name, property, first, middle, last) in tracks
+            track = only(filter(t -> t.target.name == name && t.property === property, clip.tracks))
+            values = skel_track_values(track)
+            @test skel_close(values[1], first, 2e-7)
+            @test skel_close(values[frames ÷ 2 + 1], middle, 2e-7)
+            @test skel_close(values[end], last, 2e-7)
+        end
+        # uncacheAction gives the source bones their original transforms back.
+        @test [(b.position, b.rotation, b.scale) for b in source.skeleton.bones] == rest
+    end
+    source = skel_source()
+    @test_throws ArgumentError Diff3D.retarget_clip(skel_target(), source, skel_source_clip(source);
+                                                    names=SKEL_NAMES, fps=0.5)  # one frame: NaN times
+    @test_throws ArgumentError Diff3D.retarget_clip(skel_target(), source, skel_source_clip(source);
+                                                    names=SKEL_NAMES, fps=-1)
+end
+
+@testset "clone_skinned rebinds cloned skinned meshes to the cloned bones" begin
+    root = Group()
+    target = skel_target()
+    add!(root, target)
+    copied = Diff3D.clone_skinned(root)
+    mesh = copied.children[1]
+    # SkeletonUtils.js:392-429: a new skeleton of the cloned bones with the
+    # same bind inverses and bind matrix.
+    @test mesh isa SkinnedMesh && mesh.skeleton !== target.skeleton
+    @test [b.name for b in mesh.skeleton.bones] == ["tHips", "tChest", "tNeck", "tArmL", "tTail"]
+    @test all(i -> mesh.skeleton.bones[i] !== target.skeleton.bones[i], 1:5)
+    @test mesh.skeleton.bones[1] === mesh.children[1]
+    @test mesh.skeleton.bind_inverses == target.skeleton.bind_inverses
+    @test isapprox(collect(mesh.bind_matrix.e),
+                   [1.1760798934094898, 0, 0.23840319695407344, 0, 0, 1.2, 0, 0,
+                    -0.23840319695407344, 0, 1.1760798934094898, 0, -1, 0, 0, 1]; atol=1e-15)
+    # The copy is posed by its own bones.
+    mesh.skeleton.bones[2].rotation = Euler(0.5, 0.0, 0.0)
+    identity = collect(Mat4().e)
+    @test isapprox(collect(skeleton_matrices(target.skeleton)[2].e), identity; atol=1e-12)
+    @test !isapprox(collect(skeleton_matrices(mesh.skeleton)[2].e), identity; atol=1e-3)
+    # Bones outside the cloned subtree cannot be rebound (three.js would
+    # leave undefined entries in skeleton.bones).
+    detached = skel_target()
+    hips = detached.skeleton.bones[1]
+    remove!(detached, hips)
+    holder = Group()
+    add!(holder, hips)
+    @test_throws ArgumentError Diff3D.clone_skinned(detached)
+end

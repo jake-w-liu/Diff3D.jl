@@ -1547,10 +1547,381 @@ first, zero for a tie and a positive number otherwise (as for JavaScript's
 colors are permuted to that order.
 """
 function sort_instanced_mesh!(instanced::InstancedMesh, compare)
+    _validate_instanced_mesh(instanced, "sort_instanced_mesh!")
     count = instanced_count(instanced)
     tokens = collect(1:count)
     sort!(tokens; lt=(a, b) -> compare(a, b) < 0, alg=MergeSort)
     instanced.instance_matrices = instanced.instance_matrices[tokens]
-    instanced.instance_colors = instanced.instance_colors[tokens]
+    # An instanced mesh without colors (three.js instanceColor null) keeps none.
+    isempty(instanced.instance_colors) ||
+        (instanced.instance_colors = instanced.instance_colors[tokens])
     return instanced
+end
+
+# ========================== utils/SkeletonUtils.js ==========================
+
+# Skeleton.pose (src/objects/Skeleton.js:150-185): every bone's world matrix
+# becomes the inverse of its bind inverse, then each local transform is
+# re-derived against its parent bone (or taken as the world matrix).
+function _skeleton_pose!(skeleton::Skeleton)
+    _validate_skeleton(skeleton, "retarget!", "bind_inverses")
+    bones = skeleton.bones
+    worlds = IdDict{AbstractObject3D,Mat4{Float64}}()
+    for (bone, inverse) in zip(bones, skeleton.bind_inverses)
+        worlds[bone] = mat4_inverse(inverse)
+    end
+    for bone in bones
+        parent = get_parent(bone)
+        local_matrix = if parent isa Bone
+            parent_world = get(() -> compute_world_matrix(parent), worlds, parent)
+            mat4_inverse(parent_world) * worlds[bone]
+        else
+            worlds[bone]
+        end
+        _set_bone_from_matrix!(bone, local_matrix)
+    end
+    return skeleton
+end
+
+# Matrix4.decompose into the bone's position, rotation and scale; returns the
+# decomposed quaternion, which three.js keeps as bone.quaternion.
+function _set_bone_from_matrix!(bone::Bone, matrix::Mat4)
+    position, quaternion, scale = mat4_decompose(matrix)
+    bone.position = position
+    bone.rotation = _transform_quaternion_to_euler(quaternion, bone.rotation.order)
+    bone.scale = scale
+    return quaternion
+end
+
+# A node's matrixWorld while three.js's retarget holds `frame`'s world matrix
+# at the identity (preserveBoneMatrix): the product of the local matrices
+# below `frame` when the node descends from it, else its world matrix.
+function _retarget_world(node::AbstractObject3D, frame)
+    frame === nothing && return compute_world_matrix(node)
+    ancestor = node
+    while ancestor !== nothing && ancestor !== frame
+        ancestor = get_parent(ancestor)
+    end
+    ancestor === nothing && return compute_world_matrix(node)
+    return _frame_world(node, frame)
+end
+
+_frame_world(node::AbstractObject3D, frame::AbstractObject3D) =
+    node === frame ? Mat4() : _frame_world(get_parent(node), frame) * compute_local_matrix(node)
+
+_skeleton_bones(skeleton::Skeleton) = skeleton.bones
+function _skeleton_bones(object::AbstractObject3D)
+    skeleton = hasproperty(object, :skeleton) ? getproperty(object, :skeleton) : nothing
+    skeleton isa Skeleton ||
+        throw(ArgumentError("SkeletonUtils needs a Skeleton or an object with a skeleton, got $(typeof(object))"))
+    return skeleton.bones
+end
+
+# getBoneName (SkeletonUtils.js:17-27): the mapped source name, or nothing.
+function _retarget_bone_name(bone::Bone, names, get_bone_name)
+    name = get_bone_name === nothing ? get(names, bone.name, nothing) : get_bone_name(bone)
+    name === nothing && return nothing
+    name isa AbstractString ||
+        throw(ArgumentError("retarget bone names must be strings, got $(typeof(name))"))
+    return String(name)
+end
+
+# `getBoneName( bone, options ) || bone.name`: JavaScript's || also replaces "".
+_retarget_name_or_own(name, bone::Bone) = name === nothing || isempty(name) ? bone.name : name
+
+function _bone_by_name(name, bones)
+    name === nothing && return nothing
+    for bone in bones
+        bone.name == name && return bone
+    end
+    return nothing
+end
+
+@inline _mat4_set_translation(m::Mat4{Float64}, x, y, z) =
+    Mat4(ntuple(i -> i == 13 ? Float64(x) : i == 14 ? Float64(y) : i == 15 ? Float64(z) : m.e[i], 16))
+
+# The body of retarget (SkeletonUtils.js:39-212); returns the quaternion
+# each target bone was decomposed into.
+function _retarget!(target, source, names, get_bone_name, preserve_bone_matrix::Bool,
+                    preserve_bone_positions::Bool, use_target_matrix::Bool, hip::String,
+                    hip_influence::Vec3, scale::Float64, local_offsets, hip_position)
+    source_bones = _skeleton_bones(source)
+    bones = _skeleton_bones(target)
+    target_object = target isa AbstractObject3D
+    if target_object
+        _skeleton_pose!(target.skeleton)
+    else
+        use_target_matrix = true
+        preserve_bone_matrix = false
+    end
+    positions = preserve_bone_positions ? [bone.position for bone in bones] : Vec3{Float64}[]
+    frame = preserve_bone_matrix ? target : nothing
+    # target.matrixWorld: the identity while preserved, else its world matrix.
+    target_world_inverse = !target_object || preserve_bone_matrix ? Mat4() :
+                           mat4_inverse(compute_world_matrix(target))
+    quaternions = Vector{Quaternion{Float64}}(undef, length(bones))
+    for (i, bone) in enumerate(bones)
+        name = _retarget_bone_name(bone, names, get_bone_name)
+        bone_to = _bone_by_name(name, source_bones)
+        global_matrix = _retarget_world(bone, frame)
+        if bone_to !== nothing
+            source_world = compute_world_matrix(bone_to)
+            relative = use_target_matrix ? source_world : target_world_inverse * source_world
+            e = relative.e
+            sx = sqrt(e[1] * e[1] + e[2] * e[2] + e[3] * e[3])
+            sy = sqrt(e[5] * e[5] + e[6] * e[6] + e[7] * e[7])
+            sz = sqrt(e[9] * e[9] + e[10] * e[10] + e[11] * e[11])
+            (sx > 0 && sy > 0 && sz > 0) ||
+                throw(ArgumentError("retarget!: source bone $(repr(bone_to.name)) has a zero scale"))
+            ix, iy, iz = 1 / sx, 1 / sy, 1 / sz
+            relative = Mat4((e[1] * ix, e[2] * ix, e[3] * ix, e[4] * ix,
+                             e[5] * iy, e[6] * iy, e[7] * iy, e[8] * iy,
+                             e[9] * iz, e[10] * iz, e[11] * iz, e[12] * iz,
+                             e[13], e[14], e[15], e[16]))
+            global_matrix = mat4_rotation_from_quaternion(quat_from_rotation_matrix(relative))
+            if target_object && local_offsets !== nothing
+                offset = get(local_offsets, bone.name, nothing)
+                offset === nothing || (global_matrix = global_matrix * offset)
+            end
+            global_matrix = _mat4_set_translation(global_matrix, relative.e[13], relative.e[14],
+                                                  relative.e[15])
+        end
+        if name !== nothing && name == hip
+            g = global_matrix.e
+            x = g[13] * (scale * hip_influence.x)
+            y = g[14] * (scale * hip_influence.y)
+            z = g[15] * (scale * hip_influence.z)
+            if hip_position !== nothing
+                x += hip_position.x * scale
+                y += hip_position.y * scale
+                z += hip_position.z * scale
+            end
+            global_matrix = _mat4_set_translation(global_matrix, x, y, z)
+        end
+        parent = get_parent(bone)
+        local_matrix = parent === nothing ? global_matrix :
+                       mat4_inverse(_retarget_world(parent, frame)) * global_matrix
+        quaternions[i] = _set_bone_from_matrix!(bone, local_matrix)
+    end
+    if preserve_bone_positions
+        for (i, bone) in enumerate(bones)
+            _retarget_name_or_own(_retarget_bone_name(bone, names, get_bone_name), bone) == hip ||
+                (bone.position = positions[i])
+        end
+    end
+    return quaternions
+end
+
+function _retarget_options(names, hip, hip_influence, scale, local_offsets, hip_position)
+    names isa AbstractDict ||
+        throw(ArgumentError("retarget names must map target bone names to source bone names"))
+    s = Float64(scale)
+    isfinite(s) || throw(ArgumentError("retarget scale must be finite"))
+    influence = Vec3{Float64}(hip_influence.x, hip_influence.y, hip_influence.z)
+    all(isfinite, (influence.x, influence.y, influence.z)) ||
+        throw(ArgumentError("retarget hip_influence must be finite"))
+    if hip_position !== nothing
+        all(isfinite, (hip_position.x, hip_position.y, hip_position.z)) ||
+            throw(ArgumentError("retarget hip_position must be finite"))
+    end
+    return String(hip), influence, s
+end
+
+"""
+    retarget!(target, source; names=Dict{String,String}(), get_bone_name=nothing,
+              preserve_bone_matrix=true, preserve_bone_positions=true,
+              use_target_matrix=false, hip="hip", hip_influence=Vec3(1, 1, 1),
+              scale=1, local_offsets=nothing, hip_position=nothing) -> target
+
+Pose the bones of `target` like the bones of `source` (three.js
+`SkeletonUtils.retarget`). `target` and `source` are a `Skeleton` or an
+object with one (a `SkinnedMesh`). A target object is first reset to its
+bind pose (three.js `Skeleton.pose`); then every target bone whose mapped
+name matches a source bone takes that bone's world rotation (and, before the
+positions are restored, its world position) and its local transform is
+re-derived against its parent. `names` maps a target bone's name to the
+source bone's name, or `get_bone_name(bone)` returns it (`nothing` for no
+match). As in three.js, a bone that is not mapped is not matched even if a
+source bone has its name. The hip bone's position is scaled by
+`scale .* hip_influence` and offset by `hip_position * scale`; with
+`preserve_bone_positions` every other bone gets its bind-pose position back.
+`local_offsets` maps target bone names to matrices multiplied onto the
+retargeted rotation. With `preserve_bone_matrix` the bones' world matrices
+are measured with the target object's own world transform taken as the
+identity, as three.js does; a `Skeleton` target always uses the source
+world matrices directly. World matrices are always up to date in Diff3D,
+where three.js reads the caches left by the last `updateMatrixWorld`.
+A source bone with a zero scale raises `ArgumentError` (three.js produces
+NaN).
+"""
+function retarget!(target::Union{Skeleton,AbstractObject3D}, source::Union{Skeleton,AbstractObject3D};
+                   names::AbstractDict=Dict{String,String}(), get_bone_name=nothing,
+                   preserve_bone_matrix::Bool=true, preserve_bone_positions::Bool=true,
+                   use_target_matrix::Bool=false, hip::AbstractString="hip",
+                   hip_influence::Vec3=Vec3(1.0, 1.0, 1.0), scale::Real=1.0,
+                   local_offsets::Union{Nothing,AbstractDict}=nothing,
+                   hip_position::Union{Nothing,Vec3}=nothing)
+    hip_name, influence, s = _retarget_options(names, hip, hip_influence, scale,
+                                               local_offsets, hip_position)
+    _retarget!(target, source, names, get_bone_name, preserve_bone_matrix,
+               preserve_bone_positions, use_target_matrix, hip_name, influence, s,
+               local_offsets, hip_position)
+    return target
+end
+
+"""
+    retarget_clip(target, source, clip; fps=nothing, trim=nothing,
+                  use_first_frame_position=false, kwargs...) -> AnimationClip
+
+Bake `clip`, which animates the bones of `source` (a `Skeleton` or an object
+with one), into a clip for the bones of `target`, an object with a skeleton
+(three.js `SkeletonUtils.retargetClip`). The clip is played from its start (or
+from `trim[1]` seconds) with three.js's default action settings and sampled
+at `fps` frames per second (default: the most keyframes of any track divided
+by the clip duration); at each frame [`retarget!`](@ref) runs with the
+remaining keywords and the target bones' quaternions are recorded, plus the
+position of the bone mapped to `hip` (relative to its first-frame position
+with `use_first_frame_position`). The new clip has the name of `clip`, a
+`QuaternionKeyframeTrack` on `:quaternion` for every target bone that has a
+source bone with the same mapped name (or its own name), a `KeyframeTrack`
+on `:position` before it for the hip bone, keyframe times `frame * delta`,
+and the duration of its last keyframe. The source bones get their original
+transforms back afterwards and the target is left in the last frame's pose,
+as in three.js. three.js stores the times and values in `Float32Array`s;
+Diff3D keeps them in `Float64`. A clip that would sample a single frame has
+`NaN` times in three.js and raises `ArgumentError`, as does a non-finite or
+non-positive `fps`.
+"""
+function retarget_clip(target::AbstractObject3D, source::Union{Skeleton,AbstractObject3D},
+                       clip::AnimationClip; fps::Union{Nothing,Real}=nothing,
+                       trim=nothing, use_first_frame_position::Bool=false,
+                       names::AbstractDict=Dict{String,String}(), get_bone_name=nothing,
+                       preserve_bone_matrix::Bool=true, preserve_bone_positions::Bool=true,
+                       use_target_matrix::Bool=false, hip::AbstractString="hip",
+                       hip_influence::Vec3=Vec3(1.0, 1.0, 1.0), scale::Real=1.0,
+                       local_offsets::Union{Nothing,AbstractDict}=nothing,
+                       hip_position::Union{Nothing,Vec3}=nothing)
+    hip_name, influence, s = _retarget_options(names, hip, hip_influence, scale,
+                                               local_offsets, hip_position)
+    bones = _skeleton_bones(target)
+    source_bones = _skeleton_bones(source)
+    rate = if fps === nothing
+        frames = 0
+        for track in clip.tracks
+            frames = max(frames, length(track.times))
+        end
+        frames / clip.duration
+    else
+        Float64(fps)
+    end
+    (isfinite(rate) && rate > 0) ||
+        throw(ArgumentError("retarget_clip needs a finite positive fps, got $rate"))
+    # SkeletonUtils.js:240-268.
+    num_frames = _js_round(clip.duration * (rate / 1000) * 1000)
+    num_frames == 1 &&
+        throw(ArgumentError("retarget_clip would sample a single frame (three.js gives NaN times)"))
+    # The same bound as geometry buffers keeps the per-bone keyframe arrays finite.
+    num_frames <= _GEOMETRY_MAX_BUFFER_ELEMENTS ||
+        throw(ArgumentError("retarget_clip would sample $num_frames frames"))
+    delta = clip.duration / (num_frames - 1)
+    start_time = 0.0
+    last_frame = num_frames
+    if trim !== nothing
+        length(trim) == 2 || throw(ArgumentError("retarget_clip trim must hold a start and an end time"))
+        t0, t1 = Float64(trim[1]), Float64(trim[2])
+        (isfinite(t0) && isfinite(t1)) || throw(ArgumentError("retarget_clip trim times must be finite"))
+        start_frame = _js_round(t0 * rate)
+        last_frame = min(_js_round(t1 * rate), num_frames) - start_frame
+        start_time = t0
+    end
+    frames = max(0, Int(last_frame))
+    mixer = AnimationMixer(clip; loop=:repeat, repetitions=-1, clamp_when_finished=false,
+                           time_scale=1.0)
+    matched = [_bone_by_name(_retarget_name_or_own(_retarget_bone_name(bone, names, get_bone_name), bone),
+                             source_bones) !== nothing for bone in bones]
+    is_hip = [matched[j] &&
+              _retarget_name_or_own(_retarget_bone_name(bones[j], names, get_bone_name), bones[j]) == hip_name
+              for j in eachindex(bones)]
+    times = Vector{Float64}(undef, frames)
+    rotations = [matched[j] ? Vector{Quaternion{Float64}}(undef, frames) : Quaternion{Float64}[]
+                 for j in eachindex(bones)]
+    positions = [is_hip[j] ? Vector{Vec3{Float64}}(undef, frames) : Vec3{Float64}[]
+                 for j in eachindex(bones)]
+    offsets = Vector{Vec3{Float64}}(undef, length(bones))
+    try
+        mixer_update!(mixer, start_time)
+        for frame in 0:(frames - 1)
+            times[frame + 1] = frame * delta
+            quaternions = _retarget!(target, source, names, get_bone_name, preserve_bone_matrix,
+                                     preserve_bone_positions, use_target_matrix, hip_name,
+                                     influence, s, local_offsets, hip_position)
+            for (j, bone) in enumerate(bones)
+                matched[j] || continue
+                if is_hip[j]
+                    if use_first_frame_position
+                        frame == 0 && (offsets[j] = bone.position)
+                        bone.position = bone.position - offsets[j]
+                    end
+                    positions[j][frame + 1] = bone.position
+                end
+                rotations[j][frame + 1] = quaternions[j]
+            end
+            # SkeletonUtils.js:336-346: stay below the clip duration at the end.
+            mixer_update!(mixer, frame == frames - 2 ? delta - 0.0000001 : delta)
+        end
+    finally
+        mixer_stop!(mixer)
+    end
+    tracks = AbstractKeyframeTrack[]
+    if frames > 0
+        for (j, bone) in enumerate(bones)
+            matched[j] || continue
+            is_hip[j] && push!(tracks, KeyframeTrack(bone, :position, copy(times), positions[j];
+                                                     interpolation=:linear))
+            push!(tracks, QuaternionKeyframeTrack(bone, :quaternion, copy(times), rotations[j];
+                                                  interpolation=:slerp))
+        end
+    end
+    return AnimationClip(clip.name, tracks)
+end
+
+"""
+    clone_skinned(object) -> AbstractObject3D
+
+Clone `object` and its subtree like [`clone`](@ref), then give every cloned
+`SkinnedMesh` its own skeleton made of the cloned bones, bound with the
+original bind matrix and bind inverses (three.js `SkeletonUtils.clone`), so
+the copy is posed by its own bones. Geometries and materials are shared. The
+bones of each skinned mesh must lie in the cloned subtree; otherwise
+`ArgumentError` (three.js leaves `undefined` bones).
+"""
+function clone_skinned(source::AbstractObject3D)
+    copied = clone(source)
+    lookup = IdDict{AbstractObject3D,AbstractObject3D}()
+    meshes = Tuple{SkinnedMesh,SkinnedMesh}[]
+    _parallel_traverse!(lookup, meshes, source, copied)
+    for (original, mesh) in meshes
+        bones = Bone[]
+        for bone in original.skeleton.bones
+            cloned = get(lookup, bone, nothing)
+            cloned isa Bone ||
+                throw(ArgumentError("clone_skinned: bone $(repr(bone.name)) of $(repr(original.name)) is not in the cloned subtree"))
+            push!(bones, cloned)
+        end
+        skeleton = Skeleton(bones, copy(original.skeleton.bind_inverses))
+        bind_skeleton!(mesh, skeleton, original.bind_matrix)
+    end
+    return copied
+end
+
+function _parallel_traverse!(lookup, meshes, a::AbstractObject3D, b::AbstractObject3D)
+    lookup[a] = b
+    a isa SkinnedMesh && push!(meshes, (a, b::SkinnedMesh))
+    ca, cb = get_children(a), get_children(b)
+    length(ca) == length(cb) ||
+        throw(ArgumentError("clone_skinned: the clone of $(repr(a.name)) has a different number of children"))
+    for i in eachindex(ca)
+        _parallel_traverse!(lookup, meshes, ca[i], cb[i])
+    end
+    return lookup
 end
