@@ -10037,8 +10037,8 @@ from the clip; start it with [`action_play!`](@ref). Throws `ArgumentError`
 when a track's property cannot be read or written by the mixer.
 
 Given a `name`, the clip is the first clip of that name in the root's
-`animations` (a vector of clips, or an object with an `animations` vector of
-clips such as a `GLTFAsset`), as three.js `AnimationClip.findByName` looks it
+`animations` (a vector holding clips, or an object with an `animations`
+vector such as a `GLTFAsset`), as three.js `AnimationClip.findByName` looks it
 up; without a matching clip the result is `nothing`, as three.js returns
 `null`. `blend_mode=nothing` takes the found clip's blend mode. A name with
 neither `root` nor a mixer root throws `ArgumentError`.
@@ -10081,10 +10081,19 @@ function _mixer_find_clip(mixer::AnimationActionMixer, name::AbstractString, roo
     r === nothing && throw(ArgumentError(
         "looking up the clip $(repr(name)) by name needs a root: the mixer has none " *
         "and no root was given"))
-    r isa AbstractVector{<:AnimationClip} && return clip_find_by_name(r, name)
+    r isa AbstractVector && return _mixer_find_clip_in(r, name)
     if hasproperty(r, :animations)
         clips = getproperty(r, :animations)
-        clips isa AbstractVector{<:AnimationClip} && return clip_find_by_name(clips, name)
+        clips isa AbstractVector && return _mixer_find_clip_in(clips, name)
+    end
+    return nothing
+end
+
+# findByName over any array, as three.js does for `Array.isArray`; entries
+# that are not clips never match.
+function _mixer_find_clip_in(clips::AbstractVector, name::AbstractString)
+    for c in clips
+        c isa AnimationClip && c.name == name && return c
     end
     return nothing
 end

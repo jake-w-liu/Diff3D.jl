@@ -326,6 +326,11 @@ end
         action_stop!(a)
         @test A.position == Vec3(0.0, 0.0, 0.0) && st(mixer) == (1, 0, 1, 0)
     end
+    # AnimationClip.findByName takes any array (Array.isArray,
+    # AnimationClip.js findByName); non-clip entries never match.
+    @test mixer_clip_action(AnimationActionMixer(Any[3, clip]), "a").clip === clip
+    @test mixer_clip_action(AnimationActionMixer((animations=Any[clip],)), "a").clip === clip
+    @test mixer_clip_action(AnimationActionMixer(Any[3]), "a") === nothing
     # A listener must be callable (checked when it is added).
     @test_throws ArgumentError Diff3D.mixer_add_event_listener!(AnimationActionMixer(), :loop, 42)
 end
