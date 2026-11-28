@@ -247,7 +247,7 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       clipping_planes=m.clipping_planes,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -269,6 +269,7 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                       displacement_map=m.displacement_map,
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -295,6 +296,7 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       displacement_map=m.displacement_map,
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -319,6 +321,7 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                       displacement_map=m.displacement_map,
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
                       blending=m.blending)
 end
 
@@ -343,6 +346,7 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       displacement_map=m.displacement_map,
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -430,6 +434,7 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                       displacement_map=m.displacement_map,
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
                       blending=m.blending)
 end
 
@@ -1052,6 +1057,42 @@ end
 @inline function _bump_unit(v::Vec3)
     n2 = dot(v, v)
     return n2 > 0 ? v / sqrt(n2) : v
+end
+
+# alphahash_pars_fragment.glsl.js (Wyman and McGuire, "Hashed Alpha Testing"):
+# the same hash and scale discretisation, evaluated on primal Float64 values
+# (the discard decision carries no derivative). `dp_dx`, `dp_dy` are the
+# object-space position changes for one pixel step, as dFdx/dFdy. A zero
+# footprint (a degenerate triangle never reaches here) keeps the lowest
+# threshold instead of the shader's undefined log2(inf).
+const _ALPHA_HASH_SCALE = 0.05 # ALPHA_HASH_SCALE in alphahash_pars_fragment.glsl.js
+
+@inline _glsl_fract(x::Float64) = x - floor(x)
+@inline _alpha_hash_2d(x::Float64, y::Float64) =
+    _glsl_fract(1.0e4 * sin(17.0 * x + 0.1 * y) * (0.1 + abs(sin(13.0 * y + x))))
+@inline _alpha_hash_3d(x::Float64, y::Float64, z::Float64) =
+    _alpha_hash_2d(_alpha_hash_2d(x, y), z)
+
+function _alpha_hash_threshold(p::Vec3, dp_dx::Vec3, dp_dy::Vec3)
+    px = Float64(_primal_value(p.x)); py = Float64(_primal_value(p.y))
+    pz = Float64(_primal_value(p.z))
+    lx = sqrt(Float64(_primal_value(dot(dp_dx, dp_dx))))
+    ly = sqrt(Float64(_primal_value(dot(dp_dy, dp_dy))))
+    max_deriv = max(lx, ly)
+    max_deriv > 0.0 || return 1.0e-6
+    pix_scale = 1.0 / (_ALPHA_HASH_SCALE * max_deriv)
+    level = log2(pix_scale)
+    scale_lo = exp2(floor(level))
+    scale_hi = exp2(ceil(level))
+    alpha_lo = _alpha_hash_3d(floor(scale_lo * px), floor(scale_lo * py), floor(scale_lo * pz))
+    alpha_hi = _alpha_hash_3d(floor(scale_hi * px), floor(scale_hi * py), floor(scale_hi * pz))
+    t = _glsl_fract(level)
+    x = (1.0 - t) * alpha_lo + t * alpha_hi
+    a = min(t, 1.0 - t)
+    threshold = x < 1.0 - a ?
+        (x < a ? x * x / (2.0 * a * (1.0 - a)) : (x - 0.5 * a) / (1.0 - a)) :
+        1.0 - (1.0 - x) * (1.0 - x) / (2.0 * a * (1.0 - a))
+    return clamp(threshold, 1.0e-6, 1.0)
 end
 
 const _ClassicEnvMaterial = Union{MeshBasicMaterial,MeshLambertMaterial,MeshPhongMaterial}

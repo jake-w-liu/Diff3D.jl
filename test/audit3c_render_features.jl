@@ -791,3 +791,141 @@ end
     @test_throws ArgumentError Diff3D._web_case_json(
         WebGLExportCase("d", "D", "", instanced; camera=camera))
 end
+
+# ---------------------------------------------------------------------------
+# (e) alphaHash: alphahash_pars_fragment.glsl.js and alphahash_fragment.glsl.js
+# (`if ( diffuseColor.a < getAlphaHashThreshold( vPosition ) ) discard;`, with
+# vPosition = the undeformed `position` attribute, begin_vertex.glsl.js:6).
+# ---------------------------------------------------------------------------
+
+function _alpha_hash_scene(material; offset=Vec3(0.0, 0.0, 0.0))
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    mesh = Mesh(PlaneGeometry(width=2.0, height=2.0), material)
+    mesh.position = offset
+    add!(scene, mesh)
+    camera = PerspectiveCamera(fov=deg2rad(50), aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.0, 0.0, 2.2) + offset
+    look_at!(camera, offset)
+    return scene, camera
+end
+
+_alpha_hash_mask(rt) = [rt.color[y, x, 1] > 0.5 for y in 1:rt.height, x in 1:rt.width]
+
+@testset "alpha_hash keywords" begin
+    for M in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial,
+              MeshStandardMaterial, MeshPhysicalMaterial)
+        @test M().alpha_hash === false           # Material.js: alphaHash = false
+        material = M(alpha_hash=true, opacity=0.5)
+        @test material.alpha_hash === true
+        @test M((getfield(material, f) for f in fieldnames(M))...).alpha_hash === true
+        @test_throws ArgumentError M(alpha_hash=1)
+    end
+    @test_throws ArgumentError MeshLambertMaterial(alpha_hash=true, wireframe=true)
+end
+
+@testset "alpha_hash threshold is three.js getAlphaHashThreshold" begin
+    # Oracle: alphahash_pars_fragment.glsl.js transcribed line for line to
+    # float64 JavaScript and run in Node (Math.sin, Math.floor, Math.log2).
+    # hash2D multiplies a sine by 1e4 twice over, so last-bit differences
+    # between libm and V8 sines grow to about 1e-8.
+    cases = [((0.3, -0.2, 0.1), (0.03, 0.0, 0.0), (0.0, 0.02, 0.0), 0.82985495442522073),
+             ((-0.71, 0.45, 0.0), (0.031, 0.002, 0.0), (0.001, -0.029, 0.0), 0.79093788884226024),
+             ((1.25, 2.5, -0.75), (0.004, 0.0, 0.001), (0.0, 0.006, 0.0), 0.12101081358508037),
+             ((0.05, 0.07, 0.0), (0.0625, 0.0, 0.0), (0.0, 0.0625, 0.0), 0.47681620740090730)]
+    for (p, dx, dy, expected) in cases
+        @test Diff3D._alpha_hash_threshold(Vec3(p...), Vec3(dx...), Vec3(dy...)) ≈ expected atol = 1e-7
+    end
+    @test Diff3D._alpha_hash_threshold(Vec3(0.1, 0.2, 0.3), Vec3(0.0, 0.0, 0.0),
+                                       Vec3(0.0, 0.0, 0.0)) == 1.0e-6
+end
+
+@testset "CPU alpha_hash matches three.js coverage on every triangle path" begin
+    # three.js r186 in headless Chrome (SwiftShader), MeshBasicMaterial({color:
+    # 0xffffff, opacity, alphaHash:true}) on PlaneGeometry(2,2), 64x64 canvas,
+    # PerspectiveCamera(50, 1, 0.1, 20) at (0,0,2.2): covered pixels in the
+    # central 32x32 block. The per-pixel pattern itself depends on the GPU's
+    # float32 sin (the CPU agrees with it no better than chance, in float64 or
+    # emulated float32), so the comparison is the covered fraction.
+    three_coverage = Dict(0.25 => 249 / 1024, 0.5 => 504 / 1024, 0.75 => 759 / 1024)
+    masks = Dict{Float64,Matrix{Bool}}()
+    for (alpha, expected) in three_coverage
+        material = MeshBasicMaterial(color=Color3(1.0, 1.0, 1.0), opacity=alpha, alpha_hash=true)
+        scene, camera = _alpha_hash_scene(material)
+        smooth = RenderTarget(64, 64); render!(smooth, scene, camera; shading=:smooth)
+        mask = _alpha_hash_mask(smooth)
+        masks[alpha] = mask
+        @test abs(count(mask[17:48, 17:48]) / 1024 - expected) <= 0.04
+        # alpha_hash forces the per-pixel path, so flat shading draws the same.
+        flat = RenderTarget(64, 64); render!(flat, scene, camera; shading=:flat)
+        @test flat.color == smooth.color
+        pooled = RenderTarget(64, 64); render_pooled!(pooled, scene, camera, RenderCache())
+        @test pooled.color == flat.color
+        tiled = RenderTarget(64, 64); render_tiled!(tiled, scene, camera)
+        @test tiled.color == flat.color
+        cached = RenderTarget(64, 64); render!(cached, scene, camera; cache=RenderCache())
+        @test cached.color == flat.color
+        # Hashed in object space: moving the mesh and camera together keeps
+        # the pattern (up to rounding at cell boundaries).
+        moved_scene, moved_camera = _alpha_hash_scene(material; offset=Vec3(0.75, -0.5, 0.25))
+        moved = RenderTarget(64, 64); render!(moved, moved_scene, moved_camera)
+        @test count(_alpha_hash_mask(moved) .!= mask) <= 4
+    end
+    # One threshold per fragment: a higher alpha keeps every pixel a lower one did.
+    @test all(masks[0.5] .>= masks[0.25]) && all(masks[0.75] .>= masks[0.5])
+    # Lit materials discard the same fragments.
+    lit = MeshLambertMaterial(color=Color3(0.0, 0.0, 0.0), emissive=Color3(1.0, 1.0, 1.0),
+                              opacity=0.5, alpha_hash=true)
+    scene, camera = _alpha_hash_scene(lit)
+    rt = RenderTarget(64, 64); render!(rt, scene, camera)
+    @test _alpha_hash_mask(rt) == masks[0.5]
+end
+
+@testset "alpha_hash is rejected where it cannot be honoured" begin
+    material = MeshBasicMaterial(opacity=0.5, alpha_hash=true)
+    scene, camera = _alpha_hash_scene(material)
+    # render_msaa! would form the hash scale over subsamples.
+    @test_throws "alpha_hash" render_msaa!(RenderTarget(8, 8), scene, camera; samples=2)
+    @test_throws "alpha_hash" soft_render_scene(scene, camera, 8, 8)
+    flat_mesh = Scene(); add!(flat_mesh, Mesh(PlaneGeometry(), material; flat_shading=true))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), flat_mesh, camera)
+    instanced = Scene(); add!(instanced, InstancedMesh(PlaneGeometry(), material, 2))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), instanced, camera)
+    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), instanced, camera)
+    @test_throws ArgumentError Diff3D._web_case_json(
+        WebGLExportCase("h", "H", "", instanced; camera=camera))
+    # vPosition is the undeformed attribute; posed proxies would hash elsewhere.
+    morphed = Scene()
+    morph_geo = PlaneGeometry()
+    set_attribute!(morph_geo, :morphPosition0, 2 .* morph_geo.positions, 3)
+    add!(morphed, Mesh(morph_geo, material; morph_target_influences=[0.5]))
+    displaced = Scene()
+    add!(displaced, Mesh(PlaneGeometry(),
+                         MeshLambertMaterial(alpha_hash=true, opacity=0.5,
+                                             displacement_map=_displacement_texture())))
+    for deformed in (morphed, displaced)
+        @test_throws "alpha_hash is supported only" render!(RenderTarget(8, 8), deformed, camera)
+        @test_throws "alpha_hash is supported only" render_pooled!(
+            RenderTarget(8, 8), deformed, camera, RenderCache())
+        @test_throws "alpha_hash is supported only" render_tiled!(
+            RenderTarget(8, 8), deformed, camera)
+        @test_throws "alpha_hash is supported only" Diff3D._web_case_json(
+            WebGLExportCase("h", "H", "", deformed; camera=camera))
+    end
+end
+
+@testset "alpha_hash in the WebGL export" begin
+    scene, camera = _alpha_hash_scene(MeshBasicMaterial(opacity=0.5, alpha_hash=true))
+    json = Diff3D._web_case_json(WebGLExportCase("h", "H", "", scene; camera=camera))
+    @test occursin("\"alphaHash\":true", json)
+    plain, _ = _alpha_hash_scene(MeshBasicMaterial(opacity=0.5))
+    @test !occursin("alphaHash", Diff3D._web_case_json(WebGLExportCase("h", "H", "", plain;
+                                                                       camera=camera)))
+    # The viewer runs alphahash_pars_fragment verbatim on aPosition.
+    html = mktempdir() do dir
+        path = joinpath(dir, "hash.html")
+        save_webgl_html(path, [WebGLExportCase("h", "H", "", scene; camera=camera)]; chrome=false)
+        read(path, String)
+    end
+    @test occursin("float getAlphaHashThreshold(vec3 position)", html)
+    @test occursin("vObjectPosition=aPosition;", html)
+end

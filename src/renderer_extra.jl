@@ -368,11 +368,11 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     ss == 1 && return render!(rt, scene, camera; shading=shading, shadows=shadows,
                               logarithmic_depth=logarithmic_depth,
                               cache=cache)
-    # Supersampling would take the bump map's screen derivatives over
-    # subsamples, flattening the bump by the supersampling factor; a GPU
-    # forms them per pixel.
+    # Supersampling would take the bump map's and alpha_hash's screen
+    # derivatives over subsamples, flattening the bump and refining the hash
+    # scale by the supersampling factor; a GPU forms them per pixel.
     _object_tree_has_bump(scene) && throw(ArgumentError(
-        "render_msaa! supersamples and cannot reproduce bump_map's per-pixel derivatives; use render!"))
+        "render_msaa! supersamples and cannot reproduce the per-pixel derivatives of bump_map or alpha_hash; use render!"))
     big_w = _render_checked_mul(
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
@@ -390,7 +390,8 @@ end
 function _object_tree_has_bump(object)
     if hasproperty(object, :material)
         material = getproperty(object, :material)
-        material isa AbstractMaterial && _material_bump_active(material) && return true
+        material isa AbstractMaterial && _material_needs_pixel_derivatives(material) &&
+            return true
     end
     for child in object.children
         _object_tree_has_bump(child) && return true
@@ -1613,7 +1614,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     _append_skinned_render_meshes_worlds!(cache.meshes, cache.mesh_worlds, scene,
                                           cache.skinned, cache.skinned_meshes,
                                           cache.skinned_matrices, cache.morph_positions; layer_mask=layer_mask)
-    _prepare_displaced_render_meshes!(cache.meshes)
+    _prepare_displaced_render_meshes!(cache.meshes, scene)
     _collect_lights_into!(cache.lights, scene, layer_mask)
     for i in eachindex(cache.meshes)
         mesh = cache.meshes[i]
@@ -3725,7 +3726,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                                           shared_cache.skinned, shared_cache.skinned_meshes,
                                           shared_cache.skinned_matrices,
                                           shared_cache.morph_positions; layer_mask=layer_mask)
-    _prepare_displaced_render_meshes!(meshes)
+    _prepare_displaced_render_meshes!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     instanced_material_states = shared_cache.instanced_materials

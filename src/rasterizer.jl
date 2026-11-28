@@ -564,7 +564,8 @@ end
         xlo::Int=1, xhi::Int=typemax(Int), ylo::Int=1, yhi::Int=typemax(Int),
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
-        blend::Bool=false, normal_sign::Float64=1.0) where {M<:AbstractMaterial}
+        blend::Bool=false, normal_sign::Float64=1.0,
+        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -577,7 +578,7 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign)
+            normal_sign=normal_sign, inv_world=inv_world)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -590,7 +591,7 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign)
+        normal_sign=normal_sign, inv_world=inv_world)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -605,7 +606,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
-        normal_sign::Float64=1.0) where {M<:AbstractMaterial, UseVertexColors}
+        normal_sign::Float64=1.0,
+        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -638,10 +640,15 @@ end
     has_clearcoat_map = clearcoat_map !== nothing
     bump_map = _material_bump_map(material)
     has_bump = bump_map isa Texture && !has_normalmap
+    has_alpha_hash = _material_alpha_hash(material)
     has_uv_maps = has_albedo || has_alpha_map || has_normalmap || has_roughness ||
                   has_metalness || has_specular || has_glossiness ||
                   has_physical_pbr || has_ao || has_emissive || has_lightmap ||
-                  has_env || has_clearcoat_map || has_bump
+                  has_env || has_clearcoat_map || has_bump || has_alpha_hash
+    # alphahash_fragment.glsl.js hashes the object-space position (vPosition).
+    op1 = has_alpha_hash ? mat4_transform_point(inv_world, wp1) : wp1
+    op2 = has_alpha_hash ? mat4_transform_point(inv_world, wp2) : wp2
+    op3 = has_alpha_hash ? mat4_transform_point(inv_world, wp3) : wp3
     # Barycentric change for one pixel step right (x) and down (screen y);
     # the bump map's dFdx/dFdy are formed from these (see _perturb_normal_bump).
     db0_dx = (_canonical_edge_value(edge0, 1.0, 0.0) -
@@ -728,10 +735,20 @@ end
                 v = a0*uv1.y + a1*uv2.y + a2*uv3.y
                 u2 = a0*uv2_1.x + a1*uv2_2.x + a2*uv2_3.x
                 v2 = a0*uv2_1.y + a1*uv2_2.y + a2*uv2_3.y
-                if blend || alpha_test > 0.0
+                if blend || alpha_test > 0.0 || has_alpha_hash
                     frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                  u, v, u2, v2)
                     frag_alpha >= alpha_test || continue
+                end
+                if has_alpha_hash
+                    # dFdx/dFdy of vPosition from the one-pixel barycentric
+                    # steps, as for the bump map below.
+                    hx0 = db0_dx * iw1 / iw; hx1 = db1_dx * iw2 / iw; hx2 = db2_dx * iw3 / iw
+                    hy0 = -db0_dy * iw1 / iw; hy1 = -db1_dy * iw2 / iw; hy2 = -db2_dy * iw3 / iw
+                    op = op1 * a0 + op2 * a1 + op3 * a2
+                    dop_dx = (op1 - op) * hx0 + (op2 - op) * hx1 + (op3 - op) * hx2
+                    dop_dy = (op1 - op) * hy0 + (op2 - op) * hy1 + (op3 - op) * hy2
+                    frag_alpha >= _alpha_hash_threshold(op, dop_dx, dop_dy) || continue
                 end
                 base_albedo_map = has_albedo &&
                                   _albedo_map_before_lighting(material)
@@ -1213,6 +1230,8 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     light_map = has_uvs ? _material_field(mat, :light_map) : nothing
     clearcoat_normal_map = has_uvs ? _clearcoat_normal_map(mat) : nothing
     has_bump = has_uvs && _material_bump_active(mat)
+    # alpha_hash needs no UVs but the per-pixel derivative path.
+    has_bump = has_bump || _material_alpha_hash(mat)
     has_uv_maps = albedo_map !== nothing || alpha_map !== nothing ||
                   normal_map !== nothing || roughness_map !== nothing ||
                   metalness_map !== nothing || specular_map !== nothing ||
@@ -1349,6 +1368,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    uv2_attr, color_attr,
                                    use_vertex_colors::Bool) where {M<:AbstractMaterial}
     blend = material_transparent(mat) || _material_forces_blending(mat)
+    # Object-from-world transform for alpha_hash's object-space position.
+    inv_world = _material_alpha_hash(mat) ? mat4_inverse(world_mat) : Mat4()
     # three.js draws a transparent double-sided material in two passes, back
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
@@ -1423,7 +1444,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign)
+                    normal_sign=normal_sign, inv_world=inv_world)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
@@ -1796,7 +1817,7 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                                               cache.skinned_matrices,
                                               cache.morph_positions; layer_mask=layer_mask)
     end
-    _prepare_displaced_render_meshes!(meshes)
+    _prepare_displaced_render_meshes!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -2373,10 +2394,11 @@ end
 end
 
 # Effective shading for a mesh: its override if set, else the renderer default.
-# A bump map is evaluated per pixel, so a bump-mapped mesh takes the per-pixel
-# path; an explicit `flat_shading = true` cannot honour it and is rejected.
+# A bump map and alpha_hash are evaluated per pixel with screen derivatives, so
+# such a mesh takes the per-pixel path; an explicit `flat_shading = true`
+# cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
-    if _material_bump_active(_mesh_material(mesh))
+    if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
     end
@@ -2384,7 +2406,7 @@ function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
 end
 
 @noinline _throw_flat_bump() = throw(ArgumentError(
-    "bump_map is evaluated per pixel; a mesh with flat_shading = true cannot use it"))
+    "bump_map and alpha_hash are evaluated per pixel; a mesh with flat_shading = true cannot use them"))
 
 # InstancedMesh draws are shaded per face, which cannot evaluate a bump map,
 # and share one undisplaced geometry across their instances.
@@ -2393,6 +2415,8 @@ end
         "$context shades InstancedMesh per face and cannot apply bump_map"))
     _material_displacement_active(material) && throw(ArgumentError(
         "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
+    _material_alpha_hash(material) && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot apply alpha_hash"))
     return nothing
 end
 
@@ -2448,6 +2472,32 @@ function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
                          Float64[], String[])
     end
     return meshes
+end
+
+# alphahash_fragment.glsl.js hashes vPosition, the undeformed `position`
+# attribute (begin_vertex.glsl.js), while the CPU renderers shade posed proxy
+# geometry; alpha-hashed meshes that are skinned, morphed or displaced are
+# therefore rejected rather than hashed at the wrong positions.
+function _check_alpha_hash_undeformed(obj::AbstractObject3D)
+    is_visible(obj) || return nothing
+    if hasproperty(obj, :material)
+        material = getproperty(obj, :material)
+        if material isa AbstractMaterial && _material_alpha_hash(material) &&
+           (obj isa SkinnedMesh || _material_displacement_active(material) ||
+            (hasproperty(obj, :morph_target_influences) &&
+             _has_active_morph_influences(getproperty(obj, :morph_target_influences))))
+            throw(ArgumentError("alpha_hash is supported only on unskinned, unmorphed, undisplaced meshes"))
+        end
+    end
+    for child in get_children(obj)
+        _check_alpha_hash_undeformed(child)
+    end
+    return nothing
+end
+
+function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
+    _check_alpha_hash_undeformed(scene)
+    return _prepare_displaced_render_meshes!(meshes)
 end
 
 # Material face side (defaults to front-facing/back-culled, matching three.js).

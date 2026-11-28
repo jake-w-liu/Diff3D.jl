@@ -370,6 +370,26 @@ end
 
 const _DISPLACEMENT_DEFAULTS = (nothing, 1.0, 0.0)
 
+# ---------------- Hashed alpha on the mesh materials ----------------
+# three.js Material.alphaHash (alphahash_fragment.glsl.js): a fragment whose
+# alpha is below a stable hashed threshold of its object-space position is
+# discarded, giving order-independent stochastic transparency. The CPU
+# renderers evaluate it per pixel; wireframes draw no fragments of their own
+# here, so the combination is rejected.
+@inline function _validated_alpha_hash(alpha_hash, wireframe)
+    alpha_hash isa Bool || throw(ArgumentError("alpha_hash must be Bool"))
+    alpha_hash && wireframe === true &&
+        throw(ArgumentError("alpha_hash is not supported on wireframe materials"))
+    return alpha_hash
+end
+
+@inline _material_alpha_hash(material) =
+    hasfield(typeof(material), :alpha_hash) && getfield(material, :alpha_hash)::Bool
+
+# Materials whose fragment work needs per-pixel screen derivatives.
+@inline _material_needs_pixel_derivatives(material) =
+    _material_bump_active(material) || _material_alpha_hash(material)
+
 # A bump map tilts the normal per pixel, so its mesh is always shaded per
 # pixel (three.js evaluates it per fragment even with flatShading).
 @inline _material_bump_map(material) =
@@ -405,6 +425,7 @@ struct MeshBasicMaterial <: AbstractMaterial
     reflectivity::Float64
     refraction_ratio::Float64
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
+    alpha_hash::Bool          # alphahash_fragment.glsl.js
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -420,7 +441,7 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                            blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
                            premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
-        envmap_mode=:reflection)
+        envmap_mode=:reflection, alpha_hash=false)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -438,7 +459,8 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         _validated_classic_envmap(envmap), _validated_env_combine(combine),
         _validated_env_scalar(reflectivity, :reflectivity),
         _validated_env_scalar(refraction_ratio, :refraction_ratio),
-        _validated_envmap_mode(envmap_mode))
+        _validated_envmap_mode(envmap_mode),
+        _validated_alpha_hash(alpha_hash, wireframe))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -459,6 +481,8 @@ MeshBasicMaterial(args::Vararg{Any,16}) =
     MeshBasicMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 MeshBasicMaterial(args::Vararg{Any,17}) =
     MeshBasicMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
+MeshBasicMaterial(args::Vararg{Any,22}) =
+    MeshBasicMaterial(args..., false)
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
     _validated_material_color(material.color, :color)
@@ -556,6 +580,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
     displacement_scale::Float64
     displacement_bias::Float64
+    alpha_hash::Bool          # alphahash_fragment.glsl.js
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -566,6 +591,8 @@ MeshLambertMaterial(args::Vararg{Any,27}) =
     MeshLambertMaterial(args..., nothing, 1.0)
 MeshLambertMaterial(args::Vararg{Any,29}) =
     MeshLambertMaterial(args..., _DISPLACEMENT_DEFAULTS...)
+MeshLambertMaterial(args::Vararg{Any,32}) =
+    MeshLambertMaterial(args..., false)
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -585,7 +612,7 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
         envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -610,7 +637,8 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
-        _validated_env_scalar(displacement_bias, :displacement_bias))
+        _validated_env_scalar(displacement_bias, :displacement_bias),
+        _validated_alpha_hash(alpha_hash, wireframe))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -803,6 +831,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
     displacement_scale::Float64
     displacement_bias::Float64
+    alpha_hash::Bool          # alphahash_fragment.glsl.js
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
@@ -813,6 +842,8 @@ MeshPhongMaterial(args::Vararg{Any,32}) =
     MeshPhongMaterial(args..., nothing, 1.0)
 MeshPhongMaterial(args::Vararg{Any,34}) =
     MeshPhongMaterial(args..., _DISPLACEMENT_DEFAULTS...)
+MeshPhongMaterial(args::Vararg{Any,37}) =
+    MeshPhongMaterial(args..., false)
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -839,7 +870,7 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
         envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -869,7 +900,8 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
-        _validated_env_scalar(displacement_bias, :displacement_bias))
+        _validated_env_scalar(displacement_bias, :displacement_bias),
+        _validated_alpha_hash(alpha_hash, wireframe))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -1055,6 +1087,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
     displacement_scale::Float64
     displacement_bias::Float64
+    alpha_hash::Bool          # alphahash_fragment.glsl.js
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1075,7 +1108,7 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1099,7 +1132,8 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
-        _validated_env_scalar(displacement_bias, :displacement_bias))
+        _validated_env_scalar(displacement_bias, :displacement_bias),
+        _validated_alpha_hash(alpha_hash, false))
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
@@ -1110,6 +1144,8 @@ MeshStandardMaterial(args::Vararg{Any,27}) =
     MeshStandardMaterial(args..., nothing, 1.0)
 MeshStandardMaterial(args::Vararg{Any,29}) =
     MeshStandardMaterial(args..., _DISPLACEMENT_DEFAULTS...)
+MeshStandardMaterial(args::Vararg{Any,32}) =
+    MeshStandardMaterial(args..., false)
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
     _validated_material_color(material.color, :color)
@@ -1422,6 +1458,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
     displacement_scale::Float64
     displacement_bias::Float64
+    alpha_hash::Bool          # alphahash_fragment.glsl.js
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -1457,7 +1494,7 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1515,7 +1552,8 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
-        _validated_env_scalar(displacement_bias, :displacement_bias))
+        _validated_env_scalar(displacement_bias, :displacement_bias),
+        _validated_alpha_hash(alpha_hash, false))
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
@@ -1528,6 +1566,8 @@ MeshPhysicalMaterial(args::Vararg{Any,59}) =
     MeshPhysicalMaterial(args..., nothing, 1.0)
 MeshPhysicalMaterial(args::Vararg{Any,61}) =
     MeshPhysicalMaterial(args..., _DISPLACEMENT_DEFAULTS...)
+MeshPhysicalMaterial(args::Vararg{Any,64}) =
+    MeshPhysicalMaterial(args..., false)
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
     _validated_material_color(material.color, :color)

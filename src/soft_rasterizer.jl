@@ -700,6 +700,9 @@ function _soft_check_blending(material::AbstractMaterial)
     # The soft image model shades per face; a bump map needs per-pixel normals.
     _material_bump_active(material) &&
         throw(ArgumentError("soft_render_scene shades per face and cannot apply bump_map; use render!"))
+    # Soft coverage has no per-fragment discard.
+    _material_alpha_hash(material) &&
+        throw(ArgumentError("soft_render_scene cannot apply alpha_hash; use render!"))
     return nothing
 end
 
