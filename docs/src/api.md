@@ -20,14 +20,21 @@ documented and checked by Documenter.
   post-processing, tone mapping, color-space conversion, and WebGL export.
 - Differentiable rendering: soft rasterization, losses, finite-difference
   checks, reverse-mode scalar AD helpers, and inverse rendering optimizers.
-- I/O and loaders: image export; PNG, JPEG, HDR, EXR and KTX2 decoding;
-  OBJ/MTL/STL/PLY/XYZ, glTF/GLB, SVG and typeface loading; STL, OBJ, PLY and
-  glTF writing; and compression helpers.
+- Utilities and modifiers: buffer-geometry, scene, camera and skeleton
+  utilities; lookup tables, noise and surface sampling; tessellation, edge
+  splitting and simplification; marching cubes, lofting, box selection and
+  CCD inverse kinematics.
+- I/O and loaders: image export; PNG, JPEG, TGA, DDS, HDR, EXR and KTX2
+  decoding; OBJ/MTL/STL/PLY/XYZ/PCD, glTF/GLB, VTK, 3MF, Collada, SVG, typeface
+  and TrueType loading; STL, OBJ, PLY, glTF/GLB and EXR writing; and
+  compression helpers.
 
 ## Reference Pages
 
 - [Math, Scene Graph and Cameras](api_math.md)
+- [Math Operations](api_math_operations.md)
 - [Geometry](api_geometry.md)
+- [Utilities and Modifiers](api_utilities.md)
 - [Materials, Textures and Lights](api_materials.md)
 - [Rendering, Objects and Raycasting](api_rendering.md)
 - [Controls, Animation and Helpers](api_animation.md)
