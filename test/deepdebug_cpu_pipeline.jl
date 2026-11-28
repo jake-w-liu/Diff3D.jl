@@ -102,6 +102,40 @@ end
         @test budgets[2] <= budgets[1] + 256
         @test budgets[2] <= 32768
     end
+    # More faces than one record window (renderer_extra.jl `_TILED_WINDOW_FACES`)
+    # split the frame into several record/replay windows; per-pixel meshes,
+    # wireframes and render-order buckets keep their place between them.
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.3))
+    add!(scene, DirectionalLight())
+    spheres = InstancedMesh(SphereGeometry(radius=0.2, width_segments=16, height_segments=8),
+                            MeshLambertMaterial(color=Color3(0.8, 0.5, 0.3)), 90)
+    for index in 1:90
+        set_instance_matrix!(spheres, index,
+                             mat4_translation(0.3mod(index, 10) - 1.4,
+                                              0.3div(index, 10) - 1.3, -0.02index))
+    end
+    add!(scene, spheres)
+    late = Mesh(BoxGeometry(width=0.8, height=0.8, depth=0.8),
+                MeshBasicMaterial(color=Color3(0.1, 0.9, 0.2), depth_test=false))
+    late.render_order = 1.0
+    add!(scene, late)
+    smooth = Mesh(SphereGeometry(radius=0.5), MeshPhongMaterial())
+    smooth.flat_shading = false
+    smooth.position = Vec3(0.8, 0.5, 0.3)
+    add!(scene, smooth)
+    add!(scene, Mesh(TorusGeometry(radius=0.6, tube=0.1),
+                     MeshBasicMaterial(wireframe=true)))
+    @test 90 * spheres.geometry.n_faces > Diff3D._TILED_WINDOW_FACES
+    expected = RenderTarget(40, 40)
+    render_tiled!(expected, scene, camera; tiles=1, cache=[RenderCache()])
+    for tiles in (2, 3, 40)
+        target = RenderTarget(40, 40)
+        render_tiled!(target, scene, camera; tiles=tiles,
+                      cache=[RenderCache() for _ in 1:Threads.nthreads()])
+        @test target.color == expected.color
+        @test isequal(target.depth, expected.depth)
+    end
 end
 
 function _parity_texture()
