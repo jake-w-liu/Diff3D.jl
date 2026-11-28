@@ -301,3 +301,103 @@ end
     @test_throws ArgumentError Diff3D.morph_target_dictionary(Group())
 end
 
+# A two-bone skin under a translated Group, bound in place and then posed
+# (the same scene in three.js r186 gives the oracle numbers below).
+function _core_skin_scene()
+    b0 = Bone(name="root")
+    b0.position = Vec3(1.0, 0.0, 0.0)
+    b0.rotation = Euler(0.0, 0.0, 0.3)
+    b1 = Bone(name="tip")
+    b1.position = Vec3(0.0, 2.0, 0.0)
+    b1.scale = Vec3(2.0, 2.0, 2.0)
+    add!(b0, b1)
+    group = Group()
+    group.position = Vec3(0.0, 0.0, 5.0)
+    add!(group, b0)
+    skeleton = Skeleton([b0, b1])
+    geo = BufferGeometry([0.0, 1.0, 0.0, 0.0, 3.0, 0.0, 1.0, 1.0, 1.0],
+                         Float64[], Float64[], Int[], 3, 0)
+    mesh = SkinnedMesh(geo, MeshBasicMaterial(), skeleton,
+                       [(1, 2, 1, 1), (2, 1, 1, 1), (1, 1, 1, 1)],
+                       [(0.25, 0.75, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)])
+    mesh.position = Vec3(0.5, 0.0, 0.0)
+    add!(group, mesh)
+    bind_skeleton!(mesh, skeleton)
+    b0.rotation = Euler(0.2, 0.0, 0.9)
+    b1.position = Vec3(0.5, 1.5, 0.0)
+    b1.rotation = Euler(0.0, 0.4, 0.0)
+    return mesh, skeleton, b0, b1
+end
+
+@testset "SkinnedMesh members (SkinnedMesh.js, Skeleton.js)" begin
+    mesh, skeleton, b0, b1 = _core_skin_scene()
+    # applyBoneTransform(0, Vector3(0,1,0)) and (0, Vector4(0,1,0,0)).
+    v3 = Diff3D.apply_bone_transform(mesh, 1, Vec3(0.0, 1.0, 0.0))
+    @test [v3.x, v3.y, v3.z] ≈ [0.05624445221238317, 0.5893352437357522, 0.1737450113774628] atol=1e-12
+    v4 = Diff3D.apply_bone_transform(mesh, 1, Vec4(0.0, 1.0, 0.0, 0.0))
+    @test [v4.x, v4.y, v4.z, v4.w] ≈ [-0.5755181946712187, 0.8125992095732928, 0.07665581208618157, 0.0] atol=1e-12
+    @test_throws ArgumentError Diff3D.apply_bone_transform(mesh, 4, Vec3(0.0, 0.0, 0.0))
+    # computeBoundingBox / computeBoundingSphere of the posed vertices.
+    box = compute_bounding_box(mesh)
+    @test [box.min.x, box.min.y, box.min.z] ≈ [-0.924190840293424, 0.5893352437357522, 0.1737450113774628] atol=1e-12
+    @test [box.max.x, box.max.y, box.max.z] ≈ [0.34802533405980374, 2.236058901602106, 1.2001240233006083] atol=1e-12
+    sphere = compute_bounding_sphere(mesh)
+    @test [sphere.center.x, sphere.center.y, sphere.center.z] ≈
+          [-0.32085905841174167, 1.336643014088832, 0.372271022849888] atol=1e-12
+    @test sphere.radius ≈ 1.1554256304710586 atol=1e-12
+    # pose(): b0's parent is a Group, so its local matrix is its bind world
+    # matrix: position (1,0,5), quaternion (0,0,0.14943813247359922,0.98877...).
+    @test Diff3D.skinned_mesh_pose!(mesh) === mesh
+    @test [b0.position.x, b0.position.y, b0.position.z] ≈ [1.0, 0.0, 5.0] atol=1e-12
+    q = quat_from_euler(b0.rotation.x, b0.rotation.y, b0.rotation.z; order=b0.rotation.order)
+    @test [q.x, q.y, q.z, q.w] ≈ [0.0, 0.0, 0.14943813247359922, 0.9887710779360422] atol=1e-12
+    @test [b0.scale.x, b0.scale.y, b0.scale.z] ≈ [1.0, 1.0, 1.0] atol=1e-12
+    @test [b1.position.x, b1.position.y, b1.position.z] ≈ [0.0, 2.0, 0.0] atol=1e-12
+    @test [b1.rotation.x, b1.rotation.y, b1.rotation.z] ≈ [0.0, 0.0, 0.0] atol=1e-12
+    @test [b1.scale.x, b1.scale.y, b1.scale.z] ≈ [2.0, 2.0, 2.0] atol=1e-12
+    @test Diff3D.skeleton_pose!(skeleton) === skeleton
+    # getBoneByName, clone (Skeleton.js: new Skeleton(this.bones, this.boneInverses)).
+    @test Diff3D.get_bone_by_name(skeleton, "tip") === b1
+    @test Diff3D.get_bone_by_name(skeleton, "none") === nothing
+    c = clone(skeleton)
+    @test c.bones !== skeleton.bones && c.bones[1] === b0
+    @test c.bind_inverses === skeleton.bind_inverses
+    # normalizeSkinWeights: (1,2,0,1) -> (0.25,0.5,0,0.25); zeros -> (1,0,0,0).
+    mesh.skin_weights[1] = (1.0, 2.0, 0.0, 1.0)
+    mesh.skin_weights[2] = (0.0, 0.0, 0.0, 0.0)
+    @test Diff3D.normalize_skin_weights!(mesh) === mesh
+    @test mesh.skin_weights[1] == (0.25, 0.5, 0.0, 0.25)
+    @test mesh.skin_weights[2] == (1.0, 0.0, 0.0, 0.0)
+end
+
+@testset "LOD removeLevel and getCurrentLevel (LOD.js)" begin
+    lod = LOD()
+    o1, o2, o3 = Object3D(), Object3D(), Object3D()
+    add_lod_level!(lod, 0.0, o1)
+    add_lod_level!(lod, 10.0, o2)
+    add_lod_level!(lod, 20.0, o3)
+    @test Diff3D.lod_current_level(lod) == 1      # three.js _currentLevel starts at 0
+    camera = PerspectiveCamera()
+    camera.position = Vec3(0.0, 0.0, 15.0)
+    lod_update!(lod, camera)
+    # Node: getCurrentLevel() == 1 (0-based) for a camera at distance 15.
+    @test Diff3D.lod_current_level(lod, camera) == 2
+    lod_update!(lod, 25.0)
+    @test Diff3D.lod_current_level(lod) == 3
+    # Node: removeLevel(10) -> true, removeLevel(11) -> false, two levels and
+    # two children remain.
+    @test Diff3D.lod_remove_level!(lod, 10) === true
+    @test Diff3D.lod_remove_level!(lod, 11) === false
+    @test length(lod.levels) == 2 && length(get_children(lod)) == 2
+    @test get_parent(o2) === nothing
+    @test Diff3D.lod_current_level(LOD()) == 0
+    # An object shown by two levels stays a child until its last level goes.
+    shared = LOD()
+    s = Object3D()
+    add_lod_level!(shared, 0.0, s)
+    add_lod_level!(shared, 5.0, s)
+    @test Diff3D.lod_remove_level!(shared, 0.0)
+    @test get_parent(s) === shared && length(shared.levels) == 1
+    @test Diff3D.lod_remove_level!(shared, 5.0)
+    @test get_parent(s) === nothing && isempty(get_children(shared))
+end

@@ -535,3 +535,231 @@ function update_morph_targets!(obj::AbstractObject3D)
     return obj
 end
 
+# ===================== SkinnedMesh / Skeleton / LOD =====================
+
+"""
+    normalize_skin_weights!(mesh::SkinnedMesh) -> mesh
+
+Scale each vertex's four skin weights so their absolute values sum to one
+(three.js `SkinnedMesh.normalizeSkinWeights`, which divides by the Manhattan
+length); a vertex whose weights are all zero gets `(1, 0, 0, 0)`.
+"""
+function normalize_skin_weights!(sm::SkinnedMesh)
+    weights = sm.skin_weights
+    @inbounds for i in eachindex(weights)
+        w = weights[i]
+        scale = 1.0 / (abs(w[1]) + abs(w[2]) + abs(w[3]) + abs(w[4]))
+        weights[i] = scale == Inf ? (1.0, 0.0, 0.0, 0.0) :
+                     (w[1] * scale, w[2] * scale, w[3] * scale, w[4] * scale)
+    end
+    return sm
+end
+
+function _skin_vertex_check(sm::SkinnedMesh, index::Integer)
+    geo = _skinned_buffer_geometry(sm)
+    1 <= index <= geo.n_vertices ||
+        throw(ArgumentError("apply_bone_transform: vertex $index is outside 1:$(geo.n_vertices)"))
+    n_bones = _validate_skeleton(sm.skeleton, "SkinnedMesh", "skeleton bind_inverses")
+    _validate_object_matrix(sm.bind_matrix, "SkinnedMesh", "bind_matrix")
+    length(sm.skin_indices) >= index && length(sm.skin_weights) >= index ||
+        throw(ArgumentError("apply_bone_transform: the mesh has no skin data for vertex $index"))
+    bones = sm.skin_indices[index]
+    weights = sm.skin_weights[index]
+    for k in 1:4
+        iszero(weights[k]) && continue
+        1 <= bones[k] <= n_bones ||
+            throw(ArgumentError("SkinnedMesh skin_indices must reference skeleton bones"))
+        isfinite(weights[k]) ||
+            throw(ArgumentError("SkinnedMesh skin_weights must be finite"))
+    end
+    return bones, weights
+end
+
+"""
+    apply_bone_transform(mesh::SkinnedMesh, vertex_index, vector::Vec3) -> Vec3
+    apply_bone_transform(mesh::SkinnedMesh, vertex_index, vector::Vec4) -> Vec4
+
+Deform `vector`, given in the mesh's local space, by the bones of vertex
+`vertex_index` (1-based) in their current pose (three.js
+`SkinnedMesh.applyBoneTransform`): it is moved into bind space by
+`bind_matrix`, transformed by each weighted bone's world matrix times its
+inverse bind matrix, and brought back by the inverse bind matrix (the mesh's
+inverse world matrix in `:attached` mode). A `Vec3` is a point; a `Vec4` is
+transformed in homogeneous coordinates and keeps its `w`, as in three.js. The
+weighted sum is divided by the vertex's total weight, as
+[`apply_skinning`](@ref) does (three.js leaves it undivided; the weights of a
+valid skin sum to one).
+"""
+function apply_bone_transform(sm::SkinnedMesh, index::Integer, v::Vec3)
+    bones, weights = _skin_vertex_check(sm, index)
+    mats = _skinning_matrices(sm, :local)
+    return _skin_position(mats, bones, weights, convert(Vec3{Float64}, v))
+end
+
+function apply_bone_transform(sm::SkinnedMesh, index::Integer, v::Vec4)
+    bones, weights = _skin_vertex_check(sm, index)
+    skeleton = sm.skeleton
+    base = mat4_transform_vec4(sm.bind_matrix, convert(Vec4{Float64}, v))
+    x = y = z = 0.0
+    total = 0.0
+    for k in 1:4
+        w = weights[k]
+        iszero(w) && continue
+        b = bones[k]
+        m = compute_world_matrix(skeleton.bones[b]) * skeleton.bind_inverses[b]
+        t = mat4_transform_vec4(m, base)
+        x += t.x * w
+        y += t.y * w
+        z += t.z * w
+        total += w
+    end
+    total == 1.0 || iszero(total) || (x /= total; y /= total; z /= total)
+    return mat4_transform_vec4(_skinned_bind_matrix_inverse(sm), Vec4(x, y, z, base.w))
+end
+
+"""
+    compute_bounding_box(mesh::SkinnedMesh) -> Box3
+
+Bounds of the posed vertices of `mesh` in its local space (three.js
+`SkinnedMesh.computeBoundingBox` / `computeBoundingSphere`): every vertex
+with the current morph influences and bone transform applied
+([`apply_skinning`](@ref)). three.js stores the result on the mesh; here it
+is returned and computed from the current pose on each call.
+"""
+function compute_bounding_box(sm::SkinnedMesh)
+    box = Box3()
+    for point in apply_skinning(sm)
+        box = box3_expand_by_point(box, point)
+    end
+    return box
+end
+
+"""
+    compute_bounding_sphere(mesh::SkinnedMesh) -> BoundingSphere
+
+Bounding sphere of the posed vertices of `mesh` in its local space (three.js
+`SkinnedMesh.computeBoundingSphere`), grown point by point from an empty
+sphere as three.js `Sphere.expandByPoint` does; see
+[`compute_bounding_box(::SkinnedMesh)`](@ref).
+"""
+compute_bounding_sphere(sm::SkinnedMesh) = _skinned_bounding_sphere(sm)
+
+"""
+    skeleton_pose!(skeleton::Skeleton) -> skeleton
+
+Return every bone to its bind pose (three.js `Skeleton.pose`): bone `i` gets
+the world matrix `inv(bind_inverses[i])`, and its position, rotation and scale
+are set from its local matrix, the parent's bind world inverse times its own
+when the parent is a `Bone`, otherwise that world matrix itself (three.js
+ignores a non-bone parent's transform here). The rotation keeps its Euler
+order.
+"""
+function skeleton_pose!(s::Skeleton)
+    n = _validate_skeleton(s, "Skeleton", "bind_inverses")
+    worlds = Vector{Mat4{Float64}}(undef, n)
+    for i in 1:n
+        worlds[i] = mat4_inverse(s.bind_inverses[i])
+    end
+    for i in 1:n
+        bone = s.bones[i]
+        parent = get_parent(bone)
+        local_matrix = if parent isa Bone
+            j = findfirst(b -> b === parent, s.bones)
+            parent_world = j === nothing ? compute_world_matrix(parent) : worlds[j]
+            mat4_inverse(parent_world) * worlds[i]
+        else
+            worlds[i]
+        end
+        position, quaternion, scale = mat4_decompose(local_matrix)
+        bone.position = position
+        bone.rotation = euler_from_quaternion(quaternion, bone.rotation.order)
+        bone.scale = scale
+    end
+    return s
+end
+
+"""
+    skinned_mesh_pose!(mesh::SkinnedMesh) -> mesh
+
+Return the mesh's bones to their bind pose (three.js `SkinnedMesh.pose`,
+which calls `skeleton.pose()`); see [`skeleton_pose!`](@ref).
+"""
+function skinned_mesh_pose!(sm::SkinnedMesh)
+    skeleton_pose!(sm.skeleton)
+    return sm
+end
+
+"""
+    clone(skeleton::Skeleton) -> Skeleton
+
+A skeleton over the same bones (three.js `Skeleton.clone`,
+`new Skeleton(this.bones, this.boneInverses)`): the bone vector is a copy
+holding the same `Bone` objects, and the `bind_inverses` vector is shared, as
+three.js shares `boneInverses`.
+"""
+clone(s::Skeleton) = Skeleton(copy(s.bones), s.bind_inverses)
+
+"""
+    get_bone_by_name(skeleton::Skeleton, name) -> Union{Bone,Nothing}
+
+The first bone of `skeleton` whose name is `name`, or `nothing` (three.js
+`Skeleton.getBoneByName`, which returns `undefined`).
+"""
+function get_bone_by_name(s::Skeleton, name::AbstractString)
+    for bone in s.bones
+        bone.name == name && return bone
+    end
+    return nothing
+end
+
+"""
+    lod_remove_level!(lod::LOD, distance) -> Bool
+
+Remove the first level whose distance equals `distance` (three.js
+`LOD.removeLevel`) and return whether one was found. The level's object is
+removed from the LOD's children unless another level still shows it (Diff3D
+keeps every level object a child; three.js removes the child regardless).
+The automatic per-camera selection restarts, as after `add_lod_level!`.
+"""
+function lod_remove_level!(lod::LOD, distance::Real)
+    d = Float64(distance)
+    index = findfirst(level -> level.distance == d, lod.levels)
+    index === nothing && return false
+    object = lod.levels[index].object
+    deleteat!(lod.levels, index)
+    if !any(level -> level.object === object, lod.levels)
+        children = get_children(lod)
+        child_index = findfirst(candidate -> candidate === object, children)
+        if child_index !== nothing
+            deleteat!(children, child_index)
+            set_parent!(object, nothing)
+        end
+    end
+    empty!(lod._camera_levels)
+    lod._manual_level = 0
+    return true
+end
+
+"""
+    lod_current_level(lod::LOD) -> Int
+    lod_current_level(lod::LOD, camera) -> Int
+
+1-based index of the level that the last update selected (three.js
+`LOD.getCurrentLevel`, which is 0-based): for `camera`, the level its last
+`lod_update!(lod, camera)` (or render) chose, falling back to the last
+`lod_update!(lod, distance)`; without a camera, that distance update. Before
+any selection it is `1`, as three.js starts at level 0, and `0` for an LOD
+without levels. When one object is registered at several levels, the first
+of them is reported.
+"""
+lod_current_level(lod::LOD) = _lod_current_index(lod, lod._manual_level)
+lod_current_level(lod::LOD, camera::AbstractCamera) =
+    _lod_current_index(lod, get(lod._camera_levels, camera, lod._manual_level))
+
+function _lod_current_index(lod::LOD, id::Int)
+    isempty(lod.levels) && return 0
+    id == 0 && return 1
+    index = findfirst(level -> level.object.id == id, lod.levels)
+    return index === nothing ? 1 : index
+end
+
