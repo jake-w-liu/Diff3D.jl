@@ -1,4 +1,4 @@
-using Test, Diff3D, SHA
+using Test, Diff3D, SHA, ForwardDiff
 
 # Remaining three.js r186 core gaps (Diff3D 2.1). Oracle numbers come from
 # three.js r186 (0.186.0) run under Node; file:line references are to that
@@ -669,4 +669,36 @@ end
     @test Diff3D.obb_intersects_plane(ob, Plane(Vec3(0.0, 0.0, 1.0), -2.4)) ==
           plane_intersects_box(Plane(Vec3(0.0, 0.0, 1.0), -2.4), box)
     @test_throws ArgumentError Diff3D.obb_intersects_obb(ob, ob; epsilon=-1.0)
+end
+
+# --- 6. ImprovedNoise (examples/jsm/math/ImprovedNoise.js) --------------------
+
+@testset "audit3c leftovers: improved_noise matches three.js bit for bit" begin
+    # Oracle: three.js r186 ImprovedNoise.noise under Node at 3000 points from
+    # the Park-Miller sequence (seed 777): coordinates in (-4, 4), (-300, 300)
+    # (cells wrapping at 256) and (-3e9, 3e9) (ToInt32 wrapping of the cell);
+    # the hash covers the IEEE bits of every value.
+    g = _ParkMiller(777.0)
+    vals = Float64[]
+    for i in 0:2999
+        s = i < 1000 ? 4.0 : i < 2000 ? 300.0 : 3e9
+        x = (_pm_next!(g) * 2 - 1) * s
+        y = (_pm_next!(g) * 2 - 1) * s
+        z = (_pm_next!(g) * 2 - 1) * s
+        push!(vals, Diff3D.improved_noise(x, y, z))
+    end
+    @test vals[1:3] == [-0.3129413653566252, 0.1467772163474088, -0.5445284424654825]
+    @test _sha_hex(join(_hex64.(vals), ",")) ==
+          "578763c4bdc3ba8b42babd9a33a306087a276f99f861544ad16e6810202ae69a"
+    special = [Diff3D.improved_noise(p...) for p in
+               ((0.5, 0.25, 0.75), (-0.5, -1.25, 2.75), (3, 4, 5), (255.5, 256.5, -256.5),
+                (1e10 + 0.5, -1e10 + 0.25, 7.125))]
+    @test special == [-0.4098787307739258, -0.2264237403869629, 0.0, -0.125,
+                      -0.025135040283203125]
+    @test isnan(Diff3D.improved_noise(Inf, 0.0, 0.0)) && isnan(Diff3D.improved_noise(NaN, 1.0, 2.0))
+    # Derivatives flow through the interpolation (the cell index is constant).
+    f(t) = Diff3D.improved_noise(t, 0.3, 0.7)
+    h = 1e-6
+    @test isapprox(ForwardDiff.derivative(f, 1.4), (f(1.4 + h) - f(1.4 - h)) / (2h); atol=1e-7)
+    @test ForwardDiff.derivative(f, 1.4) != 0
 end
