@@ -51,6 +51,19 @@ end
 @inline _has_render_fog(::Nothing) = false
 @inline _has_render_fog(state::_RenderViewState) = state.model !== nothing
 
+# three.js MeshDepthMaterial and MeshNormalMaterial have no `fog` property, so
+# WebGLPrograms sets useFog false and their shaders (depth.glsl.js,
+# meshnormal.glsl.js) include no fog chunk: scene fog never reaches them. Their
+# meshes draw into the target without the fog model, keeping its depth encoding.
+@inline function _material_fog_target(rt::RenderTarget{T}, mat) where {T}
+    mat isa Union{MeshDepthMaterial,MeshNormalMaterial} || return rt
+    state = rt.view_state
+    _has_render_fog(state) || return rt
+    unfogged = iszero(state.inv_log_far) ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
+end
+
 @inline _render_encoded_depth(::Nothing, ndc_z, w) = ndc_z
 @inline _render_encoded_depth(state::_RenderViewState, ndc_z, w) =
     iszero(state.inv_log_far) ? ndc_z : _encode_log_depth(w, state.inv_log_far)
@@ -1213,6 +1226,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                   stamp_id::Int;
                                   mirrored::Union{Nothing,Bool}=nothing) where {M<:AbstractMaterial}
     _validate_material_parameters(mat)
+    rt = _material_fog_target(rt, mat)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
     _validate_depth_material(mat)
     W, H = rt.width, rt.height
@@ -3170,6 +3184,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               flat_attr_tri=nothing,
                               flat_attr_clipped=nothing,
                               flat_iw=nothing)
+    rt = _material_fog_target(rt, mat)
     W, H = rt.width, rt.height
     modelview = view * world_mat
     blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)

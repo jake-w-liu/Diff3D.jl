@@ -1262,6 +1262,7 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
                                      flat_attr_clipped=nothing,
                                      flat_iw=nothing,
                                      mirrored::Union{Nothing,Bool}=nothing)
+    rt = _material_fog_target(rt, mat)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
     if _has_render_fog(rt.view_state) || _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
@@ -2316,6 +2317,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
                                         xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                         cache::Union{Nothing,RenderCache})
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
+    rt = _material_fog_target(rt, mat)
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
     alpha = _primitive_blend_alpha(mat)
     blending = _blend_state(mat)
