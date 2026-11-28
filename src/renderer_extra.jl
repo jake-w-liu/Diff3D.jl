@@ -3984,8 +3984,9 @@ const _TILED_WIREFRAME_ITEMS_STEP = 0x04
 # Faces of the jobs recorded per window. The frame is shaded and projected one
 # window at a time, so record storage is bounded by the window (or by one mesh
 # larger than it) instead of growing with the scene, while each window costs
-# two parallel launches.
-const _TILED_WINDOW_FACES = 16384
+# two parallel launches. Meshes are the unit of parallel shading, so a window
+# holds several typical meshes (about 7 MB of records at 112 B per triangle).
+const _TILED_WINDOW_FACES = 65536
 
 function _prepare_tiled_steps!(shared::RenderCache, meshes::Vector{Mesh},
                                instanced::Vector{InstancedMesh},

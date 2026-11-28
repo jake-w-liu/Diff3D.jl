@@ -108,7 +108,7 @@ end
     scene = Scene()
     add!(scene, AmbientLight(intensity=0.3))
     add!(scene, DirectionalLight())
-    spheres = InstancedMesh(SphereGeometry(radius=0.2, width_segments=16, height_segments=8),
+    spheres = InstancedMesh(SphereGeometry(radius=0.2, width_segments=32, height_segments=16),
                             MeshLambertMaterial(color=Color3(0.8, 0.5, 0.3)), 90)
     for index in 1:90
         set_instance_matrix!(spheres, index,
