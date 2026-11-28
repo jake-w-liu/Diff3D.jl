@@ -2104,3 +2104,231 @@ function image_srgb_to_linear(image::AbstractArray{T}) where {T<:AbstractFloat}
 end
 image_srgb_to_linear(image::AbstractArray) = throw(ArgumentError(
     "image_srgb_to_linear supports UInt8 and floating-point images, got $(eltype(image))"))
+
+# ========================== ColorManagement ==========================
+# three.js src/math/ColorManagement.js and the ColorSpaces addon
+# (examples/jsm/math/ColorSpaces.js): a registry of colour spaces and
+# conversions between them. Diff3D renders in linear sRGB (`:linear`) always;
+# there is deliberately no mutable working-space or `enabled` setting.
+
+"""
+    ColorSpaceDefinition(; primaries, white_point, transfer, to_xyz, from_xyz,
+                         luminance_coefficients, tone_mapping_mode=:standard,
+                         drawing_buffer_color_space=nothing,
+                         unpack_color_space=nothing)
+
+One colour space of the [`color_management_define!`](@ref) registry, the fields
+of a three.js `ColorManagement.spaces` entry: `primaries` (the xy
+chromaticities of red, green and blue, six numbers), `white_point` (xy),
+`transfer` (`:linear` or `:srgb`), `to_xyz` and `from_xyz` (`Mat3` between the
+space's linear RGB and CIE XYZ), `luminance_coefficients` (three weights),
+`tone_mapping_mode` (`outputColorSpaceConfig.toneMappingMode`, `:standard` or
+`:extended`), `drawing_buffer_color_space` and `unpack_color_space` (the
+`outputColorSpaceConfig` and `workingColorSpaceConfig` names, or `nothing`
+for a space without that configuration, i.e. one that is not an output or a
+working space).
+Values must be finite; anything else raises `ArgumentError`. These are
+metadata and conversion data only: no renderer reads them.
+"""
+struct ColorSpaceDefinition
+    primaries::NTuple{6,Float64}
+    white_point::NTuple{2,Float64}
+    transfer::Symbol
+    to_xyz::Mat3{Float64}
+    from_xyz::Mat3{Float64}
+    luminance_coefficients::NTuple{3,Float64}
+    tone_mapping_mode::Symbol
+    drawing_buffer_color_space::Union{Nothing,Symbol}
+    unpack_color_space::Union{Nothing,Symbol}
+end
+
+function _color_space_numbers(values, n::Int, name::String)
+    length(values) == n || throw(ArgumentError("ColorSpaceDefinition $name needs $n numbers"))
+    out = ntuple(i -> Float64(values[firstindex(values) + i - 1]), n)
+    all(isfinite, out) || throw(ArgumentError("ColorSpaceDefinition $name must be finite"))
+    return out
+end
+function _color_space_matrix(m::Mat3, name::String)
+    all(isfinite, m.e) || throw(ArgumentError("ColorSpaceDefinition $name must be finite"))
+    return convert(Mat3{Float64}, m)
+end
+
+function ColorSpaceDefinition(; primaries, white_point, transfer::Symbol, to_xyz::Mat3,
+                              from_xyz::Mat3, luminance_coefficients,
+                              tone_mapping_mode::Symbol=:standard,
+                              drawing_buffer_color_space::Union{Nothing,Symbol}=nothing,
+                              unpack_color_space::Union{Nothing,Symbol}=nothing)
+    transfer === :linear || transfer === :srgb || throw(ArgumentError(
+        "ColorSpaceDefinition transfer must be :linear or :srgb, got $(repr(transfer))"))
+    tone_mapping_mode === :standard || tone_mapping_mode === :extended || throw(ArgumentError(
+        "ColorSpaceDefinition tone_mapping_mode must be :standard or :extended, got $(repr(tone_mapping_mode))"))
+    return ColorSpaceDefinition(_color_space_numbers(primaries, 6, "primaries"),
+                                _color_space_numbers(white_point, 2, "white_point"), transfer,
+                                _color_space_matrix(to_xyz, "to_xyz"),
+                                _color_space_matrix(from_xyz, "from_xyz"),
+                                _color_space_numbers(luminance_coefficients, 3,
+                                                     "luminance_coefficients"),
+                                tone_mapping_mode, drawing_buffer_color_space, unpack_color_space)
+end
+
+# Matrix3.set takes rows; Mat3 stores columns.
+_mat3_rows(a, b, c, d, e, f, g, h, i) = Mat3((a, d, g, b, e, h, c, f, i))
+
+const _REC709_PRIMARIES = (0.640, 0.330, 0.300, 0.600, 0.150, 0.060)
+const _REC709_LUMINANCE = (0.2126, 0.7152, 0.0722)
+const _P3_PRIMARIES = (0.680, 0.320, 0.265, 0.690, 0.150, 0.060)
+const _P3_LUMINANCE = (0.2289, 0.6917, 0.0793)
+const _REC2020_PRIMARIES = (0.708, 0.292, 0.170, 0.797, 0.131, 0.046)
+const _REC2020_LUMINANCE = (0.2627, 0.6780, 0.0593)
+const _D65 = (0.3127, 0.3290)
+const _LINEAR_REC709_TO_XYZ = _mat3_rows(0.4123908, 0.3575843, 0.1804808,
+                                         0.2126390, 0.7151687, 0.0721923,
+                                         0.0193308, 0.1191948, 0.9505322)
+const _XYZ_TO_LINEAR_REC709 = _mat3_rows(3.2409699, -1.5373832, -0.4986108,
+                                         -0.9692436, 1.8759675, 0.0415551,
+                                         0.0556301, -0.2039770, 1.0569715)
+const _LINEAR_DISPLAY_P3_TO_XYZ = _mat3_rows(0.4865709, 0.2656677, 0.1982173,
+                                             0.2289746, 0.6917385, 0.0792869,
+                                             0.0000000, 0.0451134, 1.0439444)
+const _XYZ_TO_LINEAR_DISPLAY_P3 = _mat3_rows(2.4934969, -0.9313836, -0.4027108,
+                                             -0.8294890, 1.7626641, 0.0236247,
+                                             0.0358458, -0.0761724, 0.9568845)
+const _LINEAR_REC2020_TO_XYZ = _mat3_rows(0.6369580, 0.1446169, 0.1688810,
+                                          0.2627002, 0.6779981, 0.0593017,
+                                          0.0000000, 0.0280727, 1.0609851)
+const _XYZ_TO_LINEAR_REC2020 = _mat3_rows(1.7166512, -0.3556708, -0.2533663,
+                                          -0.6666844, 1.6164812, 0.0157685,
+                                          0.0176399, -0.0427706, 0.9421031)
+
+# three.js ColorManagement's two core spaces and every ColorSpaces addon space,
+# under Diff3D's names (`:linear` and `:srgb` are the names Diff3D's colorspace
+# arguments already use for LinearSRGBColorSpace and SRGBColorSpace).
+function _builtin_color_spaces()
+    rec709(transfer; kwargs...) = ColorSpaceDefinition(; primaries=_REC709_PRIMARIES,
+        white_point=_D65, transfer=transfer, to_xyz=_LINEAR_REC709_TO_XYZ,
+        from_xyz=_XYZ_TO_LINEAR_REC709, luminance_coefficients=_REC709_LUMINANCE, kwargs...)
+    p3(transfer; kwargs...) = ColorSpaceDefinition(; primaries=_P3_PRIMARIES,
+        white_point=_D65, transfer=transfer, to_xyz=_LINEAR_DISPLAY_P3_TO_XYZ,
+        from_xyz=_XYZ_TO_LINEAR_DISPLAY_P3, luminance_coefficients=_P3_LUMINANCE, kwargs...)
+    return Dict{Symbol,ColorSpaceDefinition}(
+        :linear => rec709(:linear; unpack_color_space=:srgb, drawing_buffer_color_space=:srgb),
+        :srgb => rec709(:srgb; drawing_buffer_color_space=:srgb),
+        :extended_srgb => rec709(:srgb; drawing_buffer_color_space=:srgb,
+                                 tone_mapping_mode=:extended),
+        :display_p3 => p3(:srgb; drawing_buffer_color_space=:display_p3),
+        :linear_display_p3 => p3(:linear; unpack_color_space=:display_p3,
+                                 drawing_buffer_color_space=:display_p3),
+        :linear_rec2020 => ColorSpaceDefinition(; primaries=_REC2020_PRIMARIES,
+            white_point=_D65, transfer=:linear, to_xyz=_LINEAR_REC2020_TO_XYZ,
+            from_xyz=_XYZ_TO_LINEAR_REC2020, luminance_coefficients=_REC2020_LUMINANCE))
+end
+
+# Readers load the current Dict without locking; color_management_define!
+# replaces it with an extended copy under the lock (copy on write).
+const _COLOR_SPACES = Ref(_builtin_color_spaces())
+const _COLOR_SPACES_LOCK = ReentrantLock()
+
+@noinline _throw_unknown_color_space(space) = throw(ArgumentError(
+    "unknown colour space $(repr(space)); registered: $(join(sort!(collect(keys(_COLOR_SPACES[]))), ", "))"))
+
+# `haskey` then `getindex` rather than `get(..., nothing)`: a Union with this
+# non-isbits struct would be boxed on every lookup.
+@inline function _color_space(space::Symbol)
+    spaces = _COLOR_SPACES[]
+    haskey(spaces, space) || _throw_unknown_color_space(space)
+    return spaces[space]
+end
+
+"""
+    color_management_define!(spaces::Pair{Symbol,ColorSpaceDefinition}...) -> Vector{Symbol}
+    color_management_define!(spaces::AbstractDict{Symbol,ColorSpaceDefinition})
+
+Add or replace colour spaces in the registry [`color_convert`](@ref) and the
+`color_management_*` queries use (three.js `ColorManagement.define`), and
+return the registered names. Built in are `:linear` (three.js
+`LinearSRGBColorSpace`), `:srgb` (`SRGBColorSpace`) and the ColorSpaces addon's
+`:display_p3`, `:linear_display_p3`, `:linear_rec2020` and `:extended_srgb`.
+`:none` (`NoColorSpace`) cannot be defined.
+
+The registry only converts colours. Diff3D's working colour space is always
+linear sRGB: there is no `ColorManagement.workingColorSpace` or `enabled`
+setting, and defining a space changes no rendering, loading or export.
+"""
+function color_management_define!(spaces::Pair{Symbol,ColorSpaceDefinition}...)
+    for (name, _) in spaces
+        name === :none && throw(ArgumentError("color_management_define! cannot define :none (NoColorSpace)"))
+    end
+    lock(_COLOR_SPACES_LOCK) do
+        updated = copy(_COLOR_SPACES[])
+        for (name, definition) in spaces
+            updated[name] = definition
+        end
+        _COLOR_SPACES[] = updated
+    end
+    return sort!(collect(keys(_COLOR_SPACES[])))
+end
+color_management_define!(spaces::AbstractDict{Symbol,ColorSpaceDefinition}) =
+    color_management_define!(pairs(spaces)...)
+
+"""
+    color_management_definition(space::Symbol) -> ColorSpaceDefinition
+    color_management_primaries(space::Symbol) -> NTuple{6,Float64}
+    color_management_transfer(space::Symbol) -> Symbol
+    color_management_tone_mapping_mode(space::Symbol) -> Symbol
+    color_management_luminance_coefficients(space::Symbol=:linear) -> Vec3{Float64}
+
+The registered definition of `space` and its fields (three.js
+`ColorManagement.spaces[space]`, `getPrimaries`, `getTransfer`,
+`getToneMappingMode`, `getLuminanceCoefficients`). As in three.js,
+`color_management_transfer(:none)` is `:linear`, the luminance coefficients
+default to the working space, which in Diff3D is always `:linear`, and the
+tone-mapping mode of a space with no output configuration
+(`drawing_buffer_color_space === nothing`, such as `:linear_rec2020`) is an
+error (three.js throws a `TypeError`). An unregistered name raises
+`ArgumentError`.
+"""
+color_management_definition(space::Symbol) = _color_space(space)
+@doc (@doc color_management_definition)
+color_management_primaries(space::Symbol) = _color_space(space).primaries
+@doc (@doc color_management_definition)
+color_management_transfer(space::Symbol) =
+    space === :none ? :linear : _color_space(space).transfer
+@doc (@doc color_management_definition)
+function color_management_tone_mapping_mode(space::Symbol)
+    definition = _color_space(space)
+    definition.drawing_buffer_color_space === nothing && throw(ArgumentError(
+        "colour space $(repr(space)) has no output configuration, so no tone-mapping mode"))
+    return definition.tone_mapping_mode
+end
+@doc (@doc color_management_definition)
+color_management_luminance_coefficients(space::Symbol=:linear) =
+    Vec3(_color_space(space).luminance_coefficients...)
+
+"""
+    color_convert(color::Color3, from::Symbol, to::Symbol) -> Color3
+
+`color` converted from colour space `from` to `to` (three.js
+`ColorManagement.convert`): decode an sRGB transfer, map through CIE XYZ when
+the primaries differ (`from`'s `to_xyz`, then `to`'s `from_xyz`), and encode an
+sRGB transfer, with three.js's matrices and its rounded `SRGBToLinear` and
+`LinearToSRGB` constants. When `from === to`, or either is `:none`
+(`NoColorSpace`), `color` is returned unchanged; an unregistered name raises
+`ArgumentError`. Primaries are compared by value, whereas three.js compares
+the arrays by identity; the two agree for every built-in space.
+
+three.js `workingToColorSpace(c, s)` and `colorSpaceToWorking(c, s)` are
+`color_convert(c, :linear, s)` and `color_convert(c, s, :linear)`: the working
+space is always linear sRGB and cannot be changed.
+"""
+function color_convert(color::Color3, from::Symbol, to::Symbol)
+    (from === to || from === :none || to === :none) && return color
+    source, target = _color_space(from), _color_space(to)
+    c = color
+    source.transfer === :srgb && (c = _color_map(_threejs_srgb_to_linear, c))
+    if source.primaries != target.primaries
+        c = color_apply_matrix3(c, source.to_xyz)
+        c = color_apply_matrix3(c, target.from_xyz)
+    end
+    target.transfer === :srgb && (c = _color_map(_threejs_linear_to_srgb, c))
+    return c
+end
