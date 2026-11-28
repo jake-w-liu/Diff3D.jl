@@ -18,6 +18,19 @@ function _fmt_rethrow_as_argument(f, context::AbstractString)
     end
 end
 
+# An ArgumentError from a constructor or parser, with the loader's context.
+function _fmt_with_context(f, context::AbstractString)
+    try
+        return f()
+    catch err
+        err isa ArgumentError && _fmt_error("$context: $(err.msg)")
+        rethrow()
+    end
+end
+
+# A number for an error message: integers without a fraction.
+_fmt_number(x::Float64) = isfinite(x) && isinteger(x) && abs(x) < 1e15 ? string(Int(x)) : string(x)
+
 _fmt_zlib(data::AbstractVector{UInt8}, max_output::Int, context::AbstractString) =
     _fmt_rethrow_as_argument(() -> _zlib_inflate(data, max_output, nothing), context)
 
@@ -1591,3 +1604,923 @@ end
 Read the VTK file at `path` with [`parse_vtk`](@ref).
 """
 load_vtk(path::AbstractString) = parse_vtk(read(path))
+
+# ================================= 3MF =================================
+# three.js r186 examples/jsm/loaders/3MFLoader.js on a zip reader that follows
+# fflate unzipSync (examples/jsm/libs/fflate.module.js:2632-2675).
+
+const _TMF_CONTEXT = "3MF"
+# Bytes inflated from the archive in total: entries are inflated only when
+# read and each is bounded by its declared size, so a zip bomb fails here.
+const _TMF_MAX_INFLATED = 1 << 30
+# Objects created while building (meshes, groups and clones), and the depth of
+# nested components: an object made of two copies of the previous one doubles
+# the scene at every level.
+const _TMF_MAX_NODES = 250_000
+const _TMF_MAX_DEPTH = 256
+# A triangle property that is absent, or present but not an index.
+const _TMF_ABSENT = -1
+const _TMF_INVALID = -2
+
+@noinline _tmf_error(msg::AbstractString) = _fmt_error("$_TMF_CONTEXT: $msg")
+
+struct _ZipEntry
+    method::Int
+    flags::Int
+    csize::Int
+    usize::Int
+    header::Int     # 0-based offset of the local file header
+end
+
+struct _ZipArchive
+    bytes::Vector{UInt8}
+    names::Vector{String}               # first-insertion order (JS object keys)
+    entries::Dict{String,_ZipEntry}     # a repeated name keeps its last entry
+end
+
+function _zip_need(bytes, offset::Int, n::Int)
+    (offset >= 0 && n >= 0 && offset <= length(bytes) - n) ||
+        _tmf_error("the zip archive is truncated")
+    return nothing
+end
+_zip_u16(b, o::Int) = (_zip_need(b, o, 2); Int(b[o + 1]) | Int(b[o + 2]) << 8)
+_zip_u32(b, o::Int) = (_zip_need(b, o, 4); _zip_u16(b, o) | _zip_u16(b, o + 2) << 16)
+function _zip_u64(b, o::Int)
+    lo = _zip_u32(b, o)
+    hi = _zip_u32(b, o + 4)
+    hi < (1 << 31) || _tmf_error("a zip64 size or offset is out of range")
+    return lo | hi << 32
+end
+
+# fflate strFromU8: UTF-8 when general-purpose flag bit 11 is set, Latin-1
+# otherwise; TextDecoder replaces malformed UTF-8.
+function _zip_name(bytes, first::Int, n::Int, utf8::Bool)
+    raw = view(bytes, (first + 1):(first + n))
+    utf8 || return String(Char.(raw))
+    s = String(copy(raw))
+    isvalid(s) && return s
+    return String(map(c -> isvalid(c) ? c : '�', collect(s)))
+end
+
+function _zip_archive(data::AbstractVector{UInt8})
+    bytes = Vector{UInt8}(data)
+    n = length(bytes)
+    n >= 22 || _tmf_error("the data is not a zip archive")
+    # Backwards search for the end of central directory record.
+    e = n - 22
+    lo = max(0, n - 65559)
+    while _zip_u32(bytes, e) != 0x06054b50
+        e == lo && _tmf_error("the data is not a zip archive (no end of central directory)")
+        e -= 1
+    end
+    count = _zip_u16(bytes, e + 8)
+    offset = _zip_u32(bytes, e + 16)
+    zip64 = offset == 0xffffffff || count == 65535
+    if zip64
+        locator = e >= 12 ? _zip_u32(bytes, e - 12) : -1
+        zip64 = locator >= 0 && locator <= n - 56 && _zip_u32(bytes, locator) == 0x06064b50
+        if zip64
+            count = _zip_u32(bytes, locator + 32)
+            offset = _zip_u32(bytes, locator + 48)
+        end
+    end
+    names = String[]
+    entries = Dict{String,_ZipEntry}()
+    for _ in 1:count
+        _zip_need(bytes, offset, 46)
+        flags = _zip_u16(bytes, offset + 8)
+        method = _zip_u16(bytes, offset + 10)
+        csize = _zip_u32(bytes, offset + 20)
+        usize = _zip_u32(bytes, offset + 24)
+        name_len = _zip_u16(bytes, offset + 28)
+        extra_len = _zip_u16(bytes, offset + 30)
+        comment_len = _zip_u16(bytes, offset + 32)
+        header = _zip_u32(bytes, offset + 42)
+        _zip_need(bytes, offset + 46, name_len)
+        name = _zip_name(bytes, offset + 46, name_len, (flags & 0x0800) != 0)
+        extra = offset + 46 + name_len
+        if zip64 && csize == 0xffffffff
+            # fflate z64e: the zip64 extended information field (id 1).
+            b = extra
+            stop = extra + extra_len
+            while true
+                b + 4 <= stop || _tmf_error("a zip64 entry has no zip64 extra field")
+                _zip_u16(bytes, b) == 1 && break
+                b += 4 + _zip_u16(bytes, b + 2)
+            end
+            b + 28 <= stop || _tmf_error("the zip64 extra field is truncated")
+            usize = _zip_u64(bytes, b + 4)
+            csize = _zip_u64(bytes, b + 12)
+            header = _zip_u64(bytes, b + 20)
+        end
+        (method == 0 || method == 8) ||
+            _tmf_error("zip entry $name uses unsupported compression method $method")
+        (flags & 0x0001) == 0 || _tmf_error("zip entry $name is encrypted")
+        haskey(entries, name) || push!(names, name)
+        entries[name] = _ZipEntry(method, flags, csize, usize, header)
+        offset = extra + extra_len + comment_len
+    end
+    return _ZipArchive(bytes, names, entries)
+end
+
+# The bytes of one entry; `budget` is what may still be inflated.
+function _zip_read(zip::_ZipArchive, name::String, budget::Base.RefValue{Int})
+    entry = zip.entries[name]
+    bytes = zip.bytes
+    h = entry.header
+    _zip_need(bytes, h, 30)
+    start = h + 30 + _zip_u16(bytes, h + 26) + _zip_u16(bytes, h + 28)
+    _zip_need(bytes, start, entry.csize)
+    raw = view(bytes, (start + 1):(start + entry.csize))
+    entry.method == 0 && return Vector{UInt8}(raw)
+    entry.usize <= budget[] ||
+        _tmf_error("zip entry $name inflates to $(entry.usize) bytes, more than the " *
+                   "$(_TMF_MAX_INFLATED)-byte limit for an archive")
+    out = _fmt_inflate(raw, entry.usize, "3MF: zip entry $name")
+    length(out) == entry.usize ||
+        _tmf_error("zip entry $name inflates to $(length(out)) bytes, not the declared $(entry.usize)")
+    budget[] -= entry.usize
+    return out
+end
+
+# ---- file-name patterns of 3MFLoader.js:170-194 ----
+
+@inline _js_line_terminator(c::Char) = c == '\n' || c == '\r' || c == ' ' || c == ' '
+# A character that `.` matches: one UTF-16 code unit that ends no line.
+@inline _js_dot(c::Char) = !_js_line_terminator(c) && UInt32(c) <= 0xffff
+
+# /\_rels\/.rels$/
+function _tmf_is_rels(name::String)
+    cs = collect(name)
+    n = length(cs)
+    n >= 11 || return false
+    return String(cs[(n - 10):(n - 5)]) == "_rels/" && _js_dot(cs[n - 4]) &&
+           String(cs[(n - 3):n]) == "rels"
+end
+
+# /3D\/_rels\/.*\.model\.rels$/
+function _tmf_is_model_rels(name::String)
+    cs = collect(name)
+    n = length(cs)
+    tail = n - 10                       # first character of ".model.rels"
+    tail >= 10 && String(cs[tail:n]) == ".model.rels" || return false
+    clean = tail                        # cs[clean:tail-1] has no line terminator
+    while clean > 1 && !_js_line_terminator(cs[clean - 1])
+        clean -= 1
+    end
+    for s in 1:(tail - 9)
+        String(cs[s:(s + 8)]) == "3D/_rels/" && s + 9 >= clean && return true
+    end
+    return false
+end
+
+# /^3D\/[^\/]*\.model$/
+function _tmf_is_root_model(name::String)
+    startswith(name, "3D/") && endswith(name, ".model") && ncodeunits(name) >= 9 || return false
+    return !occursin('/', SubString(name, 4, prevind(name, ncodeunits(name) - 5)))
+end
+
+# /^3D\/.*\/.*\.model$/
+function _tmf_is_sub_model(name::String)
+    startswith(name, "3D/") && endswith(name, ".model") && ncodeunits(name) >= 10 || return false
+    middle = SubString(name, 4, prevind(name, ncodeunits(name) - 5))
+    return occursin('/', middle) && !any(_js_line_terminator, middle)
+end
+
+# /^3D\/Textures?\/.*/
+_tmf_is_texture(name::String) = startswith(name, "3D/Texture/") || startswith(name, "3D/Textures/")
+
+# ---- model data (3MFLoader.js:278-987) ----
+
+mutable struct _TMFMesh
+    vertices::Vector{Float64}
+    triangles::Vector{Int}          # 0-based v1 v2 v3
+    props::Vector{Int}              # p1 p2 p3 per triangle, or _TMF_ABSENT / _TMF_INVALID
+    pids::Vector{Int}               # per triangle: index into pid_names, 0 when absent
+    pid_names::Vector{String}
+end
+
+mutable struct _TMFObject
+    id::String
+    pid::Union{Nothing,String}
+    pindex::Union{Nothing,String}
+    name::String
+    mesh::Union{Nothing,_TMFMesh}
+    components::Union{Nothing,Vector{Tuple{String,Union{Nothing,Mat4{Float64}}}}}
+    group::Union{Nothing,Group}     # getBuild cache
+    size::Int                       # objects in `group`, itself included
+    depth::Int                      # levels in `group`, itself included
+    building::Bool
+end
+
+mutable struct _TMFBase
+    name::String
+    displaycolor::Union{Nothing,String}
+    displaypropertiesid::Union{Nothing,String}
+    index::Int
+    material::Any                   # getBuild cache
+end
+
+struct _TMFTexture2D
+    path::Union{Nothing,String}
+    tilestyleu::Union{Nothing,String}
+    tilestylev::Union{Nothing,String}
+    filter::Union{Nothing,String}
+end
+
+mutable struct _TMFTextureGroup
+    texid::Union{Nothing,String}
+    uvs::Vector{Float64}
+    built::Bool
+    texture::Any                    # getBuild cache (nothing: no texture2d)
+end
+
+struct _TMFModel
+    basematerials::Dict{String,Vector{_TMFBase}}
+    texture2d::Dict{String,_TMFTexture2D}
+    colorgroup::Dict{String,Vector{Float64}}
+    pbmetallic::Dict{String,Vector{Tuple{Float64,Float64}}}   # (metallicness, roughness)
+    texture2dgroup::Dict{String,_TMFTextureGroup}
+    objects::Dict{String,_TMFObject}
+    object_order::Vector{String}
+    build::Union{Nothing,Vector{Tuple{String,Union{Nothing,Mat4{Float64}}}}}
+end
+
+# Dictionary keys of the `{ [id]: data }` maps: getAttribute's null becomes "null".
+_tmf_key(value::Union{Nothing,String}) = value === nothing ? "null" : value
+_tmf_truthy(value::Union{Nothing,String}) = value !== nothing && !isempty(value)
+
+# A querySelector on the document: the root element itself or a descendant.
+function _tmf_select_document(doc::_XMLDoc, name::String)
+    id = _xml_id(doc, name)
+    id != 0 && doc.lname[doc.root] == id && return doc.root
+    return _xml_select_first(doc, doc.root, name)
+end
+function _tmf_select_document_all(doc::_XMLDoc, name::String)
+    id = _xml_id(doc, name)
+    found = _xml_descendants(doc, doc.root, name; local_name=true)
+    id != 0 && doc.lname[doc.root] == id && pushfirst!(found, doc.root)
+    return found
+end
+
+# The namespace URI of an element (Node.namespaceURI), or nothing.
+function _xml_namespace(doc::_XMLDoc, node::Int)
+    qname = doc.names[doc.name[node]]
+    colon = findfirst(':', qname)
+    decl = colon === nothing ? "xmlns" : "xmlns:" * qname[1:(colon - 1)]
+    p = node
+    while p != 0
+        value = _xml_attr(doc, p, decl)
+        value === nothing || return isempty(value) ? nothing : value
+        p = doc.parent[p]
+    end
+    return nothing
+end
+
+# parseFloat / parseInt of an attribute read in place (NaN when absent).
+function _tmf_attr_float(doc::_XMLDoc, node::Int, aid::Int)
+    aid == 0 && return NaN
+    r = _xml_attr_range(doc, node, aid)
+    r === nothing && return _js_parse_float(_xml_attr(doc, node, doc.names[aid]))
+    return r[1] == 0 ? NaN : _js_parse_float(doc.src, r[1], r[2])
+end
+function _tmf_attr_int(doc::_XMLDoc, node::Int, aid::Int)
+    aid == 0 && return NaN
+    r = _xml_attr_range(doc, node, aid)
+    r === nothing && return _js_parse_int(_xml_attr(doc, node, doc.names[aid]))
+    return r[1] == 0 ? NaN : _js_parse_int(doc.src, r[1], r[2])
+end
+# `if ( attribute )`: present and not empty.
+function _tmf_attr_truthy(doc::_XMLDoc, node::Int, aid::Int)
+    aid == 0 && return false
+    r = _xml_attr_range(doc, node, aid)
+    r === nothing && return !isempty(_xml_attr(doc, node, doc.names[aid]))
+    return r[1] != 0 && r[2] >= r[1]
+end
+
+@inline _tmf_index(value::Float64) =
+    isfinite(value) && value >= 0 && value <= 2.0^53 ? Int(value) : _TMF_INVALID
+
+# The pid of a triangle as an index into `names` (interned without allocating
+# for a name seen before).
+function _tmf_intern_pid!(names::Vector{String}, doc::_XMLDoc, node::Int, aid::Int)
+    r = _xml_attr_range(doc, node, aid)
+    if r === nothing
+        value = _xml_attr(doc, node, doc.names[aid])
+        k = findfirst(==(value), names)
+        k === nothing || return k
+        push!(names, value)
+        return length(names)
+    end
+    bytes = codeunits(doc.src)
+    n = r[2] - r[1] + 1
+    @inbounds for k in eachindex(names)
+        name = codeunits(names[k])
+        length(name) == n || continue
+        same = true
+        for t in 1:n
+            if name[t] != bytes[r[1] + t - 1]
+                same = false
+                break
+            end
+        end
+        same && return k
+    end
+    push!(names, _xml_sub(doc.src, r[1], r[2]))
+    return length(names)
+end
+
+# 3MFLoader.js:536-626 parseMeshNode.
+function _tmf_parse_mesh(doc::_XMLDoc, node::Int, label::String)
+    for lattice in _xml_descendants(doc, node, "beamlattice"; local_name=true)
+        _xml_namespace(doc, lattice) ==
+        "http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02" &&
+            _tmf_error("$label: beam lattices are not supported")
+    end
+    vertex_nodes = _xml_select_pair(doc, node, "vertices", "vertex")
+    ax, ay, az = _xml_id(doc, "x"), _xml_id(doc, "y"), _xml_id(doc, "z")
+    vertices = Vector{Float64}(undef, 3 * length(vertex_nodes))
+    for (k, v) in enumerate(vertex_nodes)
+        x = _tmf_attr_float(doc, v, ax)
+        y = _tmf_attr_float(doc, v, ay)
+        z = _tmf_attr_float(doc, v, az)
+        isfinite(x) && isfinite(y) && isfinite(z) ||
+            _tmf_error("$label: vertex $(k - 1) has a coordinate that is not a finite number")
+        vertices[3k - 2] = x
+        vertices[3k - 1] = y
+        vertices[3k] = z
+    end
+    nv = length(vertex_nodes)
+    triangle_nodes = _xml_select_pair(doc, node, "triangles", "triangle")
+    nt = length(triangle_nodes)
+    triangles = Vector{Int}(undef, 3nt)
+    props = Vector{Int}(undef, 3nt)
+    pids = zeros(Int, nt)
+    pid_names = String[]
+    av = (_xml_id(doc, "v1"), _xml_id(doc, "v2"), _xml_id(doc, "v3"))
+    ap = (_xml_id(doc, "p1"), _xml_id(doc, "p2"), _xml_id(doc, "p3"))
+    apid = _xml_id(doc, "pid")
+    for (k, t) in enumerate(triangle_nodes)
+        for c in 1:3
+            value = _tmf_attr_int(doc, t, av[c])
+            index = _tmf_index(value)
+            0 <= index < nv ||
+                _tmf_error("$label: triangle $(k - 1) refers to vertex $(_fmt_number(value)) of $nv")
+            triangles[3(k - 1) + c] = index
+            props[3(k - 1) + c] = _tmf_attr_truthy(doc, t, ap[c]) ?
+                _tmf_index(_tmf_attr_int(doc, t, ap[c])) : _TMF_ABSENT
+        end
+        _tmf_attr_truthy(doc, t, apid) && (pids[k] = _tmf_intern_pid!(pid_names, doc, t, apid))
+    end
+    return _TMFMesh(vertices, triangles, props, pids, pid_names)
+end
+
+# 3MFLoader.js:733-752 parseTransform: `split( ' ' )` and parseFloat, so a
+# doubled or trailing space gives NaN there; here any whitespace separates the
+# twelve numbers and anything else raises.
+function _tmf_transform(value::String, label::String)
+    bytes = codeunits(value)
+    t = zeros(Float64, 12)
+    n = 0
+    p = 1
+    while true
+        i, j = _js_next_token(bytes, p, length(bytes))
+        i == 0 && break
+        n += 1
+        n <= 12 || _tmf_error("$label: transform has more than 12 numbers")
+        x = _js_number(value, i, j)
+        isfinite(x) || _tmf_error("$label: transform value $(_fmt_snippet(value, i, j)) is not a finite number")
+        t[n] = x
+        p = j + 1
+    end
+    n == 12 || _tmf_error("$label: transform has $n numbers, not 12")
+    return Mat4{Float64}((t[1], t[2], t[3], 0.0, t[4], t[5], t[6], 0.0,
+                          t[7], t[8], t[9], 0.0, t[10], t[11], t[12], 1.0))
+end
+
+_tmf_optional_transform(doc::_XMLDoc, node::Int, label::String) =
+    (v = _xml_attr(doc, node, "transform"); _tmf_truthy(v) ? _tmf_transform(v, label) : nothing)
+
+# Color.setStyle( s.substring( 0, 7 ), SRGBColorSpace ).
+function _tmf_color(value::Union{Nothing,String}, label::String)
+    value === nothing && _tmf_error("$label has no color")
+    all(c -> UInt32(c) <= 0xffff, value) || _tmf_error("$label: color $value is not #RRGGBB or #RRGGBBAA")
+    return _fmt_with_context(() -> color_from_style(first(value, 7)), "$_TMF_CONTEXT: $label")
+end
+
+function _tmf_parse_model(text::String, part::String)
+    doc = _xml_parse(text, "$_TMF_CONTEXT $part")
+    model = _tmf_select_document(doc, "model")
+    model == 0 && _tmf_error("$part has no model element")
+    resources = _xml_select_first(doc, model, "resources")
+    resources == 0 && _tmf_error("$part has no resources element")
+    basematerials = Dict{String,Vector{_TMFBase}}()
+    for g in _xml_descendants(doc, resources, "basematerials"; local_name=true)
+        bases = _TMFBase[]
+        for (i, b) in enumerate(_xml_descendants(doc, g, "base"; local_name=true))
+            push!(bases, _TMFBase(something(_xml_attr(doc, b, "name"), ""),
+                                  _xml_attr(doc, b, "displaycolor"),
+                                  _xml_attr(doc, b, "displaypropertiesid"), i - 1, nothing))
+        end
+        basematerials[_tmf_key(_xml_attr(doc, g, "id"))] = bases
+    end
+    texture2d = Dict{String,_TMFTexture2D}()
+    for t in _xml_descendants(doc, resources, "texture2d"; local_name=true)
+        texture2d[_tmf_key(_xml_attr(doc, t, "id"))] =
+            _TMFTexture2D(_xml_attr(doc, t, "path"), _xml_attr(doc, t, "tilestyleu"),
+                          _xml_attr(doc, t, "tilestylev"), _xml_attr(doc, t, "filter"))
+    end
+    colorgroup = Dict{String,Vector{Float64}}()
+    for g in _xml_descendants(doc, resources, "colorgroup"; local_name=true)
+        colors = Float64[]
+        for c in _xml_descendants(doc, g, "color"; local_name=true)
+            rgb = _tmf_color(_xml_attr(doc, c, "color"), "$part colorgroup color")
+            push!(colors, rgb.r, rgb.g, rgb.b)
+        end
+        colorgroup[_tmf_key(_xml_attr(doc, g, "id"))] = colors
+    end
+    pbmetallic = Dict{String,Vector{Tuple{Float64,Float64}}}()
+    for g in _xml_descendants(doc, resources, "pbmetallicdisplayproperties"; local_name=true)
+        pbmetallic[_tmf_key(_xml_attr(doc, g, "id"))] =
+            [(_js_parse_float(_xml_attr(doc, m, "metallicness")),
+              _js_parse_float(_xml_attr(doc, m, "roughness")))
+             for m in _xml_descendants(doc, g, "pbmetallic"; local_name=true)]
+    end
+    texture2dgroup = Dict{String,_TMFTextureGroup}()
+    au, av = _xml_id(doc, "u"), _xml_id(doc, "v")
+    for g in _xml_descendants(doc, resources, "texture2dgroup"; local_name=true)
+        coords = _xml_descendants(doc, g, "tex2coord"; local_name=true)
+        uvs = Vector{Float64}(undef, 2 * length(coords))
+        for (k, c) in enumerate(coords)
+            u = _tmf_attr_float(doc, c, au)
+            v = _tmf_attr_float(doc, c, av)
+            isfinite(u) && isfinite(v) ||
+                _tmf_error("$part: tex2coord $(k - 1) has a coordinate that is not a finite number")
+            uvs[2k - 1] = u
+            uvs[2k] = v
+        end
+        texture2dgroup[_tmf_key(_xml_attr(doc, g, "id"))] =
+            _TMFTextureGroup(_xml_attr(doc, g, "texid"), uvs, false, nothing)
+    end
+    objects = Dict{String,_TMFObject}()
+    order = String[]
+    for o in _xml_descendants(doc, resources, "object"; local_name=true)
+        id = _xml_attr(doc, o, "id")
+        _tmf_truthy(id) || _tmf_error("$part: an object has no id")
+        label = "$part object $id"
+        mesh_node = _xml_select_first(doc, o, "mesh")
+        mesh = mesh_node == 0 ? nothing : _tmf_parse_mesh(doc, mesh_node, label)
+        components = nothing
+        components_node = _xml_select_first(doc, o, "components")
+        if components_node != 0
+            components = Tuple{String,Union{Nothing,Mat4{Float64}}}[]
+            for c in _xml_descendants(doc, components_node, "component"; local_name=true)
+                oid = _xml_attr(doc, c, "objectid")
+                oid === nothing && _tmf_error("$label: a component has no objectid")
+                push!(components, (oid, _tmf_optional_transform(doc, c, label)))
+            end
+        end
+        name = _xml_attr(doc, o, "name")
+        pid = _xml_attr(doc, o, "pid")
+        pindex = _xml_attr(doc, o, "pindex")
+        haskey(objects, id) || push!(order, id)
+        objects[id] = _TMFObject(id, _tmf_truthy(pid) ? pid : nothing,
+                                 _tmf_truthy(pindex) ? pindex : nothing,
+                                 something(name, ""), mesh, components, nothing, 0, 0, false)
+    end
+    build = nothing
+    build_node = _xml_select_first(doc, model, "build")
+    if build_node != 0
+        build = Tuple{String,Union{Nothing,Mat4{Float64}}}[]
+        for item in _xml_descendants(doc, build_node, "item"; local_name=true)
+            oid = _xml_attr(doc, item, "objectid")
+            oid === nothing && _tmf_error("$part: a build item has no objectid")
+            push!(build, (oid, _tmf_optional_transform(doc, item, "$part build item")))
+        end
+    end
+    return _TMFModel(basematerials, texture2d, colorgroup, pbmetallic, texture2dgroup,
+                     objects, _js_key_order(order), build)
+end
+
+# ---- scene building (3MFLoader.js:989-1800) ----
+
+mutable struct _TMFState
+    zip::_ZipArchive
+    budget::Base.RefValue{Int}
+    textures::Dict{String,String}       # relationship target => zip entry
+    objects::Dict{String,_TMFObject}    # the `objects` map shared by every model part
+    nodes::Int                          # objects created so far
+end
+
+function _tmf_texture(state::_TMFState, model::_TMFModel, group::_TMFTextureGroup)
+    group.built && return group.texture
+    group.built = true
+    texture2d = get(model.texture2d, _tmf_key(group.texid), nothing)
+    texture2d === nothing && return (group.texture = nothing)
+    path = _tmf_key(texture2d.path)
+    entry = get(state.textures, path, nothing)
+    entry === nothing && _tmf_error("texture $path is not a part of the archive named by a model relationship")
+    bytes = _zip_read(state.zip, entry, state.budget)
+    (_is_png_bytes(bytes) || _is_jpeg_bytes(bytes)) ||
+        _tmf_error("texture $path is not a PNG or JPEG image")
+    image = _fmt_rethrow_as_argument(() -> _decode_image_bytes(bytes, path), "3MF: texture $path")
+    wrap(style) = style == "mirror" ? :mirror : (style == "none" || style == "clamp") ? :clamp : :repeat
+    filter = texture2d.filter
+    tex = if filter == "linear"
+        Texture(image; wrap_s=wrap(texture2d.tilestyleu), wrap_t=wrap(texture2d.tilestylev),
+                filter=:bilinear, min_filter=:linear, mag_filter=:linear)
+    elseif filter == "nearest"
+        Texture(image; wrap_s=wrap(texture2d.tilestyleu), wrap_t=wrap(texture2d.tilestylev),
+                filter=:nearest, min_filter=:nearest, mag_filter=:nearest)
+    else
+        t = Texture(image; wrap_s=wrap(texture2d.tilestyleu), wrap_t=wrap(texture2d.tilestylev),
+                    filter=:bilinear, min_filter=:linear_mipmap_linear, mag_filter=:linear)
+        generate_mipmaps!(t)
+        t
+    end
+    return (group.texture = tex)
+end
+
+# 3MFLoader.js:1591-1634 buildBasematerial.
+function _tmf_base_material(model::_TMFModel, base::_TMFBase, label::String)
+    base.material === nothing || return base.material
+    displaycolor = base.displaycolor
+    displaycolor === nothing && _tmf_error("$label: base material $(base.index) has no displaycolor")
+    color = _tmf_color(displaycolor, "$label base material $(base.index)")
+    opacity = 1.0
+    if length(displaycolor) == 9
+        alpha = _js_parse_int_radix16(String(collect(displaycolor)[8:9]))
+        opacity = alpha / 255
+    end
+    properties = base.displaypropertiesid === nothing ? nothing :
+                 get(model.pbmetallic, base.displaypropertiesid, nothing)
+    base.material = if properties === nothing
+        _fmt_with_context(() -> MeshPhongMaterial(; color=color, opacity=opacity),
+                          "$_TMF_CONTEXT: $label base material $(base.index)")
+    else
+        base.index < length(properties) ||
+            _tmf_error("$label: display properties $(base.displaypropertiesid) have no entry $(base.index)")
+        metalness, roughness = properties[base.index + 1]
+        _fmt_with_context(() -> MeshStandardMaterial(; color=color, opacity=opacity,
+                                                     metalness=metalness, roughness=roughness),
+                          "$_TMF_CONTEXT: $label base material $(base.index)")
+    end
+    return base.material
+end
+
+# parseInt( s, 16 ).
+function _js_parse_int_radix16(s::AbstractString)
+    t = String(s)
+    bytes = codeunits(t)
+    i, last = 1, length(bytes)
+    while i <= last && _js_space(bytes[i])
+        i += 1
+    end
+    negative = false
+    if i <= last && (bytes[i] == UInt8('+') || bytes[i] == UInt8('-'))
+        negative = bytes[i] == UInt8('-')
+        i += 1
+    end
+    if i + 1 <= last && bytes[i] == UInt8('0') && (bytes[i + 1] | 0x20) == UInt8('x')
+        i += 2
+    end
+    value = 0.0
+    digits = false
+    while i <= last
+        b = bytes[i]
+        d = _js_digit(b) ? Int(b - UInt8('0')) :
+            UInt8('a') <= (b | 0x20) <= UInt8('f') ? Int((b | 0x20) - UInt8('a')) + 10 : -1
+        d < 0 && break
+        value = 16value + d
+        digits = true
+        i += 1
+    end
+    digits || return NaN
+    return negative ? -value : value
+end
+
+# Number( pindex ) as an index (the object's default property index).
+function _tmf_number_index(value::Union{Nothing,String})
+    value === nothing && return _TMF_ABSENT
+    bytes = codeunits(value)
+    i, j = 1, length(bytes)
+    while i <= j && _js_space(bytes[i])
+        i += 1
+    end
+    while j >= i && _js_space(bytes[j])
+        j -= 1
+    end
+    return _tmf_index(_js_number(value, i, j))
+end
+
+# An array-index key ("0", "17"; not "01"), as basematerials[ pindex ] reads it.
+function _tmf_key_index(value::Union{Nothing,String})
+    value === nothing && return _TMF_ABSENT
+    (!isempty(value) && all(c -> '0' <= c <= '9', value) && (value == "0" || value[1] != '0') &&
+     ncodeunits(value) <= 15) || return _TMF_INVALID
+    return parse(Int, value)
+end
+
+function _tmf_positions(mesh::_TMFMesh, tris::Vector{Int})
+    out = Vector{Float64}(undef, 9 * length(tris))
+    v = mesh.vertices
+    @inbounds for (k, t) in enumerate(tris)
+        for c in 1:3
+            i = 3 * mesh.triangles[3(t - 1) + c]
+            o = 9(k - 1) + 3(c - 1)
+            out[o + 1] = v[i + 1]
+            out[o + 2] = v[i + 2]
+            out[o + 3] = v[i + 3]
+        end
+    end
+    return out
+end
+
+_tmf_flat_geometry(positions::Vector{Float64}, uvs::Vector{Float64}=Float64[]) =
+    BufferGeometry(positions, Float64[], uvs, collect(1:(length(positions) ÷ 3)),
+                   length(positions) ÷ 3, length(positions) ÷ 9)
+
+# The property index of corner `c` of triangle `t` into a group of `count`
+# entries: p1 falls back to the object's pindex, p2 and p3 to p1.
+function _tmf_corner_index(mesh::_TMFMesh, t::Int, c::Int, fallback::Int, count::Int, label::String)
+    p1 = mesh.props[3(t - 1) + 1]
+    p1 == _TMF_ABSENT && (p1 = fallback)
+    p = c == 1 ? p1 : mesh.props[3(t - 1) + c]
+    p == _TMF_ABSENT && (p = p1)
+    0 <= p < count ||
+        _tmf_error("$label: triangle $(t - 1) has property index $(p < 0 ? "missing or invalid" : p) " *
+                   "for a group of $count")
+    return p
+end
+
+function _tmf_mesh_group(state::_TMFState, model::_TMFModel, obj::_TMFObject, label::String)
+    mesh = obj.mesh
+    nt = length(mesh.pids)
+    # analyzeObject: triangles by pid (the object's pid, then "default").
+    order = String[]
+    members = Dict{String,Vector{Int}}()
+    for t in 1:nt
+        key = mesh.pids[t] != 0 ? mesh.pid_names[mesh.pids[t]] :
+              obj.pid !== nothing ? obj.pid : "default"
+        list = get(members, key, nothing)
+        if list === nothing
+            list = Int[]
+            members[key] = list
+            push!(order, key)
+        end
+        push!(list, t)
+    end
+    meshes = Mesh[]
+    for key in _js_key_order(order)
+        tris = members[key]
+        if haskey(model.texture2dgroup, key)
+            group = model.texture2dgroup[key]
+            count = length(group.uvs) ÷ 2
+            fallback = _tmf_number_index(obj.pindex)
+            uvs = Vector{Float64}(undef, 6 * length(tris))
+            for (k, t) in enumerate(tris), c in 1:3
+                p = _tmf_corner_index(mesh, t, c, fallback, count, label)
+                uvs[6(k - 1) + 2c - 1] = group.uvs[2p + 1]
+                uvs[6(k - 1) + 2c] = group.uvs[2p + 2]
+            end
+            material = MeshPhongMaterial(; map=_tmf_texture(state, model, group))
+            push!(meshes, Mesh(_tmf_flat_geometry(_tmf_positions(mesh, tris), uvs), material;
+                               name=obj.name, flat_shading=true))
+        elseif haskey(model.basematerials, key)
+            bases = model.basematerials[key]
+            fallback = _tmf_key_index(obj.pindex)
+            by_index = Dict{Int,Vector{Int}}()
+            for t in tris
+                p = mesh.props[3(t - 1) + 1]
+                p == _TMF_ABSENT && (p = fallback)
+                0 <= p < length(bases) ||
+                    _tmf_error("$label: triangle $(t - 1) has base material index " *
+                               "$(p < 0 ? "missing or invalid" : p) for a group of $(length(bases))")
+                push!(get!(Vector{Int}, by_index, p), t)
+            end
+            for p in sort!(collect(keys(by_index)))
+                material = _tmf_base_material(model, bases[p + 1], label)
+                push!(meshes, Mesh(_tmf_flat_geometry(_tmf_positions(mesh, by_index[p])), material;
+                                   name=obj.name, flat_shading=true))
+            end
+        elseif haskey(model.colorgroup, key)
+            colors = model.colorgroup[key]
+            count = length(colors) ÷ 3
+            fallback = _tmf_number_index(obj.pindex)
+            rgb = Vector{Float64}(undef, 9 * length(tris))
+            for (k, t) in enumerate(tris), c in 1:3
+                p = _tmf_corner_index(mesh, t, c, fallback, count, label)
+                o = 9(k - 1) + 3(c - 1)
+                rgb[o + 1] = colors[3p + 1]
+                rgb[o + 2] = colors[3p + 2]
+                rgb[o + 3] = colors[3p + 3]
+            end
+            geo = _tmf_flat_geometry(_tmf_positions(mesh, tris))
+            set_attribute!(geo, :color, rgb, 3)
+            push!(meshes, Mesh(geo, MeshPhongMaterial(; vertex_colors=true);
+                               name=obj.name, flat_shading=true))
+        elseif key == "default"
+            # buildDefaultMesh indexes every triangle of the mesh.
+            geo = BufferGeometry(copy(mesh.vertices), Float64[], Float64[], mesh.triangles .+ 1,
+                                 length(mesh.vertices) ÷ 3, nt)
+            push!(meshes, Mesh(geo, MeshPhongMaterial(); name=obj.name, flat_shading=true))
+        end
+        # Other pids (resources 3MFLoader does not build) are skipped, as in
+        # buildMeshes' default case.
+    end
+    group = Group(name="")
+    for m in meshes
+        add!(group, m)
+    end
+    return group, 1 + length(meshes), isempty(meshes) ? 1 : 2
+end
+
+function _tmf_count_nodes!(state::_TMFState, n::Int)
+    n <= _TMF_MAX_NODES - state.nodes ||
+        _tmf_error("building the scene would create more than $_TMF_MAX_NODES objects")
+    state.nodes += n
+    return nothing
+end
+
+function _tmf_apply_transform!(obj::AbstractObject3D, m::Union{Nothing,Mat4{Float64}})
+    m === nothing && return obj
+    # Object3D.applyMatrix4 on a clone with an identity matrix.
+    position, quaternion, scale = mat4_decompose(m)
+    obj.position = position
+    obj.rotation = euler_from_quaternion(quaternion)
+    obj.scale = scale
+    return obj
+end
+
+# 3MFLoader.js:1672-1707 buildObject and 1636-1670 buildComposite.
+function _tmf_build_object!(state::_TMFState, model::_TMFModel, id::String, level::Int)
+    obj = get(model.objects, id, nothing)
+    obj === nothing && _tmf_error("a component refers to object $id, which is not defined")
+    if obj.group === nothing
+        obj.building && _tmf_error("object $id contains itself through its components")
+        level <= _TMF_MAX_DEPTH ||
+            _tmf_error("components are nested deeper than $_TMF_MAX_DEPTH levels")
+        label = "object $id"
+        obj.building = true
+        if obj.mesh !== nothing
+            obj.group, obj.size, obj.depth = _tmf_mesh_group(state, model, obj, label)
+            _tmf_count_nodes!(state, obj.size)
+        elseif obj.components !== nothing
+            _tmf_count_nodes!(state, 1)
+            group = Group(name="")
+            size, depth = 1, 1
+            for (cid, transform) in obj.components
+                child = get(state.objects, cid, nothing)
+                if child === nothing
+                    _tmf_build_object!(state, model, cid, level + 1)
+                    child = state.objects[cid]
+                end
+                _tmf_count_nodes!(state, child.size)
+                size += child.size
+                depth = max(depth, child.depth + 1)
+                depth <= _TMF_MAX_DEPTH ||
+                    _tmf_error("components are nested deeper than $_TMF_MAX_DEPTH levels")
+                add!(group, _tmf_apply_transform!(clone(child.group), transform))
+            end
+            obj.group, obj.size, obj.depth = group, size, depth
+        else
+            _tmf_error("$label has neither a mesh nor components")
+        end
+        obj.building = false
+    end
+    state.objects[obj.id] = obj
+    isempty(obj.name) || (obj.group.name = obj.name)
+    return obj
+end
+
+function _tmf_relationships(text::String, part::String)
+    doc = _xml_parse(text, "$_TMF_CONTEXT $part")
+    return [(_xml_attr(doc, r, "Target"), _xml_attr(doc, r, "Type"))
+            for r in _tmf_select_document_all(doc, "Relationship")]
+end
+
+_tmf_text(bytes::Vector{UInt8}) = String(bytes)
+
+"""
+    parse_3mf(bytes) -> Group
+
+Build the scene of a 3MF package (the bytes of a `.3mf` zip archive) as
+three.js `ThreeMFLoader.parse` does. The result is a `Group` holding one
+clone per `<build>` item of the model part that `_rels/.rels` names, placed
+by the item's `transform`; an object is a `Group` of meshes, and an object
+made of components is a `Group` of placed clones of those objects. Object
+names become the names of the object's group and meshes.
+
+Each object's triangles are split by property group as in three.js:
+
+- a `basematerials` group gives one non-indexed mesh per base material, with a
+  flat-shaded `MeshPhongMaterial` of the `displaycolor` (`#RRGGBBAA` sets
+  `opacity`), or a `MeshStandardMaterial` with the metalness and roughness of
+  the `pbmetallicdisplayproperties` it names;
+- a `texture2dgroup` gives a mesh with its UVs and a `MeshPhongMaterial` whose
+  `map` is the PNG or JPEG texture, with the `tilestyleu`/`tilestylev` wrap
+  and `filter` of the `texture2d` (mipmaps for the default `auto` filter);
+- a `colorgroup` gives a mesh with a per-vertex `:color` attribute (sRGB
+  decoded to linear) and `vertex_colors=true`;
+- triangles without a property give an indexed mesh of every triangle of the
+  object with a white `MeshPhongMaterial`.
+
+Meshes are flat shaded (`flat_shading=true`), as three.js's materials set
+`flatShading`. Sub-model parts (`3D/*/*.model`) are read before the root model
+and share its object ids, as in three.js. The model's `unit`, metadata and
+implicit functions are not used, as in three.js; material names are not kept
+(Diff3D materials have no name).
+
+Differences from `ThreeMFLoader`, all on input it misreads: a `transform` is
+any whitespace-separated list of twelve numbers (three.js splits on single
+spaces, so other spacing gives NaN); a texture triangle without `p1` uses the
+object's `pindex` and one without `p2`/`p3` uses `p1`, as for colour groups
+(three.js gives NaN coordinates). Beam lattices raise an `ArgumentError`, as
+do a malformed or truncated archive, entries that are encrypted or use a
+compression other than stored and deflate, an entry that inflates to more or
+less than its declared size or past $(_TMF_MAX_INFLATED) bytes in total,
+malformed XML or a part that is not valid UTF-8, a missing `_rels/.rels`,
+root model, `resources` or `build`, vertex or property indices outside their
+lists, coordinates that are not finite numbers, colours that are not CSS
+colours, objects without an id, a mesh or components, references to undefined
+objects, components that contain themselves, nesting deeper than
+$_TMF_MAX_DEPTH levels and scenes that need more than $_TMF_MAX_NODES objects (where
+three.js throws a TypeError or RangeError, or builds NaN values). Triangles
+whose `pid` names a resource three.js does not build (a `multiproperties`
+group, for example) are skipped, as in three.js. Entries the loader does not
+read are not decompressed.
+"""
+function parse_3mf(data::AbstractVector{UInt8})
+    zip = _zip_archive(data)
+    rels_name = nothing
+    model_rels_name = nothing
+    root_name = nothing
+    parts = String[]
+    texture_parts = Set{String}()
+    for name in zip.names
+        if _tmf_is_rels(name)
+            rels_name = name
+        elseif _tmf_is_model_rels(name)
+            model_rels_name = name
+        elseif _tmf_is_root_model(name)
+            root_name = name
+        elseif _tmf_is_sub_model(name)
+            push!(parts, name)
+        elseif _tmf_is_texture(name)
+            push!(texture_parts, name)
+        end
+    end
+    rels_name === nothing && _tmf_error("the archive has no relationship file _rels/.rels")
+    root_name === nothing && _tmf_error("the archive has no root model part 3D/*.model")
+    push!(parts, root_name)
+    budget = Ref(_TMF_MAX_INFLATED)
+    rels = _tmf_relationships(_tmf_text(_zip_read(zip, rels_name, budget)), rels_name)
+    state = _TMFState(zip, budget, Dict{String,String}(), Dict{String,_TMFObject}(), 0)
+    if model_rels_name !== nothing
+        for (target, _) in _tmf_relationships(_tmf_text(_zip_read(zip, model_rels_name, budget)),
+                                              model_rels_name)
+            target === nothing && _tmf_error("$model_rels_name: a relationship has no Target")
+            key = chop(target; head=1, tail=0)
+            key in texture_parts && (state.textures[target] = key)
+        end
+    end
+    models = Dict{String,_TMFModel}()
+    for part in parts
+        models[part] = _tmf_parse_model(_tmf_text(_zip_read(zip, part, budget)), part)
+    end
+    for part in parts
+        model = models[part]
+        for id in model.object_order
+            _tmf_build_object!(state, model, id, 1)
+        end
+    end
+    # fetch3DModelPart: the first relationship whose target ends in ".model".
+    target = nothing
+    for (t, _) in rels
+        t === nothing && _tmf_error("$rels_name: a relationship has no Target")
+        dot = findlast('.', t)
+        if lowercase(dot === nothing ? t : t[nextind(t, dot):end]) == "model"
+            target = t
+            break
+        end
+    end
+    target === nothing && _tmf_error("$rels_name names no model part")
+    model = get(models, chop(target; head=1, tail=0), nothing)
+    model === nothing && _tmf_error("$rels_name names model part $target, which the archive does not have")
+    model.build === nothing && _tmf_error("model part $target has no build element")
+    root = Group(name="")
+    for (id, transform) in model.build
+        obj = get(state.objects, id, nothing)
+        obj === nothing && _tmf_error("a build item refers to object $id, which is not defined")
+        _tmf_count_nodes!(state, obj.size)
+        add!(root, _tmf_apply_transform!(clone(obj.group), transform))
+    end
+    return root
+end
+
+"""
+    load_3mf(path) -> Group
+
+Read the 3MF file at `path` with [`parse_3mf`](@ref).
+"""
+load_3mf(path::AbstractString) = parse_3mf(read(path))
