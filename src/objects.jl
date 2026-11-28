@@ -1554,8 +1554,23 @@ end
     return _ancestor_group_order(obj)
 end
 
-@inline _render_order_key(obj::AbstractObject3D) =
+@inline _render_order_key_of(obj::AbstractObject3D) =
     (_render_group_order(obj), _node_render_order(obj))
+
+# Drawable lists such as render!'s primitives are abstractly typed; branching
+# over the drawable types keeps the key tuple from being boxed by a dynamic
+# call per object.
+@inline function _render_order_key(obj::AbstractObject3D)
+    obj isa Mesh && return _render_order_key_of(obj)
+    obj isa InstancedMesh && return _render_order_key_of(obj)
+    obj isa Sprite && return _render_order_key_of(obj)
+    obj isa LineObject && return _render_order_key_of(obj)
+    obj isa LineSegments && return _render_order_key_of(obj)
+    obj isa LineLoop && return _render_order_key_of(obj)
+    obj isa PointsObject && return _render_order_key_of(obj)
+    obj isa SkinnedMesh && return _render_order_key_of(obj)
+    return _render_order_key_of(obj)::NTuple{2,Float64}
+end
 
 @inline _render_order_key(obj::AbstractObject3D, sorted::Bool) =
     sorted ? _render_order_key(obj) : (0.0, 0.0)

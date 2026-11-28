@@ -93,8 +93,11 @@ ShadowMap(depth::Matrix{Float64}, light_vp::Mat4{Float64}, bias::Float64) =
 ShadowMap(depth::Matrix{Float64}, light_vp::Mat4, bias) =
     ShadowMap(depth, light_vp, bias, 0)
 
-struct _ShadowQuery{M}
-    maps::M
+# Mutable so the per-mesh `receive_shadow ? query : nothing` union is a plain
+# reference: an immutable wrapper is boxed each time such a union reaches a
+# call that is not split (16 B per receiving mesh per frame).
+mutable struct _ShadowQuery{M}
+    const maps::M
 end
 
 @inline function (query::_ShadowQuery)(light, p::Vec3)
@@ -138,21 +141,34 @@ _valid_shadow_box(box::Box3) =
     isfinite(box.max.x) && isfinite(box.max.y) && isfinite(box.max.z) &&
     box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z
 
+# World matrix of drawable `index`: the matrix the frame's single scene
+# traversal computed when the caller has one, else the walk to the root.
+@inline _drawable_world(worlds::Vector{Mat4{Float64}}, objects, index::Int) =
+    worlds[index]
+@inline _drawable_world(::Nothing, objects, index::Int) =
+    compute_world_matrix(objects[index])
+
+_scene_bounds(meshes, instanced) = _scene_bounds(meshes, nothing, instanced, nothing)
+
 # World-space bounding sphere of visible drawables. The public visibility query
 # may be evaluated at any visible surface, regardless of its receive flag.
-function _scene_bounds(meshes, instanced)
+function _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds)
     box = Box3()
-    for mesh in meshes
+    for index in eachindex(meshes)
+        mesh = meshes[index]
         is_visible(mesh) || continue
-        box = _expand_shadow_bounds!(box, mesh.geometry, compute_world_matrix(mesh))
+        box = _expand_shadow_bounds!(box, _mesh_geometry(mesh),
+                                     _drawable_world(mesh_worlds, meshes, index))
     end
-    for im in instanced
+    for index in eachindex(instanced)
+        im = instanced[index]
         # collect_instanced traverses without pruning invisible subtrees.
         _visible_in_tree(im) || continue
         _instanced_triangle_drawable(im) || continue
-        base = compute_world_matrix(im)
+        base = _drawable_world(instanced_worlds, instanced, index)
+        geo = _instanced_geometry(im)
         for M in im.instance_matrices
-            box = _expand_shadow_bounds!(box, im.geometry, base * M)
+            box = _expand_shadow_bounds!(box, geo, base * M)
         end
     end
     _valid_shadow_box(box) || return (Vec3(), 1e-3)
@@ -301,33 +317,31 @@ function _shadow_geometry_caster_distance!(state::_ShadowCasterDistance, geo,
     return nothing
 end
 
-# Mesh geometry is untyped; these barriers take only heap references so the
-# per-drawable dynamic call does not box a matrix or a return value.
-_shadow_mesh_caster_distance!(state::_ShadowCasterDistance, geo, mesh) =
-    _shadow_geometry_caster_distance!(state, geo, compute_world_matrix(mesh))
-
-function _shadow_instanced_caster_distance!(state::_ShadowCasterDistance, geo, im)
-    base = compute_world_matrix(im)
-    for M in im.instance_matrices
-        _shadow_geometry_caster_distance!(state, geo, base * M)
-    end
-    return nothing
-end
+_shadow_caster_distance(meshes, instanced, origin::Vec3{Float64}) =
+    _shadow_caster_distance(meshes, nothing, instanced, nothing, origin)
 
 # Lower bound on the distance from `origin` to every triangle the shadow pass
 # rasterizes (the casters `_raster_shadow_casters!` draws); 0 when unknown.
-function _shadow_caster_distance(meshes, instanced, origin::Vec3{Float64})
+function _shadow_caster_distance(meshes, mesh_worlds, instanced, instanced_worlds,
+                                 origin::Vec3{Float64})
     state = _ShadowCasterDistance(origin, Inf)
-    for mesh in meshes
+    for index in eachindex(meshes)
+        mesh = meshes[index]
         is_visible(mesh) || continue
         object_casts_shadow(mesh) || continue
-        _shadow_mesh_caster_distance!(state, mesh.geometry, mesh)
+        _shadow_geometry_caster_distance!(state, _mesh_geometry(mesh),
+                                          _drawable_world(mesh_worlds, meshes, index))
     end
-    for im in instanced
+    for index in eachindex(instanced)
+        im = instanced[index]
         _visible_in_tree(im) || continue
         _instanced_triangle_drawable(im) || continue
         object_casts_shadow(im) || continue
-        _shadow_instanced_caster_distance!(state, im.geometry, im)
+        base = _drawable_world(instanced_worlds, instanced, index)
+        geo = _instanced_geometry(im)
+        for M in im.instance_matrices
+            _shadow_geometry_caster_distance!(state, geo, base * M)
+        end
     end
     best = state.best
     return isfinite(best) ? best : 0.0
@@ -360,6 +374,23 @@ end
                                 albedo_map=nothing, alpha_map=nothing,
                                 uv1::Vec2=_ZERO_V2, uv2::Vec2=_ZERO_V2, uv3::Vec2=_ZERO_V2,
                                 uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2)
+    return _raster_depth_fragments!(depth, W, H, s1x, s1y, z1, s2x, s2y, z2,
+                                    s3x, s3y, z3, clipping_planes, wp1, wp2, wp3,
+                                    iw1, iw2, iw3, alpha_test, alpha_base, albedo_map,
+                                    alpha_map, uv1, uv2, uv3, uv2_1, uv2_2, uv2_3)
+end
+
+# Positional form of `_raster_depth!`. The shadow pass calls it once per
+# triangle; a keyword call whose map arguments are not concretely typed was
+# dispatched dynamically on Julia 1.10, boxing every argument.
+@inline function _raster_depth_fragments!(depth::AbstractMatrix{Float64}, W, H,
+                                          s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3,
+                                          clipping_planes, wp1::Vec3, wp2::Vec3,
+                                          wp3::Vec3, iw1::Float64, iw2::Float64,
+                                          iw3::Float64, alpha_test::Float64,
+                                          alpha_base::Float64, albedo_map, alpha_map,
+                                          uv1::Vec2, uv2::Vec2, uv3::Vec2,
+                                          uv2_1::Vec2, uv2_2::Vec2, uv2_3::Vec2)
     # Skip triangles with a non-finite projected vertex (no raster footprint).
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
@@ -441,6 +472,11 @@ struct _ShadowClipVertex
     world::Vec3{Float64}
     uv::Vec2{Float64}
     uv2::Vec2{Float64}
+end
+
+@inline function _shadow_uv2(attribute::BufferAttribute, index::Int)
+    u, v = _vertex_uv_attr(attribute, index)
+    return Vec2{Float64}(Float64(u), Float64(v))
 end
 
 @inline _shadow_near_distance(vertex::_ShadowClipVertex) =
@@ -525,12 +561,42 @@ end
             clip.z * inverse_w, inverse_w, true)
 end
 
-function _raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
-                                  geo, world_mat::Mat4, mvp::Mat4, mat;
-                                  clipping_planes=_NO_PLANES)
+_raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
+                         geo, world_mat::Mat4, mvp::Mat4, mat;
+                         clipping_planes=_NO_PLANES) =
+    _raster_shadow_geometry_planes!(depth, W, H, geo, world_mat, mvp, mat,
+                                    clipping_planes)
+
+function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
+                                         geo, world_mat::Mat4, mvp::Mat4, mat,
+                                         clipping_planes)
     has_uvs = length(geo.uvs) >= geo.n_vertices * 2
-    albedo_map = has_uvs ? _material_field(mat, :map) : nothing
-    alpha_map = has_uvs ? _material_field(mat, :alpha_map) : nothing
+    # Material map fields are untyped, and only a `Texture` contributes alpha
+    # (`_texture_alpha_channel`, `_has_alpha_map`). Branching on that gives the
+    # per-triangle code concrete map types: an untyped map argument made the
+    # per-triangle call dynamic on Julia 1.10 (hundreds of bytes per triangle).
+    albedo_field = has_uvs ? _material_field(mat, :map) : nothing
+    alpha_field = has_uvs ? _material_field(mat, :alpha_map) : nothing
+    if albedo_field isa Texture
+        if alpha_field isa Texture
+            return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
+                                         clipping_planes, has_uvs, albedo_field,
+                                         alpha_field)
+        end
+        return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
+                                     clipping_planes, has_uvs, albedo_field, nothing)
+    elseif alpha_field isa Texture
+        return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
+                                     clipping_planes, has_uvs, nothing, alpha_field)
+    end
+    return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
+                                 clipping_planes, has_uvs, nothing, nothing)
+end
+
+function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
+                               geo, world_mat::Mat4, mvp::Mat4, mat, clipping_planes,
+                               has_uvs::Bool, albedo_map::Union{Nothing,Texture},
+                               alpha_map::Union{Nothing,Texture})
     alpha_test = material_alpha_test(mat)
     alpha_base = Float64(material_opacity(mat))
     use_fragment_alpha = _needs_fragment_alpha(alpha_test, alpha_base, albedo_map, alpha_map)
@@ -548,9 +614,10 @@ function _raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int
             uv1 = has_uvs ? Vec2(geo.uvs[(i1-1)*2+1], geo.uvs[(i1-1)*2+2]) : _ZERO_V2
             uv2v = has_uvs ? Vec2(geo.uvs[(i2-1)*2+1], geo.uvs[(i2-1)*2+2]) : _ZERO_V2
             uv3 = has_uvs ? Vec2(geo.uvs[(i3-1)*2+1], geo.uvs[(i3-1)*2+2]) : _ZERO_V2
-            uv2_1 = uv2_attr === nothing ? uv1 : Vec2(_vertex_uv_attr(uv2_attr, i1)...)
-            uv2_2 = uv2_attr === nothing ? uv2v : Vec2(_vertex_uv_attr(uv2_attr, i2)...)
-            uv2_3 = uv2_attr === nothing ? uv3 : Vec2(_vertex_uv_attr(uv2_attr, i3)...)
+            # Concrete in both branches, so the coordinates are not boxed.
+            uv2_1 = uv2_attr === nothing ? uv1 : _shadow_uv2(uv2_attr, i1)
+            uv2_2 = uv2_attr === nothing ? uv2v : _shadow_uv2(uv2_attr, i2)
+            uv2_3 = uv2_attr === nothing ? uv3 : _shadow_uv2(uv2_attr, i3)
         end
         wp1 = has_clip ? mat4_transform_point(world_mat, v1) : _ZERO_V3
         wp2 = has_clip ? mat4_transform_point(world_mat, v2) : _ZERO_V3
@@ -570,15 +637,10 @@ function _raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int
             s3x, s3y, z3, iw3, ok3 = _shadow_project(c, W, H)
             (ok1 && ok2 && ok3) || continue
             if has_clip || use_fragment_alpha
-                _raster_depth!(depth, W, H,
-                    s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3;
-                    clipping_planes=clipping_planes,
-                    wp1=a.world, wp2=b.world, wp3=c.world,
-                    iw1=iw1, iw2=iw2, iw3=iw3,
-                    alpha_test=alpha_test, alpha_base=alpha_base,
-                    albedo_map=albedo_map, alpha_map=alpha_map,
-                    uv1=a.uv, uv2=b.uv, uv3=c.uv,
-                    uv2_1=a.uv2, uv2_2=b.uv2, uv2_3=c.uv2)
+                _raster_depth_fragments!(depth, W, H,
+                    s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3, clipping_planes,
+                    a.world, b.world, c.world, iw1, iw2, iw3, alpha_test, alpha_base,
+                    albedo_map, alpha_map, a.uv, b.uv, c.uv, a.uv2, b.uv2, c.uv2)
             else
                 _raster_depth_plain!(depth, W, H,
                     s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3)
@@ -592,39 +654,90 @@ end
 @inline _shadow_depth_columns(light, res::Int, cube::Bool) =
     cube && light isa PointLight ? 6res : res
 
-# Mesh geometry and material fields are untyped, so each drawable costs one
-# dynamic call. Rendering every view of the light (one map, or the six cube
-# faces stored side by side in `depth`) behind that single call keeps the cube
-# from multiplying the per-mesh dispatch work and allocation by six.
-function _raster_shadow_casters!(depth::Matrix{Float64}, res::Int, meshes, instanced,
+# Rendering every view of the light (one map, or the six cube faces stored side
+# by side in `depth`) behind one call per drawable keeps the cube from
+# multiplying the per-drawable dispatch work by six.
+function _raster_shadow_casters!(depth::Matrix{Float64}, res::Int, meshes, mesh_worlds,
+                                 instanced, instanced_worlds,
                                  vps::Vector{Mat4{Float64}}, clipping_planes)
-    for mesh in meshes
+    for index in eachindex(meshes)
+        mesh = meshes[index]
         is_visible(mesh) || continue
         object_casts_shadow(mesh) || continue
-        _raster_shadow_views!(depth, res, vps, mesh.geometry, compute_world_matrix(mesh),
-                              mesh.material, clipping_planes)
+        _raster_shadow_drawable!(depth, res, vps, _mesh_geometry(mesh),
+                                 _drawable_world(mesh_worlds, meshes, index),
+                                 mesh.material, clipping_planes)
     end
-    for im in instanced
+    for index in eachindex(instanced)
+        im = instanced[index]
         _visible_in_tree(im) || continue
         _instanced_triangle_drawable(im) || continue
         object_casts_shadow(im) || continue
-        base = compute_world_matrix(im)
+        base = _drawable_world(instanced_worlds, instanced, index)
+        geo = _instanced_geometry(im)
+        material = im.material
         for M in im.instance_matrices
-            _raster_shadow_views!(depth, res, vps, im.geometry, base * M, im.material,
-                                  clipping_planes)
+            _raster_shadow_drawable!(depth, res, vps, geo, base * M, material,
+                                     clipping_planes)
         end
     end
     return depth
+end
+
+# Material fields are untyped. Splitting the built-in material types into
+# static calls keeps each caster's world matrix and keyword state from being
+# boxed by a dynamic call (an allocation per caster per frame).
+@inline function _raster_shadow_drawable!(depth::Matrix{Float64}, res::Int,
+                                          vps::Vector{Mat4{Float64}}, geo::BufferGeometry,
+                                          world::Mat4{Float64}, mat, clipping_planes)
+    if mat isa MeshStandardMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshPhysicalMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshLambertMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshPhongMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshBasicMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshToonMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshNormalMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshMatcapMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa MeshDepthMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    elseif mat isa ShaderMaterial
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    else
+        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    end
+    return nothing
 end
 
 function _raster_shadow_views!(depth::Matrix{Float64}, res::Int, vps::Vector{Mat4{Float64}},
                                geo, world::Mat4{Float64}, mat, clipping_planes)
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
                                                      material_clipping_planes(mat))
+    # The combined plane list is a union; resolve it once per drawable so the
+    # per-view calls are static (Julia 1.10 otherwise dispatched each one
+    # dynamically, boxing its matrices).
+    if mesh_clipping_planes isa Vector{Plane{Float64}}
+        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes)
+    else
+        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes)
+    end
+    return nothing
+end
+
+function _raster_shadow_views_planes!(depth::Matrix{Float64}, res::Int,
+                                      vps::Vector{Mat4{Float64}}, geo,
+                                      world::Mat4{Float64}, mat, clipping_planes)
     for (view_index, vp) in enumerate(vps)
         columns = ((view_index - 1) * res + 1):(view_index * res)
-        _raster_shadow_geometry!(view(depth, :, columns), res, res, geo, world, vp * world, mat;
-                                 clipping_planes=mesh_clipping_planes)
+        _raster_shadow_geometry_planes!(view(depth, :, columns), res, res, geo, world,
+                                        vp * world, mat, clipping_planes)
     end
     return nothing
 end
@@ -632,7 +745,16 @@ end
 # `cube=false` renders a point light into one frustum aimed at the scene centre
 # (the WebGL static export's single-texture format); otherwise point lights get
 # the six-face cube map.
-function _compute_shadow_map_from_drawables(meshes, instanced, light,
+_compute_shadow_map_from_drawables(meshes, instanced, light, depth::Matrix{Float64};
+                                   kwargs...) =
+    _compute_shadow_map_from_drawables(meshes, nothing, instanced, nothing, light,
+                                       depth; kwargs...)
+
+# `mesh_worlds`/`instanced_worlds` are the world matrices of `meshes` and
+# `instanced` from the caller's single scene traversal, or `nothing` to walk
+# each drawable to the root.
+function _compute_shadow_map_from_drawables(meshes, mesh_worlds, instanced,
+                                            instanced_worlds, light,
                                             depth::Matrix{Float64};
                                             resolution::Int=512, bias=nothing,
                                             pcf_radius=nothing,
@@ -665,17 +787,19 @@ function _compute_shadow_map_from_drawables(meshes, instanced, light,
     has_caster ||
         return ShadowMap(depth, Mat4{Float64}(), shadow_bias, pcf;
                          intensity=intensity, normal_bias=normal_bias)
-    center, radius = _scene_bounds(meshes, instanced)
+    center, radius = _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds)
     caster_distance = light isa DirectionalLight ? 0.0 :
-        _shadow_caster_distance(meshes, instanced, _light_world_position(light))
+        _shadow_caster_distance(meshes, mesh_worlds, instanced, instanced_worlds,
+                                _light_world_position(light))
     if point_cube
         faces = _point_shadow_cube(light, center, radius, caster_distance)
-        _raster_shadow_casters!(depth, res, meshes, instanced, collect(faces.face_vps),
-                                clipping_planes)
+        _raster_shadow_casters!(depth, res, meshes, mesh_worlds, instanced,
+                                instanced_worlds, collect(faces.face_vps), clipping_planes)
         return ShadowMap(depth, faces, shadow_bias, pcf, intensity, normal_bias, Val(:cube))
     end
     vp = _light_view_proj(light, center, radius, caster_distance)
-    _raster_shadow_casters!(depth, res, meshes, instanced, [vp], clipping_planes)
+    _raster_shadow_casters!(depth, res, meshes, mesh_worlds, instanced, instanced_worlds,
+                            [vp], clipping_planes)
     return ShadowMap(depth, vp, shadow_bias, pcf; intensity=intensity,
                      normal_bias=normal_bias)
 end
@@ -830,9 +954,16 @@ function _shadow_depth!(depths::Vector{Matrix{Float64}}, slot::Int, res::Int, co
     return depth
 end
 
+_build_shadow_query_from_drawables!(maps::IdDict{AbstractLight,ShadowMap},
+                                    depths::Union{Nothing,Vector{Matrix{Float64}}},
+                                    lights, meshes, instanced; kwargs...) =
+    _build_shadow_query_from_drawables!(maps, depths, lights, meshes, nothing,
+                                        instanced, nothing; kwargs...)
+
 function _build_shadow_query_from_drawables!(maps::IdDict{AbstractLight,ShadowMap},
                                              depths::Union{Nothing,Vector{Matrix{Float64}}},
-                                             lights, meshes, instanced;
+                                             lights, meshes, mesh_worlds, instanced,
+                                             instanced_worlds;
                                              resolution::Int=512, bias=nothing,
                                              pcf_radius=nothing,
                                              clipping_planes=_NO_PLANES)
@@ -845,7 +976,9 @@ function _build_shadow_query_from_drawables!(maps::IdDict{AbstractLight,ShadowMa
             columns = _shadow_depth_columns(light, res, true)
             depth = depths === nothing ? Matrix{Float64}(undef, res, columns) :
                     _shadow_depth!(depths, shadow_slot, res, columns)
-            maps[light] = _compute_shadow_map_from_drawables(meshes, instanced, light, depth;
+            maps[light] = _compute_shadow_map_from_drawables(meshes, mesh_worlds,
+                                                             instanced, instanced_worlds,
+                                                             light, depth;
                 resolution=res, bias=bias, pcf_radius=pcf_radius,
                 clipping_planes=clipping_planes)
         end

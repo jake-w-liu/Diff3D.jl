@@ -347,3 +347,116 @@ end
     render_pooled!(target, scene, camera, RenderCache())
     @test target.color[12, 15, :] == [0.0, 1.0, 0.0]
 end
+
+function _cached_frame_bytes(frame::F, scene, camera) where {F}
+    target = RenderTarget(48, 48)
+    cache = RenderCache()
+    frame(target, scene, camera, cache)
+    frame(target, scene, camera, cache)
+    return minimum(@allocated(frame(target, scene, camera, cache)) for _ in 1:3)
+end
+
+# Steady-state bytes per frame added by each extra object.
+function _bytes_per_object(frame::F, build, camera; small=20, large=80) where {F}
+    return (_cached_frame_bytes(frame, build(large), camera) -
+            _cached_frame_bytes(frame, build(small), camera)) / (large - small)
+end
+
+function _shadow_caster_scene(count, light_type)
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.5))
+    for index in 1:count
+        mesh = Mesh(BoxGeometry(width=0.2, height=0.2, depth=0.2), MeshStandardMaterial())
+        mesh.position = Vec3(0.04index - 1, 0.0, -0.01index)
+        mesh.cast_shadow = true
+        mesh.receive_shadow = true
+        add!(scene, mesh)
+    end
+    instances = InstancedMesh(BoxGeometry(width=0.1, height=0.1, depth=0.1),
+                              MeshLambertMaterial(), count)
+    instances.cast_shadow = true
+    for index in 1:count
+        set_instance_matrix!(instances, index, mat4_translation(0.04index - 1, 0.4, 0.0))
+    end
+    add!(scene, instances)
+    light = light_type()
+    light.position = Vec3(1.0, 3.0, 2.0)
+    light.cast_shadow = true
+    add!(scene, light)
+    return scene
+end
+
+function _transparent_instance_scene(count, material; shadows=false)
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.5))
+    light = DirectionalLight()
+    light.cast_shadow = shadows
+    add!(scene, light)
+    instances = InstancedMesh(BoxGeometry(width=0.3, height=0.3, depth=0.3),
+                              material, count)
+    instances.cast_shadow = shadows
+    instances.receive_shadow = shadows
+    for index in 1:count
+        set_instance_matrix!(instances, index,
+                             mat4_translation(0.02index - 0.8, 0.0, -0.01index))
+    end
+    add!(scene, instances)
+    return scene
+end
+
+function _sprite_scene(count)
+    scene = Scene()
+    for index in 1:count
+        sprite = Sprite(SpriteMaterial(opacity=0.5))
+        sprite.position = Vec3(0.02index - 0.8, 0.0, -0.01index)
+        sprite.scale = Vec3(0.1, 0.1, 1.0)
+        add!(scene, sprite)
+    end
+    return scene
+end
+
+_shadow_frame!(target, scene, camera, cache) =
+    render!(target, scene, camera; cache=cache, shadows=true, shadow_resolution=32)
+_plain_frame!(target, scene, camera, cache) = render!(target, scene, camera; cache=cache)
+_smooth_frame!(target, scene, camera, cache) =
+    render!(target, scene, camera; cache=cache, shading=:smooth)
+
+@testset "cached render! allocation does not grow with object count (RP-4)" begin
+    # RenderCache docstring (renderer_extra.jl): repeated frames reuse scratch
+    # buffers so per-frame allocation is bounded. Before the fix each shadow
+    # caster cost about 420 B, each transparent instance about 1.1 KB and each
+    # sprite about 210 B per frame (boxed matrices, materials and keyword
+    # tuples, and a `sizehint!` that shrank the transparent list every frame).
+    camera = _pipeline_camera(z=4.0)
+    cases = [
+        "directional shadow casters" =>
+            (_shadow_frame!, count -> _shadow_caster_scene(count, DirectionalLight)),
+        "point-light cube shadow casters" =>
+            (_shadow_frame!, count -> _shadow_caster_scene(count, PointLight)),
+        "transparent Basic instances" =>
+            (_plain_frame!, count -> _transparent_instance_scene(
+                count, MeshBasicMaterial(transparent=true, opacity=0.5))),
+        "transparent Standard instances, smooth" =>
+            (_smooth_frame!, count -> _transparent_instance_scene(
+                count, MeshStandardMaterial(transparent=true, opacity=0.5))),
+        "transparent instances receiving shadows" =>
+            (_shadow_frame!, count -> _transparent_instance_scene(
+                count, MeshLambertMaterial(transparent=true, opacity=0.5); shadows=true)),
+        "transparent wireframe instances" =>
+            (_plain_frame!, count -> _transparent_instance_scene(
+                count, MeshBasicMaterial(wireframe=true, transparent=true,
+                                         opacity=0.5))),
+        "sprites" => (_plain_frame!, _sprite_scene),
+    ]
+    for (name, (frame, build)) in cases
+        # The scenes draw what they claim to.
+        target = RenderTarget(48, 48)
+        frame(target, build(20), camera, RenderCache())
+        @test maximum(target.color) > 0.05
+        if _PIPELINE_ALLOC_CHECKS
+            per_object = _bytes_per_object(frame, build, camera)
+            @test per_object <= 8
+            per_object <= 8 || @info "per-object allocation" name per_object
+        end
+    end
+end
