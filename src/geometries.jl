@@ -2352,6 +2352,88 @@ end
 @inline _merge_vertices_hash(value::Float64, multiplier::Float64, additive::Float64) =
     trunc(value * multiplier + additive) + 0.0
 
+# The distinct quantized vertex keys of `merge_vertices` with an
+# open-addressing index over them. Keys compare like `Dict{Vector{Float64},Int}`
+# keys (`isequal` on every component) and get ids in order of first appearance.
+# They are stored back to back in fixed-size blocks, so there is neither one
+# heap array per distinct vertex nor a copy of all keys when the store grows.
+const _MERGE_KEY_BLOCK_BITS = 10     # 1024 keys per block
+const _MERGE_KEY_BLOCK_ROWS = 1 << _MERGE_KEY_BLOCK_BITS
+
+mutable struct _MergeVertexKeys
+    const key_length::Int
+    const max_keys::Int                     # no more keys than vertices
+    const blocks::Vector{Vector{Float64}}   # block -> its keys, back to back
+    const hashes::Vector{UInt}              # key id -> hash of the key
+    slots::Vector{Int}                      # open-addressing table of key ids, 0 = free
+end
+
+_MergeVertexKeys(key_length::Int, max_keys::Int) =
+    _MergeVertexKeys(key_length, max_keys, Vector{Float64}[], UInt[], zeros(Int, 64))
+
+# Equal for keys that are `isequal`: every NaN hashes alike, and the quantized
+# components are never -0.0 (`_merge_vertices_hash` adds +0.0).
+@inline function _merge_vertex_key_hash(key::Vector{Float64})
+    h = 0x9e3779b97f4a7c15
+    @inbounds for value in key
+        bits = isnan(value) ? 0x7ff8000000000000 : reinterpret(UInt64, value)
+        h = (h ⊻ bits) * 0x9e3779b97f4a7c15
+        h ⊻= h >> 29
+    end
+    return h % UInt
+end
+
+function _merge_vertex_keys_grow!(table::_MergeVertexKeys)
+    slots = zeros(Int, 2 * length(table.slots))
+    mask = length(slots) - 1
+    @inbounds for (id, h) in enumerate(table.hashes)
+        slot = (h % Int) & mask
+        while slots[slot + 1] != 0
+            slot = (slot + 1) & mask
+        end
+        slots[slot + 1] = id
+    end
+    table.slots = slots
+    return table
+end
+
+# Id of `key`, adding it as the next key when it is new.
+function _merge_vertex_key_id!(table::_MergeVertexKeys, key::Vector{Float64})
+    h = _merge_vertex_key_hash(key)
+    key_length = table.key_length
+    blocks = table.blocks
+    slots = table.slots
+    mask = length(slots) - 1
+    slot = (h % Int) & mask
+    @inbounds while true
+        id = slots[slot + 1]
+        id == 0 && break
+        if table.hashes[id] == h
+            block = blocks[((id - 1) >> _MERGE_KEY_BLOCK_BITS) + 1]
+            base = ((id - 1) & (_MERGE_KEY_BLOCK_ROWS - 1)) * key_length
+            same = true
+            for c in 1:key_length
+                isequal(block[base + c], key[c]) || (same = false; break)
+            end
+            same && return id
+        end
+        slot = (slot + 1) & mask
+    end
+    push!(table.hashes, h)
+    id = length(table.hashes)
+    row = (id - 1) & (_MERGE_KEY_BLOCK_ROWS - 1)
+    if row == 0
+        # A block holds the keys still possible, up to the block size.
+        rows = min(_MERGE_KEY_BLOCK_ROWS, table.max_keys - id + 1)
+        push!(blocks, Vector{Float64}(undef, rows * key_length))
+    end
+    copyto!(blocks[end], row * key_length + 1, key, 1, key_length)
+    @inbounds slots[slot + 1] = id
+    # Keep the table at most half full.
+    2 * id > length(slots) && _merge_vertex_keys_grow!(table)
+    return id
+end
+
 function _merge_vertices_attribute_data(data::AbstractVector, item_size::Int,
                                         n_vertices::Int, label)
     length(data) >= n_vertices * item_size ||
@@ -2380,54 +2462,54 @@ function merge_vertices(geo::BufferGeometry; tolerance::Real=1e-4)
     use_normals && _merge_vertices_attribute_data(geo.normals, 3, n, "normals")
     use_uvs && _merge_vertices_attribute_data(geo.uvs, 2, n, "uvs")
     names = sort!(collect(keys(geo.attributes)))
-    hashed = Symbol[]
+    # The compared attributes as concretely typed columns, so the per-vertex
+    # loop below does not dispatch on each attribute's element type.
+    hashed_data = Vector{Float64}[]
+    hashed_sizes = Int[]
     for name in names
         attr = geo.attributes[name]
         _merge_vertices_attribute_data(attr.data, attr.item_size, n, "attribute $name")
-        startswith(String(name), "morph") || push!(hashed, name)
+        startswith(String(name), "morph") && continue
+        push!(hashed_data, attr.data isa Vector{Float64} ? attr.data : Float64.(attr.data))
+        push!(hashed_sizes, attr.item_size)
     end
 
     half_tolerance = tol * 0.5
     multiplier = 10.0^log10(1 / tol)
     additive = half_tolerance * multiplier
-    key_length = 3 + (use_normals ? 3 : 0) + (use_uvs ? 2 : 0) +
-                 sum((geo.attributes[name].item_size for name in hashed); init=0)
+    key_length = 3 + (use_normals ? 3 : 0) + (use_uvs ? 2 : 0) + sum(hashed_sizes; init=0)
     key = Vector{Float64}(undef, key_length)
-    lookup = Dict{Vector{Float64},Int}()
-    entries = isempty(geo.indices) ? n : length(geo.indices)
+    table = _MergeVertexKeys(key_length, n)
+    positions, normals, uvs, indices = geo.positions, geo.normals, geo.uvs, geo.indices
+    indexed = !isempty(indices)
+    entries = indexed ? length(indices) : n
     sources = Int[]
     sizehint!(sources, n)
     new_indices = Vector{Int}(undef, entries)
     for entry in 1:entries
-        src = isempty(geo.indices) ? entry : geo.indices[entry]
+        src = indexed ? indices[entry] : entry
         k = 0
         for c in 1:3
-            key[k += 1] = _merge_vertices_hash(geo.positions[3src - 3 + c], multiplier, additive)
+            key[k += 1] = _merge_vertices_hash(positions[3src - 3 + c], multiplier, additive)
         end
         if use_normals
             for c in 1:3
-                key[k += 1] = _merge_vertices_hash(geo.normals[3src - 3 + c], multiplier, additive)
+                key[k += 1] = _merge_vertices_hash(normals[3src - 3 + c], multiplier, additive)
             end
         end
         if use_uvs
             for c in 1:2
-                key[k += 1] = _merge_vertices_hash(geo.uvs[2src - 2 + c], multiplier, additive)
+                key[k += 1] = _merge_vertices_hash(uvs[2src - 2 + c], multiplier, additive)
             end
         end
-        for name in hashed
-            attr = geo.attributes[name]
-            base = (src - 1) * attr.item_size
-            for c in 1:attr.item_size
-                key[k += 1] = _merge_vertices_hash(Float64(attr.data[base + c]),
-                                                   multiplier, additive)
+        for (data, item_size) in zip(hashed_data, hashed_sizes)
+            base = (src - 1) * item_size
+            for c in 1:item_size
+                key[k += 1] = _merge_vertices_hash(data[base + c], multiplier, additive)
             end
         end
-        id = get(lookup, key, 0)
-        if id == 0
-            push!(sources, src)
-            id = length(sources)
-            lookup[copy(key)] = id
-        end
+        id = _merge_vertex_key_id!(table, key)
+        id > length(sources) && push!(sources, src)
         new_indices[entry] = id
     end
 
