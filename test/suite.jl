@@ -7576,11 +7576,16 @@ end
             # These positional signatures predate clipping planes, the
             # subsequently appended physical iridescence minimum, and any
             # trailing field appended after the legacy positional signature
-            # (e.g. MeshToonMaterial's vertex_colors).
-            names = (n for n in fieldnames(typeof(mat))
+            # (e.g. MeshToonMaterial's vertex_colors, and the 2.1 blending,
+            # environment, bump, displacement and alpha-hash fields).
+            fields_2_0 = [n for n in fieldnames(typeof(mat)) if !(n in (
+                :blending, :envmap, :combine, :reflectivity, :refraction_ratio,
+                :envmap_mode, :bump_map, :bump_scale, :displacement_map,
+                :displacement_scale, :displacement_bias, :alpha_hash)) ||
+                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})]
+            names = (n for n in fields_2_0
                      if n !== :clipping_planes && n !== :iridescence_thickness_min &&
-                        !(n === :vertex_colors &&
-                          last(fieldnames(typeof(mat))) === :vertex_colors))
+                        !(n === :vertex_colors && last(fields_2_0) === :vertex_colors))
             legacy = typeof(mat)((getfield(mat, n) for n in names)...)
             @test isempty(legacy.clipping_planes)
             if legacy isa MeshPhysicalMaterial
@@ -10821,7 +10826,10 @@ end
         end
         write(stress_mtl, String(take!(stress_io)))
         @test length(load_mtl(stress_mtl)) == 512
-        @test_opt_alloc 1_550_000 load_mtl(stress_mtl)
+        # 2.1 appended blending, classic env-map, bump, displacement and alpha-hash
+        # fields to MeshPhongMaterial (240 -> 424 bytes, stored inline in the Dict),
+        # which raised this 512-material load from 1.43 MB to 1.72 MB.
+        @test_opt_alloc 1_900_000 load_mtl(stress_mtl)
         rm(dir; recursive=true)
     end
 
