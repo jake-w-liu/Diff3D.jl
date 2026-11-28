@@ -116,3 +116,44 @@ end
     @test occursin("if(depthAlpha<uAlphaTest) discard;", branch)
     @test occursin("return vec4(vec3(1.0-d),uOpacity);", html)
 end
+
+@testset "exported fog blends in the output colour space with the encoded fog colour" begin
+    html = _ddv_viewer_html()
+    # fog_fragment follows tonemapping_fragment and colorspace_fragment in every ShaderLib
+    # shader that has fog (meshbasic.glsl.js:109-111, meshlambert.glsl.js:119-121,
+    # meshphong.glsl.js:121-123, meshphysical.glsl.js:221-223, meshtoon.glsl.js:111-113,
+    # meshmatcap.glsl.js:105-107, linedashed.glsl.js:70-72, points.glsl.js:81-83,
+    # sprite.glsl.js:74-76): the mesh, line, point and sprite fragment shaders each define it.
+    fog_output = "vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); }"
+    @test count(fog_output, html) == 4
+    @test !occursin("uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor", html)
+    @test !occursin("uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor", html)
+    for call in ("gl_FragColor=vec4(fogOutput(mc,viewDistance),matcapAlpha);",
+                 "gl_FragColor=vec4(fogOutput(bc,viewDistance),outAlpha);",
+                 "gl_FragColor=vec4(fogOutput(c,max(-vViewZ,0.0)),outAlpha); }",
+                 "gl_FragColor=vec4(fogOutput(uColor*vColor,max(-vViewZ,0.0)),uOpacity); }",
+                 "gl_FragColor=vec4(fogOutput(uColor*vColor*tex.rgb,max(-vViewZ,0.0)),outAlpha); }",
+                 "gl_FragColor=vec4(fogOutput(base,max(-vViewZ,0.0)),outAlpha); }")
+        @test occursin(call, html)
+    end
+    # NoToneMapping is not a clamp in three.js (WebGLProgram.js:774 defines TONE_MAPPING only
+    # for other modes), so an over-bright colour reaches fog unclamped.
+    @test count("vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;", html) == 4
+    if _ddv_has_function(html, "fog")
+        r = _ddv_node_json(html, ["linearToSrgb", "fog"], """
+            const out={};
+            out.srgb=fog({fog:{type:"exp2",color:[0.6,0.6,0.6],density:0.15},outputColorSpaceMode:1});
+            out.linear=fog({fog:{type:"linear",color:[0.2,0.3,0.9],near:2.5,far:5},outputColorSpaceMode:0});
+            out.none=fog({outputColorSpaceMode:1});
+            console.log(JSON.stringify(out));""")
+        if r !== nothing
+            # WebGLMaterials.js:27 uploads fog.color through getRGB(..., getUnlitUniformColorSpace),
+            # i.e. LinearToSRGB(0.6)=0.7979 (ColorManagement.js:211-215) for an sRGB canvas.
+            @test r["srgb"]["color"] ≈ fill(linear_to_srgb(0.6), 3) atol=2e-4
+            @test r["srgb"]["type"] == 2 && r["srgb"]["density"] == 0.15
+            @test r["linear"]["color"] == [0.2, 0.3, 0.9]
+            @test r["linear"]["type"] == 1 && r["linear"]["near"] == 2.5 && r["linear"]["far"] == 5
+            @test r["none"]["type"] == 0
+        end
+    end
+end
