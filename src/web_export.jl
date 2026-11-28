@@ -2921,6 +2921,18 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         Mat4()
     end
     positions = positions_override === nothing ? _web_positions(obj, geo) : positions_override
+    if _material_displacement_active(blend_material)
+        # The displacement is baked into the exported positions, which the
+        # viewer's colour and shadow passes both draw, as three.js's colour and
+        # shadow-depth vertex shaders both displace. Posing in the viewer would
+        # have to run before the displacement, so skins, morph targets and
+        # instances are rejected.
+        (obj isa SkinnedMesh || !isempty(instance_matrices) || instance_matrix !== nothing ||
+         (hasproperty(obj, :morph_target_influences) &&
+          !isempty(getproperty(obj, :morph_target_influences)))) &&
+            throw(ArgumentError("WebGL export applies displacement_map only to unskinned, unmorphed, non-instanced meshes"))
+        positions = _displaced_geometry(geo, blend_material).positions
+    end
     use_vertex_colors = !wireframe && (mode != "triangles" || _web_material_vertex_colors(mat))
     write(io, "{\"id\":")
     _web_print_int(io, transform_obj.id)

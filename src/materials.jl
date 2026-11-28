@@ -345,6 +345,31 @@ end
     return nothing
 end
 
+# ---------------- Displacement maps on the lit mesh materials ----------------
+# three.js displacementMap / displacementScale / displacementBias
+# (displacementmap_vertex.glsl.js): every vertex moves along its normalized
+# normal by `map.r * displacement_scale + displacement_bias` before projection.
+@noinline _throw_displacement_map() =
+    throw(ArgumentError("displacement_map must be a Texture or nothing"))
+
+@inline function _validated_displacement_map(displacement_map)
+    displacement_map === nothing || displacement_map isa Texture || _throw_displacement_map()
+    return displacement_map
+end
+
+@inline function _validate_displacement_fields(material)
+    _validated_displacement_map(material.displacement_map)
+    _validated_env_scalar(material.displacement_scale, :displacement_scale)
+    _validated_env_scalar(material.displacement_bias, :displacement_bias)
+    return nothing
+end
+
+@inline _material_displacement_active(material) =
+    hasfield(typeof(material), :displacement_map) &&
+    getfield(material, :displacement_map) isa Texture
+
+const _DISPLACEMENT_DEFAULTS = (nothing, 1.0, 0.0)
+
 # A bump map tilts the normal per pixel, so its mesh is always shaded per
 # pixel (three.js evaluates it per fragment even with flatShading).
 @inline _material_bump_map(material) =
@@ -528,6 +553,9 @@ struct MeshLambertMaterial <: AbstractMaterial
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     bump_map::Any             # height Texture or nothing (bumpmap_pars_fragment)
     bump_scale::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -536,6 +564,8 @@ MeshLambertMaterial(args::Vararg{Any,22}) =
     MeshLambertMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 MeshLambertMaterial(args::Vararg{Any,27}) =
     MeshLambertMaterial(args..., nothing, 1.0)
+MeshLambertMaterial(args::Vararg{Any,29}) =
+    MeshLambertMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -554,7 +584,8 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
-        envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0)
+        envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -576,7 +607,10 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_env_scalar(reflectivity, :reflectivity),
         _validated_env_scalar(refraction_ratio, :refraction_ratio),
         _validated_envmap_mode(envmap_mode),
-        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale))
+        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
+        _validated_displacement_map(displacement_map),
+        _validated_env_scalar(displacement_scale, :displacement_scale),
+        _validated_env_scalar(displacement_bias, :displacement_bias))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -653,6 +687,7 @@ end
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validate_classic_env_fields(material)
     _validate_bump_fields(material)
+    _validate_displacement_fields(material)
     return nothing
 end
 
@@ -765,6 +800,9 @@ struct MeshPhongMaterial <: AbstractMaterial
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     bump_map::Any             # height Texture or nothing (bumpmap_pars_fragment)
     bump_scale::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
@@ -773,6 +811,8 @@ MeshPhongMaterial(args::Vararg{Any,27}) =
     MeshPhongMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 MeshPhongMaterial(args::Vararg{Any,32}) =
     MeshPhongMaterial(args..., nothing, 1.0)
+MeshPhongMaterial(args::Vararg{Any,34}) =
+    MeshPhongMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -798,7 +838,8 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
-        envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0)
+        envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -825,7 +866,10 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_env_scalar(reflectivity, :reflectivity),
         _validated_env_scalar(refraction_ratio, :refraction_ratio),
         _validated_envmap_mode(envmap_mode),
-        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale))
+        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
+        _validated_displacement_map(displacement_map),
+        _validated_env_scalar(displacement_scale, :displacement_scale),
+        _validated_env_scalar(displacement_bias, :displacement_bias))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -971,6 +1015,7 @@ end
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validate_classic_env_fields(material)
     _validate_bump_fields(material)
+    _validate_displacement_fields(material)
     return nothing
 end
 
@@ -1007,6 +1052,9 @@ struct MeshStandardMaterial <: AbstractMaterial
     blending::MaterialBlending
     bump_map::Any             # height Texture or nothing (bumpmap_pars_fragment)
     bump_scale::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1026,7 +1074,8 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0)
+        premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1047,7 +1096,10 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
             blend_alpha, premultiplied_alpha),
-        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale))
+        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
+        _validated_displacement_map(displacement_map),
+        _validated_env_scalar(displacement_scale, :displacement_scale),
+        _validated_env_scalar(displacement_bias, :displacement_bias))
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
@@ -1056,6 +1108,8 @@ MeshStandardMaterial(args::Vararg{Any,26}) =
     MeshStandardMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 MeshStandardMaterial(args::Vararg{Any,27}) =
     MeshStandardMaterial(args..., nothing, 1.0)
+MeshStandardMaterial(args::Vararg{Any,29}) =
+    MeshStandardMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
     _validated_material_color(material.color, :color)
@@ -1068,6 +1122,7 @@ MeshStandardMaterial(args::Vararg{Any,27}) =
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validated_material_env_map_intensity(material.env_map_intensity)
     _validate_bump_fields(material)
+    _validate_displacement_fields(material)
     return nothing
 end
 
@@ -1364,6 +1419,9 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     blending::MaterialBlending
     bump_map::Any             # height Texture or nothing (bumpmap_pars_fragment)
     bump_scale::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -1398,7 +1456,8 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0)
+        premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1453,7 +1512,10 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
             blend_alpha, premultiplied_alpha),
-        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale))
+        _validated_bump_map(bump_map), _validated_env_scalar(bump_scale, :bump_scale),
+        _validated_displacement_map(displacement_map),
+        _validated_env_scalar(displacement_scale, :displacement_scale),
+        _validated_env_scalar(displacement_bias, :displacement_bias))
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
@@ -1464,6 +1526,8 @@ MeshPhysicalMaterial(args::Vararg{Any,58}) =
     MeshPhysicalMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 MeshPhysicalMaterial(args::Vararg{Any,59}) =
     MeshPhysicalMaterial(args..., nothing, 1.0)
+MeshPhysicalMaterial(args::Vararg{Any,61}) =
+    MeshPhysicalMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
     _validated_material_color(material.color, :color)
@@ -1499,6 +1563,7 @@ MeshPhysicalMaterial(args::Vararg{Any,59}) =
     _validated_material_finite(material.anisotropy_rotation, :anisotropy_rotation)
     _validated_material_clearcoat_normal_scale(material.clearcoat_normal_scale)
     _validate_bump_fields(material)
+    _validate_displacement_fields(material)
     return nothing
 end
 

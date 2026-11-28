@@ -1613,6 +1613,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     _append_skinned_render_meshes_worlds!(cache.meshes, cache.mesh_worlds, scene,
                                           cache.skinned, cache.skinned_meshes,
                                           cache.skinned_matrices, cache.morph_positions; layer_mask=layer_mask)
+    _prepare_displaced_render_meshes!(cache.meshes)
     _collect_lights_into!(cache.lights, scene, layer_mask)
     for i in eachindex(cache.meshes)
         mesh = cache.meshes[i]
@@ -3724,6 +3725,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                                           shared_cache.skinned, shared_cache.skinned_meshes,
                                           shared_cache.skinned_matrices,
                                           shared_cache.morph_positions; layer_mask=layer_mask)
+    _prepare_displaced_render_meshes!(meshes)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     instanced_material_states = shared_cache.instanced_materials

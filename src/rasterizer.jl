@@ -1796,6 +1796,7 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                                               cache.skinned_matrices,
                                               cache.morph_positions; layer_mask=layer_mask)
     end
+    _prepare_displaced_render_meshes!(meshes)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -2385,11 +2386,68 @@ end
 @noinline _throw_flat_bump() = throw(ArgumentError(
     "bump_map is evaluated per pixel; a mesh with flat_shading = true cannot use it"))
 
-# InstancedMesh draws are shaded per face, which cannot evaluate a bump map.
+# InstancedMesh draws are shaded per face, which cannot evaluate a bump map,
+# and share one undisplaced geometry across their instances.
 @inline function _check_instanced_bump(material, context::String)
     _material_bump_active(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply bump_map"))
+    _material_displacement_active(material) && throw(ArgumentError(
+        "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     return nothing
+end
+
+# displacementmap_vertex.glsl.js: `transformed += normalize(objectNormal) *
+# (texture2D(displacementMap, vDisplacementMapUv).x * displacementScale +
+# displacementBias)`, after morphing and skinning and before projection. A
+# vertex-shader texture2D reads the base level with the magnification filter;
+# the height is data, read raw like bump and normal maps. A vertex without a
+# normal (zero vector) stays in place where GLSL normalize would give NaN.
+# Normals and tangents are left unchanged, as in three.js.
+function _displaced_geometry(geo::BufferGeometry, material)
+    map = getfield(material, :displacement_map)::Texture
+    scale = getfield(material, :displacement_scale)::Float64
+    bias = getfield(material, :displacement_bias)::Float64
+    n = geo.n_vertices
+    positions = copy(geo.positions)
+    has_normals = length(geo.normals) >= 3n
+    uv2_attr = _uv2_attribute(geo)
+    use_uv2 = _texture_uv_set(map) == 1 && uv2_attr !== nothing
+    has_uvs = length(geo.uvs) >= 2n
+    @inbounds for i in 1:n
+        has_normals || break
+        nx = geo.normals[3i-2]; ny = geo.normals[3i-1]; nz = geo.normals[3i]
+        len2 = nx * nx + ny * ny + nz * nz
+        len2 > 0 || continue
+        u, v = use_uv2 ? _vertex_uv_attr(uv2_attr, i) :
+               has_uvs ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
+        height = _sample_texture_auto(map, u, v, 0.0, false).r
+        d = (height * scale + bias) / sqrt(len2)
+        positions[3i-2] += nx * d
+        positions[3i-1] += ny * d
+        positions[3i] += nz * d
+    end
+    return BufferGeometry(positions, geo.normals, geo.uvs, geo.indices, n, geo.n_faces,
+                          geo.attributes, geo.groups, geo.draw_range)
+end
+
+# Replace each displacement-mapped mesh (after morph and skin posing) by a
+# proxy with displaced positions. Every CPU path that rasterizes or shadows the
+# mesh list therefore sees the displaced surface, as three.js's colour and
+# shadow-depth shaders both run displacementmap_vertex; raycasts keep the scene
+# geometry, as Mesh.raycast does.
+function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
+    for i in eachindex(meshes)
+        mesh = meshes[i]
+        material = mesh.material
+        (material isa AbstractMaterial && _material_displacement_active(material)) || continue
+        _validate_material_parameters(material)
+        meshes[i] = Mesh(mesh.position, mesh.rotation, mesh.scale, mesh.parent,
+                         AbstractObject3D[], mesh.visible, mesh.name, mesh.id,
+                         _displaced_geometry(_mesh_geometry(mesh), material), material,
+                         mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
+                         Float64[], String[])
+    end
+    return meshes
 end
 
 # Material face side (defaults to front-facing/back-culled, matching three.js).

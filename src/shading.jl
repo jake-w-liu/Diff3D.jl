@@ -266,6 +266,9 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                         depth_write=m.depth_write,
                         clipping_planes=m.clipping_planes,
                       bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -289,6 +292,9 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
                       bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -310,6 +316,9 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                          depth_test=m.depth_test, depth_write=m.depth_write,
                          clipping_planes=m.clipping_planes,
                       bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
                       blending=m.blending)
 end
 
@@ -331,6 +340,9 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
                       bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -415,6 +427,9 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                          depth_test=m.depth_test, depth_write=m.depth_write,
                          clipping_planes=m.clipping_planes,
                       bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
                       blending=m.blending)
 end
 

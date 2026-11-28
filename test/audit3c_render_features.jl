@@ -555,3 +555,239 @@ end
                                        0.0, 0.0, 0.0, 0.0, zero_step, zero_step, 1.0)
     @test all(isfinite, (flat.x, flat.y, flat.z))
 end
+
+# ---------------------------------------------------------------------------
+# (d) Displacement maps
+# ---------------------------------------------------------------------------
+
+# 3×3 height texture of the three.js oracle (DataTexture, NoColorSpace, linear
+# filter, clamp). Data row y (from the bottom, v = 0) holds these bytes;
+# Diff3D storage rows count from the top. A 2×2-segment plane's vertices sit
+# exactly on texel centres or clamped edges, so each vertex reads one byte.
+const _DISP_ROWS = [[0, 128, 255], [64, 255, 32], [200, 10, 100]]
+
+function _displacement_texture()
+    data = zeros(3, 3, 3)
+    for y in 0:2, x in 0:2
+        data[3 - y, x + 1, :] .= _DISP_ROWS[y + 1][x + 1] / 255
+    end
+    return Texture(data; wrap_s=:clamp, wrap_t=:clamp, filter=:bilinear)
+end
+
+# The positions displacementmap_vertex.glsl.js produces for that plane.
+function _manually_displaced_plane(scale, bias)
+    geo = PlaneGeometry(width=2.0, height=2.0, width_segments=2, height_segments=2)
+    positions = copy(geo.positions)
+    for i in 1:geo.n_vertices
+        x = round(Int, 2 * geo.uvs[2i - 1])
+        y = round(Int, 2 * geo.uvs[2i])
+        positions[3i] += _DISP_ROWS[y + 1][x + 1] / 255 * scale + bias
+    end
+    return BufferGeometry(positions, copy(geo.normals), copy(geo.uvs), copy(geo.indices),
+                          geo.n_vertices, geo.n_faces)
+end
+
+function _displacement_camera()
+    camera = PerspectiveCamera(fov=deg2rad(50.0), aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(2.5, 1.5, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return camera
+end
+
+# three.js r186 oracle: 32×32 red-channel masks (> 128) of an emissive
+# MeshLambertMaterial plane, PlaneGeometry(2, 2, 2, 2), side DoubleSide.
+const _DISP_ORACLE = Dict(
+    (0.8, -0.1) => ["00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000001111110000000000000000000",
+ "00000001111111111111100000000000",
+ "00000000111111111111111000000000",
+ "00000000111111111111111000000000",
+ "00000000011111111111111000000000",
+ "00000000011111111111111000000000",
+ "00000000011111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000000111111111111000000000",
+ "00000000000111111111111000000000",
+ "00000000000111111111111000000000",
+ "00000000000111111111111000000000",
+ "00000000000011111111110000000000",
+ "00000000000001111111110000000000",
+ "00000000000000111111100000000000",
+ "00000000000000011111100000000000",
+ "00000000000000001111100000000000",
+ "00000000000000000111000000000000",
+ "00000000000000000111000000000000",
+ "00000000000000000011000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000"],
+    (-0.6, 0.2) => ["00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000111000000000000000000",
+ "00000000000111111111111100000000",
+ "00000000000111111111111100000000",
+ "00000000000111111111111100000000",
+ "00000000000111111111111100000000",
+ "00000000000111111111111100000000",
+ "00000000001111111111111100000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000001111111111111000000000",
+ "00000000000111111111111100000000",
+ "00000000000000011111111100000000",
+ "00000000000000000000111100000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000",
+ "00000000000000000000000000000000"]
+)
+
+@testset "displacement_map keywords" begin
+    # MeshStandardMaterial.js / MeshLambertMaterial.js / MeshPhongMaterial.js:
+    # displacementMap null, displacementScale 1, displacementBias 0.
+    for Material in (MeshLambertMaterial, MeshPhongMaterial, MeshStandardMaterial,
+                     MeshPhysicalMaterial)
+        m = Material()
+        @test m.displacement_map === nothing
+        @test m.displacement_scale == 1.0 && m.displacement_bias == 0.0
+        @test_throws ArgumentError Material(displacement_map=ones(2, 2, 3))
+        @test_throws ArgumentError Material(displacement_scale=Inf)
+        @test_throws ArgumentError Material(displacement_bias=NaN)
+        tinted = Diff3D._with_vertex_color(
+            Material(displacement_map=_displacement_texture(), displacement_scale=0.5,
+                     displacement_bias=0.1), Color3(0.5, 0.5, 0.5))
+        @test tinted.displacement_map isa Texture && tinted.displacement_scale == 0.5 &&
+              tinted.displacement_bias == 0.1
+    end
+end
+
+@testset "CPU displacement matches three.js displacementmap_vertex" begin
+    camera = _displacement_camera()
+    for ((scale, bias), oracle) in _DISP_ORACLE
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, Mesh(PlaneGeometry(width=2.0, height=2.0, width_segments=2,
+                                       height_segments=2),
+                         MeshLambertMaterial(color=Color3(0.0, 0.0, 0.0),
+                                             emissive=Color3(1.0, 0.0, 0.0), side=:double,
+                                             displacement_map=_displacement_texture(),
+                                             displacement_scale=scale,
+                                             displacement_bias=bias)))
+        target = RenderTarget(32, 32)
+        render!(target, scene, camera)
+        image = render_to_rgb8(target)
+        mismatches = sum(r -> count(c -> (image[r, c, 1] > 128) != (oracle[r][c] == '1'),
+                                      1:32), 1:32)
+        # Only silhouette pixels whose centre lies within rounding of an edge
+        # may differ between the GL and CPU coverage rules.
+        @test mismatches <= 3 || (println("displacement $scale/$bias: $mismatches"); false)
+    end
+end
+
+@testset "Every CPU path and the shadow pass draw the displaced surface" begin
+    texture = _displacement_texture()
+    function scene_with(geometry, material)
+        scene = Scene(background=Color3(0.1, 0.1, 0.1))
+        add!(scene, AmbientLight(intensity=0.2))
+        add!(scene, DirectionalLight(position=Vec3(1.0, 3.0, 2.0), cast_shadow=true))
+        ground = Mesh(PlaneGeometry(width=6.0, height=6.0),
+                      MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8)); receive_shadow=true)
+        ground.rotation = Euler(-pi / 2, 0.0, 0.0)
+        ground.position = Vec3(0.0, -1.2, 0.0)
+        add!(scene, ground)
+        mesh = Mesh(geometry, material; cast_shadow=true)
+        mesh.rotation = Euler(-1.1, 0.0, 0.2)
+        add!(scene, mesh)
+        return scene, mesh
+    end
+    camera = _displacement_camera()
+    for Material in (MeshLambertMaterial, MeshStandardMaterial)
+        displaced, displaced_mesh = scene_with(
+            PlaneGeometry(width=2.0, height=2.0, width_segments=2, height_segments=2),
+            Material(color=Color3(0.9, 0.5, 0.2), side=:double, displacement_map=texture,
+                     displacement_scale=0.8, displacement_bias=-0.1))
+        manual, _ = scene_with(_manually_displaced_plane(0.8, -0.1),
+                               Material(color=Color3(0.9, 0.5, 0.2), side=:double))
+        renders = (
+            (t, s) -> render!(t, s, camera),
+            (t, s) -> render!(t, s, camera; shading=:smooth),
+            (t, s) -> render!(t, s, camera; shadows=true),
+            (t, s) -> render!(t, s, camera; cache=RenderCache()),
+            (t, s) -> render_pooled!(t, s, camera, RenderCache()),
+            (t, s) -> render_tiled!(t, s, camera; tiles=3),
+            (t, s) -> render_msaa!(t, s, camera; samples=4, shadows=true),
+        )
+        for draw in renders
+            a = RenderTarget(24, 24); draw(a, displaced)
+            b = RenderTarget(24, 24); draw(b, manual)
+            @test a.color == b.color
+        end
+        @test soft_render_scene(displaced, camera, 12, 12) ==
+              soft_render_scene(manual, camera, 12, 12)
+        # Mesh.raycast tests the scene geometry, without displacement.
+        # The undisplaced plane z = 0 lies 5 units below the ray origin (the
+        # displaced vertices around (0.3, 0.15) move by 0.0004 to 0.7).
+        upright = Mesh(displaced_mesh.geometry, displaced_mesh.material)
+        hits = raycast(Raycaster(Vec3(0.3, 0.15, 5.0), Vec3(0.0, 0.0, -1.0)), upright)
+        @test length(hits) == 1 && isapprox(hits[1].distance, 5.0; atol=1e-12)
+    end
+    # Without a map the scale and bias change nothing.
+    plain, _ = scene_with(PlaneGeometry(width=2.0, height=2.0),
+                          MeshLambertMaterial(displacement_scale=3.0, displacement_bias=1.0))
+    reference, _ = scene_with(PlaneGeometry(width=2.0, height=2.0), MeshLambertMaterial())
+    a = RenderTarget(16, 16); render!(a, plain, camera; shadows=true)
+    b = RenderTarget(16, 16); render!(b, reference, camera; shadows=true)
+    @test a.color == b.color
+end
+
+@testset "displacement_map in the WebGL export and on instances" begin
+    texture = _displacement_texture()
+    material = MeshLambertMaterial(displacement_map=texture, displacement_scale=0.8,
+                                   displacement_bias=-0.1)
+    camera = _displacement_camera()
+    # Compared as numbers: the displaced zero coordinates are +0.0 where the
+    # generator wrote -0.0 (GLSL's `transformed += ...` does the same).
+    positions(json) = parse.(Float64, split(match(r"\"positions\":\[([^\]]*)\]", json)[1], ','))
+    displaced = Scene()
+    add!(displaced, Mesh(PlaneGeometry(width=2.0, height=2.0, width_segments=2,
+                                       height_segments=2), material))
+    manual = Scene()
+    add!(manual, Mesh(_manually_displaced_plane(0.8, -0.1), MeshLambertMaterial()))
+    @test positions(Diff3D._web_case_json(WebGLExportCase("d", "D", "", displaced;
+                                                          camera=camera))) ==
+          positions(Diff3D._web_case_json(WebGLExportCase("d", "D", "", manual;
+                                                          camera=camera)))
+    morphed = Scene()
+    add!(morphed, Mesh(PlaneGeometry(), material; morph_target_influences=[0.0]))
+    @test_throws ArgumentError Diff3D._web_case_json(
+        WebGLExportCase("d", "D", "", morphed; camera=camera))
+    instanced = Scene()
+    add!(instanced, InstancedMesh(PlaneGeometry(), material, 2))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), instanced, camera)
+    @test_throws ArgumentError render_pooled!(RenderTarget(8, 8), instanced, camera,
+                                              RenderCache())
+    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), instanced, camera)
+    @test_throws ArgumentError soft_render_scene(instanced, camera, 8, 8)
+    @test_throws ArgumentError Diff3D._web_case_json(
+        WebGLExportCase("d", "D", "", instanced; camera=camera))
+end

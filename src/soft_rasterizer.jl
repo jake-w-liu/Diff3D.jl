@@ -1268,6 +1268,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
             scene_workspace.skinned_meshes,scene_workspace.skinning_matrices,
             scene_workspace.morph_positions; layer_mask=layer_mask)
     end
+    _prepare_displaced_render_meshes!(meshes)
     instanced = scene_workspace === nothing ? _collect_instanced_into!(InstancedMesh[],scene) :
         _collect_instanced_into!(scene_workspace.instanced,scene)
     _filter_object_layers!(instanced,nothing,layer_mask)
@@ -1301,6 +1302,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         geo = _instanced_geometry(object)
         _validate_triangle_geometry_indices(geo,"soft_render_scene")
         _soft_check_blending(_instanced_material(object))
+        _check_instanced_bump(_instanced_material(object), "soft_render_scene")
         selected = _draw_face_range(geo)
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue
