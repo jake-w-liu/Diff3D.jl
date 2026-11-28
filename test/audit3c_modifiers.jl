@@ -366,3 +366,116 @@ const MOD_EDGE_SPLIT_C_SOUP =
     @test split.n_vertices == 8 && all(isfinite, split.positions)
 end
 
+
+# The rational parametrization keeps the torus inputs bit-identical with the
+# Node script: each half circle uses t in [-1, 1) and (1 - t^2, 2t) / (1 + t^2).
+function mod_circle(k, K)
+    half = K ÷ 2
+    h = k < half ? k : k - half
+    t = -1 + 4 * h / K
+    s = k < half ? 1.0 : -1.0
+    return s * (1 - t * t) / (1 + t * t), s * 2 * t / (1 + t * t)
+end
+
+# An (N+1) x (M+1) torus whose last row and column repeat the first positions
+# with different UVs (attribute seams, as three.js TorusGeometry has).
+function mod_torus(N, M, seed, with_normals, with_uv)
+    r = ModXorshift(seed)
+    noise = [(r() - 0.5) * 0.1 for _ in 1:(3 * N * M)]
+    pos = Float64[]
+    nrm = Float64[]
+    uv = Float64[]
+    for j in 0:M, i in 0:N
+        iu = i % N
+        jv = j % M
+        cu, su = mod_circle(iu, N)
+        cv, sv = mod_circle(jv, M)
+        o = 3 * (jv * N + iu)
+        push!(pos, (2 + 0.7 * cv) * cu + noise[o + 1], (2 + 0.7 * cv) * su + noise[o + 2],
+              0.7 * sv + noise[o + 3])
+        push!(nrm, cv * cu, cv * su, sv)
+        push!(uv, i / N, j / M)
+    end
+    f32(v) = Float64.(Float32.(v))
+    idx = Int[]
+    for j in 0:(M - 1), i in 0:(N - 1)
+        a = j * (N + 1) + i
+        b = a + 1
+        c = a + N + 1
+        d = c + 1
+        append!(idx, (a, c, b, b, c, d))
+    end
+    return BufferGeometry(f32(pos), with_normals ? f32(nrm) : Float64[],
+                          with_uv ? f32(uv) : Float64[], idx .+ 1, (N + 1) * (M + 1),
+                          length(idx) ÷ 3)
+end
+
+function mod_check_simplify(out, n_vertices, n_index, index, position, normal, uv)
+    @test out.n_vertices == n_vertices
+    @test length(out.indices) == n_index && out.n_faces == n_index ÷ 3
+    @test mod_shaI(out.indices .- 1) == index
+    @test mod_sha32(out.positions) == position
+    normal === nothing ? @test(isempty(out.normals)) : @test(mod_sha32(out.normals) == normal)
+    uv === nothing ? @test(isempty(out.uvs)) : @test(mod_sha32(out.uvs) == uv)
+end
+
+@testset "simplify_geometry matches SimplifyModifier.js (meshoptimizer 1.1)" begin
+    # await new SimplifyModifier().modify(g, count) under Node (node/simp.mjs);
+    # SimplifyModifier.js:38-139 calls MeshoptSimplifier.simplifyWithAttributes
+    # (normal weights 0.25, uv weights 0.5) or simplify, then compactMesh.
+    t1 = mod_torus(24, 12, 5, true, true)
+    mod_check_simplify(Diff3D.simplify_geometry(t1, 0.5 * t1.n_vertices), 170, 864,
+                       "6d4c4d2891d1604128a6ea2966beafffea14ab7e2d61f35f77b1130536303056",
+                       "1a773f6a21d15eff43c43d6906b337c1d1728f68a648f7512db0b6cb2fa9b7d2",
+                       "80d9d93fdc2f1765464cf8c6cf937242d2fd2f942285380b588ef7119500f698",
+                       "cc0e6e1d066fc6b202e66bdef92163c1234b6453ae744c3e9452356a20c90753")
+    # Positions only, count above the vertex count: the target is 3 indices and
+    # the closed torus stops at 2 triangles.
+    mod_check_simplify(Diff3D.simplify_geometry(mod_torus(24, 12, 5, false, false), 3250), 4, 6,
+                       "e4bca2b3c0f264f328cf5e075f82ea298e7454353823397882612b326d71d138",
+                       "096faad2d72c3e3766ad256f535fb7b6661eface3039efbfc1978de906c7bcd5",
+                       nothing, nothing)
+    # A height-field grid with open borders.
+    mod_check_simplify(Diff3D.simplify_geometry(mod_grid(3, 8, true, false), 20), 45, 198,
+                       "412a088d5fa8a14b75ea20978557ed6fac4aadb7778278d331e79ae30b1f514d",
+                       "37244274afc4f8b3903015928b48573160ffe680ed866f10fb4067cc5464a550",
+                       "83638dada5e632b5232a95ad173aec7da763b4d56c63455e12d56dd863d5ad47",
+                       "20ed50f2ad03096ade56e7eb0ba0d97cd3436fafd180b532a59cd6f6ce8b1d37")
+    # Unindexed input is welded with mergeVertices first (SimplifyModifier.js:40).
+    mod_check_simplify(Diff3D.simplify_geometry(to_non_indexed(mod_torus(16, 8, 9, false, true)), 60),
+                       95, 462,
+                       "d27b21c58be30cf6b65e1b987b12b9041ccd6175001cd936ab673615818ed57b",
+                       "fa5da33acb52a8387b18d5b4b972aefed2c0c030abdef89229a6be685a38fda6",
+                       nothing, "00bf98b77d9a803f18881c37b192ddcd526c768916e5bab888dbb9ff8674217c")
+    # count = 0 removes nothing but compacts the vertices in first-use order.
+    mod_check_simplify(Diff3D.simplify_geometry(t1, 0), 325, 1728,
+                       "a5ee1d210367bc42f34fd0ba85c113985b537db2d92b7d150f9ba6b82fe5e3f8",
+                       "c2b0c8d1069a630a5dddfaf8f6046136c96d10e431fb8137dfa3e31c1588c49b",
+                       "66d658f4833ff8b1f25572232b0fed15d153f886a6d680a64560a145ec9f55f7",
+                       "0cfa5eb6fb1faddec32aac0009712348a2459ce9fc7105d4bd4b287f7c3fc890")
+    @test Diff3D.simplify_geometry(t1, -5).indices == Diff3D.simplify_geometry(t1, 0).indices
+    # 20301 vertices, 40000 triangles: several collapse passes.
+    big = mod_torus(200, 100, 17, true, true)
+    mod_check_simplify(Diff3D.simplify_geometry(big, 15000), 5414, 31332,
+                       "1d26f84e1883826f5ce797937c20d395075a903597c66803ee61565e94784f0c",
+                       "c31b192e46b490d14f8d2db9df5a13b12d57a462136eb41594e60c6fe11143cc",
+                       "2f7033bc61f1a4d505ddbd7b9c8eebdc9ff38fb5b9229007247ce29e79916bf9",
+                       "59396da469a1357ab7cfb472ac0b1cf2b7410b600d18546b4697fb31ed4df797")
+
+    # Robustness: three.js asserts target_index_count <= index count, so
+    # geometry without triangles fails; NaN counts fail the same assertion.
+    @test_throws ArgumentError Diff3D.simplify_geometry(BufferGeometry(), 1)
+    @test_throws ArgumentError Diff3D.simplify_geometry(t1, NaN)
+    bad = mod_torus(8, 4, 1, false, false)
+    bad.positions[7] = Inf
+    @test_throws ArgumentError Diff3D.simplify_geometry(bad, 4)
+    huge = mod_torus(8, 4, 1, false, false)
+    huge.positions[7] = 1e300
+    @test_throws ArgumentError Diff3D.simplify_geometry(huge, 4)
+    # Degenerate triangles (a collinear one and a point): three.js returns the
+    # index [0, 1, 2] over vertices 0, 1 and 3 (node/simp2.mjs).
+    degenerate = BufferGeometry([0.0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0], Float64[], Float64[],
+                                [1, 2, 3, 1, 2, 4, 1, 1, 1], 4, 3)
+    out = Diff3D.simplify_geometry(degenerate, 10)
+    @test out.indices == [1, 2, 3] && out.positions == [0.0, 0, 0, 1, 0, 0, 0, 1, 0]
+end
