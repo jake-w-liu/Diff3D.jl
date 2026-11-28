@@ -107,6 +107,7 @@ IESProfile
 IcosahedronGeometry
 InstancedMesh
 Intersection
+KTXLoader
 KeyframeTrack
 KnotCurve
 LOD
@@ -220,6 +221,7 @@ SpriteMaterial
 StereoCamera
 TDSLoader
 TGALoader
+TIFFLoader
 TTFLoader
 TeapotGeometry
 TetrahedronGeometry
@@ -236,6 +238,7 @@ TrefoilKnot
 TrefoilPolynomialKnot
 Triangle
 TubeGeometry
+UltraHDRLoader
 VOXLoader
 VOXMesh
 VTKLoader
@@ -611,6 +614,7 @@ load_amf
 load_audio
 load_bvh
 load_collada
+load_cube_texture
 load_dds
 load_exr
 load_font
@@ -620,8 +624,10 @@ load_glb_asset
 load_gltf
 load_gltf_asset
 load_hdr
+load_hdr_cube_texture
 load_image
 load_jpeg
+load_ktx
 load_ktx2
 load_md2
 load_mdd
@@ -637,7 +643,9 @@ load_rgbe
 load_stl
 load_svg
 load_tga
+load_tiff
 load_ttf
+load_ultrahdr
 load_vox
 load_vtk
 load_wav
@@ -744,6 +752,10 @@ merge_attributes
 merge_geometries
 merge_groups!
 merge_vertices
+meshopt_decode_gltf_buffer
+meshopt_decode_index_buffer
+meshopt_decode_index_sequence
+meshopt_decode_vertex_buffer
 mixer_add_event_listener!
 mixer_clip_action
 mixer_existing_action

@@ -94,13 +94,13 @@ include("zstd.jl")
 include("loaders_extra.jl")
 include("loaders_formats.jl")
 include("loaders_mesh_formats.jl")
+include("loaders_image_formats.jl")
 
 # ========================== Utilities and modifiers ==========================
 include("utils_extra.jl")
 include("modifiers.jl")
 
 # ========================== API documentation ==========================
-include("loaders_image_formats.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
@@ -394,7 +394,10 @@ export
     parse_3ds, load_3ds, TDSLoader, parse_md2, load_md2, MD2Loader, parse_mdd,
     load_mdd, MDDLoader, parse_pdb, load_pdb, PDBLoader, parse_vox, load_vox,
     VOXLoader, VOXMesh, vox_volume, parse_amf, load_amf, AMFLoader, parse_gcode,
-    load_gcode, GCodeLoader,
+    load_gcode, GCodeLoader, load_tiff, TIFFLoader, load_cube_texture,
+    load_hdr_cube_texture, load_ultrahdr, UltraHDRLoader,
+    meshopt_decode_vertex_buffer, meshopt_decode_index_buffer,
+    meshopt_decode_index_sequence, meshopt_decode_gltf_buffer, load_ktx, KTXLoader,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,

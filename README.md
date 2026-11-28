@@ -193,5 +193,5 @@ python examples/verify_examples_registry.py
 ## License
 
 Diff3D.jl is released under the MIT License ([`LICENSE`](LICENSE)). It ports
-algorithms from three.js, earcut, meshoptimizer and opentype.js; their notices
-are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+algorithms from three.js, earcut, meshoptimizer, opentype.js and UTIF.js; their
+notices are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

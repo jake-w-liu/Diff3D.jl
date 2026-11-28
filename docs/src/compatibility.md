@@ -236,9 +236,12 @@ Markdown.parse(join(["- `" * name * "`" for name in
                      sort!(collect(Diff3D._GLTF_SUPPORTED_EXTENSIONS))], "\n"))
 ```
 
-Draco and Meshopt geometry compression and Basis textures are outside this
-loader's supported subset. Standalone KTX2 loading accepts the documented
-uncompressed formats; it does not provide Basis transcoding, compressed texture
+Meshopt geometry compression (`EXT_meshopt_compression` and
+`KHR_meshopt_compression`) is decoded. Draco geometry compression and Basis
+textures are outside this loader's supported subset: three.js delegates both to
+third-party WebAssembly codecs that Diff3D does not port. Standalone KTX2
+loading accepts the documented uncompressed formats, with ZLIB or Zstandard
+supercompression; it does not provide Basis transcoding, compressed texture
 arrays, or a general KTX2 mip-chain loader. See `load_gltf_asset`, `load_glb_asset`,
 `load_ktx2`, and the other loader docstrings for their detailed input rules.
 
