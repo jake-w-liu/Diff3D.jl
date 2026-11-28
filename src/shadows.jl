@@ -757,7 +757,8 @@ end
 # Line and point casters. three.js WebGLShadowMap.renderObject draws every
 # visible `isMesh || isLine || isPoints` object with `castShadow` into the
 # shadow map, so casting `LineObject`, `LineSegments`, `LineLoop` and
-# `PointsObject` nodes are drawn here with the colour pass's primitive
+# `PointsObject` nodes, and `InstancedMesh` nodes drawn as points or lines
+# (`draw_mode`), are drawn here with the colour pass's primitive
 # rasterization: lines through `_draw_line!` with the material `linewidth`
 # (WebGLShadowMap getDepthMaterial copies `linewidth`), points as 1-pixel
 # squares through `_point_pixel_range` (the depth vertex shader,
@@ -842,9 +843,27 @@ function _visit_shadow_primitives!(op, primitives::AbstractVector,
         elseif object isa PointsObject
             _visit_shadow_primitive!(op, object, _points_geometry(object), :points,
                                      world, morph_scratch)
+        elseif object isa InstancedMesh && !_instanced_triangle_drawable(object)
+            _visit_shadow_instances!(op, object, world, morph_scratch)
         end
     end
     return op
+end
+
+# An InstancedMesh drawn as points or lines (`draw_mode`) casts each instance
+# like the matching point or line object, with the same segment topology as
+# its colour pass (`_draw_instanced_lines_geometry!`).
+function _visit_shadow_instances!(op, im::InstancedMesh, base::Mat4{Float64},
+                                  morph_scratch)
+    (is_visible(im) && im.cast_shadow) || return nothing
+    _validate_instanced_mesh(im, "compute_shadow_map")
+    geo = _instanced_geometry(im)
+    mode = im.draw_mode
+    @inbounds for instance_index in eachindex(im.instance_matrices)
+        _visit_shadow_primitive!(op, im, geo, mode, base * im.instance_matrices[instance_index],
+                                 morph_scratch)
+    end
+    return nothing
 end
 
 function _visit_shadow_primitive!(op, object, geo::BufferGeometry, mode::Symbol,
@@ -1032,7 +1051,9 @@ function _collect_shadow_primitives!(out::Vector{AbstractObject3D},
     is_visible(object) || return nothing
     children = get_children(object)
     casts = (object isa LineObject || object isa LineSegments ||
-             object isa LineLoop || object isa PointsObject) && object.cast_shadow
+             object isa LineLoop || object isa PointsObject ||
+             (object isa InstancedMesh && !_instanced_triangle_drawable(object))) &&
+            object.cast_shadow
     (casts || !isempty(children)) || return nothing
     world = parent_world * compute_local_matrix(object)
     if casts

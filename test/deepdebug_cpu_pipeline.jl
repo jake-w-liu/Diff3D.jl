@@ -735,6 +735,151 @@ end
     end
 end
 
+function _instanced_square(draw_mode; cast_shadow=true, offset=0.0)
+    positions = draw_mode === :points ?
+        Float64[-0.9, 1, -0.9, 0.9, 1, -0.9, 0.9, 1, 0.9, -0.9, 1, 0.9] :
+        Float64[-1, 1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1]
+    material = draw_mode === :points ? PointsMaterial(size=20.0) :
+               LineBasicMaterial(linewidth=4.0)
+    instances = InstancedMesh(_primitive_geometry(positions), material, 2;
+                              draw_mode=draw_mode, cast_shadow=cast_shadow)
+    set_instance_matrix!(instances, 1, mat4_translation(offset, 0.0, 0.0))
+    set_instance_matrix!(instances, 2, mat4_translation(offset + 0.5, 0.0, 0.0))
+    return instances
+end
+
+_instanced_square_line(type, offset) = begin
+    line = _square_line(type)
+    line.position = Vec3(offset, 0.0, 0.0)
+    line
+end
+
+@testset "InstancedMesh points and lines cast shadows when cast_shadow is set" begin
+    # An InstancedMesh drawn as points or lines (`draw_mode`) is a point or
+    # line drawable in the colour pass, so with cast_shadow (three.js
+    # WebGLShadowMap renderObject draws every casting isLine/isPoints object)
+    # each instance casts exactly what the matching point or line object
+    # placed at that instance's transform casts.
+    for (mode, type) in ((:lines, LineSegments), (:line_strip, LineObject),
+                         (:line_loop, LineLoop), (:points, PointsObject))
+        for light in (_overhead_light, () -> (l = PointLight(); l.position = Vec3(0.2, 3.0, 0.1); l),
+                      () -> (l = SpotLight(); l.position = Vec3(0.0, 4.0, 0.5); l))
+            light_a = light(); light_b = light()
+            instanced = _primitive_shadow_scene(light_a, _instanced_square(mode))
+            separate = if mode === :points
+                objects = map((0.0, 0.5)) do offset
+                    object = PointsObject(_primitive_geometry(
+                        Float64[-0.9, 1, -0.9, 0.9, 1, -0.9, 0.9, 1, 0.9, -0.9, 1, 0.9]),
+                        PointsMaterial(size=20.0); cast_shadow=true)
+                    object.position = Vec3(offset, 0.0, 0.0)
+                    object
+                end
+                _primitive_shadow_scene(light_b, objects...)
+            else
+                _primitive_shadow_scene(light_b, _instanced_square_line(type, 0.0),
+                                        _instanced_square_line(type, 0.5))
+            end
+            a = compute_shadow_map(instanced, light_a; resolution=64)
+            b = compute_shadow_map(separate, light_b; resolution=64)
+            @test any(isfinite, a.depth)
+            @test isequal(a.depth, b.depth)
+            @test a.light_vp == b.light_vp
+        end
+        # Without cast_shadow the map stays empty.
+        light = _overhead_light()
+        silent = compute_shadow_map(
+            _primitive_shadow_scene(light, _instanced_square(mode; cast_shadow=false)),
+            light; resolution=64)
+        @test all(isinf, silent.depth)
+        # The WebGL export has no such caster and raises rather than drop it.
+        scene = _primitive_shadow_scene(_overhead_light(), _instanced_square(mode))
+        path = tempname() * ".html"
+        @test_throws "shadow-casting lines or points" save_webgl_html(
+            path, [WebGLExportCase("instanced", "Instanced", "", scene)]; chrome=false)
+        @test !isfile(path)
+    end
+end
+
+# Two instances of a dense patch of segments or points (spacing 0.01) at
+# height 1, so the shadow they cast is an area rather than thin lines.
+function _dense_instanced_patch(draw_mode; cast_shadow=true)
+    positions = Float64[]
+    for i in 0:40
+        if draw_mode === :points
+            for j in 0:40
+                append!(positions, (-0.2 + 0.01i, 1.0, -0.2 + 0.01j))
+            end
+        else
+            append!(positions, (-0.2, 1.0, -0.2 + 0.01i, 0.2, 1.0, -0.2 + 0.01i))
+        end
+    end
+    material = draw_mode === :points ? PointsMaterial(size=1.0) : LineBasicMaterial()
+    instances = InstancedMesh(_primitive_geometry(positions), material, 2;
+                              draw_mode=draw_mode, cast_shadow=cast_shadow)
+    set_instance_matrix!(instances, 1, mat4_translation(-0.5, 0.0, 0.0))
+    set_instance_matrix!(instances, 2, mat4_translation(0.5, 0.0, 0.0))
+    return instances
+end
+
+@testset "render! and render_msaa! draw instanced point and line shadows" begin
+    camera = PerspectiveCamera(fov=0.9, aspect=1.0, near=0.1, far=30.0)
+    camera.position = Vec3(0.0, 3.0, 2.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    for mode in (:lines, :points)
+        frames = map((true, false)) do casts
+            scene = _primitive_shadow_scene(_overhead_light(),
+                                            _dense_instanced_patch(mode; cast_shadow=casts))
+            uncached = RenderTarget(40, 40)
+            render!(uncached, scene, camera; shading=:smooth, shadows=true)
+            cached = RenderTarget(40, 40)
+            render!(cached, scene, camera; shading=:smooth, shadows=true,
+                    cache=RenderCache())
+            @test cached.color == uncached.color
+            msaa = RenderTarget(40, 40)
+            render_msaa!(msaa, scene, camera; samples=4, shading=:smooth, shadows=true)
+            (uncached, msaa)
+        end
+        # Casting only darkens: every pixel is at most as bright, and the
+        # shadowed ground is a patch, not a few pixels.
+        for k in 1:2
+            @test all(frames[1][k].color .<= frames[2][k].color)
+            @test count(frames[1][k].color .< frames[2][k].color) > 60
+        end
+    end
+end
+
+@testset "render_tiled! records draw depth and normal materials without fog" begin
+    # three.js MeshDepthMaterial and MeshNormalMaterial have no fog
+    # (depth.glsl.js, meshnormal.glsl.js include no fog chunk), so render!
+    # draws them unfogged. render_tiled!'s recorded multi-band path must too,
+    # including with material clipping planes (recorded with world positions)
+    # and an orthographic camera (linear depth).
+    for material in (MeshDepthMaterial(), MeshNormalMaterial(),
+                     MeshDepthMaterial(clipping_planes=[Plane(Vec3(-1.0, 0.0, 0.0), 0.2)]),
+                     MeshNormalMaterial(clipping_planes=[Plane(Vec3(0.0, 1.0, 0.0), 0.1)]))
+        scene = Scene()
+        scene.fog = Fog(color=Color3(0.9, 0.1, 0.1), near=1.0, far=6.0)
+        add!(scene, Mesh(TorusKnotGeometry(), material))
+        instances = InstancedMesh(BoxGeometry(width=0.4, height=0.4, depth=0.4), material, 2)
+        set_instance_matrix!(instances, 1, mat4_translation(-1.2, 0.8, 0.5))
+        set_instance_matrix!(instances, 2, mat4_translation(1.2, -0.8, -0.5))
+        add!(scene, instances)
+        for camera in _parity_cameras(), logarithmic_depth in (false, true)
+            expected = RenderTarget(36, 30)
+            render!(expected, scene, camera; logarithmic_depth=logarithmic_depth)
+            @test maximum(expected.color[:, :, 2]) > 0.01      # fog would be red
+            for tiles in (2, 5, 30)
+                tiled = RenderTarget(36, 30)
+                render_tiled!(tiled, scene, camera; tiles=tiles,
+                              cache=[RenderCache() for _ in 1:Threads.nthreads()],
+                              logarithmic_depth=logarithmic_depth)
+                @test tiled.color == expected.color
+                @test isequal(tiled.depth, expected.depth)
+            end
+        end
+    end
+end
+
 # A user-defined node without a `layers` field.
 mutable struct _PlainUserNode <: AbstractObject3D
     position::Vec3{Float64}
