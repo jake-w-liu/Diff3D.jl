@@ -3154,10 +3154,14 @@ end
 _drag_world_position(obj::AbstractObject3D) =
     mat4_get_position(compute_world_matrix(obj)::Mat4{Float64})
 
-# Plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(), point).
+# Plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(), point)
+# (DragControls.js:288, :359). An unparented camera's world direction is its
+# local view direction; a parented one's comes from its world pose.
 function _drag_set_plane!(dc::DragControls, point::Vec3)
-    q = _camera_local_quaternion(dc.camera)
-    normal = quat_rotate_vector(q, Vec3(0.0, 0.0, -1.0))
+    cam = dc.camera
+    normal = get_parent(cam) === nothing ?
+        quat_rotate_vector(_camera_local_quaternion(cam), Vec3(0.0, 0.0, -1.0)) :
+        get_world_direction(cam)
     dc.plane_normal = normal
     dc.plane_constant = -dot(point, normal)
     return dc
@@ -7770,7 +7774,10 @@ mutable struct _AnimationBinding
     cumulative_weight::Float64
     cumulative_weight_additive::Float64
     use_count::Int
-    cache_index::Int                # position in the mixer's binding list
+    # Cached actions bound to this binding (three.js PropertyMixer.
+    # referenceCount); the mixer forgets the binding when it drops to 0.
+    reference_count::Int
+    cache_index::Int                # position in the mixer's binding list (0: forgotten)
     apply_offset::Int               # 0-based region offset `_binding_set!` writes from
     # Whole influence vector a vector binding restores when its width differs
     # from the binding's (empty otherwise).
@@ -7839,7 +7846,10 @@ mutable struct AnimationAction{M}
     restore_time_scale::Union{Nothing,Float64}
     weight_interpolant::Union{Nothing,_ControlInterpolant}
     time_scale_interpolant::Union{Nothing,_ControlInterpolant}
-    cache_index::Int                # position in the mixer's action list
+    cache_index::Int                # position in the mixer's action list (0: forgotten)
+    # three.js _localRoot (nothing: the mixer's root) and _byClipCacheIndex.
+    local_root::Any
+    by_clip_cache_index::Int
     # Interpolant settings and per-track CubicInterpolant cache, as on
     # AnimationMixer (read by _mixer_track_value).
     ending_start::Symbol
@@ -7857,7 +7867,7 @@ mutable struct AnimationAction{M}
 end
 
 """
-    AnimationActionMixer()
+    AnimationActionMixer(root=nothing)
 
 Mixer that plays any number of clips at once and blends them per property,
 like a three.js `AnimationMixer` driving several actions
@@ -7890,9 +7900,21 @@ only when its blended value changed since the previous update.
 
 The fields `time` (mixer time) and `time_scale` may be changed between
 updates. Fade and warp ramps store their times and values as `Float32`, as
-three.js does. Two Diff3D differences: tracks are already bound to their
-targets, so the mixer has no root object and an action is looked up by clip;
-and `:rotation` (Euler) `KeyframeTrack`s blend their angles, where three.js
+three.js does.
+
+`root` is three.js `AnimationMixer`'s root object ([`mixer_root`](@ref)).
+Diff3D tracks are already bound to their targets, so a root does not
+resolve track names: it is the object whose `animations` vector (for
+example a `GLTFAsset`, or a vector of clips) [`mixer_clip_action`](@ref)
+searches for a clip given by name, and the key under which a clip's actions
+are cached. Actions of one clip made for different roots therefore drive the
+same properties and blend there. The mixer dispatches the three.js
+`:finished` and `:loop` events to the listeners of
+[`mixer_add_event_listener!`](@ref), and [`mixer_uncache_clip!`](@ref),
+[`mixer_uncache_root!`](@ref) and [`mixer_uncache_action!`](@ref) release
+cached actions; [`mixer_stats`](@ref) counts them.
+
+`:rotation` (Euler) `KeyframeTrack`s blend their angles, where three.js
 `Euler.fromArray` ignores the mixer's buffer offset and writes the last
 sampled value. Material properties replace the material object when their
 blended value changes, as `AnimationMixer` does.
@@ -7907,15 +7929,24 @@ mutable struct AnimationActionMixer
     n_active_bindings::Int
     control_interpolants::Vector{_ControlInterpolant}
     n_active_control_interpolants::Int
-    # three.js _actionsByClip: each clip and its latest action.
+    # three.js _actionsByClip, in insertion order: each clip, its known
+    # actions (in _byClipCacheIndex order) and its action for each root.
     clips::Vector{AnimationClip}
-    clip_actions::Vector{AnimationAction{AnimationActionMixer}}
+    clip_known_actions::Vector{Vector{AnimationAction{AnimationActionMixer}}}
+    clip_roots::Vector{Vector{Any}}
+    clip_root_actions::Vector{Vector{AnimationAction{AnimationActionMixer}}}
+    root::Any
+    # EventDispatcher._listeners of the two event types the mixer dispatches.
+    finished_listeners::Vector{Any}
+    loop_listeners::Vector{Any}
 end
 
-AnimationActionMixer() =
+AnimationActionMixer(root=nothing) =
     AnimationActionMixer(0.0, 1.0, 0, AnimationAction{AnimationActionMixer}[], 0,
                          _AnimationBinding[], 0, _ControlInterpolant[], 0,
-                         AnimationClip[], AnimationAction{AnimationActionMixer}[])
+                         AnimationClip[], Vector{AnimationAction{AnimationActionMixer}}[],
+                         Vector{Any}[], Vector{AnimationAction{AnimationActionMixer}}[],
+                         root, Any[], Any[])
 
 const _MixerAction = AnimationAction{AnimationActionMixer}
 const _ActionStepper = Union{AnimationMixer, _MixerAction}
@@ -7962,10 +7993,40 @@ end
 @inline _action_add_loops(count::Int, n::Int) =
     count > typemax(Int) - n ? typemax(Int) : count + n
 
+# Events of AnimationAction._updateTime, dispatched synchronously as
+# EventDispatcher.dispatchEvent does: to a copy of the listener list, so a
+# listener added or removed by a listener takes effect from the next event.
+# The single-clip AnimationMixer dispatches no events.
+@inline _dispatch_action_finished!(::AnimationMixer, ::Int) = nothing
+@inline _dispatch_action_loop!(::AnimationMixer, ::Float64) = nothing
+
+@inline function _dispatch_action_finished!(action::_MixerAction, direction::Int)
+    isempty(action.mixer.finished_listeners) && return nothing
+    return _call_mixer_listeners(action.mixer.finished_listeners,
+                                 (type=:finished, action=action, direction=direction,
+                                  target=action.mixer))
+end
+
+@inline function _dispatch_action_loop!(action::_MixerAction, loop_delta::Float64)
+    isempty(action.mixer.loop_listeners) && return nothing
+    return _call_mixer_listeners(action.mixer.loop_listeners,
+                                 (type=:loop, action=action, loop_delta=loop_delta,
+                                  target=action.mixer))
+end
+
+@noinline function _call_mixer_listeners(listeners::Vector{Any}, event)
+    for listener in copy(listeners)
+        listener(event)
+    end
+    return nothing
+end
+
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
 # the clip-local time by the scaled `delta` and return the clip time to
-# sample. A zero-length repeating clip samples time 0 (three.js divides by
-# the zero duration there).
+# sample, dispatching the 'finished' (:776, :829) and 'loop' (:855)
+# events. A zero-length repeating clip samples time 0 and
+# dispatches nothing (three.js divides by the zero duration there; see
+# mixer_add_event_listener!).
 function _update_action_time!(mixer::_ActionStepper, delta::Float64)
     duration = mixer.clip.duration
     loop = _animation_loop_mode(mixer.loop)
@@ -7991,6 +8052,7 @@ function _update_action_time!(mixer::_ActionStepper, delta::Float64)
         end
         _finish_action!(mixer)
         _set_action_local_time!(mixer, time)
+        _dispatch_action_finished!(mixer, delta < 0.0 ? -1 : 1)
         return time
     end
     repetitions = mixer.repetitions          # negative: unlimited (Infinity)
@@ -8019,6 +8081,7 @@ function _update_action_time!(mixer::_ActionStepper, delta::Float64)
             # three.js keeps _loopCount at its previous value here, so the
             # frames after a clamped ping-pong finish can mirror the pose.
             _set_action_local_time!(mixer, time)
+            _dispatch_action_finished!(mixer, delta > 0.0 ? 1 : -1)
         else
             if repetitions >= 0 && repetitions - loop_count == 1
                 at_start = delta < 0.0
@@ -8028,6 +8091,7 @@ function _update_action_time!(mixer::_ActionStepper, delta::Float64)
             end
             mixer.loop_count = loop_count
             _set_action_local_time!(mixer, time)
+            _dispatch_action_loop!(mixer, loop_delta)
         end
     else
         mixer.loop_count = loop_count
@@ -8261,7 +8325,7 @@ end
 function _write_material_component!(target, mat, property::Symbol, component::Int,
                                     value::Real)
     _material_component_noop_update(mat, property, component, value) && return true
-    hasproperty(mat, property) || return false
+    _material_has_field(mat, property) || return false
     replacement = _with_typed_field_component(mat, property, component, value)
     replacement isa _UnhandledField &&
         return _write_material_replacement!(
@@ -8280,7 +8344,17 @@ end
 end
 
 _material_texture_slot(mat, field::Symbol) =
-    hasproperty(mat, field) ? _material_slot(mat, field) : _UnhandledField()
+    _material_has_field(mat, field) ? _material_slot(mat, field) : _UnhandledField()
+
+# `hasproperty(mat, name)` for a material, whose properties are its fields
+# (no material type overloads getproperty or propertynames). `hasproperty`
+# scans the `propertynames` tuple, which past Base's 32-element tuple limit
+# (MeshStandardMaterial has 33 fields, MeshPhysicalMaterial 65) is not folded
+# and allocates on every animation write; the unrolled test does not.
+@generated function _material_has_field(mat, name::Symbol)
+    checks = [:(name === $(QuoteNode(field)) && return true) for field in fieldnames(mat)]
+    return Expr(:block, checks..., :(return false))
+end
 
 # The texture addressed by a texture-transform track property such as
 # :map_offset, with its texture property; `nothing` when `property` is not a
@@ -9435,7 +9509,7 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
             if b === nothing
                 node, property, component, kind, stride = spec
                 b = _AnimationBinding(node, property, component, kind, stride,
-                                      zeros(6 * stride), 0.0, 0.0, 0, 0, 0, Float64[],
+                                      zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
                                       nothing, AbstractKeyframeTrack[])
                 _binding_get!(node, b)
                 push!(added, b)
@@ -9451,6 +9525,9 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
         push!(mixer.bindings, b)
         b.cache_index = length(mixer.bindings)
     end
+    for bound in track_bindings, b in bound
+        b.reference_count += 1
+    end
     return track_bindings
 end
 
@@ -9459,7 +9536,117 @@ end
 # `actions` and `bindings` keep the active entries first, in the order three.js
 # swaps them in and out, so updates accumulate in the three.js order.
 
-_is_active_action(a::_MixerAction) = a.cache_index <= a.mixer.n_active_actions
+_is_active_action(a::_MixerAction) =
+    a.cache_index != 0 && a.cache_index <= a.mixer.n_active_actions
+
+# The root an action's clip is cached under (three.js
+# `action._localRoot || mixer._root`).
+_action_root_key(a::_MixerAction) = a.local_root === nothing ? a.mixer.root : a.local_root
+
+_mixer_clip_index(mixer::AnimationActionMixer, clip::AnimationClip) =
+    findfirst(c -> c === clip, mixer.clips)
+
+# AnimationMixer._addInactiveAction.
+function _add_inactive_action!(mixer::AnimationActionMixer, a::_MixerAction)
+    k = _mixer_clip_index(mixer, a.clip)
+    if k === nothing
+        push!(mixer.clips, a.clip)
+        push!(mixer.clip_known_actions, _MixerAction[a])
+        push!(mixer.clip_roots, Any[])
+        push!(mixer.clip_root_actions, _MixerAction[])
+        k = length(mixer.clips)
+        a.by_clip_cache_index = 1
+    else
+        known = mixer.clip_known_actions[k]
+        push!(known, a)
+        a.by_clip_cache_index = length(known)
+    end
+    push!(mixer.actions, a)
+    a.cache_index = length(mixer.actions)
+    root = _action_root_key(a)
+    roots = mixer.clip_roots[k]
+    r = findfirst(x -> x === root, roots)
+    if r === nothing
+        push!(roots, root)
+        push!(mixer.clip_root_actions[k], a)
+    else
+        mixer.clip_root_actions[k][r] = a
+    end
+    return nothing
+end
+
+# AnimationMixer._removeInactiveBinding.
+function _remove_inactive_binding!(mixer::AnimationActionMixer, b::_AnimationBinding)
+    bindings = mixer.bindings
+    last_inactive = bindings[end]
+    index = b.cache_index
+    last_inactive.cache_index = index
+    bindings[index] = last_inactive
+    pop!(bindings)
+    b.cache_index = 0
+    return nothing
+end
+
+# AnimationMixer._removeInactiveBindingsForAction.
+function _remove_inactive_bindings_for_action!(mixer::AnimationActionMixer,
+                                               a::_MixerAction)
+    for b in a.bindings
+        b.reference_count -= 1
+        b.reference_count == 0 && _remove_inactive_binding!(mixer, b)
+    end
+    return nothing
+end
+
+# AnimationMixer._removeInactiveAction.
+function _remove_inactive_action!(mixer::AnimationActionMixer, a::_MixerAction)
+    actions = mixer.actions
+    last_inactive = actions[end]
+    index = a.cache_index
+    last_inactive.cache_index = index
+    actions[index] = last_inactive
+    pop!(actions)
+    a.cache_index = 0
+    k = _mixer_clip_index(mixer, a.clip)::Int
+    known = mixer.clip_known_actions[k]
+    last_known = known[end]
+    by_clip = a.by_clip_cache_index
+    last_known.by_clip_cache_index = by_clip
+    known[by_clip] = last_known
+    pop!(known)
+    a.by_clip_cache_index = 0
+    roots = mixer.clip_roots[k]
+    r = findfirst(x -> x === _action_root_key(a), roots)
+    if r !== nothing
+        deleteat!(roots, r)
+        deleteat!(mixer.clip_root_actions[k], r)
+    end
+    isempty(known) && _delete_mixer_clip!(mixer, k)
+    _remove_inactive_bindings_for_action!(mixer, a)
+    return nothing
+end
+
+function _delete_mixer_clip!(mixer::AnimationActionMixer, k::Int)
+    deleteat!(mixer.clips, k)
+    deleteat!(mixer.clip_known_actions, k)
+    deleteat!(mixer.clip_roots, k)
+    deleteat!(mixer.clip_root_actions, k)
+    return nothing
+end
+
+# AnimationMixer._deactivateAction: stop scheduling the action, restoring
+# the properties no other playing action animates.
+function _deactivate_action!(mixer::AnimationActionMixer, a::_MixerAction)
+    _is_active_action(a) || return nothing
+    for b in a.bindings
+        b.use_count -= 1
+        if b.use_count == 0
+            _binding_restore_original!(b)
+            _take_back_binding!(mixer, b)
+        end
+    end
+    _take_back_action!(mixer, a)
+    return nothing
+end
 
 function _lend_action!(mixer::AnimationActionMixer, a::_MixerAction)
     actions = mixer.actions
@@ -9780,6 +9967,10 @@ function _validate_action_settings(action::_MixerAction)
     return nothing
 end
 
+@noinline _throw_uncached_during_update() = throw(ArgumentError(
+    "an event listener uncached actions that this AnimationActionMixer update had " *
+    "still to step; uncache them after the update instead"))
+
 function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     for i in 1:mixer.n_active_actions
         _validate_action_settings(mixer.actions[i])
@@ -9789,7 +9980,11 @@ function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     direction = sign(delta)
     accu_index = mixer.accu_index = xor(mixer.accu_index, 1)
     actions = mixer.actions
+    # As in three.js, the actions active when the step starts are stepped by
+    # slot; a listener's mixer_uncache_* call can shrink the list below the
+    # slots still to step (three.js then fails reading the missing action).
     for i in 1:mixer.n_active_actions
+        i > length(actions) && _throw_uncached_during_update()
         _action_update!(actions[i], time, delta, direction, accu_index)
     end
     bindings = mixer.bindings
@@ -9839,23 +10034,30 @@ function mixer_set_time!(mixer::AnimationActionMixer, t)
 end
 
 """
-    mixer_clip_action(mixer, clip; blend_mode=clip.blend_mode) -> AnimationAction
+    mixer_clip_action(mixer, clip; root=nothing, blend_mode=clip.blend_mode) -> AnimationAction
+    mixer_clip_action(mixer, name::AbstractString; root=nothing, blend_mode=nothing)
+        -> Union{AnimationAction,Nothing}
 
-The action that plays `clip` on `mixer` (three.js `AnimationMixer.clipAction`):
-the clip's existing action when its blend mode is `blend_mode`, otherwise a
-new, stopped action. A new action takes `loop`, `repetitions`,
-`clamp_when_finished` and `time_scale` from the clip; start it with
-[`action_play!`](@ref). Throws `ArgumentError` when a track's property cannot
-be read or written by the mixer.
+The action that plays `clip` on `mixer` for `root` (three.js
+`AnimationMixer.clipAction(clip, optionalRoot, blendMode)`; `root=nothing`
+means the mixer's root): the action last made for that clip and root when
+its blend mode is `blend_mode`, otherwise a new, stopped action. A new
+action takes `loop`, `repetitions`, `clamp_when_finished` and `time_scale`
+from the clip; start it with [`action_play!`](@ref). Throws `ArgumentError`
+when a track's property cannot be read or written by the mixer.
+
+Given a `name`, the clip is the first clip of that name in the root's
+`animations` (a vector holding clips, or an object with an `animations`
+vector such as a `GLTFAsset`), as three.js `AnimationClip.findByName` looks it
+up; without a matching clip the result is `nothing`, as three.js returns
+`null`. `blend_mode=nothing` takes the found clip's blend mode. A name with
+neither `root` nor a mixer root throws `ArgumentError`.
 """
 function mixer_clip_action(mixer::AnimationActionMixer, clip::AnimationClip;
-                           blend_mode::Symbol=clip.blend_mode)
+                           root=nothing, blend_mode::Symbol=clip.blend_mode)
     mode = _animation_blend_mode(blend_mode)
-    k = findfirst(c -> c === clip, mixer.clips)
-    if k !== nothing
-        existing = mixer.clip_actions[k]
-        existing.blend_mode === mode && return existing
-    end
+    existing = mixer_existing_action(mixer, clip; root=root)
+    existing !== nothing && existing.blend_mode === mode && return existing
     track_bindings = _bind_action_tracks!(mixer, clip)
     n = length(clip.tracks)
     flat = _AnimationBinding[]
@@ -9865,32 +10067,68 @@ function mixer_clip_action(mixer::AnimationActionMixer, clip::AnimationClip;
     action = _MixerAction(mixer, clip, mode, clip.loop, clip.repetitions,
                           clip.clamp_when_finished, true, true, 0.0, clip.time_scale, 1.0,
                           true, false, clip.time_scale, 1.0, -1, nothing, nothing,
-                          nothing, nothing, 0,
+                          nothing, nothing, 0, root, 0,
                           # AnimationAction's interpolant settings start at
                           # ZeroCurvatureEnding until its first time step.
                           :zero_curvature, :zero_curvature, 0.0, 0, zeros(Int, n),
                           fill(:zero_curvature, n), fill(:zero_curvature, n),
                           track_bindings, flat, [Float64[] for _ in 1:n])
-    push!(mixer.actions, action)
-    action.cache_index = length(mixer.actions)
-    if k === nothing
-        push!(mixer.clips, clip)
-        push!(mixer.clip_actions, action)
-    else
-        mixer.clip_actions[k] = action
-    end
+    _add_inactive_action!(mixer, action)
     return action
 end
 
-"""
-    mixer_existing_action(mixer, clip) -> Union{AnimationAction,Nothing}
+function mixer_clip_action(mixer::AnimationActionMixer, name::AbstractString;
+                           root=nothing, blend_mode::Union{Symbol,Nothing}=nothing)
+    clip = _mixer_find_clip(mixer, name, root)
+    clip === nothing && return nothing
+    return mixer_clip_action(mixer, clip; root=root,
+                             blend_mode=blend_mode === nothing ? clip.blend_mode : blend_mode)
+end
 
-The latest action `mixer_clip_action` made for `clip` on `mixer`, or
-`nothing` (three.js `AnimationMixer.existingAction`).
+# AnimationClip.findByName on the root's animations.
+function _mixer_find_clip(mixer::AnimationActionMixer, name::AbstractString, root)
+    r = root === nothing ? mixer.root : root
+    r === nothing && throw(ArgumentError(
+        "looking up the clip $(repr(name)) by name needs a root: the mixer has none " *
+        "and no root was given"))
+    r isa AbstractVector && return _mixer_find_clip_in(r, name)
+    if hasproperty(r, :animations)
+        clips = getproperty(r, :animations)
+        clips isa AbstractVector && return _mixer_find_clip_in(clips, name)
+    end
+    return nothing
+end
+
+# findByName over any array, as three.js does for `Array.isArray`; entries
+# that are not clips never match.
+function _mixer_find_clip_in(clips::AbstractVector, name::AbstractString)
+    for c in clips
+        c isa AnimationClip && c.name == name && return c
+    end
+    return nothing
+end
+
 """
-function mixer_existing_action(mixer::AnimationActionMixer, clip::AnimationClip)
-    k = findfirst(c -> c === clip, mixer.clips)
-    return k === nothing ? nothing : mixer.clip_actions[k]
+    mixer_existing_action(mixer, clip; root=nothing) -> Union{AnimationAction,Nothing}
+    mixer_existing_action(mixer, name::AbstractString; root=nothing)
+
+The action `mixer_clip_action` last made for `clip` (or the clip called
+`name` in the root's `animations`, see [`mixer_clip_action`](@ref)) and
+`root` on `mixer`, or `nothing` (three.js `AnimationMixer.existingAction`).
+"""
+function mixer_existing_action(mixer::AnimationActionMixer, clip::AnimationClip;
+                               root=nothing)
+    k = _mixer_clip_index(mixer, clip)
+    k === nothing && return nothing
+    key = root === nothing ? mixer.root : root
+    r = findfirst(x -> x === key, mixer.clip_roots[k])
+    return r === nothing ? nothing : mixer.clip_root_actions[k][r]
+end
+
+function mixer_existing_action(mixer::AnimationActionMixer, name::AbstractString;
+                               root=nothing)
+    clip = _mixer_find_clip(mixer, name, root)
+    return clip === nothing ? nothing : mixer_existing_action(mixer, clip; root=root)
 end
 
 """
@@ -9906,15 +10144,202 @@ function mixer_stop_all_action!(mixer::AnimationActionMixer)
 end
 
 """
+    mixer_root(mixer::AnimationActionMixer) -> root
+
+The root object `mixer` was made with, or `nothing` (three.js
+`AnimationMixer.getRoot`).
+"""
+mixer_root(mixer::AnimationActionMixer) = mixer.root
+
+"""
+    action_root(action) -> root
+
+The root `action` was made for: the `root` passed to
+[`mixer_clip_action`](@ref), otherwise the mixer's root (three.js
+`AnimationAction.getRoot`).
+"""
+action_root(action::_MixerAction) = _action_root_key(action)
+
+"""
+    mixer_uncache_clip!(mixer, clip) -> mixer
+
+Forget every action of `clip` on `mixer`, for every root, and the property
+bindings no other cached action uses (three.js `AnimationMixer.uncacheClip`).
+A playing action is unscheduled first, which restores the properties it alone
+animated (its time and fades are kept, as three.js `_deactivateAction` keeps
+them). A forgotten action can still be played: it is cached again then. (In
+three.js r186 replaying an action that was last in the mixer's action list
+when its clip was uncached throws a `TypeError`, because `uncacheClip` clears
+its cache index before the swap that rewrites it.)
+"""
+function mixer_uncache_clip!(mixer::AnimationActionMixer, clip::AnimationClip)
+    k = _mixer_clip_index(mixer, clip)
+    k === nothing && return mixer
+    actions = mixer.actions
+    for action in mixer.clip_known_actions[k]
+        _deactivate_action!(mixer, action)
+        index = action.cache_index
+        last_inactive = actions[end]
+        last_inactive.cache_index = index
+        actions[index] = last_inactive
+        pop!(actions)
+        # Cleared after the swap: three.js r186 clears it before, so an
+        # action that was last in the list keeps its stale index and
+        # replaying it fails (AnimationMixer.uncacheClip).
+        action.cache_index = 0
+        action.by_clip_cache_index = 0
+        _remove_inactive_bindings_for_action!(mixer, action)
+    end
+    _delete_mixer_clip!(mixer, k)
+    return mixer
+end
+
+"""
+    mixer_uncache_root!(mixer, root) -> mixer
+
+Forget the action each clip has for `root` on `mixer` and the property
+bindings no other cached action uses (three.js `AnimationMixer.uncacheRoot`),
+stopping a playing one first. An earlier action of the same clip and root
+that another blend mode replaced in the lookup stays cached: Diff3D
+bindings belong to their target properties rather than to a root, so they
+are released only when no cached action uses them.
+"""
+function mixer_uncache_root!(mixer::AnimationActionMixer, root)
+    for clip in copy(mixer.clips)
+        k = _mixer_clip_index(mixer, clip)
+        k === nothing && continue
+        r = findfirst(x -> x === root, mixer.clip_roots[k])
+        r === nothing && continue
+        action = mixer.clip_root_actions[k][r]
+        _deactivate_action!(mixer, action)
+        _remove_inactive_action!(mixer, action)
+    end
+    return mixer
+end
+
+"""
+    mixer_uncache_action!(mixer, clip; root=nothing) -> mixer
+    mixer_uncache_action!(mixer, name::AbstractString; root=nothing) -> mixer
+
+Forget the action [`mixer_existing_action`](@ref) returns for these
+arguments, stopping it first, and the property bindings no other cached
+action uses (three.js `AnimationMixer.uncacheAction`).
+"""
+function mixer_uncache_action!(mixer::AnimationActionMixer,
+                               clip::Union{AnimationClip,AbstractString}; root=nothing)
+    action = mixer_existing_action(mixer, clip; root=root)
+    if action !== nothing
+        _deactivate_action!(mixer, action)
+        _remove_inactive_action!(mixer, action)
+    end
+    return mixer
+end
+
+"""
+    mixer_stats(mixer::AnimationActionMixer) -> NamedTuple
+
+Memory-manager counts of `mixer` (three.js `AnimationMixer.stats`):
+`(actions=(total, in_use), bindings=(total, in_use),
+control_interpolants=(total, in_use))`, where `total` counts the cached
+entries and `in_use` those of playing actions and running ramps.
+"""
+mixer_stats(mixer::AnimationActionMixer) =
+    (actions=(total=length(mixer.actions), in_use=mixer.n_active_actions),
+     bindings=(total=length(mixer.bindings), in_use=mixer.n_active_bindings),
+     control_interpolants=(total=length(mixer.control_interpolants),
+                           in_use=mixer.n_active_control_interpolants))
+
+function _mixer_listener_list(mixer::AnimationActionMixer, type::Symbol)
+    type === :finished && return mixer.finished_listeners
+    type === :loop && return mixer.loop_listeners
+    throw(ArgumentError(
+        "AnimationActionMixer dispatches :finished and :loop events, not :$type"))
+end
+
+"""
+    mixer_add_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener) -> mixer
+
+Call `listener(event)` whenever `mixer` dispatches an event of `type`
+(three.js `EventDispatcher.addEventListener`); adding a listener twice keeps
+one registration. Throws `ArgumentError` for an unknown `type` or a
+`listener` that has no methods (is not callable). The events are those of three.js `AnimationAction`
+(AnimationAction.js `_updateTime`), dispatched during
+[`mixer_update!`](@ref) and [`mixer_set_time!`](@ref) at the moment an
+action's time steps, before any property of that update is written:
+
+- `:finished`: `(type=:finished, action, direction, target=mixer)` when a
+  `:once` action reaches an end or a looping action exhausts its
+  repetitions; `direction` is `1` playing forward and `-1` backward.
+- `:loop`: `(type=:loop, action, loop_delta, target=mixer)` when a looping
+  action wraps and keeps running; `loop_delta` is the signed number of
+  wraps of that step, `floor(time / duration)`, as a `Float64`.
+
+A zero-length `:repeat` or `:pingpong` clip dispatches no events: Diff3D
+keeps such an action running at clip time 0, where three.js divides by the
+zero duration (with finite `repetitions` it dispatches `:finished` and
+disables the action on its first step; with unlimited ones it dispatches
+one `:loop` with an infinite `loop_delta` and a `NaN` time). Listeners run in
+the order they were added, on a copy of the list taken when the event is
+dispatched. A listener may play, stop or change actions; the changes take
+effect as in three.js (an action stopped by its own `:finished` listener
+writes nothing in that update). A listener whose `mixer_uncache_*` call
+removes actions the update has still to step makes the update throw
+`ArgumentError` (three.js fails reading the missing action there); uncache
+after the update instead.
+"""
+function mixer_add_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
+    list = _mixer_listener_list(mixer, type)
+    # Checked here rather than failing inside a later mixer_update!.
+    isempty(methods(listener)) && throw(ArgumentError(
+        "an AnimationActionMixer event listener must be callable, got a $(typeof(listener))"))
+    any(l -> l === listener, list) || push!(list, listener)
+    return mixer
+end
+
+"""
+    mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener) -> Bool
+
+Whether `listener` is registered for `type` events of `mixer` (three.js
+`EventDispatcher.hasEventListener`).
+"""
+mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener) =
+    any(l -> l === listener, _mixer_listener_list(mixer, type))
+
+"""
+    mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener) -> mixer
+
+Unregister `listener` from `type` events of `mixer` (three.js
+`EventDispatcher.removeEventListener`); an unregistered listener is ignored.
+"""
+function mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
+    list = _mixer_listener_list(mixer, type)
+    k = findfirst(l -> l === listener, list)
+    k === nothing || deleteat!(list, k)
+    return mixer
+end
+
+"""
     action_play!(action) -> action
 
 Schedule `action` on its mixer (three.js `AnimationAction.play`). Properties
 no other playing action animates save their current value as the original.
-Playing a playing action does nothing.
+Playing a playing action does nothing; an action forgotten by a
+`mixer_uncache_*!` call is bound and cached again.
 """
 function action_play!(action::_MixerAction)
     _is_active_action(action) && return action
     mixer = action.mixer
+    if action.cache_index == 0
+        # AnimationMixer._activateAction: rebind a forgotten action.
+        track_bindings = _bind_action_tracks!(mixer, action.clip)
+        flat = _AnimationBinding[]
+        for bound in track_bindings
+            append!(flat, bound)
+        end
+        action.track_bindings = track_bindings
+        action.bindings = flat
+        _add_inactive_action!(mixer, action)
+    end
     # Read every new original before changing any state, so a property that
     # became unreadable leaves the mixer as it was.
     for b in action.bindings
@@ -9935,17 +10360,7 @@ Unschedule `action` and reset it (three.js `AnimationAction.stop`). Properties
 no other playing action animates get their original value back.
 """
 function action_stop!(action::_MixerAction)
-    if _is_active_action(action)
-        mixer = action.mixer
-        for b in action.bindings
-            b.use_count -= 1
-            if b.use_count == 0
-                _binding_restore_original!(b)
-                _take_back_binding!(mixer, b)
-            end
-        end
-        _take_back_action!(mixer, action)
-    end
+    _deactivate_action!(action.mixer, action)
     return action_reset!(action)
 end
 
@@ -11034,6 +11449,132 @@ function Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
         throw(ArgumentError("Box3Helper box must not be empty"))
     LineSegments(_line_geo(_box_edges(mn, mx)), LineBasicMaterial(color=color);
                  name="Box3Helper")
+end
+
+# OctreeHelper.js update(): the 12 edges of one cell box, in its vertex order.
+function _octree_helper_box!(out::Vector{Float64}, mn::Vec3, mx::Vec3)
+    for (p, q) in ((mx.x, mx.y, mx.z) => (mn.x, mx.y, mx.z),
+                   (mn.x, mx.y, mx.z) => (mn.x, mn.y, mx.z),
+                   (mn.x, mn.y, mx.z) => (mx.x, mn.y, mx.z),
+                   (mx.x, mn.y, mx.z) => (mx.x, mx.y, mx.z),
+                   (mx.x, mx.y, mn.z) => (mn.x, mx.y, mn.z),
+                   (mn.x, mx.y, mn.z) => (mn.x, mn.y, mn.z),
+                   (mn.x, mn.y, mn.z) => (mx.x, mn.y, mn.z),
+                   (mx.x, mn.y, mn.z) => (mx.x, mx.y, mn.z),
+                   (mx.x, mx.y, mx.z) => (mx.x, mx.y, mn.z),
+                   (mn.x, mx.y, mx.z) => (mn.x, mx.y, mn.z),
+                   (mn.x, mn.y, mx.z) => (mn.x, mn.y, mn.z),
+                   (mx.x, mn.y, mx.z) => (mx.x, mn.y, mn.z))
+        append!(out, p)
+        append!(out, q)
+    end
+    return out
+end
+
+function _octree_helper_traverse!(out::Vector{Float64}, trees::Vector{Octree})
+    for tree in trees
+        box = tree.box::Box3{Float64}
+        _octree_helper_box!(out, box.min, box.max)
+        _octree_helper_traverse!(out, tree.sub_trees)
+    end
+    return out
+end
+
+"""
+    OctreeHelper(octree::Octree; color=Color3(1, 1, 0)) -> LineSegments
+
+Wireframe of every cell of a built [`Octree`](@ref) (three.js
+`OctreeHelper`, examples/jsm/helpers/OctreeHelper.js): the 12 edges of each
+sub-tree box, depth first in `sub_trees` order, with the vertex order of
+three.js. The root box itself is not drawn, as in three.js, so an octree
+without sub-trees gives an empty geometry. Like the other Diff3D helpers it
+is built once; build a new helper after changing the octree. Positions keep
+`Float64` (three.js stores them as `Float32`).
+"""
+function OctreeHelper(octree::Octree; color=Color3(1.0, 1.0, 0.0))
+    positions = _octree_helper_traverse!(Float64[], octree.sub_trees)
+    return LineSegments(_line_geo(positions), LineBasicMaterial(color=color);
+                        name="OctreeHelper")
+end
+
+# LightProbeHelper.js fragment shader: #define RECIPROCAL_PI 0.318309886.
+const _LIGHT_PROBE_HELPER_RECIPROCAL_PI = 0.318309886
+
+"""
+    LightProbeHelper(probe::LightProbe, size=1.0; width_segments=32, height_segments=16) -> Mesh
+
+Sphere showing the irradiance of `probe` (three.js `LightProbeHelper`,
+examples/jsm/helpers/LightProbeHelper.js): a `SphereGeometry` of radius 1,
+placed at `probe.position` and scaled by `size`, whose colour at each normal
+`n` is the helper shader's `RECIPROCAL_PI * irradiance(n) * intensity`
+(`RECIPROCAL_PI = 0.318309886`), with `n` the world-space normal. The
+irradiance is the probe's ambient term as the renderers evaluate it: three.js
+`shGetIrradianceAt` of `probe.sh` (unclamped), plus Diff3D's order-1
+`coeffs` term, which three.js probes do not have.
+
+The colours are baked per vertex into a `:color` attribute shown by a
+`MeshBasicMaterial(vertex_colors=true)`, so every renderer and the WebGL
+export draw them; the renderer's output conversion then encodes them, as
+`linearToOutputTexel` does. three.js evaluates the irradiance per fragment
+from the interpolated normal, while the baked colours interpolate linearly
+between vertices. For the default 32 × 16 sphere the difference in linear
+colour inside a triangle is at most `0.0273 * intensity * m` per channel,
+where `m` is the largest magnitude of that channel among the nine `sh`
+coefficients (the sum over the nine basis functions of each one's largest
+deviation, measured on a 24-step barycentric grid of every triangle); with
+64 × 32 segments it is `0.0070 * intensity * m`, falling about quadratically
+with the segment counts. Scene fog and tone mapping apply to the helper as to any
+`MeshBasicMaterial`; three.js's `ShaderMaterial` takes neither.
+
+Like the other helpers it is built once: call
+[`light_probe_helper_update!`](@ref) after the probe or the helper's parent
+changes (three.js recomputes the uniforms in `onBeforeRender`).
+"""
+function LightProbeHelper(probe::LightProbe, size::Real=1.0; width_segments::Integer=32,
+                          height_segments::Integer=16)
+    geometry = SphereGeometry(radius=1.0, width_segments=width_segments,
+                              height_segments=height_segments)
+    helper = Mesh(geometry, MeshBasicMaterial(vertex_colors=true); name="LightProbeHelper")
+    return light_probe_helper_update!(helper, probe, size)
+end
+
+"""
+    light_probe_helper_update!(helper::Mesh, probe::LightProbe, size=1.0) -> helper
+
+Re-place a [`LightProbeHelper`](@ref) at `probe.position` with scale `size`
+and re-bake its colours from the probe's current coefficients and intensity,
+using the normals of the helper's current world matrix (three.js
+`LightProbeHelper.onBeforeRender` sets the position, scale and intensity
+uniform; its coefficient uniform is shared with the probe). Throws
+`ArgumentError` when `size` is zero or not finite, which leaves no normal
+direction to shade.
+"""
+function light_probe_helper_update!(helper::Mesh, probe::LightProbe, size::Real=1.0)
+    s = _checked_control_scalar(size, "LightProbeHelper size")
+    s == 0.0 && throw(ArgumentError("LightProbeHelper size must be non-zero"))
+    geometry = helper.geometry
+    geometry isa BufferGeometry && length(geometry.normals) == 3 * geometry.n_vertices ||
+        throw(ArgumentError("light_probe_helper_update! needs a helper made by LightProbeHelper"))
+    helper.material isa MeshBasicMaterial && helper.material.vertex_colors ||
+        throw(ArgumentError("light_probe_helper_update! needs a helper made by LightProbeHelper"))
+    helper.position = probe.position
+    helper.scale = Vec3(s, s, s)
+    # normalMatrix * normal followed by the inverse view transform: the
+    # normal under the inverse transpose of the world matrix's 3x3 part.
+    inv = mat4_inverse(compute_world_matrix(helper)::Mat4{Float64}).e
+    colors = Vector{Float64}(undef, 3 * geometry.n_vertices)
+    @inbounds for i in 1:geometry.n_vertices
+        nx, ny, nz = geometry.normals[3i - 2], geometry.normals[3i - 1], geometry.normals[3i]
+        n = normalize(Vec3(inv[1] * nx + inv[2] * ny + inv[3] * nz,
+                           inv[5] * nx + inv[6] * ny + inv[7] * nz,
+                           inv[9] * nx + inv[10] * ny + inv[11] * nz))
+        c = _fill_color(n, probe) * _LIGHT_PROBE_HELPER_RECIPROCAL_PI
+        colors[3i - 2] = c.r
+        colors[3i - 1] = c.g
+        colors[3i] = c.b
+    end
+    geometry.attributes[:color] = BufferAttribute(colors, 3)
+    return helper
 end
 
 """

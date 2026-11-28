@@ -100,3 +100,21 @@ end
     huge = Line3(Vec3(floatmax(), 0.0, 0.0), Vec3(floatmax(), 2.0, 0.0))
     @test line3_center(huge) === Vec3(floatmax(), 1.0, 0.0)
 end
+
+@testset "estimate_bytes_used leaves morph targets out" begin
+    # three.js BufferGeometryUtils.estimateBytesUsed (BufferGeometryUtils.js:617-633)
+    # sums geometry.attributes and the index only, never geometry.morphAttributes.
+    geometry = SphereGeometry(radius=0.8, width_segments=7, height_segments=5)
+    base = Diff3D.estimate_bytes_used(geometry)
+    n = length(geometry.positions)
+    # position + normal (3 Float64 each) + uv (2 Float64) per vertex, Int indices.
+    @test base == 8 * (n + n + 2 * (n ÷ 3)) + sizeof(Int) * length(geometry.indices)
+    for k in 0:1
+        set_attribute!(geometry, Symbol(:morphPosition, k), fill(0.01, n), 3)
+        set_attribute!(geometry, Symbol(:morphNormal, k), fill(0.0, n), 3)
+    end
+    @test Diff3D.estimate_bytes_used(geometry) == base
+    # An ordinary named attribute is still counted.
+    set_attribute!(geometry, :color, fill(0.5, n), 3)
+    @test Diff3D.estimate_bytes_used(geometry) == base + 8 * n
+end

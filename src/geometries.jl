@@ -2598,12 +2598,16 @@ end
 Bytes held by the geometry's vertex and index arrays: positions, normals, UVs,
 every named attribute and the indices (three.js
 `BufferGeometryUtils.estimateBytesUsed`, which counts its typed arrays the same
-way). Diff3D stores `Float64` coordinates and `Int` indices, so the figure is
-larger than three.js's `Float32` estimate for the same mesh.
+way). Morph targets (the `morphPosition<k>`, `morphNormal<k>` and
+`morphTangent<k>` attributes) are not counted, as three.js does not count
+`geometry.morphAttributes`. Diff3D stores `Float64` coordinates and `Int`
+indices, so the figure is larger than three.js's `Float32` estimate for the
+same mesh.
 """
 function estimate_bytes_used(geo::BufferGeometry)
     bytes = sizeof(geo.positions) + sizeof(geo.normals) + sizeof(geo.uvs) + sizeof(geo.indices)
-    for attr in values(geo.attributes)
+    for (name, attr) in geo.attributes
+        startswith(String(name), "morph") && continue
         bytes += sizeof(attr.data)
     end
     return bytes

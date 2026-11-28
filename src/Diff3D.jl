@@ -402,6 +402,22 @@ export
     earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes,
 
     # Materials and rendering
-    MaterialBlending, material_blending
+    MaterialBlending, material_blending,
+
+    # Animation events, collision and noise
+    mixer_add_event_listener!, mixer_remove_event_listener!,
+    mixer_has_event_listener, mixer_uncache_clip!, mixer_uncache_root!,
+    mixer_uncache_action!, mixer_root, action_root, mixer_stats, Capsule,
+    capsule_center, capsule_translate, capsule_intersects_box, Octree,
+    octree_add_triangle!, octree_calc_box!, octree_split!, octree_build!,
+    octree_clear!, octree_from_graph_node, octree_ray_triangles,
+    octree_sphere_triangles, octree_box_triangles, octree_capsule_triangles,
+    octree_triangle_capsule_intersect, octree_triangle_sphere_intersect,
+    octree_triangle_box_intersect, octree_box_intersect, octree_sphere_intersect,
+    octree_capsule_intersect, octree_ray_intersect, OctreeHelper, LightProbeHelper,
+    light_probe_helper_update!, OBB, obb_from_box3, obb_size, obb_clamp_point,
+    obb_contains_point, obb_intersects_box3, obb_intersects_sphere,
+    obb_intersects_obb, obb_intersects_plane, obb_intersect_ray, obb_intersects_ray,
+    obb_apply_matrix4, improved_noise
 
 end # module Diff3D
