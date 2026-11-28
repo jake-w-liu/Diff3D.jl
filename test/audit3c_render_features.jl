@@ -1,4 +1,4 @@
-using Test, Diff3D
+using Test, Diff3D, ForwardDiff
 
 # Round-3 render features. Pixel oracles come from three.js r186 (0.186.0)
 # rendered by headless Chromium (WebGLRenderer, antialias off,
@@ -928,4 +928,82 @@ end
     end
     @test occursin("float getAlphaHashThreshold(vec3 position)", html)
     @test occursin("vObjectPosition=aPosition;", html)
+end
+
+# ---------------------------------------------------------------------------
+# (g) Smaller parity items.
+# ---------------------------------------------------------------------------
+
+@testset "IES angle gradients are finite on the luminaire axis" begin
+    # A knot below 0 degrees puts the on-axis angle inside the interpolated
+    # range, where acosd(1)'s infinite partial used to give NaN gradients.
+    profile = IESProfile([-10.0, 0.0, 30.0, 90.0], [80.0, 100.0, 60.0, 0.0])
+    spot = SpotLight(position=Vec3(0.0, 2.0, 0.0), target=Vec3(0.0, 0.0, 0.0),
+                     angle=1.2, ies_profile=profile)
+    point = PointLight(position=Vec3(0.0, 2.0, 0.0), ies_profile=profile)
+    for light in (spot, point)
+        f(x) = light_contribution(light, Vec3(x, 0.0, 0.0))[2]
+        # On the axis the angle is a cone point; f is even in x, so its central
+        # difference, and the gradient, are 0.
+        @test ForwardDiff.derivative(f, 0.0) == 0.0
+        @test reverse_gradient(v -> f(v[1]), [0.0])[1] == 0.0
+        h = 1e-6
+        for x0 in (1e-9, 1e-4, 0.3, 0.7)
+            # The central difference must not straddle the axis, so x0 = 1e-9
+            # is checked against the analytic slope below instead.
+            forward = ForwardDiff.derivative(f, x0)
+            @test isfinite(forward)
+            @test forward ≈ reverse_gradient(v -> f(v[1]), [x0])[1] rtol = 1e-10
+            if x0 > h
+                fd = (f(x0 + h) - f(x0 - h)) / (2h)
+                @test forward ≈ fd rtol = 1e-5
+            end
+        end
+        # Just off the axis: θ = atand(x, 2) grows at (180 / π) / 2 degrees per
+        # unit x, the normalized candela falls (100 - 60) / 30 / 100 per degree
+        # on the [0, 30] knot interval, and the falloff is 1 / 2^2.
+        slope = -(40.0 / 30.0) / 100.0 * (180 / π) / 2 / 4
+        @test ForwardDiff.derivative(f, 1e-9) ≈ slope rtol = 1e-6
+        # The angle itself is unchanged away from the axis.
+        @test f(0.7) ≈ ies_intensity(profile, atand(0.7, 2.0)) /
+                      (0.7^2 + 4.0) rtol = 1e-12
+    end
+end
+
+function _instanced_alloc_scene(n_objects, material)
+    scene = Scene()
+    for k in 1:n_objects
+        im = InstancedMesh(BoxGeometry(), material, 3)
+        for i in 1:3
+            set_instance_matrix!(im, i, mat4_translation(0.3 * i - 1.0, 0.2 * k - 0.5, 0.0))
+        end
+        add!(scene, im)
+    end
+    add!(scene, DirectionalLight(position=Vec3(1.0, 2.0, 3.0)))
+    camera = PerspectiveCamera(fov=deg2rad(60), aspect=1.0, near=0.1, far=50.0)
+    camera.position = Vec3(0.0, 0.0, 6.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera
+end
+
+function _instanced_frame_bytes(n_objects, material, shading)
+    scene, camera = _instanced_alloc_scene(n_objects, material)
+    rt = RenderTarget(48, 48)
+    cache = RenderCache()
+    frame() = (render!(rt, scene, camera; shading=shading, cache=cache); nothing)
+    frame(); frame()
+    return minimum(@allocated(frame()) for _ in 1:5)
+end
+
+@testset "Opaque InstancedMesh draws add no per-object allocation" begin
+    # The untyped InstancedMesh material used to reach the draw through a
+    # dynamic call that boxed its matrices and scalars: 784 B per
+    # InstancedMesh per frame on Julia 1.13, flat and smooth alike.
+    if Base.JLOptions().opt_level > 0
+        for material in (MeshLambertMaterial(), MeshStandardMaterial(), MeshBasicMaterial()),
+            shading in (:flat, :smooth)
+            @test _instanced_frame_bytes(4, material, shading) ==
+                  _instanced_frame_bytes(1, material, shading)
+        end
+    end
 end

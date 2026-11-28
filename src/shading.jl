@@ -2918,6 +2918,21 @@ end
     return falloff * window * window
 end
 
+# Vertical IES angle in degrees between the directions `a` and `b`. acos of a
+# clamped cosine has an infinite derivative on the axis (cosine 1), which a
+# profile with a knot below 0 degrees turns into NaN gradients; atan of |a x b|
+# and a . b is well conditioned at every angle. On the axis itself the angle
+# is a cone point with no derivative: |a x b|^2 and its partials are exactly 0
+# there, and it is used in place of the square root (whose derivative at 0 is
+# infinite), giving the symmetric subgradient 0 that a central finite
+# difference measures.
+@inline function _ies_vertical_angle(a::Vec3, b::Vec3)
+    c = cross(a, b)
+    s2 = dot(c, c)
+    s = _primal_value(s2) > 0 ? sqrt(s2) : s2
+    return rad2deg(atan(s, dot(a, b)))
+end
+
 function light_contribution(light::PointLight, position::Vec3)
     _validate_light_parameters(light)
     dir, dist =
@@ -2930,7 +2945,7 @@ function light_contribution(light::PointLight, position::Vec3)
     # rotated by the light's `rotation` so an oriented luminaire works.
     if light.ies_profile !== nothing
         axis = _light_world_direction(light, Vec3(0.0, -1.0, 0.0))
-        θ = acosd(clamp(dot(-dir, axis), -1.0, 1.0))
+        θ = _ies_vertical_angle(-dir, axis)
         attenuation *= ies_intensity(light.ies_profile, θ)
     end
 
@@ -2959,9 +2974,9 @@ function light_contribution(light::SpotLight, position::Vec3)
     # IES photometric distribution: when a measured profile is attached, modulate
     # the intensity by the profile's normalized candela at the vertical angle θ
     # between the light's aim axis and the light→surface direction (0° = beam
-    # axis). `cos_angle` above is exactly that cosine, so θ = acos(cos_angle).
+    # axis), the angle whose cosine is `cos_angle` above.
     if light.ies_profile !== nothing
-        θ = acosd(clamp(cos_angle, -1.0, 1.0))
+        θ = _ies_vertical_angle(-dir, target_dir)
         attenuation *= ies_intensity(light.ies_profile, θ)
     end
 

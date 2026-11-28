@@ -1971,36 +1971,13 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     end
 
     # InstancedMesh: same geometry/material drawn at each instance transform.
-    for (instanced_slot, im) in pairs(instanced)
-        _instanced_triangle_drawable(im) || continue
-        base = instanced_worlds[instanced_slot]
-        geo = _instanced_geometry(im)
-        mat = _instanced_material(im)
-        (material_wireframe(mat) ? _primitive_transparent(mat) :
-         is_transparent_material(mat)) && continue
-        mesh_shadow_fn = object_receives_shadow(im) ? shadow_fn : nothing
-        instance_materials = cache === nothing ? nothing :
-                             _instanced_materials!(cache.instanced_materials,
-                                                   instanced_slot, im, mat,
-                                                   im.instance_colors)
-        if shading === :smooth && !material_wireframe(mat)
-            _render_instanced_mesh_smooth!(
-                rt, geo, mat, im.instance_colors, im.instance_matrices, base,
-                instanced_slot, lights, proj, view, near, camera_position,
-                mesh_shadow_fn, smooth_instance_tri::Vector{ShadeVtx},
-                smooth_instance_clipped::Vector{ShadeVtx}, sx, sy, sz,
-                smooth_instance_iw::Vector{Float64}, clipping_planes,
-                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
-                cache, frustum, bounds_cache)
-            continue
-        end
-        _render_instanced_mesh_flat!(rt, geo, mat, instance_materials, im.instance_colors,
-                                     im.instance_matrices, base, lights, proj, view, near,
-                                     camera_position, tri, clipped, sx, sy, sz,
-                                     mesh_shadow_fn, clipping_planes, colorbuf,
-                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                     ortho_dir, cache, frustum, bounds_cache)
-    end
+    isempty(instanced) ||
+        _render_opaque_instanced_all!(
+            rt, instanced, instanced_worlds, shading, lights, proj, view, near,
+            camera_position, shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+            smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
+            bounds_cache)
 
     # Smooth (per-pixel) opaque meshes share the same depth buffer.
     isempty(smooth_meshes) ||
@@ -2498,6 +2475,151 @@ end
 function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
     _check_alpha_hash_undeformed(scene)
     return _prepare_displaced_render_meshes!(meshes)
+end
+
+# The InstancedMesh material is untyped. A dynamic call with this many
+# arguments boxes the matrices and scalars (784 B per InstancedMesh per frame),
+# so the opaque instanced pass runs behind one function barrier per frame (its
+# union-typed scratch and cache arguments exceed union splitting at the render!
+# call site), and inside it the common material types are split into static
+# calls, as `_rasterize_flat_mesh_from_mesh!` does for meshes. `@nospecialize`
+# keeps the call into the splitter static.
+function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading, lights,
+                                       proj, view, near, camera_position, shadow_fn, tri,
+                                       clipped, sx, sy, sz, smooth_instance_tri,
+                                       smooth_instance_clipped, smooth_instance_iw,
+                                       clipping_planes, colorbuf, xlo, xhi, ylo, yhi,
+                                       log_depth, inv_log_far, ortho_dir, cache, frustum,
+                                       bounds_cache)
+    for (instanced_slot, im) in pairs(instanced)
+        _instanced_triangle_drawable(im) || continue
+        _render_opaque_instanced_split!(
+            _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+            instanced_slot, shading, lights, proj, view, near, camera_position,
+            shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+            smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
+            bounds_cache)
+    end
+    return nothing
+end
+
+function _render_opaque_instanced_split!(@nospecialize(mat), rt, im, base, instanced_slot, shading, lights,
+                                        proj, view, near, camera_position, shadow_fn, tri,
+                                        clipped, sx, sy, sz, smooth_instance_tri,
+                                        smooth_instance_clipped, smooth_instance_iw,
+                                        clipping_planes, colorbuf, xlo, xhi, ylo, yhi,
+                                        log_depth, inv_log_far, ortho_dir, cache, frustum,
+                                        bounds_cache)
+    if mat isa MeshBasicMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshLambertMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshPhongMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshStandardMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshPhysicalMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshNormalMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshToonMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshMatcapMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshDepthMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    else
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    end
+    return nothing
+end
+
+function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
+                                   instanced_slot::Int, shading::Symbol, lights,
+                                   proj::Mat4, view::Mat4, near, camera_position::Vec3,
+                                   shadow_fn, tri, clipped, sx, sy, sz,
+                                   smooth_instance_tri, smooth_instance_clipped,
+                                   smooth_instance_iw, clipping_planes, colorbuf,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                   log_depth::Bool, inv_log_far::Float64, ortho_dir,
+                                   cache, frustum, bounds_cache)
+    geo = _instanced_geometry(im)
+    (material_wireframe(mat) ? _primitive_transparent(mat) :
+     is_transparent_material(mat)) && return nothing
+    mesh_shadow_fn = object_receives_shadow(im) ? shadow_fn : nothing
+    instance_materials = cache === nothing ? nothing :
+                         _instanced_materials!(cache.instanced_materials,
+                                               instanced_slot, im, mat,
+                                               im.instance_colors)
+    if shading === :smooth && !material_wireframe(mat)
+        _render_instanced_mesh_smooth!(
+            rt, geo, mat, im.instance_colors, im.instance_matrices, base,
+            instanced_slot, lights, proj, view, near, camera_position,
+            mesh_shadow_fn, smooth_instance_tri::Vector{ShadeVtx},
+            smooth_instance_clipped::Vector{ShadeVtx}, sx, sy, sz,
+            smooth_instance_iw::Vector{Float64}, clipping_planes,
+            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
+            cache, frustum, bounds_cache)
+        return nothing
+    end
+    _render_instanced_mesh_flat!(rt, geo, mat, instance_materials, im.instance_colors,
+                                 im.instance_matrices, base, lights, proj, view, near,
+                                 camera_position, tri, clipped, sx, sy, sz,
+                                 mesh_shadow_fn, clipping_planes, colorbuf,
+                                 xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                 ortho_dir, cache, frustum, bounds_cache)
+    return nothing
 end
 
 # Material face side (defaults to front-facing/back-culled, matching three.js).
