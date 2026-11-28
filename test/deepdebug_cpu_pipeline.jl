@@ -546,3 +546,151 @@ end
         many == few || @info "ancestor transform reads" name few many
     end
 end
+
+_primitive_geometry(positions::Vector{Float64}) =
+    BufferGeometry(positions, Float64[], Float64[], Int[], length(positions) ÷ 3, 0)
+
+# A receiving ground plane at y = 0, `casters`, and a shadow-casting `light`.
+function _primitive_shadow_scene(light, casters...)
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.2))
+    ground = Mesh(PlaneGeometry(width=4.0, height=4.0), MeshLambertMaterial())
+    ground.rotation = Euler(-π / 2, 0.0, 0.0)
+    ground.receive_shadow = true
+    add!(scene, ground)
+    foreach(caster -> add!(scene, caster), casters)
+    light.cast_shadow = true
+    add!(scene, light)
+    return scene
+end
+
+function _overhead_light()
+    light = DirectionalLight()
+    light.position = Vec3(0.0, 5.0, 0.0)
+    return light
+end
+
+# The square x, z in {-1, 1} at height 1; a loop closes it along x = -1.
+_square_line(type; cast_shadow=true, linewidth=4.0) =
+    type(_primitive_geometry(Float64[-1, 1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1]),
+         LineBasicMaterial(linewidth=linewidth); cast_shadow=cast_shadow)
+
+function _primitive_visibility(light, point, casters...; resolution=128)
+    scene = _primitive_shadow_scene(light, casters...)
+    return shadow_visibility(compute_shadow_map(scene, light; resolution=resolution), point)
+end
+
+@testset "line and point objects cast shadows when cast_shadow is set" begin
+    # three.js Object3D.castShadow defaults to false, and WebGLShadowMap's
+    # renderObject draws `isMesh || isLine || isPoints` objects that cast.
+    segment = _primitive_geometry(Float64[0, 0, 0, 1, 0, 0])
+    for type in (LineObject, LineSegments, LineLoop)
+        line = type(segment, LineBasicMaterial())
+        @test line.cast_shadow === false
+        @test type(segment, LineBasicMaterial(); cast_shadow=true).cast_shadow
+        # Field layouts from before `render_order` and before `cast_shadow`.
+        old = type(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing, AbstractObject3D[],
+                   true, "old", 1, segment, LineBasicMaterial(), Float64[], String[])
+        @test old.render_order == 0.0 && old.cast_shadow === false
+        ordered = type(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing,
+                       AbstractObject3D[], true, "ordered", 2, segment,
+                       LineBasicMaterial(), Float64[], String[], 2.0)
+        @test ordered.render_order == 2.0 && ordered.cast_shadow === false
+        line.cast_shadow = true
+        @test clone(line).cast_shadow
+        @test copy!(type(segment, LineBasicMaterial()), line).cast_shadow
+    end
+    @test PointsObject(segment, PointsMaterial()).cast_shadow === false
+    @test PointsObject(segment, PointsMaterial(); cast_shadow=true).cast_shadow
+
+    # Segments follow the colour pass: the loop's closing edge (x = -1)
+    # shadows the ground under it, the strip through the same vertices has no
+    # segment there, and a non-casting line leaves the ground lit.
+    below_closing_edge = Vec3(-1.0, 0.0, 0.0)
+    below_first_edge = Vec3(0.0, 0.0, -1.0)
+    @test _primitive_visibility(_overhead_light(), below_closing_edge,
+                                _square_line(LineLoop)) == 0.0
+    @test _primitive_visibility(_overhead_light(), below_first_edge,
+                                _square_line(LineLoop)) == 0.0
+    @test _primitive_visibility(_overhead_light(), below_closing_edge,
+                                _square_line(LineObject)) == 1.0
+    @test _primitive_visibility(_overhead_light(), below_first_edge,
+                                _square_line(LineObject)) == 0.0
+    @test _primitive_visibility(_overhead_light(), below_first_edge,
+                                _square_line(LineSegments)) == 0.0
+    @test _primitive_visibility(_overhead_light(), below_first_edge,
+                                _square_line(LineLoop; cast_shadow=false)) == 1.0
+
+    # Points are 1-pixel depth samples (depth.glsl.js writes no gl_PointSize);
+    # under a point light the shadow falls where the light's ray through the
+    # point meets the ground, on the six-face cube map.
+    point = PointsObject(_primitive_geometry(Float64[0.2, 1.0, 0.1]),
+                         PointsMaterial(size=20.0); cast_shadow=true)
+    point_light = PointLight()
+    point_light.position = Vec3(0.0, 3.0, 0.0)
+    @test _primitive_visibility(point_light, Vec3(0.3, 0.0, 0.15), point) == 0.0
+    @test _primitive_visibility(point_light, Vec3(0.6, 0.0, 0.15), point) == 1.0
+    @test _primitive_visibility(_overhead_light(), Vec3(0.2, 0.0, 0.1), point) == 0.0
+
+    # A segment that rises past the spot light's height crosses its near
+    # plane; the part in front still casts. The ray from the light (0, 4, 0) to
+    # the ground point (1, 0, 0) meets the segment at (0.5, 2, 0).
+    crossing = LineSegments(_primitive_geometry(Float64[0.5, 1.0, 0.0, 0.5, 6.0, 0.0]),
+                            LineBasicMaterial(linewidth=4.0); cast_shadow=true)
+    spot = SpotLight()
+    spot.position = Vec3(0.0, 4.0, 0.0)
+    @test _primitive_visibility(spot, Vec3(1.0, 0.0, 0.0), crossing) == 0.0
+    @test _primitive_visibility(spot, Vec3(0.3, 0.0, 0.0), crossing) == 1.0
+
+    # Non-casting lines and points leave the map bit-identical to a scene
+    # without them.
+    light_a = _overhead_light()
+    light_b = _overhead_light()
+    plain = compute_shadow_map(_primitive_shadow_scene(light_a), light_a; resolution=64)
+    with_primitives = compute_shadow_map(
+        _primitive_shadow_scene(light_b, _square_line(LineLoop; cast_shadow=false),
+                                PointsObject(_primitive_geometry(Float64[0.0, 1.0, 0.0]),
+                                             PointsMaterial())),
+        light_b; resolution=64)
+    @test isequal(plain.depth, with_primitives.depth)
+    @test plain.light_vp == with_primitives.light_vp
+
+    # render! uses the same casters, cached and uncached alike. Smooth shading
+    # evaluates the shadow per pixel; flat shading samples it once per ground
+    # triangle, away from the thin line shadow.
+    camera = PerspectiveCamera(fov=0.9, aspect=1.0, near=0.1, far=30.0)
+    camera.position = Vec3(0.0, 4.0, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    frames = map((true, false)) do casts
+        scene = _primitive_shadow_scene(_overhead_light(),
+                                        _square_line(LineLoop; cast_shadow=casts))
+        uncached = RenderTarget(48, 48)
+        render!(uncached, scene, camera; shading=:smooth, shadows=true,
+                shadow_resolution=128)
+        cached = RenderTarget(48, 48)
+        render!(cached, scene, camera; shading=:smooth, shadows=true,
+                shadow_resolution=128, cache=RenderCache())
+        @test cached.color == uncached.color
+        uncached
+    end
+    @test sum(frames[1].color) < sum(frames[2].color)
+
+    # The WebGL export has no line or point shadow caster; it must not drop one.
+    scene = _primitive_shadow_scene(_overhead_light(), _square_line(LineLoop))
+    path = tempname() * ".html"
+    @test_throws ArgumentError save_webgl_html(
+        path, [WebGLExportCase("lines", "Lines", "", scene)]; chrome=false)
+    @test !isfile(path)
+
+    if _PIPELINE_ALLOC_CHECKS
+        build = count -> begin
+            casters = [begin
+                line = _square_line(LineSegments)
+                line.position = Vec3(0.0, 0.01index, 0.0)
+                line
+            end for index in 1:count]
+            _primitive_shadow_scene(_overhead_light(), casters...)
+        end
+        @test _bytes_per_object(_shadow_frame!, build, _pipeline_camera(z=4.0)) <= 8
+    end
+end

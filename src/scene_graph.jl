@@ -393,17 +393,21 @@ mutable struct LineObject <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LineObject(args::Vararg{Any,12}) = LineObject(args..., 0.0)
+# Field layouts before `render_order` and `cast_shadow` were added (three.js
+# defaults 0 and false).
+LineObject(args::Vararg{Any,12}) = LineObject(args..., 0.0, false)
+LineObject(args::Vararg{Any,13}) = LineObject(args..., false)
 
 function LineObject(geometry, material; name="Line",
-                    morph_target_influences=Float64[], morph_target_names=String[])
+                    morph_target_influences=Float64[], morph_target_names=String[],
+                    cast_shadow::Bool=false)
     LineObject(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
               nothing, AbstractObject3D[], true, name, _next_id(),
               geometry, material, collect(Float64, morph_target_influences),
-              collect(String, morph_target_names))
+              collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function LineObject(position::Vec3{Float64}, rotation::Euler{Float64},
@@ -441,17 +445,21 @@ mutable struct PointsObject <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-PointsObject(args::Vararg{Any,12}) = PointsObject(args..., 0.0)
+# Field layouts before `render_order` and `cast_shadow` were added (three.js
+# defaults 0 and false).
+PointsObject(args::Vararg{Any,12}) = PointsObject(args..., 0.0, false)
+PointsObject(args::Vararg{Any,13}) = PointsObject(args..., false)
 
 function PointsObject(geometry, material; name="Points",
-                      morph_target_influences=Float64[], morph_target_names=String[])
+                      morph_target_influences=Float64[], morph_target_names=String[],
+                      cast_shadow::Bool=false)
     PointsObject(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
                  nothing, AbstractObject3D[], true, name, _next_id(),
                  geometry, material, collect(Float64, morph_target_influences),
-                 collect(String, morph_target_names))
+                 collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function PointsObject(position::Vec3{Float64}, rotation::Euler{Float64},

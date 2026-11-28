@@ -244,17 +244,21 @@ mutable struct LineSegments <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0)
+# Field layouts before `render_order` and `cast_shadow` were added (three.js
+# defaults 0 and false).
+LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0, false)
+LineSegments(args::Vararg{Any,13}) = LineSegments(args..., false)
 
 function LineSegments(geometry, material; name="LineSegments",
-                      morph_target_influences=Float64[], morph_target_names=String[])
+                      morph_target_influences=Float64[], morph_target_names=String[],
+                      cast_shadow::Bool=false)
     LineSegments(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
                  true, name, _next_id(), geometry, material,
                  collect(Float64, morph_target_influences),
-                 collect(String, morph_target_names))
+                 collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function LineSegments(position::Vec3{Float64}, rotation::Euler{Float64},
@@ -293,17 +297,21 @@ mutable struct LineLoop <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LineLoop(args::Vararg{Any,12}) = LineLoop(args..., 0.0)
+# Field layouts before `render_order` and `cast_shadow` were added (three.js
+# defaults 0 and false).
+LineLoop(args::Vararg{Any,12}) = LineLoop(args..., 0.0, false)
+LineLoop(args::Vararg{Any,13}) = LineLoop(args..., false)
 
 function LineLoop(geometry, material; name="LineLoop",
-                  morph_target_influences=Float64[], morph_target_names=String[])
+                  morph_target_influences=Float64[], morph_target_names=String[],
+                  cast_shadow::Bool=false)
     LineLoop(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
              true, name, _next_id(), geometry, material,
              collect(Float64, morph_target_influences),
-             collect(String, morph_target_names))
+             collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function LineLoop(position::Vec3{Float64}, rotation::Euler{Float64},

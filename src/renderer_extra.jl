@@ -1819,6 +1819,23 @@ end
     return wrote
 end
 
+# The shadow pass draws casting lines through `_draw_line!` into a depth-only
+# target: keep the nearest in-range NDC depth, as the triangle shadow raster
+# does (`_raster_depth!`).
+@inline function _put_stamped_pixel!(target::_ShadowDepthTarget, x::Int, y::Int, z,
+                                     ::Color3, xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                     ::Bool, ::Bool, ::Float64, ::Nothing, ::Int,
+                                     ::_BlendState=_DEFAULT_BLEND_STATE)
+    (xlo <= x <= xhi && ylo <= y <= yhi) || return false
+    _shadow_depth_in_range(z) || return false
+    depth = target.depth
+    @inbounds if z < depth[y, x]
+        depth[y, x] = z
+        return true
+    end
+    return false
+end
+
 # The major-axis line equation is used only to bound candidate pixels. Keeping
 # its setup independent of the scissor makes coverage and depth crop invariant.
 function _line_raster_equation(a0::Float64, b0::Float64, a1::Float64, b1::Float64)
@@ -1845,7 +1862,8 @@ end
 
 # Rasterize the circular stroke footprint once per pixel. Scissoring only bounds
 # the scan; it does not resample the segment or change its interpolation.
-function _draw_line!(rt::RenderTarget, x0, y0, z0, x1, y1, z1, col::Color3,
+function _draw_line!(rt::Union{RenderTarget,_ShadowDepthTarget},
+                     x0, y0, z0, x1, y1, z1, col::Color3,
                      linewidth::Real=1.0,
                      xlo::Int=1, xhi::Int=rt.width,
                      ylo::Int=1, yhi::Int=rt.height,

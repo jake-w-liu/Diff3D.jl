@@ -1874,11 +1874,14 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         if cache === nothing
             _build_shadow_query_from_drawables!(IdDict{AbstractLight,ShadowMap}(), nothing,
                 lights, meshes, mesh_worlds, instanced, instanced_worlds;
-                resolution=shadow_resolution, clipping_planes=clipping_planes)
+                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                primitives=primitives, primitive_worlds=primitive_worlds)
         else
             _build_shadow_query_from_drawables!(cache.shadow_maps, cache.shadow_depths,
                 lights, meshes, mesh_worlds, instanced, instanced_worlds;
-                resolution=shadow_resolution, clipping_planes=clipping_planes)
+                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                primitives=primitives, primitive_worlds=primitive_worlds,
+                morph_scratch=cache.morph_positions)
         end
     else
         nothing

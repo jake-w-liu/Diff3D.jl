@@ -152,8 +152,13 @@ _scene_bounds(meshes, instanced) = _scene_bounds(meshes, nothing, instanced, not
 
 # World-space bounding sphere of visible drawables. The public visibility query
 # may be evaluated at any visible surface, regardless of its receive flag.
-function _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds)
-    box = Box3()
+# Line and point objects do not receive shadows, so only casting ones (in
+# `primitives`, with their world matrices) widen it.
+function _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds,
+                       primitives=nothing, primitive_worlds=nothing,
+                       morph_scratch=nothing)
+    box = _visit_shadow_primitives!(_ShadowPrimitiveBounds(Box3()), primitives,
+                                    primitive_worlds, morph_scratch).box
     for index in eachindex(meshes)
         mesh = meshes[index]
         is_visible(mesh) || continue
@@ -323,8 +328,10 @@ _shadow_caster_distance(meshes, instanced, origin::Vec3{Float64}) =
 # Lower bound on the distance from `origin` to every triangle the shadow pass
 # rasterizes (the casters `_raster_shadow_casters!` draws); 0 when unknown.
 function _shadow_caster_distance(meshes, mesh_worlds, instanced, instanced_worlds,
-                                 origin::Vec3{Float64})
+                                 origin::Vec3{Float64}, primitives=nothing,
+                                 primitive_worlds=nothing, morph_scratch=nothing)
     state = _ShadowCasterDistance(origin, Inf)
+    _visit_shadow_primitives!(state, primitives, primitive_worlds, morph_scratch)
     for index in eachindex(meshes)
         mesh = meshes[index]
         is_visible(mesh) || continue
@@ -659,7 +666,11 @@ end
 # multiplying the per-drawable dispatch work by six.
 function _raster_shadow_casters!(depth::Matrix{Float64}, res::Int, meshes, mesh_worlds,
                                  instanced, instanced_worlds,
-                                 vps::Vector{Mat4{Float64}}, clipping_planes)
+                                 vps::Vector{Mat4{Float64}}, clipping_planes,
+                                 primitives=nothing, primitive_worlds=nothing,
+                                 morph_scratch=nothing)
+    _visit_shadow_primitives!(_ShadowPrimitiveRaster(depth, res, vps), primitives,
+                              primitive_worlds, morph_scratch)
     for index in eachindex(meshes)
         mesh = meshes[index]
         is_visible(mesh) || continue
@@ -742,6 +753,298 @@ function _raster_shadow_views_planes!(depth::Matrix{Float64}, res::Int,
     return nothing
 end
 
+# ---------------------------------------------------------------------------
+# Line and point casters. three.js WebGLShadowMap.renderObject draws every
+# visible `isMesh || isLine || isPoints` object with `castShadow` into the
+# shadow map, so casting `LineObject`, `LineSegments`, `LineLoop` and
+# `PointsObject` nodes are drawn here with the colour pass's primitive
+# rasterization: lines through `_draw_line!` with the material `linewidth`
+# (WebGLShadowMap getDepthMaterial copies `linewidth`), points as 1-pixel
+# squares through `_point_pixel_range` (the depth vertex shader,
+# depth.glsl.js, writes no gl_PointSize, unlike points.glsl.js). As in the
+# colour pass, renderer and material clipping planes do not apply to them.
+
+# Depth-only target for `_draw_line!`; its `_put_stamped_pixel!` method keeps
+# the nearest in-range depth.
+struct _ShadowDepthTarget{D<:AbstractMatrix{Float64}}
+    depth::D
+    width::Int
+    height::Int
+    view_state::Nothing
+end
+_ShadowDepthTarget(depth::AbstractMatrix{Float64}) =
+    _ShadowDepthTarget(depth, size(depth, 2), size(depth, 1), nothing)
+
+const _SHADOW_LINE_COLOR = Color3(0.0, 0.0, 0.0)
+
+@inline _shadow_line_mode(::LineObject) = :line_strip
+@inline _shadow_line_mode(::LineSegments) = :lines
+@inline _shadow_line_mode(::LineLoop) = :line_loop
+
+# Segments the colour pass draws over `entries` (`_draw_line_geometry_stamped!`):
+# vertex pairs for :lines, consecutive vertices for a strip, and for a loop of
+# more than two vertices the closing segment as well.
+@inline function _shadow_segment_count(entries::UnitRange{Int}, mode::Symbol)
+    n = length(entries)
+    mode === :lines && return n ÷ 2
+    n < 2 && return 0
+    return mode === :line_loop && n > 2 ? n : n - 1
+end
+
+@inline function _shadow_segment_entries(entries::UnitRange{Int}, mode::Symbol, k::Int)
+    if mode === :lines
+        entry = first(entries) + 2 * (k - 1)
+        return entry, entry + 1
+    end
+    entry = first(entries) + k - 1
+    return entry, entry == last(entries) ? first(entries) : entry + 1
+end
+
+@inline _shadow_entry_vertex(geo::BufferGeometry, morphed, entry::Int) =
+    _geometry_vertex(geo, morphed, _draw_vertex_index(geo, entry))
+
+# Accumulators visited with each casting primitive.
+mutable struct _ShadowPrimitiveCheck
+    found::Bool
+end
+
+mutable struct _ShadowPrimitiveBounds
+    box::Box3{Float64}
+end
+
+struct _ShadowPrimitiveRaster
+    depth::Matrix{Float64}
+    res::Int
+    vps::Vector{Mat4{Float64}}
+end
+
+_visit_shadow_primitives!(op, ::Nothing, worlds, morph_scratch) = op
+
+# `primitives` holds any drawables (render! collects sprites and instanced
+# lines too); the line and point object types are split into static calls so
+# no world matrix is boxed by a dynamic call.
+function _visit_shadow_primitives!(op, primitives::AbstractVector,
+                                   worlds::Vector{Mat4{Float64}}, morph_scratch)
+    length(worlds) == length(primitives) ||
+        throw(ArgumentError("shadow primitives need one world matrix each"))
+    @inbounds for index in eachindex(primitives)
+        object = primitives[index]
+        world = worlds[index]
+        if object isa LineObject
+            _visit_shadow_primitive!(op, object, _line_geometry(object),
+                                     _shadow_line_mode(object), world, morph_scratch)
+        elseif object isa LineSegments
+            _visit_shadow_primitive!(op, object, _line_geometry(object),
+                                     _shadow_line_mode(object), world, morph_scratch)
+        elseif object isa LineLoop
+            _visit_shadow_primitive!(op, object, _line_geometry(object),
+                                     _shadow_line_mode(object), world, morph_scratch)
+        elseif object isa PointsObject
+            _visit_shadow_primitive!(op, object, _points_geometry(object), :points,
+                                     world, morph_scratch)
+        end
+    end
+    return op
+end
+
+function _visit_shadow_primitive!(op, object, geo::BufferGeometry, mode::Symbol,
+                                  world::Mat4{Float64}, morph_scratch)
+    (is_visible(object) && object.cast_shadow) || return nothing
+    entries = _draw_entry_range(geo)
+    if mode === :points
+        isempty(entries) && return nothing
+    else
+        _shadow_segment_count(entries, mode) > 0 || return nothing
+    end
+    morphed = op isa _ShadowPrimitiveCheck ? nothing :
+              _object_morph_positions(object, geo, morph_scratch)
+    _shadow_primitive_op!(op, object, geo, morphed, entries, mode, world)
+    return nothing
+end
+
+# Runs first: validates every casting primitive before any pass indexes it.
+function _shadow_primitive_op!(op::_ShadowPrimitiveCheck, object, geo, morphed,
+                               entries, mode, world)
+    _validate_indexed_geometry(geo, "compute_shadow_map")
+    op.found = true
+    return nothing
+end
+
+function _shadow_primitive_op!(op::_ShadowPrimitiveBounds, object, geo, morphed,
+                               entries, mode, world)
+    box = op.box
+    # An unpaired trailing vertex of :lines is not drawn.
+    stop = mode === :lines ? first(entries) + 2 * (length(entries) ÷ 2) - 1 : last(entries)
+    for entry in first(entries):stop
+        p = mat4_transform_point(world, _shadow_entry_vertex(geo, morphed, entry))
+        isfinite(p.x) && isfinite(p.y) && isfinite(p.z) || continue
+        box = box3_expand_by_point(box, p)
+    end
+    op.box = box
+    return nothing
+end
+
+function _shadow_primitive_op!(state::_ShadowCasterDistance, object, geo, morphed,
+                               entries, mode, world)
+    origin = state.origin
+    best = state.best
+    if mode === :points
+        for entry in entries
+            p = mat4_transform_point(world, _shadow_entry_vertex(geo, morphed, entry))
+            distance = norm(p - origin)
+            isfinite(distance) || (best = 0.0; break)
+            best = min(best, distance)
+        end
+    else
+        for k in 1:_shadow_segment_count(entries, mode)
+            e1, e2 = _shadow_segment_entries(entries, mode, k)
+            a = mat4_transform_point(world, _shadow_entry_vertex(geo, morphed, e1))
+            b = mat4_transform_point(world, _shadow_entry_vertex(geo, morphed, e2))
+            # The segment's box is no farther than any point on the segment.
+            distance = _shadow_triangle_box_distance(origin, a, b, b)
+            isfinite(distance) || (best = 0.0; break)
+            best = min(best, distance)
+        end
+    end
+    state.best = best
+    return nothing
+end
+
+@inline function _shadow_clip_screen(c::Vec4{Float64}, W::Int, H::Int)
+    inverse_w = 1.0 / c.w
+    return ((c.x * inverse_w + 1.0) * 0.5 * W,
+            (1.0 - c.y * inverse_w) * 0.5 * H,
+            c.z * inverse_w)
+end
+
+# Clip a light clip-space segment to the near plane (z + w >= 0, as
+# `_shadow_clip_near_triangle`), then stroke it like the colour pass.
+function _raster_shadow_segment!(target::_ShadowDepthTarget, ca::Vec4{Float64},
+                                 cb::Vec4{Float64}, linewidth::Float64)
+    da = ca.z + ca.w
+    db = cb.z + cb.w
+    (isfinite(da) && isfinite(db)) || return nothing
+    (da >= 0.0 || db >= 0.0) || return nothing
+    if da < 0.0
+        ca = _shadow_lerp_clip(ca, cb, da / (da - db))
+    elseif db < 0.0
+        cb = _shadow_lerp_clip(cb, ca, db / (db - da))
+    end
+    (ca.w > 0.0 && cb.w > 0.0) || return nothing
+    W = target.width
+    H = target.height
+    ax, ay, az = _shadow_clip_screen(ca, W, H)
+    bx, by, bz = _shadow_clip_screen(cb, W, H)
+    _draw_line!(target, ax, ay, az, bx, by, bz, _SHADOW_LINE_COLOR, linewidth,
+                1, W, 1, H, true, true, 1.0, nothing, 0, nothing)
+    return nothing
+end
+
+# The colour pass's line width (`_draw_line_geometry_stamped!`).
+_shadow_line_width(material::M) where {M} =
+    hasfield(M, :linewidth) ?
+        Float64(_line_material_width(getfield(material, :linewidth))) : 1.0
+
+# Static calls for the line materials; a dynamic call would box the width.
+@inline _shadow_line_width_split(material) =
+    material isa LineBasicMaterial ? _shadow_line_width(material) :
+    material isa LineDashedMaterial ? _shadow_line_width(material) :
+    _shadow_line_width(material)::Float64
+
+function _shadow_primitive_op!(op::_ShadowPrimitiveRaster, object, geo, morphed,
+                               entries, mode, world)
+    if mode === :points
+        _raster_shadow_points_split!(op, object.material, geo, morphed, entries, world)
+        return nothing
+    end
+    linewidth = _shadow_line_width_split(object.material)
+    res = op.res
+    count = _shadow_segment_count(entries, mode)
+    for view_index in eachindex(op.vps)
+        mvp = op.vps[view_index] * world
+        target = _ShadowDepthTarget(view(op.depth, :, ((view_index - 1) * res + 1):(view_index * res)))
+        for k in 1:count
+            e1, e2 = _shadow_segment_entries(entries, mode, k)
+            _raster_shadow_segment!(
+                target,
+                mat4_transform_vec4(mvp, _vh(_shadow_entry_vertex(geo, morphed, e1))),
+                mat4_transform_vec4(mvp, _vh(_shadow_entry_vertex(geo, morphed, e2))),
+                linewidth)
+        end
+    end
+    return nothing
+end
+
+function _raster_shadow_points_split!(op::_ShadowPrimitiveRaster, @nospecialize(material),
+                                      geo, morphed, entries, world)
+    if material isa PointsMaterial
+        _raster_shadow_points!(op, material, geo, morphed, entries, world)
+    elseif material isa MeshBasicMaterial
+        _raster_shadow_points!(op, material, geo, morphed, entries, world)
+    else
+        _raster_shadow_points!(op, material, geo, morphed, entries, world)
+    end
+    return nothing
+end
+
+# 1-pixel depth points with the colour pass's alpha discard
+# (`_draw_points_geometry!` at diameter 1).
+function _raster_shadow_points!(op::_ShadowPrimitiveRaster, material::M, geo,
+                                morphed, entries, world::Mat4{Float64}) where {M}
+    alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
+    alpha_test = material_alpha_test(material)
+    albedo_map = _material_field(material, :map)
+    alpha_map = _material_field(material, :alpha_map)
+    use_fragment_alpha = (_primitive_transparent(material) || alpha_test > 0.0) &&
+                         (_has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map))
+    use_fragment_alpha || alpha >= alpha_test || return nothing
+    res = op.res
+    depth = op.depth
+    for view_index in eachindex(op.vps)
+        mvp = op.vps[view_index] * world
+        offset = (view_index - 1) * res
+        for entry in entries
+            c = mat4_transform_vec4(mvp, _vh(_shadow_entry_vertex(geo, morphed, entry)))
+            (c.z + c.w >= 0.0 && c.w > 0.0) || continue
+            px, py, pz = _shadow_clip_screen(c, res, res)
+            (isfinite(px) && isfinite(py)) || continue
+            _shadow_depth_in_range(pz) || continue
+            for y in _point_pixel_range(py, 0.5, 1, res), x in _point_pixel_range(px, 0.5, 1, res)
+                if use_fragment_alpha
+                    u = clamp(0.5 + (x - 0.5 - px), 0.0, 1.0)
+                    v = clamp(0.5 - (y - 0.5 - py), 0.0, 1.0)
+                    _fragment_alpha(alpha, albedo_map, alpha_map, u, v, u, v) >= alpha_test ||
+                        continue
+                end
+                @inbounds pz < depth[y, offset + x] && (depth[y, offset + x] = pz)
+            end
+        end
+    end
+    return nothing
+end
+
+# Visible casting line and point objects under `root` with their world
+# matrices (one traversal), for `compute_shadow_map`.
+function _collect_shadow_primitives!(out::Vector{AbstractObject3D},
+                                     worlds::Vector{Mat4{Float64}},
+                                     object::AbstractObject3D,
+                                     parent_world::Mat4{Float64})
+    is_visible(object) || return nothing
+    children = get_children(object)
+    casts = (object isa LineObject || object isa LineSegments ||
+             object isa LineLoop || object isa PointsObject) && object.cast_shadow
+    (casts || !isempty(children)) || return nothing
+    world = parent_world * compute_local_matrix(object)
+    if casts
+        push!(out, object)
+        push!(worlds, world)
+    end
+    for child in children
+        _collect_shadow_primitives!(out, worlds, child, world)
+    end
+    return nothing
+end
+
 # `cube=false` renders a point light into one frustum aimed at the scene centre
 # (the WebGL static export's single-texture format); otherwise point lights get
 # the six-face cube map.
@@ -759,7 +1062,9 @@ function _compute_shadow_map_from_drawables(meshes, mesh_worlds, instanced,
                                             resolution::Int=512, bias=nothing,
                                             pcf_radius=nothing,
                                             clipping_planes=_NO_PLANES,
-                                            cube::Bool=true)
+                                            cube::Bool=true, primitives=nothing,
+                                            primitive_worlds=nothing,
+                                            morph_scratch=nothing)
     _validate_light_object(light)
     res = _validated_shadow_resolution(resolution)
     point_cube = cube && light isa PointLight
@@ -779,27 +1084,33 @@ function _compute_shadow_map_from_drawables(meshes, mesh_worlds, instanced,
     pcf = pcf_radius === nothing ? _light_shadow_pcf_radius(light, 0) :
           _validated_shadow_pcf_radius(pcf_radius)
     pcf === nothing && (pcf = 0)
+    primitive_caster = _visit_shadow_primitives!(_ShadowPrimitiveCheck(false), primitives,
+                                                 primitive_worlds, nothing).found
     has_caster = any(m -> is_visible(m) && object_casts_shadow(m), meshes) ||
                  any(im -> _visible_in_tree(im) && _instanced_triangle_drawable(im) &&
-                           object_casts_shadow(im), instanced)
+                           object_casts_shadow(im), instanced) || primitive_caster
     intensity = _light_shadow_intensity(light)
     normal_bias = _light_shadow_normal_bias(light)
     has_caster ||
         return ShadowMap(depth, Mat4{Float64}(), shadow_bias, pcf;
                          intensity=intensity, normal_bias=normal_bias)
-    center, radius = _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds)
+    center, radius = _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds,
+                                   primitives, primitive_worlds, morph_scratch)
     caster_distance = light isa DirectionalLight ? 0.0 :
         _shadow_caster_distance(meshes, mesh_worlds, instanced, instanced_worlds,
-                                _light_world_position(light))
+                                _light_world_position(light), primitives,
+                                primitive_worlds, morph_scratch)
     if point_cube
         faces = _point_shadow_cube(light, center, radius, caster_distance)
         _raster_shadow_casters!(depth, res, meshes, mesh_worlds, instanced,
-                                instanced_worlds, collect(faces.face_vps), clipping_planes)
+                                instanced_worlds, collect(faces.face_vps), clipping_planes,
+                                primitives, primitive_worlds, morph_scratch)
         return ShadowMap(depth, faces, shadow_bias, pcf, intensity, normal_bias, Val(:cube))
     end
     vp = _light_view_proj(light, center, radius, caster_distance)
     _raster_shadow_casters!(depth, res, meshes, mesh_worlds, instanced, instanced_worlds,
-                            [vp], clipping_planes)
+                            [vp], clipping_planes, primitives, primitive_worlds,
+                            morph_scratch)
     return ShadowMap(depth, vp, shadow_bias, pcf; intensity=intensity,
                      normal_bias=normal_bias)
 end
@@ -814,10 +1125,15 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
     _append_skinned_render_meshes!(meshes, scene)
     _prepare_displaced_render_meshes!(meshes)
     instanced = collect_instanced(scene)
+    primitives = AbstractObject3D[]
+    primitive_worlds = Mat4{Float64}[]
+    _collect_shadow_primitives!(primitives, primitive_worlds, scene,
+                                _render_parent_world(scene))
     depth = Matrix{Float64}(undef, res, _shadow_depth_columns(light, res, cube))
-    return _compute_shadow_map_from_drawables(meshes, instanced, light, depth;
-        resolution=res, bias=bias, pcf_radius=pcf_radius, clipping_planes=clipping_planes,
-        cube=cube)
+    return _compute_shadow_map_from_drawables(meshes, nothing, instanced, nothing, light,
+        depth; resolution=res, bias=bias, pcf_radius=pcf_radius,
+        clipping_planes=clipping_planes, cube=cube, primitives=primitives,
+        primitive_worlds=primitive_worlds)
 end
 
 """
@@ -966,7 +1282,9 @@ function _build_shadow_query_from_drawables!(maps::IdDict{AbstractLight,ShadowMa
                                              instanced_worlds;
                                              resolution::Int=512, bias=nothing,
                                              pcf_radius=nothing,
-                                             clipping_planes=_NO_PLANES)
+                                             clipping_planes=_NO_PLANES,
+                                             primitives=nothing, primitive_worlds=nothing,
+                                             morph_scratch=nothing)
     res = _validated_shadow_resolution(resolution)
     empty!(maps)
     shadow_slot = 0
@@ -980,7 +1298,8 @@ function _build_shadow_query_from_drawables!(maps::IdDict{AbstractLight,ShadowMa
                                                              instanced, instanced_worlds,
                                                              light, depth;
                 resolution=res, bias=bias, pcf_radius=pcf_radius,
-                clipping_planes=clipping_planes)
+                clipping_planes=clipping_planes, primitives=primitives,
+                primitive_worlds=primitive_worlds, morph_scratch=morph_scratch)
         end
     end
     isempty(maps) && return nothing
