@@ -89,7 +89,9 @@ include("web_export.jl")
 # ========================== Loaders ==========================
 include("loaders.jl")
 include("jpeg.jl")
+include("zstd.jl")
 include("loaders_extra.jl")
+include("loaders_formats.jl")
 
 # ========================== API documentation ==========================
 include("utils_extra.jl")
@@ -380,7 +382,9 @@ export
     action_warp!, action_stop_warping!, action_halt!,
 
     # Loaders and exporters
-    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader,
+    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
+    load_vtk, VTKLoader, parse_3mf, load_3mf, ThreeMFLoader, parse_collada,
+    load_collada, ColladaAsset, ColladaLoader,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,
@@ -418,6 +422,9 @@ export
     light_probe_helper_update!, OBB, obb_from_box3, obb_size, obb_clamp_point,
     obb_contains_point, obb_intersects_box3, obb_intersects_sphere,
     obb_intersects_obb, obb_intersects_plane, obb_intersect_ray, obb_intersects_ray,
-    obb_apply_matrix4, improved_noise
+    obb_apply_matrix4, improved_noise,
+
+    # Codecs
+    zstd_decompress, save_exr
 
 end # module Diff3D

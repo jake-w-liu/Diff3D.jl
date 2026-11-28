@@ -5079,8 +5079,9 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2},
     path, closed, eps = _extrude_clean_path(path_in)
     tangents = _extrude_path_tangents(path, closed, eps)
     nr = length(path)
+    # Only the normals are stored: each binormal of this transport is exactly
+    # cross(tangent, normal), which the sweep forms itself.
     frame_n = Vector{Vec3{Float64}}(undef, nr)
-    frame_b = Vector{Vec3{Float64}}(undef, nr)
     T = tangents[1]
     refv = abs(T.y) < 0.99 ? Vec3(0.0, 1.0, 0.0) : Vec3(1.0, 0.0, 0.0)
     N = normalize(cross(refv, T))
@@ -5104,15 +5105,9 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2},
             N = norm(projected) > eps ? normalize(projected) : normalize(cross(B, T))
             B = cross(T, N)
         end
-        Nr, Br = N, B
-        if twist != 0.0
-            Nr = _tube_rotate(N, T, twist * (i - 1))
-            Br = cross(T, Nr)
-        end
-        frame_n[i] = Nr
-        frame_b[i] = Br
+        frame_n[i] = twist != 0.0 ? _tube_rotate(N, T, twist * (i - 1)) : N
     end
-    return _extrude_sweep_geometry(outer, holes, path, closed, tangents, frame_n, frame_b)
+    return _extrude_sweep_geometry(outer, holes, path, closed, tangents, frame_n, nothing)
 end
 
 # A 3D Curve extrude_path, sampled as three.js ExtrudeGeometry samples it:
@@ -5137,12 +5132,20 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2}, curve::Curve{V
                                    frames.normals[1:nr], frames.binormals[1:nr])
 end
 
+# Binormal of ring `i`: the stored one, or cross(tangent, normal) when the
+# caller's frames are defined that way and it passed `nothing`.
+@inline _extrude_frame_binormal(::Nothing, tangents, frame_n, i::Int) =
+    @inbounds cross(tangents[i], frame_n[i])
+@inline _extrude_frame_binormal(frame_b::Vector{Vec3{Float64}}, tangents, frame_n, i::Int) =
+    @inbounds frame_b[i]
+
 # Profile rings swept along `path` with frames (frame_n, frame_b): ring `i`
 # places shape point (x, y) at path[i] + x * frame_n[i] + y * frame_b[i],
 # shares vertices between wall quads (smooth normals) and caps an open path.
 function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, closed::Bool,
                                  tangents::Vector{Vec3{Float64}},
-                                 frame_n::Vector{Vec3{Float64}}, frame_b::Vector{Vec3{Float64}})
+                                 frame_n::Vector{Vec3{Float64}},
+                                 frame_b::Union{Nothing,Vector{Vec3{Float64}}})
     shape, ranges = _extrude_loops(outer, holes)
     shape_normals = isempty(holes) ? _extrude_shape_vertex_normals(shape) :
         reduce(vcat, (_extrude_shape_vertex_normals(shape[r]) for r in ranges))
@@ -5173,7 +5176,7 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
 
     @inbounds for i in 1:nr
         Nr = frame_n[i]
-        Br = frame_b[i]
+        Br = _extrude_frame_binormal(frame_b, tangents, frame_n, i)
         for j in 1:np
             pt = shape[j]
             normal2 = shape_normals[j]
@@ -5218,7 +5221,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
         cap_normal = -tangents[1]
         @inbounds for j in 1:np
             pt = shape[j]
-            p = path[1] + frame_n[1] * pt.x + frame_b[1] * pt.y
+            p = path[1] + frame_n[1] * pt.x +
+                _extrude_frame_binormal(frame_b, tangents, frame_n, 1) * pt.y
             _geometry_check_position(p.x, p.y, p.z, "ExtrudeGeometry")
             vi = start + j
             pbase = 3vi - 2
@@ -5243,7 +5247,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
         cap_normal = tangents[end]
         @inbounds for j in 1:np
             pt = shape[j]
-            p = path[nr] + frame_n[nr] * pt.x + frame_b[nr] * pt.y
+            p = path[nr] + frame_n[nr] * pt.x +
+                _extrude_frame_binormal(frame_b, tangents, frame_n, nr) * pt.y
             _geometry_check_position(p.x, p.y, p.z, "ExtrudeGeometry")
             vi = start + j
             pbase = 3vi - 2
