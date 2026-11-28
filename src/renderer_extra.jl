@@ -1586,8 +1586,9 @@ end
 Flat opaque meshes/instances are rasterized reusing `cache`'s buffers — the same
 image as `render!` for opaque scenes, but with bounded per-frame allocation
 across repeated calls. A mesh whose `flat_shading` is `false` is shaded per
-pixel, as in `render!`. Transparent and wireframe meshes, lines, points and
-sprites are skipped here.
+pixel, as in `render!`. Blended meshes (`transparent`, or a `blending` other
+than `:normal`; see [`MaterialBlending`](@ref)), wireframe meshes, lines,
+points and sprites are skipped here.
 """
 function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                         cache::RenderCache; shading::Symbol=:flat,
@@ -3685,6 +3686,8 @@ Rasterize the scene in horizontal row bands. Bands write disjoint rows, so
 they can run on separate threads (used when Julia is started with > 1 thread).
 Produces the same image as [`render!`] for opaque scenes: meshes default to
 flat shading, and a mesh whose `flat_shading` is `false` is shaded per pixel.
+Like [`render_pooled!`](@ref), it skips blended meshes (`transparent`, or a
+`blending` other than `:normal`).
 
 Passing a `cache` vector reuses scratch buffers across repeated calls. The vector
 must have at least `min(tiles, target.height, Threads.nthreads())` entries.
