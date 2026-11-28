@@ -24,6 +24,19 @@ function _modifier_corners(geo::BufferGeometry, context::String)
     return geo.indices[1:3geo.n_faces]
 end
 
+# True for geometry three.js would hold without an index: an empty index, or
+# the identity index `1:n_vertices` over whole triangles that
+# `to_non_indexed` and the unindexed generators produce.
+function _modifier_unindexed(geo::BufferGeometry)
+    isempty(geo.indices) && return true
+    3geo.n_faces == geo.n_vertices || return false
+    length(geo.indices) >= geo.n_vertices || return false
+    @inbounds for k in 1:geo.n_vertices
+        geo.indices[k] == k || return false
+    end
+    return true
+end
+
 # A per-vertex attribute (`nothing` when absent) checked to have `item_size`
 # components and to cover every vertex with finite values.
 function _modifier_vertex_attribute(geo::BufferGeometry, data::Vector{Float64}, item_size::Int,
@@ -263,4 +276,274 @@ function tessellate_geometry(geo::BufferGeometry; max_edge_length::Real=0.1,
     end
     return BufferGeometry(_tessellate_split(buf, stride, 0, 3), out_normals, out_uvs,
                           collect(1:n), n, n ÷ 3, attributes)
+end
+
+# ============================ EdgeSplitModifier ============================
+
+# BufferGeometry.computeVertexNormals for an indexed triangle list (0-based
+# `index`, BufferGeometry.js:1037-1089): each corner accumulates the
+# unnormalized (pC - pB) × (pA - pB) of its face, then every normal is scaled
+# by 1 / (length || 1), so an unreferenced vertex keeps a zero normal. The sums
+# are kept in Float64; three.js stores each partial sum in a Float32Array.
+function _threejs_vertex_normals(positions::Vector{Float64}, index::Vector{Int}, n_vertices::Int)
+    normals = zeros(Float64, 3n_vertices)
+    @inbounds for t in 1:3:length(index)
+        a = 3index[t]
+        b = 3index[t + 1]
+        c = 3index[t + 2]
+        cbx = positions[c + 1] - positions[b + 1]
+        cby = positions[c + 2] - positions[b + 2]
+        cbz = positions[c + 3] - positions[b + 3]
+        abx = positions[a + 1] - positions[b + 1]
+        aby = positions[a + 2] - positions[b + 2]
+        abz = positions[a + 3] - positions[b + 3]
+        nx = cby * abz - cbz * aby
+        ny = cbz * abx - cbx * abz
+        nz = cbx * aby - cby * abx
+        for v in (a, b, c)
+            normals[v + 1] += nx
+            normals[v + 2] += ny
+            normals[v + 3] += nz
+        end
+    end
+    @inbounds for v in 0:(n_vertices - 1)
+        normals[3v + 1], normals[3v + 2], normals[3v + 3] =
+            _threejs_normalize3(normals[3v + 1], normals[3v + 2], normals[3v + 3])
+    end
+    return normals
+end
+
+# Vector3.normalize: multiply by 1 / (length || 1).
+@inline function _threejs_normalize3(x::Float64, y::Float64, z::Float64)
+    len = sqrt(x * x + y * y + z * z)
+    inverse = 1 / (iszero(len) ? 1.0 : len)
+    return x * inverse, y * inverse, z * inverse
+end
+
+# EdgeSplitModifier.js `edgeSplit` for the corners `list` of one vertex,
+# written iteratively (the recursion is a tail call). Appends
+# `(original, first, last)` records to `records`, where the corners of each
+# split group are `groups[first:last]`. Corner numbers are 0-based as in
+# three.js, because `original || currentGroup[0]` treats corner 0 as absent.
+function _edge_split_vertex!(records::Vector{NTuple{3,Int}}, groups::Vector{Int},
+                             list::Vector{Int}, split::Vector{Int}, unit::Vector{Float64},
+                             cutoff::Float64)
+    original = -1  # null
+    while !isempty(list)
+        # groupResults[k] for every corner k; keep the first with the largest
+        # currentGroup (EdgeSplitModifier.js:141-151).
+        best = list[1]
+        best_count = 0
+        @inbounds for first in list
+            ax, ay, az = unit[3first + 1], unit[3first + 2], unit[3first + 3]
+            count = 1
+            for j in list
+                j == first && continue
+                dot = unit[3j + 1] * ax + unit[3j + 2] * ay + unit[3j + 3] * az
+                dot < cutoff || (count += 1)
+            end
+            if count > best_count
+                best = first
+                best_count = count
+            end
+        end
+        @inbounds ax, ay, az = unit[3best + 1], unit[3best + 2], unit[3best + 3]
+        group_start = length(groups) + 1
+        push!(groups, best)
+        empty!(split)
+        @inbounds for j in list
+            j == best && continue
+            dot = unit[3j + 1] * ax + unit[3j + 2] * ay + unit[3j + 3] * az
+            dot < cutoff ? push!(split, j) : push!(groups, j)
+        end
+        if original >= 0
+            push!(records, (original, group_start, length(groups)))
+        else
+            resize!(groups, group_start - 1)
+        end
+        isempty(split) && break
+        # `original || result.currentGroup[0]`: 0 is falsy in JavaScript.
+        original = original > 0 ? original : best
+        list, split = split, list
+    end
+    return nothing
+end
+
+# A copy of `data` (`size` components per vertex) extended to `total`
+# vertices, zero beyond the first `n_vertices`, with split vertex `L + i`
+# copied from the vertex of the record's original corner
+# (EdgeSplitModifier.js:226-260).
+function _edge_split_extend(data::AbstractVector, size::Int, n_vertices::Int, total::Int,
+                            index::Vector{Int}, records::Vector{NTuple{3,Int}})
+    L = length(index)
+    out = zeros(eltype(data), size * total)
+    copyto!(out, 1, data, 1, size * n_vertices)
+    @inbounds for (i, (original, _, _)) in enumerate(records)
+        source = index[original + 1]
+        for k in 1:size
+            out[size * (L + i - 1) + k] = data[size * source + k]
+        end
+    end
+    return out
+end
+
+"""
+    edge_split_geometry(geometry; cutoff_angle, try_keep_normals=true) -> BufferGeometry
+
+Split vertices at sharp edges so that smooth normals no longer average across
+them (three.js `new EdgeSplitModifier().modify(geometry, cutOffAngle,
+tryKeepNormals)`). At every vertex the corners whose face normals are within
+`cutoff_angle` radians (cosine at least `cos(cutoff_angle) - 0.001`) of the
+corner that gathers the most such neighbours keep the vertex; the remaining
+corners are split off recursively, each group getting a new vertex. Groups,
+their order and the new vertex numbers follow three.js exactly.
+
+The result is indexed with the input's `3n_faces` index entries. An unindexed
+input (an empty index, or the identity index `1:n_vertices` of
+[`to_non_indexed`](@ref) output, which is how Diff3D stores three.js's
+unindexed triangles) is first merged with [`merge_vertices`](@ref) without its
+normals, as three.js does. As in three.js the new vertices are numbered from
+`3n_faces + 1`, so vertices between the merged `n_vertices` and `3n_faces` are
+unreferenced and zero; `n_vertices` is `3n_faces` plus the number of splits.
+Positions, `uvs` and every named attribute except morph targets are carried
+over; draw groups and the draw range are not.
+
+If the input has normals, the result's normals are recomputed as three.js
+`computeVertexNormals` does (area-weighted, zero for unreferenced vertices).
+With `try_keep_normals=true` and an indexed input, original vertex `i` then
+gets its input normal back unless `i - 1` equals the 0-based corner number
+recorded as the origin of a split: that is three.js's test (it indexes its
+per-vertex flag array by a corner number), kept so the same normals survive.
+Face normals are rounded to Float32 before they are compared, as three.js
+stores them in a Float32Array, so every split decision is three.js's; the
+recomputed normals are summed in Float64, where three.js rounds each partial
+sum to Float32.
+
+Throws an `ArgumentError` for a non-finite `cutoff_angle`, non-finite
+positions, an indexed geometry with a vertex that no face uses (three.js
+throws a `TypeError`; [`SphereGeometry`](@ref) has such pole vertices, so pass
+it through `to_non_indexed` first), and an unindexed vertex count that is not a multiple of
+three.
+"""
+function edge_split_geometry(geo::BufferGeometry; cutoff_angle::Real,
+                             try_keep_normals::Bool=true)
+    context = "edge_split_geometry"
+    angle = _geometry_finite_float(cutoff_angle, "$context cutoff_angle")
+    _validate_geometry_vertices(geo, context)
+    _modifier_vertex_attribute(geo, geo.positions, 3, context, "positions")
+    # Diff3D stores three.js's unindexed triangles (`index === null`) with the
+    # identity index that `to_non_indexed` produces, or with an empty index.
+    indexed = !_modifier_unindexed(geo)
+    had_normals = !isempty(geo.normals)
+    had_normals && length(geo.normals) < 3geo.n_vertices &&
+        throw(ArgumentError("$context: normals must cover n_vertices"))
+    !isempty(geo.uvs) && length(geo.uvs) < 2geo.n_vertices &&
+        throw(ArgumentError("$context: uvs must cover n_vertices"))
+    keep = Dict{Symbol,BufferAttribute}()
+    for (name, attr) in geo.attributes
+        startswith(String(name), "morph") && continue
+        length(attr.data) >= attr.item_size * geo.n_vertices ||
+            throw(ArgumentError("$context: attribute :$name must cover n_vertices"))
+        keep[name] = attr
+    end
+    old_normals = had_normals && try_keep_normals && indexed ? geo.normals : nothing
+    if indexed
+        corners = _modifier_corners(geo, context)
+        work = BufferGeometry(geo.positions, Float64[], geo.uvs, corners, geo.n_vertices,
+                              geo.n_faces, keep)
+    else
+        rem(geo.n_vertices, 3) == 0 ||
+            throw(ArgumentError("$context: unindexed geometry must hold whole triangles " *
+                                "(n_vertices = $(geo.n_vertices) is not a multiple of 3)"))
+        # EdgeSplitModifier.js:190-207: the normal is deleted before merging.
+        work = merge_vertices(BufferGeometry(geo.positions, Float64[], geo.uvs, Int[],
+                                             geo.n_vertices, 0, keep))
+    end
+    n_vertices = work.n_vertices
+    index = work.indices .- 1
+    L = length(index)
+    positions = work.positions
+    # computeNormals (EdgeSplitModifier.js:36-75): one Float32 face normal per
+    # corner, normalized again in edgeSplitToGroups.
+    unit = Vector{Float64}(undef, 3L)
+    @inbounds for t in 0:3:(L - 1)
+        a = 3index[t + 1]
+        b = 3index[t + 2]
+        c = 3index[t + 3]
+        cx = positions[c + 1] - positions[b + 1]
+        cy = positions[c + 2] - positions[b + 2]
+        cz = positions[c + 3] - positions[b + 3]
+        ax = positions[a + 1] - positions[b + 1]
+        ay = positions[a + 2] - positions[b + 2]
+        az = positions[a + 3] - positions[b + 3]
+        nx, ny, nz = _threejs_normalize3(cy * az - cz * ay, cz * ax - cx * az, cx * ay - cy * ax)
+        ux, uy, uz = _threejs_normalize3(Float64(Float32(nx)), Float64(Float32(ny)),
+                                         Float64(Float32(nz)))
+        for k in 0:2
+            unit[3(t + k) + 1] = ux
+            unit[3(t + k) + 2] = uy
+            unit[3(t + k) + 3] = uz
+        end
+    end
+    # mapPositionsToIndexes: the corners of every vertex in increasing order.
+    offsets = zeros(Int, n_vertices + 1)
+    @inbounds for v in index
+        offsets[v + 2] += 1
+    end
+    @inbounds for v in 1:n_vertices
+        offsets[v + 1] == 0 &&
+            throw(ArgumentError("$context: vertex $v is not used by any face (three.js " *
+                                "EdgeSplitModifier throws on unreferenced vertices)"))
+        offsets[v + 1] += offsets[v]
+    end
+    vertex_corners = Vector{Int}(undef, L)
+    cursor = offsets[1:n_vertices]
+    @inbounds for (corner, v) in enumerate(index)
+        vertex_corners[cursor[v + 1] += 1] = corner - 1
+    end
+    cutoff = cos(angle) - 0.001
+    records = NTuple{3,Int}[]
+    groups = Int[]
+    list = Int[]
+    split = Int[]
+    @inbounds for v in 1:n_vertices
+        resize!(list, offsets[v + 1] - offsets[v])
+        copyto!(list, 1, vertex_corners, offsets[v] + 1, length(list))
+        _edge_split_vertex!(records, groups, list, split, unit, cutoff)
+    end
+    total = L + length(records)
+    new_index = copy(index)
+    @inbounds for (i, (_, first, last)) in enumerate(records)
+        for g in first:last
+            new_index[groups[g] + 1] = L + i - 1
+        end
+    end
+    out_positions = _edge_split_extend(positions, 3, n_vertices, total, index, records)
+    out_uvs = isempty(work.uvs) ? Float64[] :
+              _edge_split_extend(work.uvs, 2, n_vertices, total, index, records)
+    attributes = Dict{Symbol,BufferAttribute}()
+    for (name, attr) in work.attributes
+        attributes[name] = BufferAttribute(
+            _edge_split_extend(attr.data, attr.item_size, n_vertices, total, index, records),
+            attr.item_size)
+    end
+    out_normals = Float64[]
+    if had_normals
+        out_normals = _threejs_vertex_normals(out_positions, new_index, total)
+        if old_normals !== nothing
+            # EdgeSplitModifier.js:278-294.
+            changed = falses(n_vertices)
+            for (original, _, _) in records
+                original < n_vertices && (changed[original + 1] = true)
+            end
+            @inbounds for i in 1:n_vertices
+                changed[i] && continue
+                for k in 1:3
+                    out_normals[3(i - 1) + k] = old_normals[3(i - 1) + k]
+                end
+            end
+        end
+    end
+    return BufferGeometry(out_positions, out_normals, out_uvs, new_index .+ 1, total,
+                          L ÷ 3, attributes)
 end

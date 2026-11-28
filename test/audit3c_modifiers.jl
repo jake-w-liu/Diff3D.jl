@@ -1,4 +1,4 @@
-using Test, Diff3D, SHA
+using Test, Diff3D, SHA, Base64
 
 # Oracles in this file come from three.js r186 (examples/jsm addons and
 # build/three.module.js) run under Node on the same inputs. Inputs come from the
@@ -89,3 +89,280 @@ mod_sha32(data) = bytes2hex(sha256(reinterpret(UInt8, Float32.(collect(data)))))
     set_attribute!(wide, :color, ones(36), 4)
     @test_throws ArgumentError Diff3D.tessellate_geometry(wide)
 end
+
+function mod_grid(seed, N, with_normals, with_color)
+    r = ModXorshift(seed)
+    pos = Float64[]
+    for j in 0:(N - 1), i in 0:(N - 1)
+        push!(pos, i, j, Float64(Float32(r() * 1.5)))
+    end
+    nv = N * N
+    nrm = with_normals ? mod_rand(r, 3nv, 1) : Float64[]
+    uv = mod_rand(r, 2nv, 1)
+    col = with_color ? mod_rand(r, 3nv, 1) : nothing
+    idx = Int[]
+    for j in 0:(N - 2), i in 0:(N - 2)
+        a = j * N + i
+        b = a + 1
+        c = a + N
+        d = c + 1
+        append!(idx, (a, b, d, a, d, c))
+    end
+    geo = BufferGeometry(pos, nrm, uv, idx .+ 1, nv, length(idx) ÷ 3)
+    col === nothing || set_attribute!(geo, :color, col, 3)
+    return geo
+end
+mod_shaI(data) = bytes2hex(sha256(reinterpret(UInt8, Int64.(collect(data)))))
+mod_f32(s) = collect(reinterpret(Float32, base64decode(s)))
+
+function mod_check_edge_split(out, oracle)
+    @test out.n_vertices == oracle.n_vertices
+    @test mod_shaI(out.indices .- 1) == oracle.index
+    @test mod_sha32(out.positions) == oracle.position
+    @test mod_sha32(out.uvs) == oracle.uv
+    if oracle.color === nothing
+        @test !has_attribute(out, :color)
+    else
+        @test mod_sha32(get_attribute(out, :color).data) == oracle.color
+    end
+    if oracle.normal === nothing
+        @test isempty(out.normals)
+    else
+        # three.js accumulates computeVertexNormals sums in a Float32Array;
+        # Diff3D sums in Float64, so recomputed normals agree to one Float32 ulp.
+        @test length(out.normals) == length(oracle.normal)
+        @test maximum(abs.(Float32.(out.normals) .- oracle.normal)) <= 1.2f-7
+    end
+end
+
+# EdgeSplitModifier.js oracles (node/esplit.mjs): SHA-256 of the Float32/Int64 buffers,
+# and the normals as base64 Float32 bytes.
+const MOD_EDGE_SPLIT_A_KEEP =
+    (n_vertices=175, index="cfbb519fd203e2a6eea90fc5c7b498fe9d4d1c48b35de36a57c8d65214056acb",
+     position="9f75549e1c7ccddb47aaf31f18a446969f3ba0a06ea46a66e230b940a34c36ed",
+     uv="fd58440abc74761228ac84fb9e81f10638b5a2cc8a695f107a6f627572319ed2",
+     color="39bf4476df734066a675a3b333ffb0686c253c095ef2fda06496479b3a1f66ca",
+     normal=mod_f32("V5piP4AnID9ZkTQ/VZBZvrAe4b1DkXg/e+khP3suvT7D+h0/ixriPqMtbj9nsZk94B1PPHco" *
+                    "UT4tIgg/OUD4PrPTCj87tts+salAP+loAz6WahQ/e0PoPVDSRT2DkDA/d5k/P6FaPz8TfwI/" *
+                    "N3nJPgKVXz2ZQVg/L4cBP7nGaD80tkI/GyIDP34gSD+4G2k+3VKsvZtd970SNn0/sMLSPAfc" *
+                    "VL25kX8/GtCNvtt5yz1zqnQ/D30RP9ZTCT6rjg4+eLIJP+obOT4imFM/nUoJPlJMID8aldU+" *
+                    "ieWsPmA+UT+aEDo/0q0yPnBdPL0tzHs/1t/aPXUAJD6+NXs/qW60Po09Jz+1DUI/505hP6f5" *
+                    "CD944H8+IV87P2u+Nj/UcYg7TtgxPxh5Oj+lmTY/5jRFPy9fzj5IJDg+aIcKP+STFz9nngk/" *
+                    "dWBqP7Kj9T72YfA+2b8AvylvAT8bdjM/7H0TP4tobz8jgGM+U/bbPDEgYT8UI/k7arbfPnit" *
+                    "BT6dU/w9oVPcPrN9UD+sBCQ/OCPwOQLCUj+bDk0/Bk5VPzS8JD+sTvQ+65MDP1RfBT6nISU/" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAA1S8uv48p6z75LhI/1S8uv48p6z75LhI/TQGRPcGIp74mOnE/" *
+                    "vdIpv0oQBD9uwwo/Y1NqPlC74z42rF0/sASjPmEZGD8gGT0/SAmOPmqcNr9mwiQ/A045vwXn" *
+                    "tT7YaRc/eHg+PhTBOr9gfyg/A045vwXntT7YaRc/Y1NqPlC74z42rF0/jGFXPqDd677Svlw/" *
+                    "eHg+PhTBOr9gfyg/81G3PelOPb9KzSo/Ml0ZP/QXGb/vTAg/9Fn7vtPI2D7T6kI/JoPjvs2T" *
+                    "Qr5uHmA/JGXlPuw3q71q3WM/J1MRP6ZNc70RNFI/mdXlPg8TZz0fTWQ/JLCIvpDJDL/el0o/" *
+                    "JLCIvpDJDL/el0o/Ft41Pxcmar56ZCo/uDRGv+yDCz6ROB4/uDRGv+yDCz6ROB4/"))
+const MOD_EDGE_SPLIT_A_NOKEEP =
+    (n_vertices=175, index="cfbb519fd203e2a6eea90fc5c7b498fe9d4d1c48b35de36a57c8d65214056acb",
+     position="9f75549e1c7ccddb47aaf31f18a446969f3ba0a06ea46a66e230b940a34c36ed",
+     uv="fd58440abc74761228ac84fb9e81f10638b5a2cc8a695f107a6f627572319ed2",
+     color="39bf4476df734066a675a3b333ffb0686c253c095ef2fda06496479b3a1f66ca",
+     normal=mod_f32("j/4vvgary70A53o/VZBZvrAe4b1DkXg/tciEPrcgIz/lyTk/zhpOPhzgLD9JpTU/+YT8Pm8b" *
+                    "kr4DYFI/Y1NqPlC74z42rF0/82cqvh04uL6ABms/LKMKvmWwZr7Q/3Y/D3ECv5YgDz5gWVk/" *
+                    "tciEPrcgIz/lyTk/5urePuA5qL6FkFY/ZPArPwKz4L4Ozxg/3VKsvZtd970SNn0/sMLSPAfc" *
+                    "VL25kX8/GtCNvtt5yz1zqnQ/9a3Lviy3+j13xWg/X1yIvo0ZsTwUsXY/WS5xvukLTT68dXM/" *
+                    "N3SqPcPO0b2awn0/0q0yPnBdPL0tzHs/1t/aPXUAJD6+NXs/BM36vjnArD6Myk0/nN8RvgjC" *
+                    "sD4Oem0/FuhWPXIt2z3ULH4/foAJv0kDdT30ZFc/tlYmvu/2BL41Z3o//UdWPIIryb5MY2s/" *
+                    "sbrSvn4rar7z2GE/2b8AvylvAT8bdjM/C8FgvZnIEj+1RFE/hTMGvylOG77yhFY/4EPovntg" *
+                    "F755+2A/nby/vFp06L4dBGQ/V9A/vtPH5b5XsF8/pO4dP0AKRr35GEk/JLCIvpDJDL/el0o/" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAA1S8uv48p6z75LhI/1S8uv48p6z75LhI/TQGRPcGIp74mOnE/" *
+                    "vdIpv0oQBD9uwwo/Y1NqPlC74z42rF0/sASjPmEZGD8gGT0/SAmOPmqcNr9mwiQ/A045vwXn" *
+                    "tT7YaRc/eHg+PhTBOr9gfyg/A045vwXntT7YaRc/Y1NqPlC74z42rF0/jGFXPqDd677Svlw/" *
+                    "eHg+PhTBOr9gfyg/81G3PelOPb9KzSo/Ml0ZP/QXGb/vTAg/9Fn7vtPI2D7T6kI/JoPjvs2T" *
+                    "Qr5uHmA/JGXlPuw3q71q3WM/J1MRP6ZNc70RNFI/mdXlPg8TZz0fTWQ/JLCIvpDJDL/el0o/" *
+                    "JLCIvpDJDL/el0o/Ft41Pxcmar56ZCo/uDRGv+yDCz6ROB4/uDRGv+yDCz6ROB4/"))
+const MOD_EDGE_SPLIT_A_WIDE =
+    (n_vertices=150, index="cb6c98b50ec7b1d825bf1ff3ce81aba6e1ee9c6a92a06b2c4f1cc1d5121b3675",
+     position="66e79da8a4f31d16299e5af9220a76de2d518a3853936d90c6114f78d68717a3",
+     uv="405923fff539d73fb99b5b769ca23162fa66f4cd887916b59bfe2958390fde87",
+     color="69bf832ca234f1cea76252370b72d82bc5b49ec5280e930fa0a58f5ca088129c",
+     normal=mod_f32("V5piP4AnID9ZkTQ/t2bePo00DD83kC4/e+khP3suvT7D+h0/ixriPqMtbj9nsZk94B1PPHco" *
+                    "UT4tIgg/OUD4PrPTCj87tts+salAP+loAz6WahQ/e0PoPVDSRT2DkDA/d5k/P6FaPz8TfwI/" *
+                    "N3nJPgKVXz2ZQVg/L4cBP7nGaD80tkI/GyIDP34gSD+4G2k+MTW5PfpFPz+0m4M7uhbVPWrf" *
+                    "kT7m4uA+OqIcP33tKT8Aykg/D30RP9ZTCT6rjg4+eLIJP+obOT4imFM/nUoJPlJMID8aldU+" *
+                    "ieWsPmA+UT+aEDo/u10DPyO8Mz9MmU0/mlrxPs68dz/wKSA/qW60Po09Jz+1DUI/505hP6f5" *
+                    "CD944H8+IV87P2u+Nj/UcYg7TtgxPxh5Oj+lmTY/5jRFPy9fzj5IJDg+aIcKP+STFz9nngk/" *
+                    "dWBqP7Kj9T72YfA+AasKP/TtOj8VUwk/7H0TP4tobz8jgGM+U/bbPDEgYT8UI/k7arbfPnit" *
+                    "BT6dU/w9oVPcPrN9UD+sBCQ/OCPwOQLCUj+bDk0/Bk5VPzS8JD+sTvQ+65MDP1RfBT6nISU/" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAA"))
+const MOD_EDGE_SPLIT_D =
+    (n_vertices=105, index="fb1f93cef0634b3230f98e7f996690ece82770d00c4259869c458caf22369d3e",
+     position="002b0013cee8efa14b01ac39495191d318f9b65011f7322f014b504e9a3b0e9e",
+     uv="0eec8ddc7c3ef0f97bc81b91e1b147f5275f98ea27bb42a3d300ff1a4e268869",
+     color=nothing,
+     normal=nothing)
+const MOD_EDGE_SPLIT_C_SOUP =
+    (n_vertices=175, index="a9d3f9b5b7171c86c82e58835b73d5e2b8730584246688b4a9945a269c3f6e8b",
+     position="cd2997958df3a3e953f9e2a697c6516b363e70b5be94666bfa087cc6ee013ebc",
+     uv="aee6b98cb3d1b990f906f971c3d2c4be70857ed586911a0553a73493a75d671d",
+     color="e11e26891802838430a1bf82913cf1333cb9cb4368074aa9862996332b4f0d66",
+     normal=mod_f32("j/4vvgary70A53o/VZBZvrAe4b1DkXg/LKMKvmWwZr7Q/3Y/82cqvh04uL6ABms/tciEPrcg" *
+                    "Iz/lyTk/D3ECv5YgDz5gWVk/zhpOPhzgLD9JpTU/tciEPrcgIz/lyTk/+YT8Pm8bkr4DYFI/" *
+                    "5urePuA5qL6FkFY/Y1NqPlC74z42rF0/ZPArPwKz4L4Ozxg/sMLSPAfcVL25kX8/3VKsvZtd" *
+                    "970SNn0/GtCNvtt5yz1zqnQ/9a3Lviy3+j13xWg/X1yIvo0ZsTwUsXY/WS5xvukLTT68dXM/" *
+                    "0q0yPnBdPL0tzHs/N3SqPcPO0b2awn0/1t/aPXUAJD6+NXs/BM36vjnArD6Myk0/nN8RvgjC" *
+                    "sD4Oem0/FuhWPXIt2z3ULH4/tlYmvu/2BL41Z3o/foAJv0kDdT30ZFc//UdWPIIryb5MY2s/" *
+                    "sbrSvn4rar7z2GE/2b8AvylvAT8bdjM/C8FgvZnIEj+1RFE/4EPovntgF755+2A/hTMGvylO" *
+                    "G77yhFY/nby/vFp06L4dBGQ/V9A/vtPH5b5XsF8/pO4dP0AKRr35GEk/JLCIvpDJDL/el0o/" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAA1S8uv48p6z75LhI/1S8uv48p6z75LhI/sASjPmEZGD8gGT0/" *
+                    "SAmOPmqcNr9mwiQ/TQGRPcGIp74mOnE/vdIpv0oQBD9uwwo/A045vwXntT7YaRc/eHg+PhTB" *
+                    "Or9gfyg/Y1NqPlC74z42rF0/A045vwXntT7YaRc/Y1NqPlC74z42rF0/jGFXPqDd677Svlw/" *
+                    "eHg+PhTBOr9gfyg/81G3PelOPb9KzSo/Ml0ZP/QXGb/vTAg/9Fn7vtPI2D7T6kI/JoPjvs2T" *
+                    "Qr5uHmA/JGXlPuw3q71q3WM/J1MRP6ZNc70RNFI/mdXlPg8TZz0fTWQ/JLCIvpDJDL/el0o/" *
+                    "JLCIvpDJDL/el0o/Ft41Pxcmar56ZCo/uDRGv+yDCz6ROB4/uDRGv+yDCz6ROB4/"))
+
+@testset "edge_split_geometry matches EdgeSplitModifier.js" begin
+    # A 6x6 height-field grid (seed 7) with normals, uvs and colors, two
+    # triangles per cell; new EdgeSplitModifier().modify(g, angle, keep).
+    grid = mod_grid(7, 6, true, true)
+    keep = Diff3D.edge_split_geometry(grid; cutoff_angle=π * 0.25)
+    mod_check_edge_split(keep, MOD_EDGE_SPLIT_A_KEEP)
+    nokeep = Diff3D.edge_split_geometry(grid; cutoff_angle=π * 0.25, try_keep_normals=false)
+    mod_check_edge_split(nokeep, MOD_EDGE_SPLIT_A_NOKEEP)
+    # New vertices are numbered from length(index) (EdgeSplitModifier.js:240-251),
+    # so vertices 37:150 are unreferenced zeros.
+    @test keep.n_faces == 50 && all(iszero, keep.positions[3 * 36 + 1:3 * 150])
+    @test all(>(150), setdiff(keep.indices, 1:36))
+    # Kept normals are the input's, bit for bit (EdgeSplitModifier.js:278-294).
+    kept = [i for i in 1:36 if keep.normals[3i-2:3i] != nokeep.normals[3i-2:3i]]
+    @test !isempty(kept)
+    @test all(keep.normals[3i-2:3i] == grid.normals[3i-2:3i] for i in kept)
+    mod_check_edge_split(Diff3D.edge_split_geometry(grid; cutoff_angle=π * 0.6), MOD_EDGE_SPLIT_A_WIDE)
+    # A 5x5 grid without normals or colors (seed 11).
+    mod_check_edge_split(Diff3D.edge_split_geometry(mod_grid(11, 5, false, false);
+                                                    cutoff_angle=π * 0.3), MOD_EDGE_SPLIT_D)
+    # Unindexed input (three.js toNonIndexed) is merged first (EdgeSplitModifier.js:203-207);
+    # Diff3D's to_non_indexed keeps the identity index and is treated the same.
+    soup = to_non_indexed(mod_grid(7, 6, true, true))
+    mod_check_edge_split(Diff3D.edge_split_geometry(soup; cutoff_angle=π * 0.25), MOD_EDGE_SPLIT_C_SOUP)
+    bare = BufferGeometry(soup.positions, soup.normals, soup.uvs, Int[], soup.n_vertices, 0,
+                          soup.attributes)
+    mod_check_edge_split(Diff3D.edge_split_geometry(bare; cutoff_angle=π * 0.25), MOD_EDGE_SPLIT_C_SOUP)
+
+    # Robustness.
+    empty = Diff3D.edge_split_geometry(BufferGeometry(); cutoff_angle=1.0)
+    @test empty.n_vertices == 0 && empty.n_faces == 0
+    @test_throws ArgumentError Diff3D.edge_split_geometry(grid; cutoff_angle=NaN)
+    @test_throws UndefKeywordError Diff3D.edge_split_geometry(grid)
+    # An unreferenced vertex makes three.js iterate a hole of pointToIndexMap
+    # and throw a TypeError (EdgeSplitModifier.js:211-215).
+    unused = mod_grid(5, 3, false, false)
+    unused.indices = [1, 2, 5, 1, 5, 4]
+    unused.n_faces = 2
+    @test_throws ArgumentError Diff3D.edge_split_geometry(unused; cutoff_angle=1.0)
+    bad = mod_grid(7, 3, false, false)
+    bad.positions[4] = NaN
+    @test_throws ArgumentError Diff3D.edge_split_geometry(bad; cutoff_angle=1.0)
+    @test_throws ArgumentError Diff3D.edge_split_geometry(
+        BufferGeometry(zeros(12), Float64[], Float64[], Int[], 4, 0); cutoff_angle=1.0)
+    # A degenerate triangle has a zero face normal, which never reaches the cutoff.
+    flat = BufferGeometry([0.0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0], Float64[], Float64[],
+                          [1, 2, 3, 1, 2, 4], 4, 2)
+    split = Diff3D.edge_split_geometry(flat; cutoff_angle=0.5)
+    @test split.n_vertices == 8 && all(isfinite, split.positions)
+end
+
