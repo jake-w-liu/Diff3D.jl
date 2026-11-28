@@ -933,6 +933,48 @@ end
     @test occursin("vObjectPosition=aPosition;", html)
 end
 
+@testset "Exports without the round-3 material features keep the 2.1 viewer" begin
+    page(scene; kw...) = mktempdir() do dir
+        path = joinpath(dir, "p.html")
+        save_webgl_html(path, [WebGLExportCase("p", "P", "", scene)]; kw...)
+        read(path, String)
+    end
+    plain_scene() = (s = Scene(); add!(s, Mesh(BoxGeometry(), MeshPhongMaterial())); s)
+    feature_scene(material) = (s = Scene(); g = Group(); add!(g, Mesh(BoxGeometry(), material));
+                               add!(s, g); s)
+    for chrome in (true, false)
+        plain = page(plain_scene(); chrome=chrome)
+        # Each feature splice has exactly one site in the 2.1 page, so the
+        # rewrite neither misses nor duplicates code.
+        for (needle, replacement) in Diff3D._WEB_MATERIAL_FEATURE_REWRITES
+            @test count(needle, plain) == 1
+            replacement isa AbstractString && @test !occursin(replacement, plain)
+        end
+        @test !occursin("uPremultipliedAlpha", plain)
+        @test !occursin("getAlphaHashThreshold", plain)
+        for material in (MeshBasicMaterial(blending=:additive),
+                         MeshBasicMaterial(premultiplied_alpha=true),
+                         MeshPhongMaterial(envmap=_env_cube()),
+                         MeshLambertMaterial(opacity=0.5, alpha_hash=true))
+            featured = page(feature_scene(material); chrome=chrome)
+            for (needle, replacement) in Diff3D._WEB_MATERIAL_FEATURE_REWRITES
+                replacement isa AbstractString && @test occursin(replacement, featured)
+            end
+            @test occursin("float getAlphaHashThreshold(vec3 position)", featured)
+        end
+    end
+    # A default material deeper in the tree, or in an LOD level, does not
+    # switch the viewer; a featured one there does.
+    lod = LOD(); add_lod_level!(lod, 0.0, Mesh(BoxGeometry(), MeshBasicMaterial()))
+    s = Scene(); add!(s, lod)
+    @test !Diff3D._web_node_has_material_features(s)
+    lod2 = LOD()
+    add_lod_level!(lod2, 0.0, Mesh(BoxGeometry(), MeshBasicMaterial(blending=:multiply,
+                                                                   premultiplied_alpha=true)))
+    s2 = Scene(); add!(s2, lod2)
+    @test Diff3D._web_node_has_material_features(s2)
+end
+
 # ---------------------------------------------------------------------------
 # (g) Smaller parity items.
 # ---------------------------------------------------------------------------
@@ -971,6 +1013,23 @@ end
         @test f(0.7) ≈ ies_intensity(profile, atand(0.7, 2.0)) /
                       (0.7^2 + 4.0) rtol = 1e-12
     end
+end
+
+@testset "IES angles of plain floats are the 2.0 acosd, bit for bit" begin
+    # The atan form serves derivative types only; Float64 light directions keep
+    # the 2.0 expression so IES-lit images do not move by rounding.
+    mismatches = 0
+    for i in 1:2000
+        t, p = 0.37 * i, 0.91 * i
+        a = normalize(Vec3(sin(t) * cos(p), sin(t) * sin(p), cos(t)))
+        b = normalize(Vec3(cos(1.3i), -0.2 + sin(0.7i), 0.4))
+        Diff3D._ies_vertical_angle(a, b) === acosd(clamp(dot(a, b), -1.0, 1.0)) ||
+            (mismatches += 1)
+    end
+    @test mismatches == 0
+    a32 = normalize(Vec3{Float32}(0.3f0, -0.8f0, 0.5f0))
+    b64 = normalize(Vec3(0.1, -1.0, 0.2))
+    @test Diff3D._ies_vertical_angle(a32, b64) === acosd(clamp(dot(a32, b64), -1.0, 1.0))
 end
 
 function _instanced_alloc_scene(n_objects, material)
