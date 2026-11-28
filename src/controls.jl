@@ -20,6 +20,36 @@ carries one: every camera control (`OrbitControls`, `MapControls`,
 type (a `Symbol`) in the order they were added; the registry is created on
 the first `add_event_listener!`, so a dispatcher nobody listens to costs one
 `nothing` check per event.
+
+The controls dispatch the events of their three.js counterparts, with the
+same types, at the same points and in the same order; each event is a
+`NamedTuple` with `type` and `target` (the controls):
+
+- `OrbitControls`/`MapControls`: `:start` when a pointer, touch or wheel
+  gesture begins, `:end` when it ends, `:change` from `orbit_update!` (and the
+  gesture handlers, keys, `orbit_set!`, `orbit_rotate!`, `orbit_zoom!`,
+  `orbit_pan!`) when the camera moved or turned by more than three.js `_EPS`,
+  the target moved or the zoom changed, and from `orbit_reset!`.
+- `TrackballControls`: `:start`/`:end` around pointer, touch and wheel
+  gestures, `:change` when an update (or `trackball_rotate!`, `_zoom!`,
+  `_pan!`) moves the camera, and from `trackball_reset!`.
+- `FlyControls`: `:change` when `fly_update!`, `fly_translate!` or
+  `fly_rotate!` moves or turns the camera.
+- `PointerLockControls`: `:lock`, `:unlock` from `pointerlock_lock!` and
+  `pointerlock_unlock!`, `:change` from `pointerlock_move!`.
+- `DragControls`: `:dragstart`, `:drag`, `:dragend`, `:hoveron` and
+  `:hoveroff`, each with `object`, from the pointer handlers and
+  `drag_start!`, `drag_pick_start!`, `drag_move!` and `drag_end!`.
+- `TransformControls`: `Symbol("<property>-changed")` with `value` (for
+  `object`, `mode`, `space`, `axis`, `enabled`, `dragging`,
+  `translationSnap`, `rotationSnap`, `scaleSnap`) followed by `:change`;
+  `:mouseDown` and `:mouseUp` with `mode` from
+  [`transform_pointer_down!`](@ref) and [`transform_pointer_up!`](@ref);
+  `:change` then `:objectChange` from `transform_apply!` and
+  [`transform_reset!`](@ref).
+- `ArcballControls`: `:start`, `:change` and `:end` from its gesture
+  handlers, wheel, animations and state setters.
+- `FirstPersonControls` dispatches nothing, like three.js.
 """
 mutable struct EventDispatcher
     # three.js `_listeners`: `nothing` until the first addEventListener.
@@ -115,6 +145,9 @@ _checked_event_type(type) = throw(ArgumentError(
 # cannot be changed, so each listener receives it with `target` merged in; a
 # mutable dictionary gets `:target` set for the dispatch and `nothing` after.
 @noinline function _call_listeners(target, list::Vector{Any}, event::NamedTuple)
+    # Nobody to call and nothing to reset: skipping the copy keeps a type
+    # whose listeners were all removed free of allocation.
+    isempty(list) && return nothing
     delivered = merge(event, (target=target,))
     for listener in copy(list)
         listener(delivered)
@@ -198,6 +231,25 @@ const _CONTROL_RAD2DEG = 180.0 / Float64(π)
 
 const _OrbitCamera = Union{PerspectiveCamera, OrthographicCamera}
 
+# The camera fields `object.position` and `object.quaternion` of three.js
+# derive from: the :change tests of the controls keep views instead of
+# quaternions, and turn a view into a quaternion only when a camera that has
+# not moved may have turned.
+struct _ControlView
+    position::Vec3{Float64}
+    target::Vec3{Float64}
+    up::Vec3{Float64}
+    rotation::Euler{Float64}
+    rotation_driven::Bool
+end
+
+_control_view(cam::AbstractCamera) =
+    _ControlView(cam.position, cam.target, cam.up, cam.rotation, cam.rotation_driven)
+
+# The origin with the identity orientation (a rotation-driven view at rest).
+const _CONTROL_IDENTITY_VIEW = _ControlView(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0),
+                                            Vec3(0.0, 1.0, 0.0), Euler(), true)
+
 _orbit_camera_kind(::PerspectiveCamera) = :PerspectiveCamera
 _orbit_camera_kind(::OrthographicCamera) = :OrthographicCamera
 
@@ -279,7 +331,21 @@ mutable struct OrbitControls
     perform_cursor_zoom::Bool
     mouse::NTuple{2, Float64}
     dolly_direction::Vec3{Float64}
+    # three.js _lastPosition, _lastQuaternion (kept as the camera view they
+    # come from) and _lastTargetPosition of the last :change, and the latest
+    # camera view whose orientation was compared with it.
+    last_view::_ControlView
+    last_target::Vec3{Float64}
+    checked_view::_ControlView
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    OrbitControls(args::Vararg{Any, 55}) =
+        new(args..., _control_view(args[1]), args[2], _control_view(args[1]),
+            EventDispatcher())
 end
+
+_event_dispatcher(controls::OrbitControls) = controls.events
 
 const _ORBIT_DEFAULT_KEYS = (left="ArrowLeft", up="ArrowUp", right="ArrowRight",
                              bottom="ArrowDown")
@@ -700,6 +766,32 @@ end
     (isfinite(oc.min_azimuth_angle) && isfinite(oc.max_azimuth_angle)) ||
     !iszero(oc.min_target_radius) || oc.max_target_radius != Inf
 
+# The end of three.js OrbitControls.update (OrbitControls.js:910-926): dispatch
+# :change when the zoom changed or the camera or target moved since the last
+# :change, and remember the pose of that event.
+function _orbit_dispatch_change!(oc::OrbitControls, zoom_changed::Bool)
+    cam = oc.camera
+    view = _control_view(cam)
+    if zoom_changed ||
+       _control_distance_squared(oc.last_view.position, cam.position) > _CONTROL_EPS ||
+       _control_turned!(oc, view, false) ||
+       _control_distance_squared(oc.last_target, oc.target) > _CONTROL_EPS
+        _emit!(oc, :change)
+        view = _control_view(cam)
+        oc.last_view = view
+        oc.checked_view = view
+        oc.last_target = oc.target
+        return true
+    end
+    return false
+end
+
+# three.js update() sets zoomChanged for a perspective camera when the dolly
+# changes the clamped radius (OrbitControls.js:842-848); an orthographic
+# camera's zoomChanged is a changed zoom (:893-898), tested by the callers.
+@inline _orbit_radius_changed(oc::OrbitControls, radius::Float64, scale::Float64) =
+    oc.camera isa PerspectiveCamera && radius != _orbit_clamp_distance(oc, radius * scale)
+
 """Place the camera at an absolute orbit (azimuth, polar, radius) about the target."""
 function orbit_set!(oc::OrbitControls; azimuth, polar, radius)
     _validate_orbit_runtime(oc)
@@ -709,6 +801,8 @@ function orbit_set!(oc::OrbitControls; azimuth, polar, radius)
     checked_polar = _checked_control_scalar(polar, "OrbitControls polar angle")
     checked_azimuth = _checked_control_scalar(azimuth, "OrbitControls azimuth angle")
     _orbit_apply!(oc, Spherical(checked_radius, checked_polar, checked_azimuth))
+    _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """Save the current camera position, zoom, and target as the reset state."""
@@ -741,13 +835,20 @@ function orbit_reset!(oc::OrbitControls)
     oc.v_polar = 0.0
     oc.v_zoom = 0.0
     oc.v_pan = Vec3(0.0, 0.0, 0.0)
-    # three.js reset() ends with update() (OrbitControls.js:621-633), which
-    # applies the limits and, with auto-rotation, turns the camera one frame;
-    # that update still sees the old state, and reset() then sets it to NONE.
+    # three.js reset() dispatches :change and ends with update()
+    # (OrbitControls.js:621-633), which applies the limits, with
+    # auto-rotation turns the camera one frame, and dispatches :change again
+    # when the camera moved since the last one; that update still sees the
+    # old state, and reset() then sets it to NONE.
+    _emit!(oc, :change)
     if oc.enabled && oc.auto_rotate
         orbit_update!(oc)
     else
+        radius = norm(oc.camera.position - oc.target)
+        zoom = oc.camera.zoom
         _orbit_enforce_limits!(oc)
+        _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, 1.0) ||
+                                    oc.camera.zoom != zoom)
     end
     oc.state = :none
     return oc
@@ -860,7 +961,9 @@ function orbit_rotate!(oc::OrbitControls, d_azimuth, d_polar)
         oc.v_polar = new_polar_velocity
         return oc
     end
-    return _orbit_rotate_now!(oc, azimuth_delta, polar_delta)
+    _orbit_rotate_now!(oc, azimuth_delta, polar_delta)
+    _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """
@@ -880,7 +983,7 @@ function orbit_zoom!(oc::OrbitControls, factor)
         # immediately via the non-damped path, which clamps the resulting radius
         # into [min_distance, max_distance] — the same graceful handling the rest
         # of the controller uses.
-        f > 0 || return _orbit_zoom_now!(oc, f)
+        f > 0 || return _orbit_zoom_now_dispatch!(oc, f)
         # The residual saturates at the largest representable factor, so
         # exp() of it, or of any damped share of it, stays finite and nonzero.
         zoom_velocity = clamp(oc.v_zoom + log(f),
@@ -893,7 +996,16 @@ function orbit_zoom!(oc::OrbitControls, factor)
         oc.v_zoom = zoom_velocity
         return oc
     end
-    return _orbit_zoom_now!(oc, f)
+    return _orbit_zoom_now_dispatch!(oc, f)
+end
+
+function _orbit_zoom_now_dispatch!(oc::OrbitControls, factor::Float64)
+    radius = norm(oc.camera.position - oc.target)
+    zoom = oc.camera.zoom
+    _orbit_zoom_now!(oc, factor)
+    _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, factor) ||
+                                oc.camera.zoom != zoom)
+    return oc
 end
 
 """
@@ -914,7 +1026,9 @@ function orbit_pan!(oc::OrbitControls, dx, dy)
             pan, "OrbitControls pan velocity")
         return oc
     end
-    return _orbit_pan_now!(oc, checked_dx, checked_dy)
+    _orbit_pan_now!(oc, checked_dx, checked_dy)
+    _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """
@@ -941,6 +1055,16 @@ is no auto-rotation while a pointer gesture started by
 """
 function orbit_update!(oc::OrbitControls, delta_time=nothing)
     oc.enabled || return oc
+    radius = norm(oc.camera.position - oc.target)
+    zoom = oc.camera.zoom
+    scale = _orbit_update_step!(oc, delta_time)
+    _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, scale) ||
+                                oc.camera.zoom != zoom)
+    return oc
+end
+
+# The motion of orbit_update!; returns the dolly factor it applied.
+function _orbit_update_step!(oc::OrbitControls, delta_time)
     _validate_orbit_runtime(oc)
     # A frame delta must be a finite real even when auto-rotation is off.
     delta_time === nothing ||
@@ -951,14 +1075,16 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
         angle = _orbit_auto_rotation_angle(oc, delta_time)
         if !oc.enable_damping
             s = _orbit_spherical(oc)
-            return _orbit_apply!(oc, Spherical(s.radius, s.phi, s.theta - angle))
+            _orbit_apply!(oc, Spherical(s.radius, s.phi, s.theta - angle))
+            return 1.0
         end
         oc.v_azimuth = _checked_control_scalar(
             oc.v_azimuth - angle, "OrbitControls azimuth velocity")
     end
-    oc.enable_damping || return _orbit_enforce_limits!(oc)
+    oc.enable_damping || (_orbit_enforce_limits!(oc); return 1.0)
     f = oc.damping_factor
     decay = 1.0 - f
+    applied_scale = 1.0
     if oc.v_azimuth != 0.0 || oc.v_polar != 0.0 || oc.v_zoom != 0.0
         # Apply `damping_factor` of the residual velocities in one pass, like
         # three.js update() (OrbitControls.js:706-797): the spherical offset
@@ -967,6 +1093,7 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
         # camera is placed at the limited offset from the moved target.
         s = _orbit_spherical(oc)
         scale = exp(oc.v_zoom * f)
+        applied_scale = scale
         camera = oc.camera
         ortho = camera isa OrthographicCamera
         zoom = ortho ? _orbit_ortho_zoom(oc, scale) : camera.zoom
@@ -992,7 +1119,7 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
     pan = oc.v_pan * decay
     oc.v_pan = (abs(pan.x) < thresh && abs(pan.y) < thresh && abs(pan.z) < thresh) ?
         Vec3(0.0, 0.0, 0.0) : pan
-    return oc
+    return applied_scale
 end
 
 # OrbitControls.js _getAutoRotationAngle.
@@ -1224,6 +1351,17 @@ function _orbit_event_update!(oc::OrbitControls)
     elseif ortho
         zoom = _validated_camera_zoom(max(oc.min_zoom, min(oc.max_zoom, cam.zoom / scale)))
     end
+    # zoomChanged of three.js update() (OrbitControls.js:840-898): the clamped
+    # radius of a dolly, the cursor zoom's move along the pointer ray
+    # (`!!radiusDelta`), or a changed orthographic zoom.
+    zoom_changed = if ortho
+        zoom != cam.zoom
+    elseif cursor_zoom
+        radius_delta = norm(offset) - _orbit_clamp_distance(oc, norm(offset) * scale)
+        !(radius_delta == 0 || isnan(radius_delta))
+    else
+        s.radius != radius
+    end
     decay = 1.0 - f
     oc.v_azimuth = damping ? v_azimuth * decay : 0.0
     oc.v_polar = damping ? oc.v_polar * decay : 0.0
@@ -1235,6 +1373,7 @@ function _orbit_event_update!(oc::OrbitControls)
     cam.target = camera_target
     cam.zoom = zoom
     _sync_camera_rotation_from_view!(cam)
+    _orbit_dispatch_change!(oc, zoom_changed)
     return oc
 end
 
@@ -1305,6 +1444,8 @@ function _orbit_touch_start!(oc::OrbitControls, pointer_id::Int, x, y)
     else
         oc.state = :none
     end
+    # OrbitControls.js onTouchStart.
+    oc.state === :none || _emit!(oc, :start)
     return oc
 end
 
@@ -1330,6 +1471,8 @@ function _orbit_mouse_down!(oc::OrbitControls, x, y, button::Integer, modifier::
     else
         oc.state = :none
     end
+    # OrbitControls.js onMouseDown.
+    oc.state === :none || _emit!(oc, :start)
     return oc
 end
 
@@ -1479,10 +1622,14 @@ restarts the one-finger gesture.
 """
 function orbit_pointer_up!(oc::OrbitControls; pointer_id::Integer=1)
     id = Int(pointer_id)
+    # three.js listens for pointerup only while a pointer is down.
+    tracking = !isempty(oc.pointers)
     delete!(oc.pointer_positions, id)
     index = findfirst(==(id), oc.pointers)
     index === nothing || deleteat!(oc.pointers, index)
     if isempty(oc.pointers)
+        # OrbitControls.js onPointerUp: :end, then the state becomes NONE.
+        tracking && _emit!(oc, :end)
         oc.state = :none
     elseif length(oc.pointers) == 1
         remaining = oc.pointers[1]
@@ -1517,13 +1664,17 @@ function orbit_wheel!(oc::OrbitControls, delta_y; x=0.0, y=0.0,
     delta_mode == 1 && (dy *= 16)
     delta_mode == 2 && (dy *= 100)
     (ctrl_key && !oc.control_active) && (dy *= 10)
+    # OrbitControls.js onMouseWheel: :start, the dolly and its update, :end.
+    _emit!(oc, :start)
     _orbit_update_zoom_parameters!(oc, px, py)
     if dy < 0
         _orbit_dolly_in!(oc, _orbit_zoom_scale(oc, dy))
     elseif dy > 0
         _orbit_dolly_out!(oc, _orbit_zoom_scale(oc, dy))
     end
-    return _orbit_event_update!(oc)
+    _orbit_event_update!(oc)
+    _emit!(oc, :end)
+    return oc
 end
 
 """
@@ -1627,7 +1778,19 @@ mutable struct TrackballControls
     # three.js _zoom0: the camera zoom saved with the reset state; restored
     # by trackball_reset! for an orthographic camera.
     zoom0::Float64
+    # three.js _lastPosition, _lastUp, _lastZoom: the camera state of the
+    # last :change event.
+    last_position::Vec3{Float64}
+    last_up::Vec3{Float64}
+    last_zoom::Float64
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    TrackballControls(args::Vararg{Any, 47}) =
+        new(args..., args[1].position, args[1].up, Float64(args[1].zoom), EventDispatcher())
 end
+
+_event_dispatcher(controls::TrackballControls) = controls.events
 
 const _TRACKBALL_DEFAULT_KEYS = ("KeyA", "KeyS", "KeyD")
 const _TRACKBALL_DEFAULT_MOUSE_BUTTONS = (left=:rotate, middle=:dolly, right=:pan)
@@ -1780,9 +1943,33 @@ function trackball_reset!(tc::TrackballControls)
     tc.target = target
     tc.camera.target = target
     _sync_camera_rotation_from_view!(tc.camera)
-    # reset() also sets state and keyState to NONE.
+    # reset() also sets state and keyState to NONE, then dispatches :change
+    # and takes the restored camera as the last one (TrackballControls.js
+    # reset).
     tc.state = :none
     tc.key_state = :none
+    _emit!(tc, :change)
+    _trackball_remember_camera!(tc)
+    return tc
+end
+
+function _trackball_remember_camera!(tc::TrackballControls)
+    tc.last_position = tc.camera.position
+    tc.last_up = tc.camera.up
+    tc.last_zoom = tc.camera.zoom
+    return tc
+end
+
+# The end of three.js TrackballControls.update: :change when the camera moved
+# or rolled since the last one, or (orthographic) its zoom changed.
+function _trackball_dispatch_change!(tc::TrackballControls)
+    cam = tc.camera
+    if _control_distance_squared(tc.last_position, cam.position) > _CONTROL_EPS ||
+       _control_distance_squared(tc.last_up, cam.up) > _CONTROL_EPS ||
+       (cam isa OrthographicCamera && tc.last_zoom != cam.zoom)
+        _emit!(tc, :change)
+        _trackball_remember_camera!(tc)
+    end
     return tc
 end
 
@@ -1847,7 +2034,8 @@ function trackball_rotate!(tc::TrackballControls, dx, dy)
     new_eye = _trackball_limited_eye(tc, _rotate_about_unit_axis(eye, axis, c, s))
     _checked_control_vec3(target + new_eye, "TrackballControls camera position")
     cam.up = new_up
-    return _trackball_set_eye!(tc, new_eye)
+    _trackball_set_eye!(tc, new_eye)
+    return _trackball_dispatch_change!(tc)
 end
 
 """
@@ -1865,12 +2053,13 @@ function trackball_zoom!(tc::TrackballControls, factor)
         factor, "TrackballControls zoom factor")
     if tc.camera isa OrthographicCamera
         checked_factor > 0.0 && _trackball_set_zoom!(tc, tc.camera.zoom / checked_factor)
-        return tc
+        return _trackball_dispatch_change!(tc)
     end
     eye = tc.camera.position - tc.target
     # TrackballControls.js:632 only scales the eye when `factor > 0`.
     scaled = checked_factor > 0.0 ? eye * checked_factor : eye
-    return _trackball_set_eye!(tc, _trackball_limited_eye(tc, scaled))
+    _trackball_set_eye!(tc, _trackball_limited_eye(tc, scaled))
+    return _trackball_dispatch_change!(tc)
 end
 
 """Pan the trackball target and camera in the view plane."""
@@ -1893,7 +2082,7 @@ function trackball_pan!(tc::TrackballControls, dx, dy)
     tc.camera.position = position
     tc.camera.target = target
     _sync_camera_rotation_from_view!(tc.camera)
-    return tc
+    return _trackball_dispatch_change!(tc)
 end
 
 # ---- TrackballControls pointer, wheel and key input (three.js r186) --------
@@ -1970,6 +2159,8 @@ function trackball_pointer_down!(tc::TrackballControls, x, y; button::Integer=0,
             tc.pan_start = _trackball_on_screen(tc, (x0 + x1) / 2, (y0 + y1) / 2)
             tc.pan_end = tc.pan_start
         end
+        # TrackballControls.js onTouchStart.
+        _emit!(tc, :start)
         return tc
     end
     action = button == 0 ? tc.mouse_buttons.left :
@@ -1988,6 +2179,8 @@ function trackball_pointer_down!(tc::TrackballControls, x, y; button::Integer=0,
         tc.pan_start = _trackball_on_screen(tc, px, py)
         tc.pan_end = tc.pan_start
     end
+    # TrackballControls.js onMouseDown.
+    _emit!(tc, :start)
     return tc
 end
 
@@ -2083,6 +2276,8 @@ function trackball_pointer_up!(tc::TrackballControls, x, y;
     else
         tc.state = :none
     end
+    # onTouchEnd and onMouseUp end with :end, before the pointer is removed.
+    _emit!(tc, :end)
     return _trackball_remove_pointer!(tc, id)
 end
 
@@ -2108,6 +2303,9 @@ function trackball_wheel!(tc::TrackballControls, delta_y; delta_mode::Integer=0)
     dy = _checked_control_scalar(delta_y, "TrackballControls wheel delta_y")
     scale = delta_mode == 2 ? 0.025 : delta_mode == 1 ? 0.01 : 0.00025
     tc.zoom_start = (tc.zoom_start[1], tc.zoom_start[2] - dy * scale)
+    # TrackballControls.js onMouseWheel.
+    _emit!(tc, :start)
+    _emit!(tc, :end)
     return tc
 end
 
@@ -2343,7 +2541,7 @@ function trackball_update!(tc::TrackballControls)
     cam.position = position
     cam.target = target
     _sync_camera_rotation_from_view!(cam)
-    return tc
+    return _trackball_dispatch_change!(tc)
 end
 
 """
@@ -2402,7 +2600,19 @@ mutable struct FlyControls
     rotation_vector::Vec3{Float64}
     # Number of pointers down while `drag_to_look` (three.js `_status`).
     status::Int
+    # three.js _lastPosition and _lastQuaternion (FlyControls.js:75-76), as a
+    # camera view: the origin and the identity until the first update that
+    # dispatches :change; and the latest view compared with them.
+    last_view::_ControlView
+    checked_view::_ControlView
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    FlyControls(args::Vararg{Any, 10}) =
+        new(args..., _CONTROL_IDENTITY_VIEW, _CONTROL_IDENTITY_VIEW, EventDispatcher())
 end
+
+_event_dispatcher(controls::FlyControls) = controls.events
 
 function FlyControls(camera::PerspectiveCamera; enabled::Bool=true,
                      movement_speed::Real=1.0, roll_speed::Real=0.005,
@@ -2606,6 +2816,22 @@ function fly_update!(fc::FlyControls, delta)
                                      rv.z * rot_mult, 1.0))
     _set_camera_pose!(cam, position, quat_multiply(q, turn), distance,
                       "FlyControls")
+    return _fly_dispatch_change!(fc)
+end
+
+# The end of three.js FlyControls.update (FlyControls.js:153-162): :change when
+# the camera moved or turned since the last one. three.js carries one
+# quaternion from update to update while Diff3D derives it from the camera
+# each time, so the two can differ in sign; the turn is measured by `|q·q_last|`.
+function _fly_dispatch_change!(fc::FlyControls)
+    cam = fc.camera
+    if _control_distance_squared(fc.last_view.position, cam.position) > _CONTROL_EPS ||
+       _control_turned!(fc, _control_view(cam), true)
+        _emit!(fc, :change)
+        view = _control_view(cam)
+        fc.last_view = view
+        fc.checked_view = view
+    end
     return fc
 end
 
@@ -2636,7 +2862,7 @@ function fly_translate!(fc::FlyControls, forward, right, up)
         cam.target + shift, "FlyControls camera target")
     cam.position = position
     cam.target = target
-    return fc
+    return _fly_dispatch_change!(fc)
 end
 
 """Yaw/pitch the camera in place (target orbits around the camera position)."""
@@ -2655,7 +2881,7 @@ function fly_rotate!(fc::FlyControls, yaw, pitch)
     cam.target = _checked_control_vec3(
         target, "FlyControls camera target")
     _sync_camera_rotation_from_view!(cam)
-    return fc
+    return _fly_dispatch_change!(fc)
 end
 
 # PointerLockControls: first-person look driven by pointer movement deltas.
@@ -2665,7 +2891,16 @@ mutable struct PointerLockControls
     pointer_speed::Float64
     min_polar_angle::Float64
     max_polar_angle::Float64
+    # three.js Controls.enabled: pointerlock_move! does nothing while false.
+    enabled::Bool
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    PointerLockControls(args::Vararg{Any, 5}) =
+        new(args..., true, EventDispatcher())
 end
+
+_event_dispatcher(controls::PointerLockControls) = controls.events
 function PointerLockControls(cam::PerspectiveCamera; pointer_speed::Real=1.0,
                              min_polar_angle::Real=0.0, max_polar_angle::Real=π)
     _validated_camera_view_vectors(cam, :PerspectiveCamera)
@@ -2675,8 +2910,31 @@ function PointerLockControls(cam::PerspectiveCamera; pointer_speed::Real=1.0,
     PointerLockControls(cam, false, speed, minimum_polar, maximum_polar)
 end
 
-pointerlock_lock!(pc::PointerLockControls) = (pc.is_locked = true; pc)
-pointerlock_unlock!(pc::PointerLockControls) = (pc.is_locked = false; pc)
+"""
+    pointerlock_lock!(controls::PointerLockControls) -> controls
+
+The pointer is locked to the element (three.js `pointerlockchange` with the
+element as `pointerLockElement`, after `lock()`): dispatches `:lock`, then
+sets `is_locked`, in that order (PointerLockControls.js onPointerlockChange).
+"""
+function pointerlock_lock!(pc::PointerLockControls)
+    _emit!(pc, :lock)
+    pc.is_locked = true
+    return pc
+end
+
+"""
+    pointerlock_unlock!(controls::PointerLockControls) -> controls
+
+The pointer lock ends (three.js `pointerlockchange` without a
+`pointerLockElement`, after `unlock()`): dispatches `:unlock`, then clears
+`is_locked`.
+"""
+function pointerlock_unlock!(pc::PointerLockControls)
+    _emit!(pc, :unlock)
+    pc.is_locked = false
+    return pc
+end
 
 function _pointerlock_direction_distance(cam::PerspectiveCamera)
     _validate_object_transform(cam)
@@ -2694,7 +2952,8 @@ function _pointerlock_direction_distance(cam::PerspectiveCamera)
 end
 
 function pointerlock_move!(pc::PointerLockControls, movement_x, movement_y)
-    pc.is_locked || return pc
+    # PointerLockControls.js onMouseMove: ignored while disabled or unlocked.
+    (pc.enabled && pc.is_locked) || return pc
     speed = _checked_pointer_speed(pc.pointer_speed, "pointer_speed")
     min_polar, max_polar = _checked_polar_limits(
         pc.min_polar_angle, pc.max_polar_angle, "PointerLockControls")
@@ -2715,6 +2974,8 @@ function pointerlock_move!(pc::PointerLockControls, movement_x, movement_y)
     cam.target = _checked_control_vec3(
         target, "PointerLockControls camera target")
     _sync_camera_rotation_from_view!(cam)
+    # Every handled mouse move dispatches :change.
+    _emit!(pc, :change)
     return pc
 end
 
@@ -2734,6 +2995,45 @@ function _camera_local_quaternion(cam::AbstractCamera)
         cam, nameof(typeof(cam)))
     return quat_from_rotation_matrix(
         mat4_transpose(mat4_look_at(position, target, up)))
+end
+
+# The orientation three.js keeps in `object.quaternion` for a camera view, as
+# _camera_local_quaternion computes it but without validation: the :change
+# tests run after the controls have checked the camera.
+function _control_view_quaternion(v::_ControlView)
+    if v.rotation_driven
+        r = v.rotation
+        return quat_normalize(quat_from_euler(r.x, r.y, r.z; order=r.order))
+    end
+    return quat_from_rotation_matrix(
+        mat4_transpose(mat4_look_at(v.position, v.target, v.up)))
+end
+
+# Whether a camera that moved less than _EPS has turned since the view of the
+# last :change: `8 (1 - q_last·q) > _EPS`, or with `absolute` the same for
+# `|q_last·q|`. A view equal to the last one compared gives that comparison's
+# answer, which is `false` (a turn dispatches :change and resets both views).
+function _control_turned!(controls, view::_ControlView, absolute::Bool)
+    view == controls.checked_view && return false
+    controls.checked_view = view
+    view == controls.last_view && return false
+    last = _control_view_quaternion(controls.last_view)
+    q = _control_view_quaternion(view)
+    d = last.x * q.x + last.y * q.y + last.z * q.z + last.w * q.w
+    return 8 * (1 - (absolute ? abs(d) : d)) > _CONTROL_EPS
+end
+
+# three.js _EPS of OrbitControls, TrackballControls and FlyControls: a camera
+# whose squared displacement, or `8 (1 - q·q_last)`, exceeds it since the last
+# :change dispatches a new one.
+const _CONTROL_EPS = 0.000001
+
+# Vector3.distanceToSquared.
+@inline function _control_distance_squared(a::Vec3, b::Vec3)
+    dx = a.x - b.x
+    dy = a.y - b.y
+    dz = a.z - b.z
+    return dx * dx + dy * dy + dz * dz
 end
 
 # Writes a position and local orientation to a camera, validating everything
@@ -2840,7 +3140,14 @@ mutable struct FirstPersonControls
     lon::Float64
     lon_velocity::Float64
     lat_velocity::Float64
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    FirstPersonControls(args::Vararg{Any, 33}) =
+        new(args..., EventDispatcher())
 end
+
+_event_dispatcher(controls::FirstPersonControls) = controls.events
 
 function FirstPersonControls(camera::_OrbitCamera; enabled::Bool=true,
                              movement_speed::Real=1.0, look_speed::Real=0.005,
@@ -3138,7 +3445,14 @@ mutable struct DragControls
     parent_inverse::Mat4{Float64}
     rotate_up::Vec3{Float64}
     rotate_right::Vec3{Float64}
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    DragControls(args::Vararg{Any, 23}) =
+        new(args..., EventDispatcher())
 end
+
+_event_dispatcher(controls::DragControls) = controls.events
 
 const _DRAG_DEFAULT_MOUSE_BUTTONS = (left=:pan, middle=:pan, right=:rotate)
 const _DRAG_DEFAULT_TOUCHES = (one=:pan,)
@@ -3239,6 +3553,7 @@ end
 
 function drag_start!(dc::DragControls, obj::AbstractObject3D)
     dc.selected = _drag_select_target(dc, obj)
+    _emit!(dc, (type=:dragstart, object=dc.selected))
     return dc
 end
 
@@ -3253,6 +3568,7 @@ function drag_pick_start!(dc::DragControls, ndc_x, ndc_y)
         dc.selected = nothing
     else
         dc.selected = _drag_select_target(dc, first(hits).object)
+        _emit!(dc, (type=:dragstart, object=dc.selected))
     end
     return dc
 end
@@ -3266,10 +3582,16 @@ function drag_move!(dc::DragControls, delta::Vec3)
     position = _checked_control_vec3(
         obj.position + parent_delta, "DragControls object position")
     obj.position = position
+    _emit!(dc, (type=:drag, object=obj))
     return dc
 end
 
-drag_end!(dc::DragControls) = (dc.selected = nothing; dc)
+function drag_end!(dc::DragControls)
+    selected = dc.selected
+    selected === nothing || _emit!(dc, (type=:dragend, object=selected))
+    dc.selected = nothing
+    return dc
+end
 
 # ---- DragControls pointer input (three.js DragControls.js r186) ------------
 
@@ -3378,6 +3700,10 @@ function drag_pointer_down!(dc::DragControls, x, y; button::Integer=0,
             world_position = _drag_world_position(selected)
             _drag_set_plane!(dc, world_position)
             intersection = _drag_ray_plane(dc)
+            # three.js dispatches 'dragstart' when the ray meets the plane in
+            # the pan or rotate state (DragControls.js:368, :376).
+            started = intersection !== nothing &&
+                      (dc.state === :pan || dc.state === :rotate)
             if intersection !== nothing
                 if dc.state === :pan
                     parent = get_parent(selected)
@@ -3395,6 +3721,7 @@ function drag_pointer_down!(dc::DragControls, x, y; button::Integer=0,
                 end
             end
             dc.selected = selected
+            started && _emit!(dc, (type=:dragstart, object=selected))
         end
     end
     dc.previous_pointer = ndc
@@ -3425,6 +3752,7 @@ function drag_pointer_move!(dc::DragControls, x, y; pointer_type::Symbol=:mouse)
                 _validate_object_transform(selected)
                 selected.position = _checked_control_vec3(
                     position, "DragControls object position")
+                _emit!(dc, (type=:drag, object=selected))
             end
         elseif dc.state === :rotate
             dx = (ndc[1] - dc.previous_pointer[1]) * dc.rotate_speed
@@ -3432,15 +3760,29 @@ function drag_pointer_move!(dc::DragControls, x, y; pointer_type::Symbol=:mouse)
             rotate_on_world_axis!(selected, dc.rotate_up, dx)
             dc.rotate_right = normalize(dc.rotate_right)
             rotate_on_world_axis!(selected, dc.rotate_right, -dy)
+            _emit!(dc, (type=:drag, object=selected))
         end
     elseif pointer_type === :mouse || pointer_type === :pen
         hits = _drag_intersections(dc, ndc)
+        # Hover support (DragControls.js:276-317): 'hoveroff' for the object
+        # left, then 'hoveron' for the one entered.
+        previous = dc.hovered
         if isempty(hits)
-            dc.hovered = nothing
+            if previous !== nothing
+                _emit!(dc, (type=:hoveroff, object=previous))
+                dc.hovered = nothing
+            end
         else
             hovered = first(hits).object
             _drag_set_plane!(dc, _drag_world_position(hovered))
-            dc.hovered = hovered
+            if previous !== hovered && previous !== nothing
+                _emit!(dc, (type=:hoveroff, object=previous))
+                dc.hovered = nothing
+            end
+            if dc.hovered !== hovered
+                _emit!(dc, (type=:hoveron, object=hovered))
+                dc.hovered = hovered
+            end
         end
     end
     dc.previous_pointer = ndc
@@ -3455,7 +3797,12 @@ release the selection and return to the idle state.
 """
 function drag_pointer_up!(dc::DragControls)
     dc.enabled || return dc
-    dc.selected = nothing
+    # DragControls.js onPointerCancel.
+    selected = dc.selected
+    if selected !== nothing
+        _emit!(dc, (type=:dragend, object=selected))
+        dc.selected = nothing
+    end
     dc.state = :none
     return dc
 end
@@ -3472,7 +3819,20 @@ mutable struct TransformControls
     translation_snap::Union{Nothing, Float64}
     rotation_snap::Union{Nothing, Float64}
     scale_snap::Union{Nothing, Float64}
+    # three.js `dragging` and the object's transform when it began
+    # (_positionStart, _quaternionStart, _scaleStart), used by transform_reset!.
+    dragging::Bool
+    position_start::Vec3{Float64}
+    rotation_start::Euler{Float64}
+    scale_start::Vec3{Float64}
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    TransformControls(args::Vararg{Any, 9}) =
+        new(args..., false, Vec3(0.0, 0.0, 0.0), Euler(), Vec3(1.0, 1.0, 1.0), EventDispatcher())
 end
+
+_event_dispatcher(controls::TransformControls) = controls.events
 
 function _transform_validate_mode(mode::Symbol)
     mode in (:translate, :rotate, :scale) ||
@@ -3540,34 +3900,128 @@ TransformControls(camera::_OrbitCamera,
                       _transform_validate_space(space),
                       true, :XYZ, nothing, nothing, nothing)
 
-transform_attach!(tc::TransformControls, obj::AbstractObject3D) = (tc.object = obj; tc)
-transform_detach!(tc::TransformControls) = (tc.object = nothing; tc)
-function transform_set_mode!(tc::TransformControls, mode::Symbol)
-    tc.mode = _transform_validate_mode(mode)
+# The property setters of TransformControls.js defineProperty (:101-146): a
+# new value (`!==` the old one) is stored, then `{type: '<name>-changed',
+# value}` and 'change' are dispatched; an unchanged value dispatches nothing.
+@inline function _transform_set_property!(tc::TransformControls, field::Symbol,
+                                          event::Symbol, value)
+    getfield(tc, field) === value && return tc
+    setfield!(tc, field, value)
+    _emit!(tc, (type=event, value=value))
+    _emit!(tc, :change)
     return tc
+end
+
+"""
+    transform_attach!(controls::TransformControls, object) -> controls
+
+Attach `object` (three.js `TransformControls.attach`). A different object
+dispatches `Symbol("object-changed")` with `value=object`, then `:change`.
+"""
+transform_attach!(tc::TransformControls, obj::AbstractObject3D) =
+    _transform_set_property!(tc, :object, Symbol("object-changed"), obj)
+
+"""
+    transform_detach!(controls::TransformControls) -> controls
+
+Detach the object (three.js `TransformControls.detach`), dispatching
+`Symbol("object-changed")` with `value=nothing` and `:change` when one was
+attached. Unlike three.js, which also clears `axis` (its gizmo picks the axis
+again on hover), the axis is kept: Diff3D's axis is set by
+[`transform_set_axis!`](@ref) and applies to the next attached object.
+"""
+transform_detach!(tc::TransformControls) =
+    _transform_set_property!(tc, :object, Symbol("object-changed"), nothing)
+
+function transform_set_mode!(tc::TransformControls, mode::Symbol)
+    return _transform_set_property!(tc, :mode, Symbol("mode-changed"),
+                                    _transform_validate_mode(mode))
 end
 function transform_set_space!(tc::TransformControls, space::Symbol)
-    tc.space = _transform_validate_space(space)
-    return tc
+    return _transform_set_property!(tc, :space, Symbol("space-changed"),
+                                    _transform_validate_space(space))
 end
 function transform_set_enabled!(tc::TransformControls, enabled::Bool)
-    tc.enabled = enabled
-    return tc
+    return _transform_set_property!(tc, :enabled, Symbol("enabled-changed"), enabled)
 end
 function transform_set_axis!(tc::TransformControls, axis::Union{Nothing,Symbol})
-    tc.axis = _transform_validate_axis(axis)
-    return tc
+    return _transform_set_property!(tc, :axis, Symbol("axis-changed"),
+                                    _transform_validate_axis(axis))
 end
 function transform_set_translation_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.translation_snap = _transform_validate_snap(snap, "translation")
-    return tc
+    return _transform_set_property!(tc, :translation_snap,
+                                    Symbol("translationSnap-changed"),
+                                    _transform_validate_snap(snap, "translation"))
 end
 function transform_set_rotation_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.rotation_snap = _transform_validate_snap(snap, "rotation")
-    return tc
+    return _transform_set_property!(tc, :rotation_snap, Symbol("rotationSnap-changed"),
+                                    _transform_validate_snap(snap, "rotation"))
 end
 function transform_set_scale_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.scale_snap = _transform_validate_snap(snap, "scale")
+    return _transform_set_property!(tc, :scale_snap, Symbol("scaleSnap-changed"),
+                                    _transform_validate_snap(snap, "scale"))
+end
+
+"""
+    transform_pointer_down!(controls::TransformControls; button=0) -> controls
+
+A pointer goes down on the gizmo's current `axis` (three.js
+`TransformControls` `pointerdown`, i.e. `pointerDown` after the hover has
+chosen the axis): ignored while disabled, without an object, while dragging,
+for a button other than 0, or with `axis === nothing`. Otherwise the object's
+position, rotation and scale are saved for [`transform_reset!`](@ref),
+`dragging` becomes `true` (dispatching `Symbol("dragging-changed")` and
+`:change`) and `(type=:mouseDown, mode)` is dispatched.
+"""
+function transform_pointer_down!(tc::TransformControls; button::Integer=0)
+    tc.enabled || return tc
+    obj = tc.object
+    (obj === nothing || tc.dragging || button != 0) && return tc
+    tc.axis === nothing && return tc
+    tc.position_start = get_position(obj)
+    tc.rotation_start = get_rotation(obj)
+    tc.scale_start = get_scale(obj)
+    _transform_set_property!(tc, :dragging, Symbol("dragging-changed"), true)
+    _emit!(tc, (type=:mouseDown, mode=tc.mode))
+    return tc
+end
+
+"""
+    transform_pointer_up!(controls::TransformControls; button=0) -> controls
+
+The pointer is released (three.js `TransformControls` `pointerup`): ignored
+while disabled or for a button other than 0. A drag on an axis dispatches
+`(type=:mouseUp, mode)`; then `dragging` becomes `false` and `axis` becomes
+`nothing` (each dispatching its `*-changed` event and `:change` when it
+changes), as three.js `pointerUp` does, so the next drag sets its axis with
+[`transform_set_axis!`](@ref).
+"""
+function transform_pointer_up!(tc::TransformControls; button::Integer=0)
+    tc.enabled || return tc
+    button == 0 || return tc
+    (tc.dragging && tc.axis !== nothing) && _emit!(tc, (type=:mouseUp, mode=tc.mode))
+    _transform_set_property!(tc, :dragging, Symbol("dragging-changed"), false)
+    _transform_set_property!(tc, :axis, Symbol("axis-changed"), nothing)
+    return tc
+end
+
+"""
+    transform_reset!(controls::TransformControls) -> controls
+
+During a drag, put the object back to its position, rotation and scale at
+[`transform_pointer_down!`](@ref) and dispatch `:change` and `:objectChange`
+(three.js `TransformControls.reset`); does nothing while disabled or not
+dragging.
+"""
+function transform_reset!(tc::TransformControls)
+    tc.enabled || return tc
+    obj = tc.object
+    (tc.dragging && obj !== nothing) || return tc
+    obj.position = tc.position_start
+    obj.rotation = tc.rotation_start
+    obj.scale = tc.scale_start
+    _emit!(tc, :change)
+    _emit!(tc, :objectChange)
     return tc
 end
 
@@ -3837,6 +4291,9 @@ function transform_apply!(tc::TransformControls, delta::Vec3)
             "TransformControls object rotation")
         obj.rotation = Euler(rotation.x, rotation.y, rotation.z, order)
     end
+    # TransformControls.js pointerMove ends with 'change' and 'objectChange'.
+    _emit!(tc, :change)
+    _emit!(tc, :objectChange)
     return tc
 end
 
@@ -4082,7 +4539,14 @@ mutable struct ArcballControls
     w_prev::Float64
     w_curr::Float64
     backup::_ArcballBackup
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    ArcballControls(args::Vararg{Any, 92}) =
+        new(args..., EventDispatcher())
 end
+
+_event_dispatcher(controls::ArcballControls) = controls.events
 
 """
     ArcballState
@@ -4954,16 +5418,21 @@ end
 function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
                                     operation::Symbol)
     ac.enabled || return ac
+    # ArcballControls.js onSinglePanStart dispatches 'start' before checking
+    # the operation, and 'change' after stopping an animation, drawing the
+    # grid or starting a rotation.
+    _emit!(ac, :start)
     cx, cy = event.x, event.y
     if operation === :pan
         ac.enable_pan || return ac
         if ac.animation_id != -1
             _arcball_cancel_animation!(ac)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
         _arcball_update_tb_state!(ac, :pan, true)
         ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy)
-        ac.enable_grid && _arcball_draw_grid!(ac)
+        ac.enable_grid && (_arcball_draw_grid!(ac); _emit!(ac, :change))
     elseif operation === :rotate
         ac.enable_rotate || return ac
         ac.animation_id != -1 && _arcball_cancel_animation!(ac)
@@ -4979,6 +5448,7 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
             ac.w_curr = 0.0
             ac.w_prev = ac.w_curr
         end
+        _emit!(ac, :change)
     elseif operation === :fov || operation === :zoom
         if operation === :fov
             (_arcball_is_perspective(ac) && ac.enable_zoom) || return ac
@@ -4988,6 +5458,7 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
         if ac.animation_id != -1
             _arcball_cancel_animation!(ac)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
         _arcball_update_tb_state!(ac, operation === :fov ? :fov : :scale, true)
         _, ny = _arcball_cursor_ndc(ac, cx, cy)
@@ -4998,14 +5469,31 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
     return ac
 end
 
+# ArcballControls.js onSinglePanMove ends with 'change' whenever the controls
+# are enabled, also when the operation is disabled.
 function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
                                    op_state::Symbol)
     ac.enabled || return ac
+    _arcball_single_pan_step!(ac, event, op_state)
+    _emit!(ac, :change)
+    return ac
+end
+
+# A restarted gesture ends the old one and starts the new one.
+@inline function _arcball_restart_events!(ac::ArcballControls)
+    _emit!(ac, :end)
+    _emit!(ac, :start)
+    return ac
+end
+
+function _arcball_single_pan_step!(ac::ArcballControls, event::_ArcballPointer,
+                                   op_state::Symbol)
     restart = op_state !== ac.state
     cx, cy = event.x, event.y
     if op_state === :pan
         ac.enable_pan || return ac
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, :pan, true)
             ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy)
             ac.enable_grid && _arcball_draw_grid!(ac)
@@ -5018,6 +5506,7 @@ function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
     elseif op_state === :rotate
         ac.enable_rotate || return ac
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, :rotate, true)
             ac.start_cursor_position =
                 _arcball_unproject_on_tb_surface(ac, cx, cy, ac.tb_radius)
@@ -5052,6 +5541,7 @@ function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
         end
         _, ny = _arcball_cursor_ndc(ac, cx, cy)
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, op_state, true)
             s = ac.start_cursor_position
             ac.start_cursor_position = Vec3(s.x, ny * 0.5, s.z)
@@ -5090,12 +5580,17 @@ function _arcball_single_pan_end!(ac::ArcballControls, time::Float64)
         else
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
     elseif ac.state === :pan || ac.state === :idle
         _arcball_update_tb_state!(ac, :idle, false)
         ac.enable_grid && _arcball_dispose_grid!(ac)
         ac.gizmos_active = false
+        _emit!(ac, :change)
     end
+    # ArcballControls.js onSinglePanEnd ends with 'end' (not reached when
+    # rotation is disabled during a rotation).
+    _emit!(ac, :end)
     return ac
 end
 
@@ -5116,21 +5611,25 @@ function _arcball_unproject_on_obj(ac::ArcballControls, nx::Float64, ny::Float64
     return nothing
 end
 
+# ArcballControls.js onDoubleTap: 'start' when focusing is possible, 'change'
+# after a focus without animation, and 'end' in every case.
 function _arcball_double_tap!(ac::ArcballControls, event::_ArcballPointer)
-    (ac.enabled && ac.enable_pan && ac.enable_focus && ac.scene !== nothing) ||
-        return ac
-    nx, ny = _arcball_cursor_ndc(ac, event.x, event.y)
-    hit = _arcball_unproject_on_obj(ac, nx, ny)
-    hit === nothing && return ac
-    if ac.enable_animations
-        ac.animation_id != -1 && _arcball_cancel_frame!(ac, ac.animation_id)
-        ac.time_start = -1.0
-        ac.animation_id = _arcball_request_frame!(ac, :focus_start; point=hit)
-    else
-        _arcball_update_tb_state!(ac, :focus, true)
-        _arcball_focus!(ac, hit, ac.scale_factor)
-        _arcball_update_tb_state!(ac, :idle, false)
+    if ac.enabled && ac.enable_pan && ac.enable_focus && ac.scene !== nothing
+        _emit!(ac, :start)
+        nx, ny = _arcball_cursor_ndc(ac, event.x, event.y)
+        hit = _arcball_unproject_on_obj(ac, nx, ny)
+        if hit !== nothing && ac.enable_animations
+            ac.animation_id != -1 && _arcball_cancel_frame!(ac, ac.animation_id)
+            ac.time_start = -1.0
+            ac.animation_id = _arcball_request_frame!(ac, :focus_start; point=hit)
+        elseif hit !== nothing
+            _arcball_update_tb_state!(ac, :focus, true)
+            _arcball_focus!(ac, hit, ac.scale_factor)
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :change)
+        end
     end
+    _emit!(ac, :end)
     return ac
 end
 
@@ -5140,6 +5639,7 @@ _arcball_two_finger_center(ac::ArcballControls) =
 
 function _arcball_double_pan_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_pan) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :pan, true)
     cx, cy = _arcball_two_finger_center(ac)
     ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy, true)
@@ -5158,6 +5658,7 @@ function _arcball_double_pan_move!(ac::ArcballControls)
     ac.current_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy, true)
     _arcball_apply_transform!(ac, _arcball_pan(
         ac, ac.start_cursor_position, ac.current_cursor_position, true))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5173,6 +5674,7 @@ _arcball_pointer_distance(p0, p1) = sqrt((p1.x - p0.x)^2 + (p1.y - p0.y)^2)
 
 function _arcball_rotate_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_rotate) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :zrotate, true)
     ac.start_finger_rotation = _arcball_finger_rotation(ac)
     ac.current_finger_rotation = ac.start_finger_rotation
@@ -5196,11 +5698,13 @@ function _arcball_rotate_move!(ac::ArcballControls)
         _arcball_plane_point_world(ac, cx, cy, gizmo, true) : gizmo
     amount = _CONTROL_DEG2RAD * (ac.start_finger_rotation - ac.current_finger_rotation)
     _arcball_apply_transform!(ac, _arcball_z_rotate(ac, point, amount))
+    _emit!(ac, :change)
     return ac
 end
 
 function _arcball_pinch_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_zoom) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :scale, true)
     ac.start_finger_distance =
         _arcball_pointer_distance(ac.touch_current[1], ac.touch_current[2])
@@ -5224,6 +5728,7 @@ function _arcball_pinch_move!(ac::ArcballControls)
         _arcball_plane_point_world(ac, cx, cy, ac.gizmo_position,
                                    ac.camera isa OrthographicCamera)
     _arcball_apply_transform!(ac, _arcball_scale(ac, amount, point))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5240,6 +5745,7 @@ end
 
 function _arcball_triple_pan_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_zoom) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :scale, true)
     cx, cy = _arcball_touch_center(ac)
     _, ny = _arcball_cursor_ndc(ac, cx, cy)
@@ -5257,6 +5763,7 @@ function _arcball_triple_pan_move!(ac::ArcballControls)
     ac.current_cursor_position = Vec3(c.x, ny * 0.5, c.z)
     movement = ac.current_cursor_position.y - ac.start_cursor_position.y
     _arcball_vertigo!(ac, _arcball_drag_size(ac, movement))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5274,10 +5781,12 @@ function _arcball_focus_anim!(ac::ArcballControls, time::Float64, point::Vec3,
             ac.time_start = -1.0
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         else
             amount = 1 - (1 - anim_time)^3
             size = (1 - amount) + (ac.scale_factor * amount)
             _arcball_focus!(ac, point, size, amount)
+            _emit!(ac, :change)
             ac.animation_id = _arcball_request_frame!(
                 ac, :focus; point=point, gizmo_matrix=gizmo_matrix)
         end
@@ -5302,17 +5811,19 @@ function _arcball_rotation_anim!(ac::ArcballControls, time::Float64, axis::Vec3,
             ac.angle_current = 0.5 * (-ac.damping_factor) * delta_time^2 +
                                w0 * delta_time + 0
             _arcball_apply_transform!(ac, _arcball_rotate(ac, axis, ac.angle_current))
+            _emit!(ac, :change)
             ac.animation_id = _arcball_request_frame!(ac, :rotate; axis=axis, w=w0)
         else
             ac.animation_id = -1
             ac.time_start = -1.0
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
     else
         ac.animation_id = -1
         ac.time_start = -1.0
-        ac.state !== :rotate && (ac.gizmos_active = false)
+        ac.state !== :rotate && (ac.gizmos_active = false; _emit!(ac, :change))
     end
     return ac
 end
@@ -5663,15 +6174,20 @@ function _arcball_pointer_up!(ac::ArcballControls, event::_ArcballPointer, touch
             ac.input = :none
             _arcball_single_pan_end!(ac, event.time)
         elseif ac.input === :two_finger
-            _arcball_update_tb_state!(ac, :idle, false)   # onDoublePanEnd
-            _arcball_update_tb_state!(ac, :idle, false)   # onPinchEnd
-            _arcball_update_tb_state!(ac, :idle, false)   # onRotateEnd
+            # onDoublePanEnd, onPinchEnd and onRotateEnd each end with 'end'.
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :end)
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :end)
+            _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :end)
             ac.input = :one_finger_switched
         elseif ac.input === :mult_finger && isempty(ac.touch_current)
             ac.listening = false
             ac.input = :none
             _arcball_update_tb_state!(ac, :idle, false)   # onTriplePanEnd
+            _emit!(ac, :end)
         end
     elseif !touch && ac.input === :cursor
         ac.listening = false
@@ -5767,6 +6283,9 @@ end
 
 function _arcball_wheel!(ac::ArcballControls, operation::Symbol, dy::Float64,
                          dx::Float64, px::Float64, py::Float64)
+    # ArcballControls.js onWheel: 'start', the zoom or FOV step, 'change' and
+    # 'end'.
+    _emit!(ac, :start)
     sf = ac.scale_factor
     notch_size(s) = s > 0 ? 1 / (sf^s) : s < 0 ? sf^(-s) : 1.0
     if operation === :zoom
@@ -5803,6 +6322,8 @@ function _arcball_wheel!(ac::ArcballControls, operation::Symbol, dy::Float64,
         _arcball_draw_grid!(ac)
     end
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
+    _emit!(ac, :end)
     return ac
 end
 
@@ -5943,6 +6464,7 @@ function _arcball_reset!(ac::ArcballControls, zoom::Float64)
     _arcball_make_gizmos!(ac, ac.gizmo_position, ac.tb_radius)
     _arcball_look_at!(ac, ac.gizmo_position)
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
     return ac
 end
 
@@ -6014,6 +6536,7 @@ function _arcball_paste_state!(ac::ArcballControls, st::ArcballState, target::Ve
     ac.gizmo_matrix_state0 = gizmo_state0
     _arcball_look_at!(ac, ac.gizmo_position)
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
     return ac
 end
 
@@ -6037,6 +6560,7 @@ function arcball_set_tb_radius!(ac::ArcballControls, value)
     end
     ac.tb_radius = _arcball_tb_radius(ac)
     ac.gizmo_radius = ac.tb_radius
+    _emit!(ac, :change)
     return ac
 end
 
@@ -6047,6 +6571,7 @@ three.js `setGizmosVisible`: set `gizmos_visible`.
 """
 function arcball_set_gizmos_visible!(ac::ArcballControls, visible::Bool)
     ac.gizmos_visible = visible
+    _emit!(ac, :change)
     return ac
 end
 
@@ -6082,6 +6607,7 @@ function arcball_resize!(ac::ArcballControls)
     scale = (s.x + s.y + s.z) / 3
     ac.tb_radius = _arcball_tb_radius(ac)
     ac.gizmo_radius = ac.tb_radius / scale
+    _emit!(ac, :change)
     return ac
 end
 
