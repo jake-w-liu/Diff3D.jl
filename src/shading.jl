@@ -2593,6 +2593,25 @@ end
            bounded_distance_squared
 end
 
+# Intensity carried by one Gauss sample of a RectAreaLight: intensity times the
+# sample's solid-angle estimate A_i cos_e / d^2, where the sub-patch area is
+# A_i = hx * hy * w_x * w_y and d is floored at 1e-5 (d^2 at 1e-10) as in
+# _rect_area_sample_direction. The estimate is formed as (hx/d) * (hy/d) so a
+# finite width or height cannot overflow hx * hy or d^2 into Inf/Inf = NaN, and
+# it is capped at 2pi, the solid angle of a hemisphere, which bounds the true
+# solid angle of any sub-patch; above that the midpoint estimate only grows
+# without limit as the patch outgrows its distance. Below the cap the original
+# product is used, so ordinary lights keep their exact values.
+@inline function _rect_area_sample_intensity(intensity, hx, hy, wx, wy, emit,
+                                             area_scale, dist2,
+                                             position::Vec3, sample_pos::Vec3)
+    distance = max(norm(sample_pos - position), 1e-5)
+    solid_angle = (hx / distance) * (hy / distance) * wx * wy * emit
+    solid_angle > 2pi && return intensity * 2pi
+    li = intensity * area_scale * wx * wy * emit / dist2
+    return isfinite(li) ? li : intensity * solid_angle
+end
+
 function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
                              light::RectAreaLight)
     f, u, v, light_position = _rect_area_frame(light)
@@ -2609,7 +2628,9 @@ function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
             _rect_area_sample_direction(position, sample_pos)
         emit = max(dot(-ldir, f), 0.0)
         emit <= 0.0 && continue
-        li = light.intensity * area_scale * weights[ix] * weights[iy] * emit / dist2
+        li = _rect_area_sample_intensity(light.intensity, hx, hy,
+                                         weights[ix], weights[iy], emit,
+                                         area_scale, dist2, position, sample_pos)
         result = result + _direct_response(m, normal, view_dir, light.color, li, ldir)
     end
     return result

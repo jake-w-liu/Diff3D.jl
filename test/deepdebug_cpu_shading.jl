@@ -283,3 +283,57 @@ end
         @test_throws ArgumentError save_gltf(path, gltf_scene(standard(flip)))
     end
 end
+
+# Non-finite values in a render! of a lit sphere under one RectAreaLight.
+function rect_light_nonfinite(width; height=10.0, shading=:smooth)
+    camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.5, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    scene = Scene(background=Color3(0.1, 0.1, 0.1))
+    add!(scene, Mesh(SphereGeometry(radius=1.0, width_segments=16, height_segments=10),
+                     MeshStandardMaterial(roughness=0.5)))
+    light = RectAreaLight(width=width, height=height)
+    light.position = Vec3(1.0, 2.0, 3.0)
+    add!(scene, light)
+    rt = RenderTarget(24, 24)
+    render!(rt, scene, camera; shading=shading)
+    return count(!isfinite, rt.color)
+end
+
+@testset "RectAreaLight with a huge finite size stays finite" begin
+    # three.js r186 shades RectAreaLight with LTC (lights_physical_pars_fragment
+    # LTC_Evaluate), whose irradiance is bounded by the light's radiance; the CPU
+    # quadrature formed hx * hy and d^2 directly and overflowed to Inf/Inf = NaN.
+    for width in (1e100, 1e154, 1e155, 1e200, 1e308, floatmax(Float64)),
+        shading in (:flat, :smooth)
+        @test rect_light_nonfinite(width; height=width, shading=shading) == 0
+        @test rect_light_nonfinite(width; shading=shading) == 0
+    end
+    # Past the point where every sample is either capped or seen at a distance
+    # proportional to the size, the response no longer depends on the size.
+    function rect_response(width)
+        light = RectAreaLight(width=width, height=width)
+        light.position = Vec3(0.0, 0.0, 2.0)
+        light.target = Vec3(0.0, 0.0, 0.0)
+        return Diff3D._rect_area_response(MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8)),
+                                          Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0),
+                                          Vec3(0.0, 0.0, 0.0), light)
+    end
+    huge = rect_response(1e200)
+    @test all(isfinite, (huge.r, huge.g, huge.b)) && huge.r > 0.0
+    @test rect_response(1e300).r ≈ huge.r rtol = 1e-12
+    @test rect_response(floatmax(Float64)).r ≈ huge.r rtol = 1e-12
+    # Each Gauss sample is a sub-patch of area hx*hy*w_x*w_y whose solid-angle
+    # estimate A cos / d^2 is capped at the hemisphere's 2pi; below the cap the
+    # sample keeps the plain product exactly.
+    p = Vec3(0.0, 0.0, 0.0)
+    q = Vec3(0.0, 0.0, 4.0)
+    w = 0.5555555555555556
+    @test Diff3D._rect_area_sample_intensity(2.0, 1.5, 0.5, w, w, 0.9, 0.75, 16.0, p, q) ===
+          2.0 * 0.75 * w * w * 0.9 / 16.0
+    @test Diff3D._rect_area_sample_intensity(2.0, 1e200, 1e200, w, w, 0.9, Inf, Inf, p, q) ===
+          2.0 * 2pi
+    far = Vec3(0.0, 0.0, 1e200)
+    @test Diff3D._rect_area_sample_intensity(2.0, 1e200, 1e200, w, w, 0.9, Inf, Inf, p, far) ≈
+          2.0 * w * w * 0.9 rtol = 1e-12
+end
