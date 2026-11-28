@@ -94,8 +94,11 @@ include("zstd.jl")
 include("loaders_extra.jl")
 include("loaders_formats.jl")
 
-# ========================== API documentation ==========================
+# ========================== Utilities and modifiers ==========================
+include("utils_extra.jl")
 include("modifiers.jl")
+
+# ========================== API documentation ==========================
 include("docs.jl")
 
 # ========================== Exports ==========================
@@ -489,6 +492,22 @@ export
     marching_cubes_add_plane_y!, marching_cubes_add_plane_z!,
     marching_cubes_set_cell!, marching_cubes_get_cell, marching_cubes_blur!,
     marching_cubes_reset!, marching_cubes_geometry, marching_cubes, LoftGeometry,
-    SelectionBox, selection_box_select, CCDIKSolver, ccd_ik_update!, CCDIKHelper
+    SelectionBox, selection_box_select, CCDIKSolver, ccd_ik_update!, CCDIKHelper,
+
+    # Utility addons
+    Lut, lut_set_min!, lut_set_max!, lut_set_colormap!, lut_add_colormap!,
+    lut_get_color, lut_image, SimplexNoise, simplex_noise, MeshSurfaceSampler,
+    sampler_set_weight_attribute!, sampler_build!, sampler_sample, merge_attributes,
+    interleave_attributes, deinterleave_attribute, deinterleave_geometry!,
+    hilbert2d, hilbert3d, gosper, frame_corners!, traverse_generator,
+    traverse_visible_generator, traverse_ancestors_generator,
+    create_meshes_from_instanced_mesh, create_meshes_from_multi_material_mesh,
+    create_multi_material_object, reduce_vertices, sort_instanced_mesh!, retarget!,
+    retarget_clip, clone_skinned, GrannyKnot, HeartCurve, VivianiCurve, KnotCurve,
+    HelixCurve, TrefoilKnot, TorusKnotCurve, CinquefoilKnot, TrefoilPolynomialKnot,
+    FigureEightPolynomialKnot, DecoratedTorusKnot4a, DecoratedTorusKnot4b,
+    DecoratedTorusKnot5a, DecoratedTorusKnot5c, PackedNormals, PackedPositions,
+    PackedUvs, compress_normals, decode_normals, compress_positions,
+    decode_positions, compress_uvs, decode_uvs, color_from_kelvin
 
 end # module Diff3D
