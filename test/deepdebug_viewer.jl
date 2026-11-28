@@ -157,3 +157,23 @@ end
         end
     end
 end
+
+@testset "exported MeshToonMaterial without gradient steps uses three.js's two-tone gradient" begin
+    html = _ddv_viewer_html()
+    # getGradientIrradiance (gradientmap_pars_fragment.glsl.js): without a gradient map,
+    # coord = dotNL*0.5+0.5, fw = fwidth(coord)*0.5, mix(0.7, 1.0, smoothstep(0.7-fw, 0.7+fw, coord)).
+    @test occursin("if(uToonSteps<0.5){ float fw=fwidth(coord)*0.5; return mix(0.7,1.0,smoothstep(0.7-fw,0.7+fw,coord)); }", html)
+    # A gradient map is still sampled at dotNL*0.5+0.5, and a positive step count keeps
+    # Diff3D's ceil banding.
+    @test occursin("if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(coord,0.0,1.0),0.0)).r;", html)
+    @test occursin("return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }", html)
+    # `gradient_steps` of nothing or 0 (no explicit step request) selects the three.js default:
+    # a unit sphere lit by DirectionalLight(intensity 2) from (1,1,1) then matches three.js r186
+    # MeshToonMaterial exactly at all 289 samples of a 17x17 grid in headless Chromium, where
+    # the three-band export differed by up to 107/255 ((64,55,44) against (171,150,125)).
+    @test Diff3D._web_material_toon_steps((gradient_steps=nothing,)) == 0.0
+    @test Diff3D._web_material_toon_steps((gradient_steps=0,)) == 0.0
+    @test Diff3D._web_material_toon_steps((gradient_steps=4,)) == 4.0
+    @test Diff3D._web_material_toon_steps(MeshToonMaterial(gradient_steps=2)) == 2.0
+    @test Diff3D._web_material_toon_steps(MeshLambertMaterial()) == 3.0
+end

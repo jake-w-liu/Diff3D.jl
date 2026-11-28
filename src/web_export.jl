@@ -1235,8 +1235,16 @@ function _web_material_depth_packing_id(mat)
     p == "rg" && return 3
     return 0
 end
-_web_material_toon_steps(mat) =
-    hasproperty(mat, :gradient_steps) ? max(Float64(getproperty(mat, :gradient_steps)), 1.0) : 3.0
+# The viewer's toon banding without a gradient map: a positive step count is Diff3D's
+# ceil(dotNL * steps) / steps quantisation, 0 three.js's default two-tone gradient
+# (getGradientIrradiance, gradientmap_pars_fragment.glsl.js), which a `gradient_steps` of
+# `nothing` or 0 (no explicit step request) selects.
+function _web_material_toon_steps(mat)
+    hasproperty(mat, :gradient_steps) || return 3.0
+    steps = getproperty(mat, :gradient_steps)
+    (steps === nothing || iszero(steps)) && return 0.0
+    return max(Float64(steps), 1.0)
+end
 _web_material_sprite_rotation(mat) =
     hasproperty(mat, :rotation) ?
     _validated_material_sprite_rotation(getproperty(mat, :rotation)) : 0.0
@@ -4733,7 +4741,9 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   float viewZToPerspectiveDepth(float viewZ){ return clamp(((uDepthNear+viewZ)*uDepthFar)/((uDepthFar-uDepthNear)*viewZ),0.0,1.0); }
   float viewZToOrthographicDepth(float viewZ){ return clamp((-viewZ-uDepthNear)/(uDepthFar-uDepthNear),0.0,1.0); }
   vec4 depthColor(float viewZ){ float d=uDepthOrthographic==1?viewZToOrthographicDepth(viewZ):viewZToPerspectiveDepth(viewZ); if(uDepthPacking==1) return packDepthToRGBA(d); if(uDepthPacking==2) return vec4(packDepthToRGB(d),1.0); if(uDepthPacking==3) return vec4(packDepthToRG(d),0.0,1.0); return vec4(vec3(1.0-d),uOpacity); }
-  float toonBand(float d){ if(uMaterialMode!=3) return max(d,0.0); if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(d*.5+.5,0.0,1.0),0.0)).r; return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }
+  // getGradientIrradiance (gradientmap_pars_fragment.glsl.js): the gradient map at dotNL*0.5+0.5,
+  // or without one the fwidth-smoothed 0.7/1.0 step at 0.7; uToonSteps>0 is Diff3D's ceil banding.
+  float toonBand(float d){ if(uMaterialMode!=3) return max(d,0.0); float coord=d*.5+.5; if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(coord,0.0,1.0),0.0)).r; if(uToonSteps<0.5){ float fw=fwidth(coord)*0.5; return mix(0.7,1.0,smoothstep(0.7-fw,0.7+fw,coord)); } return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }
   // MeshNormalMaterial (meshnormal.glsl.js) writes the view-space normal packed as n*0.5+0.5
   // with the material opacity, and has no fog_fragment or colorspace_fragment. The shading
   // normal n is the world normal after the flat-shading, normal-map and back-face steps; the
