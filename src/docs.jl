@@ -165,7 +165,6 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :MeshStandardMaterial => "Metallic-roughness PBR-style material.",
     :MeshPhysicalMaterial => "Extended physical material with clearcoat, sheen, transmission, anisotropy, and related terms.",
     :MeshNormalMaterial => "Debug material visualizing interpolated normals as color.",
-    :MeshToonMaterial => "Banded toon/diffuse material with optional albedo, alpha, normal, AO, light, emissive, and gradient-map sampling.",
     :MeshMatcapMaterial => "Matcap-style view-facing material approximation with optional albedo, alpha, normal, matcap, and wireframe fields.",
     :MeshDepthMaterial => "Depth-visualization material with basic/RGBA/RGB/RG packing modes plus map alpha, alpha-map, and wireframe fields.",
     :SpriteMaterial => "Material for billboard sprites.",
