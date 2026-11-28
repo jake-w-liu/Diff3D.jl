@@ -550,3 +550,338 @@ _tds_allocations(bytes) = @allocations Diff3D.parse_3ds(bytes)
     @test _tds_allocations(large) - _tds_allocations(small) <= 2
     @test Diff3D.parse_3ds(large).group.children[2].geometry.n_faces == 3998
 end
+
+# ---------------------------------------------------------------- MD2 ----
+
+_lei32(x) = collect(reinterpret(UInt8, [htol(Int32(x))]))
+_be32(x) = collect(reinterpret(UInt8, [hton(UInt32(x))]))
+_bef32(x...) = reduce(vcat, [collect(reinterpret(UInt8, [hton(reinterpret(UInt32, Float32(v)))]))
+                             for v in x]; init=UInt8[])
+
+# MD2 bytes from (s, t) pairs, (v1, v2, v3, t1, t2, t3) triangles and frames
+# (name, scale, translate, [(x, y, z, normal index), ...]); `header` edits
+# header fields by position after they are computed.
+function _md2_bytes(; skin=(64, 32), st, tris, frames, header=Dict{Int,Int}())
+    nv = length(frames[1][4])
+    framesize = 40 + 4nv
+    st_bytes = reduce(vcat, [[_lei16(s); _lei16(t)] for (s, t) in st]; init=UInt8[])
+    tri_bytes = reduce(vcat, [reduce(vcat, _le16.(t)) for t in tris]; init=UInt8[])
+    frame_bytes = UInt8[]
+    for (name, scale, translate, verts) in frames
+        append!(frame_bytes, _lef32(scale...), _lef32(translate...))
+        nb = zeros(UInt8, 16)
+        nb[1:ncodeunits(name)] .= codeunits(name)
+        append!(frame_bytes, nb)
+        for v in verts
+            append!(frame_bytes, UInt8.(v))
+        end
+    end
+    off_st = 68
+    off_tris = off_st + length(st_bytes)
+    off_frames = off_tris + length(tri_bytes)
+    off_end = off_frames + length(frame_bytes)
+    fields = [844121161, 8, skin[1], skin[2], framesize, 0, nv, length(st), length(tris), 0,
+              length(frames), 68, off_st, off_tris, off_frames, off_end, off_end]
+    for (k, v) in header
+        fields[k] = v
+    end
+    return UInt8[reduce(vcat, _lei32.(fields)); st_bytes; tri_bytes; frame_bytes]
+end
+
+const _MD2_FRAME_NAMES = ["stand01", "stand02", "stand03", "stand04", "jump1", "jump2", "jump3", "pose"]
+
+function _md2_fixture(; header=Dict{Int,Int}())
+    st = [(0, 0), (64, 0), (64, 32), (16, 8), (-8, 40)]
+    tris = [(0, 1, 2, 0, 1, 2), (0, 2, 3, 0, 2, 3), (1, 3, 2, 4, 3, 2)]
+    base = [(0, 0, 0, 5), (255, 0, 10, 50), (128, 255, 7, 100), (3, 100, 200, 161)]
+    frames = Any[]
+    for (k, name) in enumerate(_MD2_FRAME_NAMES)
+        verts = [(mod(x + 9k, 256), mod(y + 3k, 256), mod(z + k, 256), mod(n + k, 162))
+                 for (x, y, z, n) in base]
+        push!(frames, (name, (0.5, 0.25 * k, 1.5), (-1.0, 2.0, 0.125 * k), verts))
+    end
+    return _md2_bytes(; st=st, tris=tris, frames=frames, header=header)
+end
+
+# three.js MD2Loader.parse(_md2_fixture()) and the influences an
+# AnimationMixer gives the mesh for each clip after update(0), (0.05), (0.1)
+# and (0.13).
+const _MD2_POSITION = [
+    3.5, 1.625, 2.75, 3, 16.625, 2.75, 67.5, 12.125, 2.5, 3.5, 1.625, 2.75, 67.5, 12.125,
+    2.5, 5, 301.625, 27.75, 3, 16.625, 2.75, 5, 301.625, 27.75, 67.5, 12.125, 2.5]
+const _MD2_NORMAL = [
+    0, 0.5257310271263123, 0.8506510257720947, 0.9554229974746704, 0, 0.2952420115470886,
+    0.6881909966468811, -0.4253250062465668, -0.587785005569458, 0, 0.5257310271263123,
+    0.8506510257720947, 0.6881909966468811, -0.4253250062465668, -0.587785005569458,
+    -0.5257310271263123, 0.8506510257720947, 0, 0.9554229974746704, 0, 0.2952420115470886,
+    -0.5257310271263123, 0.8506510257720947, 0, 0.6881909966468811, -0.4253250062465668,
+    -0.587785005569458]
+const _MD2_UV = [
+    0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0.25, 0.75, -0.125, -0.25, 0.25, 0.75, 1, 0]
+const _MD2_MORPH_POSITION = [ [
+    3.5, 1.625, 2.75, 3, 16.625, 2.75, 67.5, 12.125, 2.5, 3.5, 1.625, 2.75, 67.5, 12.125,
+    2.5, 5, 301.625, 27.75, 3, 16.625, 2.75, 5, 301.625, 27.75, 67.5, 12.125, 2.5],
+[
+    8, 3.25, 5, 7.5, 18.25, 5, 72, 13.75, 4.5, 8, 3.25, 5, 72, 13.75, 4.5, 9.5, 303.25, 55,
+    7.5, 18.25, 5, 9.5, 303.25, 55, 72, 13.75, 4.5],
+[
+    12.5, 4.875, 8.75, 12, 19.875, 8.75, 76.5, 15.375, 8, 12.5, 4.875, 8.75, 76.5, 15.375,
+    8, 14, 304.875, 83.75, 12, 19.875, 8.75, 14, 304.875, 83.75, 76.5, 15.375, 8],
+[
+    17, 6.5, 14, 16.5, 21.5, 14, 81, 17, 13, 17, 6.5, 14, 81, 17, 13, 18.5, 306.5, 114,
+    16.5, 21.5, 14, 18.5, 306.5, 114, 81, 17, 13],
+[
+    21.5, 8.125, 20.75, 21, 23.125, 20.75, 85.5, 18.625, 19.5, 21.5, 8.125, 20.75, 85.5,
+    18.625, 19.5, 23, 308.125, 145.75, 21, 23.125, 20.75, 23, 308.125, 145.75, 85.5,
+    18.625, 19.5],
+[
+    26, 9.75, 29, 25.5, 24.75, 29, 90, 20.25, 27.5, 26, 9.75, 29, 90, 20.25, 27.5, 27.5,
+    309.75, 179, 25.5, 24.75, 29, 27.5, 309.75, 179, 90, 20.25, 27.5],
+[
+    30.5, 11.375, 38.75, 30, 26.375, 38.75, 94.5, 21.875, 37, 30.5, 11.375, 38.75, 94.5,
+    21.875, 37, 32, 311.375, 213.75, 30, 26.375, 38.75, 32, 311.375, 213.75, 94.5, 21.875,
+    37],
+[
+    35, 13, 50, 34.5, 28, 50, 99, 23.5, 48, 35, 13, 50, 99, 23.5, 48, 36.5, 313, 250, 34.5,
+    28, 50, 36.5, 313, 250, 99, 23.5, 48] ]
+const _MD2_MORPH_NORMAL = [ [
+    0, 0.5257310271263123, 0.8506510257720947, 0.9554229974746704, 0, 0.2952420115470886,
+    0.6881909966468811, -0.4253250062465668, -0.587785005569458, 0, 0.5257310271263123,
+    0.8506510257720947, 0.6881909966468811, -0.4253250062465668, -0.587785005569458,
+    -0.5257310271263123, 0.8506510257720947, 0, 0.9554229974746704, 0, 0.2952420115470886,
+    -0.5257310271263123, 0.8506510257720947, 0, 0.6881909966468811, -0.4253250062465668,
+    -0.587785005569458],
+[
+    -0.1476210057735443, 0.6817179918289185, 0.7165669798851013, 1, 0, 0,
+    0.587785005569458, -0.6881909966468811, -0.4253250062465668, -0.1476210057735443,
+    0.6817179918289185, 0.7165669798851013, 0.587785005569458, -0.6881909966468811,
+    -0.4253250062465668, -0.44286298751831055, 0.864188015460968, 0.2388560026884079, 1, 0,
+    0, -0.44286298751831055, 0.864188015460968, 0.2388560026884079, 0.587785005569458,
+    -0.6881909966468811, -0.4253250062465668],
+[
+    0.1476210057735443, 0.6817179918289185, 0.7165669798851013, 0.9510560035705566,
+    0.26286599040031433, 0.16245999932289124, 0, -0.2952420115470886, -0.9554229974746704,
+    0.1476210057735443, 0.6817179918289185, 0.7165669798851013, 0, -0.2952420115470886,
+    -0.9554229974746704, -0.2952420115470886, 0.9554229974746704, 0, 0.9510560035705566,
+    0.26286599040031433, 0.16245999932289124, -0.2952420115470886, 0.9554229974746704, 0,
+    0, -0.2952420115470886, -0.9554229974746704],
+[
+    0, 0.8506510257720947, 0.5257310271263123, 0.8506510257720947, 0, -0.5257310271263123,
+    0, 0, -1, 0, 0.8506510257720947, 0.5257310271263123, 0, 0, -1, -0.30901700258255005,
+    0.80901700258255, 0.5, 0.8506510257720947, 0, -0.5257310271263123,
+    -0.30901700258255005, 0.80901700258255, 0.5, 0, 0, -1],
+[
+    0.30901700258255005, 0.80901700258255, 0.5, 0.9554229974746704, 0, -0.2952420115470886,
+    0.26286599040031433, -0.16245999932289124, -0.9510560035705566, 0.30901700258255005,
+    0.80901700258255, 0.5, 0.26286599040031433, -0.16245999932289124, -0.9510560035705566,
+    -0.16245999932289124, 0.9510560035705566, 0.26286599040031433, 0.9554229974746704, 0,
+    -0.2952420115470886, -0.16245999932289124, 0.9510560035705566, 0.26286599040031433,
+    0.26286599040031433, -0.16245999932289124, -0.9510560035705566],
+[
+    0.5257310271263123, 0.8506510257720947, 0, 0.864188015460968, 0.2388560026884079,
+    -0.44286298751831055, 0, 0.5257310271263123, -0.8506510257720947, 0.5257310271263123,
+    0.8506510257720947, 0, 0, 0.5257310271263123, -0.8506510257720947, 0, 1, 0,
+    0.864188015460968, 0.2388560026884079, -0.44286298751831055, 0, 1, 0, 0,
+    0.5257310271263123, -0.8506510257720947],
+[
+    0.2952420115470886, 0.9554229974746704, 0, 0.9510560035705566, 0.26286599040031433,
+    -0.16245999932289124, 0, 0.2952420115470886, -0.9554229974746704, 0.2952420115470886,
+    0.9554229974746704, 0, 0, 0.2952420115470886, -0.9554229974746704, 0,
+    0.5257310271263123, 0.8506510257720947, 0.9510560035705566, 0.26286599040031433,
+    -0.16245999932289124, 0, 0.5257310271263123, 0.8506510257720947, 0, 0.2952420115470886,
+    -0.9554229974746704],
+[
+    0.44286298751831055, 0.864188015460968, 0.2388560026884079, 0.80901700258255, 0.5,
+    -0.30901700258255005, 0.2388560026884079, 0.44286298751831055, -0.864188015460968,
+    0.44286298751831055, 0.864188015460968, 0.2388560026884079, 0.2388560026884079,
+    0.44286298751831055, -0.864188015460968, -0.1476210057735443, 0.6817179918289185,
+    0.7165669798851013, 0.80901700258255, 0.5, -0.30901700258255005, -0.1476210057735443,
+    0.6817179918289185, 0.7165669798851013, 0.2388560026884079, 0.44286298751831055,
+    -0.864188015460968] ]
+const _MD2_SAMPLES = [[[1, 0, 0, 0, 0, 0, 0, 0], [0.5000000074505805, 0.4999999925494195, 0, 0, 0, 0, 0, 0], [0, 0.5000000223517412, 0.49999997764825876, 0, 0, 0, 0, 0], [0, 0, 0.20000010132788681, 0.7999998986721132, 0, 0, 0, 0]], [[0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0.5000000074505805, 0.4999999925494195, 0, 0], [0, 0, 0, 0, 0, 0.5000000223517412, 0.49999997764825876, 0], [0, 0, 0, 0, 0.7999998986721132, 0, 0.20000010132788681, 0]]]
+
+function _md2_check(r)
+    geo = r.geometry
+    @test geo.n_vertices == 9 && geo.n_faces == 3 && geo.indices == 1:9
+    @test _mf_f32(geo.positions) == _mf_f32(_MD2_POSITION)
+    @test _mf_f32(geo.normals) == _mf_f32(_MD2_NORMAL)
+    @test _mf_f32(geo.uvs) == _mf_f32(_MD2_UV)
+    mesh = r.mesh
+    @test mesh.geometry === geo && mesh.material isa MeshBasicMaterial
+    @test mesh.morph_target_names == _MD2_FRAME_NAMES        # three.js attribute names
+    @test mesh.morph_target_influences == zeros(8)
+    # Relative targets: base + delta is three.js's absolute target.
+    for k in 1:8
+        dp = get_attribute(geo, Symbol("morphPosition", k - 1)).data
+        dn = get_attribute(geo, Symbol("morphNormal", k - 1)).data
+        @test isapprox(geo.positions .+ dp, _MD2_MORPH_POSITION[k]; rtol=1e-7)
+        @test isapprox(geo.normals .+ dn, _MD2_MORPH_NORMAL[k]; atol=1e-7)
+    end
+    # Clips "stand" (4 frames) and "jump" (3); "pose" has no frame number.
+    @test [c.name for c in r.animations] == ["stand", "jump"]
+    @test Float32.([c.duration for c in r.animations]) == Float32[0.4, 0.3]   # three.js
+    stand = r.animations[1]
+    @test [t.morph_name for t in stand.tracks] == ["stand01", "stand02", "stand03", "stand04"]
+    @test all(t -> t.target === mesh, stand.tracks)
+    # three.js stand01 times [0, 0.1, 0.3, 0.4] values [1, 0, 0, 1]; stand03
+    # [0.1, 0.2, 0.3] / [0, 1, 0]
+    @test Float32.(stand.tracks[1].times) == Float32[0, 0.1, 0.3, 0.4]
+    @test stand.tracks[1].values == [1, 0, 0, 1]
+    @test Float32.(stand.tracks[3].times) == Float32[0.1, 0.2, 0.3]
+    @test stand.tracks[3].values == [0, 1, 0]
+    for (c, expected) in zip(r.animations, _MD2_SAMPLES)
+        mesh.morph_target_influences .= 0
+        mixer = AnimationMixer(c)
+        for (dt, w) in zip((0.0, 0.05, 0.1, 0.13), expected)
+            mixer_update!(mixer, dt)
+            @test isapprox(mesh.morph_target_influences, w; atol=1e-6)
+        end
+    end
+end
+
+@testset "MD2 geometry, morph targets and clips match three.js MD2Loader" begin
+    _md2_check(Diff3D.parse_md2(_md2_fixture()))
+    mktempdir() do dir
+        path = joinpath(dir, "m.md2")
+        write(path, _md2_fixture())
+        r = Diff3D.load_md2(path; material=MeshLambertMaterial())
+        @test r.mesh.material isa MeshLambertMaterial
+        _md2_check(Diff3D.MD2Loader(path))
+    end
+    # Morphing reaches each frame: influence 1 on target k poses frame k.
+    r = Diff3D.parse_md2(_md2_fixture())
+    w = zeros(8); w[6] = 1.0
+    @test isapprox(_mf_flat(apply_morph_targets(r.geometry, w)), _MD2_MORPH_POSITION[6]; rtol=1e-7)
+end
+
+@testset "MD2 malformed input raises ArgumentError" begin
+    parse = Diff3D.parse_md2
+    good = _md2_fixture()
+    nv, off_st, off_tris, off_frames = 4, 68, 88, 124
+    @test reinterpret(Int32, good[53:56])[1] == off_tris
+    patch(bytes, i, v) = (b = copy(bytes); b[i] = v; b)
+    bad = [
+        UInt8[], good[1:67], good[1:end - 1],                    # truncated
+        [good; 0x00],                                            # offset_end != size
+        _md2_fixture(; header=Dict(1 => 0x12345678)),            # ident
+        _md2_fixture(; header=Dict(2 => 7)),                     # version
+        _md2_fixture(; header=Dict(5 => 41)),                    # frame size
+        _md2_fixture(; header=Dict(7 => -1)),                    # negative vertex count
+        _md2_fixture(; header=Dict(9 => typemax(Int32))),        # triangles beyond the file
+        _md2_fixture(; header=Dict(8 => 1_000_000)),             # uvs beyond the file
+        _md2_fixture(; header=Dict(11 => 0)),                    # no frames
+        _md2_fixture(; header=Dict(11 => 1000)),                 # frames beyond the file
+        _md2_fixture(; header=Dict(14 => -100)),                 # negative offset
+        _md2_fixture(; header=Dict(15 => 2^30)),                 # frames offset beyond file
+        _md2_fixture(; header=Dict(3 => 0)),                     # zero skin width
+        _md2_fixture(; header=Dict(4 => -32)),                   # negative skin height
+        patch(good, off_tris + 1, 0x04),                         # vertex index 4 of 4
+        patch(good, off_tris + 7, 0x05),                         # uv index 5 of 5
+        patch(good, off_frames + 44, 0xa2),                      # normal index 162
+        [good[1:off_frames]; _lef32(NaN); good[off_frames + 5:end]],   # scale NaN
+        [good[1:off_frames + 12]; _lef32(Inf); good[off_frames + 17:end]],
+    ]
+    for bytes in bad
+        @test_throws ArgumentError parse(bytes)
+    end
+    # Frames x triangles may not outgrow the file: 20 000 one-vertex frames
+    # over 10 000 triangles are 1 MB of file and 29 GB of morph targets.
+    many = _md2_bytes(; st=[(0, 0)], tris=fill((0, 0, 0, 0, 0, 0), 10_000),
+                      frames=[("f$k", (1, 1, 1), (0, 0, 0), [(1, 2, 3, 0)]) for k in 1:20_000])
+    @test_throws ArgumentError parse(many)
+    @test all(k -> _mf_returns_or_argerror(() -> parse(good[1:k])), 0:length(good))
+    @test _mf_fuzz(parse, good)
+end
+
+# `nf` frames of `nv` vertices on a strip of nv - 2 triangles.
+function _md2_large(nf, nv)
+    tris = [(i, i + 1, i + 2, 0, 0, 0) for i in 0:(nv - 3)]
+    frames = [("run$k", (0.5, 0.5, 0.5), (0, 0, 0),
+               [(i % 256, (i ÷ 256) % 256, k % 256, i % 162) for i in 0:(nv - 1)]) for k in 1:nf]
+    return _md2_bytes(; st=[(0, 0)], tris=tris, frames=frames)
+end
+
+_md2_allocations(bytes) = @allocations Diff3D.parse_md2(bytes)
+
+@testset "MD2 parsing allocates per frame, not per vertex" begin
+    small, large = _md2_large(4, 2000), _md2_large(4, 4000)
+    _md2_allocations(small); _md2_allocations(large)
+    @test _md2_allocations(large) - _md2_allocations(small) <= 2
+    @test Diff3D.parse_md2(large).geometry.n_faces == 3998
+end
+
+# ---------------------------------------------------------------- MDD ----
+
+function _mdd_fixture(; frames=4, points=3, times=[0.0, 0.04, 0.1, 0.25, 0.5, 0.75][1:frames])
+    out = UInt8[_be32(frames); _be32(points); _bef32(times...)]
+    for f in 1:frames, p in 1:points
+        append!(out, _bef32(p + 0.5f, -p * f / 3, 0.125 * (f + p)))
+    end
+    return out
+end
+
+# three.js MDDLoader.parse(_mdd_fixture()): morph_0..morph_3 and the clip.
+const _MDD_TARGETS = [
+    [1.5, -0.3333333432674408, 0.25, 2.5, -0.6666666865348816, 0.375, 3.5, -1, 0.5],
+    [2, -0.6666666865348816, 0.375, 3, -1.3333333730697632, 0.5, 4, -2, 0.625],
+    [2.5, -1, 0.5, 3.5, -2, 0.625, 4.5, -3, 0.75],
+    [3, -1.3333333730697632, 0.625, 4, -2.6666667461395264, 0.75, 5, -4, 0.875]]
+const _MDD_TIMES = [0, 0.03999999910593033, 0.10000000149011612, 0.25]
+
+@testset "MDD morph targets and clip match three.js MDDLoader" begin
+    r = Diff3D.parse_mdd(_mdd_fixture())
+    @test r.morph_targets == _MDD_TARGETS          # Float32 data read exactly
+    @test r.times == _MDD_TIMES
+    mesh = Mesh(BufferGeometry(zeros(9), Float64[], Float64[], [1, 2, 3], 3, 1),
+                MeshBasicMaterial())
+    s = Diff3D.parse_mdd(_mdd_fixture(), mesh)
+    @test s.morph_targets == _MDD_TARGETS
+    clip = s.clip
+    # three.js clip "default", duration times[end], one '.morphTargetInfluences'
+    # track with identity-matrix values
+    @test clip.name == "default" && clip.duration == 0.25
+    track = only(clip.tracks)
+    @test track isa MorphWeightsKeyframeTrack && track.target === mesh
+    @test track.times == _MDD_TIMES
+    @test track.values == [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    @test mesh.morph_target_names == ["morph_0", "morph_1", "morph_2", "morph_3"]
+    @test mesh.morph_target_influences == zeros(4)
+    mixer = AnimationMixer(clip)
+    mixer_update!(mixer, 0.07)
+    @test mesh.morph_target_influences ≈ [0, 0.5, 0.5, 0] atol = 1e-6
+    @test isapprox(_mf_flat(apply_morph_targets(mesh)), (_MDD_TARGETS[2] .+ _MDD_TARGETS[3]) ./ 2; atol=1e-6)
+    mktempdir() do dir
+        path = joinpath(dir, "a.mdd")
+        write(path, _mdd_fixture())
+        @test Diff3D.load_mdd(path).times == _MDD_TIMES
+        @test Diff3D.MDDLoader(path).morph_targets == _MDD_TARGETS
+        m2 = Mesh(BufferGeometry(ones(9), Float64[], Float64[], [1, 2, 3], 3, 1), MeshBasicMaterial())
+        @test Diff3D.MDDLoader(path, m2).clip.duration == 0.25
+        @test isapprox(_mf_flat(apply_morph_targets(m2.geometry, [0, 0, 0, 1.0])), _MDD_TARGETS[4]; atol=1e-12)
+    end
+end
+
+@testset "MDD malformed input raises ArgumentError" begin
+    good = _mdd_fixture()
+    mesh() = Mesh(BufferGeometry(zeros(9), Float64[], Float64[], [1, 2, 3], 3, 1),
+                  MeshBasicMaterial())
+    bad = [UInt8[], good[1:7], good[1:end - 1],
+           [_be32(0); _be32(0)],                                 # no frames
+           [_be32(0xffffffff); _be32(0xffffffff)],               # counts beyond data
+           [_be32(100_000); _be32(0); zeros(UInt8, 400_000)],    # 10^10 weights
+           _mdd_fixture(; times=[0.0, 0.1, 0.1, 0.2]),           # not increasing
+           _mdd_fixture(; times=[0.0, 0.1, NaN, 0.2]),
+           [good[1:end - 4]; _bef32(Inf)]]
+    for bytes in bad
+        @test_throws ArgumentError Diff3D.parse_mdd(bytes)
+        @test_throws ArgumentError Diff3D.parse_mdd(bytes, mesh())
+    end
+    # vertex count mismatch, existing morph targets
+    @test_throws ArgumentError Diff3D.parse_mdd(good,
+        Mesh(BufferGeometry(zeros(6), Float64[], Float64[], Int[], 2, 0), MeshBasicMaterial()))
+    m = mesh()
+    Diff3D.parse_mdd(good, m)
+    @test_throws ArgumentError Diff3D.parse_mdd(good, m)
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_mdd(good[1:k], mesh())), 0:length(good))
+    @test _mf_fuzz(b -> Diff3D.parse_mdd(b, mesh()), good)
+end

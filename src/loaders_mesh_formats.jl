@@ -916,3 +916,364 @@ Alias for [`load_3ds`](@ref), matching three.js `TDSLoader` naming;
 `resource_path` is `TDSLoader.resourcePath`.
 """
 TDSLoader(path::AbstractString; kwargs...) = load_3ds(path; kwargs...)
+
+# ========================== MD2 (Quake II models) ==========================
+# three.js MD2Loader (examples/jsm/loaders/MD2Loader.js): a little-endian
+# header of 17 int32s, texture coordinates, triangles and key frames of
+# byte-quantized vertices with an index into the Quake II normal table.
+
+@noinline _md2_error(msg::AbstractString) = throw(ArgumentError("MD2: " * msg))
+
+# The anorms table of MD2Loader.js:10-91, in file order.
+const _MD2_NORMALS = (
+    (-0.525731, 0.000000, 0.850651), (-0.442863, 0.238856, 0.864188), (-0.295242, 0.000000, 0.955423),
+    (-0.309017, 0.500000, 0.809017), (-0.162460, 0.262866, 0.951056), (0.000000, 0.000000, 1.000000),
+    (0.000000, 0.850651, 0.525731), (-0.147621, 0.716567, 0.681718), (0.147621, 0.716567, 0.681718),
+    (0.000000, 0.525731, 0.850651), (0.309017, 0.500000, 0.809017), (0.525731, 0.000000, 0.850651),
+    (0.295242, 0.000000, 0.955423), (0.442863, 0.238856, 0.864188), (0.162460, 0.262866, 0.951056),
+    (-0.681718, 0.147621, 0.716567), (-0.809017, 0.309017, 0.500000), (-0.587785, 0.425325, 0.688191),
+    (-0.850651, 0.525731, 0.000000), (-0.864188, 0.442863, 0.238856), (-0.716567, 0.681718, 0.147621),
+    (-0.688191, 0.587785, 0.425325), (-0.500000, 0.809017, 0.309017), (-0.238856, 0.864188, 0.442863),
+    (-0.425325, 0.688191, 0.587785), (-0.716567, 0.681718, -0.147621), (-0.500000, 0.809017, -0.309017),
+    (-0.525731, 0.850651, 0.000000), (0.000000, 0.850651, -0.525731), (-0.238856, 0.864188, -0.442863),
+    (0.000000, 0.955423, -0.295242), (-0.262866, 0.951056, -0.162460), (0.000000, 1.000000, 0.000000),
+    (0.000000, 0.955423, 0.295242), (-0.262866, 0.951056, 0.162460), (0.238856, 0.864188, 0.442863),
+    (0.262866, 0.951056, 0.162460), (0.500000, 0.809017, 0.309017), (0.238856, 0.864188, -0.442863),
+    (0.262866, 0.951056, -0.162460), (0.500000, 0.809017, -0.309017), (0.850651, 0.525731, 0.000000),
+    (0.716567, 0.681718, 0.147621), (0.716567, 0.681718, -0.147621), (0.525731, 0.850651, 0.000000),
+    (0.425325, 0.688191, 0.587785), (0.864188, 0.442863, 0.238856), (0.688191, 0.587785, 0.425325),
+    (0.809017, 0.309017, 0.500000), (0.681718, 0.147621, 0.716567), (0.587785, 0.425325, 0.688191),
+    (0.955423, 0.295242, 0.000000), (1.000000, 0.000000, 0.000000), (0.951056, 0.162460, 0.262866),
+    (0.850651, -0.525731, 0.000000), (0.955423, -0.295242, 0.000000), (0.864188, -0.442863, 0.238856),
+    (0.951056, -0.162460, 0.262866), (0.809017, -0.309017, 0.500000), (0.681718, -0.147621, 0.716567),
+    (0.850651, 0.000000, 0.525731), (0.864188, 0.442863, -0.238856), (0.809017, 0.309017, -0.500000),
+    (0.951056, 0.162460, -0.262866), (0.525731, 0.000000, -0.850651), (0.681718, 0.147621, -0.716567),
+    (0.681718, -0.147621, -0.716567), (0.850651, 0.000000, -0.525731), (0.809017, -0.309017, -0.500000),
+    (0.864188, -0.442863, -0.238856), (0.951056, -0.162460, -0.262866), (0.147621, 0.716567, -0.681718),
+    (0.309017, 0.500000, -0.809017), (0.425325, 0.688191, -0.587785), (0.442863, 0.238856, -0.864188),
+    (0.587785, 0.425325, -0.688191), (0.688191, 0.587785, -0.425325), (-0.147621, 0.716567, -0.681718),
+    (-0.309017, 0.500000, -0.809017), (0.000000, 0.525731, -0.850651), (-0.525731, 0.000000, -0.850651),
+    (-0.442863, 0.238856, -0.864188), (-0.295242, 0.000000, -0.955423), (-0.162460, 0.262866, -0.951056),
+    (0.000000, 0.000000, -1.000000), (0.295242, 0.000000, -0.955423), (0.162460, 0.262866, -0.951056),
+    (-0.442863, -0.238856, -0.864188), (-0.309017, -0.500000, -0.809017), (-0.162460, -0.262866, -0.951056),
+    (0.000000, -0.850651, -0.525731), (-0.147621, -0.716567, -0.681718), (0.147621, -0.716567, -0.681718),
+    (0.000000, -0.525731, -0.850651), (0.309017, -0.500000, -0.809017), (0.442863, -0.238856, -0.864188),
+    (0.162460, -0.262866, -0.951056), (0.238856, -0.864188, -0.442863), (0.500000, -0.809017, -0.309017),
+    (0.425325, -0.688191, -0.587785), (0.716567, -0.681718, -0.147621), (0.688191, -0.587785, -0.425325),
+    (0.587785, -0.425325, -0.688191), (0.000000, -0.955423, -0.295242), (0.000000, -1.000000, 0.000000),
+    (0.262866, -0.951056, -0.162460), (0.000000, -0.850651, 0.525731), (0.000000, -0.955423, 0.295242),
+    (0.238856, -0.864188, 0.442863), (0.262866, -0.951056, 0.162460), (0.500000, -0.809017, 0.309017),
+    (0.716567, -0.681718, 0.147621), (0.525731, -0.850651, 0.000000), (-0.238856, -0.864188, -0.442863),
+    (-0.500000, -0.809017, -0.309017), (-0.262866, -0.951056, -0.162460), (-0.850651, -0.525731, 0.000000),
+    (-0.716567, -0.681718, -0.147621), (-0.716567, -0.681718, 0.147621), (-0.525731, -0.850651, 0.000000),
+    (-0.500000, -0.809017, 0.309017), (-0.238856, -0.864188, 0.442863), (-0.262866, -0.951056, 0.162460),
+    (-0.864188, -0.442863, 0.238856), (-0.809017, -0.309017, 0.500000), (-0.688191, -0.587785, 0.425325),
+    (-0.681718, -0.147621, 0.716567), (-0.442863, -0.238856, 0.864188), (-0.587785, -0.425325, 0.688191),
+    (-0.309017, -0.500000, 0.809017), (-0.147621, -0.716567, 0.681718), (-0.425325, -0.688191, 0.587785),
+    (-0.162460, -0.262866, 0.951056), (0.442863, -0.238856, 0.864188), (0.162460, -0.262866, 0.951056),
+    (0.309017, -0.500000, 0.809017), (0.147621, -0.716567, 0.681718), (0.000000, -0.525731, 0.850651),
+    (0.425325, -0.688191, 0.587785), (0.587785, -0.425325, 0.688191), (0.688191, -0.587785, 0.425325),
+    (-0.955423, 0.295242, 0.000000), (-0.951056, 0.162460, 0.262866), (-1.000000, 0.000000, 0.000000),
+    (-0.850651, 0.000000, 0.525731), (-0.955423, -0.295242, 0.000000), (-0.951056, -0.162460, 0.262866),
+    (-0.864188, 0.442863, -0.238856), (-0.951056, 0.162460, -0.262866), (-0.809017, 0.309017, -0.500000),
+    (-0.864188, -0.442863, -0.238856), (-0.951056, -0.162460, -0.262866), (-0.809017, -0.309017, -0.500000),
+    (-0.681718, 0.147621, -0.716567), (-0.681718, -0.147621, -0.716567), (-0.850651, 0.000000, -0.525731),
+    (-0.688191, 0.587785, -0.425325), (-0.587785, 0.425325, -0.688191), (-0.425325, 0.688191, -0.587785),
+    (-0.425325, -0.688191, -0.587785), (-0.587785, -0.425325, -0.688191), (-0.688191, -0.587785, -0.425325),
+)
+@inline _md2_i32(b, i) = Int(reinterpret(Int32, UInt32(_rd_le32(b, i))))
+
+# Frames expand to every triangle corner (positions and normals of each
+# frame), so their size grows with frames x triangles. Real models use each
+# vertex in a few triangles and stay within a small multiple of the file;
+# a frame list of a few bytes over a long triangle list would not.
+const _MD2_EXPANSION_LIMIT = 64
+
+function _md2_parse(bytes::Vector{UInt8}, material)
+    n = length(bytes)
+    n >= 68 || _md2_error("file is truncated: the header needs 68 bytes, got $n")
+    h = ntuple(i -> _md2_i32(bytes, 4i - 3), 17)
+    ident, version, skinwidth, skinheight, framesize, _, num_vertices, num_st,
+        num_tris, _, num_frames, _, offset_st, offset_tris, offset_frames, _, offset_end = h
+    # MD2Loader.js:198-210 (three.js logs and returns undefined).
+    (ident == 844121161 && version == 8) || _md2_error("not an MD2 file (bad ident or version)")
+    offset_end == n || _md2_error("corrupted file: offset_end $offset_end is not the file size $n")
+    for (label, v) in (("vertex count", num_vertices), ("texture coordinate count", num_st),
+                       ("triangle count", num_tris), ("frame count", num_frames))
+        v >= 0 || _md2_error("negative $label $v")
+    end
+    num_frames > 0 || _md2_error("the model has no frames")
+    num_st > 0 && !(skinwidth > 0 && skinheight > 0) &&
+        _md2_error("skin size $(skinwidth)x$skinheight must be positive")
+    framesize == 40 + 4num_vertices ||
+        _md2_error("frame size $framesize does not match $num_vertices vertices")
+    in_file(offset, count, stride) =
+        offset >= 68 && Int128(offset) + Int128(count) * stride <= n
+    in_file(offset_st, num_st, 4) || _md2_error("texture coordinates lie outside the file")
+    in_file(offset_tris, num_tris, 12) || _md2_error("triangles lie outside the file")
+    in_file(offset_frames, num_frames, framesize) || _md2_error("frames lie outside the file")
+    widemul(9num_tris, num_frames) <= _MD2_EXPANSION_LIMIT * Int128(n) + 4096 ||
+        _md2_error("$num_frames frames of $num_tris triangles exceed the size the file can hold")
+    # uvs (MD2Loader.js:220)
+    st = Vector{Float64}(undef, 2num_st)
+    @inbounds for i in 1:num_st
+        p = offset_st + 4(i - 1) + 1
+        s = Int(reinterpret(Int16, _rd_le16(bytes, p)))
+        t = Int(reinterpret(Int16, _rd_le16(bytes, p + 2)))
+        st[2i - 1] = s / skinwidth
+        st[2i] = 1 - (t / skinheight)
+    end
+    # triangles (MD2Loader.js:238)
+    corners = 3num_tris
+    vertex_index = Vector{Int}(undef, corners)
+    uv_index = Vector{Int}(undef, corners)
+    @inbounds for i in 1:num_tris, k in 1:3
+        p = offset_tris + 12(i - 1) + 2(k - 1) + 1
+        v = Int(_rd_le16(bytes, p))
+        u = Int(_rd_le16(bytes, p + 6))
+        v < num_vertices || _md2_error("triangle $i uses vertex $v of $num_vertices")
+        u < num_st || _md2_error("triangle $i uses texture coordinate $u of $num_st")
+        vertex_index[3(i - 1) + k] = v
+        uv_index[3(i - 1) + k] = u
+    end
+    # frames (MD2Loader.js:264): scale, translation, a 16-byte name, then x,
+    # y, z bytes and a normal index per vertex, converted to Y-up.
+    names = Vector{String}(undef, num_frames)
+    frame_positions = Vector{Vector{Float64}}(undef, num_frames)
+    frame_normals = Vector{Vector{Float64}}(undef, num_frames)
+    vertex = Vector{Float64}(undef, 3num_vertices)
+    normal = Vector{Float64}(undef, 3num_vertices)
+    for f in 1:num_frames
+        p = offset_frames + framesize * (f - 1) + 1
+        sx = Float64(_rd_f32(bytes, p)); sy = Float64(_rd_f32(bytes, p + 4))
+        sz = Float64(_rd_f32(bytes, p + 8))
+        tx = Float64(_rd_f32(bytes, p + 12)); ty = Float64(_rd_f32(bytes, p + 16))
+        tz = Float64(_rd_f32(bytes, p + 20))
+        (isfinite(sx) && isfinite(sy) && isfinite(sz) && isfinite(tx) && isfinite(ty) &&
+         isfinite(tz)) || _md2_error("frame $f has a non-finite scale or translation")
+        len = 0
+        while len < 16 && bytes[p + 24 + len] != 0x00
+            len += 1
+        end
+        names[f] = String(map(Char, @view bytes[(p + 24):(p + 23 + len)]))
+        q = p + 40
+        @inbounds for j in 1:num_vertices
+            x = bytes[q] * sx + tx
+            y = bytes[q + 1] * sy + ty
+            z = bytes[q + 2] * sz + tz
+            ni = Int(bytes[q + 3])
+            ni < length(_MD2_NORMALS) ||
+                _md2_error("frame $f vertex $j has normal index $ni of $(length(_MD2_NORMALS))")
+            nrm = _MD2_NORMALS[ni + 1]
+            vertex[3j - 2] = x; vertex[3j - 1] = z; vertex[3j] = y
+            normal[3j - 2] = nrm[1]; normal[3j - 1] = nrm[3]; normal[3j] = nrm[2]
+            q += 4
+        end
+        all(isfinite, vertex) || _md2_error("frame $f has non-finite vertices")
+        pos = Vector{Float64}(undef, 3corners)
+        nor = Vector{Float64}(undef, 3corners)
+        @inbounds for c in 1:corners
+            v = vertex_index[c]
+            for k in 1:3
+                pos[3c - 3 + k] = vertex[3v + k]
+                nor[3c - 3 + k] = normal[3v + k]
+            end
+        end
+        frame_positions[f] = pos
+        frame_normals[f] = nor
+    end
+    uvs = Vector{Float64}(undef, 2corners)
+    @inbounds for c in 1:corners
+        u = uv_index[c]
+        uvs[2c - 1] = st[2u + 1]
+        uvs[2c] = st[2u + 2]
+    end
+    # Frame 0 is the static pose; each frame is a morph target, stored as its
+    # difference from frame 0 because Diff3D morph targets are relative
+    # (three.js keeps absolute targets with morphTargetsRelative = false,
+    # which gives the same pose for every set of influences).
+    base_positions = copy(frame_positions[1])
+    base_normals = copy(frame_normals[1])
+    geo = BufferGeometry(base_positions, base_normals, uvs, collect(1:corners),
+                         corners, num_tris)
+    for f in 1:num_frames
+        dp = frame_positions[f]
+        dn = frame_normals[f]
+        @inbounds for i in eachindex(dp)
+            dp[i] -= base_positions[i]
+            dn[i] -= base_normals[i]
+        end
+        set_attribute!(geo, Symbol("morphPosition", f - 1), dp, 3)
+        set_attribute!(geo, Symbol("morphNormal", f - 1), dn, 3)
+    end
+    mesh = Mesh(geo, material; name="", morph_target_influences=zeros(num_frames),
+                morph_target_names=names)
+    # AnimationClip.CreateClipsFromMorphTargetSequences(frames, 10, false)
+    animations = clips_from_morph_target_sequences(mesh, 10)
+    return (geometry=geo, mesh=mesh, animations=animations)
+end
+
+"""
+    parse_md2(bytes; material=MeshBasicMaterial())
+        -> (geometry = BufferGeometry, mesh = Mesh, animations = Vector{AnimationClip})
+
+Parse a Quake II model (`.md2`) as three.js `MD2Loader.parse` does. The
+geometry has a vertex for every triangle corner (index `1:3n`) with the
+positions, normals (from the Quake II normal table) and texture coordinates
+(`s / skinwidth`, `1 - t / skinheight`) of the first frame, converted to Y-up.
+Every frame is a morph target (`morphPosition<k>` and `morphNormal<k>`) named
+by the frame name, stored as its difference from the first frame because
+Diff3D morph targets are relative (three.js stores absolute targets with
+`morphTargetsRelative = false`; both give the same pose). `mesh` is a
+[`Mesh`](@ref) of the geometry with `material`, the frame names as
+`morph_target_names` and zero influences; `animations` are the clips of
+`clips_from_morph_target_sequences(mesh, 10)` (three.js `geometry.animations`,
+made by `AnimationClip.CreateClipsFromMorphTargetSequences` at 10 frames per
+second), whose tracks drive `mesh`.
+
+Differences from three.js: values keep full precision (three.js stores 32-bit
+floats). A header that does not identify MD2 version 8, an `offset_end` other
+than the file size, negative counts, a frame size other than `40 + 4n` for `n`
+vertices, sections outside the file, a model without frames, a non-positive
+skin size, vertex, texture coordinate or normal indices out of range,
+non-finite frame data, and frames too small for the expanded morph targets
+they describe raise `ArgumentError` (three.js logs some of these and returns
+`undefined`, and reads past its arrays on the others).
+"""
+parse_md2(bytes::AbstractVector{UInt8}; material=MeshBasicMaterial()) =
+    _md2_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes), material)
+
+"""
+    load_md2(path; material=MeshBasicMaterial())
+        -> (geometry = BufferGeometry, mesh = Mesh, animations = Vector{AnimationClip})
+
+Read an `.md2` file and parse it with [`parse_md2`](@ref).
+"""
+load_md2(path::AbstractString; kwargs...) = parse_md2(read(path); kwargs...)
+
+"""
+    MD2Loader(path; material=MeshBasicMaterial())
+        -> (geometry = BufferGeometry, mesh = Mesh, animations = Vector{AnimationClip})
+
+Alias for [`load_md2`](@ref), matching three.js `MD2Loader` naming.
+"""
+MD2Loader(path::AbstractString; kwargs...) = load_md2(path; kwargs...)
+
+# ========================== MDD (point cache) ==========================
+# three.js MDDLoader (examples/jsm/loaders/MDDLoader.js): big-endian frame and
+# point counts, one time per frame, then the absolute point positions of every
+# frame.
+
+@noinline _mdd_error(msg::AbstractString) = throw(ArgumentError("MDD: " * msg))
+
+@inline _mdd_f32(b, i) = Float64(reinterpret(Float32, UInt32(_rd_be32(b, i))))
+
+# The clip's weights hold the frame count squared (MDDLoader.js:51). Frames
+# that carry points spend 12 bytes per point, so the weights stay within a
+# multiple of the file; the floor admits thousands of frames of a few points.
+const _MDD_WEIGHTS_PER_BYTE = 16
+const _MDD_WEIGHT_FLOOR = 1 << 24
+
+function _mdd_read(bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    n >= 8 || _mdd_error("file is truncated: the header needs 8 bytes, got $n")
+    frames = _rd_be32(bytes, 1)
+    points = _rd_be32(bytes, 5)
+    Int128(8) + 4Int128(frames) + 12Int128(frames) * points <= n ||
+        _mdd_error("$frames frames of $points points need more data than the file holds")
+    frames > 0 || _mdd_error("the file has no frames")
+    widemul(frames, frames) <= max(_MDD_WEIGHT_FLOOR, _MDD_WEIGHTS_PER_BYTE * Int128(n)) ||
+        _mdd_error("$frames frames need more morph weights than the file can hold")
+    times = Vector{Float64}(undef, frames)
+    @inbounds for i in 1:frames
+        times[i] = _mdd_f32(bytes, 4i + 5)
+        isfinite(times[i]) && (i == 1 || times[i] > times[i - 1]) ||
+            _mdd_error("frame times must be finite and strictly increasing (frame $i)")
+    end
+    targets = Vector{Vector{Float64}}(undef, frames)
+    p = 9 + 4frames
+    for f in 1:frames
+        t = Vector{Float64}(undef, 3points)
+        @inbounds for k in 1:3points
+            t[k] = _mdd_f32(bytes, p)
+            p += 4
+        end
+        all(isfinite, t) || _mdd_error("frame $f has non-finite positions")
+        targets[f] = t
+    end
+    return targets, times
+end
+
+"""
+    parse_mdd(bytes) -> (morph_targets = Vector{Vector{Float64}}, times = Vector{Float64})
+    parse_mdd(bytes, mesh) -> (morph_targets = Vector{Vector{Float64}}, clip = AnimationClip)
+
+Parse an MDD point cache as three.js `MDDLoader.parse` does: `morph_targets[f]`
+holds the absolute `x, y, z` positions of every point in frame `f` (three.js
+attribute `morph_<f-1>`) and `times[f]` its time.
+
+Given a `mesh` whose geometry has one vertex per point and no morph targets,
+the frames become its morph targets `morph_0`, `morph_1`, ... with zero
+influences (stored relative to the geometry's positions, which for influences
+summing to one gives the absolute frame positions, as three.js's absolute
+targets do), and `clip` is three.js's clip `"default"` of duration
+`times[end]`: one [`MorphWeightsKeyframeTrack`](@ref) on `mesh` whose key `f`
+weighs frame `f` with 1 and the others with 0.
+
+Differences from three.js: values keep full precision (three.js stores 32-bit
+floats). Data shorter than its counts, a file without frames, non-finite
+positions, frame times that are not finite and strictly increasing (as Diff3D
+keyframe times must be; three.js does not check them), a vertex count other
+than the point count, a mesh
+that already has morph targets, and frame counts whose frames x frames
+weights would outgrow the file raise `ArgumentError`.
+"""
+function parse_mdd(bytes::AbstractVector{UInt8})
+    targets, times = _mdd_read(bytes)
+    return (morph_targets=targets, times=times)
+end
+
+function parse_mdd(bytes::AbstractVector{UInt8}, mesh::Mesh)
+    targets, times = _mdd_read(bytes)
+    geo = mesh.geometry
+    geo isa BufferGeometry || _mdd_error("the mesh geometry must be a BufferGeometry")
+    points = length(targets[1]) ÷ 3
+    geo.n_vertices == points ||
+        _mdd_error("the mesh has $(geo.n_vertices) vertices for $points points")
+    length(geo.positions) >= 3points || _mdd_error("the mesh positions do not cover its vertices")
+    any(name -> startswith(String(name), "morphPosition"), keys(geo.attributes)) &&
+        _mdd_error("the mesh geometry already has morph targets")
+    frames = length(times)
+    weights = Vector{Vector{Float64}}(undef, frames)
+    for f in 1:frames
+        w = zeros(frames)
+        w[f] = 1.0
+        weights[f] = w
+    end
+    track = MorphWeightsKeyframeTrack(mesh, "morphTargetInfluences", times, weights)
+    base = @view geo.positions[1:3points]
+    for f in 1:frames
+        set_attribute!(geo, Symbol("morphPosition", f - 1), targets[f] .- base, 3)
+    end
+    mesh.morph_target_names = ["morph_$(f - 1)" for f in 1:frames]
+    mesh.morph_target_influences = zeros(frames)
+    return (morph_targets=targets, clip=AnimationClip("default", times[end], [track]))
+end
+
+"""
+    load_mdd(path) -> (morph_targets, times)
+    load_mdd(path, mesh) -> (morph_targets, clip)
+
+Read an `.mdd` file and parse it with [`parse_mdd`](@ref).
+"""
+load_mdd(path::AbstractString) = parse_mdd(read(path))
+load_mdd(path::AbstractString, mesh::Mesh) = parse_mdd(read(path), mesh)
+
+"""
+    MDDLoader(path) -> (morph_targets, times)
+    MDDLoader(path, mesh) -> (morph_targets, clip)
+
+Alias for [`load_mdd`](@ref), matching three.js `MDDLoader` naming.
+"""
+MDDLoader(path::AbstractString) = load_mdd(path)
+MDDLoader(path::AbstractString, mesh::Mesh) = load_mdd(path, mesh)
