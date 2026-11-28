@@ -434,3 +434,54 @@ end
     # low-poly sphere at roughness 0.08 match within 1/255; with DFGFit and no
     # geometryRoughness the metal at roughness 0.05 was 29/255 off and at 0.2 10/255.
 end
+
+@testset "exported viewer frames reuse their skinning, animation and lighting arrays" begin
+    html = _ddv_viewer_html()
+    lines = split(html, '\n')
+    m4line(prefix) = strip(lines[findfirst(l -> startswith(l, "    $prefix("), lines)])
+    # Per-frame products write into existing storage: the shader-skin uniform array, the bone
+    # texture and the CPU skin's bone matrices.
+    @test occursin("M4.mulInto(out,i*16,o.skin.bones[i].matrix,o.skin.bindInverses[i]); } } return out; }", html)
+    @test occursin("M4.mulInto(out,i*16,o.skin.bones[i].matrix,o.skin.bindInverses[i]); } return out; }", html)
+    @test occursin("M4.mulInto(mats[i],0,sc.t2,bind);", html)
+    # The shader-skin palette is typed, so the doubles mulInto stores are not boxed.
+    @test occursin("o.boneMatrices=new Float64Array(MAX_BONES*16)", html)
+    @test !occursin("p=new Array(base.length).fill(0)", html)
+    @test occursin("sc=o.skinScratch={p:new Float64Array(np),n:new Float64Array(nn),", html)
+    @test occursin("gl.bufferSubData(gl.ARRAY_BUFFER,0,sc.p32);", html)
+    # applyAnimations copies the base TRS into the animated arrays instead of slicing them.
+    @test occursin("n.animPos=copyInto(n.animPos,n.basePosition);", html)
+    @test !occursin("o.animQuat=o.baseQuaternion.slice(); o.matrix=o.baseMatrix;", html)
+    # An element alias marks its base array uniform stale instead of discarding its buffers.
+    @test occursin("if(u.base){ u.base.value=undefined; staleUniform(u.base); }", html)
+    @test !occursin("u.base.exact=null", html)
+    @test occursin("function lighting(c,layerMask=null){ if(lighting.pool) lighting.pool.slot=0; ", html)
+    # FSH_EMISSIVE_CORE's first rewrite looked for ",uUsePhysicalScalarMap,uUsePhysicalScalar2Map,
+    # uUseSheenColorMap,..." while the declaration lists uUseClearcoatMap after
+    # uUsePhysicalScalar2Map, so it never matched (String.prototype.replace instrumented in
+    # headless Chromium: the only string needle of the page that matched nothing); it is gone.
+    @test !occursin(".replace(\",uUsePhysicalScalarMap,uUsePhysicalScalar2Map,uUseSheenColorMap", html)
+    r = _ddv_node_json(html, ["copyInto", "padded3", "padded1", "staleUniform"], """
+        const a=[[1,2,0,0, 0,1,0,0, 0,0,1,0, 3,4,5,1],[2,0,0,0, 0,3,0,0, 1,0,4,0, 0,0,0,1]];
+        const into=new Array(20).fill(7); M4.mulInto(into,4,a[0],a[1]);
+        const dst=[9,9,9], kept=copyInto(dst,[1,2,3]);
+        const p1=padded3([{v:[1,2,3]}],2,l=>l.v), d1=padded1([{d:5}],2,l=>l.d,2);
+        lighting.pool.slot=0; const p2=padded3([{v:[4,5,6]},{v:[7,8,9]}],2,l=>l.v), d2=padded1([],2,l=>l.d,2);
+        console.log(JSON.stringify({mul:M4.mul(a[0],a[1]),into:into.slice(4,20),head:into.slice(0,4),
+            kept:kept===dst,dst,grown:copyInto([1],[1,2]),p2,d2,samePool:p1===p2&&d1===d2,stale:(()=>{ const b={exact:[1,2]}, kept=b.exact; staleUniform(b); return b.exact===kept&&b.exact.every(Number.isNaN); })()}));""";
+        prelude="const M4={" * m4line("mul") * "\n" * m4line("mulInto") * "}; function lighting(){}")
+    if r !== nothing
+        @test r["into"] == r["mul"] && r["head"] == [7, 7, 7, 7]
+        @test r["kept"] && r["dst"] == [1, 2, 3] && r["grown"] == [1, 2]
+        @test r["p2"] == [4, 5, 6, 7, 8, 9] && r["d2"] == [2, 2] && r["samePool"]
+        # A stale base keeps its cached array, filled with NaN so no element compares equal.
+        @test r["stale"]
+    end
+    # CDP heap sampling in headless Chromium (HeapProfiler.startSampling, 64-byte interval,
+    # 4 s after a 2.5 s warm-up), bytes allocated per frame, release-2.1 -> this viewer:
+    # skin_world_animated 48,938 -> 35,251 (skinMatrices 11,705 -> 0, padded arrays 972 -> 0),
+    # skin_world_cpu 23,060 -> 13,229 (writeBoneTextureData 4,855 -> 0, padded 1,253 -> 0),
+    # skin_wireframe_animated 38,846 -> 25,683, and skin_world_animated forced onto CPU skinning
+    # (MAX_BONES=1, no OES_texture_float) 45,702 -> 28,566 (updateSkin plus the M4 products,
+    # 22,464 -> 7,044). writeUniform's ~13 KB a frame is unchanged.
+end
