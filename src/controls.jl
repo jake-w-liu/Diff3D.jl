@@ -8325,7 +8325,7 @@ end
 function _write_material_component!(target, mat, property::Symbol, component::Int,
                                     value::Real)
     _material_component_noop_update(mat, property, component, value) && return true
-    hasproperty(mat, property) || return false
+    _material_has_field(mat, property) || return false
     replacement = _with_typed_field_component(mat, property, component, value)
     replacement isa _UnhandledField &&
         return _write_material_replacement!(
@@ -8344,7 +8344,17 @@ end
 end
 
 _material_texture_slot(mat, field::Symbol) =
-    hasproperty(mat, field) ? _material_slot(mat, field) : _UnhandledField()
+    _material_has_field(mat, field) ? _material_slot(mat, field) : _UnhandledField()
+
+# `hasproperty(mat, name)` for a material, whose properties are its fields
+# (no material type overloads getproperty or propertynames). `hasproperty`
+# scans the `propertynames` tuple, which past Base's 32-element tuple limit
+# (MeshStandardMaterial has 33 fields, MeshPhysicalMaterial 65) is not folded
+# and allocates on every animation write; the unrolled test does not.
+@generated function _material_has_field(mat, name::Symbol)
+    checks = [:(name === $(QuoteNode(field)) && return true) for field in fieldnames(mat)]
+    return Expr(:block, checks..., :(return false))
+end
 
 # The texture addressed by a texture-transform track property such as
 # :map_offset, with its texture property; `nothing` when `property` is not a
