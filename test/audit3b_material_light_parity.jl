@@ -473,7 +473,7 @@ function _audit3b_web_html(scene)
     end
 end
 
-@testset "WebGL export refuses light settings its viewer cannot honour" begin
+@testset "WebGL export carries the light settings its viewer honours" begin
     function web_scene(light)
         scene = Scene()
         floor = Mesh(BoxGeometry(width=4.0, height=0.2, depth=4.0), MeshStandardMaterial())
@@ -482,16 +482,16 @@ end
         add!(scene, light)
         return scene
     end
-    # The viewer evaluates only the order-1 coeffs of a probe.
+    # The viewer evaluates a probe's order-1 coeffs and its SH9 sh (test/deepdebug_viewer.jl).
     sh = ntuple(j -> Color3(0.1j, 0.0, 0.0), 9)
-    @test_throws ArgumentError _audit3b_web_html(web_scene(LightProbe(sh=sh)))
+    @test occursin("\"sh\":[[" * Diff3D._js_num(0.1) * ",0,0]", _audit3b_web_html(web_scene(LightProbe(sh=sh))))
     @test occursin("lightProbe", _audit3b_web_html(web_scene(LightProbe(Color3(0.2, 0.2, 0.2)))))
-    # Its shadow shaders take neither shadow intensity nor normal bias.
+    # Its shadow shaders take shadow intensity and normal bias (test/deepdebug_viewer.jl).
     for Light in (DirectionalLight, PointLight, SpotLight)
-        @test_throws ArgumentError _audit3b_web_html(web_scene(
-            Light(position=Vec3(0.0, 3.0, 0.0), cast_shadow=true, shadow_intensity=0.5)))
-        @test_throws ArgumentError _audit3b_web_html(web_scene(
-            Light(position=Vec3(0.0, 3.0, 0.0), cast_shadow=true, shadow_normal_bias=0.1)))
+        @test occursin("\"intensity\":0.5", _audit3b_web_html(web_scene(
+            Light(position=Vec3(0.0, 3.0, 0.0), cast_shadow=true, shadow_intensity=0.5))))
+        @test occursin("\"normalBias\":" * Diff3D._js_num(0.1), _audit3b_web_html(web_scene(
+            Light(position=Vec3(0.0, 3.0, 0.0), cast_shadow=true, shadow_normal_bias=0.1))))
         # A light that casts no shadow exports whatever its shadow settings.
         @test _audit3b_web_html(web_scene(
             Light(position=Vec3(0.0, 3.0, 0.0), shadow_intensity=0.5))) isa String

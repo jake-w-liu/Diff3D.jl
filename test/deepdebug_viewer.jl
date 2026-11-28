@@ -209,3 +209,76 @@ end
     @test all(i -> Float64.(exported[i]["parentMatrix"]) ==
                    collect(compute_world_matrix(get_parent(bones[i])).e), 1:nb)
 end
+
+function _ddv_probe_scene(probes...)
+    scene = Scene()
+    add!(scene, Mesh(SphereGeometry(radius=1.0), MeshLambertMaterial()))
+    foreach(p -> add!(scene, p), probes)
+    return scene
+end
+
+@testset "exported LightProbe lights the mesh with its order-1 and SH9 terms" begin
+    sh = ntuple(j -> Color3(0.05j, -0.02j, 0.01j), 9)
+    page = _ddv_page([WebGLExportCase("probe", "Probe", "", _ddv_probe_scene(LightProbe(sh=sh, intensity=1.3)))])
+    # lights_fragment_begin.glsl.js:110 adds getLightProbeIrradiance to the ambient irradiance
+    # of every lit material; the viewer's 2.0 probe line was never reached (it rewrote text the
+    # mesh shader no longer had), so probes were dropped.
+    @test occursin("vec3 irradiance=uAmbientColor+lightMapIrradiance+probeIrradiance(n);", page)
+    @test !occursin("vec3 diffuse=uAmbientColor; diffuse+=max(uProbeCoeff[0]", page)
+    # shGetIrradianceAt (lights_pars_begin.glsl.js:42-60): the three.js SH9 weights.
+    @test occursin("uProbeSH[0]*0.886227+uProbeSH[1]*(2.0*0.511664*n.y)", page)
+    @test occursin("uProbeSH[6]*(0.743125*n.z*n.z-0.247708)", page)
+    @test occursin("uProbeSH[8]*(0.429043*(n.x*n.x-n.y*n.y))", page)
+    # The SH9 coefficients reach the page instead of being refused.
+    n = Diff3D._js_num
+    @test occursin("\"sh\":[[$(n(0.05)),$(n(-0.02)),$(n(0.01))],[$(n(0.1)),$(n(-0.04)),$(n(0.02))]", page)
+    # A probe whose order-1 term is non-negative for every normal (|(x,y,z)| <= DC) sums
+    # unclamped; render! clamps each probe on its own (shading.jl _fill_color).
+    @test Diff3D._web_light_probe_order1_nonnegative(LightProbe(Color3(0.2, 0.2, 0.2)))
+    @test !Diff3D._web_light_probe_order1_nonnegative(LightProbe(
+        coeffs=(Color3(0.3, 0.3, 0.3), Color3(0.5, 0.0, 0.0), Color3(0.0, 0.0, 0.0), Color3(0.0, 0.0, 0.0))))
+    signed = LightProbe(coeffs=(Color3(0.3, 0.25, 0.2), Color3(0.5, 0.0, 0.1),
+                                Color3(0.0, 0.4, 0.0), Color3(0.1, 0.0, -0.45)))
+    one = _ddv_page([WebGLExportCase("one", "One", "", _ddv_probe_scene(signed, LightProbe(Color3(0.2, 0.2, 0.2))))])
+    @test occursin("const int MAX_PROBE=1;", one) && occursin("const MAX_PROBE=1;", one)
+    # Each probe that can go negative gets its own clamp, so two of them export with two slots.
+    two = _ddv_page([WebGLExportCase("two", "Two", "", _ddv_probe_scene(signed, LightProbe(coeffs=signed.coeffs)))])
+    @test occursin("const int MAX_PROBE=2;", two) && occursin("const MAX_PROBE=2;", two)
+    @test occursin("for(int i=0;i<MAX_PROBE;i++){ if(i>=uProbeCount) break; o1+=max(uProbeSigned[4*i]+uProbeSigned[4*i+1]*n.x+uProbeSigned[4*i+2]*n.y+uProbeSigned[4*i+3]*n.z,vec3(0.0)); }", two)
+    @test Diff3D._web_light_caps([WebGLExportCase("two", "Two", "", _ddv_probe_scene(signed, LightProbe(coeffs=signed.coeffs), LightProbe(Color3(0.2, 0.2, 0.2))))]).probe == 2
+    # Headless Chromium against three.js r186 (SH9 probe, intensity 1.3, sphere, sRGB output):
+    # MeshLambert and MeshPhong match at every sampled pixel, MeshStandard within 2/255.
+    # Before, SH9 was refused and an order-1 probe was dropped: the probe-lit sphere read 0
+    # where render! gives 137/255; the export now matches render! within 3/255.
+end
+
+function _ddv_shadow_scene(light)
+    scene = Scene()
+    floor = Mesh(BoxGeometry(width=4.0, height=0.2, depth=4.0), MeshLambertMaterial(); receive_shadow=true)
+    box = Mesh(BoxGeometry(width=1.0, height=1.0, depth=1.0), MeshLambertMaterial(); cast_shadow=true)
+    box.position = Vec3(0.0, 1.0, 0.0)
+    add!(scene, floor); add!(scene, box); add!(scene, light)
+    return scene
+end
+
+@testset "exported shadows honour shadow_intensity and shadow_normal_bias" begin
+    for Light in (DirectionalLight, PointLight, SpotLight)
+        light = Light(position=Vec3(0.5, 3.0, 0.2), cast_shadow=true,
+                      shadow_intensity=0.4, shadow_normal_bias=0.25)
+        page = _ddv_page([WebGLExportCase("shadow", "Shadow", "", _ddv_shadow_scene(light))])
+        @test occursin("\"intensity\":" * Diff3D._js_num(0.4) * ",\"normalBias\":0.25", page)
+    end
+    # Default settings write neither field, so such exports keep their bytes.
+    plain = _ddv_page([WebGLExportCase("shadow", "Shadow", "", _ddv_shadow_scene(
+        DirectionalLight(position=Vec3(0.5, 3.0, 0.2), cast_shadow=true)))])
+    @test !occursin("\"normalBias\":", plain)
+    # shadowmap_pars_fragment.glsl.js getShadow returns mix(1.0, shadow, shadowIntensity);
+    # shadowmap_vertex.glsl.js offsets the lookup position by normal * normalBias.
+    @test occursin("vec3 q=p+gShadowN*uShadowNormalBias[0]; sh*=mix(1.0,uShadowMode[0]==1?pointShadowSample0(q):shadowSample0(q),uShadowIntensity[0]);", plain)
+    @test occursin("uniform1fv(p,\"uShadowIntensity[0]\",su.intensity);", plain)
+    @test occursin("gShadowN=n; vec3 irradiance=", plain)
+    # Headless Chromium against three.js r186 (BasicShadowMap, 484 sampled pixels): at the
+    # pixels where the default-setting shadows of the two agree, shadow intensity 0.4
+    # (directional) and 0.6 (spot) match at every pixel, and a normal bias of 0.2-0.25 leaves
+    # at most 2 pixels apart, on the shadow edge. The export refused both settings before.
+end

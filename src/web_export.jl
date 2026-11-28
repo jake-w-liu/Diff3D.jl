@@ -1658,12 +1658,6 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
                           clipping_planes=_NO_PLANES)
     (hasproperty(light, :cast_shadow) && getproperty(light, :cast_shadow)) || return "null"
     shadow_mode === :none && return "null"
-    # The viewer's shadow shaders take neither setting; refuse them rather than
-    # exporting a shadow that ignores them.
-    _light_shadow_intensity(light) == 1.0 ||
-        throw(ArgumentError("compact WebGL shadows support only shadow_intensity=1"))
-    _light_shadow_normal_bias(light) == 0.0 ||
-        throw(ArgumentError("compact WebGL shadows support only shadow_normal_bias=0"))
     # A point light casts in every direction: three.js PointLightShadow renders six cube faces
     # (WebGLShadowMap.js), as the CPU pass does (_point_shadow_cube). One precomputed 2D map
     # covers only the 90-degree frustum aimed at the scene centre, so a static point shadow
@@ -1689,6 +1683,7 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
                ",\"bias\":" * _js_num(bias) *
                ",\"pcfRadius\":" * string(pcf) *
                ",\"matrix\":" * _js_mat(Mat4()) *
+               _web_shadow_settings_json(light) *
                "}"
     end
     shadow_mode === :static || return "null"
@@ -1712,8 +1707,21 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
     _js_write_mat(io, sm.light_vp, num_buf)
     write(io, ",\"data\":")
     _web_write_shadow_depth_data(io, sm.depth)
+    write(io, _web_shadow_settings_json(light))
     write(io, '}')
     return String(take!(io))
+end
+
+# three.js LightShadow.intensity and normalBias (getShadow's mix(1, shadow, intensity) and
+# shadowmap_vertex.glsl.js's normal offset), written only when they differ from the defaults
+# 1 and 0 so exports without them keep their bytes.
+function _web_shadow_settings_json(light)
+    intensity = _light_shadow_intensity(light)
+    normal_bias = _light_shadow_normal_bias(light)
+    out = ""
+    intensity == 1.0 || (out *= ",\"intensity\":" * _js_num(intensity))
+    iszero(normal_bias) || (out *= ",\"normalBias\":" * _js_num(normal_bias))
+    return out
 end
 
 function _web_visible_or_forced(obj::AbstractObject3D, force_ids::Set{Int})
@@ -1990,11 +1998,6 @@ function _web_write_light_json(io::IO, light::LightProbe;
                                clipping_planes=_NO_PLANES,
                                num_buf::Vector{UInt8}=_web_num_buffer())
     _validate_light_object(light)
-    # The viewer evaluates only the order-1 `coeffs`; refuse SH9 rather than
-    # exporting a probe without its spherical-harmonic light.
-    _light_probe_has_sh(light) && any(c -> c.r != 0 || c.g != 0 || c.b != 0, light.sh) &&
-        throw(ArgumentError("compact WebGL export does not support LightProbe sh " *
-                            "(order-2 spherical harmonics); use coeffs"))
     _web_write_validated_light_common_json(io, "lightProbe", light, num_buf)
     write(io, ",\"position\":")
     _js_write_vec(io, _light_world_position(light), num_buf)
@@ -2005,6 +2008,17 @@ function _web_write_light_json(io::IO, light::LightProbe;
     end
     write(io, "],\"intensity\":")
     _js_write_num(io, light.intensity, num_buf)
+    # render! clamps each probe's order-1 term on its own (shading.jl _fill_color);
+    # one that is non-negative for every normal sums into the viewer's unclamped term.
+    _web_light_probe_order1_nonnegative(light) && write(io, ",\"order1NonNegative\":true")
+    if _light_probe_has_sh(light)
+        write(io, ",\"sh\":[")
+        for (i, coeff) in enumerate(light.sh)
+            i == 1 || write(io, ',')
+            _js_write_color(io, coeff, num_buf)
+        end
+        write(io, ']')
+    end
     _web_write_light_visibility_json(io, light, visibility_target_ids, visibility_values;
                                      visibility_extra_id=visibility_extra_id,
                                      visibility_extra_value=visibility_extra_value)
@@ -2013,6 +2027,14 @@ function _web_write_light_json(io::IO, light::LightProbe;
 end
 
 _web_write_light_json(io::IO, light::AbstractLight; kwargs...) = false
+
+# DC + d.n >= 0 for every unit normal n exactly when |d| <= DC, channel by channel.
+function _web_light_probe_order1_nonnegative(light::LightProbe)
+    dc, x, y, z = light.coeffs
+    return hypot(x.r, y.r, z.r) <= dc.r && hypot(x.g, y.g, z.g) <= dc.g &&
+           hypot(x.b, y.b, z.b) <= dc.b
+end
+
 _web_write_light_json(io::IO, light::AbstractLight, scene::Scene; kwargs...) =
     _web_write_light_json(io, light; kwargs...)
 
@@ -4360,10 +4382,10 @@ function _web_write_case_json(io::IO, case::WebGLExportCase)
 end
 
 function _web_light_caps(cases::AbstractVector{WebGLExportCase})
-    max_dir = max_point = max_spot = max_hemi = max_rect = 0
+    max_dir = max_point = max_spot = max_hemi = max_rect = max_probe = 0
     for case in cases
         force_ids = _web_case_animation_target_ids(case.animations)
-        dir = point = spot = hemi = rect = 0
+        dir = point = spot = hemi = rect = probe = 0
         traverse(case.scene, obj -> begin
             obj isa AbstractLight || return
             _web_visible_or_forced(obj, force_ids) || return
@@ -4377,6 +4399,9 @@ function _web_light_caps(cases::AbstractVector{WebGLExportCase})
                 hemi += 1
             elseif obj isa RectAreaLight
                 rect += 1
+            elseif obj isa LightProbe && !_web_light_probe_order1_nonnegative(obj)
+                # Each probe whose order-1 term can go negative takes its own clamp.
+                probe += 1
             end
         end)
         max_dir = max(max_dir, dir)
@@ -4384,9 +4409,10 @@ function _web_light_caps(cases::AbstractVector{WebGLExportCase})
         max_spot = max(max_spot, spot)
         max_hemi = max(max_hemi, hemi)
         max_rect = max(max_rect, rect)
+        max_probe = max(max_probe, probe)
     end
     return (dir=max(1, max_dir), point=max(1, max_point), spot=max(1, max_spot),
-            hemi=max(1, max_hemi), rect=max(1, max_rect))
+            hemi=max(1, max_hemi), rect=max(1, max_rect), probe=max(1, max_probe))
 end
 
 # Serialization emits one small write per number and separator. IOStream locks
@@ -4523,6 +4549,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     max_spot = max(1, Int(light_caps.spot))
     max_hemi = max(1, Int(light_caps.hemi))
     max_rect = max(1, Int(light_caps.rect))
+    # Caps written before probes had one (2.0 callers) keep the other lights' default of 4.
+    max_probe = max(1, Int(get(light_caps, :probe, 4)))
     html = """
 <!doctype html>
 <html lang="en">
@@ -4737,7 +4765,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   uniform mat4 uShadowMatrix[MAX_SHADOW];
   uniform mat4 uShadowPointMatrix0[6],uShadowPointMatrix1[6];
   uniform float uOpacity,uAlphaTest,uUseMap,uUseAlphaMap,uUseEmissiveMap,uUseAoMap,uUseLightMap,uUseRoughnessMap,uUseMetalnessMap,uUseNormalMap,uUseClearcoatNormalMap,uUseMatcapMap,uUseGradientMap,uUseEnvMap,uUseEnvCubeMap,uEnvMaxLod,uUsePhysicalScalarMap,uUsePhysicalScalar2Map,uUseClearcoatMap,uUseClearcoatRoughnessMap,uUseTransmissionMap,uUseSheenRoughnessMap,uUseIridescenceMap,uUseIridescenceThicknessMap,uUseSpecularIntensityMap,uUseSheenColorMap,uUseSpecularColorMap,uUseGlossinessMap,uUseThicknessMap,uUseAnisotropyMap,uEmissiveIntensity,uAoIntensity,uLightMapIntensity,uEnvMapIntensity,uNormalScale,uClearcoatNormalScale,uRoughness,uMetalness,uClearcoat,uClearcoatRoughness,uTransmission,uThickness,uAttenuationDistance,uIor,uDispersion,uSheen,uSheenRoughness,uIridescence,uIridescenceIor,uIridescenceThickness,uIridescenceThicknessMinimum,uSpecularIntensity,uAnisotropy,uAnisotropyRotation,uGlossiness,uShininess,uFogNear,uFogFar,uFogDensity,uDepthNear,uDepthFar,uToonSteps;
-  uniform float uShadowBias[MAX_SHADOW],uShadowTexel[MAX_SHADOW],uShadowPointFar[MAX_SHADOW];
+  uniform float uShadowBias[MAX_SHADOW],uShadowTexel[MAX_SHADOW],uShadowPointFar[MAX_SHADOW],uShadowIntensity[MAX_SHADOW],uShadowNormalBias[MAX_SHADOW];
   uniform vec3 uSheenColor,uSpecularColor,uAttenuationColor,uShadowPointPos[MAX_SHADOW];
   uniform int uDirCount,uPointCount,uSpotCount,uHemiCount,uRectCount,uClipCount,uFogType,uToneMapping,uOutputColorSpace,uShadowCount,uMaterialMode,uDepthPacking,uDepthOrthographic,uMapTexCoord,uAlphaTexCoord,uEmissiveTexCoord,uAoTexCoord,uLightTexCoord,uRoughnessTexCoord,uMetalnessTexCoord,uNormalTexCoord,uClearcoatNormalTexCoord,uClearcoatTexCoord,uClearcoatRoughnessTexCoord,uTransmissionTexCoord,uSheenRoughnessTexCoord,uIridescenceTexCoord,uIridescenceThicknessTexCoord,uSpecularIntensityTexCoord,uThicknessTexCoord,uAnisotropyTexCoord,uSheenColorTexCoord,uSpecularColorTexCoord,uMapColorSpace,uEmissiveColorSpace,uMatcapColorSpace,uSheenColorSpace,uSpecularColorSpace,uUseTangents;
   uniform int uShadowLightIndex[MAX_SHADOW],uShadowKind[MAX_SHADOW],uShadowMode[MAX_SHADOW],uShadowPcfRadius[MAX_SHADOW];
@@ -4802,7 +4830,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   vec2 pointAtlasOffset(int face){ if(face==0) return vec2(0.0,0.0); if(face==1) return vec2(1.0,0.0); if(face==2) return vec2(2.0,0.0); if(face==3) return vec2(3.0,0.0); if(face==4) return vec2(0.0,1.0); return vec2(1.0,1.0); }
   float pointShadowSample0(vec3 p){ vec3 rel=p-uShadowPointPos[0]; float current=length(rel)/max(uShadowPointFar[0],0.0001)-uShadowBias[0]; int r=uShadowPcfRadius[0]; if(r<0) r=0; if(r>4) r=4; for(int i=0;i<6;i++){ vec4 q=uShadowPointMatrix0[i]*vec4(p,1.0); if(q.w<=0.0) continue; vec3 ndc=q.xyz/q.w; if(abs(ndc.x)>1.0||abs(ndc.y)>1.0||ndc.z<-1.0||ndc.z>1.0) continue; vec2 uv=(ndc.xy*.5+.5+pointAtlasOffset(i))/vec2(4.0,2.0); float sum=0.0,total=0.0; for(int yy=-4;yy<=4;yy++) for(int xx=-4;xx<=4;xx++){ if(xx < -r || xx > r || yy < -r || yy > r) continue; vec2 off=vec2(float(xx)*uShadowTexel[0]*0.25,float(yy)*uShadowTexel[0]*0.5); float stored=shadowDepth0(clamp(uv+off,0.0,1.0),vec2(uShadowTexel[0]*0.25,uShadowTexel[0]*0.5)); sum += current>stored ? 0.0 : 1.0; total += 1.0; } return total>0.0 ? sum/total : 1.0; } return 1.0; }
   float pointShadowSample1(vec3 p){ vec3 rel=p-uShadowPointPos[1]; float current=length(rel)/max(uShadowPointFar[1],0.0001)-uShadowBias[1]; int r=uShadowPcfRadius[1]; if(r<0) r=0; if(r>4) r=4; for(int i=0;i<6;i++){ vec4 q=uShadowPointMatrix1[i]*vec4(p,1.0); if(q.w<=0.0) continue; vec3 ndc=q.xyz/q.w; if(abs(ndc.x)>1.0||abs(ndc.y)>1.0||ndc.z<-1.0||ndc.z>1.0) continue; vec2 uv=(ndc.xy*.5+.5+pointAtlasOffset(i))/vec2(4.0,2.0); float sum=0.0,total=0.0; for(int yy=-4;yy<=4;yy++) for(int xx=-4;xx<=4;xx++){ if(xx < -r || xx > r || yy < -r || yy > r) continue; vec2 off=vec2(float(xx)*uShadowTexel[1]*0.25,float(yy)*uShadowTexel[1]*0.5); float stored=shadowDepth1(clamp(uv+off,0.0,1.0),vec2(uShadowTexel[1]*0.25,uShadowTexel[1]*0.5)); sum += current>stored ? 0.0 : 1.0; total += 1.0; } return total>0.0 ? sum/total : 1.0; } return 1.0; }
-  float shadowFor(int kind, int index, vec3 p){ float sh=1.0; if(uShadowCount>0&&uShadowKind[0]==kind&&uShadowLightIndex[0]==index) sh*=uShadowMode[0]==1?pointShadowSample0(p):shadowSample0(p); if(uShadowCount>1&&uShadowKind[1]==kind&&uShadowLightIndex[1]==index) sh*=uShadowMode[1]==1?pointShadowSample1(p):shadowSample1(p); return sh; }
+  // getShadow mixes the lit fraction toward 1 by the shadow intensity, and shadowmap_vertex
+  // looks the map up at the world position moved along the normal by normalBias; Diff3D's
+  // render! offsets along the shading normal (shadows.jl shadow_visibility), held in gShadowN.
+  vec3 gShadowN;
+  float shadowFor(int kind, int index, vec3 p){ float sh=1.0; if(uShadowCount>0&&uShadowKind[0]==kind&&uShadowLightIndex[0]==index){ vec3 q=p+gShadowN*uShadowNormalBias[0]; sh*=mix(1.0,uShadowMode[0]==1?pointShadowSample0(q):shadowSample0(q),uShadowIntensity[0]); } if(uShadowCount>1&&uShadowKind[1]==kind&&uShadowLightIndex[1]==index){ vec3 q=p+gShadowN*uShadowNormalBias[1]; sh*=mix(1.0,uShadowMode[1]==1?pointShadowSample1(q):shadowSample1(q),uShadowIntensity[1]); } return sh; }
   // three.js r186 BRDFs (common.glsl.js, bsdfs.glsl.js, lights_physical_pars_fragment.glsl.js,
   // iridescence_fragment.glsl.js), which Julia's shading.jl evaluates for direct light. The
   // split-sum DFG term is a fit of the r186 16x16 dfgLUT texture that Julia's _DFG_LUT holds:
@@ -4851,7 +4883,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gDirectSpecular+=irradiance*F*(V_GGX_SmithCorrelated(gAlpha,dotNL,dotNV)*D_GGX(gAlpha,dotNH))*gMultiScatter;
     gDirectDiffuse+=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-F_Schlick(gSpecF0,gF90,dotVH));
   }
-  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 vn=safeNormal(uViewNormalMat*n); gl_FragColor=vec4(vn*.5+.5,uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); gl_FragColor=vec4(fogOutput(mc,viewDistance),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; gl_FragColor=vec4(fogOutput(bc,viewDistance),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(clamp(clearcoatRough,0.0525,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFGFit(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); vec3 irradiance=uAmbientColor+lightMapIrradiance;
+  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 vn=safeNormal(uViewNormalMat*n); gl_FragColor=vec4(vn*.5+.5,uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); gl_FragColor=vec4(fogOutput(mc,viewDistance),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; gl_FragColor=vec4(fogOutput(bc,viewDistance),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(clamp(clearcoatRough,0.0525,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFGFit(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); gShadowN=n; vec3 irradiance=uAmbientColor+lightMapIrradiance;
     for(int i=0;i<MAX_HEMI;i++){ if(i>=uHemiCount) break; float h=clamp(dot(n,uHemiDir[i])*.5+.5,0.0,1.0); irradiance+=mix(uHemiGround[i],uHemiSky[i],h); }
     for(int i=0;i<MAX_DIR;i++){ if(i>=uDirCount) break; directLight(normalize(uDirLight[i]),uDirColor[i]*shadowFor(1,i,vWorld),n,v,clearcoatN); }
     for(int i=0;i<MAX_RECT;i++){ if(i>=uRectCount) break; float hx=max(uRectSize[i].x,0.0)*0.5; float hy=max(uRectSize[i].y,0.0)*0.5; float area=hx*hy; vec3 f=normalize(uRectForward[i]); for(int ix=0;ix<3;ix++){ for(int iy=0;iy<3;iy++){ float x=rectNode(ix), y=rectNode(iy); vec3 sp=uRectPos[i]+uRectU[i]*(hx*x)+uRectV[i]*(hy*y); vec3 lv=sp-vWorld; float dist2=max(dot(lv,lv),0.0001); vec3 l=lv*inversesqrt(dist2); float emit=max(dot(-l,f),0.0); directLight(l,uRectColor[i]*(area*rectWeight(ix)*rectWeight(iy)*emit/dist2),n,v,clearcoatN); } } }
@@ -5588,7 +5620,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // getUnlitUniformColorSpace), so fog blends the encoded colour with the encoded fog colour
   // (fogOutput in the shaders). A case's fog never changes, so its uniforms are made once.
   function fog(c){ if(c.fogUniforms) return c.fogUniforms; const f=c.fog; if(!f) return c.fogUniforms={type:0,color:[0,0,0],near:1,far:1000,density:0}; const k=f.color, srgb=(c.outputColorSpaceMode||0)===1; return c.fogUniforms={type:f.type==="exp2"?2:1,color:srgb?[linearToSrgb(k[0]),linearToSrgb(k[1]),linearToSrgb(k[2])]:k,near:f.near==null?1:f.near,far:f.far||1000,density:f.density||0}; }
-  function lighting(c,layerMask=null){ const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; const addShadow=(kind,index,l)=>{ if(l.shadowTexture&&shadows.length<shadowTextureSlots.length){ const pointMode=l.shadow&&l.shadow.type==="pointDynamic"; shadows.push({kind:kind,index:index,tex:l.shadowTexture,matrix:l.shadow.matrix,bias:l.shadow.bias==null?0.0015:l.shadow.bias,pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,texel:1/(l.shadow.size||64),mode:pointMode?1:0,pointPosition:l.position||[0,0,0],pointFar:l.shadow.far||1,pointMatrices:l.shadow.matrices||[]}); } }; for(const l of c.lights||[]){ if(!layerMatches(l,layerMask)) continue; if(l.visible===false||(l.visibilityStates||[]).some(s=>s.visible===false)) continue; const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)]; if(l.type==="ambient"){ amb[0]+=scaled[0]; amb[1]+=scaled[1]; amb[2]+=scaled[2]; } else if(l.type==="directional" && dirs.length<MAX_DIR){ const idx=dirs.length; dirs.push({color:scaled,direction:l.direction}); addShadow(1,idx,l); } else if(l.type==="rectArea" && rects.length<MAX_RECT){ rects.push({color:scaled,position:l.position,forward:l.forward,u:l.u,v:l.v,size:[l.width||0,l.height||0]}); } else if(l.type==="point" && points.length<MAX_POINT){ const idx=points.length; points.push({color:scaled,position:l.position,distance:l.distance||0,decay:l.decay==null?2:l.decay}); addShadow(3,idx,l); } else if(l.type==="spot" && spots.length<MAX_SPOT){ const idx=spots.length; spots.push({color:scaled,position:l.position,direction:l.direction,distance:l.distance||0,decay:l.decay==null?2:l.decay,coneCos:l.coneCos,penumbraCos:l.penumbraCos}); addShadow(2,idx,l); } else if(l.type==="hemisphere" && hemis.length<MAX_HEMI){ hemis.push({sky:scaled,ground:[l.groundColor[0]*(l.intensity||0),l.groundColor[1]*(l.intensity||0),l.groundColor[2]*(l.intensity||0)],direction:l.direction}); } } return {ambient:amb,dirCount:dirs.length,dirColor:padded3(dirs,MAX_DIR,l=>l.color),direction:padded3(dirs,MAX_DIR,l=>l.direction),shadows:shadows,rectCount:rects.length,rectColor:padded3(rects,MAX_RECT,l=>l.color),rectPosition:padded3(rects,MAX_RECT,l=>l.position),rectForward:padded3(rects,MAX_RECT,l=>l.forward),rectU:padded3(rects,MAX_RECT,l=>l.u),rectV:padded3(rects,MAX_RECT,l=>l.v),rectSize:padded2(rects,MAX_RECT,l=>l.size),pointCount:points.length,pointColor:padded3(points,MAX_POINT,l=>l.color),pointPosition:padded3(points,MAX_POINT,l=>l.position),pointDistance:padded1(points,MAX_POINT,l=>l.distance),pointDecay:padded1(points,MAX_POINT,l=>l.decay,2),spotCount:spots.length,spotColor:padded3(spots,MAX_SPOT,l=>l.color),spotPosition:padded3(spots,MAX_SPOT,l=>l.position),spotDirection:padded3(spots,MAX_SPOT,l=>l.direction),spotDistance:padded1(spots,MAX_SPOT,l=>l.distance),spotDecay:padded1(spots,MAX_SPOT,l=>l.decay,2),spotConeCos:padded1(spots,MAX_SPOT,l=>l.coneCos),spotPenumbraCos:padded1(spots,MAX_SPOT,l=>l.penumbraCos),hemiCount:hemis.length,hemiSky:padded3(hemis,MAX_HEMI,l=>l.sky),hemiGround:padded3(hemis,MAX_HEMI,l=>l.ground),hemiDir:padded3(hemis,MAX_HEMI,l=>l.direction)}; }
+  function lighting(c,layerMask=null){ const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; const addShadow=(kind,index,l)=>{ if(l.shadowTexture&&shadows.length<shadowTextureSlots.length){ const pointMode=l.shadow&&l.shadow.type==="pointDynamic"; shadows.push({kind:kind,index:index,tex:l.shadowTexture,matrix:l.shadow.matrix,bias:l.shadow.bias==null?0.0015:l.shadow.bias,pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,intensity:l.shadow.intensity==null?1:l.shadow.intensity,normalBias:l.shadow.normalBias||0,texel:1/(l.shadow.size||64),mode:pointMode?1:0,pointPosition:l.position||[0,0,0],pointFar:l.shadow.far||1,pointMatrices:l.shadow.matrices||[]}); } }; for(const l of c.lights||[]){ if(!layerMatches(l,layerMask)) continue; if(l.visible===false||(l.visibilityStates||[]).some(s=>s.visible===false)) continue; const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)]; if(l.type==="ambient"){ amb[0]+=scaled[0]; amb[1]+=scaled[1]; amb[2]+=scaled[2]; } else if(l.type==="directional" && dirs.length<MAX_DIR){ const idx=dirs.length; dirs.push({color:scaled,direction:l.direction}); addShadow(1,idx,l); } else if(l.type==="rectArea" && rects.length<MAX_RECT){ rects.push({color:scaled,position:l.position,forward:l.forward,u:l.u,v:l.v,size:[l.width||0,l.height||0]}); } else if(l.type==="point" && points.length<MAX_POINT){ const idx=points.length; points.push({color:scaled,position:l.position,distance:l.distance||0,decay:l.decay==null?2:l.decay}); addShadow(3,idx,l); } else if(l.type==="spot" && spots.length<MAX_SPOT){ const idx=spots.length; spots.push({color:scaled,position:l.position,direction:l.direction,distance:l.distance||0,decay:l.decay==null?2:l.decay,coneCos:l.coneCos,penumbraCos:l.penumbraCos}); addShadow(2,idx,l); } else if(l.type==="hemisphere" && hemis.length<MAX_HEMI){ hemis.push({sky:scaled,ground:[l.groundColor[0]*(l.intensity||0),l.groundColor[1]*(l.intensity||0),l.groundColor[2]*(l.intensity||0)],direction:l.direction}); } } return {ambient:amb,dirCount:dirs.length,dirColor:padded3(dirs,MAX_DIR,l=>l.color),direction:padded3(dirs,MAX_DIR,l=>l.direction),shadows:shadows,rectCount:rects.length,rectColor:padded3(rects,MAX_RECT,l=>l.color),rectPosition:padded3(rects,MAX_RECT,l=>l.position),rectForward:padded3(rects,MAX_RECT,l=>l.forward),rectU:padded3(rects,MAX_RECT,l=>l.u),rectV:padded3(rects,MAX_RECT,l=>l.v),rectSize:padded2(rects,MAX_RECT,l=>l.size),pointCount:points.length,pointColor:padded3(points,MAX_POINT,l=>l.color),pointPosition:padded3(points,MAX_POINT,l=>l.position),pointDistance:padded1(points,MAX_POINT,l=>l.distance),pointDecay:padded1(points,MAX_POINT,l=>l.decay,2),spotCount:spots.length,spotColor:padded3(spots,MAX_SPOT,l=>l.color),spotPosition:padded3(spots,MAX_SPOT,l=>l.position),spotDirection:padded3(spots,MAX_SPOT,l=>l.direction),spotDistance:padded1(spots,MAX_SPOT,l=>l.distance),spotDecay:padded1(spots,MAX_SPOT,l=>l.decay,2),spotConeCos:padded1(spots,MAX_SPOT,l=>l.coneCos),spotPenumbraCos:padded1(spots,MAX_SPOT,l=>l.penumbraCos),hemiCount:hemis.length,hemiSky:padded3(hemis,MAX_HEMI,l=>l.sky),hemiGround:padded3(hemis,MAX_HEMI,l=>l.ground),hemiDir:padded3(hemis,MAX_HEMI,l=>l.direction)}; }
   function uniform3v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC3,val,required); }
   function uniform2v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC2,val,required); }
   function uniform4v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC4,val,required); }
@@ -5606,7 +5638,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function shadowPointPositions(shadows){ const out=[]; for(let i=0;i<2;i++) out.push(...((shadows[i]&&shadows[i].pointPosition)||[0,0,0])); return out; }
   function shadowPointMatrices(shadows,slot){ const s=shadows[slot], out=[]; for(let i=0;i<6;i++) out.push(...((s&&s.pointMatrices&&s.pointMatrices[i])||M4.ident())); return out; }
   // A view's lights are fixed while it draws, so their shadow uniforms are built once per list.
-  function shadowUniforms(shadows){ return shadows.uniforms||(shadows.uniforms={matrices:shadowMatrices(shadows),bias:shadowValues(shadows,"bias",0.0015),pcfRadius:shadowValues(shadows,"pcfRadius",1),texel:shadowValues(shadows,"texel",0.015625),kind:shadowValues(shadows,"kind",0),index:shadowValues(shadows,"index",-1),mode:shadowValues(shadows,"mode",0),pointPositions:shadowPointPositions(shadows),pointFar:shadowValues(shadows,"pointFar",1),pointMatrices0:shadowPointMatrices(shadows,0),pointMatrices1:shadowPointMatrices(shadows,1)}); }
+  function shadowUniforms(shadows){ return shadows.uniforms||(shadows.uniforms={matrices:shadowMatrices(shadows),bias:shadowValues(shadows,"bias",0.0015),pcfRadius:shadowValues(shadows,"pcfRadius",1),intensity:shadowValues(shadows,"intensity",1),normalBias:shadowValues(shadows,"normalBias",0),texel:shadowValues(shadows,"texel",0.015625),kind:shadowValues(shadows,"kind",0),index:shadowValues(shadows,"index",-1),mode:shadowValues(shadows,"mode",0),pointPositions:shadowPointPositions(shadows),pointFar:shadowValues(shadows,"pointFar",1),pointMatrices0:shadowPointMatrices(shadows,0),pointMatrices1:shadowPointMatrices(shadows,1)}); }
   function bindShadowMaps(shadows){ const n=Math.min(shadows.length,shadowTextureSlots.length,2); for(let i=0;i<n;i++){ const s=shadows[i]; if(!s||!s.tex) continue; bindTextureUnit(shadowTextureSlots[i],gl.TEXTURE_2D,s.tex); } }
   function shadowMapSamplers(p,shadows){ const n=Math.min(shadows.length,shadowTextureSlots.length,2); for(let i=0;i<n;i++){ const s=shadows[i]; if(!s||!s.tex) continue; const unit=shadowTextureSlots[i]; uniform1i(p,i===0?"uShadowMap0":"uShadowMap1",unit); } }
   function includeShadowPoint(bounds,p){ for(let k=0;k<3;k++){ bounds.min[k]=Math.min(bounds.min[k],p[k]); bounds.max[k]=Math.max(bounds.max[k],p[k]); } }
@@ -5752,6 +5784,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     uniformMat4(p,"uShadowMatrix[0]",su.matrices);
     uniform1fv(p,"uShadowBias[0]",su.bias);
     uniform1iv(p,"uShadowPcfRadius[0]",su.pcfRadius);
+    uniform1fv(p,"uShadowIntensity[0]",su.intensity);
+    uniform1fv(p,"uShadowNormalBias[0]",su.normalBias);
     uniform1fv(p,"uShadowTexel[0]",su.texel);
     uniform1iv(p,"uShadowKind[0]",su.kind);
     uniform1iv(p,"uShadowLightIndex[0]",su.index);
@@ -6197,26 +6231,34 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
 </html>
 """
     rewrites = (
+        # LightProbe irradiance at the world normal: Diff3D's order-1 coeffs, clamped per
+        # probe as render! does (the probes that cannot go negative sum unclamped in
+        # uProbeCoeff; each other one has its slot in uProbeSigned), plus
+        # three.js shGetIrradianceAt over the summed SH9 coefficients, unclamped
+        # (lights_pars_begin.glsl.js, WebGLLights.js:283).
         "uniform vec3 uColor,uCamera,uAmbientColor,uEmissive,uFogColor;" =>
-            "uniform vec3 uColor,uCamera,uAmbientColor,uProbeCoeff[4],uEmissive,uFogColor;",
-        "vec3 diffuse=uAmbientColor; vec3 specular=vec3(0.0);" =>
-            "vec3 diffuse=uAmbientColor; diffuse+=max(uProbeCoeff[0]+uProbeCoeff[1]*n.x+uProbeCoeff[2]*n.y+uProbeCoeff[3]*n.z,vec3(0.0)); vec3 specular=vec3(0.0);",
+            "uniform vec3 uColor,uCamera,uAmbientColor,uProbeCoeff[4],uProbeSigned[4*MAX_PROBE],uProbeSH[9],uEmissive,uFogColor; uniform int uProbeCount; " *
+            "vec3 probeIrradiance(vec3 n){ vec3 o1=uProbeCoeff[0]+uProbeCoeff[1]*n.x+uProbeCoeff[2]*n.y+uProbeCoeff[3]*n.z; " *
+            "for(int i=0;i<MAX_PROBE;i++){ if(i>=uProbeCount) break; o1+=max(uProbeSigned[4*i]+uProbeSigned[4*i+1]*n.x+uProbeSigned[4*i+2]*n.y+uProbeSigned[4*i+3]*n.z,vec3(0.0)); } " *
+            "return o1+uProbeSH[0]*0.886227+uProbeSH[1]*(2.0*0.511664*n.y)+uProbeSH[2]*(2.0*0.511664*n.z)+uProbeSH[3]*(2.0*0.511664*n.x)+uProbeSH[4]*(2.0*0.429043*n.x*n.y)+uProbeSH[5]*(2.0*0.429043*n.y*n.z)+uProbeSH[6]*(0.743125*n.z*n.z-0.247708)+uProbeSH[7]*(2.0*0.429043*n.x*n.z)+uProbeSH[8]*(0.429043*(n.x*n.x-n.y*n.y)); }",
+        "vec3 irradiance=uAmbientColor+lightMapIrradiance;" =>
+            "vec3 irradiance=uAmbientColor+lightMapIrradiance+probeIrradiance(n);",
         "const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[];" =>
-            "const amb=[0,0,0], probe=[[0,0,0],[0,0,0],[0,0,0],[0,0,0]], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[];",
+            "const amb=[0,0,0], probe=new Array(12).fill(0), probeSigned=new Array(12).fill(0), probeSH=new Array(27).fill(0), dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; let probeCount=0;",
         "const addShadow=(kind,index,l)=>{" =>
-            "const addProbe=(coeffs,intensity)=>{ if(!coeffs) return; for(let i=0;i<4;i++){ const c=coeffs[i]||[0,0,0]; probe[i][0]+=c[0]*(intensity||0); probe[i][1]+=c[1]*(intensity||0); probe[i][2]+=c[2]*(intensity||0); } }; const addShadow=(kind,index,l)=>{",
+            "const addProbe=l=>{ if(!l.order1NonNegative&&probeCount>=MAX_PROBE) return; const k=l.intensity||0, order1=l.order1NonNegative?probe:probeSigned, off=l.order1NonNegative?0:12*probeCount++, coeffs=l.coeffs||[], sh=l.sh||[]; if(off>=order1.length) order1.push(0,0,0,0,0,0,0,0,0,0,0,0); for(let i=0;i<4;i++){ const c=coeffs[i]||ORIGIN3; for(let j=0;j<3;j++) order1[off+3*i+j]+=c[j]*k; } for(let i=0;i<sh.length&&i<9;i++) for(let j=0;j<3;j++) probeSH[3*i+j]+=sh[i][j]*k; }; const addShadow=(kind,index,l)=>{",
         "const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)];" =>
             "const color=l.color||[1,1,1], scaled=[color[0]*(l.intensity||0),color[1]*(l.intensity||0),color[2]*(l.intensity||0)];",
         "} else if(l.type===\"directional\" && dirs.length<MAX_DIR){" =>
-            "} else if(l.type===\"lightProbe\"){ addProbe(l.coeffs,l.intensity||0); } else if(l.type===\"directional\" && dirs.length<MAX_DIR){",
+            "} else if(l.type===\"lightProbe\"){ addProbe(l); } else if(l.type===\"directional\" && dirs.length<MAX_DIR){",
         "return {ambient:amb,dirCount:" =>
-            "return {ambient:amb,probeCoeffs:probe.flat(),dirCount:",
+            "return {ambient:amb,probeCoeffs:probe.flat(),probeSigned:probeSigned,probeCount:probeCount,probeSH:probeSH,dirCount:",
         "uniform3v(p,\"uAmbientColor\",light.ambient);" =>
-            "uniform3v(p,\"uAmbientColor\",light.ambient); uniform3v(p,\"uProbeCoeff[0]\",light.probeCoeffs||new Array(12).fill(0));",
+            "uniform3v(p,\"uAmbientColor\",light.ambient); uniform3v(p,\"uProbeCoeff[0]\",light.probeCoeffs); uniform3v(p,\"uProbeSigned[0]\",light.probeSigned); uniform1i(p,\"uProbeCount\",light.probeCount); uniform3v(p,\"uProbeSH[0]\",light.probeSH);",
         "const int MAX_DIR=4; const int MAX_POINT=4; const int MAX_SPOT=4; const int MAX_HEMI=4; const int MAX_RECT=4;" =>
-            "const int MAX_DIR=$max_dir; const int MAX_POINT=$max_point; const int MAX_SPOT=$max_spot; const int MAX_HEMI=$max_hemi; const int MAX_RECT=$max_rect;",
+            "const int MAX_DIR=$max_dir; const int MAX_POINT=$max_point; const int MAX_SPOT=$max_spot; const int MAX_HEMI=$max_hemi; const int MAX_RECT=$max_rect; const int MAX_PROBE=$max_probe;",
         "const MAX_DIR=4, MAX_POINT=4, MAX_SPOT=4, MAX_HEMI=4, MAX_RECT=4;" =>
-            "const MAX_DIR=$max_dir, MAX_POINT=$max_point, MAX_SPOT=$max_spot, MAX_HEMI=$max_hemi, MAX_RECT=$max_rect;",
+            "const MAX_DIR=$max_dir, MAX_POINT=$max_point, MAX_SPOT=$max_spot, MAX_HEMI=$max_hemi, MAX_RECT=$max_rect; const MAX_PROBE=$max_probe;",
     )
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
