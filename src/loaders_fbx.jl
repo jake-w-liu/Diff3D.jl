@@ -783,6 +783,9 @@ mutable struct _FBXState
     tdata::IdDict{AbstractObject3D,_FBXTransformData}
     world::IdDict{AbstractObject3D,Mat4{Float64}}       # three.js matrixWorld as last stored
     user_data::IdDict{AbstractObject3D,Dict{String,Any}}
+    vertex_colors::Base.IdSet{Any}                  # materials createMesh turns vertexColors on
+    multi_material::IdDict{AbstractObject3D,Int}    # Group standing for a multi-material Mesh => its part count
+    skinned::Vector{Tuple{SkinnedMesh,Any}}         # each SkinnedMesh and its _FBXGeometry
 end
 
 _fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
@@ -1214,6 +1217,7 @@ function _fbx_parse_models(st::_FBXState, skeletons, geometry_map, material_map)
         push!(models, (id, model))
         index[id] = model
     end
+    _fbx_apply_vertex_colors!(st, models)
     return models, index
 end
 
@@ -1295,8 +1299,8 @@ function _fbx_global_settings!(st::_FBXState)
 end
 
 # ========================== Not read yet ==========================
-# Geometry, materials, textures, skin binding and animation follow in later
-# commits; until then a file that has them is rejected.
+# Materials, textures, skin binding and animation follow in later commits;
+# until then a file that has them is rejected.
 
 function _fbx_pending(st::_FBXState, kind::String)
     _fbx_objects_of(st, kind) === nothing || _fbx_error("Objects.$kind is not read yet")
@@ -1305,9 +1309,6 @@ end
 _fbx_parse_images(st::_FBXState) = _fbx_pending(st, "Video")
 _fbx_parse_textures(st::_FBXState, images) = _fbx_pending(st, "Texture")
 _fbx_parse_materials(st::_FBXState, textures) = _fbx_pending(st, "Material")
-_fbx_parse_geometries(st::_FBXState, deformers) = _fbx_pending(st, "Geometry")
-_fbx_create_mesh(st::_FBXState, conn, geometry_map, material_map, what) = _fbx_error("$what: meshes are not read yet")
-_fbx_create_curve(st::_FBXState, conn, geometry_map, what) = _fbx_error("$what: NURBS curves are not read yet")
 function _fbx_bind_skeletons!(st::_FBXState, skeletons, geometry_map, index)
     isempty(skeletons) || _fbx_error("skins are not read yet")
     return nothing
@@ -1390,6 +1391,654 @@ function _fbx_parse_deformers(st::_FBXState)
     return (skeletons=skeletons, morph_targets=morphs)
 end
 
+# ========================== Geometry ==========================
+
+# A geometry of geometryMap (GeometryParser, FBXLoader.js:1690-2624):
+# skin_indices are three.js's 0-based positions in the skeleton's clusters,
+# skin_weights its Float32 skinWeight attribute.
+mutable struct _FBXGeometry
+    geometry::BufferGeometry
+    skeleton::Union{Nothing,_FBXSkeleton}
+    skin_indices::Vector{NTuple{4,Int}}
+    skin_weights::Vector{NTuple{4,Float64}}
+    morph_names::Vector{String}
+end
+
+# A LayerElement (parseNormals, parseUVs, parseVertexColors and
+# parseMaterialIndices, FBXLoader.js:2449-2572) as getData (4428-4458) reads it.
+struct _FBXLayer
+    data_size::Int
+    buffer::Vector{Float64}
+    indices::Vector{Int}
+    mapping::Int            # 1 ByPolygonVertex, 2 ByPolygon, 3 ByVertice, 4 AllSame, 0 other
+    mapping_name::Any
+    index_to_direct::Bool
+    what::String
+end
+
+function _fbx_numbers(a, what::AbstractString)
+    a isa AbstractVector || _fbx_error("$what is not an array")
+    out = Vector{Float64}(undef, length(a))
+    @inbounds for k in eachindex(a)
+        x = a[k]
+        (x isa Real && !(x isa Bool)) || _fbx_error("$what holds $(repr(x)), which is not a number")
+        out[k - firstindex(a) + 1] = Float64(x)
+    end
+    return out
+end
+
+function _fbx_ints(a, what::AbstractString)
+    a isa AbstractVector || _fbx_error("$what is not an array")
+    out = Vector{Int}(undef, length(a))
+    @inbounds for k in eachindex(a)
+        x = a[k]
+        (x isa Real && !(x isa Bool) && isfinite(x) && isinteger(x) && abs(x) <= 2.0^53) ||
+            _fbx_error("$what holds $(repr(x)), which is not a whole number")
+        out[k - firstindex(a) + 1] = Int(x)
+    end
+    return out
+end
+
+function _fbx_layer(node, data_size::Int, key::String, index_key, what::String)
+    node isa _FBXObj || _fbx_error("$what is not a node")
+    mapping_name = _fbx_get(node, "MappingInformationType")
+    mapping = mapping_name == "ByPolygonVertex" ? 1 : mapping_name == "ByPolygon" ? 2 :
+              mapping_name == "ByVertice" ? 3 : mapping_name == "AllSame" ? 4 : 0
+    direct = _fbx_get(node, "ReferenceInformationType") == "IndexToDirect"
+    buffer = _fbx_numbers(_fbx_array_of(node, key, what), "$what $key")
+    indices = Int[]
+    if direct && index_key !== nothing
+        for k in index_key
+            if _fbx_has(node, k)
+                indices = _fbx_ints(_fbx_array_of(node, k, what), "$what $k")
+                break
+            end
+        end
+    end
+    return _FBXLayer(data_size, buffer, indices, mapping, mapping_name, direct, what)
+end
+
+# parseVertexColors converts the sRGB colours to the linear working space
+# (ColorManagement.colorSpaceToWorking), leaving alpha.
+function _fbx_color_layer(node, what::String)
+    l = _fbx_layer(node, 4, "Colors", ("ColorIndex",), what)
+    if l.index_to_direct && !_fbx_has(node, "ColorIndex")
+        _fbx_error("$what is IndexToDirect and has no ColorIndex")
+    end
+    b = l.buffer
+    @inbounds for i in eachindex(b)
+        (i - 1) % 4 < 3 && (b[i] = _fbx_srgb_to_linear(b[i]))
+    end
+    return l
+end
+
+function _fbx_material_layer(node, what::String)
+    node isa _FBXObj || _fbx_error("$what is not a node")
+    mapping_name = _fbx_get(node, "MappingInformationType")
+    direct = _fbx_get(node, "ReferenceInformationType") == "IndexToDirect"
+    if mapping_name == "NoMappingInformation"
+        return _FBXLayer(1, [0.0], [0], 4, "AllSame", direct, what)
+    end
+    buffer = _fbx_numbers(_fbx_array_of(node, "Materials", what), "$what Materials")
+    mapping = mapping_name == "ByPolygonVertex" ? 1 : mapping_name == "ByPolygon" ? 2 :
+              mapping_name == "ByVertice" ? 3 : mapping_name == "AllSame" ? 4 : 0
+    return _FBXLayer(1, buffer, collect(0:(length(buffer) - 1)), mapping, mapping_name, direct, what)
+end
+
+# getData: the 0-based offset of the element for this corner. An AllSame
+# layer reads element 0, as FBX defines it; three.js reads indices[0]
+# (undefined for a Direct layer, so NaN data) and, for IndexToDirect, indexes
+# twice (FBXLoader.js:4443-4451); the two agree for material layers.
+function _fbx_layer_offset(l::_FBXLayer, pvi::Int, poly::Int, vi::Int, need::Int)
+    m = l.mapping
+    index = m == 1 ? pvi : m == 2 ? poly : m == 3 ? vi : m == 4 ? 0 :
+            _fbx_error("$(l.what) has the unknown MappingInformationType $(repr(l.mapping_name))")
+    if l.index_to_direct
+        0 <= index < length(l.indices) || _fbx_error("$(l.what): element $index is outside its index array")
+        index = @inbounds l.indices[index + 1]
+    end
+    from = index * l.data_size
+    (index >= 0 && from + need <= length(l.buffer)) ||
+        _fbx_error("$(l.what): element $index is outside its data")
+    return from
+end
+
+struct _FBXGeoInfo{P<:AbstractVector{<:Real}}
+    positions::P                      # vertexPositions
+    base_positions::Vector{Float64}   # baseVertexPositions || vertexPositions (triangulation)
+    vertex_indices::Vector{Int}
+    color::Union{Nothing,_FBXLayer}
+    normal::Union{Nothing,_FBXLayer}
+    material::Union{Nothing,_FBXLayer}
+    uv::Vector{_FBXLayer}
+    weight_table::Union{Nothing,Dict{Int,Vector{Tuple{Int,Float64}}}}
+    what::String
+end
+
+struct _FBXBuffers
+    vertex::Vector{Float64}
+    normal::Vector{Float64}
+    colors::Vector{Float64}
+    uvs::Vector{Vector{Float64}}
+    material_index::Vector{Int}
+    weights::Vector{Float64}
+    weight_indices::Vector{Int}
+end
+
+# parseGeoNode (FBXLoader.js:1897-1969).
+function _fbx_geo_info(node::_FBXObj, skeleton, what::String)
+    vertices = _fbx_has(node, "Vertices") ? _fbx_numbers(_fbx_array_of(node, "Vertices", what), "$what Vertices") : Float64[]
+    indices = _fbx_has(node, "PolygonVertexIndex") ?
+        _fbx_ints(_fbx_array_of(node, "PolygonVertexIndex", what), "$what PolygonVertexIndex") : Int[]
+    layer0(key) = (l = _fbx_get(node, key); l === nothing ? nothing :
+                   (l isa _FBXObj ? _fbx_get(l, "0") : _fbx_error("$what $key is not a node")))
+    color = nothing
+    lc = _fbx_get(node, "LayerElementColor")
+    if _fbx_truthy(lc)
+        c0 = layer0("LayerElementColor")
+        c0 === nothing && _fbx_error("$what has no LayerElementColor 0")
+        _fbx_truthy(_fbx_get(c0, "Colors")) && (color = _fbx_color_layer(c0, "$what LayerElementColor"))
+    end
+    material = nothing
+    if _fbx_truthy(_fbx_get(node, "LayerElementMaterial"))
+        m0 = layer0("LayerElementMaterial")
+        m0 === nothing && _fbx_error("$what has no LayerElementMaterial 0")
+        material = _fbx_material_layer(m0, "$what LayerElementMaterial")
+    end
+    normal = nothing
+    if _fbx_truthy(_fbx_get(node, "LayerElementNormal"))
+        n0 = layer0("LayerElementNormal")
+        n0 === nothing && _fbx_error("$what has no LayerElementNormal 0")
+        normal = _fbx_layer(n0, 3, "Normals", ("NormalIndex", "NormalsIndex"), "$what LayerElementNormal")
+    end
+    uv = _FBXLayer[]
+    luv = _fbx_get(node, "LayerElementUV")
+    if _fbx_truthy(luv)
+        luv isa _FBXObj || _fbx_error("$what LayerElementUV is not a node")
+        i = 0
+        while _fbx_truthy(_fbx_get(luv, string(i)))
+            u = _fbx_get(luv, string(i))
+            if _fbx_truthy(_fbx_get(u, "UV"))
+                l = _fbx_layer(u, 2, "UV", ("UVIndex",), "$what LayerElementUV $i")
+                l.index_to_direct && !_fbx_has(u, "UVIndex") && _fbx_error("$what LayerElementUV $i is IndexToDirect and has no UVIndex")
+                push!(uv, l)
+            end
+            i += 1
+        end
+    end
+    table = nothing
+    if skeleton !== nothing
+        # skinIndex is a Uint16BufferAttribute.
+        length(skeleton.raw_bones) <= 65536 || _fbx_error("$what has more than 65536 clusters")
+        table = Dict{Int,Vector{Tuple{Int,Float64}}}()
+        for (i, raw) in enumerate(skeleton.raw_bones), (j, index) in enumerate(raw.indices)
+            push!(get!(() -> Tuple{Int,Float64}[], table, index), (i - 1, raw.weights[j]))
+        end
+    end
+    return _FBXGeoInfo(vertices, vertices, indices, color, normal, material, uv, table, what)
+end
+
+# Vector3 arithmetic in three.js's operation order.
+_fbx_v3_normalize(x, y, z) = (l = sqrt(x * x + y * y + z * z); s = 1 / (l == 0 || isnan(l) ? 1.0 : l); (x * s, y * s, z * s))
+_fbx_v3_cross(ax, ay, az, bx, by, bz) = (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+
+# The triangles of one polygon (genFace, FBXLoader.js:2211-2257): earcut on
+# the polygon projected onto its Newell plane (getNormalNewell,
+# getNormalTangentAndBitangent and flattenVertex, 2164-2208).
+function _fbx_face_triangles(positions::Vector{Float64}, face::Vector{Int}, n::Int, what::String)
+    n == 3 && return NTuple{3,Int}[(0, 1, 2)]
+    nx = ny = nz = 0.0
+    @inbounds for i in 1:n
+        a = face[3i - 2]; b = face[3(i % n + 1) - 2]
+        cx, cy, cz = positions[a + 1], positions[a + 2], positions[a + 3]
+        dx, dy, dz = positions[b + 1], positions[b + 2], positions[b + 3]
+        nx += (cy - dy) * (cz + dz)
+        ny += (cz - dz) * (cx + dx)
+        nz += (cx - dx) * (cy + dy)
+    end
+    nx, ny, nz = _fbx_v3_normalize(nx, ny, nz)
+    ux, uy, uz = abs(nz) > 0.5 ? (0.0, 1.0, 0.0) : (0.0, 0.0, 1.0)
+    tx, ty, tz = _fbx_v3_normalize(_fbx_v3_cross(ux, uy, uz, nx, ny, nz)...)
+    bx, by, bz = _fbx_v3_normalize(_fbx_v3_cross(nx, ny, nz, tx, ty, tz)...)
+    contour = Vector{Vec2{Float64}}(undef, n)
+    @inbounds for i in 1:n
+        a = face[3i - 2]
+        x, y, z = positions[a + 1], positions[a + 2], positions[a + 3]
+        contour[i] = Vec2(x * tx + y * ty + z * tz, x * bx + y * by + z * bz)
+    end
+    tris = _fmt_with_context(() -> shape_utils_triangulate_shape(contour), "FBX: $what polygon")
+    return NTuple{3,Int}[(t[1] - 1, t[2] - 1, t[3] - 1) for t in tris]
+end
+
+function _fbx_push_face!(b::_FBXBuffers, info::_FBXGeoInfo, face::Vector{Int}, n::Int, material::Int,
+                         normals::Vector{Float64}, colors::Vector{Float64}, uvs::Vector{Vector{Float64}},
+                         weights::Vector{Float64}, weight_indices::Vector{Int})
+    n >= 3 || _fbx_error("$(info.what) has a polygon with $n vertices")
+    for (i0, i1, i2) in _fbx_face_triangles(info.base_positions, face, n, info.what)
+        for c in (i0, i1, i2)
+            p = face[3c + 1]
+            push!(b.vertex, info.positions[p + 1], info.positions[p + 2], info.positions[p + 3])
+        end
+        if info.weight_table !== nothing
+            for c in (i0, i1, i2), k in 1:4
+                push!(b.weights, weights[4c + k])
+            end
+            for c in (i0, i1, i2), k in 1:4
+                push!(b.weight_indices, weight_indices[4c + k])
+            end
+        end
+        if info.color !== nothing
+            for c in (i0, i1, i2)
+                push!(b.colors, colors[3c + 1], colors[3c + 2], colors[3c + 3])
+            end
+        end
+        if info.material !== nothing && info.material.mapping != 4
+            push!(b.material_index, material, material, material)
+        end
+        if info.normal !== nothing
+            for c in (i0, i1, i2)
+                push!(b.normal, normals[3c + 1], normals[3c + 2], normals[3c + 3])
+            end
+        end
+        for (j, _) in enumerate(info.uv)
+            j > length(b.uvs) && push!(b.uvs, Float64[])
+            for c in (i0, i1, i2)
+                push!(b.uvs[j], uvs[j][2c + 1], uvs[j][2c + 2])
+            end
+        end
+    end
+    return nothing
+end
+
+# genBuffers (FBXLoader.js:1971-2161).
+function _fbx_gen_buffers(info::_FBXGeoInfo)
+    b = _FBXBuffers(Float64[], Float64[], Float64[], Vector{Float64}[], Int[], Float64[], Int[])
+    poly = 0
+    n = 0
+    face = Int[]; normals = Float64[]; colors = Float64[]
+    uvs = [Float64[] for _ in info.uv]; weights = Float64[]; weight_indices = Int[]
+    material = 0
+    npos = min(length(info.positions), length(info.base_positions))
+    for (k, raw) in enumerate(info.vertex_indices)
+        pvi = k - 1
+        vi = raw
+        end_of_face = false
+        if raw < 0
+            raw >= -2^31 || _fbx_error("$(info.what) PolygonVertexIndex holds $raw, outside the 32-bit range")
+            vi = ~raw
+            end_of_face = true
+        end
+        vi < 2^31 || _fbx_error("$(info.what) PolygonVertexIndex holds $vi, outside the 32-bit range")
+        3vi + 3 <= npos || _fbx_error("$(info.what) polygon vertex $vi is not in Vertices")
+        push!(face, 3vi, 3vi + 1, 3vi + 2)
+        if info.color !== nothing
+            o = _fbx_layer_offset(info.color, pvi, poly, vi, 3)
+            push!(colors, info.color.buffer[o + 1], info.color.buffer[o + 2], info.color.buffer[o + 3])
+        end
+        if info.weight_table !== nothing
+            ws = Float64[]; is = Int[]
+            for (id, w) in get(info.weight_table, vi, Tuple{Int,Float64}[])
+                push!(ws, w); push!(is, id)
+            end
+            if length(ws) > 4
+                # Keep the four largest weights, by three.js's insertion (2042-2079).
+                windex = [0, 0, 0, 0]; wsel = [0.0, 0.0, 0.0, 0.0]
+                for (wi, w0) in enumerate(ws)
+                    cw = w0; ci = is[wi]
+                    for c in 1:4
+                        if cw > wsel[c]
+                            wsel[c], cw = cw, wsel[c]
+                            windex[c], ci = ci, windex[c]
+                        end
+                    end
+                end
+                ws, is = wsel, windex
+            end
+            while length(ws) < 4
+                push!(ws, 0.0); push!(is, 0)
+            end
+            append!(weights, view(ws, 1:4)); append!(weight_indices, view(is, 1:4))
+        end
+        if info.normal !== nothing
+            o = _fbx_layer_offset(info.normal, pvi, poly, vi, 3)
+            push!(normals, info.normal.buffer[o + 1], info.normal.buffer[o + 2], info.normal.buffer[o + 3])
+        end
+        if info.material !== nothing && info.material.mapping != 4
+            v = info.material.buffer[_fbx_layer_offset(info.material, pvi, poly, vi, 1) + 1]
+            isinteger(v) || _fbx_error("$(info.what) has the material index $v")
+            material = v < 0 ? 0 : Int(v)   # negative indices fall back to 0 (2110-2115)
+        end
+        for (j, l) in enumerate(info.uv)
+            o = _fbx_layer_offset(l, pvi, poly, vi, 2)
+            push!(uvs[j], l.buffer[o + 1], l.buffer[o + 2])
+        end
+        n += 1
+        if end_of_face
+            _fbx_push_face!(b, info, face, n, material, normals, colors, uvs, weights, weight_indices)
+            poly += 1
+            n = 0
+            empty!(face); empty!(normals); empty!(colors); foreach(empty!, uvs); empty!(weights); empty!(weight_indices)
+        end
+    end
+    n == 0 || _fbx_error("$(info.what) PolygonVertexIndex ends inside a polygon")
+    return b
+end
+
+# Float32BufferAttribute values, finite.
+function _fbx_f32(values::Vector{Float64}, what::String)
+    out = Vector{Float64}(undef, length(values))
+    @inbounds for i in eachindex(values)
+        v = Float64(Float32(values[i]))
+        isfinite(v) || _fbx_error("$what holds a value that is not finite as a 32-bit float")
+        out[i] = v
+    end
+    return out
+end
+
+# BufferAttribute.applyMatrix4 on Float32 positions (Vector3.applyMatrix4 of an affine matrix).
+function _fbx_transform_positions!(p::Vector{Float64}, m::Mat4{Float64}, what::String)
+    e = m.e
+    @inbounds for i in 1:3:length(p)
+        x, y, z = p[i], p[i + 1], p[i + 2]
+        w = 1 / (e[4] * x + e[8] * y + e[12] * z + e[16])
+        p[i] = Float64(Float32((e[1] * x + e[5] * y + e[9] * z + e[13]) * w))
+        p[i + 1] = Float64(Float32((e[2] * x + e[6] * y + e[10] * z + e[14]) * w))
+        p[i + 2] = Float64(Float32((e[3] * x + e[7] * y + e[11] * z + e[15]) * w))
+        isfinite(p[i]) && isfinite(p[i + 1]) && isfinite(p[i + 2]) ||
+            _fbx_error("$what has a transformed position that is not finite")
+    end
+    return p
+end
+
+# Matrix3.getNormalMatrix (setFromMatrix4, invert, transpose) and
+# BufferAttribute.applyNormalMatrix (applyMatrix3, normalize).
+function _fbx_transform_normals!(nrm::Vector{Float64}, m::Mat4{Float64})
+    e = m.e
+    n11, n21, n31, n12, n22, n32, n13, n23, n33 = e[1], e[2], e[3], e[5], e[6], e[7], e[9], e[10], e[11]
+    t11 = n33 * n22 - n32 * n23
+    t12 = n32 * n13 - n33 * n12
+    t13 = n23 * n12 - n22 * n13
+    det = n11 * t11 + n21 * t12 + n31 * t13
+    te = if det == 0
+        ntuple(_ -> 0.0, 9)
+    else
+        d = 1 / det
+        (t11 * d, (n31 * n23 - n33 * n21) * d, (n32 * n21 - n31 * n22) * d,
+         t12 * d, (n33 * n11 - n31 * n13) * d, (n31 * n12 - n32 * n11) * d,
+         t13 * d, (n21 * n13 - n23 * n11) * d, (n22 * n11 - n21 * n12) * d)
+    end
+    # transpose
+    a = (te[1], te[4], te[7], te[2], te[5], te[8], te[3], te[6], te[9])
+    @inbounds for i in 1:3:length(nrm)
+        x, y, z = nrm[i], nrm[i + 1], nrm[i + 2]
+        x, y, z = _fbx_v3_normalize(a[1] * x + a[4] * y + a[7] * z, a[2] * x + a[5] * y + a[8] * z,
+                                    a[3] * x + a[6] * y + a[9] * z)
+        nrm[i], nrm[i + 1], nrm[i + 2] = Float64(Float32(x)), Float64(Float32(y)), Float64(Float32(z))
+    end
+    return nrm
+end
+
+# The geometric transform of a mesh's first model (parseMeshGeometry, 1778-1791).
+function _fbx_geometric_transform(model::_FBXObj, what::String)
+    td = _FBXTransformData()
+    _fbx_has(model, "RotationOrder") && (td.euler_order = _fbx_euler_order(_fbx_pvalue(model, "RotationOrder")))
+    _fbx_has(model, "InheritType") && (td.inherit_type = _fbx_parse_int_value(_fbx_pvalue(model, "InheritType")))
+    td.translation = _fbx_vec3(_fbx_pvalue(model, "GeometricTranslation"), "$what GeometricTranslation")
+    td.rotation = _fbx_vec3(_fbx_pvalue(model, "GeometricRotation"), "$what GeometricRotation")
+    td.scale = _fbx_vec3(_fbx_pvalue(model, "GeometricScaling"), "$what GeometricScaling")
+    return _fbx_generate_transform(td, what)
+end
+
+# parseMeshGeometry and genGeometry (FBXLoader.js:1746-1895).
+function _fbx_mesh_geometry(st::_FBXState, id::Int64, node::_FBXObj, deformers)
+    what = "geometry $id"
+    conn = _fbx_conn(st, id, what)
+    isempty(conn.parents) && return nothing
+    first_model = _fbx_object(st, "Model", conn.parents[1].id)
+    first_model === nothing && _fbx_error("$what is attached to $(conn.parents[1].id), which is not a model")
+    skeleton = nothing
+    morphs = _FBXMorphTarget[]
+    for child in conn.children
+        for s in deformers.skeletons
+            s.id == child.id && (skeleton = s)
+        end
+        for m in deformers.morph_targets
+            m.id == child.id && push!(morphs, m)
+        end
+    end
+    transform = _fbx_geometric_transform(first_model, "model $(conn.parents[1].id)")
+    info = _fbx_geo_info(node, skeleton, what)
+    b = _fbx_gen_buffers(info)
+    positions = _fbx_transform_positions!(_fbx_f32(b.vertex, "$what positions"), transform, what)
+    nv = length(positions) ÷ 3
+    geo = BufferGeometry(positions, Float64[], Float64[], collect(1:nv), nv, nv ÷ 3)
+    isempty(b.colors) || set_attribute!(geo, :color, _fbx_f32(b.colors, "$what colours"), 3)
+    skin_indices = NTuple{4,Int}[]
+    skin_weights = NTuple{4,Float64}[]
+    if skeleton !== nothing
+        w = _fbx_f32(b.weights, "$what skin weights")
+        for k in 1:4:length(w)
+            push!(skin_weights, (w[k], w[k + 1], w[k + 2], w[k + 3]))
+            push!(skin_indices, (b.weight_indices[k], b.weight_indices[k + 1], b.weight_indices[k + 2], b.weight_indices[k + 3]))
+        end
+    end
+    isempty(b.normal) || (geo.normals = _fbx_transform_normals!(_fbx_f32(b.normal, "$what normals"), transform))
+    for (i, uv) in enumerate(b.uvs)
+        data = _fbx_f32(uv, "$what UVs")
+        # three.js names the sets uv, uv1, uv2...; Diff3D's second set is :uv2.
+        i == 1 ? (geo.uvs = data) : set_attribute!(geo, Symbol("uv", i), data, 2)
+    end
+    mat = info.material
+    if mat !== nothing && mat.mapping != 4
+        # Rendering groups from the per-corner material indices (1848-1889),
+        # in faces: start (1-based) and count, as Diff3D groups are.
+        mi = b.material_index
+        start = 0
+        for i in 2:length(mi)
+            if mi[i] != mi[i - 1]
+                push!(geo.groups, (start ÷ 3 + 1, (i - 1 - start) ÷ 3, mi[i - 1]))
+                start = i - 1
+            end
+        end
+        isempty(mi) || push!(geo.groups, (start ÷ 3 + 1, (length(mi) - start) ÷ 3, mi[end]))
+    end
+    names = _fbx_add_morph_targets!(st, geo, node, morphs, transform, what)
+    return _FBXGeometry(geo, skeleton, skin_indices, skin_weights, names)
+end
+
+# addMorphTargets and genMorphGeometry (FBXLoader.js:2370-2446). The deltas
+# take the geometric transform without its translation. A morph's Vertices
+# are per control point (three.js sizes the array by the expanded vertex
+# count and ignores indices beyond it, reading NaN for them).
+function _fbx_add_morph_targets!(st::_FBXState, geo::BufferGeometry, node::_FBXObj, morphs, transform::Mat4{Float64}, what::String)
+    names = String[]
+    isempty(morphs) && return names
+    e = transform.e
+    delta_transform = Mat4(ntuple(k -> k in (13, 14, 15) ? 0.0 : e[k], 16))
+    base = _fbx_has(node, "Vertices") ? _fbx_numbers(_fbx_array_of(node, "Vertices", what), "$what Vertices") : Float64[]
+    indices = _fbx_has(node, "PolygonVertexIndex") ?
+        _fbx_ints(_fbx_array_of(node, "PolygonVertexIndex", what), "$what PolygonVertexIndex") : Int[]
+    for morph in morphs, raw in morph.raw_targets
+        shape = _fbx_object(st, "Geometry", raw.geo_id)
+        shape === nothing && continue
+        swhat = "shape geometry $(raw.geo_id)"
+        sparse = _fbx_has(shape, "Vertices") ? _fbx_numbers(_fbx_array_of(shape, "Vertices", swhat), "$swhat Vertices") : Float64[]
+        sidx = _fbx_has(shape, "Indexes") ? _fbx_ints(_fbx_array_of(shape, "Indexes", swhat), "$swhat Indexes") : Int[]
+        deltas = zeros(Float64, length(base))
+        for (i, vi) in enumerate(sidx)
+            (vi >= 0 && 3vi + 3 <= length(deltas)) || _fbx_error("$swhat Indexes holds $vi, which is not a vertex of $what")
+            3i <= length(sparse) || _fbx_error("$swhat has fewer Vertices than Indexes")
+            for k in 1:3
+                deltas[3vi + k] = Float64(Float32(sparse[3i - 3 + k]))   # a Float32Array
+            end
+        end
+        info = _FBXGeoInfo(deltas, base, indices, nothing, nothing, nothing, _FBXLayer[], nothing, swhat)
+        b = _fbx_gen_buffers(info)
+        data = _fbx_transform_positions!(_fbx_f32(b.vertex, "$swhat positions"), delta_transform, swhat)
+        set_attribute!(geo, _morph_position_symbol(length(names) + 1), data, 3)
+        name = _fbx_truthy(raw.name) ? raw.name : _fbx_get(shape, "attrName")
+        push!(names, _fbx_truthy(name) ? string(name) : string(length(names)))
+    end
+    return names
+end
+
+# parseNurbsGeometry (FBXLoader.js:2575-2622). The curve is sampled over its
+# B-spline domain [knots[degree], knots[n]]; three.js samples the whole knot
+# vector of an open curve, which is the same for the clamped knot vectors
+# FBX writes.
+function _fbx_nurbs_geometry(id::Int64, node::_FBXObj)
+    what = "NURBS geometry $id"
+    # parseInt( geoNode.Order ); three.js logs NaN and returns an empty geometry.
+    order = _fbx_get(node, "Order")
+    n = order isa AbstractString ? _js_parse_int(order) : _fbx_number(order)
+    (n !== nothing && isfinite(n) && 1 <= n < 2.0^31) || _fbx_error("$what has the Order $(repr(order))")
+    degree = Int(trunc(n)) - 1
+    knots = _fbx_numbers(_fbx_array_of(node, "KnotVector", what), "$what KnotVector")
+    pts = _fbx_numbers(_fbx_array_of(node, "Points", what), "$what Points")
+    length(pts) % 4 == 0 || _fbx_error("$what Points is not a list of 4D points")
+    cps = [Vec4(pts[k], pts[k + 1], pts[k + 2], pts[k + 3]) for k in 1:4:length(pts)]
+    isempty(cps) && _fbx_error("$what has no Points")
+    form = _fbx_get(node, "Form")
+    if form == "Closed"
+        push!(cps, cps[1])
+    elseif form == "Periodic"
+        degree <= length(cps) || _fbx_error("$what has degree $degree and $(length(cps)) points")
+        append!(cps, cps[1:degree])
+    end
+    points = _fmt_with_context("FBX: $what") do
+        get_points(NURBSCurve(degree, knots, cps), length(cps) * 12)
+    end
+    flat = Float64[]
+    for p in points
+        push!(flat, p.x, p.y, p.z)
+    end
+    pos = _fbx_f32(flat, "$what points")
+    return _FBXGeometry(BufferGeometry(pos, Float64[], Float64[], Int[], length(points), 0), nothing,
+                        NTuple{4,Int}[], NTuple{4,Float64}[], String[])
+end
+
+# GeometryParser.parse (FBXLoader.js:1699-1728): every Geometry, in key
+# order; nothing for one three.js maps to undefined (a Shape, or a mesh no
+# model uses).
+function _fbx_parse_geometries(st::_FBXState, deformers)
+    out = Dict{Int64,Union{Nothing,_FBXGeometry}}()
+    for (id, node) in _fbx_object_entries(st, "Geometry")
+        type = _fbx_get(node, "attrType")
+        out[id] = type == "Mesh" ? _fbx_mesh_geometry(st, id, node, deformers) :
+                  type == "NurbsCurve" ? _fbx_nurbs_geometry(id, node) : nothing
+    end
+    return out
+end
+
+# ========================== Meshes and curves ==========================
+
+# MeshPhongMaterial({ color: 0xcccccc }) and LineBasicMaterial({ color:
+# 0x3300ff }) through ColorManagement (sRGB hex to linear).
+_fbx_hex_color(h::Integer) = Color3(_fbx_srgb_to_linear(((h >> 16) & 255) / 255),
+                                    _fbx_srgb_to_linear(((h >> 8) & 255) / 255),
+                                    _fbx_srgb_to_linear((h & 255) / 255))
+
+function _fbx_mesh_object(st::_FBXState, g::_FBXGeometry, geo::BufferGeometry, material, range)
+    names = g.morph_names
+    if g.skeleton !== nothing
+        r = range === nothing ? eachindex(g.skin_indices) : range
+        idx = NTuple{4,Int}[(i[1] + 1, i[2] + 1, i[3] + 1, i[4] + 1) for i in g.skin_indices[r]]
+        sm = SkinnedMesh(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing, AbstractObject3D[], true, "", _next_id(),
+                         geo, material, false, false, Skeleton(Bone[], Mat4{Float64}[]), idx, g.skin_weights[r],
+                         zeros(length(names)), copy(names), :attached, Mat4(), Mat4(), 0.0)
+        push!(st.skinned, (sm, g))
+        return sm
+    end
+    return Mesh(geo, material; name="", morph_target_influences=zeros(length(names)), morph_target_names=names)
+end
+
+# SkinnedMesh.normalizeSkinWeights (three.js): scale each weight vector to a
+# Manhattan length of 1, or (1, 0, 0, 0) when it is zero; stored as Float32.
+function _fbx_normalize_skin_weights!(g::_FBXGeometry, what::String)
+    for (k, w) in enumerate(g.skin_weights)
+        all(x -> x >= 0, w) || _fbx_error("$what has a negative skin weight")
+        s = 1.0 / (abs(w[1]) + abs(w[2]) + abs(w[3]) + abs(w[4]))
+        g.skin_weights[k] = s == Inf ? (1.0, 0.0, 0.0, 0.0) :
+            (Float64(Float32(w[1] * s)), Float64(Float32(w[2] * s)), Float64(Float32(w[3] * s)), Float64(Float32(w[4] * s)))
+    end
+    return g
+end
+
+# createMesh (FBXLoader.js:1370-1464). A mesh drawn with several materials
+# is a three.js Mesh with a material array and draw groups; Diff3D draws one
+# material per mesh, so it becomes a Group holding one mesh per group (as the
+# Collada and OBJ loaders do). Without groups every polygon uses the first
+# material, as FBX defines it (three.js draws nothing for a material array
+# without groups).
+function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_map, what)
+    g = nothing
+    found = false
+    materials = Any[]
+    for child in conn.children
+        if haskey(geometry_map, child.id)
+            g = geometry_map[child.id]; found = true
+        end
+        haskey(material_map, child.id) && push!(materials, material_map[child.id])
+    end
+    g === nothing && _fbx_error(found ? "$what uses a geometry three.js does not build (a Shape, or one with no model)" :
+                                        "$what has no geometry")
+    geo = g.geometry
+    # A material array only when several materials are connected (1394-1410);
+    # the default material the groups may add below joins that array only.
+    is_array = length(materials) > 1
+    isempty(materials) && push!(materials, MeshPhongMaterial(; color=_fbx_hex_color(0xcccccc)))
+    if has_attribute(geo, :color)
+        foreach(m -> push!(st.vertex_colors, m), materials)
+    end
+    if !isempty(geo.groups)
+        default = false
+        for (k, (s, c, m)) in enumerate(geo.groups)
+            if m < 0 || m >= length(materials)
+                geo.groups[k] = (s, c, length(materials))
+                default = true
+            end
+        end
+        default && push!(materials, MeshPhongMaterial())
+    end
+    g.skeleton === nothing || _fbx_normalize_skin_weights!(g, what)
+    if is_array && !isempty(geo.groups)
+        holder = Group(; name="")
+        st.multi_material[holder] = length(geo.groups)
+        for (s, c, m) in geo.groups
+            range = (3s - 2):(3(s + c - 1))
+            part = _dae_geometry_part(geo, range, true)
+            add!(holder, _fbx_mesh_object(st, g, part, materials[m + 1], range))
+        end
+        return holder
+    end
+    return _fbx_mesh_object(st, g, geo, materials[1], nothing)
+end
+
+# createCurve (FBXLoader.js:1466-1484).
+function _fbx_create_curve(st::_FBXState, conn::_FBXConn, geometry_map, what)
+    g = nothing
+    for child in conn.children
+        haskey(geometry_map, child.id) && (g = geometry_map[child.id])
+    end
+    g === nothing && _fbx_error("$what has no geometry")
+    return LineObject(g.geometry, LineBasicMaterial(; color=_fbx_hex_color(0x3300ff), linewidth=1.0); name="")
+end
+
+# material.vertexColors = true (createMesh, 1412-1420) changes the shared
+# material, so every mesh drawn with it gets vertex colours.
+function _fbx_apply_vertex_colors!(st::_FBXState, models)
+    isempty(st.vertex_colors) && return nothing
+    swapped = IdDict{Any,Any}()
+    swap(m) = m in st.vertex_colors ? get!(() -> _replace_field_value(m, :vertex_colors, true), swapped, m) : m
+    for (_, model) in models
+        objs = haskey(st.multi_material, model) ? get_children(model) : (model,)
+        for o in objs
+            (o isa Mesh || o isa SkinnedMesh) && (o.material = swap(o.material))
+        end
+    end
+    return nothing
+end
+
 # ========================== Scene ==========================
 
 """
@@ -1468,7 +2117,8 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
     root = st.root
     # Light targets are children of the root group in three.js (setLookAtProperties, 1534).
     target_lights = Base.IdSet{Any}(first.(targets))
-    if length(get_children(root)) + length(target_lights) == 1 && get_children(root)[1] isa Group
+    if length(get_children(root)) + length(target_lights) == 1 && get_children(root)[1] isa Group &&
+       !haskey(st.multi_material, get_children(root)[1])
         child = get_children(root)[1]
         merge!(get!(() -> Dict{String,Any}(), st.user_data, child), get(st.user_data, root, Dict{String,Any}()))
         delete!(st.user_data, root)
@@ -1486,21 +2136,24 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
     return FBXAsset(root, animations, st.user_data)
 end
 
-# FBXTreeParser.parse (FBXLoader.js:202-216).
-function _fbx_build(tree::_FBXObj, base_path::String)
+# FBXTreeParser.parse (FBXLoader.js:202-216): the asset and the parser state.
+function _fbx_build_state(tree::_FBXObj, base_path::String)
     objects = _fbx_get(tree, "Objects")
     objects isa _FBXObj || _fbx_error("the file has no Objects section")
     st = _FBXState(tree, objects, Dict{Int64,_FBXConn}(), base_path, Group(; name=""),
                    IdDict{AbstractObject3D,Int64}(), IdDict{AbstractObject3D,_FBXTransformData}(),
-                   IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}())
+                   IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}(),
+                   Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[])
     _fbx_parse_connections!(st)
     images = _fbx_parse_images(st)
     textures = _fbx_parse_textures(st, images)
     materials = _fbx_parse_materials(st, textures)
     deformers = _fbx_parse_deformers(st)
     geometry_map = _fbx_parse_geometries(st, deformers)
-    return _fbx_parse_scene(st, deformers, geometry_map, materials)
+    return _fbx_parse_scene(st, deformers, geometry_map, materials), st
 end
+
+_fbx_build(tree::_FBXObj, base_path::String) = first(_fbx_build_state(tree, base_path))
 
 """
     parse_fbx(bytes; base_path=".") -> FBXAsset
