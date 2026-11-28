@@ -443,7 +443,7 @@ end
         box = Diff3D.parse_3ds(_tds_fixture(; interleaved=true), dir).group.children[1]
         # Groups list faces [0, 2] (red) and [1, 3] (wire). three.js keeps the
         # index [0,1,2, 0,2,3, 0,1,4, 1,5,4] with groups {0, 6} and {6, 6}
-        # (TDSLoader.js:578), so faces 1 and 2 get each other's material; the
+        # (TDSLoader.js:518), so faces 1 and 2 get each other's material; the
         # faces are reordered so each group holds the faces it lists.
         @test box.geometry.indices .- 1 == [0, 1, 2, 0, 1, 4, 0, 2, 3, 1, 5, 4]
         @test get_groups(box.geometry) == [(1, 2, 0), (3, 2, 1)]
@@ -1350,4 +1350,444 @@ _vox_allocations(bytes) = @allocations Diff3D.parse_vox(bytes)
     r = Diff3D.parse_vox(bomb)
     @test length(r.scene.children) == 20_000
     @test all(m -> m.geometry.n_faces == 12, r.scene.children)
+end
+
+# ---------------------------------------------------------------- AMF ----
+
+_amf_vertex(x, y, z) = "<vertex><coordinates><x>$x</x><y>$y</y><z>$z</z></coordinates></vertex>"
+_amf_vertex(x, y, z, nx, ny, nz) =
+    "<vertex><coordinates><x>$x</x><y>$y</y><z>$z</z></coordinates>" *
+    "<normal><nx>$nx</nx><ny>$ny</ny><nz>$nz</nz></normal></vertex>"
+_amf_tri(a, b, c) = "<triangle><v1>$a</v1><v2>$b</v2><v3>$c</v3></triangle>"
+
+# Materials with and without alpha, objects whose ids enumerate out of
+# document order ("1" before "5", then "abc" and "03" as written), an object
+# colour that applies only to the meshes after it, normals that are not unit
+# length, vertices split over two <vertices> blocks, a volume per material
+# case (own material, missing material, none) and an empty volume, CDATA, a
+# comment, references and CR LF line ends.
+const _AMF_FIXTURE = replace("""<?xml version="1.0" encoding="UTF-8"?>
+<!-- generated -->
+<amf unit="Inch" version="1.1">
+  <metadata type="name">Fixture &amp; <![CDATA[<parts>]]></metadata>
+  <metadata type="author">A. Author</metadata>
+  <material id="2"><metadata type="name">Red</metadata>
+    <color><r>0.9</r><g> 0.125 </g><b>1e-1</b></color></material>
+  <material id="glass"><color><r>0.25</r><g>0.5</g><b>0.75</b><a>0.5</a></color></material>
+  <material id="op"><metadata type="name">Opaque</metadata><color><r>0</r><a>1</a></color></material>
+  <object id="5">
+    <mesh><vertices>$(_amf_vertex(0, 0, 0))$(_amf_vertex(1, 0, 0))$(_amf_vertex(0, 1, 0))$(_amf_vertex(0, 0, 1))</vertices>
+      <volume materialid="glass">$(_amf_tri(0, 1, 2))$(_amf_tri(0, 2, 3))</volume>
+      <volume materialid="op">$(_amf_tri(1, 2, 3))</volume></mesh>
+  </object>
+  <object id="abc"><mesh><vertices>$(_amf_vertex(-1, -2, -3))$(_amf_vertex(4, 5, 6))$(_amf_vertex(0.5, 0.25, 0.125))</vertices>
+    <volume>$(_amf_tri(2, 1, 0))</volume></mesh></object>
+  <object id="1">
+    <metadata type="name">First &#x41;&#66;</metadata>
+    <mesh><vertices>$(_amf_vertex(0, 0, 0, 0, 0, 2))$(_amf_vertex(2, 0, 0, 0, 3, 4))</vertices>
+      <volume materialid="2"><metadata type="name">ignored</metadata>$(_amf_tri(0, 1, 2))</volume>
+      <vertices>$(_amf_vertex(0, 2, 0, -1, 0, 0))</vertices>
+      <volume>$(_amf_tri(2, 1, 0))</volume>
+      <volume materialid="missing">$(_amf_tri(0, 2, 1))</volume>
+      <volume/></mesh>
+    <color><r>0.5</r><g>0.25</g><b>0</b><a>0.75</a></color>
+    <mesh><vertices>$(_amf_vertex(0, 0, 0))$(_amf_vertex(1, 1, 1))$(_amf_vertex(1, 0, 1))</vertices>
+      <volume>$(_amf_tri(0, 1, 2))</volume></mesh>
+  </object>
+  <object id="03"><metadata type="name"></metadata><mesh><vertices>$(_amf_vertex(1, 2, 3))</vertices>
+    <volume>$(_amf_tri(0, 0, 0))</volume></mesh></object>
+</amf>
+""", "\n" => "\r\n")
+
+# A raw DEFLATE stream with fixed Huffman codes: literals, and runs of one
+# byte as length-258 distance-1 matches.
+function _deflate_fixed(data::Vector{UInt8})
+    out, acc, nbits = UInt8[], UInt64(0), 0
+    function put(v, k)
+        acc |= UInt64(v) << nbits
+        nbits += k
+        while nbits >= 8
+            push!(out, UInt8(acc & 0xff)); acc >>= 8; nbits -= 8
+        end
+    end
+    huff(code, len) = put(bitreverse(UInt32(code)) >> (32 - len), len)
+    put(1, 1); put(1, 2)                      # BFINAL, BTYPE = fixed
+    i = 1
+    while i <= length(data)
+        b = data[i]
+        b < 144 ? huff(0x30 + b, 8) : huff(0x190 + (b - 144), 9)
+        while i + 258 <= length(data) && all(==(b), view(data, (i + 1):(i + 258)))
+            huff(0xc5, 8)                     # length 258 (code 285)
+            huff(0, 5)                        # distance 1
+            i += 258
+        end
+        i += 1
+    end
+    huff(0, 7)                                # end of block
+    nbits > 0 && push!(out, UInt8(acc & 0xff))
+    return out
+end
+
+function _crc32_ref(data)
+    c = 0xffffffff
+    for b in data
+        c ⊻= b
+        for _ in 1:8
+            c = (c & 1) == 1 ? (c >> 1) ⊻ 0xedb88320 : c >> 1
+        end
+    end
+    return c ⊻ 0xffffffff
+end
+
+# A zip archive of (name, data, method) entries, method 0 (stored) or 8.
+function _zip_bytes(entries)
+    out, central = UInt8[], UInt8[]
+    for (name, data, method) in entries
+        payload = method == 8 ? _deflate_fixed(Vector{UInt8}(data)) : Vector{UInt8}(data)
+        crc = _crc32_ref(data)
+        common = [_le16(20); _le16(0); _le16(method); _le16(0); _le16(0); _le32(crc);
+                  _le32(length(payload)); _le32(length(data)); _le16(ncodeunits(name)); _le16(0)]
+        offset = length(out)
+        append!(out, [_le32(0x04034b50); common; codeunits(name)...; payload])
+        entry = [_le32(0x02014b50); _le16(20); common; _le16(0); _le16(0); _le16(0); _le32(0);
+                 _le32(offset); codeunits(name)...]
+        append!(central, entry)
+    end
+    cd_offset = length(out)
+    append!(out, central)
+    append!(out, [_le32(0x06054b50); _le16(0); _le16(0); _le16(length(entries)); _le16(length(entries));
+                  _le32(length(central)); _le32(cd_offset); _le16(0)])
+    return out
+end
+
+# three.js AMFLoader.parse of _AMF_FIXTURE (plain, stored and DEFLATE zips
+# give the same result): per object group, per volume mesh its position,
+# normal and index arrays and material colour, opacity and transparency.
+# (three.js keeps colour components as the strings of the file; these are
+# their values. The "Opaque" material, alpha "1", is transparent in three.js;
+# Diff3D makes it opaque, see parse_amf.)
+const _AMF_ORACLE = [
+    ("First AB", [
+        (position=Float32[0, 0, 0, 50.79999923706055, 0, 0, 0, 50.79999923706055, 0],
+         normal=Float32[0, 0, 1, 0, 0.6000000238418579, 0.800000011920929, -1, 0, 0], index=Int[0, 1, 2],
+         color=(0.9, 0.125, 0.1), opacity=1, transparent=false),
+        (position=Float32[0, 0, 0, 50.79999923706055, 0, 0, 0, 50.79999923706055, 0],
+         normal=Float32[0, 0, 1, 0, 0.6000000238418579, 0.800000011920929, -1, 0, 0], index=Int[2, 1, 0],
+         color=(0.4019777798219466, 0.4019777798219466, 1), opacity=1, transparent=false),
+        (position=Float32[0, 0, 0, 50.79999923706055, 0, 0, 0, 50.79999923706055, 0],
+         normal=Float32[0, 0, 1, 0, 0.6000000238418579, 0.800000011920929, -1, 0, 0], index=Int[0, 2, 1],
+         color=(0.4019777798219466, 0.4019777798219466, 1), opacity=1, transparent=false),
+        (position=Float32[0, 0, 0, 50.79999923706055, 0, 0, 0, 50.79999923706055, 0],
+         normal=Float32[0, 0, 1, 0, 0.6000000238418579, 0.800000011920929, -1, 0, 0], index=Int[],
+         color=(0.4019777798219466, 0.4019777798219466, 1), opacity=1, transparent=false),
+        (position=Float32[0, 0, 0, 25.399999618530273, 25.399999618530273, 25.399999618530273, 25.399999618530273, 0, 25.399999618530273],
+         normal=Float32[], index=Int[0, 1, 2],
+         color=(0.5, 0.25, 0), opacity=0.75, transparent=true)]),
+    ("amfobject", [
+        (position=Float32[0, 0, 0, 25.399999618530273, 0, 0, 0, 25.399999618530273, 0, 0, 0, 25.399999618530273],
+         normal=Float32[], index=Int[0, 1, 2, 0, 2, 3],
+         color=(0.25, 0.5, 0.75), opacity=0.5, transparent=true),
+        (position=Float32[0, 0, 0, 25.399999618530273, 0, 0, 0, 25.399999618530273, 0, 0, 0, 25.399999618530273],
+         normal=Float32[], index=Int[1, 2, 3],
+         color=(0, 1, 1), opacity=1, transparent=true)]),
+    ("amfobject", [
+        (position=Float32[-25.399999618530273, -50.79999923706055, -76.19999694824219, 101.5999984741211, 127, 152.39999389648438, 12.699999809265137, 6.349999904632568, 3.174999952316284],
+         normal=Float32[], index=Int[2, 1, 0],
+         color=(0.4019777798219466, 0.4019777798219466, 1), opacity=1, transparent=false)]),
+    ("", [
+        (position=Float32[25.399999618530273, 50.79999923706055, 76.19999694824219],
+         normal=Float32[], index=Int[0, 0, 0],
+         color=(0.4019777798219466, 0.4019777798219466, 1), opacity=1, transparent=false)])]
+
+function _amf_check(r)
+    g = r.group
+    @test g isa Group && g.name == "Fixture & <parts>" && r.author == "A. Author"
+    @test [c.name for c in g.children] == [name for (name, _) in _AMF_ORACLE]
+    for (object, (_, meshes)) in zip(g.children, _AMF_ORACLE)
+        @test object isa Group && length(object.children) == length(meshes)
+        for (mesh, o) in zip(object.children, meshes)
+            geo = mesh.geometry
+            @test mesh isa Mesh && mesh.name == "" && mesh.flat_shading === true
+            @test Float32.(geo.positions) == o.position
+            @test isapprox(geo.normals, o.normal; atol=1e-7)
+            @test geo.indices .- 1 == o.index && geo.n_faces == length(o.index) ÷ 3
+            m = mesh.material
+            @test m isa MeshPhongMaterial
+            @test isapprox([m.color.r, m.color.g, m.color.b], collect(o.color); atol=1e-9)
+            @test m.opacity == o.opacity
+            @test m.transparent == (o.transparent && o.opacity != 1)
+        end
+    end
+    # Each volume has its own copy of the mesh's arrays (AMFLoader.js:510).
+    first_mesh = g.children[1].children
+    @test first_mesh[1].geometry.positions == first_mesh[4].geometry.positions
+    @test first_mesh[1].geometry.positions !== first_mesh[4].geometry.positions
+    @test first_mesh[1].geometry.normals !== first_mesh[4].geometry.normals
+    @test sort(collect(keys(r.materials))) == ["2", "glass", "op"]
+    @test r.materials["2"].name == "Red" && r.materials["glass"].name == "AMF Material"
+    @test r.materials["op"].name == "Opaque" && !r.materials["op"].material.transparent
+    @test g.children[1].children[1].material === r.materials["2"].material
+end
+
+_amf_zip_fixture(method) =
+    _zip_bytes([("readme.txt", Vector{UInt8}(codeunits("hello")), 0),
+                ("dir/Model.AMF", Vector{UInt8}(codeunits(_AMF_FIXTURE)), method)])
+
+@testset "AMF objects, volumes and materials match three.js AMFLoader" begin
+    _amf_check(Diff3D.parse_amf(_AMF_FIXTURE))
+    _amf_check(Diff3D.parse_amf(Vector{UInt8}(codeunits("﻿" * _AMF_FIXTURE))))
+    _amf_check(Diff3D.parse_amf(_amf_zip_fixture(0)))
+    _amf_check(Diff3D.parse_amf(_amf_zip_fixture(8)))
+    mktempdir() do dir
+        path = joinpath(dir, "m.amf")
+        write(path, _amf_zip_fixture(8))
+        _amf_check(Diff3D.load_amf(path))
+        _amf_check(Diff3D.AMFLoader(path))
+    end
+    # Units (AMFLoader.js:157-171); an unknown unit keeps millimetres.
+    unit_positions(unit) = Diff3D.parse_amf("<amf$unit><object id=\"0\"><mesh><vertices>$(_amf_vertex(1, 2, 3))" *
+                                 "</vertices><volume/></mesh></object></amf>").group.children[1].children[1].geometry.positions
+    @test unit_positions("") == [1, 2, 3] && unit_positions(" unit=\"furlong\"") == [1, 2, 3]
+    @test unit_positions(" unit=\"meter\"") == [1000, 2000, 3000]
+    @test unit_positions(" unit=\"micron\"") ≈ [0.001, 0.002, 0.003]
+    @test unit_positions(" unit=\"feet\"") ≈ [304.8, 609.6, 914.4]
+    # An x nested deeper in <coordinates> is still found
+    # (getElementsByTagName), and nesting is walked without recursion.
+    deep = "<amf><object id=\"0\"><mesh><vertices><vertex><coordinates>" * "<q>"^100_000 *
+           "<x>7</x>" * "</q>"^100_000 * "<y>1</y><z>2</z></coordinates></vertex></vertices></mesh></object></amf>"
+    @test isempty(Diff3D.parse_amf(deep).group.children[1].children)
+    # The root element name is compared case-insensitively (AMFLoader.js:139).
+    @test Diff3D.parse_amf("<AMF/>").group.name == ""
+    @test Diff3D.parse_amf("<amf " * join(["a$i=\"1\"" for i in 1:20], " ") * "/>").group.name == ""
+end
+
+# The central directory of a one-entry archive, to corrupt fields of.
+function _zip_patch(zip, at, bytes)
+    z = copy(zip)
+    cd = Int(reinterpret(UInt32, z[end - 5:end - 2])[1]) + 1
+    z[(cd + at):(cd + at + length(bytes) - 1)] = bytes
+    return z
+end
+
+@testset "AMF malformed input raises ArgumentError" begin
+    doc(body) = "<amf>$body</amf>"
+    obj(vertices, volume="") = doc("<object id=\"1\"><mesh><vertices>$vertices</vertices><volume>$volume</volume></mesh></object>")
+    v3 = _amf_vertex(0, 0, 0) * _amf_vertex(1, 0, 0) * _amf_vertex(0, 1, 0)
+    bad_xml = ["", "   ", "<amf>", "<amf></AMF>", "<amf><a></b></amf>", "<amf/><amf/>", "<amf/>text",
+               "text<amf/>", doc("&foo;"), doc("&#0;"), doc("&#x110000;"), doc("&amp"), doc("\x01"),
+               "<!DOCTYPE amf [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\">]><amf>&b;</amf>",
+               "<amf a=\"1\" a=\"2\"/>", "<amf " * join(["a$i=\"1\"" for i in 1:20], " ") * " a3=\"x\"/>",
+               "<amf a=1/>", "<amf a=\"<\"/>", "<amf a=\"1\"b=\"2\"/>",
+               "<amf><!-- open</amf>", "<amf><![CDATA[ open</amf>", "<amf><? open</amf>", "<amf><!x></amf>",
+               "<notamf/>", "<1amf/>", "<amf></amf  x>"]
+    bad_amf = [doc("<material/>"), doc("<object/>"),
+               obj("<vertex/>"),
+               obj("<vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates>" *
+                   "<coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex>"),
+               obj("<vertex><coordinates><x>0</x><y>0</y></coordinates></vertex>"),
+               obj(_amf_vertex("abc", 0, 0)), obj(_amf_vertex("", 0, 0)), obj(_amf_vertex("inf", 0, 0)),
+               obj(_amf_vertex("1e999", 0, 0)), obj(_amf_vertex("0x10", 0, 0)),
+               obj(_amf_vertex(0, 0, 0, 0, 0, 1) * _amf_vertex(1, 0, 0)),
+               obj("<vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates>" *
+                   "<normal><nx>0</nx><ny>0</ny><nz>1</nz></normal><normal><nx>0</nx><ny>0</ny><nz>1</nz></normal></vertex>"),
+               obj(_amf_vertex(0, 0, 0, "x", 0, 1)),
+               obj(v3, "<triangle><v1>0</v1><v2>1</v2></triangle>"),
+               obj(v3, _amf_tri(0, 1, -1)), obj(v3, _amf_tri(0, 1, 1.5)), obj(v3, _amf_tri(0, 1, 3)),
+               obj(v3, _amf_tri(0, 1, "two")), obj("", _amf_tri(0, 0, 0)),
+               doc("<material id=\"m\"><color><r>abc</r></color></material>"),
+               doc("<material id=\"m\"><color><a>2</a></color></material>"),
+               doc("<object id=\"1\"><color><a>-0.5</a></color><mesh/></object>")]
+    for text in [bad_xml; bad_amf]
+        @test_throws ArgumentError Diff3D.parse_amf(text)
+    end
+    good = _amf_zip_fixture(8)
+    single = _zip_bytes([("a.amf", Vector{UInt8}(codeunits(doc(""))), 8)])
+    bad_zip = [UInt8[0x50, 0x4b], [UInt8[0x50, 0x4b]; zeros(UInt8, 100)], good[1:end - 1], good[1:end - 30],
+               _zip_bytes([("a.txt", UInt8[1, 2, 3], 0)]),                  # no .amf entry
+               _zip_patch(single, 8, UInt8[1, 0]),                          # encrypted
+               _zip_patch(single, 10, UInt8[12, 0]),                        # bzip2
+               _zip_patch(single, 16, UInt8[0, 0, 0, 0]),                   # CRC mismatch
+               _zip_patch(single, 24, UInt8[1, 0, 0, 0]),                   # declared size
+               _zip_patch(single, 24, UInt8[0xff, 0xff, 0xff, 0x7f]),       # 2 GB from a few bytes
+               _zip_patch(single, 20, UInt8[0xff, 0xff, 0xff, 0xff]),       # zip64 marker
+               _zip_patch(single, 42, UInt8[0xff, 0xff, 0, 0]),             # local header offset
+               _zip_patch(single, 0, UInt8[0, 0, 0, 0]),                    # central signature
+               [single[1:end - 12]; UInt8[0xff, 0xff]; single[end - 9:end]]]   # zip64 entry count
+    for bytes in bad_zip
+        @test_throws ArgumentError Diff3D.parse_amf(bytes)
+    end
+    # An inflate bomb: 16 MB of spaces declared as 4 kB stops at 4 kB.
+    bomb = _zip_bytes([("a.amf", Vector{UInt8}(codeunits(doc(" "^(1 << 24)))), 8)])
+    @test length(bomb) < 120_000
+    @test_throws ArgumentError Diff3D.parse_amf(_zip_patch(bomb, 24, reinterpret(UInt8, [htol(UInt32(4096))])))
+    @test Diff3D.parse_amf(bomb).group isa Group            # the honest declaration inflates
+    for data in (Vector{UInt8}(codeunits(_AMF_FIXTURE)), good)
+        @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_amf(data[1:k])), 0:length(data))
+        @test _mf_fuzz(Diff3D.parse_amf, data)
+    end
+    @test _mf_fuzz(Diff3D.parse_amf, single; seed=11, rounds=1000)
+end
+
+# A grid of n x n vertices (2 (n - 1)^2 triangles), one volume.
+function _amf_large(n=400)
+    io = IOBuffer()
+    print(io, "<?xml version=\"1.0\"?>\n<amf unit=\"millimeter\"><object id=\"0\"><mesh><vertices>\n")
+    for j in 0:(n - 1), i in 0:(n - 1)
+        print(io, _amf_vertex(i * 0.5, j * 0.25, sin(i * 0.1) * cos(j * 0.1)), "\n")
+    end
+    print(io, "</vertices><volume>\n")
+    for j in 0:(n - 2), i in 0:(n - 2)
+        a = j * n + i
+        print(io, _amf_tri(a, a + 1, a + n), _amf_tri(a + 1, a + n + 1, a + n), "\n")
+    end
+    print(io, "</volume></mesh></object></amf>\n")
+    return take!(io)
+end
+
+_amf_allocations(bytes) = @allocations Diff3D.parse_amf(bytes)
+
+@testset "AMF parsing allocates per growth step, not per vertex" begin
+    small, large = _amf_large(100), _amf_large(141)        # 10 000 and 19 881 vertices
+    _amf_allocations(small); _amf_allocations(large)
+    # The element arrays, text buffer and outputs grow geometrically.
+    @test _amf_allocations(large) - _amf_allocations(small) <= 40
+    @test Diff3D.parse_amf(large).group.children[1].children[1].geometry.n_faces == 2 * 140^2
+end
+
+# -------------------------------------------------------------- G-code ----
+
+
+# Absolute and relative extrusion, a retraction in each mode, lowercase
+# commands, comments (including a bare ';'), an argument letter that is not
+# used, a set position, ignored commands (G01, arcs, M104) and a move that
+# extrudes at the current layer's height.
+const _GCODE_FIXTURE = """
+; header comment
+G21 ; millimetres
+M104 S200
+G90
+M82
+G92 E0
+G1 Z0.2 F3000
+G1 X10 Y10 E1.5 F1200
+G1 X20 Y10 E3
+G0 X20 Y20
+g1 x25 y20 e4.5
+G1 X25 Y25 E4.0
+G1 Z0.4
+M83
+G1 X30 Y25 E1.0
+G1 X30 Y30 E-0.5
+G1 X35 Y30 E0.5 Kq ;
+G91
+G1 X1 Y1 E0.5
+G90
+G92 X0 Y0
+G1 X5 Y5 E1.25
+G01 X100
+G2 X1 Y1 I1 J1
+G1 Z0.4 X6 E2.5 ;same height
+G1 Z0.6 X7 Y7.5 E2.6e0
+G1 X8 E0.5
+"""
+
+# three.js GCodeLoader.parse(_GCODE_FIXTURE) with splitLayer: per layer the
+# extruded and travel segment end points (x, y, z pairs).
+const _GCODE_LAYERS = [
+    (Float64[], [0, 0, 0, 0, 0, 0.2]),
+    ([0, 0, 0.2, 10, 10, 0.2, 10, 10, 0.2, 20, 10, 0.2, 20, 20, 0.2, 25, 20, 0.2],
+     [20, 10, 0.2, 20, 20, 0.2, 25, 20, 0.2, 25, 25, 0.2, 25, 25, 0.2, 25, 25, 0.4]),
+    ([25, 25, 0.4, 30, 25, 0.4, 30, 30, 0.4, 35, 30, 0.4, 35, 30, 0.4, 36, 31, 0.4, 5, 5, 0.4, 6, 5, 0.4],
+     [30, 25, 0.4, 30, 30, 0.4, 0, 0, 0.4, 5, 5, 0.4]),
+    ([6, 5, 0.4, 7, 7.5, 0.6], [7, 7.5, 0.6, 8, 7.5, 0.6])]
+
+function _gcode_check_object(g)
+    @test g isa Group && g.name == "gcode"
+    @test (g.rotation.x, g.rotation.y, g.rotation.z) == (-π / 2, 0, 0)
+    for (k, c) in enumerate(g.children)
+        @test c isa LineSegments && c.material isa LineBasicMaterial
+        @test c.geometry.n_vertices == length(c.geometry.positions) ÷ 3 && isempty(c.geometry.indices)
+        color = isodd(k) ? (0.0, 1.0, 0.0) : (1.0, 0.0, 0.0)          # 0x00ff00 / 0xff0000
+        @test (c.material.color.r, c.material.color.g, c.material.color.b) == color
+    end
+end
+
+@testset "G-code layers and segments match three.js GCodeLoader" begin
+    s = Diff3D.parse_gcode(_GCODE_FIXTURE; split_layer=true)
+    _gcode_check_object(s)
+    @test [c.name for c in s.children] == ["layer$(k ÷ 2)" for k in 0:7]
+    for (k, (extruded, travel)) in enumerate(_GCODE_LAYERS)
+        @test Float32.(s.children[2k - 1].geometry.positions) == Float32.(extruded)
+        @test Float32.(s.children[2k].geometry.positions) == Float32.(travel)
+    end
+    g = Diff3D.parse_gcode(_GCODE_FIXTURE)
+    _gcode_check_object(g)
+    @test [c.name for c in g.children] == ["layer4", "layer4"]
+    @test Float32.(g.children[1].geometry.positions) == Float32.(reduce(vcat, first.(_GCODE_LAYERS)))
+    @test Float32.(g.children[2].geometry.positions) == Float32.(reduce(vcat, last.(_GCODE_LAYERS)))
+    mktempdir() do dir
+        path = joinpath(dir, "a.gcode")
+        write(path, _GCODE_FIXTURE)
+        @test length(Diff3D.load_gcode(path; split_layer=true).children) == 8
+        @test Diff3D.GCodeLoader(path).children[1].geometry.positions == g.children[1].geometry.positions
+    end
+    # No moves: two empty objects named "layer0".
+    e = Diff3D.parse_gcode("")
+    @test [c.name for c in e.children] == ["layer0", "layer0"] && all(c -> c.geometry.n_vertices == 0, e.children)
+    # Deviations (parse_gcode): under G91 a move without new filament is
+    # travel; three.js draws all three moves as extruded.
+    d = Diff3D.parse_gcode("G91\nG1 X1 E1\nG1 X1\nG1 X1 E-0.5\n")
+    @test d.children[1].geometry.positions == [0, 0, 0, 1, 0, 0]
+    @test d.children[2].geometry.positions == [1, 0, 0, 2, 0, 0, 2, 0, 0, 3, 0, 0]
+    # CR LF: three.js misses "G91\r" and draws (0,0,0)-(1,0,0) extruded and
+    # (1,0,0)-(1,0,0) travel.
+    c = Diff3D.parse_gcode("G1 X1 E1\r\nG91\r\nG1 X1 E1\r\n")
+    @test c.children[1].geometry.positions == [0, 0, 0, 1, 0, 0, 1, 0, 0, 2, 0, 0]
+end
+
+@testset "G-code malformed input raises ArgumentError" begin
+    for text in ["G1 X", "G1 Xabc", "G1 Y-", "G1 X1e999", "G0 Z.", "G92 Enan", "G1 E1 E", "G1 XInfinity",
+                 "G91\nG1 X1e308\nG1 X1e308"]
+        @test_throws ArgumentError Diff3D.parse_gcode(text)
+    end
+    # Letters that are not positions, and later values of a letter, decide nothing.
+    @test Diff3D.parse_gcode("G1 X1 Fabc Kq\nG1 Xabc X2 E1").children[1].geometry.positions == [1, 0, 0, 2, 0, 0]
+    good = Vector{UInt8}(codeunits(_GCODE_FIXTURE))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_gcode(String(good[1:k]))), 0:length(good))
+    @test _mf_fuzz(b -> Diff3D.parse_gcode(String(b)), good)
+end
+
+# n moves over layers of `layer` moves, alternating extrusion and travel.
+function _gcode_large(n=1_000_000; layer=1000)
+    io = IOBuffer()
+    print(io, "G90\nM82\nG92 E0\n")
+    e = 0.0
+    for k in 1:n
+        if k % layer == 0
+            print(io, "G1 Z", (k ÷ layer) * 0.2, " F600\n")
+        elseif iseven(k)
+            e += 0.05
+            print(io, "G1 X", (k % 97) * 0.5, " Y", (k % 89) * 0.5, " E", round(e; digits=4), " ; extrude\n")
+        else
+            print(io, "G0 X", (k % 83) * 0.5, " Y", (k % 79) * 0.5, "\n")
+        end
+    end
+    return String(take!(io))
+end
+
+_gcode_allocations(text) = @allocations Diff3D.parse_gcode(text)
+_gcode_bytes(text) = @allocated Diff3D.parse_gcode(text)
+
+@testset "G-code parsing allocates per layer, not per move" begin
+    small, large = _gcode_large(20_000; layer=10^9), _gcode_large(40_000; layer=10^9)
+    _gcode_allocations(small); _gcode_allocations(large)
+    # One layer whose two vectors grow geometrically.
+    @test _gcode_allocations(large) - _gcode_allocations(small) <= 12
+    layered = Diff3D.parse_gcode(_gcode_large(40_000); split_layer=true)
+    @test length(layered.children) == 2 * 40     # a Z move every 1000 moves
+    # Without split_layer the layers are joined in one pass: twice the layers
+    # cost about twice the bytes (joining by repeated vcat costs four times).
+    many, more = _gcode_large(40_000; layer=20), _gcode_large(80_000; layer=20)
+    _gcode_bytes(many); _gcode_bytes(more)
+    @test _gcode_bytes(more) < 2.5 * _gcode_bytes(many)
 end
