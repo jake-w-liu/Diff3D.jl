@@ -1633,12 +1633,17 @@ end
                              xlo::Int=1, xhi::Int=rt.width,
                              ylo::Int=1, yhi::Int=rt.height,
                              depth_test::Bool=true, depth_write::Bool=true,
-                             alpha::Float64=1.0)
+                             alpha::Float64=1.0,
+                             blending::_BlendState=_DEFAULT_BLEND_STATE)
     (1 <= x <= rt.width && 1 <= y <= rt.height && xlo <= x <= xhi && ylo <= y <= yhi) || return false
     (_inside_near_clip(z) && _inside_far_clip(z)) || return false
     @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x)
         depth_write && (rt.depth[y, x] = z)
-        if alpha >= 1.0
+        if !_default_blending(blending)
+            # A non-default blend always runs its equation: unlike source-over,
+            # it can change the pixel at alpha 0 or 1.
+            _blend_pixel_general!(rt, y, x, col.r, col.g, col.b, alpha, blending)
+        elseif alpha >= 1.0
             rt.color[y, x, 1] = col.r; rt.color[y, x, 2] = col.g; rt.color[y, x, 3] = col.b
         elseif alpha > 0.0
             ia = 1.0 - alpha
@@ -1654,13 +1659,15 @@ end
 @inline function _put_stamped_pixel!(rt::RenderTarget, x::Int, y::Int, z, col::Color3,
                                      xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                      depth_test::Bool, depth_write::Bool,
-                                     alpha::Float64, stamp, stamp_id::Int)
+                                     alpha::Float64, stamp, stamp_id::Int,
+                                     blending::_BlendState=_DEFAULT_BLEND_STATE)
     if stamp !== nothing &&
        1 <= x <= rt.width && 1 <= y <= rt.height && xlo <= x <= xhi && ylo <= y <= yhi &&
        stamp[y, x] == stamp_id
         return false
     end
-    wrote = _put_pixel!(rt, x, y, z, col, xlo, xhi, ylo, yhi, depth_test, depth_write, alpha)
+    wrote = _put_pixel!(rt, x, y, z, col, xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
+                        blending)
     wrote && stamp !== nothing && (stamp[y, x] = stamp_id)
     return wrote
 end
@@ -1697,7 +1704,8 @@ function _draw_line!(rt::RenderTarget, x0, y0, z0, x1, y1, z1, col::Color3,
                      ylo::Int=1, yhi::Int=rt.height,
                      depth_test::Bool=true, depth_write::Bool=true,
                      alpha::Float64=1.0,
-                     stamp=nothing, stamp_id::Int=0, varyings=nothing)
+                     stamp=nothing, stamp_id::Int=0, varyings=nothing,
+                     blending::_BlendState=_DEFAULT_BLEND_STATE)
     width = _line_material_width(linewidth)
     (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1)) || return nothing
     x0, y0, x1, y1 = Float64(x0), Float64(y0), Float64(x1), Float64(y1)
@@ -1744,7 +1752,8 @@ function _draw_line!(rt::RenderTarget, x0, y0, z0, x1, y1, z1, col::Color3,
             fragment_color === nothing && continue
             x, y = horizontal ? (a, b) : (b, a)
             _put_stamped_pixel!(rt, x, y, z, fragment_color, xlo, xhi, ylo, yhi,
-                                depth_test, depth_write, alpha, stamp, stamp_id)
+                                depth_test, depth_write, alpha, stamp, stamp_id,
+                                blending)
         end
     end
     return nothing
@@ -1844,7 +1853,8 @@ function _draw_segment_near_clipped!(rt::RenderTarget, proj::Mat4, view::Mat4, n
                                      xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                      depth_test::Bool=true, depth_write::Bool=true,
                                      alpha::Float64=1.0,
-                                     stamp=nothing, stamp_id::Int=0, attributes=nothing)
+                                     stamp=nothing, stamp_id::Int=0, attributes=nothing,
+                                     blending::_BlendState=_DEFAULT_BLEND_STATE)
     # Reversing a segment must not move a dash boundary by a rounding unit.
     # Choose one endpoint order before clipping/interpolation, keeping all
     # authored endpoint values paired with their positions.
@@ -1876,7 +1886,7 @@ function _draw_segment_near_clipped!(rt::RenderTarget, proj::Mat4, view::Mat4, n
          depth=(-av.z, -bv.z))
     (oka && okb) && _draw_line!(rt, ax, ay, az, bx, by, bz, col, linewidth,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
-                                stamp, stamp_id, varyings)
+                                stamp, stamp_id, varyings, blending)
     return nothing
 end
 
@@ -1898,6 +1908,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
     linewidth = hasfield(typeof(material), :linewidth) ?
         _line_material_width(getfield(material, :linewidth)) : 1.0
     alpha = _primitive_blend_alpha(material)
+    blending = _blend_state(material)
     depth_test = material_depth_test(material)
     depth_write = material_depth_write(material)
     stride = line_mode === :lines ? 2 : 1
@@ -1915,7 +1926,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
         attributes = _line_segment_attributes(color_attribute, distance_attribute, material, i1, i2)
         _draw_segment_near_clipped!(rt, proj, view, near, a, b, col, linewidth,
                                     xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
-                                    stamp, stamp_id, attributes)
+                                    stamp, stamp_id, attributes, blending)
         i += stride
     end
     if line_mode === :line_loop && last_entry - first_entry + 1 > 2
@@ -1927,7 +1938,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
         attributes = _line_segment_attributes(color_attribute, distance_attribute, material, i1, i2)
         _draw_segment_near_clipped!(rt, proj, view, near, a, b, col, linewidth,
                                     xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
-                                    stamp, stamp_id, attributes)
+                                    stamp, stamp_id, attributes, blending)
     end
     return stamp_id
 end
@@ -2269,6 +2280,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
     alpha = _primitive_blend_alpha(mat)
+    blending = _blend_state(mat)
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     face_range = _draw_face_range(geo)
@@ -2290,7 +2302,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
             stamp_id += 1
             _draw_segment_near_clipped!(rt, proj, view, near, a, b, col, 1.0,
                                         xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
-                                        stamp, stamp_id)
+                                        stamp, stamp_id, nothing, blending)
         end
     end
     return nothing
@@ -2364,7 +2376,8 @@ end
         alpha::Float64=1.0,
         alpha_test::Float64=0.0,
         alpha_map=nothing,
-        stamp=nothing, stamp_id::Int=0, blend::Bool=true)
+        stamp=nothing, stamp_id::Int=0, blend::Bool=true,
+        blending::_BlendState=_DEFAULT_BLEND_STATE)
     W, H = rt.width, rt.height
     # Reject non-finite projected corners (no well-defined raster footprint).
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
@@ -2424,7 +2437,9 @@ end
             has_fog && (col = _render_fog_color(rt.view_state,col,wp))
             depth_write && (rt.depth[py, px] = z)
             blend || (frag_alpha = 1.0)
-            if frag_alpha >= 1.0
+            if !_default_blending(blending)
+                _blend_pixel_general!(rt, py, px, col.r, col.g, col.b, frag_alpha, blending)
+            elseif frag_alpha >= 1.0
                 rt.color[py, px, 1] = col.r; rt.color[py, px, 2] = col.g; rt.color[py, px, 3] = col.b
             elseif frag_alpha > 0.0
                 ia = 1.0 - frag_alpha
@@ -2471,6 +2486,7 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
     tint === nothing && (tint = Color3(1.0, 1.0, 1.0))
     alpha = clamp(Float64(material_opacity(mat)), 0.0, 1.0)
     blend = _primitive_transparent(mat)
+    blending = _blend_state(mat)
     tex = _material_field(mat, :map)
     alpha_test = material_alpha_test(mat)
     alpha_map = _material_field(mat, :alpha_map)
@@ -2495,7 +2511,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                 s3x, s3y, z3, iw3, wp3,
                                 tint, tex, nothing, clipping_planes,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write,
-                                alpha, alpha_test, stamp_matrix, stamp_id, blend)
+                                alpha, alpha_test, stamp_matrix, stamp_id, blend,
+                                blending)
     elseif tex === nothing && alpha_map isa Texture
         _draw_sprite_triangles!(rt, s0x, s0y, z0, iw0, wp0,
                                 s1x, s1y, z1, iw1, wp1,
@@ -2503,7 +2520,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                 s3x, s3y, z3, iw3, wp3,
                                 tint, nothing, alpha_map, clipping_planes,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write,
-                                alpha, alpha_test, stamp_matrix, stamp_id, blend)
+                                alpha, alpha_test, stamp_matrix, stamp_id, blend,
+                                blending)
     elseif tex isa Texture && alpha_map isa Texture
         _draw_sprite_triangles!(rt, s0x, s0y, z0, iw0, wp0,
                                 s1x, s1y, z1, iw1, wp1,
@@ -2511,7 +2529,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                 s3x, s3y, z3, iw3, wp3,
                                 tint, tex, alpha_map, clipping_planes,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write,
-                                alpha, alpha_test, stamp_matrix, stamp_id, blend)
+                                alpha, alpha_test, stamp_matrix, stamp_id, blend,
+                                blending)
     elseif tex === nothing && alpha_map === nothing
         _draw_sprite_triangles!(rt, s0x, s0y, z0, iw0, wp0,
                                 s1x, s1y, z1, iw1, wp1,
@@ -2519,7 +2538,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                 s3x, s3y, z3, iw3, wp3,
                                 tint, nothing, nothing, clipping_planes,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write,
-                                alpha, alpha_test, stamp_matrix, stamp_id, blend)
+                                alpha, alpha_test, stamp_matrix, stamp_id, blend,
+                                blending)
     else
         _draw_sprite_triangles!(rt, s0x, s0y, z0, iw0, wp0,
                                 s1x, s1y, z1, iw1, wp1,
@@ -2527,7 +2547,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                 s3x, s3y, z3, iw3, wp3,
                                 tint, tex, alpha_map, clipping_planes,
                                 xlo, xhi, ylo, yhi, depth_test, depth_write,
-                                alpha, alpha_test, stamp_matrix, stamp_id, blend)
+                                alpha, alpha_test, stamp_matrix, stamp_id, blend,
+                                blending)
     end
     return nothing
 end
@@ -2541,21 +2562,22 @@ end
         xlo::Int, xhi::Int, ylo::Int, yhi::Int,
         depth_test::Bool, depth_write::Bool,
         alpha::Float64, alpha_test::Float64,
-        stamp::Matrix{Int}, stamp_id::Int, blend::Bool)
+        stamp::Matrix{Int}, stamp_id::Int, blend::Bool,
+        blending::_BlendState=_DEFAULT_BLEND_STATE)
     # Triangle (0,1,2): UVs (0,0),(1,0),(1,1).
     _rasterize_sprite_tri!(rt,
         s0x, s0y, z0, iw0, 0.0, 0.0, wp0,
         s1x, s1y, z1, iw1, 1.0, 0.0, wp1,
         s2x, s2y, z2, iw2, 1.0, 1.0, wp2,
         tint, tex, clipping_planes, xlo, xhi, ylo, yhi, depth_test, depth_write,
-        alpha, alpha_test, alpha_map, stamp, stamp_id, blend)
+        alpha, alpha_test, alpha_map, stamp, stamp_id, blend, blending)
     # Triangle (0,2,3): UVs (0,0),(1,1),(0,1).
     _rasterize_sprite_tri!(rt,
         s0x, s0y, z0, iw0, 0.0, 0.0, wp0,
         s2x, s2y, z2, iw2, 1.0, 1.0, wp2,
         s3x, s3y, z3, iw3, 0.0, 1.0, wp3,
         tint, tex, clipping_planes, xlo, xhi, ylo, yhi, depth_test, depth_write,
-        alpha, alpha_test, alpha_map, stamp, stamp_id, blend)
+        alpha, alpha_test, alpha_map, stamp, stamp_id, blend, blending)
     return nothing
 end
 
@@ -2719,6 +2741,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
     base_color = _point_material_color(material, instance_color)
     alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
     blend = _primitive_transparent(material)
+    blending = _blend_state(material)
     depth_test = material_depth_test(material)
     depth_write = material_depth_write(material)
     alpha_test = material_alpha_test(material)
@@ -2776,7 +2799,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
             end
             point_col = _render_fog_color(rt.view_state,point_col,-pv.z)
             _put_pixel!(rt, x, y, pz, point_col, xlo, xhi, ylo, yhi,
-                        depth_test, depth_write, blend ? frag_alpha : 1.0)
+                        depth_test, depth_write, blend ? frag_alpha : 1.0, blending)
         end
     end
     return nothing

@@ -214,21 +214,24 @@ function _with_vertex_color(m::LineBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                       opacity=m.opacity, depth_test=m.depth_test,
-                      depth_write=m.depth_write)
+                      depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::LineDashedMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                        scale=m.scale, dash_size=m.dash_size,
                        gap_size=m.gap_size, opacity=m.opacity,
-                       depth_test=m.depth_test, depth_write=m.depth_write)
+                       depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::PointsMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
                    transparent=m.transparent, map=m.map, alpha_map=m.alpha_map,
                    alpha_test=m.alpha_test, size_attenuation=m.size_attenuation,
-                   depth_test=m.depth_test, depth_write=m.depth_write)
+                   depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -241,7 +244,8 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       vertex_colors=m.vertex_colors,
                       alpha_test=m.alpha_test, depth_test=m.depth_test,
                       depth_write=m.depth_write,
-                      clipping_planes=m.clipping_planes)
+                      clipping_planes=m.clipping_planes,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -258,7 +262,8 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                         vertex_colors=m.vertex_colors, light_map=m.light_map,
                         alpha_test=m.alpha_test, depth_test=m.depth_test,
                         depth_write=m.depth_write,
-                        clipping_planes=m.clipping_planes)
+                        clipping_planes=m.clipping_planes,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -277,7 +282,8 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       emissive_intensity=m.emissive_intensity,
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
-                      depth_test=m.depth_test, depth_write=m.depth_write)
+                      depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -294,7 +300,8 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes,
+                      blending=m.blending)
 end
 
 function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
@@ -313,7 +320,8 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       emissive_intensity=m.emissive_intensity,
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
-                      depth_test=m.depth_test, depth_write=m.depth_write)
+                      depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
@@ -393,7 +401,8 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                          anisotropy_rotation=m.anisotropy_rotation,
                          anisotropy_map=m.anisotropy_map,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes,
+                      blending=m.blending)
 end
 
 # Per-face average of the three vertices' RGB colors from the geometry's :color

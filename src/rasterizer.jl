@@ -643,6 +643,7 @@ end
     has_clip = !isempty(clipping_planes)
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
+    blending = _blend_state(material)
     normal_seed_valid = false
     normal_tangent = Vec3(0.0, 0.0, 0.0)
     normal_handedness = 0.0
@@ -983,12 +984,10 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             if blend
-                # Transparent smooth pass: source-over after half-open fill
-                # ownership has assigned this sample to exactly one shared edge.
-                ia = 1.0 - frag_alpha
-                rt.color[py, px, 1] = col.r * frag_alpha + rt.color[py, px, 1] * ia
-                rt.color[py, px, 2] = col.g * frag_alpha + rt.color[py, px, 2] * ia
-                rt.color[py, px, 3] = col.b * frag_alpha + rt.color[py, px, 3] * ia
+                # Transparent smooth pass: the material's blend equation after
+                # half-open fill ownership has assigned this sample to exactly
+                # one shared edge.
+                _blend_pixel!(rt, py, px, col, frag_alpha, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1062,6 +1061,7 @@ end
     has_clip = !isempty(clipping_planes)
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
+    blending = _blend_state(material)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1113,10 +1113,7 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             if blend
-                ia = 1.0 - alpha_base
-                rt.color[py, px, 1] = col.r * alpha_base + rt.color[py, px, 1] * ia
-                rt.color[py, px, 2] = col.g * alpha_base + rt.color[py, px, 2] * ia
-                rt.color[py, px, 3] = col.b * alpha_base + rt.color[py, px, 3] * ia
+                _blend_pixel!(rt, py, px, col, alpha_base, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1308,11 +1305,11 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    normal_scale::Float64, has_uv_maps::Bool,
                                    uv2_attr, color_attr,
                                    use_vertex_colors::Bool) where {M<:AbstractMaterial}
-    blend = material_transparent(mat)
+    blend = material_transparent(mat) || _material_forces_blending(mat)
     # three.js draws a transparent double-sided material in two passes, back
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
-    passes = blend && side === :double ? (1:2) : (0:0)
+    passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
     for pass in passes, fi in _draw_face_range(geo)
         pass_side = pass == 1 ? :back : pass == 2 ? :front : side
         i1, i2, i3 = get_face(geo, fi)
@@ -2541,14 +2538,143 @@ material_transparent(m::AbstractMaterial) = hasfield(typeof(m), :transparent) ? 
 function is_transparent_material(m::AbstractMaterial)
     _validate_material_parameters(m)
     material_opacity(m)
-    return material_transparent(m)
+    return material_transparent(m) || _material_forces_blending(m)
 end
-# three.js blends only `transparent` materials. Line materials have no such
-# flag, so their opacity alone selects blending.
+# three.js blends `transparent` materials and every material whose blending
+# mode is not NormalBlending (WebGLState.setMaterial:765-767). Line materials
+# have no `transparent` flag, so their opacity selects normal blending.
 function _primitive_transparent(m::AbstractMaterial)
     _validate_material_parameters(m)
     opacity = material_opacity(m)
+    _material_forces_blending(m) && return true
     return hasfield(typeof(m), :transparent) ? getfield(m, :transparent) : opacity < 1.0
+end
+
+# Fixed-point framebuffer value: GL clamps source, destination, constants and
+# the blend result of a UNORM colour buffer to [0, 1].
+@inline _blend_unorm(x) = clamp(x, zero(x), one(x))
+
+# Blend factor of one colour channel (WebGLState factorToGL). The destination
+# alpha is one: render targets carry no alpha channel, like three.js's default
+# `alpha: false` canvas.
+@inline function _blend_factor(factor::Symbol, s, d, a, constant, constant_alpha)
+    T = typeof(s)
+    factor === :zero && return zero(T)
+    factor === :one && return one(T)
+    factor === :src_color && return s
+    factor === :one_minus_src_color && return one(T) - s
+    factor === :src_alpha && return a
+    factor === :one_minus_src_alpha && return one(T) - a
+    factor === :dst_alpha && return one(T)
+    factor === :one_minus_dst_alpha && return zero(T)
+    factor === :dst_color && return d
+    factor === :one_minus_dst_color && return one(T) - d
+    # min(As, 1 - Ad) with Ad = 1.
+    factor === :src_alpha_saturate && return zero(T)
+    factor === :constant_color && return constant
+    factor === :one_minus_constant_color && return one(T) - constant
+    factor === :constant_alpha && return constant_alpha
+    return one(T) - constant_alpha # :one_minus_constant_alpha
+end
+
+@inline function _blend_equation_apply(equation::Symbol, s, fs, d, fd)
+    equation === :add && return s * fs + d * fd
+    equation === :subtract && return s * fs - d * fd
+    equation === :reverse_subtract && return d * fd - s * fs
+    equation === :min && return min(s, d)
+    return max(s, d) # :max
+end
+
+# Blend state of one draw: the material's `MaterialBlending` and whether its
+# shader premultiplies the colour (premultiplied_alpha_fragment.glsl.js is part
+# of the basic, line, points, Lambert, Phong, Standard/Physical, Toon and Matcap
+# shaders, but not of sprite.glsl.js, meshnormal.glsl.js or depth.glsl.js).
+struct _BlendState
+    blending::MaterialBlending
+    premultiply_color::Bool
+end
+
+const _DEFAULT_BLEND_STATE = _BlendState(_DEFAULT_MATERIAL_BLENDING, false)
+
+@inline _shader_premultiplies(::AbstractMaterial) = true
+@inline _shader_premultiplies(::SpriteMaterial) = false
+@inline _shader_premultiplies(::MeshNormalMaterial) = false
+@inline _shader_premultiplies(::MeshDepthMaterial) = false
+
+@inline function _blend_state(material::AbstractMaterial)
+    blending = material_blending(material)
+    return _BlendState(blending,
+                       blending.premultiplied_alpha && _shader_premultiplies(material))
+end
+
+@noinline function _blend_pixel_general!(rt::RenderTarget, py::Int, px::Int,
+                                         r, g, b, alpha, state::_BlendState)
+    blending = state.blending
+    T = eltype(rt.color)
+    a = _blend_unorm(T(alpha))
+    sr = _blend_unorm(T(r)); sg = _blend_unorm(T(g)); sb = _blend_unorm(T(b))
+    # premultiplied_alpha_fragment.glsl.js: gl_FragColor.rgb *= gl_FragColor.a.
+    if state.premultiply_color
+        sr *= a; sg *= a; sb *= a
+    end
+    mode = blending.mode
+    @inbounds if mode === :none
+        rt.color[py, px, 1] = sr; rt.color[py, px, 2] = sg; rt.color[py, px, 3] = sb
+        return nothing
+    end
+    @inbounds begin
+        dr = _blend_unorm(rt.color[py, px, 1])
+        dg = _blend_unorm(rt.color[py, px, 2])
+        db = _blend_unorm(rt.color[py, px, 3])
+    end
+    premultiplied = blending.premultiplied_alpha
+    # Fixed modes: the factors WebGLState.setBlending installs (:644-694).
+    src, dst, equation = if mode === :normal
+        (premultiplied ? :one : :src_alpha), :one_minus_src_alpha, :add
+    elseif mode === :additive
+        (premultiplied ? :one : :src_alpha), :one, :add
+    elseif mode === :subtractive
+        :zero, :one_minus_src_color, :add
+    elseif mode === :multiply
+        :dst_color, :one_minus_src_alpha, :add
+    else
+        blending.src, blending.dst, blending.equation
+    end
+    c = blending.color
+    cr = _blend_unorm(T(c.r)); cg = _blend_unorm(T(c.g)); cb = _blend_unorm(T(c.b))
+    ca = _blend_unorm(T(blending.alpha))
+    out_r = _blend_equation_apply(equation, sr, _blend_factor(src, sr, dr, a, cr, ca),
+                                  dr, _blend_factor(dst, sr, dr, a, cr, ca))
+    out_g = _blend_equation_apply(equation, sg, _blend_factor(src, sg, dg, a, cg, ca),
+                                  dg, _blend_factor(dst, sg, dg, a, cg, ca))
+    out_b = _blend_equation_apply(equation, sb, _blend_factor(src, sb, db, a, cb, ca),
+                                  db, _blend_factor(dst, sb, db, a, cb, ca))
+    @inbounds begin
+        rt.color[py, px, 1] = _blend_unorm(out_r)
+        rt.color[py, px, 2] = _blend_unorm(out_g)
+        rt.color[py, px, 3] = _blend_unorm(out_b)
+    end
+    return nothing
+end
+
+@inline _default_blending(state::_BlendState) =
+    state.blending.mode === :normal && !state.blending.premultiplied_alpha
+
+# Composite one blended fragment. Default normal blending keeps the
+# source-over expression the renderers have always used, bit for bit.
+@inline function _blend_pixel!(rt::RenderTarget, py::Int, px::Int, col::Color3,
+                               alpha, blending::_BlendState)
+    if _default_blending(blending)
+        ia = 1.0 - alpha
+        @inbounds begin
+            rt.color[py, px, 1] = col.r * alpha + rt.color[py, px, 1] * ia
+            rt.color[py, px, 2] = col.g * alpha + rt.color[py, px, 2] * ia
+            rt.color[py, px, 3] = col.b * alpha + rt.color[py, px, 3] * ia
+        end
+        return nothing
+    end
+    _blend_pixel_general!(rt, py, px, col.r, col.g, col.b, alpha, blending)
+    return nothing
 end
 @inline _render_primitive_blends(object::AbstractObject3D) =
     _primitive_transparent(_render_primitive_material(object))
@@ -2650,7 +2776,8 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               flat_iw=nothing)
     W, H = rt.width, rt.height
     modelview = view * world_mat
-    blend = material_transparent(mat) || alpha < 1.0
+    blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)
+    blending = _blend_state(mat)
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     side = material_side(mat)
@@ -2801,7 +2928,8 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                           uv3=clipped_attr[k+1].uv,
                                           uv2_1=clipped_attr[1].uv2,
                                           uv2_2=clipped_attr[k].uv2,
-                                          uv2_3=clipped_attr[k+1].uv2)
+                                          uv2_3=clipped_attr[k+1].uv2,
+                                          blending=blending)
                 else
                     _rasterize_tri_alpha!(rt, sx[1], sy[1], sz[1],
                                            sx[k], sy[k], sz[k],
@@ -2870,7 +2998,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                       clipping_planes=clipping_planes, wp1=wp1, wp2=wp2, wp3=wp3,
                                       iw1=iw1, iw2=iw2, iw3=iw3,
                                       depth_test=depth_test, depth_write=depth_write,
-                                      alpha_test=alpha_test)
+                                      alpha_test=alpha_test, blending=blending)
             elseif needs_world
                 _rasterize_tri!(rt, sx[1], sy[1], sz[1],
                                 sx[k], sy[k], sz[k],
@@ -2907,7 +3035,8 @@ end
                                        alpha_test::Float64=0.0,
                                        albedo_map=nothing, alpha_map=nothing,
                                        uv1::Vec2=_ZERO_V2, uv2::Vec2=_ZERO_V2, uv3::Vec2=_ZERO_V2,
-                                       uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2)
+                                       uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2,
+                                       blending::_BlendState=_DEFAULT_BLEND_STATE)
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -2960,10 +3089,7 @@ end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 if !depth_test || _depth_passes(rt.depth, z, py, px)
-                    ia_frag = 1.0 - frag_alpha
-                    rt.color[py, px, 1] = fragment_color.r * frag_alpha + rt.color[py, px, 1] * ia_frag
-                    rt.color[py, px, 2] = fragment_color.g * frag_alpha + rt.color[py, px, 2] * ia_frag
-                    rt.color[py, px, 3] = fragment_color.b * frag_alpha + rt.color[py, px, 3] * ia_frag
+                    _blend_pixel!(rt, py, px, fragment_color, frag_alpha, blending)
                     depth_write && (rt.depth[py, px] = z)
                 end
             end

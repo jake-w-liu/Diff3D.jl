@@ -691,6 +691,15 @@ end
     end
 end
 
+# The soft image model composites by coverage and depth; it has no framebuffer
+# blend equation, so a material whose blending is not NormalBlending is rejected
+# instead of being drawn as if it were opaque.
+function _soft_check_blending(material::AbstractMaterial)
+    material_blending(material).mode === :normal ||
+        throw(ArgumentError("soft_render_scene does not support blending :$(material_blending(material).mode); use render! for blended materials"))
+    return nothing
+end
+
 @inline _soft_near_value(v::Vec4, eps) =
     v.z + v.w - eps * abs(v.w)
 @inline _soft_far_value(v::Vec4, eps) =
@@ -1276,6 +1285,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         _validate_triangle_geometry_indices(geo, "soft_render_scene")
         mesh.material isa AbstractMaterial ||
             throw(ArgumentError("soft_render_scene mesh material must be an AbstractMaterial"))
+        _soft_check_blending(mesh.material)
         selected = _draw_face_range(geo)
         isempty(selected) && continue
         total_vertices = _geometry_checked_add(
@@ -1287,6 +1297,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     for object in instanced
         geo = _instanced_geometry(object)
         _validate_triangle_geometry_indices(geo,"soft_render_scene")
+        _soft_check_blending(_instanced_material(object))
         selected = _draw_face_range(geo)
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue

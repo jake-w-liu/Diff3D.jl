@@ -1112,8 +1112,73 @@ end
 # Line materials have no `transparent` field; there the CPU renderer blends when
 # opacity is below one (`_primitive_transparent`), and the export follows it.
 _web_material_transparent(mat) =
-    hasproperty(mat, :transparent) ? Bool(getproperty(mat, :transparent)) :
-    _web_material_opacity(mat) < 1.0
+    _material_forces_blending(mat) ||
+    (hasproperty(mat, :transparent) ? Bool(getproperty(mat, :transparent)) :
+     _web_material_opacity(mat) < 1.0)
+
+# WebGL enums for MaterialBlending (WebGLState.js equationToGL/factorToGL).
+const _WEB_BLEND_EQUATIONS = Dict(:add => 0x8006, :subtract => 0x800A,
+                                  :reverse_subtract => 0x800B,
+                                  :min => 0x8007, :max => 0x8008)
+const _WEB_BLEND_FACTORS = Dict(:zero => 0, :one => 1, :src_color => 0x0300,
+                                :one_minus_src_color => 0x0301, :src_alpha => 0x0302,
+                                :one_minus_src_alpha => 0x0303, :dst_alpha => 0x0304,
+                                :one_minus_dst_alpha => 0x0305, :dst_color => 0x0306,
+                                :one_minus_dst_color => 0x0307,
+                                :src_alpha_saturate => 0x0308,
+                                :constant_color => 0x8001,
+                                :one_minus_constant_color => 0x8002,
+                                :constant_alpha => 0x8003,
+                                :one_minus_constant_alpha => 0x8004)
+
+# The colour equation and factors a blended draw installs, resolved the way
+# WebGLState.setBlending does (:644-694, :716-731). The viewer keeps the
+# destination alpha at one (alpha factors ZERO/ONE), matching the CPU targets,
+# which have no alpha channel.
+function _web_blend_function(blending::MaterialBlending)
+    mode = blending.mode
+    premultiplied = blending.premultiplied_alpha
+    mode === :normal && return (:add, premultiplied ? :one : :src_alpha, :one_minus_src_alpha)
+    mode === :additive && return (:add, premultiplied ? :one : :src_alpha, :one)
+    mode === :subtractive && return (:add, :zero, :one_minus_src_color)
+    mode === :multiply && return (:add, :dst_color, :one_minus_src_alpha)
+    mode === :custom && return (blending.equation, blending.src, blending.dst)
+    throw(ArgumentError("blending :$mode has no blend function"))
+end
+
+function _web_write_blending(io::IO, mat, premultiply_shader::Bool, num_buf)
+    blending = material_blending(mat)
+    write(io, ",\"premultiplyColor\":")
+    write(io, blending.premultiplied_alpha && premultiply_shader ? "true" : "false")
+    write(io, ",\"blend\":")
+    if blending.mode === :normal && !blending.premultiplied_alpha
+        write(io, "null")
+        return nothing
+    end
+    if blending.mode === :none
+        write(io, "{\"off\":true}")
+        return nothing
+    end
+    equation, src, dst = _web_blend_function(blending)
+    # WebGL 1 accepts SRC_ALPHA_SATURATE only as a source factor (WebGL 1.0
+    # section 6.13, OpenGL ES 2.0 section 4.1.6); three.js renders with WebGL 2.
+    dst === :src_alpha_saturate && throw(ArgumentError(
+        "WebGL export cannot use :src_alpha_saturate as blend_dst; WebGL 1 accepts it only as blend_src"))
+    write(io, "{\"equation\":")
+    _web_print_int(io, Int(_WEB_BLEND_EQUATIONS[equation]))
+    write(io, ",\"src\":")
+    _web_print_int(io, Int(_WEB_BLEND_FACTORS[src]))
+    write(io, ",\"dst\":")
+    _web_print_int(io, Int(_WEB_BLEND_FACTORS[dst]))
+    write(io, ",\"color\":[")
+    c = blending.color
+    for (i, value) in enumerate((c.r, c.g, c.b, blending.alpha))
+        i == 1 || write(io, ',')
+        _js_write_num(io, clamp(value, 0.0, 1.0), num_buf)
+    end
+    write(io, "]}")
+    return nothing
+end
 _web_material_side(mat) = hasproperty(mat, :side) ?
     String(_validated_material_side(getproperty(mat, :side))) : "front"
 _web_material_depth_test(mat) =
@@ -2825,6 +2890,8 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     # A wireframe keeps its mesh material's blending (three.js draws the same
     # material as lines; the CPU wireframe pass also tests the mesh material).
     transparent = _web_material_transparent(mat)
+    premultiply_shader = mode != "sprite" && _shader_premultiplies(mat)
+    blend_material = mat
     wireframe && (mat = _web_wireframe_material(mat))
     if mode == "triangles" || mode == "sprite"
         _validate_web_triangle_geometry(geo)
@@ -2942,6 +3009,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_alpha_test(mat), num_buf)
     write(io, ",\"transparent\":")
     write(io, transparent ? "true" : "false")
+    _web_write_blending(io, blend_material, premultiply_shader, num_buf)
     write(io, ",\"side\":")
     _js_write_str(io, _web_material_side(mat))
     write(io, ",\"depthTest\":")
@@ -3322,7 +3390,8 @@ function _web_wireframe_material(mat)
     return LineBasicMaterial(color=_web_material_color(mat),
                                   opacity=_web_material_opacity(mat),
                                   depth_test=_web_material_depth_test(mat),
-                                  depth_write=_web_material_depth_write(mat))
+                                  depth_write=_web_material_depth_write(mat),
+                                  blending=material_blending(mat))
 end
 
 function _web_wireframe_geometry(geo::BufferGeometry)
@@ -3523,6 +3592,7 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
                                                             _web_material_texture(mat) isa Texture ||
                                                             _web_material_alpha_texture(mat) isa Texture,
                                                 side=:double,
+                                                blending=material_blending(mat),
                                                 map=_web_material_texture(mat),
                                                 alpha_map=_web_material_alpha_texture(mat),
                                                 alpha_test=_web_material_alpha_test(mat),
@@ -4854,7 +4924,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   const meshFragmentShaderRuntime=cubeTexturesEnabled?meshFragmentShaderCubeLod:meshFragmentShaderCubeLod.replace(/\\n  uniform samplerCube uEnvCubeMap;/,"").replace("vec3 envColor(vec3 dir,float rough){ if(uUseEnvCubeMap>0.5) return textureCube(uEnvCubeMap,dir).rgb; ","vec3 envColor(vec3 dir,float rough){ ");
   // Colour programs end in three.js's opaque_fragment step: the material's main runs unchanged,
   // discards included, and an opaque draw then writes alpha 1 (opaque_fragment.glsl.js:2-4).
-  function opaqueOutput(source){ return source.replace("void main(){","uniform float uOpaque; void shadeFragment(){")+" void main(){ shadeFragment(); if(uOpaque>0.5) gl_FragColor.a=1.0; }"; }
+  // A premultipliedAlpha material then scales its colour by alpha
+  // (premultiplied_alpha_fragment.glsl.js), except sprites, normals and depth, whose three.js
+  // shaders have no such step; the exporter clears the flag for those.
+  function opaqueOutput(source){ return source.replace("void main(){","uniform float uOpaque,uPremultipliedAlpha; void shadeFragment(){")+" void main(){ shadeFragment(); if(uOpaque>0.5) gl_FragColor.a=1.0; if(uPremultipliedAlpha>0.5) gl_FragColor.rgb*=gl_FragColor.a; }"; }
   const meshColorShader=opaqueOutput(meshFragmentShaderRuntime), lineColorShader=opaqueOutput(CFSH), pointColorShader=opaqueOutput(PFSH), spriteColorShader=opaqueOutput(SFSH);
   // The mesh shader was built for this context's texture-LOD support; a restored context must match.
   const builtWithTextureLod=!!(cubeTexturesEnabled&&textureLodExt);
@@ -4873,7 +4946,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     checkProgramInterfaces();
   }
   function checkProgramInterfaces(){
-    requireUniforms({meshProgram,meshSkinProgram,meshBoneProgram,colorProgram,colorSkinProgram,colorBoneProgram,pointProgram,spriteProgram},["uModel","uView","uProj","uColor","uOpacity","uOpaque"]);
+    requireUniforms({meshProgram,meshSkinProgram,meshBoneProgram,colorProgram,colorSkinProgram,colorBoneProgram,pointProgram,spriteProgram},["uModel","uView","uProj","uColor","uOpacity","uOpaque","uPremultipliedAlpha"]);
     requireUniforms({depthProgram,depthSkinProgram,depthBoneProgram,pointDepthProgram,pointDepthSkinProgram,pointDepthBoneProgram},["uModel","uViewProj"]);
     requireUniforms({pointDepthProgram,pointDepthSkinProgram,pointDepthBoneProgram},["uPointShadowPos","uPointShadowFar"]);
   }
@@ -5194,6 +5267,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     o.posBuf=buf(o.positions,gl.ARRAY_BUFFER,Float32Array,usage); o.nrmBuf=buf(o.normals,gl.ARRAY_BUFFER,Float32Array,usage); o.tanBuf=buf(o.tangents,gl.ARRAY_BUFFER,Float32Array,usage); o.uvBuf=buf(o.uvs); o.uv2Buf=buf(o.uv2s||o.uvs); o.colorBuf=buf(o.colors); o.lineDistanceBuf=buf(o.lineDistances||new Array(vertexCount).fill(0)); o.skinIndexBuf=buf(o.skin?o.skin.indices:defaultSkinIndex); o.skinWeightBuf=buf(o.skin?o.skin.weights:defaultSkinWeight);
     o.tex=makeTexture(o.texture); o.alphaTex=makeTexture(o.alphaTexture); o.emissiveTex=makeTexture(o.emissiveTexture); o.aoTex=makeTexture(o.aoTexture); o.lightTex=makeTexture(o.lightTexture); o.roughnessTex=makeTexture(o.roughnessTexture); o.metalnessTex=makeTexture(o.metalnessTexture); o.normalTex=makeTexture(o.normalTexture); o.clearcoatNormalTex=clearcoatNormalTexturesEnabled?makeTexture(o.clearcoatNormalTexture):null; o.matcapTex=makeTexture(o.matcapTexture); o.gradientTex=makeTexture(o.gradientTexture); o.physicalScalarTex=physicalTexturesEnabled?makeTexture(packedTexture([o.clearcoatTexture,o.clearcoatRoughnessTexture,o.transmissionTexture,o.sheenRoughnessTexture],[0,1,0,3])):null; o.physicalScalar2Tex=physicalTexturesEnabled?makeTexture(packedTexture([o.iridescenceTexture,o.iridescenceThicknessTexture,o.specularIntensityTexture,o.thicknessTexture||o.anisotropyTexture],[0,1,3,o.thicknessTexture?1:2])):null; o.sheenColorTex=physicalTexturesEnabled?makeTexture(o.sheenColorTexture):null; o.specularColorTex=physicalTexturesEnabled?makeTexture(o.specularColorTexture):null; o.boneTex=o.textureSkin?makeBoneTexture(o):null; o.envCubeTex=cubeTexturesEnabled?makeCubeTexture(o.envTexture):null;
     if(o.indexType===gl.UNSIGNED_INT && !gl.getExtension("OES_element_index_uint")) throw new Error("OES_element_index_uint is required for this exported geometry");
+    if(o.blend&&(o.blend.equation===0x8007||o.blend.equation===0x8008)&&!gl.getExtension("EXT_blend_minmax")) throw new Error("EXT_blend_minmax is required for the min and max blend equations");
     o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT ? Uint32Array : Uint16Array);
     const instMats=(o.instanceMatrices&&o.instanceMatrices.length)?o.instanceMatrices:null, instColData=instMats?new Array(instMats.length*3).fill(1):null;
     if(instMats&&o.instanceColors) for(let i=0;i<instMats.length&&i<o.instanceColors.length;i++){ const c=o.instanceColors[i]; instColData[3*i]=c[0]; instColData[3*i+1]=c[1]; instColData[3*i+2]=c[2]; }
@@ -5473,6 +5547,21 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function bindTextureUnit(unit,target,tex){ const key=2*unit+(target===gl.TEXTURE_CUBE_MAP?1:0); if(boundTextures[key]===tex) return; selectTextureUnit(unit); gl.bindTexture(target,tex); boundTextures[key]=tex; }
   function setCapability(cap,key,on){ if(glCache[key]!==on){ if(on) gl.enable(cap); else gl.disable(cap); glCache[key]=on; } }
   function setBlending(on){ setCapability(gl.BLEND,"blend",on); }
+  // A material's blend function (WebGLState.setBlending): o.blend is null for NormalBlending,
+  // {off:true} for NoBlending, else the colour equation and factors the exporter resolved. The
+  // alpha channel keeps ZERO/ONE so the destination alpha stays one, as on the CPU targets;
+  // NoBlending is therefore drawn as the replace function (ONE, ZERO) rather than with BLEND
+  // disabled, which would store the fragment alpha in the page-composited canvas.
+  function applyBlendFunction(o){
+    const b=o.blend;
+    setBlending(true);
+    const key=o.blendKey||(o.blendKey=b?(b.off?"off":[b.equation,b.src,b.dst].concat(b.color).join(",")):"normal");
+    if(glCache.blendKey===key) return;
+    if(b&&b.off){ gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.ONE,gl.ZERO,gl.ZERO,gl.ONE); }
+    else if(b){ gl.blendEquationSeparate(b.equation,gl.FUNC_ADD); gl.blendFuncSeparate(b.src,b.dst,gl.ZERO,gl.ONE); gl.blendColor(b.color[0],b.color[1],b.color[2],b.color[3]); }
+    else { gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA); }
+    glCache.blendKey=key;
+  }
   function setDepthTest(on){ setCapability(gl.DEPTH_TEST,"depthTest",on); }
   function setDepthMask(on){ if(glCache.depthMask!==on){ gl.depthMask(on); glCache.depthMask=on; } }
   function setLineWidth(w){ if(glCache.lineWidth!==w){ gl.lineWidth(w); glCache.lineWidth=w; } }
@@ -5509,7 +5598,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
     gl.viewport(0,0,canvas.width,canvas.height); gl.scissor(0,0,canvas.width,canvas.height);
-    glCache.program=null; glCache.blend=false; glCache.cull=false; glCache.cullFace=gl.BACK; glCache.frontFace=gl.CCW; glCache.depthTest=true; glCache.depthMask=true; glCache.lineWidth=1;
+    glCache.program=null; glCache.blend=false; glCache.blendKey=""; glCache.cull=false; glCache.cullFace=gl.BACK; glCache.frontFace=gl.CCW; glCache.depthTest=true; glCache.depthMask=true; glCache.lineWidth=1;
     boundTextures.length=0; activeTextureUnit=-1; genericAttribs.length=0;
   }
   function webLineWidth(w){ const lo=Math.max(lineWidthRange[0]||1,0.000001), hi=Math.max(lineWidthRange[1]||lo,lo), x=Number.isFinite(w)?w:1; return Math.min(Math.max(x,lo),hi); }
@@ -5581,6 +5670,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     // An opaque material writes alpha 1, as three.js opaque_fragment does under OPAQUE
     // (WebGLPrograms.js:264); MeshDepthMaterial's shader has no such step (depth.glsl.js:95-113).
     uniform1f(p,"uOpaque",transparent||o.materialType==="depth"?0:1,REQUIRED);
+    uniform1f(p,"uPremultipliedAlpha",o.premultiplyColor?1:0,REQUIRED);
     if(o.mode==="triangles"){
       uniform1i(p,"uUseTangents",o.hasTangents?1:0);
       uniform1f(p,"uFlatShading",o.flatShading?1:0);
@@ -5783,7 +5873,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     setLineWidth(lineMode?webLineWidth(o.linewidth):1);
     setDepthTest(o.depthTest!==false);
     setDepthMask(o.depthWrite!==false);
-    setBlending(transparent);
+    if(transparent) applyBlendFunction(o); else setBlending(false);
     const p=drawProgram(o), info=linkedProgramInfo(p);
     useProgram(p);
     initAttribs();

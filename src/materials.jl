@@ -92,6 +92,197 @@ end
 
 @inline _validate_material_parameters(::AbstractMaterial) = nothing
 
+# ========================== Blending ==========================
+
+const _BLENDING_MODES = (:none, :normal, :additive, :subtractive, :multiply, :custom)
+const _BLEND_EQUATIONS = (:add, :subtract, :reverse_subtract, :min, :max)
+const _BLEND_FACTORS = (:zero, :one, :src_color, :one_minus_src_color, :src_alpha,
+                        :one_minus_src_alpha, :dst_alpha, :one_minus_dst_alpha,
+                        :dst_color, :one_minus_dst_color, :src_alpha_saturate,
+                        :constant_color, :one_minus_constant_color,
+                        :constant_alpha, :one_minus_constant_alpha)
+
+"""
+    MaterialBlending(; blending=:normal, blend_equation=:add,
+                     blend_src=:src_alpha, blend_dst=:one_minus_src_alpha,
+                     blend_equation_alpha=nothing, blend_src_alpha=nothing,
+                     blend_dst_alpha=nothing, blend_color=Color3(0.0, 0.0, 0.0),
+                     blend_alpha=0.0, premultiplied_alpha=false)
+
+Framebuffer blending of a material: three.js `Material.blending`, `blendEquation`,
+`blendSrc`, `blendDst`, their `*Alpha` variants, `blendColor`, `blendAlpha` and
+`premultipliedAlpha`, with the three.js defaults. Every material keyword
+constructor that can blend accepts these keywords and stores the result in its
+`blending` field; [`material_blending`](@ref) reads it.
+
+`blending` selects the mode (`NoBlending` … `CustomBlending`): `:none`,
+`:normal`, `:additive`, `:subtractive`, `:multiply` or `:custom`. The fixed modes
+use the factors `WebGLState.setBlending` installs; `:subtractive` and `:multiply`
+exist only with `premultiplied_alpha=true` (three.js reports an error otherwise),
+so other combinations raise `ArgumentError`. `:custom` uses `blend_equation`
+(`:add`, `:subtract`, `:reverse_subtract`, `:min`, `:max`) and the factors
+`blend_src`/`blend_dst` (`:zero`, `:one`, `:src_color`, `:one_minus_src_color`,
+`:src_alpha`, `:one_minus_src_alpha`, `:dst_alpha`, `:one_minus_dst_alpha`,
+`:dst_color`, `:one_minus_dst_color`, `:src_alpha_saturate`, `:constant_color`,
+`:one_minus_constant_color`, `:constant_alpha`, `:one_minus_constant_alpha`);
+`blend_color` and `blend_alpha` are the constant colour and alpha. As in WebGL, a
+constant-colour factor cannot be paired with a constant-alpha factor in one
+`blend_src`/`blend_dst` pair. `premultiplied_alpha=true` multiplies the fragment
+colour by its alpha before blending (premultiplied_alpha_fragment.glsl.js).
+
+As in three.js, a material blends when it is `transparent` or when its mode is
+not `:normal` (WebGLState.setMaterial). The CPU renderers draw such materials in
+their back-to-front blended pass; `render_pooled!` and `render_tiled!` skip them
+as they skip transparent meshes, and `soft_render_scene` rejects a mode other
+than `:normal`.
+
+Render targets have no alpha channel, so a destination alpha is 1, as in three.js's
+default opaque canvas (`alpha: false`): `:dst_alpha` is one,
+`:one_minus_dst_alpha` and the colour part of `:src_alpha_saturate` are zero, and
+the `*_alpha` equation and factors, which only write destination alpha, have no
+visible effect. Fixed-point framebuffer semantics apply to every mode other than
+default `:normal` blending: source, destination, constants and result are clamped
+to `[0, 1]`.
+"""
+struct MaterialBlending
+    mode::Symbol
+    equation::Symbol
+    src::Symbol
+    dst::Symbol
+    equation_alpha::Union{Nothing,Symbol}
+    src_alpha::Union{Nothing,Symbol}
+    dst_alpha::Union{Nothing,Symbol}
+    color::Color3{Float64}
+    alpha::Float64
+    premultiplied_alpha::Bool
+
+    function MaterialBlending(mode::Symbol, equation::Symbol, src::Symbol, dst::Symbol,
+                              equation_alpha::Union{Nothing,Symbol},
+                              src_alpha::Union{Nothing,Symbol},
+                              dst_alpha::Union{Nothing,Symbol},
+                              color::Color3, alpha, premultiplied_alpha::Bool)
+        mode in _BLENDING_MODES ||
+            throw(ArgumentError("blending must be one of $(join(_BLENDING_MODES, ", "))"))
+        _validated_blend_equation(equation, :blend_equation)
+        _validated_blend_factor(src, :blend_src)
+        _validated_blend_factor(dst, :blend_dst)
+        equation_alpha === nothing ||
+            _validated_blend_equation(equation_alpha, :blend_equation_alpha)
+        src_alpha === nothing || _validated_blend_factor(src_alpha, :blend_src_alpha)
+        dst_alpha === nothing || _validated_blend_factor(dst_alpha, :blend_dst_alpha)
+        if (mode === :subtractive || mode === :multiply) && !premultiplied_alpha
+            # WebGLState.setBlending:682-688 reports an error and leaves the
+            # previous blend function in place.
+            throw(ArgumentError("blending :$mode requires premultiplied_alpha=true"))
+        end
+        if mode === :custom
+            # WebGL 1.0 §6.13 / WebGL 2.0 §5.14.4: INVALID_OPERATION.
+            _blend_constant_kind(src) * _blend_constant_kind(dst) == 2 &&
+                throw(ArgumentError(
+                    "blend_src and blend_dst cannot combine a constant-color and a constant-alpha factor"))
+        end
+        blend_color = _validated_material_color(color, :blend_color)
+        blend_alpha = _validated_material_finite(alpha, :blend_alpha)
+        return new(mode, equation, src, dst, equation_alpha, src_alpha, dst_alpha,
+                   blend_color, blend_alpha, premultiplied_alpha)
+    end
+end
+
+MaterialBlending(; blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+                 blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+                 blend_src_alpha=nothing, blend_dst_alpha=nothing,
+                 blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+                 premultiplied_alpha=false) =
+    _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+                                blend_equation_alpha, blend_src_alpha, blend_dst_alpha,
+                                blend_color, blend_alpha, premultiplied_alpha)
+
+Base.:(==)(a::MaterialBlending, b::MaterialBlending) =
+    a.mode === b.mode && a.equation === b.equation && a.src === b.src &&
+    a.dst === b.dst && a.equation_alpha === b.equation_alpha &&
+    a.src_alpha === b.src_alpha && a.dst_alpha === b.dst_alpha &&
+    a.color == b.color && a.alpha == b.alpha &&
+    a.premultiplied_alpha == b.premultiplied_alpha
+Base.hash(b::MaterialBlending, h::UInt) =
+    hash((b.mode, b.equation, b.src, b.dst, b.equation_alpha, b.src_alpha,
+          b.dst_alpha, b.color.r, b.color.g, b.color.b, b.alpha,
+          b.premultiplied_alpha), hash(MaterialBlending, h))
+
+@inline _blend_constant_kind(factor::Symbol) =
+    (factor === :constant_color || factor === :one_minus_constant_color) ? 1 :
+    (factor === :constant_alpha || factor === :one_minus_constant_alpha) ? 2 : 0
+
+function _validated_blend_equation(value::Symbol, name::Symbol)
+    value in _BLEND_EQUATIONS ||
+        throw(ArgumentError("$name must be one of $(join(_BLEND_EQUATIONS, ", "))"))
+    return value
+end
+
+function _validated_blend_factor(value::Symbol, name::Symbol)
+    value in _BLEND_FACTORS ||
+        throw(ArgumentError("$name must be one of $(join(_BLEND_FACTORS, ", "))"))
+    return value
+end
+
+const _DEFAULT_MATERIAL_BLENDING =
+    MaterialBlending(:normal, :add, :src_alpha, :one_minus_src_alpha, nothing,
+                     nothing, nothing, Color3(0.0, 0.0, 0.0), 0.0, false)
+
+# Keyword front end shared by the material constructors. `blending` may also be
+# a complete `MaterialBlending` (as when a material is copied); the separate
+# keywords must then keep their defaults.
+function _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+                                     blend_equation_alpha, blend_src_alpha,
+                                     blend_dst_alpha, blend_color, blend_alpha,
+                                     premultiplied_alpha)
+    if blending isa MaterialBlending
+        (blend_equation === :add && blend_src === :src_alpha &&
+         blend_dst === :one_minus_src_alpha && blend_equation_alpha === nothing &&
+         blend_src_alpha === nothing && blend_dst_alpha === nothing &&
+         blend_color == Color3(0.0, 0.0, 0.0) && blend_alpha == 0.0 &&
+         premultiplied_alpha === false) ||
+            throw(ArgumentError(
+                "pass either a MaterialBlending as `blending` or the separate blend keywords"))
+        return blending
+    end
+    blending isa Symbol ||
+        throw(ArgumentError("blending must be a Symbol or a MaterialBlending"))
+    premultiplied_alpha isa Bool ||
+        throw(ArgumentError("premultiplied_alpha must be a Bool"))
+    blend_equation isa Symbol || throw(ArgumentError("blend_equation must be a Symbol"))
+    blend_src isa Symbol || throw(ArgumentError("blend_src must be a Symbol"))
+    blend_dst isa Symbol || throw(ArgumentError("blend_dst must be a Symbol"))
+    for (name, value) in ((:blend_equation_alpha, blend_equation_alpha),
+                          (:blend_src_alpha, blend_src_alpha),
+                          (:blend_dst_alpha, blend_dst_alpha))
+        value === nothing || value isa Symbol ||
+            throw(ArgumentError("$name must be a Symbol or nothing"))
+    end
+    blend_alpha isa Real && !(blend_alpha isa Bool) ||
+        throw(ArgumentError("blend_alpha must be a real number"))
+    return MaterialBlending(blending, blend_equation, blend_src, blend_dst,
+                            blend_equation_alpha, blend_src_alpha, blend_dst_alpha,
+                            blend_color isa Color3 ? blend_color :
+                                _throw_material_color(:blend_color),
+                            blend_alpha, premultiplied_alpha)
+end
+
+"""
+    material_blending(material) -> MaterialBlending
+
+Return the framebuffer blending of `material` (see [`MaterialBlending`](@ref)).
+Materials without a `blending` field, such as `ShaderMaterial`, use the three.js
+default `NormalBlending`.
+"""
+material_blending(m::AbstractMaterial) =
+    hasfield(typeof(m), :blending) ? getfield(m, :blending)::MaterialBlending :
+    _DEFAULT_MATERIAL_BLENDING
+
+# three.js blends a material whose mode is not NormalBlending even when it is
+# not `transparent` (WebGLState.setMaterial:765-767).
+@inline _material_forces_blending(m::AbstractMaterial) =
+    material_blending(m).mode !== :normal
+
 # ========================== MeshBasicMaterial ==========================
 # Unlit, flat color
 
@@ -112,6 +303,7 @@ struct MeshBasicMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -120,7 +312,12 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                            ao_map_intensity=1.0, light_map_intensity=1.0,
                            vertex_colors=false, alpha_test=0.0,
                            depth_test=true, depth_write=true,
-                           clipping_planes=Plane{Float64}[])
+                           clipping_planes=Plane{Float64}[],
+                           blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+                           blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+                           blend_src_alpha=nothing, blend_dst_alpha=nothing,
+                           blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+                           premultiplied_alpha=false)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -130,7 +327,11 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                       vertex_colors,
                       _validated_material_alpha_test(alpha_test),
                       depth_test, depth_write,
-                      _material_clipping_planes(clipping_planes))
+                      _material_clipping_planes(clipping_planes),
+                      _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+                                                  blend_equation_alpha, blend_src_alpha,
+                                                  blend_dst_alpha, blend_color, blend_alpha,
+                                                  premultiplied_alpha))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -147,6 +348,8 @@ end
 
 MeshBasicMaterial(args::Vararg{Any,15}) =
     MeshBasicMaterial(args..., Plane{Float64}[])
+MeshBasicMaterial(args::Vararg{Any,16}) =
+    MeshBasicMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
     _validated_material_color(material.color, :color)
@@ -166,7 +369,10 @@ struct SpriteMaterial <: AbstractMaterial
     alpha_test::Float64
     depth_test::Bool
     depth_write::Bool
+    blending::MaterialBlending
 end
+
+SpriteMaterial(args::Vararg{Any,10}) = SpriteMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 function SpriteMaterial(color::Color3, opacity, transparent::Bool, map,
                         rotation, size_attenuation::Bool, depth_test::Bool,
@@ -182,12 +388,20 @@ end
 function SpriteMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                         transparent=true, map=nothing, alpha_map=nothing,
                         rotation=0.0, size_attenuation=true, alpha_test=0.0,
-                        depth_test=true, depth_write=true)
+                        depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     SpriteMaterial(_validated_material_color(color, :color),
                    _validated_material_opacity(opacity), transparent, map, alpha_map,
                    _validated_material_sprite_rotation(rotation), size_attenuation,
                    _validated_material_alpha_test(alpha_test),
-                   depth_test, depth_write)
+                   depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 @inline function _validate_material_parameters(material::SpriteMaterial)
@@ -221,7 +435,11 @@ struct MeshLambertMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
+
+MeshLambertMaterial(args::Vararg{Any,21}) =
+    MeshLambertMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -233,7 +451,12 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               vertex_colors=false,
                               light_map=nothing, alpha_test=0.0,
                               depth_test=true, depth_write=true,
-                              clipping_planes=Plane{Float64}[])
+                              clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -247,7 +470,10 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                         vertex_colors,
                         light_map, _validated_material_alpha_test(alpha_test),
                         depth_test, depth_write,
-                        _material_clipping_planes(clipping_planes))
+                        _material_clipping_planes(clipping_planes),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -426,7 +652,11 @@ struct MeshPhongMaterial <: AbstractMaterial
     light_map_intensity::Float64
     depth_test::Bool
     depth_write::Bool
+    blending::MaterialBlending
 end
+
+MeshPhongMaterial(args::Vararg{Any,26}) =
+    MeshPhongMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -445,7 +675,12 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             vertex_colors=false, alpha_test=0.0, emissive_intensity=1.0,
                             ao_map_intensity=1.0, light_map_intensity=1.0,
                             clipping_planes=Plane{Float64}[],
-                            depth_test=true, depth_write=true)
+                            depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -464,7 +699,10 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                       _validated_material_emissive_intensity(emissive_intensity),
                       _validated_material_ao_map_intensity(ao_map_intensity),
                       _validated_material_light_map_intensity(light_map_intensity),
-                      depth_test, depth_write)
+                      depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -641,6 +879,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -655,7 +894,12 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
                                emissive_intensity=1.0, ao_map_intensity=1.0,
                                light_map_intensity=1.0, env_map_intensity=1.0,
                                depth_test=true, depth_write=true,
-                               clipping_planes=Plane{Float64}[])
+                               clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -672,11 +916,16 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
                          _validated_material_light_map_intensity(light_map_intensity),
                          _validated_material_env_map_intensity(env_map_intensity),
                          depth_test, depth_write,
-                         _material_clipping_planes(clipping_planes))
+                         _material_clipping_planes(clipping_planes),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
     MeshStandardMaterial(args..., Plane{Float64}[])
+MeshStandardMaterial(args::Vararg{Any,26}) =
+    MeshStandardMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
     _validated_material_color(material.color, :color)
@@ -701,19 +950,30 @@ struct MeshNormalMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
 
 function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
                             depth_test=true, depth_write=true,
-                            clipping_planes=Plane{Float64}[])
+                            clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshNormalMaterial(_validated_material_opacity(opacity), transparent,
                        _validated_material_side(side),
                        depth_test, depth_write,
-                       _material_clipping_planes(clipping_planes))
+                       _material_clipping_planes(clipping_planes),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 MeshNormalMaterial(args::Vararg{Any,5}) =
     MeshNormalMaterial(args..., Plane{Float64}[])
+MeshNormalMaterial(args::Vararg{Any,6}) =
+    MeshNormalMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 # ========================== LineBasicMaterial ==========================
 
@@ -723,14 +983,26 @@ struct LineBasicMaterial <: AbstractMaterial
     opacity::Float64
     depth_test::Bool
     depth_write::Bool
+    blending::MaterialBlending
 end
 
+LineBasicMaterial(args::Vararg{Any,5}) =
+    LineBasicMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+
 function LineBasicMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0, opacity=1.0,
-                           depth_test=true, depth_write=true)
+                           depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     LineBasicMaterial(_validated_material_color(color, :color),
                       _line_material_width(linewidth),
                       _validated_material_opacity(opacity),
-                      depth_test, depth_write)
+                      depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 @inline function _validate_material_parameters(material::LineBasicMaterial)
@@ -781,12 +1053,21 @@ struct LineDashedMaterial <: AbstractMaterial
     opacity::Float64
     depth_test::Bool
     depth_write::Bool
+    blending::MaterialBlending
 end
+
+LineDashedMaterial(args::Vararg{Any,8}) =
+    LineDashedMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
                             scale=1.0, dash_size=nothing, gap_size=nothing,
                             dashSize=nothing, gapSize=nothing, opacity=1.0,
-                            depth_test=true, depth_write=true)
+                            depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     scale, dash, gap = _line_dash_parameters(scale,
         _line_material_alias(dash_size, dashSize, 3.0, :dash_size, :dashSize),
         _line_material_alias(gap_size, gapSize, 1.0, :gap_size, :gapSize))
@@ -794,7 +1075,10 @@ function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
                        _line_material_width(linewidth),
                        scale,
                        dash, gap, _validated_material_opacity(opacity),
-                       depth_test, depth_write)
+                       depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function _line_dash_parameters(scale, dash_size, gap_size)
@@ -824,17 +1108,29 @@ struct PointsMaterial <: AbstractMaterial
     size_attenuation::Bool
     depth_test::Bool
     depth_write::Bool
+    blending::MaterialBlending
 end
+
+PointsMaterial(args::Vararg{Any,10}) =
+    PointsMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
                         transparent=false, map=nothing, alpha_map=nothing,
                         alpha_test=0.0, size_attenuation=true,
-                        depth_test=true, depth_write=true)
+                        depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     PointsMaterial(_validated_material_color(color, :color),
                    _point_material_size(size),
                    _validated_material_opacity(opacity), transparent,
                    map, alpha_map, _validated_material_alpha_test(alpha_test), size_attenuation,
-                   depth_test, depth_write)
+                   depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function PointsMaterial(color::Color3, size, opacity, transparent::Bool, map,
@@ -934,6 +1230,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     iridescence_thickness_min::Float64 # mapped lower endpoint in nanometres
+    blending::MaterialBlending
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -963,7 +1260,12 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
                                anisotropy=0.0, anisotropy_rotation=0.0,
                                anisotropy_map=nothing,
                                depth_test=true, depth_write=true,
-                               clipping_planes=Plane{Float64}[])
+                               clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1014,13 +1316,18 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
                          depth_test, depth_write,
                          _material_clipping_planes(clipping_planes),
                          _validated_material_nonnegative(iridescence_thickness_min,
-                                                         :iridescence_thickness_min))
+                                                         :iridescence_thickness_min),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
     MeshPhysicalMaterial(args..., Plane{Float64}[])
 MeshPhysicalMaterial(args::Vararg{Any,57}) =
     MeshPhysicalMaterial(args..., 0.0)
+MeshPhysicalMaterial(args::Vararg{Any,58}) =
+    MeshPhysicalMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
     _validated_material_color(material.color, :color)
@@ -1103,6 +1410,7 @@ struct MeshToonMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     vertex_colors::Bool   # modulate by geometry :color attribute when true
+    blending::MaterialBlending
 
     function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
                               gradient_map, map, normal_map, normal_scale,
@@ -1111,7 +1419,8 @@ struct MeshToonMaterial <: AbstractMaterial
                               light_map_intensity, alpha_test, opacity,
                               transparent::Bool, side::Symbol, depth_test::Bool,
                               depth_write::Bool, clipping_planes,
-                              vertex_colors::Bool=false)
+                              vertex_colors::Bool=false,
+                              blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING)
         new(_validated_material_color(color, :color),
             _validated_material_color(emissive, :emissive),
             _toon_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
@@ -1123,7 +1432,7 @@ struct MeshToonMaterial <: AbstractMaterial
             _validated_material_alpha_test(alpha_test),
             _validated_material_opacity(opacity),
             transparent, _validated_material_side(side), depth_test, depth_write,
-            _material_clipping_planes(clipping_planes), vertex_colors)
+            _material_clipping_planes(clipping_planes), vertex_colors, blending)
     end
 end
 
@@ -1136,12 +1445,20 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
                            alpha_test=0.0, opacity=1.0,
                            transparent=false, side=:front,
                            depth_test=true, depth_write=true,
-                           clipping_planes=Plane{Float64}[], vertex_colors=false)
+                           clipping_planes=Plane{Float64}[], vertex_colors=false,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshToonMaterial(color, emissive, gradient_steps, gradient_map, map, normal_map,
                      normal_scale, alpha_map, ao_map, light_map, emissive_map,
                      emissive_intensity, ao_map_intensity, light_map_intensity,
                      alpha_test, opacity, transparent, side, depth_test, depth_write,
-                     clipping_planes, vertex_colors)
+                     clipping_planes, vertex_colors,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
@@ -1234,6 +1551,7 @@ struct MeshMatcapMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
 
 function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
@@ -1241,13 +1559,21 @@ function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
                              alpha_map=nothing, alpha_test=0.0, wireframe=false,
                              opacity=1.0, transparent=false, side=:front,
                              depth_test=true, depth_write=true,
-                             clipping_planes=Plane{Float64}[])
+                             clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     MeshMatcapMaterial(_validated_material_color(color, :color), matcap, map, normal_map,
                        _validated_material_normal_scale(normal_scale), alpha_map,
                        _validated_material_alpha_test(alpha_test),
                        wireframe, _validated_material_opacity(opacity), transparent,
                        _validated_material_side(side), depth_test, depth_write,
-                       _material_clipping_planes(clipping_planes))
+                       _material_clipping_planes(clipping_planes),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 function MeshMatcapMaterial(color::Color3, matcap, map, normal_map, normal_scale,
@@ -1277,6 +1603,8 @@ MeshMatcapMaterial(args::Vararg{Any,7}) =
 
 MeshMatcapMaterial(args::Vararg{Any,13}) =
     MeshMatcapMaterial(args..., Plane{Float64}[])
+MeshMatcapMaterial(args::Vararg{Any,14}) =
+    MeshMatcapMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 @inline function _validate_material_parameters(material::MeshMatcapMaterial)
     _validated_material_color(material.color, :color)
@@ -1332,6 +1660,7 @@ struct MeshDepthMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
+    blending::MaterialBlending
 end
 
 function MeshDepthMaterial(near::Real, far::Real, opacity::Real, transparent::Bool,
@@ -1359,18 +1688,28 @@ function MeshDepthMaterial(; near=0.1, far=100.0, depth_packing=:basic,
                            wireframe=false,
                            opacity=1.0, transparent=false, side=:front,
                            depth_test=true, depth_write=true,
-                           clipping_planes=Plane{Float64}[])
+                           clipping_planes=Plane{Float64}[],
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false)
     n, fr = _validated_depth_material_params(near, far)
     MeshDepthMaterial(n, fr, _depth_packing_symbol(depth_packing),
                       map, alpha_map, _validated_material_alpha_test(alpha_test), wireframe,
                       _validated_material_opacity(opacity), transparent,
                       _validated_material_side(side),
                       depth_test, depth_write,
-                      _material_clipping_planes(clipping_planes))
+                      _material_clipping_planes(clipping_planes),
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha))
 end
 
 MeshDepthMaterial(args::Vararg{Any,12}) =
     MeshDepthMaterial(args..., Plane{Float64}[])
+MeshDepthMaterial(args::Vararg{Any,13}) =
+    MeshDepthMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 
 @inline _validate_depth_material(_) = nothing
 
