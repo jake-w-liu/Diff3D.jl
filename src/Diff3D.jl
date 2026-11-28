@@ -100,6 +100,7 @@ include("utils_extra.jl")
 include("modifiers.jl")
 
 # ========================== API documentation ==========================
+include("loaders_image_formats.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
