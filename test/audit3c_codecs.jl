@@ -413,3 +413,618 @@ end
     end
 end
 
+
+# ============================== OpenEXR ==============================
+# Small EXR files built byte by byte (OpenEXR file layout: magic, version
+# flags, headers, offset tables, chunks). Their expected pixels are what
+# three.js r186 examples/jsm/loaders/EXRLoader.js (setDataType(FloatType),
+# RGBA output) returned for the same bytes under Node; the numbers below are
+# its RGB output, top row first.
+
+_ex_le32(v) = collect(reinterpret(UInt8, [htol(UInt32(v & 0xffffffff))]))
+_ex_le64(v) = collect(reinterpret(UInt8, [htol(UInt64(v))]))
+_ex_f32(v) = collect(reinterpret(UInt8, [htol(reinterpret(UInt32, Float32(v)))]))
+_ex_h16(h::UInt16) = UInt8[h & 0xff, h >> 8]
+_ex_half(v) = _ex_h16(reinterpret(UInt16, Float16(v)))
+_ex_cstr(s) = vcat(Vector{UInt8}(codeunits(s)), 0x00)
+_ex_attr(name, typ, value) = vcat(_ex_cstr(name), _ex_cstr(typ), _ex_le32(length(value)), value)
+
+# channels: (name, pixelType, pLinear, xSampling, ySampling)
+function _ex_chlist(chs)
+    out = UInt8[]
+    for (name, pt, pl, xs, ys) in chs
+        append!(out, _ex_cstr(name), _ex_le32(pt), UInt8[pl, 0, 0, 0], _ex_le32(xs), _ex_le32(ys))
+    end
+    return push!(out, 0x00)
+end
+
+function _ex_header(chs, compression, w, h; extra=UInt8[], x0=0, y0=0)
+    vcat(_ex_attr("channels", "chlist", _ex_chlist(chs)),
+         _ex_attr("compression", "compression", UInt8[compression]),
+         _ex_attr("dataWindow", "box2i", vcat(_ex_le32(x0), _ex_le32(y0), _ex_le32(x0 + w - 1),
+                                                _ex_le32(y0 + h - 1))),
+         _ex_attr("displayWindow", "box2i", vcat(_ex_le32(x0), _ex_le32(y0), _ex_le32(x0 + w - 1),
+                                                   _ex_le32(y0 + h - 1))),
+         _ex_attr("lineOrder", "lineOrder", UInt8[0]), extra, UInt8[0x00])
+end
+
+# zlib stream of stored DEFLATE blocks (valid for any inflater).
+function _ex_zlib_stored(data)
+    out = UInt8[0x78, 0x01]
+    i = 1
+    while true
+        len = min(65535, length(data) - i + 1)
+        last = i + len > length(data)
+        append!(out, UInt8[last ? 1 : 0], _ex_h16(UInt16(len)), _ex_h16(UInt16(len ⊻ 0xffff)),
+                data[i:(i + len - 1)])
+        i += len
+        last && break
+    end
+    a, b = 1, 0
+    for x in data
+        a = (a + x) % 65521
+        b = (b + a) % 65521
+    end
+    return append!(out, UInt8[b >> 8, b & 0xff, a >> 8, a & 0xff])
+end
+
+# OpenEXR ZIP/RLE pre-process: split even/odd bytes, then delta-encode.
+function _ex_predict(raw)
+    n = length(raw)
+    t = vcat(raw[1:2:n], raw[2:2:n])
+    out = copy(t)
+    for i in 2:n
+        out[i] = UInt8((Int(t[i]) - Int(t[i - 1]) + 128 + 256) % 256)
+    end
+    return out
+end
+_ex_zips(raw) = _ex_zlib_stored(_ex_predict(raw))
+# RLE as literal runs only (control byte -count), valid OpenEXR RLE.
+function _ex_rle(raw)
+    p = _ex_predict(raw)
+    out = UInt8[]
+    for i in 1:127:length(p)
+        chunk = p[i:min(i + 126, length(p))]
+        push!(out, UInt8(256 - length(chunk)))
+        append!(out, chunk)
+    end
+    return out
+end
+
+# Single-part or multi-part scanline file. `parts` are (header bytes, chunks)
+# where chunks are (y, data) pairs; multi-part chunks carry the part number.
+function _ex_file(parts; flags=0, part_ids=nothing)
+    multi = length(parts) > 1 || flags & 0x1000 != 0
+    head = vcat(_ex_le32(20000630), _ex_le32(2 | flags | (multi ? 0x1000 : 0)))
+    for (hdr, _) in parts
+        append!(head, hdr)
+    end
+    multi && push!(head, 0x00)
+    table_len = 8 * sum(length(c) for (_, c) in parts)
+    pos = length(head) + table_len
+    table = UInt8[]
+    body = UInt8[]
+    for (p, (_, chunks)) in enumerate(parts)
+        for chunk in chunks
+            append!(table, _ex_le64(pos + length(body)))
+            multi && append!(body, _ex_le32(part_ids === nothing ? p - 1 : part_ids[p]))
+            append!(body, chunk)
+        end
+    end
+    return vcat(head, table, body)
+end
+_ex_scan_chunk(y, data) = vcat(_ex_le32(y), _ex_le32(length(data)), data)
+
+# Deep scanline chunk: counts are per-pixel sample counts; `values` are per
+# channel vectors of encoded samples (Vector{UInt8} each, already in order).
+function _ex_deep_chunk(y, counts, channel_bytes, compression; raw_data=false)
+    sct = UInt8[]
+    acc = 0
+    for c in counts
+        acc += c
+        append!(sct, _ex_le32(acc))
+    end
+    data = vcat(channel_bytes...)
+    pack(x) = compression == 0 ? x : compression == 1 ? _ex_rle(x) : _ex_zips(x)
+    psct = pack(sct)
+    pdata = acc == 0 ? UInt8[] : raw_data ? data : pack(data)
+    return vcat(_ex_le32(y), _ex_le64(length(psct)), _ex_le64(length(pdata)),
+                _ex_le64(acc == 0 ? 0 : length(data)), psct, pdata)
+end
+
+_ex_lcg(seed) = (s = UInt32(seed); () -> (s = s * 0x0019660d + 0x3c6ef35f; s >> 8))
+
+# Fixture 1: two-part scanline file. Part 0: RGB HALF NONE 4x3; part 1:
+# Y FLOAT NONE 3x2 at data window origin (5, 7).
+function _ex_fixture_multipart()
+    r = _ex_lcg(11)
+    rgb = [("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)]
+    p0 = _ex_header(rgb, 0, 4, 3; extra=vcat(_ex_attr("name", "string", Vector{UInt8}(codeunits("rgb"))),
+                                             _ex_attr("type", "string", Vector{UInt8}(codeunits("scanlineimage"))),
+                                             _ex_attr("chunkCount", "int", _ex_le32(3))))
+    c0 = [_ex_scan_chunk(y, vcat([vcat([_ex_half((r() % 4000) / 997 - 1) for _ in 1:4]...) for _ in 1:3]...))
+          for y in 0:2]
+    p1 = _ex_header([("Y", 2, 0, 1, 1)], 0, 3, 2; x0=5, y0=7,
+                    extra=vcat(_ex_attr("name", "string", Vector{UInt8}(codeunits("luma"))),
+                               _ex_attr("type", "string", Vector{UInt8}(codeunits("scanlineimage"))),
+                               _ex_attr("chunkCount", "int", _ex_le32(2))))
+    c1 = [_ex_scan_chunk(y, vcat([_ex_f32((r() % 100000) / 3331.0) for _ in 1:3]...)) for y in 7:8]
+    return _ex_file([(p0, c0), (p1, c1)])
+end
+
+# Deep image samples: per pixel a few samples with alpha, colour and depth.
+function _ex_deep_samples(w, h, seed; alpha=true, maxs=3)
+    r = _ex_lcg(seed)
+    lines = []
+    for y in 1:h
+        counts = [Int(r() % (maxs + 1)) for _ in 1:w]
+        total = sum(counts)
+        A = [_ex_half(isodd(r()) ? 1.0 : (r() % 1000) / 1000) for _ in 1:total]
+        cols = [[_ex_half((r() % 3000) / 1000 - 0.5) for _ in 1:total] for _ in 1:3]
+        Z = [_ex_f32((r() % 10000) / 100) for _ in 1:total]
+        push!(lines, (counts, A, cols, Z))
+    end
+    return lines
+end
+
+# Fixture 2: single-part deep scanline A,B,G,R HALF + Z FLOAT, `compression`
+# (0 NONE, 1 RLE, 2 ZIPS); `raw_line` stores that line's data uncompressed.
+function _ex_fixture_deep(compression; alpha=true, raw_line=-1, w=5, h=3, seed=5)
+    chs = alpha ? [("A", 1, 0, 1, 1), ("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1), ("Z", 2, 0, 1, 1)] :
+                  [("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1), ("Z", 2, 0, 1, 1)]
+    hdr = _ex_header(chs, compression, w, h; y0=2,
+                     extra=vcat(_ex_attr("type", "string", Vector{UInt8}(codeunits("deepscanline"))),
+                                _ex_attr("chunkCount", "int", _ex_le32(h)),
+                                _ex_attr("version", "int", _ex_le32(1))))
+    chunks = []
+    for (k, (counts, A, cols, Z)) in enumerate(_ex_deep_samples(w, h, 5 + seed))
+        bytes = alpha ? [vcat(A...), vcat(cols[3]...), vcat(cols[2]...), vcat(cols[1]...), vcat(Z...)] :
+                        [vcat(cols[3]...), vcat(cols[2]...), vcat(cols[1]...), vcat(Z...)]
+        push!(chunks, _ex_deep_chunk(1 + k, counts, bytes, compression; raw_data=(k - 1 == raw_line)))
+    end
+    return _ex_file([(hdr, chunks)]; flags=0x800)
+end
+
+# Fixture 3: two deep parts (multi-part deep chunks carry the part number).
+function _ex_fixture_multideep(; part_ids=nothing)
+    parts = []
+    for (p, (w, h, comp)) in enumerate(((3, 2, 2), (4, 2, 1)))
+        chs = [("A", 1, 0, 1, 1), ("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)]
+        hdr = _ex_header(chs, comp, w, h;
+                         extra=vcat(_ex_attr("name", "string", Vector{UInt8}(codeunits("deep$p"))),
+                                    _ex_attr("type", "string", Vector{UInt8}(codeunits("deepscanline"))),
+                                    _ex_attr("chunkCount", "int", _ex_le32(h)),
+                                    _ex_attr("version", "int", _ex_le32(1))))
+        chunks = [_ex_deep_chunk(k - 1, counts, [vcat(A...), vcat(cols[3]...), vcat(cols[2]...), vcat(cols[1]...)], comp)
+                  for (k, (counts, A, cols, _)) in enumerate(_ex_deep_samples(w, h, 40 + p))]
+        push!(parts, (hdr, chunks))
+    end
+    return _ex_file(parts; flags=0x800, part_ids)
+end
+
+# Fixture 4: luminance-chroma B44/B44A, 6x5: Y HALF full resolution, RY/BY
+# HALF subsampled 2x2, and FLOAT channels "Z" (full, stored raw) and "W"
+# (subsampled, skipped). B44 blocks are arbitrary deterministic bytes (any
+# 14 bytes form a block); B44A uses 3-byte flat blocks where byte 2 >= 52.
+function _ex_fixture_yc(b44a::Bool)
+    r = _ex_lcg(b44a ? 77 : 66)
+    chs = [("BY", 1, 0, 2, 2), ("RY", 1, 0, 2, 2), ("W", 2, 0, 2, 2), ("Y", 1, 0, 1, 1), ("Z", 2, 0, 1, 1)]
+    w, h = 6, 5
+    function half_blocks(cw, ch)
+        out = UInt8[]
+        for _ in 1:(cld(cw, 4) * cld(ch, 4))
+            if b44a && isodd(r())
+                v = UInt16(0x3000 + r() % 0x0c00)        # positive half, ordered as v | 0x8000
+                t = v | 0x8000
+                append!(out, UInt8[t >> 8, t & 0xff, 52 + r() % 8])
+            else
+                # Keep the shift (byte 2 >> 2) below 13 so the block is not flat.
+                b = UInt8[r() % 256 for _ in 1:14]
+                b[1] = 0xbc + r() % 4
+                b[3] = UInt8((r() % 12) << 2 | (b[3] & 3))
+                append!(out, b)
+            end
+        end
+        return out
+    end
+    data = UInt8[]
+    for (name, pt, _, xs, ys) in chs
+        cw, ch = cld(w, xs), cld(h, ys)
+        if pt == 1
+            append!(data, half_blocks(cw, ch))
+        else
+            for _ in 1:(cw * ch)
+                append!(data, _ex_f32((r() % 1000) / 10))
+            end
+        end
+    end
+    hdr = _ex_header(chs, b44a ? 7 : 6, w, h)
+    return _ex_file([(hdr, [_ex_scan_chunk(0, data)])])
+end
+
+# Fixture 5: B44 R,G,B HALF 5x4 with G pLinear.
+function _ex_fixture_plinear()
+    r = _ex_lcg(99)
+    chs = [("B", 1, 0, 1, 1), ("G", 1, 1, 1, 1), ("R", 1, 0, 1, 1)]
+    data = UInt8[]
+    for _ in 1:(3 * 2)                                 # 2 blocks per channel (5 wide)
+        b = UInt8[r() % 256 for _ in 1:14]
+        b[1] = 0xb8 + r() % 8
+        b[3] = UInt8((r() % 10) << 2 | (b[3] & 3))
+        append!(data, b)
+    end
+    hdr = _ex_header(chs, 6, 5, 4)
+    return _ex_file([(hdr, [_ex_scan_chunk(0, data)])])
+end
+
+# ---- DWAA/DWAB blocks (OpenEXR DwaCompressor layout, version 2) ----
+# MSB-first bit writer for OpenEXR's static Huffman format.
+function _ex_bits(fields)
+    out = UInt8[]; acc = 0; n = 0
+    for (nbits, v) in fields
+        acc = (acc << nbits) | v; n += nbits
+        while n >= 8
+            push!(out, UInt8((acc >> (n - 8)) & 0xff)); n -= 8
+        end
+        acc &= (1 << n) - 1
+    end
+    n > 0 && push!(out, UInt8((acc << (8 - n)) & 0xff))
+    return out
+end
+
+# OpenEXR hufCompress output for `vals`: every used symbol gets the same code
+# length (a valid canonical code); the run-length pseudo-symbol iM is unused.
+function _ex_huffman(vals::Vector{UInt16})
+    syms = sort(unique(Int.(vals)))
+    im, iM = syms[1], syms[end] + 1
+    L = max(1, ceil(Int, log2(length(syms))))
+    code = Dict(s => k - 1 for (k, s) in enumerate(syms))      # canonical: rank order
+    # hufPackEncTable: zero lengths in runs use codes 59..62 (runs 2..5) or
+    # 63 plus 8 bits (runs 6..261).
+    fields = Tuple{Int,Int}[]
+    s = im
+    while s <= iM
+        if haskey(code, s)
+            push!(fields, (6, L)); s += 1
+            continue
+        end
+        run = 1
+        while s + run <= iM && !haskey(code, s + run) && run < 261
+            run += 1
+        end
+        if run >= 6
+            push!(fields, (6, 63)); push!(fields, (8, run - 6))
+        elseif run >= 2
+            push!(fields, (6, 59 + run - 2))
+        else
+            push!(fields, (6, 0))
+        end
+        s += run
+    end
+    table = _ex_bits(fields)
+    data = _ex_bits([(L, code[Int(v)]) for v in vals])
+    return vcat(_ex_le32(im), _ex_le32(iM), _ex_le32(length(table)),
+                _ex_le32(L * length(vals)), _ex_le32(0), table, data)
+end
+
+_ex_u16le(vs) = vcat([_ex_h16(v) for v in vs]...)
+_ex_rle_plain(raw) = vcat([vcat(UInt8(256 - length(c)), c) for c in Iterators.partition(raw, 127)]...)
+
+# One DWA block. `rules` are (name, csc index or -1, pixel type, compression
+# 1 lossy / 2 RLE); `dc`/`ac` are the DC and AC value streams, `rle_raw` the
+# byte-planar RLE channel data.
+function _ex_dwa_block(rules, dc, ac, rle_raw; ac_deflate=false, version=2)
+    rule_bytes = vcat([vcat(_ex_cstr(n), UInt8[((idx + 1) << 4) | (c << 2)], UInt8[t])
+                       for (n, idx, t, c) in rules]...)
+    acb = isempty(ac) ? UInt8[] : ac_deflate ? _ex_zlib_stored(_ex_u16le(ac)) : _ex_huffman(ac)
+    dcb = isempty(dc) ? UInt8[] : _ex_zlib_stored(_ex_predict(_ex_u16le(dc)))
+    rle_packed = isempty(rle_raw) ? UInt8[] : _ex_rle_plain(rle_raw)
+    rleb = isempty(rle_raw) ? UInt8[] : _ex_zlib_stored(rle_packed)
+    hdr = vcat(_ex_le64.([version, 0, 0, length(acb), length(dcb), length(rleb), length(rle_packed),
+                          length(rle_raw), length(ac), length(dc), ac_deflate ? 1 : 0])...)
+    return vcat(hdr, _ex_h16(UInt16(length(rule_bytes) + 2)), rule_bytes, acb, dcb, rleb)
+end
+
+# Deterministic lossy content: per 8x8 block a DC in the nonlinear domain and
+# a few AC values separated by zero runs, ending with the 0xff00 marker.
+# Returns the DC values and each block's AC values.
+function _ex_dwa_stream(r, nblocks)
+    dc = UInt16[]; acs = Vector{Vector{UInt16}}()
+    for _ in 1:nblocks
+        # The DC term reaches each pixel scaled by 1/8, so DC in [0, 10)
+        # gives nonlinear pixel values in [0, 1.25).
+        push!(dc, reinterpret(UInt16, Float16(Int(r() % 10000) / 1000)))
+        ac = UInt16[]
+        k = 1
+        while k < 64 && r() % 5 != 0
+            if r() % 3 == 0
+                run = 1 + r() % 9
+                push!(ac, 0xff00 | UInt16(run)); k += run
+            else
+                push!(ac, reinterpret(UInt16, Float16((Int(r() % 2001) - 1000) / 1000))); k += 1
+            end
+        end
+        k < 64 && push!(ac, 0xff00)
+        push!(acs, ac)
+    end
+    return dc, acs
+end
+
+const _EX_DWA_RULES = [("R", 0, 1, 1), ("G", 1, 1, 1), ("B", 2, 1, 1), ("Y", -1, 1, 1), ("A", -1, 1, 2),
+                       ("R", 0, 2, 1), ("G", 1, 2, 1), ("B", 2, 2, 1), ("A", -1, 2, 2)]
+
+# Fixture 6: DWAA (or DWAB) A,B,G,R, 37 x 44 (two DWAA blocks; partial 8x8
+# blocks on both edges); R/G/B form the CSC set, A is RLE. `pt` 1 = HALF,
+# 2 = FLOAT (same coded values). Each block must be smaller than its raw
+# size, or readers take it as stored uncompressed.
+function _ex_fixture_dwa(dwab::Bool; ac_deflate=false, w=37, h=44, pt=1)
+    r = _ex_lcg(dwab ? 202 : 101)
+    lines = dwab ? 256 : 32
+    chs = [("A", pt, 0, 1, 1), ("B", pt, 0, 1, 1), ("G", pt, 0, 1, 1), ("R", pt, 0, 1, 1)]
+    size = pt == 1 ? 2 : 4
+    chunks = []
+    for y0 in 0:lines:(h - 1)
+        nl = min(lines, h - y0)
+        nb = cld(w, 8) * cld(nl, 8)
+        streams = [_ex_dwa_stream(r, nb) for _ in 1:3]
+        dc = vcat([d for (d, _) in streams]...)
+        # AC values interleave per block across the three components.
+        ac = vcat([streams[k][2][b] for b in 1:nb for k in 1:3]...)
+        avals = [Float16((r() % 1000) / 999) for _ in 1:(w * nl)]
+        abytes = vcat([pt == 1 ? _ex_half(v) : _ex_f32(Float32(v)) for v in avals]...)
+        planar = vcat([abytes[k:size:end] for k in 1:size]...)      # byte-planar
+        blk = _ex_dwa_block(_EX_DWA_RULES, dc, ac, planar; ac_deflate)
+        length(blk) < w * nl * 4 * size || error("DWA fixture block is not smaller than raw")
+        push!(chunks, _ex_scan_chunk(y0, blk))
+    end
+    return _ex_file([(_ex_header(chs, dwab ? 9 : 8, w, h), chunks)])
+end
+
+# Fixture 7: DWAB luminance only (single-channel lossy decode), 30 x 21.
+function _ex_fixture_dwa_y()
+    r = _ex_lcg(303)
+    w, h = 30, 21
+    dc, acs = _ex_dwa_stream(r, cld(w, 8) * cld(h, 8))
+    blk = _ex_dwa_block(_EX_DWA_RULES, dc, vcat(acs...), UInt8[])
+    length(blk) < 2 * w * h || error("DWA fixture block is not smaller than raw")
+    return _ex_file([(_ex_header([("Y", 1, 0, 1, 1)], 9, w, h), [_ex_scan_chunk(0, blk)])])
+end
+
+# Fixture 8: DWAA luminance 40 x 8 whose five blocks hold only a DC term of
+# 4.0, so every pixel has the same value (derived by hand in the tests).
+_ex_fixture_dwa_flat() = _ex_file([(_ex_header([("Y", 1, 0, 1, 1)], 8, 40, 8), [_ex_scan_chunk(0,
+    _ex_dwa_block(_EX_DWA_RULES, [reinterpret(UInt16, Float16(4.0)) for _ in 1:5], fill(0xff00, 5), UInt8[]))])])
+
+const _EX_EXPECTED = Dict(
+    "multipart" => (3, 4, Float32[1.8759766f0, 2.1777344f0, -0.9145508f0, 0.8154297f0, -0.9560547f0, 2.6953125f0, 2.5507812f0, -0.7001953f0, 1.2578125f0, 1.2333984f0, 0.31689453f0, 2.0878906f0, 2.5605469f0, 2.8808594f0, -0.9038086f0, 1.7314453f0, 1.2568359f0, 0.7602539f0, 1.6474609f0, 1.6513672f0, -0.65185547f0, 2.5683594f0, 1.5859375f0, 2.5976562f0, -0.8144531f0, -0.39916992f0, -0.20861816f0, 2.3242188f0, 1.6025391f0, 2.15625f0, 1.8076172f0, 1.8349609f0, 1.3183594f0, 2.3730469f0, 1.1601562f0, 2.9492188f0]),
+    "multipart_part1" => (2, 3, Float32[10.379466f0, 10.379466f0, 10.379466f0, 28.896128f0, 28.896128f0, 28.896128f0, 6.084059f0, 6.084059f0, 6.084059f0, 18.776043f0, 18.776043f0, 18.776043f0, 13.106575f0, 13.106575f0, 13.106575f0, 5.275593f0, 5.275593f0, 5.275593f0]),
+    "deep_zips" => (3, 5, Float32[-0.26904297f0, 1.5019531f0, 2.453125f0, 2.5868285f0, 2.9454603f0, 1.1871587f0, 0.0f0, 0.0f0, 0.0f0, 1.1894531f0, 1.1328125f0, -0.10998535f0, 0.0f0, 0.0f0, 0.0f0, 0.93408203f0, -0.12805176f0, -0.21496582f0, 2.1132812f0, 1.7851562f0, 2.1503906f0, 2.0033355f0, 0.98991716f0, 2.6987152f0, 2.4746094f0, 2.1015625f0, -0.39990234f0, 1.0196368f0, 2.3514805f0, 2.7695913f0, 0.0020008087f0, 2.1152344f0, 0.13305664f0, 0.0f0, 0.0f0, 0.0f0, 1.2900391f0, 2.1699219f0, 0.21203613f0, 0.0f0, 0.0f0, 0.0f0, -0.20605469f0, 0.026000977f0, 0.35009766f0]),
+    "deep_none" => (2, 3, Float32[1.0048828f0, 0.6557617f0, 1.4765625f0, -0.28556824f0, 1.363617f0, -0.13543701f0, 0.5908203f0, 1.9277344f0, 1.8144531f0, 0.0f0, 0.0f0, 0.0f0, 1.2771138f0, 2.3136742f0, 2.2760835f0, -0.2548828f0, -0.13500977f0, 0.9711914f0]),
+    "multideep" => (2, 3, Float32[0.6479492f0, -0.3869629f0, -0.2980957f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.43516445f0, 1.7696657f0, 2.1624284f0, 0.0f0, 0.0f0, 0.0f0]),
+    "multideep_part1" => (2, 4, Float32[0.68408203f0, 1.0341797f0, 0.31201172f0, 0.0f0, 0.0f0, 0.0f0, 1.2509174f0, 0.021791458f0, 2.1054785f0, 0.0f0, 0.0f0, 0.0f0, 1.1054688f0, 0.099975586f0, 0.22497559f0, 0.0f0, 0.0f0, 0.0f0, 1.9101562f0, 0.9160156f0, 0.47607422f0, 0.0f0, 0.0f0, 0.0f0]),
+    "yc_b44" => (5, 6, Float32[2.6119022f0, 0.41853955f0, 2.622097f0, 2.2832766f0, 0.36587954f0, 2.2921886f0, 4.7657356f0, 0.0f0, 1.1314905f0, 4.3549385f0, 0.0f0, 1.0339582f0, 1.7934073f0, 0.0f0, 11103.855f0, 2.05519f0, 0.0f0, 12724.68f0, 2.302823f0, 0.36901173f0, 2.3118114f0, 2.4201021f0, 0.3878049f0, 2.4295483f0, 4.2766914f0, 0.0f0, 1.0153806f0, 4.667927f0, 0.0f0, 1.1082685f0, 1.6058614f0, 0.0f0, 9942.668f0, 1.7152632f0, 0.0f0, 10620.027f0, 54.85382f0, 0.0f0, 0.847259f0, 49.511536f0, 0.0f0, 0.7647433f0, 0.82597405f0, 0.8061017f0, 0.97822547f0, 0.91616946f0, 0.8941271f0, 1.0850465f0, 1.6746798f0, 1.4327617f0, 1.4893798f0, 1.7977533f0, 1.5380565f0, 1.5988356f0, 62.231262f0, 0.0f0, 0.9612092f0, 54.599426f0, 0.0f0, 0.84332967f0, 0.9357771f0, 0.913263f0, 1.1082685f0, 0.86518943f0, 0.8443736f0, 1.0246694f0, 1.5428152f0, 1.3199457f0, 1.3721058f0, 1.7186346f0, 1.470367f0, 1.5284711f0, 298.74487f0, 0.0f0, 1.546469f0, 5.4227715f0, 0.0f0, 0.02807127f0, 3.1944542f0, 0.0f0, 0.09666638f0, 553.2803f0, 0.0f0, 16.742641f0, 1.4658942f0, 1.2542974f0, 1.3021023f0, 3.4944105f0, 2.9900043f0, 3.103962f0]),
+    "yc_b44a" => (5, 6, Float32[1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.9346771f0, 0.9653458f0, 1.3502922f0, 31697.75f0, 15816.226f0, 22123.188f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 0.0f0, 0.0f0, 0.0f0, 0.0075573325f0, 0.003770882f0, 0.005274579f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 0.0f0, 0.0f0, 0.0f0, 7924.4375f0, 3954.0564f0, 5530.797f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 1.5715313f0, 0.7841469f0, 1.0968375f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 2.4356766f0, 1.2153294f0, 1.6999607f0, 14.645569f0, 7.3076987f0, 10.221756f0, 22.711975f0, 11.332593f0, 15.851639f0, 10.549347f0, 5.2638073f0, 7.362831f0, 1.8432999f0, 0.9197513f0, 1.2865162f0, 1.9504318f0, 0.9732069f0, 1.3612881f0]),
+    "plinear" => (4, 5, Float32[0.7519531f0, 0.4333496f0, 1.4980469f0, 0.7216797f0, -3.8027344f0, 1.6152344f0, 0.7402344f0, -3.4101562f0, 1.4042969f0, 0.7363281f0, -0.1538086f0, 1.2949219f0, 1.78125f0, -3.6777344f0, 0.8173828f0, 0.7675781f0, 4.4453125f0, 1.6074219f0, 0.7753906f0, 3.8496094f0, 1.3886719f0, 0.79003906f0, 5.515625f0, 1.4042969f0, 0.7841797f0, 3.0371094f0, 1.1621094f0, 3.4375f0, -7.7773438f0, 0.6611328f0, 0.7392578f0, 4.5859375f0, 1.3730469f0, 0.7519531f0, -0.8173828f0, 1.3183594f0, 0.7753906f0, 3.5351562f0, 1.5371094f0, 0.7871094f0, 7.2851562f0, 1.7714844f0, 1.28125f0, -41.03125f0, 0.49072266f0, 0.71191406f0, 0.6665039f0, 1.3730469f0, 0.72753906f0, 1.9394531f0, 1.4667969f0, 0.75097656f0, -0.54541016f0, 1.7089844f0, 0.76660156f0, -0.8173828f0, 1.6855469f0, 2.4375f0, -67.5f0, 0.6923828f0]),
+    "deep_rle_noalpha_raw" => (3, 4, Float32[1.0f0, 1.0f0, 1.0f0, -0.31103516f0, 2.1640625f0, 0.49389648f0, -0.12695312f0, -0.37597656f0, 1.9052734f0, 0.5649414f0, -0.48999023f0, -0.0010004044f0, 0.4790039f0, 0.04699707f0, 2.3164062f0, -0.49609375f0, 0.41088867f0, 0.053985596f0, 0.114990234f0, 0.5649414f0, 1.3583984f0, 1.0f0, 1.0f0, 1.0f0, 0.43701172f0, 2.2226562f0, 0.27807617f0, 1.6083984f0, 2.3925781f0, 0.9399414f0, 2.4101562f0, 2.2011719f0, 0.81396484f0, -0.13098145f0, -0.16503906f0, 0.2590332f0]),
+)
+
+const _EX_FIXTURES = Dict(
+    "multipart" => () -> _ex_fixture_multipart(),
+    "deep_zips" => () -> _ex_fixture_deep(2),
+    "deep_rle_noalpha_raw" => () -> _ex_fixture_deep(1; alpha=false, raw_line=1, w=4, h=3, seed=9),
+    "deep_none" => () -> _ex_fixture_deep(0; w=3, h=2, seed=3),
+    "multideep" => () -> _ex_fixture_multideep(),
+    "yc_b44" => () -> _ex_fixture_yc(false),
+    "yc_b44a" => () -> _ex_fixture_yc(true),
+    "plinear" => () -> _ex_fixture_plinear(),
+    "dwaa" => () -> _ex_fixture_dwa(false),
+    "dwab" => () -> _ex_fixture_dwa(true),
+    "dwab_y" => () -> _ex_fixture_dwa_y(),
+    "dwa_flat" => () -> _ex_fixture_dwa_flat())
+
+# three.js EXRLoader (FloatType) output for the DWA fixtures, as the SHA-256
+# of its RGB Float32 values (top row first, then x, then channel).
+const _EX_DWA_EXPECTED = Dict(
+    "dwaa" => (44, 37, "3f79765c98ddae338d82ccaff214f7cab63302b52d85e2e4e21c38a616cf015d"),
+    "dwab" => (44, 37, "a716b3da89bcda35f04e367d67a3923cbdc2949078b3b9ff45079dd979a5bd2a"),
+    "dwab_y" => (21, 30, "57dc08b43e46562c3971244fdc3f8c2f956ed1ab78e0de7a38e4d86c7c6a25e5"),
+    "dwa_flat" => (8, 40, "bd9f8b3167dfea60f5db779b7e6d3ca6b02a3d8c17568e6765e1e758e43f0003"),
+)
+_ex_rgb_sha(img) = bytes2hex(sha256(collect(reinterpret(UInt8,
+    htol.(vec(Float32[img[y, x, c] for c in 1:3, x in 1:size(img, 2), y in 1:size(img, 1)]))))))
+
+_ex_try(bytes; part=0) =
+    try
+        Diff3D._decode_exr(bytes; part)
+    catch err
+        err
+    end
+
+@testset "OpenEXR multi-part, deep, luminance-chroma and pLinear files match three.js" begin
+    # Expected pixels: three.js EXRLoader (FloatType) on the same bytes.
+    # deep_rle_noalpha_raw stores one line's sample data raw (packed size ==
+    # unpacked size, as OpenEXR writes incompressible sections); unmodified
+    # three.js fails on it ("Offset is outside the bounds of the DataView"),
+    # so its oracle is EXRLoader.js with that one rule added to
+    # decompressDeepData.
+    for (name, (H, W, want)) in _EX_EXPECTED
+        fixture, part = endswith(name, "_part1") ? (name[1:(end - 6)], 1) : (name, 0)
+        img = Diff3D._decode_exr(_EX_FIXTURES[fixture](); part)
+        @test size(img) == (H, W, 3)
+        got = Float32[img[y, x, c] for c in 1:3, x in 1:W, y in 1:H] |> vec
+        @test isequal(got, want)
+        # Every value is a Float32, as in three.js's FloatType output.
+        @test isequal(img, Float64.(Float32.(img)))
+    end
+    # Fixture semantics the expectations above encode, derived by hand:
+    deep = Diff3D._decode_exr(_ex_fixture_deep(2))
+    # pixel (1, 3) has no samples; with an A channel it stays 0 ...
+    @test deep[1, 3, :] == [0.0, 0.0, 0.0]
+    # ... and without one three.js's alpha fill of 1 shows through.
+    noalpha = Diff3D._decode_exr(_ex_fixture_deep(1; alpha=false, raw_line=1, w=4, h=3, seed=9))
+    @test noalpha[1, 1, :] == [1.0, 1.0, 1.0]
+    # Luminance-chroma: R = (1 + RY) Y, B = (1 + BY) Y, G from Rec.709,
+    # clamped below at 0 (EXRLoader.js yCbCr pass).
+    yc = Diff3D._decode_exr(_ex_fixture_yc(false))
+    @test all(>=(0), filter(!isnan, yc))
+    # The B44 log table equals three.js's b44LogTable (built in Node with
+    # DataUtils.toHalfFloat; SHA-256 of its little-endian bytes).
+    @test bytes2hex(sha256(collect(reinterpret(UInt8, htol.(Diff3D._EXR_B44_LOG_TABLE))))) ==
+          "d54cd5f879374db3654bd018dc094601bc531553d64d4fa0b02af83bb5a136ea"
+    # load_exr and EXRLoader select parts by keyword (EXRLoader.setPart).
+    mktempdir() do dir
+        path = joinpath(dir, "parts.exr")
+        write(path, _ex_fixture_multipart())
+        @test load_exr(path) == Diff3D._decode_exr(_ex_fixture_multipart())
+        @test load_exr(path; part=1) == Diff3D._decode_exr(_ex_fixture_multipart(); part=1)
+        tex = EXRLoader(path; part=1)
+        @test tex.data == load_exr(path; part=1)
+        @test_throws ArgumentError("EXR part 2 does not exist; the file has 2 part(s) numbered from 0") load_exr(path; part=2)
+        @test_throws ArgumentError load_exr(path; part=-1)
+    end
+    @test_throws ArgumentError Diff3D._decode_exr(_ex_fixture_plinear(); part=1)
+end
+
+@testset "OpenEXR rejects what three.js EXRLoader cannot read" begin
+    rgb = [("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)]
+    raw = vcat([_ex_half(0.5) for _ in 1:3]...)
+    one(hdr; flags=0) = _ex_file([(hdr, [_ex_scan_chunk(0, raw)])]; flags)
+    # Subsampled channels outside B44/B44A (three.js decodes them only there).
+    sub = [("B", 1, 0, 1, 1), ("G", 1, 0, 2, 2), ("R", 1, 0, 1, 1)]
+    @test_throws "subsampled channels are supported only in B44/B44A" Diff3D._decode_exr(one(_ex_header(sub, 0, 1, 1)))
+    @test_throws "invalid sampling 0x1" Diff3D._decode_exr(
+        one(_ex_header([("B", 1, 0, 0, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)], 0, 1, 1)))
+    # Deep data with block compressions three.js rejects for deep data.
+    deep_zip = _ex_header(rgb, 3, 1, 1; extra=vcat(_ex_attr("type", "string", Vector{UInt8}(codeunits("deepscanline"))),
+                                                   _ex_attr("chunkCount", "int", _ex_le32(1))))
+    @test_throws "EXR deep data with ZIP compression is not supported" Diff3D._decode_exr(
+        _ex_file([(deep_zip, [_ex_deep_chunk(0, [1], [_ex_half(1), _ex_half(1), _ex_half(1)], 0)])]; flags=0x800))
+    # Deep and multi-part files need chunkCount; tiled parts are not read.
+    no_count = _ex_header(rgb, 0, 1, 1; extra=_ex_attr("type", "string", Vector{UInt8}(codeunits("deepscanline"))))
+    @test_throws "has no chunkCount attribute" Diff3D._decode_exr(
+        _ex_file([(no_count, [_ex_deep_chunk(0, [1], [_ex_half(1), _ex_half(1), _ex_half(1)], 0)])]; flags=0x800))
+    tiled_part = _ex_header(rgb, 0, 1, 1; extra=vcat(_ex_attr("type", "string", Vector{UInt8}(codeunits("tiledimage"))),
+                                                     _ex_attr("tiles", "tiledesc", vcat(_ex_le32(1), _ex_le32(1), UInt8[0])),
+                                                     _ex_attr("chunkCount", "int", _ex_le32(1))))
+    @test_throws "multi-part tiled parts are not supported" Diff3D._decode_exr(
+        _ex_file([(tiled_part, [_ex_scan_chunk(0, raw)])]; flags=0x1000))
+    deep_tile = _ex_header(rgb, 0, 1, 1; extra=vcat(_ex_attr("type", "string", Vector{UInt8}(codeunits("deeptile"))),
+                                                    _ex_attr("chunkCount", "int", _ex_le32(1))))
+    @test_throws "deep tiled images are not supported" Diff3D._decode_exr(
+        _ex_file([(deep_tile, [_ex_scan_chunk(0, raw)])]; flags=0x800))
+    @test_throws "part type 'foo' is not supported" Diff3D._decode_exr(one(_ex_header(rgb, 0, 1, 1;
+        extra=_ex_attr("type", "string", Vector{UInt8}(codeunits("foo"))))))
+    # Corrupt deep tables: non-cumulative counts, unpacked size mismatch,
+    # duplicated lines, chunks of another part.
+    good = _ex_fixture_deep(0; w=3, h=2, seed=3)
+    function deep_with(f)
+        hdr = _ex_header([("A", 1, 0, 1, 1), ("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)], 0, 2, 1;
+                         extra=vcat(_ex_attr("type", "string", Vector{UInt8}(codeunits("deepscanline"))),
+                                    _ex_attr("chunkCount", "int", _ex_le32(1))))
+        _ex_file([(hdr, [f()])]; flags=0x800)
+    end
+    sample = [_ex_half(1.0), _ex_half(0.5), _ex_half(0.25), _ex_half(0.125)]
+    @test Diff3D._decode_exr(deep_with(() -> _ex_deep_chunk(0, [1, 0], sample, 0)))[1, 1, :] == [0.125, 0.25, 0.5]
+    @test_throws "sample counts are not cumulative" Diff3D._decode_exr(deep_with(() -> vcat(
+        _ex_le32(0), _ex_le64(8), _ex_le64(8), _ex_le64(8), _ex_le32(1), _ex_le32(0), sample...)))
+    @test_throws "declares 9 unpacked bytes for 1 samples (8 bytes)" Diff3D._decode_exr(deep_with(() -> vcat(
+        _ex_le32(0), _ex_le64(8), _ex_le64(8), _ex_le64(9), _ex_le32(1), _ex_le32(1), sample...)))
+    @test_throws "data is truncated" Diff3D._decode_exr(deep_with(() -> vcat(
+        _ex_le32(0), _ex_le64(8), _ex_le64(1 << 40), _ex_le64(8), _ex_le32(1), _ex_le32(1), sample...)))
+    @test_throws "belongs to part 1, not part 0" Diff3D._decode_exr(_ex_fixture_multideep(; part_ids=[1, 1]))
+    bad_scan = _ex_file([(_ex_header(rgb, 0, 1, 1; extra=_ex_attr("chunkCount", "int", _ex_le32(1))), [_ex_scan_chunk(0, raw)]),
+                         (_ex_header(rgb, 0, 1, 1; extra=_ex_attr("chunkCount", "int", _ex_le32(1))), [_ex_scan_chunk(0, raw)])];
+                        part_ids=[0, 0])
+    @test Diff3D._decode_exr(bad_scan)[1, 1, :] == [0.5, 0.5, 0.5]
+    @test_throws "EXR chunk belongs to part 0, not part 1" Diff3D._decode_exr(bad_scan; part=1)
+    @test_throws "chunkCount 2 does not match its 1 scanline blocks" Diff3D._decode_exr(_ex_file(
+        [(_ex_header(rgb, 0, 1, 1; extra=_ex_attr("chunkCount", "int", _ex_le32(2))), [_ex_scan_chunk(0, raw), _ex_scan_chunk(0, raw)]),
+         (_ex_header(rgb, 0, 1, 1; extra=_ex_attr("chunkCount", "int", _ex_le32(1))), [_ex_scan_chunk(0, raw)])]))
+end
+
+@testset "OpenEXR decoding survives truncation and mutation" begin
+    for (name, make) in _EX_FIXTURES
+        bytes = make()
+        # The last part's chunks end a multi-part file, so decode that part.
+        part = name in ("multipart", "multideep") ? 1 : 0
+        # Every cut of the small files; every 7th of the DWA ones, plus
+        # the last 300 bytes, keeps this fast.
+        n = length(bytes)
+        cuts = n < 1500 ? (0:(n - 1)) : union(0:7:(n - 1), max(0, n - 300):(n - 1))
+        for cut in cuts
+            r = _ex_try(bytes[1:cut]; part)
+            @test r isa ErrorException || r isa ArgumentError
+        end
+    end
+    g = _ZsLCG(0xe7e7)
+    names = sort(collect(keys(_EX_FIXTURES)))
+    bad = 0
+    for trial in 1:3000
+        f = _EX_FIXTURES[names[trial % length(names) + 1]]()
+        for _ in 1:(1 + _zs_next!(g) % 3)
+            f[1 + _zs_next!(g) % length(f)] = UInt8(_zs_next!(g) % 256)
+        end
+        r = _ex_try(f; part=_zs_next!(g) % 2)
+        ok = r isa Array{Float64,3} || r isa ErrorException || r isa ArgumentError
+        ok || (bad += 1; @info "EXR fuzz" trial r)
+    end
+    @test bad == 0
+end
+
+@testset "OpenEXR DWAA/DWAB lossy DCT blocks match three.js" begin
+    for (name, (H, W, want)) in _EX_DWA_EXPECTED
+        img = Diff3D._decode_exr(_EX_FIXTURES[name]())
+        @test size(img) == (H, W, 3)
+        @test _ex_rgb_sha(img) == want
+        # Really DCT-decoded: raw-stored bytes would give NaNs and zeros.
+        @test !any(isnan, img) && count(iszero, img) < 10
+    end
+    # By hand: a DC-only block is flat. Both DCT passes scale the DC term 4
+    # by a = 0.5·cos(3.14159/4) (rounded to Float32 after each pass), giving
+    # about 0.5; below 1 toLinear is x^2.2, then three.js toHalfFloat.
+    a = 0.5 * cos(3.14159 / 4.0)
+    v = Float32(a * Float64(Float32(a * 4.0)))
+    flat = Diff3D._decode_exr(_ex_fixture_dwa_flat())
+    @test all(flat .== Diff3D._half_to_float(Diff3D._three_to_half(Float64(v)^2.2)))
+    @test flat[1] == 0.217529296875                       # three.js output
+    # DEFLATE-coded AC data decodes like the Huffman-coded original (three.js
+    # slices DEFLATE AC data by its value count, so it is not the oracle here).
+    @test Diff3D._decode_exr(_ex_fixture_dwa(false; ac_deflate=true)) == Diff3D._decode_exr(_ex_fixture_dwa(false))
+    # FLOAT lossy channels hold the decoded half values, widened.
+    @test Diff3D._decode_exr(_ex_fixture_dwa(true; pt=2)) == Diff3D._decode_exr(_ex_fixture_dwa(true))
+    mktempdir() do dir
+        path = joinpath(dir, "dwa.exr")
+        write(path, _ex_fixture_dwa(true))
+        @test load_exr(path) == Diff3D._decode_exr(_ex_fixture_dwa(true))
+    end
+
+    # Rejections: what three.js cannot read, and malformed blocks. Header
+    # fields (1-based bytes): version 1:8, unknownCompressedSize 17:24,
+    # acCompressedSize 25:32, totalAcUncompressedCount 65:72, acCompression 81:88.
+    y = [("Y", 1, 0, 1, 1)]
+    dc5 = [reinterpret(UInt16, Float16(4.0)) for _ in 1:5]
+    blockfile(blk; chs=y) = _ex_file([(_ex_header(chs, 8, 40, 8), [_ex_scan_chunk(0, blk)])])
+    good = _ex_dwa_block(_EX_DWA_RULES, dc5, fill(0xff00, 5), UInt8[])
+    @test Diff3D._decode_exr(blockfile(good)) == flat
+    @test_throws "EXR DWA version 1 is not supported" Diff3D._decode_exr(
+        blockfile(_ex_dwa_block(_EX_DWA_RULES, dc5, fill(0xff00, 5), UInt8[]; version=1)))
+    @test_throws "channel 'Z' has no supported compression rule" Diff3D._decode_exr(
+        blockfile(good; chs=[("Y", 1, 0, 1, 1), ("Z", 1, 0, 1, 1)]))
+    @test_throws "holds 4 DC values, expected 5" Diff3D._decode_exr(
+        blockfile(_ex_dwa_block(_EX_DWA_RULES, dc5[1:4], fill(0xff00, 5), UInt8[])))
+    @test_throws "AC data is truncated" Diff3D._decode_exr(
+        blockfile(_ex_dwa_block(_EX_DWA_RULES, dc5, fill(0xff00, 4), UInt8[])))
+    @test_throws "lossy compression of UINT channel" Diff3D._decode_exr(
+        blockfile(_ex_dwa_block([("Y", -1, 0, 1)], dc5, fill(0xff00, 5), UInt8[]); chs=[("Y", 0, 0, 1, 1)]))
+    bad_ac = copy(good); bad_ac[81] = 0x02
+    @test_throws "AC compression 2 is not supported" Diff3D._decode_exr(blockfile(bad_ac))
+    unknown = copy(good); unknown[17] = 0x05
+    @test_throws "channels without a compression rule" Diff3D._decode_exr(blockfile(unknown))
+    huge = copy(good); huge[65:72] = _ex_le64(1 << 40)
+    @test_throws "more than 315" Diff3D._decode_exr(blockfile(huge))
+    neg = copy(good); neg[25:32] = _ex_le64(typemax(UInt64))
+    @test_throws "negative size" Diff3D._decode_exr(blockfile(neg))
+    @test_throws "EXR DWA block is truncated" Diff3D._decode_exr(blockfile(good[1:60]))
+    @test_throws "block data is truncated" Diff3D._decode_exr(blockfile(good[1:(end - 3)]))
+end
+
