@@ -204,3 +204,82 @@ end
         end
     end
 end
+
+# A uniform tangent-space normal map whose green (tangent y) channel is `g`.
+normal_map_texture(g) = Texture(cat(fill(0.75, 2, 2), fill(g, 2, 2), fill(1.0, 2, 2); dims=3);
+                                filter=:nearest, colorspace=:linear)
+
+# Centre pixel of a normal-mapped plane lit from +y/+z by one directional light.
+function normal_mapped_pixel(material; shading)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, DirectionalLight(position=Vec3(0.0, 1.0, 1.0), intensity=2.0))
+    add!(scene, Mesh(PlaneGeometry(width=4.0, height=4.0), material;
+                     flat_shading=shading === :flat))
+    rt = RenderTarget(16, 16)
+    render!(rt, scene, depth_plane_camera(:perspective); shading=shading)
+    return rt.color[8, 8, :]
+end
+
+@testset "normal_scale and clearcoat_normal_scale accept a three.js Vector2" begin
+    # three.js r186 MeshStandardMaterial.normalScale = new Vector2(1, 1)
+    # (MeshStandardMaterial.js), applied as mapN.xy *= normalScale
+    # (normal_fragment_maps.glsl.js); a negative y flips a left-handed map.
+    flip = Vec2(1.0, -1.0)
+    for Material in (MeshLambertMaterial, MeshPhongMaterial, MeshStandardMaterial,
+                     MeshPhysicalMaterial, MeshToonMaterial, MeshMatcapMaterial)
+        @test Material(normal_scale=flip).normal_scale === flip
+        # A Real keeps its Float64 storage and meaning (both axes).
+        @test Material(normal_scale=0.35).normal_scale === 0.35
+        @test Diff3D.clone(Material(normal_scale=flip)).normal_scale === flip
+        @test_throws ArgumentError Material(normal_scale=Vec2(1.0, Inf))
+        @test_throws ArgumentError Material(normal_scale="1")
+    end
+    @test MeshPhysicalMaterial(clearcoat_normal_scale=flip).clearcoat_normal_scale === flip
+
+    # Per-axis: scale (1, -1) on a map with tangent y = 0.75 * 2 - 1 = 0.5 is the
+    # scalar-1 response of the map with tangent y = 0.25 * 2 - 1 = -0.5. The
+    # plane's tangent frame is (+x, +y, +z), so the shading normal is
+    # normalize(0.5, -0.5, 1) and Lambert gives 2 * 0.8 / pi * N.L with
+    # N.L = 0.5 / (sqrt(1.5) * sqrt(2)).
+    lambert(ns, g) = MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8),
+                                         normal_map=normal_map_texture(g),
+                                         normal_scale=ns)
+    expected = 0.8 * 2 / π * 0.5 / (sqrt(1.5) * sqrt(2.0))
+    for shading in (:flat, :smooth)
+        flipped = normal_mapped_pixel(lambert(flip, 0.75); shading=shading)
+        @test flipped ≈ normal_mapped_pixel(lambert(1.0, 0.25); shading=shading) atol = 1e-12
+        @test flipped ≈ fill(expected, 3) atol = 1e-9
+        unflipped = normal_mapped_pixel(lambert(1.0, 0.75); shading=shading)
+        @test unflipped[1] > flipped[1] + 0.1
+        # Equal components reproduce the scalar exactly.
+        @test normal_mapped_pixel(lambert(Vec2(0.35, 0.35), 0.75); shading=shading) ==
+              normal_mapped_pixel(lambert(0.35, 0.75); shading=shading)
+        clearcoat(ns, g) = MeshPhysicalMaterial(color=Color3(0.8, 0.8, 0.8), roughness=0.5,
+                                                clearcoat=1.0, clearcoat_roughness=0.2,
+                                                clearcoat_normal_map=normal_map_texture(g),
+                                                clearcoat_normal_scale=ns)
+        @test normal_mapped_pixel(clearcoat(flip, 0.75); shading=shading) ≈
+              normal_mapped_pixel(clearcoat(1.0, 0.25); shading=shading) atol = 1e-12
+    end
+
+    # Exporters with a single scale factor take equal components and refuse
+    # different ones instead of dropping the y axis.
+    function export_json(material)
+        scene = Scene()
+        add!(scene, Mesh(PlaneGeometry(), material))
+        return Diff3D._web_case_json(WebGLExportCase("n", "N", "", scene;
+                                                     camera=depth_plane_camera(:perspective)))
+    end
+    @test occursin("\"normalScale\":0.5", export_json(lambert(Vec2(0.5, 0.5), 0.75)))
+    @test_throws ArgumentError export_json(lambert(flip, 0.75))
+    @test_throws ArgumentError export_json(MeshPhysicalMaterial(clearcoat=1.0,
+                                                                clearcoat_normal_scale=flip))
+    mktempdir() do dir
+        gltf_scene(material) = (scene = Scene(); add!(scene, Mesh(PlaneGeometry(), material)); scene)
+        standard(ns) = MeshStandardMaterial(normal_map=normal_map_texture(0.75), normal_scale=ns)
+        path = joinpath(dir, "n.gltf")
+        save_gltf(path, gltf_scene(standard(Vec2(0.5, 0.5))))
+        @test occursin("\"scale\":0.5", replace(read(path, String), r"\s" => ""))
+        @test_throws ArgumentError save_gltf(path, gltf_scene(standard(flip)))
+    end
+end

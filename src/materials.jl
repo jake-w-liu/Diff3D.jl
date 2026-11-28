@@ -75,10 +75,24 @@ end
     _validated_material_unit_interval(value, :metalness)
 @inline _validated_material_roughness(value) =
     _validated_material_unit_interval(value, :roughness)
+# three.js `normalScale` / `clearcoatNormalScale` are Vector2s that multiply the
+# tangent-space x and y of the sampled normal (normal_fragment_maps.glsl.js:
+# `mapN.xy *= normalScale`); a negative y flips a left-handed normal map. A
+# Real stays stored as one Float64 applied to both axes, as before; a Vec2 is
+# stored per axis.
+const _MaterialNormalScale = Union{Float64,Vec2{Float64}}
+
+@inline function _validated_material_normal_scale_value(value, name::Symbol)
+    value isa Vec2 &&
+        return Vec2{Float64}(_validated_material_finite(value.x, name),
+                             _validated_material_finite(value.y, name))
+    value isa Real && return _validated_material_finite(value, name)
+    throw(ArgumentError("material $name must be a finite Real or a Vec2 with finite components"))
+end
 @inline _validated_material_normal_scale(value) =
-    _validated_material_finite(value, :normal_scale)
+    _validated_material_normal_scale_value(value, :normal_scale)
 @inline _validated_material_clearcoat_normal_scale(value) =
-    _validated_material_finite(value, :clearcoat_normal_scale)
+    _validated_material_normal_scale_value(value, :clearcoat_normal_scale)
 @inline _validated_material_emissive_intensity(value) =
     _validated_material_finite(value, :emissive_intensity)
 @inline _validated_material_ao_map_intensity(value) =
@@ -556,7 +570,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     side::Symbol
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     emissive_map::Any
@@ -807,7 +821,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     specular_map::Any
     glossiness_map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     emissive_map::Any
@@ -1064,7 +1078,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     side::Symbol
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     roughness_map::Any
     metalness_map::Any
     alpha_map::Any
@@ -1407,7 +1421,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     envmap::Any           # optional CubeTexture for reflection (IBL specular)
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     roughness_map::Any
     metalness_map::Any
     ao_map::Any
@@ -1443,7 +1457,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     specular_color_map::Any
     vertex_colors::Bool
     clearcoat_normal_map::Any
-    clearcoat_normal_scale::Float64
+    clearcoat_normal_scale::_MaterialNormalScale
     dispersion::Float64
     anisotropy::Float64
     anisotropy_rotation::Float64
@@ -1668,7 +1682,7 @@ struct MeshToonMaterial <: AbstractMaterial
     gradient_map::Any
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     light_map::Any
@@ -1816,7 +1830,7 @@ struct MeshMatcapMaterial <: AbstractMaterial
     matcap::Any
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     alpha_test::Float64
     wireframe::Bool

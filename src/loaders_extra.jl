@@ -14969,6 +14969,15 @@ end
 
 _gltfx_material_name(mat) = String(nameof(typeof(mat)))
 
+# glTF normalTexture.scale is one factor for both tangent axes, so a per-axis
+# normal scale with different components has no glTF form.
+function _gltfx_normal_scale(scale, what::AbstractString)
+    scale isa Vec2 || return Float64(scale)
+    scale.x == scale.y ||
+        _gltfx_error("$what has different x and y components; glTF stores a single normal scale")
+    return Float64(scale.x)
+end
+
 # KHR_materials_* extensions of a MeshPhysicalMaterial, written under the same
 # conditions as GLTFExporter.js:2986-3453.
 function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any},
@@ -14985,7 +14994,9 @@ function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any}
                                                       "clearcoat_roughness_map"))
         if mat.clearcoat_normal_map !== nothing
             info = tinfo(mat.clearcoat_normal_map, "clearcoat_normal_map")
-            mat.clearcoat_normal_scale != 1.0 && (info["scale"] = mat.clearcoat_normal_scale)
+            scale = _gltfx_normal_scale(mat.clearcoat_normal_scale,
+                                        "$what.clearcoat_normal_scale")
+            scale != 1.0 && (info["scale"] = scale)
             ext["clearcoatNormalTexture"] = info
         end
         _gltfx_ext!(w, def, "KHR_materials_clearcoat", ext)
@@ -15128,7 +15139,8 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         # Diff3D samples normal maps with glTF's convention (load_gltf keeps
         # the image and scale as stored), so both are written unchanged.
         info = _gltfx_texture_info!(w, mat.normal_map, "$what.normal_map")
-        mat.normal_scale != 1.0 && (info["scale"] = Float64(mat.normal_scale))
+        scale = _gltfx_normal_scale(mat.normal_scale, "$what.normal_scale")
+        scale != 1.0 && (info["scale"] = scale)
         def["normalTexture"] = info
     end
     if hasfield(T, :ao_map) && mat.ao_map !== nothing

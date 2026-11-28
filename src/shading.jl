@@ -574,8 +574,16 @@ function _normal_map_tangent_seed(
            handedness
 end
 
+# Tangent-space (x, y) scale of a material normal map: a Real scales both axes.
+@inline _normal_scale_xy(scale::Real) = (Float64(scale), Float64(scale))
+@inline _normal_scale_xy(scale::Vec2) = (Float64(scale.x), Float64(scale.y))
+@inline _material_normal_scale(m) =
+    hasfield(typeof(m), :normal_scale) ?
+    Vec2{Float64}(_normal_scale_xy(getfield(m, :normal_scale))...) : Vec2(1.0, 1.0)
+
 function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
-                                        handedness, normal_scale::Real=1.0)
+                                        handedness,
+                                        normal_scale::Union{Real,Vec2}=1.0)
     T = tangent - face_n * dot(face_n, tangent)       # Gram-Schmidt orthonormalize
     tl2 = norm(T); tl2 < 1e-12 && return face_n
     T = T / tl2
@@ -583,13 +591,13 @@ function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
     # getTangentFrame; otherwise mirrored UVs perturb the normal the wrong way.
     B = cross(face_n, T) * handedness
     s = sample_texture(nmap, u, v)
-    ns = Float64(normal_scale)
-    tn = Vec3((s.r*2 - 1) * ns, (s.g*2 - 1) * ns, s.b*2 - 1)
+    nsx, nsy = _normal_scale_xy(normal_scale)
+    tn = Vec3((s.r*2 - 1) * nsx, (s.g*2 - 1) * nsy, s.b*2 - 1)
     return normalize(T*tn.x + B*tn.y + face_n*tn.z)
 end
 
 function _apply_normal_map(face_n::Vec3, nmap, u, v, p1::Vec3, p2::Vec3, p3::Vec3,
-                           uv1, uv2, uv3, normal_scale::Real=1.0)
+                           uv1, uv2, uv3, normal_scale::Union{Real,Vec2}=1.0)
     ok, tangent, handedness = _normal_map_tangent_seed(p1, p2, p3, uv1, uv2, uv3)
     ok || return face_n
     return _apply_normal_map_tangent_seed(face_n, nmap, u, v, tangent, handedness,
@@ -1488,7 +1496,7 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
     ao_map = _material_field(material, :ao_map)
     emissive_map = _material_field(material, :emissive_map)
     normal_map = _material_field(material, :normal_map)
-    normal_scale = _material_scalar(material, :normal_scale, 1.0)
+    normal_scale = _material_normal_scale(material)
     roughness_map = _material_field(material, :roughness_map)
     metalness_map = _material_field(material, :metalness_map)
     specular_map = _material_field(material, :specular_map)
@@ -1559,7 +1567,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                                    side::Symbol, face_flip::Bool,
                                    use_maps::Bool, albedo_map, ao_map,
                                    emissive_map, normal_map,
-                                   normal_scale::Float64, roughness_map,
+                                   normal_scale::Vec2{Float64}, roughness_map,
                                    metalness_map, specular_map, glossiness_map,
                                    physical_pbr_map, light_map, uv2_attr,
                                    color_attr, use_vertex_colors::Bool,

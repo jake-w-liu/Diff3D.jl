@@ -1232,7 +1232,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     has_uvs = length(geo.uvs) >= geo.n_vertices * 2
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     normal_map = has_uvs ? _material_field(mat, :normal_map) : nothing
-    normal_scale = _material_scalar(mat, :normal_scale, 1.0)
+    normal_scale = _material_normal_scale(mat)
     roughness_map = has_uvs ? _material_field(mat, :roughness_map) : nothing
     metalness_map = has_uvs ? _material_field(mat, :metalness_map) : nothing
     specular_map = has_uvs ? _material_field(mat, :specular_map) : nothing
@@ -1378,7 +1378,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    normal_map, roughness_map, metalness_map,
                                    specular_map, glossiness_map, physical_pbr_map,
                                    ao_map, emissive_map, light_map,
-                                   normal_scale::Float64, has_uv_maps::Bool,
+                                   normal_scale::Vec2{Float64}, has_uv_maps::Bool,
                                    uv2_attr, color_attr,
                                    use_vertex_colors::Bool) where {M<:AbstractMaterial}
     blend = material_transparent(mat) || _material_forces_blending(mat)
