@@ -1,7 +1,8 @@
 using Test, Diff3D, Base64, SHA
 
 # Image-format loaders ported from three.js r186: TIFF (TIFFLoader.js over
-# UTIF, examples/jsm/libs/utif.module.js).
+# UTIF, examples/jsm/libs/utif.module.js) and cube textures
+# (CubeTextureLoader.js, HDRCubeTextureLoader.js).
 #
 # ============================== TIFF ==============================
 # Oracle: three.js r186 examples/jsm/loaders/TIFFLoader.js run under Node 26
@@ -739,4 +740,241 @@ end
     end
     @test isempty(failures)
     @test time() - t0 < 120
+end
+
+# ============================== Cube textures ==============================
+# Oracle: three.js r186 CubeTextureLoader (src/loaders/CubeTextureLoader.js)
+# and HDRCubeTextureLoader (examples/jsm/loaders/HDRCubeTextureLoader.js) run
+# under Node 26 on the files the generators below write, with
+# FileLoader.load replaced by a file read and ImageLoader.load by a stub that
+# returns the URL, both delivering the six faces in reverse order.
+
+# RGBE pixel bytes (R, G, B, E per pixel, rows top first) from an LCG; the
+# exponents cover 0 (three.js: m / 255 * 2^-128), the half-float subnormal
+# range, ordinary values and values that exceed the half maximum 65504.
+function _hc_pixels(w::Int, h::Int, seed::UInt32)
+    exps = UInt8[0, 100, 110, 115, 120, 125, 127, 128, 129, 130, 133, 136, 140, 143, 144, 150]
+    s = seed
+    out = Vector{UInt8}(undef, 4w * h)
+    for i in 0:(w * h - 1)
+        for c in 1:3
+            s = s * 0x0019660d + 0x3c6ef35f
+            out[4i + c] = UInt8(s >> 24)
+        end
+        s = s * 0x0019660d + 0x3c6ef35f
+        out[4i + 4] = exps[(s >> 28) + 1]
+        # runs of equal pixels so the RLE encoder emits run packets
+        if i % w >= 2 && (i ÷ w) % 3 == 0 && i % w < 9
+            out[(4i + 1):(4i + 4)] = out[(4i - 3):4i]
+        end
+    end
+    return out
+end
+
+# New-style RLE scanlines (rgbe.c RGBE_WritePixels_RLE): per row the header
+# 2, 2, w >> 8, w & 255, then each component as runs (128 + n, value) of
+# 3..127 equal bytes or literals (n, bytes...) of up to 128.
+function _hc_rle(pix::Vector{UInt8}, w::Int, h::Int)
+    out = UInt8[]
+    for y in 0:(h - 1)
+        append!(out, UInt8[2, 2, w >> 8, w & 0xff])
+        for c in 1:4
+            comp = [pix[4 * (y * w + x) + c] for x in 0:(w - 1)]
+            x = 1
+            while x <= w
+                r = 1
+                while x + r <= w && r < 127 && comp[x + r] == comp[x]
+                    r += 1
+                end
+                if r >= 3
+                    append!(out, UInt8[128 + r, comp[x]])
+                    x += r
+                else
+                    lit = x
+                    while lit <= w && lit - x < 128 &&
+                          !(lit + 2 <= w && comp[lit] == comp[lit + 1] == comp[lit + 2])
+                        lit += 1
+                    end
+                    lit == x && (lit = x + 1)
+                    push!(out, UInt8(lit - x))
+                    append!(out, comp[x:(lit - 1)])
+                    x = lit
+                end
+            end
+        end
+    end
+    return out
+end
+
+function _hc_file(w::Int, h::Int, seed::UInt32; rle::Bool=true, resolution="-Y $h +X $w")
+    pix = _hc_pixels(w, h, seed)
+    head = Vector{UInt8}("#?RADIANCE\n# Diff3D test face\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n$resolution\n")
+    return vcat(head, rle ? _hc_rle(pix, w, h) : pix)
+end
+
+# Six faces written to a temporary directory; returns their paths.
+function _hc_faces(w::Int; rle::Bool=true, base::UInt32=0x00c0ffee)
+    dir = mktempdir()
+    return map(1:6) do i
+        path = joinpath(dir, "face$i.hdr")
+        write(path, _hc_file(w, w, base + UInt32(i); rle=rle))
+        path
+    end
+end
+
+# The RGBA data of a face as three.js stores it: half-float bits with alpha
+# toHalfFloat(1) = 0x3c00, or Float32 with alpha 1 (HDRLoader.js:372-385).
+function _hc_three_bytes(data::Array{Float64,3}, half::Bool)
+    h, w, _ = size(data)
+    io = IOBuffer()
+    for y in 1:h, x in 1:w
+        for c in 1:3
+            half ? write(io, reinterpret(UInt16, Float16(data[y, x, c]))) : write(io, Float32(data[y, x, c]))
+        end
+        half ? write(io, 0x3c00) : write(io, 1.0f0)
+    end
+    return take!(io)
+end
+
+# SHA-256 of texture.images[i].image.data for the faces _hc_faces(8) and
+# _hc_faces(4; rle=false) (first face) write, from Node.
+const _HC_THREE_SHA256 = Dict(
+    ("rle8", :half) => ["73b9a2034de258c915d77e41fdb3395b8f5ebd634de526f5f92ac1515852a048",
+                        "7bfd058ad09093dddbb4a8562085dffb8d338b98beebac6f2b231b11bf3b0d41",
+                        "a5978761179c51c4fa1ca2967b43a43bf12a402cdb9632cf308284e3410f5bd0",
+                        "ea106ce7df20ca6062ddf523acf33d4b4f49b06273f6ef85b619d5ecaf8f4065",
+                        "0c365f3364d76362cc22424c6dc4368a9fbab5d3a15a94e2d2f1fe6d7e3838bd",
+                        "b3cf984f7beb22d202c7d762c797de6f051059f1b536cc8afea77c37503a4688"],
+    ("rle8", :float) => ["5e2c743128a49806e0fed26adf6a0a5321ceee8b833f05a3cae906b94100609f",
+                         "fa85ded50a8346b2a9591de67a18e0be5197bd419d407b6e1d1da35e58e228e9",
+                         "e76d3c89c9feebf74c74945e69a2608635c3ad8114d23944bad8c5816ad0a31c",
+                         "10864ecd37894fef7e63d49f891acacc4a7c89afa766a15b82c108090bc8deb1",
+                         "66b2efb8fa687991fb05700e522cbda1f70b952b3d13ffd2430af5a68c1447c7",
+                         "9c739e9bb9f43a70838793709b7ade199068b2ec076a20e923e466b9e00e7b36"],
+    ("flat4", :half) => ["9cf21723f4ab4117077c745857d654edb1aa6f2d836237efb27ebe9e63ea4cb4"],
+    ("flat4", :float) => ["c4d8dd9d20de880b565bd18eb1ce974ad7ab7b458d565701a51a8470c8329e9b"])
+
+@testset "load_hdr_cube_texture matches three.js HDRCubeTextureLoader" begin
+    for (label, paths) in (("rle8", _hc_faces(8)), ("flat4", _hc_faces(4; rle=false)))
+        for type in (:half, :float)
+            ct = Diff3D.load_hdr_cube_texture(paths; type=type)
+            @test ct isa CubeTexture
+            for (i, sha) in enumerate(_HC_THREE_SHA256[(label, type)])
+                @test bytes2hex(sha256(_hc_three_bytes(ct.faces[i].data, type === :half))) == sha
+            end
+            face = ct.faces[1]
+            # HDRCubeTextureLoader.js:70-90: LinearSRGBColorSpace, LinearFilter
+            # for both filters, generateMipmaps = false (Node: 1006, 1006, false)
+            @test face.colorspace == :linear && face.min_filter == :linear && face.mag_filter == :linear
+            @test isempty(face.mipmaps) && size(face.data, 3) == 3
+        end
+    end
+    # Node spot values, first two pixels of face 1: half bits 14661 16572 14597
+    # 15360 | 54 59 32 15360 (toHalfFloat truncates: 0.6588235 -> 0x3945);
+    # Float32 0.658823549747467, 2.3686275482177734, 0.6274510025978088 |
+    # 3.2761518014012836e-6, ...
+    paths = _hc_faces(8)
+    h = Diff3D.load_hdr_cube_texture(paths).faces[1].data
+    @test reinterpret.(UInt16, Float16.([h[1, 1, 1], h[1, 1, 2], h[1, 1, 3], h[1, 2, 1], h[1, 2, 2], h[1, 2, 3]])) ==
+          UInt16[14661, 16572, 14597, 54, 59, 32]
+    f = Diff3D.load_hdr_cube_texture(paths; type=:float).faces[1].data
+    @test f[1, 1, :] == [0.658823549747467, 2.3686275482177734, 0.6274510025978088]
+    @test f[1, 2, 1] == 3.2761518014012836e-6
+    # Pixel 16 of face 1 has exponent 0: m / 255 * 2^-128 as Float32
+    # (HDRLoader.js:368, not black as in rgbe.c), zero at half precision.
+    @test f[2, 8, :] == Float64.(Float32.([0x55, 0x5d, 0xc9] .* (2.0^-128 / 255)))
+    @test h[2, 8, :] == zeros(3)
+    # Pixel 15 has exponent 150: three.js clamps to 65504 before toHalfFloat
+    @test h[2, 7, :] == fill(65504.0, 3)
+    @test f[2, 7, 1] == Float64(Float32(0x89 * 2.0^22 / 255))
+    # 256/255 of load_rgbe (rgbe.c scale) where the exponent is not 0
+    r = Diff3D.load_rgbe(paths[1])
+    @test all(isapprox.(f[r .> 0], 256 / 255 .* r[r .> 0]; rtol=1e-7))
+    # resolution lines three.js does not read are honoured as load_rgbe does
+    dir = mktempdir()
+    flipped = [joinpath(dir, "f$i.hdr") for i in 1:6]
+    for (i, p) in enumerate(flipped)
+        write(p, _hc_file(8, 8, 0x00c0ffee + UInt32(i); resolution="+Y 8 -X 8"))
+    end
+    @test Diff3D.load_hdr_cube_texture(flipped).faces[1].data == reverse(h; dims=(1, 2))
+end
+
+@testset "load_cube_texture matches three.js CubeTextureLoader" begin
+    dir = mktempdir()
+    paths = [joinpath(dir, "face$i.png") for i in 1:6]
+    imgs = [reshape(Float64[(i + x + 2y + c) % 5 / 4 for y in 1:4 for x in 1:4 for c in 1:3], 3, 4, 4) for i in 1:6]
+    for i in 1:6
+        save_png(paths[i], permutedims(imgs[i], (3, 2, 1)))
+    end
+    ct = Diff3D.load_cube_texture(paths)
+    # Node: images[i] is urls[i] although the faces arrive in reverse order
+    # (CubeTextureLoader.js:72 `texture.images[ i ] = image`); colorSpace "srgb"
+    # (CubeTextureLoader.js:63).
+    for i in 1:6
+        @test ct.faces[i].data == Diff3D.load_png(paths[i])
+        @test ct.faces[i].colorspace == :srgb
+    end
+    @test Diff3D.load_cube_texture(paths; colorspace=:linear, filter=:nearest).faces[2].filter == :nearest
+    # JPEG faces decode with Diff3D's JPEG decoder
+    jpeg = base64decode(_TF_JPEG_PROG)
+    jdir = mktempdir()
+    jpaths = [joinpath(jdir, "f$i.jpg") for i in 1:6]
+    foreach(p -> write(p, jpeg), jpaths)
+    @test_throws ArgumentError Diff3D.load_cube_texture(jpaths)   # 16x12 faces are not square
+end
+
+@testset "Cube texture loaders reject malformed input with ArgumentError" begin
+    paths = _hc_faces(8)
+    @test_throws ArgumentError Diff3D.load_hdr_cube_texture(paths[1:5])
+    @test_throws ArgumentError Diff3D.load_hdr_cube_texture(paths; type=:byte)   # HDRLoader.js:404 throws too
+    dir = mktempdir()
+    odd = copy(paths)
+    odd[3] = joinpath(dir, "small.hdr"); write(odd[3], _hc_file(4, 4, 0x00000003; rle=false))
+    @test_throws ArgumentError Diff3D.load_hdr_cube_texture(odd)                 # faces of two sizes
+    odd[3] = joinpath(dir, "wide.hdr"); write(odd[3], _hc_file(16, 8, 0x00000003))
+    @test_throws ArgumentError Diff3D.load_hdr_cube_texture(odd)                 # non-square face
+    good = _hc_file(8, 8, 0x00c0ffee)
+    head = length(good) - length(_hc_rle(_hc_pixels(8, 8, 0x00c0ffee), 8, 8))
+    bad = joinpath(dir, "bad.hdr")
+    for b in (good[1:(head + 10)], good[1:(end - 1)], vcat(b"#!", good[3:end]),
+              replace(good, UInt8('3') => UInt8('4')), vcat(good[1:head], fill(0x02, 4), good[(head + 5):end]),
+              Vector{UInt8}("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 100000 +X 100000\n"),
+              Vector{UInt8}("#?RADIANCE\n\n-Y 8 +X 8\n"), Vector{UInt8}("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n"),
+              Vector{UInt8}("#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 8 +X 8\n"))
+        write(bad, b)
+        odd[3] = bad
+        @test_throws ArgumentError Diff3D.load_hdr_cube_texture(odd)
+    end
+    # fixed-seed mutation fuzz of one face
+    state = UInt32(0x6d2b79f5)
+    nextr() = (state ⊻= state << 13; state ⊻= state >> 17; state ⊻= state << 5; Int(state))
+    failures = String[]
+    for k in 1:600
+        b = copy(good)
+        for _ in 1:(1 + nextr() % 3)
+            p = nextr() % length(b) + 1
+            r = nextr() % 3
+            r == 0 ? (b[p] = UInt8(nextr() & 0xff)) : r == 1 ? (b[p] ⊻= UInt8(1 << (nextr() % 8))) :
+            (b = b[1:max(1, p - 1)])
+        end
+        try
+            Diff3D._as_argument_error(() -> Diff3D._hdr_cube_face(b, true), "face")
+        catch err
+            err isa ArgumentError || push!(failures, "case $k: $(typeof(err))")
+        end
+    end
+    @test isempty(failures)
+    # LDR faces: not PNG/JPEG, corrupt PNG, wrong count, non-square
+    ldir = mktempdir()
+    lp = [joinpath(ldir, "f$i.png") for i in 1:6]
+    foreach(p -> save_png(p, fill(0.5, 4, 4, 3)), lp)
+    @test_throws ArgumentError Diff3D.load_cube_texture(lp[1:3])
+    write(lp[4], good)
+    @test_throws ArgumentError Diff3D.load_cube_texture(lp)
+    save_png(lp[4], fill(0.5, 4, 4, 3))
+    png = read(lp[4])
+    write(lp[4], png[1:(end - 20)])
+    @test_throws ArgumentError Diff3D.load_cube_texture(lp)
+    save_png(lp[4], fill(0.5, 4, 5, 3))
+    @test_throws ArgumentError Diff3D.load_cube_texture(lp)
 end

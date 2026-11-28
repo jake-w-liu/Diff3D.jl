@@ -1292,3 +1292,158 @@ documentation example sets it.
 """
 TIFFLoader(path::AbstractString; min_filter=:linear_mipmap_linear, wrap_s=:clamp, wrap_t=:clamp, kwargs...) =
     Texture(load_tiff(path); min_filter=min_filter, wrap_s=wrap_s, wrap_t=wrap_t, kwargs...)
+
+# ============================== Cube textures ==============================
+# three.js CubeTextureLoader (src/loaders/CubeTextureLoader.js) and
+# HDRCubeTextureLoader (examples/jsm/loaders/HDRCubeTextureLoader.js): six
+# images, `urls[i]` -> `images[i]`, in the CubeTexture order +x, -x, +y, -y,
+# +z, -z.
+
+function _cube_paths(paths, label::String)
+    length(paths) == 6 ||
+        _image_format_error("$label needs six face paths (+x, -x, +y, -y, +z, -z), got $(length(paths))")
+    return [String(p) for p in paths]
+end
+
+# WebGL cube-map faces are square and share one size (texImage2D raises
+# INVALID_VALUE for a non-square face and the texture is incomplete otherwise).
+function _cube_check_faces(images, label::String)
+    n = size(images[1], 1)
+    for (i, img) in enumerate(images)
+        h, w = size(img, 1), size(img, 2)
+        (h == w == n) ||
+            _image_format_error("$label faces must be square and of one size: face $i is $(h)×$(w), face 1 is $(n)×$(size(images[1], 2))")
+    end
+    return nothing
+end
+
+"""
+    load_cube_texture(paths; kwargs...) -> CubeTexture
+
+Load six PNG or JPEG images, given in the order +x, -x, +y, -y, +z, -z, into a
+[`CubeTexture`](@ref), as three.js `CubeTextureLoader` does (`urls[i]`
+becomes face `i`). The faces are sRGB, the colour space three.js sets
+(CubeTextureLoader.js:63); other keywords are passed to each face's
+[`Texture`](@ref). The faces must be square and of one size, as WebGL requires
+of a cube map; otherwise, and for a file that is not PNG or JPEG, an
+`ArgumentError` is raised.
+
+Diff3D does not mirror cube textures in X (see the compatibility notes): the
+faces are stored and sampled as given, with row 1 at the top of each image,
+which is the texel layout three.js uploads (cube textures are not flipped in
+Y), while three.js shaders look a cube map up with the X direction negated.
+The same six images therefore appear mirrored left to right relative to a
+three.js render.
+"""
+function load_cube_texture(paths::AbstractVector; colorspace::Symbol=:srgb, kwargs...)
+    files = _cube_paths(paths, "load_cube_texture")
+    images = map(files) do path
+        bytes = read(path)
+        if _is_png_bytes(bytes)
+            _as_argument_error(() -> _decode_png(bytes), "PNG image $path")
+        elseif _is_jpeg_bytes(bytes)
+            _as_argument_error(() -> _decode_jpeg(bytes; label="JPEG image"), "JPEG image $path")
+        else
+            _image_format_error("load_cube_texture supports PNG and JPEG faces; $path is neither")
+        end
+    end
+    _cube_check_faces(images, "load_cube_texture")
+    return CubeTexture(ntuple(i -> Texture(images[i]; colorspace=colorspace, kwargs...), 6))
+end
+
+# One face as three.js HDRLoader.parse converts it (HDRLoader.js:368-395):
+# `m * (2^(e - 128) / 255)` for every RGBE pixel, including e = 0, then
+# rounded to Float32 (FloatType) or to half through DataUtils.toHalfFloat
+# after `min(v, 65504)` (HalfFloatType). The header and scanlines are read with
+# Diff3D's RGBE parser, which also accepts the other orientations of the
+# resolution line (three.js only reads `-Y h +X w`).
+function _hdr_cube_face(bytes::Vector{UInt8}, half::Bool)
+    line, pos = _rgbe_read_line(bytes, 1)
+    _rgbe_magic_ok(line) || _image_format_error("not a Radiance RGBE/HDR file")
+    have_format = false
+    resolution = nothing
+    while pos <= length(bytes)
+        line, pos = _rgbe_read_line(bytes, pos)
+        s = strip(line)
+        isempty(s) && continue
+        resolution = _rgbe_parse_resolution(s)
+        resolution === nothing || break
+        if startswith(s, "FORMAT=")
+            s == "FORMAT=32-bit_rle_rgbe" ||
+                _image_format_error("unsupported RGBE format $(repr(s)); expected FORMAT=32-bit_rle_rgbe")
+            have_format = true
+        end
+    end
+    have_format || _image_format_error("RGBE FORMAT=32-bit_rle_rgbe header is required")
+    resolution === nothing && _image_format_error("RGBE resolution line is missing")
+    h, w = resolution.height, resolution.width
+    use_rle = 8 <= w <= 0x7fff && _rgbe_has_rle_header(bytes, pos)
+    if use_rle
+        p = pos
+        for _ in 1:h
+            p = _rgbe_rle_scanline!(nothing, bytes, p, w)
+        end
+    else
+        needed = _image_checked_mul(_image_checked_mul(4, w, "RGBE scanline data"), h, "RGBE scanline data")
+        needed <= length(bytes) - pos + 1 || _image_format_error("RGBE flat scanline data is truncated")
+    end
+    img = Array{Float64}(undef, h, w, 3)
+    buf = Matrix{UInt8}(undef, 4, w)
+    flip_x = resolution.x_sign != '+'
+    flip_y = resolution.y_sign != '-'
+    @inbounds for sy in 1:h
+        if use_rle
+            pos = _rgbe_rle_scanline!(buf, bytes, pos, w)
+        else
+            copyto!(buf, 1, bytes, pos, 4w)
+            pos += 4w
+        end
+        row = flip_y ? h - sy + 1 : sy
+        for sx in 1:w
+            col = flip_x ? w - sx + 1 : sx
+            scale = ldexp(1.0, Int(buf[4, sx]) - 128) / 255
+            for c in 1:3
+                v = Float64(buf[c, sx]) * scale
+                img[row, col, c] = half ? Float64(_half_to_float(_three_to_half(min(v, 65504.0)))) :
+                                          Float64(Float32(v))
+            end
+        end
+    end
+    return img
+end
+
+"""
+    load_hdr_cube_texture(paths; type=:half, kwargs...) -> CubeTexture
+
+Load six Radiance RGBE (`.hdr`) files, given in the order +x, -x, +y, -y, +z,
+-z, into a linear [`CubeTexture`](@ref) with the face values three.js
+`HDRCubeTextureLoader` produces: each face is decoded by `HDRLoader`, i.e.
+`mantissa / 255 * 2^(exponent - 128)` (HDRLoader.js:368-385), and stored as
+half floats by default (`type = :half`, the loader's `HalfFloatType`: values
+are clamped to 65504 and rounded to half precision as `DataUtils.toHalfFloat`
+does, by truncation) or as single floats (`type = :float`, `FloatType`).
+These values are 256/255 of the ones [`load_rgbe`](@ref) returns, which uses
+the reference `rgbe.c` scale; an exponent of 0 gives `mantissa / 255 * 2^-128`
+(zero at half precision) rather than black. The face textures use linear
+minification and magnification without mipmaps, as three.js sets
+(HDRCubeTextureLoader.js:70-90); `kwargs` are passed to each face's
+[`Texture`](@ref). Faces have three channels (three.js's alpha is 1).
+
+Faces must be square and of one size; malformed files raise an
+`ArgumentError`. Beyond three.js, resolution lines other than `-Y h +X w`
+are honoured as [`load_rgbe`](@ref) honours them.
+
+Diff3D does not mirror cube textures in X (see [`load_cube_texture`](@ref)
+and the compatibility notes): faces are stored as given, row 1 at the top.
+"""
+function load_hdr_cube_texture(paths::AbstractVector; type::Symbol=:half, colorspace::Symbol=:linear,
+                               min_filter=:linear, mag_filter=:linear, kwargs...)
+    type in (:half, :float) ||
+        _image_format_error("load_hdr_cube_texture type must be :half or :float, got :$type")
+    files = _cube_paths(paths, "load_hdr_cube_texture")
+    images = map(path -> _as_argument_error(() -> _hdr_cube_face(read(path), type === :half),
+                                            "RGBE image $path"), files)
+    _cube_check_faces(images, "load_hdr_cube_texture")
+    return CubeTexture(ntuple(i -> Texture(images[i]; colorspace=colorspace, min_filter=min_filter,
+                                           mag_filter=mag_filter, kwargs...), 6))
+end
