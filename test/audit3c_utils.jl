@@ -255,3 +255,142 @@ end
         @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5, 0.6)) == 0
     end
 end
+
+# ---------------------------------------------------------------------------
+# math/MeshSurfaceSampler.js
+# ---------------------------------------------------------------------------
+
+# Random geometry drawn from mulberry32(seed) in the order the Node oracle
+# uses (positions, normals, uvs, RGBA colors, then indices). Indexed: face 3
+# repeats a corner (zero area). Unindexed: face 2's third corner repeats its
+# first.
+function sampler_test_geometry(seed, nv, nf; indexed, attributes)
+    r = mulberry32(seed)
+    n = indexed ? nv : 3nf
+    pos = [(r() - 0.5) * 4 for _ in 1:3n]
+    nor = attributes ? [(r() - 0.5) * 2 for _ in 1:3n] : Float64[]
+    uv = attributes ? [r() for _ in 1:2n] : Float64[]
+    col = attributes ? [r() for _ in 1:4n] : nothing
+    if indexed
+        idx = [floor(Int, r() * nv) + 1 for _ in 1:3nf]
+        idx[7] = idx[8]
+        geo = BufferGeometry(pos, nor, uv, idx, nv, nf)
+    else
+        pos[16:18] = pos[10:12]
+        geo = BufferGeometry(pos, nor, uv, Int[], n, 0)
+    end
+    col === nothing || set_attribute!(geo, :color, col, 4)
+    return geo
+end
+
+function sampler_test_run(geo, weight, seed, count)
+    sampler = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(geo; weight_attribute=weight,
+                                                               random=mulberry32(seed)))
+    samples = [Diff3D.sampler_sample(sampler) for _ in 1:count]
+    flat(q) = (q.position.x, q.position.y, q.position.z, q.normal.x, q.normal.y, q.normal.z,
+               q.color.r, q.color.g, q.color.b, q.uv.x, q.uv.y)
+    sums = foldl((acc, q) -> acc .+ flat(q), samples; init=ntuple(_ -> 0.0, 11))
+    return sampler, flat(samples[1]), sums
+end
+
+sampler_sample_count(sampler, n) = (for _ in 1:n; Diff3D.sampler_sample(sampler); end)
+
+@testset "MeshSurfaceSampler draws the samples three.js draws" begin
+    # new MeshSurfaceSampler( mesh ).setWeightAttribute( 'color' ).build(),
+    # setRandomGenerator( mulberry32( 11 ) ), 300 × sample( p, n, c, uv ).
+    geo = sampler_test_geometry(7, 40, 60; indexed=true, attributes=true)
+    sampler, first_sample, sums = sampler_test_run(geo, :color, 11, 300)
+    # Float32Array weights and distribution (MeshSurfaceSampler.js:101, 141).
+    @test eltype(sampler.distribution) == Float32
+    @test sampler.distribution[[1, 2, 3, 4, 60]] ==
+          Float32[0.42825043201446533, 1.5273022651672363, 1.5273022651672363,
+                  5.6392412185668945, 206.55601501464844]
+    @test first_sample == (0.613160143942761, -0.40689906325418423, -1.650995125679155,
+                           -0.03926017411275335, -0.9867046277874214, 0.15771054572070442,
+                           0.6081407818868173, 0.4035223618161539, 0.7245180582217104,
+                           0.61149554341177, 0.42139118273092857)
+    # Left-to-right sums of each component over all 300 samples.
+    @test sums == (84.08475134297173, 25.450304633808784, 53.625659764379584, 82.63393224363993,
+                   42.629107600136095, 14.724845017287983, 176.4502278087261, 140.68501854372448,
+                   166.32273310802137, 152.40012109688436, 150.06173746751801)
+
+    # Area weighting on the same geometry, sampled through a Mesh.
+    mesh = Mesh(geo, MeshBasicMaterial())
+    s2 = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(mesh; random=mulberry32(12)))
+    @test s2.distribution[[1, 2, 3, 4, 60]] ==
+          Float32[0.5305164456367493, 2.4075663089752197, 2.4075663089752197,
+                  6.163386344909668, 143.2672119140625]
+    _, first_area, sums_area = sampler_test_run(geo, nothing, 12, 300)
+    @test first_area == (-0.24282228421601537, -0.059627675738776476, -0.10433391838312747,
+                         0.1472034424485926, -0.5077559583113564, -0.8488315694709995,
+                         0.2140643029600097, 0.39072216440340224, 0.422899524035397,
+                         0.3523339309986781, 0.670442759726375)
+    @test sums_area == (61.196303859326505, 20.047453412721808, -6.132355939112054, 89.9646526980478,
+                        10.26830347199861, 5.215801174896803, 144.16176590766196, 143.47943682786726,
+                        158.89621827369237, 147.84223400274507, 145.6105595870079)
+
+    # Unindexed triangle soup without normals, UVs or colors: face normals
+    # (Triangle.getNormal) and the untouched default color and UV targets.
+    soup = sampler_test_geometry(8, 0, 50; indexed=false, attributes=false)
+    s3, first_soup, sums_soup = sampler_test_run(soup, nothing, 13, 300)
+    @test s3.distribution[[1, 2, 3, 4, 50]] ==
+          Float32[1.510787844657898, 1.510787844657898, 3.950138568878174,
+                  6.85475492477417, 110.29103088378906]
+    @test first_soup == (1.2572797892308212, 0.07976043515195677, -0.39622493481902227,
+                         0.8737144199017632, 0.46537499281835976, 0.14159529835074736,
+                         1.0, 1.0, 1.0, 0.0, 0.0)
+    @test sums_soup == (-1.10230612979786, 25.214192179263257, -14.47255417358055, 11.16284397935456,
+                        30.525732841486338, 20.10275682011904, 300.0, 300.0, 300.0, 0.0, 0.0)
+    s3b = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(soup; random=mulberry32(13)))
+    q = Diff3D.sampler_sample(s3b; color=Color3(0.1, 0.2, 0.3), uv=Vec2(0.5, 0.25))
+    @test q.color == Color3(0.1, 0.2, 0.3) && q.uv == Vec2(0.5, 0.25)
+
+    # One zero-area face: the `mid === 0` branch of the binary search still
+    # returns it, and its face normal is (0, 0, 0) (Triangle.js:73-79).
+    line = BufferGeometry([0.0, 0, 0, 1, 1, 1, 2, 2, 2], Float64[], Float64[], Int[], 3, 0)
+    s4 = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(line; random=mulberry32(14)))
+    @test s4.distribution == Float32[0.0]
+    @test [Diff3D.sampler_sample(s4).position.x for _ in 1:3] ==
+          [0.6376806763000786, 1.1858693368267268, 1.043395948363468]
+    @test Diff3D.sampler_sample(s4).normal == Vec3(0.0, 0.0, 0.0)
+end
+
+@testset "MeshSurfaceSampler rejects inputs three.js turns into NaN or errors" begin
+    geo = sampler_test_geometry(7, 40, 60; indexed=true, attributes=true)
+    # Unbuilt (three.js: distribution is null) and empty geometry (NaN sample).
+    @test_throws ArgumentError Diff3D.sampler_sample(Diff3D.MeshSurfaceSampler(geo))
+    empty_sampler = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(BufferGeometry()))
+    @test isempty(empty_sampler.distribution)
+    @test_throws ArgumentError Diff3D.sampler_sample(empty_sampler)
+    # Zero total weight over several faces: the search returns -1 in three.js.
+    zero_weight = deepcopy(geo)
+    set_attribute!(zero_weight, :w, zeros(40), 1)
+    zs = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(zero_weight; weight_attribute=:w))
+    @test all(iszero, zs.distribution)
+    @test_throws ArgumentError Diff3D.sampler_sample(zs)
+    # NaN weights.
+    nan_weight = deepcopy(geo)
+    w = ones(40)
+    w[nan_weight.indices[4]] = NaN
+    set_attribute!(nan_weight, :w, w, 1)
+    @test_throws ArgumentError Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(nan_weight; weight_attribute=:w))
+    # Missing weight attribute, short color data, and a vertex count that
+    # `new Float32Array( count / 3 )` rejects.
+    @test_throws ArgumentError Diff3D.MeshSurfaceSampler(geo; weight_attribute=:missing)
+    s = Diff3D.MeshSurfaceSampler(geo)
+    @test Diff3D.sampler_set_weight_attribute!(s, :position) === s
+    @test Diff3D.sampler_set_weight_attribute!(s, nothing) === s && s.weight_attribute === nothing
+    bad_color = BufferGeometry(zeros(9), Float64[], Float64[], [1, 2, 3], 3, 1)
+    set_attribute!(bad_color, :color, zeros(6), 2)
+    @test_throws ArgumentError Diff3D.MeshSurfaceSampler(bad_color)
+    @test_throws ArgumentError Diff3D.MeshSurfaceSampler(BufferGeometry(zeros(12), Float64[], Float64[], Int[], 4, 0))
+    # Indices outside the vertices.
+    @test_throws ArgumentError Diff3D.MeshSurfaceSampler(BufferGeometry(zeros(9), Float64[], Float64[], [1, 2, 4], 3, 1))
+
+    sampler = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(geo; random=mulberry32(5)))
+    @test (@inferred Diff3D.sampler_sample(sampler)).position isa Vec3{Float64}
+    if allocation_checks_enabled()
+        sampler_sample_count(sampler, 10)
+        @test (@allocated sampler_sample_count(sampler, 1000)) == 0
+    end
+end

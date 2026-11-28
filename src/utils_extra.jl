@@ -473,3 +473,284 @@ function simplex_noise(noise::SimplexNoise, x::Real, y::Real, z::Real, w::Real)
                          _simplex_dot4(_SIMPLEX_GRAD4[gi4 + 1], x4, y4, z4, w4))
     return 27.0 * (n0 + n1 + n2 + n3 + n4)
 end
+
+# ========================== math/MeshSurfaceSampler.js ==========================
+
+"""
+    MeshSurfaceSampler(mesh_or_geometry; weight_attribute=nothing, random=rand)
+
+Weighted random sampler of points on the surface of a triangle mesh (three.js
+addon `MeshSurfaceSampler`, `examples/jsm/math/MeshSurfaceSampler.js`). It
+reads the geometry of a `Mesh` (in its local space, as three.js does) or a
+`BufferGeometry`: the faces are the `n_faces` index triples, or consecutive
+vertex triples when the geometry has no indices. Like three.js, the sampler
+keeps the position, normal, UV, color and index arrays it finds at
+construction.
+
+Call [`sampler_build!`](@ref) before [`sampler_sample`](@ref). `random` is the
+random source (three.js `setRandomGenerator`): a zero-argument function
+returning numbers in `[0, 1)`, called once to pick the face and twice for the
+barycentric coordinates of every sample, in that order. `weight_attribute`
+(three.js `setWeightAttribute`) names a vertex attribute — `:position`,
+`:normal`, `:uv` or a named attribute such as `:color` — whose first component
+summed over a face's corners scales that face's area. A name the geometry
+lacks raises `ArgumentError` (three.js silently samples by area instead).
+
+As in three.js, the per-face weights and the cumulative distribution are
+stored in `Float32`, so the face chosen for a given random number is the face
+three.js chooses.
+"""
+mutable struct MeshSurfaceSampler{F,C<:Union{Nothing,AbstractVector}}
+    geometry::BufferGeometry
+    random::F
+    positions::Vector{Float64}
+    normals::Vector{Float64}
+    uvs::Vector{Float64}
+    colors::C
+    color_item_size::Int
+    indices::Vector{Int}
+    indexed::Bool
+    face_count::Int
+    weight_attribute::Union{Nothing,Symbol}
+    distribution::Vector{Float32}
+end
+
+function _sampler_face_count(geo::BufferGeometry)
+    _validate_triangle_geometry_indices(geo, "MeshSurfaceSampler")
+    isempty(geo.indices) || return geo.n_faces
+    # MeshSurfaceSampler.js:100-101: `new Float32Array( count / 3 )` throws a
+    # RangeError when the vertex count is not a multiple of three.
+    rem(geo.n_vertices, 3) == 0 ||
+        throw(ArgumentError("MeshSurfaceSampler: an unindexed geometry needs a multiple of three vertices, got $(geo.n_vertices)"))
+    return geo.n_vertices ÷ 3
+end
+
+function _sampler_weight_data(geo::BufferGeometry, name::Symbol)
+    name === :position && return geo.positions, 3
+    name === :normal && return geo.normals, 3
+    name === :uv && return geo.uvs, 2
+    haskey(geo.attributes, name) ||
+        throw(ArgumentError("MeshSurfaceSampler: the geometry has no attribute :$name"))
+    attr = geo.attributes[name]
+    return attr.data, attr.item_size
+end
+
+function MeshSurfaceSampler(geometry::BufferGeometry; weight_attribute=nothing, random=rand)
+    faces = _sampler_face_count(geometry)
+    n = geometry.n_vertices
+    isempty(geometry.normals) ||
+        _vertex_attribute_cover(geometry.normals, 3, n, "MeshSurfaceSampler", "normals")
+    isempty(geometry.uvs) ||
+        _vertex_attribute_cover(geometry.uvs, 2, n, "MeshSurfaceSampler", "uvs")
+    colors = nothing
+    color_item_size = 0
+    if haskey(geometry.attributes, :color)
+        attr = geometry.attributes[:color]
+        attr.item_size >= 3 ||
+            throw(ArgumentError("MeshSurfaceSampler: the color attribute needs at least three components"))
+        _vertex_attribute_cover(attr.data, attr.item_size, n, "MeshSurfaceSampler", "colors")
+        colors = attr.data
+        color_item_size = attr.item_size
+    end
+    sampler = MeshSurfaceSampler(geometry, random, geometry.positions, geometry.normals,
+                                 geometry.uvs, colors, color_item_size, geometry.indices,
+                                 !isempty(geometry.indices), faces, nothing, Float32[])
+    weight_attribute === nothing || sampler_set_weight_attribute!(sampler, weight_attribute)
+    return sampler
+end
+
+function MeshSurfaceSampler(mesh::Mesh; kwargs...)
+    geometry = mesh.geometry
+    geometry isa BufferGeometry ||
+        throw(ArgumentError("MeshSurfaceSampler needs a mesh with a BufferGeometry"))
+    return MeshSurfaceSampler(geometry; kwargs...)
+end
+
+"""
+    sampler_set_weight_attribute!(sampler, name) -> sampler
+
+Weight faces by the first component of the vertex attribute `name` (three.js
+`MeshSurfaceSampler.setWeightAttribute`); `nothing` restores sampling by area.
+Takes effect at the next [`sampler_build!`](@ref). A name the geometry lacks,
+or an attribute that does not cover every vertex, raises `ArgumentError`.
+"""
+function sampler_set_weight_attribute!(sampler::MeshSurfaceSampler, name::Union{Nothing,Symbol})
+    if name !== nothing
+        data, item_size = _sampler_weight_data(sampler.geometry, name)
+        _vertex_attribute_cover(data, item_size, sampler.geometry.n_vertices,
+                                "MeshSurfaceSampler", "weight attribute :$name")
+    end
+    sampler.weight_attribute = name
+    return sampler
+end
+
+@inline function _sampler_corners(sampler::MeshSurfaceSampler, face::Int)
+    if sampler.indexed
+        base = 3face
+        @inbounds return sampler.indices[base + 1], sampler.indices[base + 2], sampler.indices[base + 3]
+    end
+    return 3face + 1, 3face + 2, 3face + 3
+end
+
+@inline function _sampler_vec3(data::AbstractVector, item_size::Int, vertex::Int)
+    base = (vertex - 1) * item_size
+    @inbounds return Float64(data[base + 1]), Float64(data[base + 2]), Float64(data[base + 3])
+end
+
+# Triangle.getArea: |(c - b) × (a - b)| * 0.5 (Triangle.js:321-327).
+@inline function _sampler_area(a, b, c)
+    v0x, v0y, v0z = c[1] - b[1], c[2] - b[2], c[3] - b[3]
+    v1x, v1y, v1z = a[1] - b[1], a[2] - b[2], a[3] - b[3]
+    x = v0y * v1z - v0z * v1y
+    y = v0z * v1x - v0x * v1z
+    z = v0x * v1y - v0y * v1x
+    return sqrt(x * x + y * y + z * z) * 0.5
+end
+
+function _sampler_fill_weights!(distribution::Vector{Float32}, sampler::MeshSurfaceSampler,
+                                weights, weight_size::Int)
+    positions = sampler.positions
+    cumulative = 0.0
+    @inbounds for face in 0:(sampler.face_count - 1)
+        i0, i1, i2 = _sampler_corners(sampler, face)
+        weight = 1.0
+        if weights !== nothing
+            weight = Float64(weights[(i0 - 1) * weight_size + 1]) +
+                     Float64(weights[(i1 - 1) * weight_size + 1]) +
+                     Float64(weights[(i2 - 1) * weight_size + 1])
+        end
+        weight *= _sampler_area(_sampler_vec3(positions, 3, i0), _sampler_vec3(positions, 3, i1),
+                                _sampler_vec3(positions, 3, i2))
+        isnan(weight) &&
+            throw(ArgumentError("MeshSurfaceSampler: face $(face + 1) has a NaN weight"))
+        # MeshSurfaceSampler.js:101-149: Float32Array face weights, a Float64
+        # running total, and a Float32Array cumulative distribution.
+        cumulative += Float64(Float32(weight))
+        distribution[face + 1] = Float32(cumulative)
+    end
+    return distribution
+end
+
+"""
+    sampler_build!(sampler) -> sampler
+
+Compute the cumulative face-weight distribution (three.js
+`MeshSurfaceSampler.build`): each face's weight is its area times, with a
+weight attribute, the sum of that attribute's first component over its three
+corners. A face whose weight is NaN raises `ArgumentError`.
+"""
+function sampler_build!(sampler::MeshSurfaceSampler)
+    distribution = Vector{Float32}(undef, sampler.face_count)
+    name = sampler.weight_attribute
+    if name === nothing
+        _sampler_fill_weights!(distribution, sampler, nothing, 0)
+    else
+        data, item_size = _sampler_weight_data(sampler.geometry, name)
+        _sampler_fill_weights!(distribution, sampler, data, item_size)
+    end
+    sampler.distribution = distribution
+    return sampler
+end
+
+# MeshSurfaceSampler.js:196-228, with 0-based `start`, `end` and `mid`.
+@inline function _sampler_binary_search(dist::Vector{Float32}, x::Float64)
+    lo = 0
+    hi = length(dist) - 1
+    @inbounds while lo <= hi
+        mid = (lo + hi + 1) >> 1  # Math.ceil( ( start + end ) / 2 ) for start + end >= -1
+        if mid == 0 || (dist[mid] <= x && dist[mid + 1] > x)
+            return mid
+        elseif x < dist[mid + 1]
+            hi = mid - 1
+        else
+            lo = mid + 1
+        end
+    end
+    return -1
+end
+
+# Vector3.set( 0, 0, 0 ).addScaledVector( a, u ).addScaledVector( b, v )
+# .addScaledVector( c, w ), in that order.
+@inline _sampler_interpolate(p, q, r, u, v, w) =
+    Vec3(0.0 + p[1] * u + q[1] * v + r[1] * w,
+         0.0 + p[2] * u + q[2] * v + r[2] * w,
+         0.0 + p[3] * u + q[3] * v + r[3] * w)
+
+@noinline _throw_sampler_no_face() = throw(ArgumentError(
+    "sampler_sample found no face: the total weight is zero, negative or not finite " *
+    "(three.js returns NaN), or the sampler has no faces or was not built"))
+
+"""
+    sampler_sample(sampler; color=Color3(1.0, 1.0, 1.0), uv=Vec2(0.0, 0.0))
+        -> (position::Vec3{Float64}, normal::Vec3{Float64}, color::Color3{Float64}, uv::Vec2{Float64})
+
+Draw one weighted random point on the surface (three.js
+`MeshSurfaceSampler.sample`). The face is found by three.js's binary search
+over the cumulative distribution with `random() * total`; then `u, v` are
+drawn and reflected when `u + v > 1`, and the point is
+`u * a + v * b + (1 - (u + v)) * c`. The normal interpolates the vertex
+normals and is normalized; without vertex normals it is the face normal.
+`color` and `uv` interpolate the `:color` attribute and the UVs; when the
+geometry lacks them the given defaults are returned unchanged, as three.js
+leaves its targets untouched. Sampling an unbuilt sampler, a geometry without
+faces, or a distribution with zero, negative or non-finite total weight
+raises `ArgumentError` where three.js produces NaN.
+"""
+function sampler_sample(sampler::MeshSurfaceSampler; color::Color3=Color3(1.0, 1.0, 1.0),
+                        uv::Vec2=Vec2(0.0, 0.0))
+    dist = sampler.distribution
+    total = isempty(dist) ? NaN : Float64(@inbounds dist[end])
+    face = _sampler_binary_search(dist, Float64(sampler.random()) * total)
+    face < 0 && _throw_sampler_no_face()
+    u0 = Float64(sampler.random())
+    v0 = Float64(sampler.random())
+    u, v = u0 + v0 > 1 ? (1 - u0, 1 - v0) : (u0, v0)
+    w = 1 - (u + v)
+    i0, i1, i2 = _sampler_corners(sampler, face)
+    a = _sampler_vec3(sampler.positions, 3, i0)
+    b = _sampler_vec3(sampler.positions, 3, i1)
+    c = _sampler_vec3(sampler.positions, 3, i2)
+    interpolate(p, q, r) = _sampler_interpolate(p, q, r, u, v, w)
+    position = interpolate(a, b, c)
+    if isempty(sampler.normals)
+        # Triangle.getNormal (Triangle.js:66-80).
+        tx, ty, tz = c[1] - b[1], c[2] - b[2], c[3] - b[3]
+        sx, sy, sz = a[1] - b[1], a[2] - b[2], a[3] - b[3]
+        nx = ty * sz - tz * sy
+        ny = tz * sx - tx * sz
+        nz = tx * sy - ty * sx
+        length_sq = nx * nx + ny * ny + nz * nz
+        if length_sq > 0
+            inverse = 1 / sqrt(length_sq)
+            normal = Vec3(nx * inverse, ny * inverse, nz * inverse)
+        else
+            normal = Vec3(0.0, 0.0, 0.0)
+        end
+    else
+        raw = interpolate(_sampler_vec3(sampler.normals, 3, i0), _sampler_vec3(sampler.normals, 3, i1),
+                          _sampler_vec3(sampler.normals, 3, i2))
+        # Vector3.normalize: multiplyScalar( 1 / ( length() || 1 ) ).
+        len = sqrt(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z)
+        inverse = 1 / (iszero(len) || isnan(len) ? 1.0 : len)
+        normal = Vec3(raw.x * inverse, raw.y * inverse, raw.z * inverse)
+    end
+    colors = sampler.colors
+    out_color = Color3{Float64}(Float64(color.r), Float64(color.g), Float64(color.b))
+    if colors !== nothing
+        k = sampler.color_item_size
+        rgb = interpolate(_sampler_vec3(colors, k, i0), _sampler_vec3(colors, k, i1),
+                          _sampler_vec3(colors, k, i2))
+        out_color = Color3(rgb.x, rgb.y, rgb.z)
+    end
+    out_uv = Vec2{Float64}(Float64(uv.x), Float64(uv.y))
+    if !isempty(sampler.uvs)
+        uvs = sampler.uvs
+        @inbounds begin
+            ua, va = uvs[2i0 - 1], uvs[2i0]
+            ub, vb = uvs[2i1 - 1], uvs[2i1]
+            uc, vc = uvs[2i2 - 1], uvs[2i2]
+        end
+        out_uv = Vec2(0.0 + ua * u + ub * v + uc * w, 0.0 + va * u + vb * v + vc * w)
+    end
+    return (position=position, normal=normal, color=out_color, uv=out_uv)
+end
