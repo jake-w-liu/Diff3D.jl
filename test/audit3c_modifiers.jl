@@ -494,7 +494,7 @@ end
     # (MarchingCubes.js:478-576) with each colour form, three planes (600-794).
     mc = Diff3D.MarchingCubes(28; enable_uvs=true, enable_colors=true)
     @test mc.isolation == 80 && mc.delta == 2 / 28 && size(mc.field) == (28, 28, 28)
-    Diff3D.reset!(mc)
+    Diff3D.marching_cubes_reset!(mc)
     r = ModXorshift(2024)
     for i in 0:5
         x = Float64(Float32(0.25 + 0.5 * r()))
@@ -502,20 +502,20 @@ end
         z = Float64(Float32(0.25 + 0.5 * r()))
         strength = 1.2 / ((sqrt(6) - 1) / 4 + 1)
         if i == 1
-            Diff3D.add_ball!(mc, x, y, z, strength, 12; color=Color3(0.2, 0.9, 0.4))
+            Diff3D.marching_cubes_add_ball!(mc, x, y, z, strength, 12; color=Color3(0.2, 0.9, 0.4))
         elseif i == 2
-            Diff3D.add_ball!(mc, x, y, z, strength, 12; color=[1.5, -0.3, 0.6])
+            Diff3D.marching_cubes_add_ball!(mc, x, y, z, strength, 12; color=[1.5, -0.3, 0.6])
         elseif i == 3
-            Diff3D.add_ball!(mc, x, y, z, strength, 12; color=0xff8040)
+            Diff3D.marching_cubes_add_ball!(mc, x, y, z, strength, 12; color=0xff8040)
         elseif i == 4
-            Diff3D.add_ball!(mc, x, y, z, -strength * 0.5, 12)
+            Diff3D.marching_cubes_add_ball!(mc, x, y, z, -strength * 0.5, 12)
         else
-            Diff3D.add_ball!(mc, x, y, z, strength, 12)
+            Diff3D.marching_cubes_add_ball!(mc, x, y, z, strength, 12)
         end
     end
-    Diff3D.add_plane_y!(mc, 2, 12)
-    Diff3D.add_plane_z!(mc, 2, 12)
-    Diff3D.add_plane_x!(mc, 2, 12)
+    Diff3D.marching_cubes_add_plane_y!(mc, 2, 12)
+    Diff3D.marching_cubes_add_plane_z!(mc, 2, 12)
+    Diff3D.marching_cubes_add_plane_x!(mc, 2, 12)
     geo = Diff3D.marching_cubes_geometry(mc)
     mod_mc_check(geo, 10233,
                  "5b96a8a4b4e8963f5805aa0ce3a4c1dcd545b628d83f0171453d563fd06c7cc6",
@@ -532,27 +532,27 @@ end
                  "4bd09c46bc1c011875e75fa3c1601466137fd1b991f71418f618203dc5b65e09")
     # blur(0.7), setCell(10, 12, 14, 300) (1-based here) and isolation 60 without a
     # reset: the cached normals stay stale, as in three.js (compNorm, 218-232).
-    Diff3D.blur!(mc, 0.7)
-    Diff3D.set_cell!(mc, 11, 13, 15, 300)
+    Diff3D.marching_cubes_blur!(mc, 0.7)
+    Diff3D.marching_cubes_set_cell!(mc, 11, 13, 15, 300)
     mc.isolation = 60
     mod_mc_check(Diff3D.marching_cubes_geometry(mc), 8811,
                  "044f9ad2e0a5bf07da0e0f191fe47b948b023e76ae3d51a3775a425b8c6f656e",
                  "7e7b874dda6e521779aa0efb98e28934fef32a77c44649dc8420374b611909c1",
                  "c7f87f96acc0c4500791f6d1ed5a581604122acd35c91d189db1284bd1a4e2cc",
                  "41038a45298a34588a0be12cbfc486265af9c6a66a64364b0dce7ee136db920e")
-    @test Diff3D.get_cell(mc, 11, 13, 15) === 300f0
-    @test Diff3D.get_cell(mc, 6, 7, 8) === 123.71208190917969f0  # getCell(5, 6, 7)
+    @test Diff3D.marching_cubes_get_cell(mc, 11, 13, 15) === 300f0
+    @test Diff3D.marching_cubes_get_cell(mc, 6, 7, 8) === 123.71208190917969f0  # getCell(5, 6, 7)
     # Odd resolution, no uvs or colours, blur() with intensity 1.
     mc2 = Diff3D.MarchingCubes(17)
-    Diff3D.add_ball!(mc2, 0.45, 0.5, 0.55, 0.6, 10)
-    Diff3D.add_ball!(mc2, 0.6, 0.4, 0.5, 0.3, 10)
-    Diff3D.blur!(mc2)
+    Diff3D.marching_cubes_add_ball!(mc2, 0.45, 0.5, 0.55, 0.6, 10)
+    Diff3D.marching_cubes_add_ball!(mc2, 0.6, 0.4, 0.5, 0.3, 10)
+    Diff3D.marching_cubes_blur!(mc2)
     mod_mc_check(Diff3D.marching_cubes_geometry(mc2), 180,
                  "db022804ea4b2a27052d1d9c4b7b3519aae2bec2da0a9f2d2d025543e6e1d5ab",
                  "9a171e7fa449a8d121e05cc02f91d702d86109a943739d8f7d6908c8a639859b",
                  nothing, nothing)
-    # reset! clears the field and palette; nothing is polygonised.
-    Diff3D.reset!(mc2)
+    # marching_cubes_reset! clears the field and palette; nothing is polygonised.
+    Diff3D.marching_cubes_reset!(mc2)
     @test all(iszero, mc2.field) && Diff3D.marching_cubes_geometry(mc2).n_vertices == 0
     # The tables are three.js's (MarchingCubes.js:969-1259).
     @test length(Diff3D._MC_EDGE_TABLE) == 256 && length(Diff3D._MC_TRI_TABLE) == 4096
@@ -560,16 +560,16 @@ end
 
     # Robustness.
     @test_throws ArgumentError Diff3D.MarchingCubes(0)
-    @test_throws ArgumentError Diff3D.add_ball!(mc2, NaN, 0.5, 0.5, 1, 12)
-    @test_throws ArgumentError Diff3D.add_ball!(mc2, 0.5, 0.5, 0.5, 1, -12)
-    @test_throws ArgumentError Diff3D.add_ball!(mc2, 0.5, 0.5, 0.5, 1, 12; color=[1, 2])
-    @test_throws ArgumentError Diff3D.add_plane_x!(mc2, -2, 12)
-    @test_throws ArgumentError Diff3D.set_cell!(mc2, 0, 1, 1, 1.0)
-    @test_throws ArgumentError Diff3D.set_cell!(mc2, 1, 1, 1, Inf)
-    @test_throws ArgumentError Diff3D.get_cell(mc2, 18, 1, 1)
+    @test_throws ArgumentError Diff3D.marching_cubes_add_ball!(mc2, NaN, 0.5, 0.5, 1, 12)
+    @test_throws ArgumentError Diff3D.marching_cubes_add_ball!(mc2, 0.5, 0.5, 0.5, 1, -12)
+    @test_throws ArgumentError Diff3D.marching_cubes_add_ball!(mc2, 0.5, 0.5, 0.5, 1, 12; color=[1, 2])
+    @test_throws ArgumentError Diff3D.marching_cubes_add_plane_x!(mc2, -2, 12)
+    @test_throws ArgumentError Diff3D.marching_cubes_set_cell!(mc2, 0, 1, 1, 1.0)
+    @test_throws ArgumentError Diff3D.marching_cubes_set_cell!(mc2, 1, 1, 1, Inf)
+    @test_throws ArgumentError Diff3D.marching_cubes_get_cell(mc2, 18, 1, 1)
     # A ball with subtract = 0 covers the whole grid and stays finite.
     mc3 = Diff3D.MarchingCubes(8)
-    Diff3D.add_ball!(mc3, 0.5, 0.5, 0.5, 0.01, 0)
+    Diff3D.marching_cubes_add_ball!(mc3, 0.5, 0.5, 0.5, 0.01, 0)
     @test all(isfinite, mc3.field) && all(isfinite, mc3.palette)
 end
 
@@ -577,8 +577,8 @@ end
     # Against the three.js polygoniser: a MarchingCubes field that is below the
     # level in the outer layers gives the same triangles in the same order.
     mc = Diff3D.MarchingCubes(20)
-    Diff3D.add_ball!(mc, 0.48, 0.52, 0.5, 0.6, 12)
-    Diff3D.add_ball!(mc, 0.6, 0.45, 0.42, 0.4, 12)
+    Diff3D.marching_cubes_add_ball!(mc, 0.48, 0.52, 0.5, 0.6, 12)
+    Diff3D.marching_cubes_add_ball!(mc, 0.6, 0.45, 0.42, 0.4, 12)
     ref = Diff3D.marching_cubes_geometry(mc)
     h = mc.halfsize
     surf = Diff3D.marching_cubes(Float64.(mc.field), mc.isolation;

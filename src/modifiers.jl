@@ -1684,10 +1684,13 @@ const _MC_TRI_TABLE = Int32[
 
 The scalar field and polygoniser of three.js `MarchingCubes` (examples/jsm/
 objects/MarchingCubes.js) as a CPU object: build the field with
-[`add_ball!`](@ref), [`add_plane_x!`](@ref), [`add_plane_y!`](@ref),
-[`add_plane_z!`](@ref), [`set_cell!`](@ref), [`blur!`](@ref) and
-[`reset!`](@ref), then call [`marching_cubes_geometry`](@ref) for the
-triangles three.js `update()` writes into its buffers. Put the geometry in a
+[`marching_cubes_add_ball!`](@ref), [`marching_cubes_add_plane_x!`](@ref),
+[`marching_cubes_add_plane_y!`](@ref), [`marching_cubes_add_plane_z!`](@ref),
+[`marching_cubes_set_cell!`](@ref), [`marching_cubes_blur!`](@ref) and
+[`marching_cubes_reset!`](@ref) (three.js `addBall`, `addPlaneX`/`Y`/`Z`,
+`setCell`, `blur` and `reset`; [`marching_cubes_get_cell`](@ref) reads a
+cell), then call [`marching_cubes_geometry`](@ref) for the triangles three.js
+`update()` writes into its buffers. Put the geometry in a
 `Mesh` to draw it; three.js draws it in the `[-1, 1]` cube of the object's
 local space, as here.
 
@@ -1738,7 +1741,8 @@ _mc_ball_color(color::Color3, x, y, z) = (Float64(color.r), Float64(color.g), Fl
 _mc_ball_color(color::Integer, x, y, z) = _mc_ball_color(color_from_hex(color), x, y, z)
 function _mc_ball_color(color::Union{Tuple,AbstractVector}, x, y, z)
     length(color) == 3 ||
-        throw(ArgumentError("add_ball! color must have three components (got $(length(color)))"))
+        throw(ArgumentError("marching_cubes_add_ball! color must have three components " *
+                            "(got $(length(color)))"))
     c = map(v -> min(abs(_mc_finite(v, "ball color")), 1.0), Tuple(color))
     return (c[1], c[2], c[3])
 end
@@ -1749,7 +1753,8 @@ _mc_ball_color(::Nothing, x, y, z) = (x, y, z)
     v < lo ? lo : (v > hi ? hi : Int(floor(v)))
 
 """
-    add_ball!(mc::MarchingCubes, x, y, z, strength, subtract; color=nothing) -> mc
+    marching_cubes_add_ball!(mc::MarchingCubes, x, y, z, strength, subtract;
+                             color=nothing) -> mc
 
 Add a metaball centred at `(x, y, z)` (in `[0, 1]` grid units) to the field
 (three.js `addBall(ballx, bally, ballz, strength, subtract, colors)`): every
@@ -1763,14 +1768,16 @@ three numbers (each clamped to `min(|c|, 1)`).
 Throws an `ArgumentError` for non-finite arguments or a negative `subtract`
 (three.js gets a NaN radius and silently adds nothing).
 """
-function add_ball!(mc::MarchingCubes, ballx::Real, bally::Real, ballz::Real, strength::Real,
-                   subtract::Real; color::Union{Nothing,Color3,Integer,Tuple,AbstractVector}=nothing)
+function marching_cubes_add_ball!(mc::MarchingCubes, ballx::Real, bally::Real, ballz::Real,
+                                  strength::Real, subtract::Real;
+                                  color::Union{Nothing,Color3,Integer,Tuple,AbstractVector}=nothing)
     bx = _mc_finite(ballx, "ball x")
     by = _mc_finite(bally, "ball y")
     bz = _mc_finite(ballz, "ball z")
     s = _mc_finite(strength, "ball strength")
     sub = _mc_finite(subtract, "ball subtract")
-    sub >= 0 || throw(ArgumentError("add_ball! subtract must be non-negative (got $subtract)"))
+    sub >= 0 || throw(ArgumentError("marching_cubes_add_ball! subtract must be non-negative " *
+                                    "(got $subtract)"))
     sgn = sign(s)
     s = abs(s)
     cr, cg, cb = _mc_ball_color(color, bx, by, bz)
@@ -1847,31 +1854,31 @@ function _mc_add_plane!(mc::MarchingCubes, strength::Real, subtract::Real, axis:
 end
 
 """
-    add_plane_x!(mc::MarchingCubes, strength, subtract) -> mc
+    marching_cubes_add_plane_x!(mc::MarchingCubes, strength, subtract) -> mc
 
 Add the field of a plane at `x = 0` (three.js `addPlaneX`): each cell layer
 `x` (0-based) within `size * sqrt(strength / subtract)` gains
 `strength / (1e-4 + (x / size)^2) - subtract` where that is positive. Throws an
 `ArgumentError` for non-finite arguments or a negative ratio.
 """
-add_plane_x!(mc::MarchingCubes, strength::Real, subtract::Real) =
-    _mc_add_plane!(mc, strength, subtract, 1, "add_plane_x!")
+marching_cubes_add_plane_x!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 1, "marching_cubes_add_plane_x!")
 
 """
-    add_plane_y!(mc::MarchingCubes, strength, subtract) -> mc
+    marching_cubes_add_plane_y!(mc::MarchingCubes, strength, subtract) -> mc
 
-As [`add_plane_x!`](@ref) for the plane `y = 0` (three.js `addPlaneY`).
+As [`marching_cubes_add_plane_x!`](@ref) for the plane `y = 0` (three.js `addPlaneY`).
 """
-add_plane_y!(mc::MarchingCubes, strength::Real, subtract::Real) =
-    _mc_add_plane!(mc, strength, subtract, 2, "add_plane_y!")
+marching_cubes_add_plane_y!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 2, "marching_cubes_add_plane_y!")
 
 """
-    add_plane_z!(mc::MarchingCubes, strength, subtract) -> mc
+    marching_cubes_add_plane_z!(mc::MarchingCubes, strength, subtract) -> mc
 
-As [`add_plane_x!`](@ref) for the plane `z = 0` (three.js `addPlaneZ`).
+As [`marching_cubes_add_plane_x!`](@ref) for the plane `z = 0` (three.js `addPlaneZ`).
 """
-add_plane_z!(mc::MarchingCubes, strength::Real, subtract::Real) =
-    _mc_add_plane!(mc, strength, subtract, 3, "add_plane_z!")
+marching_cubes_add_plane_z!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 3, "marching_cubes_add_plane_z!")
 
 function _mc_cell_index(mc::MarchingCubes, x::Integer, y::Integer, z::Integer, name::String)
     (1 <= x <= mc.size && 1 <= y <= mc.size && 1 <= z <= mc.size) ||
@@ -1881,38 +1888,39 @@ function _mc_cell_index(mc::MarchingCubes, x::Integer, y::Integer, z::Integer, n
 end
 
 """
-    set_cell!(mc::MarchingCubes, x, y, z, value) -> mc
+    marching_cubes_set_cell!(mc::MarchingCubes, x, y, z, value) -> mc
 
 Set the field value of cell `(x, y, z)` (1-based; three.js `setCell(x - 1,
 y - 1, z - 1, value)`), rounded to Float32. Throws an `ArgumentError` for a
 cell outside `1:size` or a non-finite value.
 """
-function set_cell!(mc::MarchingCubes, x::Integer, y::Integer, z::Integer, value::Real)
-    i, j, k = _mc_cell_index(mc, x, y, z, "set_cell!")
+function marching_cubes_set_cell!(mc::MarchingCubes, x::Integer, y::Integer, z::Integer,
+                                  value::Real)
+    i, j, k = _mc_cell_index(mc, x, y, z, "marching_cubes_set_cell!")
     mc.field[i, j, k] = Float32(_mc_finite(value, "cell value"))
     return mc
 end
 
 """
-    get_cell(mc::MarchingCubes, x, y, z) -> Float32
+    marching_cubes_get_cell(mc::MarchingCubes, x, y, z) -> Float32
 
 The field value of cell `(x, y, z)` (1-based; three.js `getCell(x - 1, y - 1,
 z - 1)`).
 """
-function get_cell(mc::MarchingCubes, x::Integer, y::Integer, z::Integer)
-    i, j, k = _mc_cell_index(mc, x, y, z, "get_cell")
+function marching_cubes_get_cell(mc::MarchingCubes, x::Integer, y::Integer, z::Integer)
+    i, j, k = _mc_cell_index(mc, x, y, z, "marching_cubes_get_cell")
     return mc.field[i, j, k]
 end
 
 """
-    blur!(mc::MarchingCubes, intensity=1) -> mc
+    marching_cubes_blur!(mc::MarchingCubes, intensity=1) -> mc
 
 Blur the field (three.js `blur(intensity)`): each cell moves towards its up to
 eight diagonal neighbours, `val += intensity * (neighbour - val) / count` with
 `count` counting the cell and the neighbours visited so far, reading the field
 as it was before the call.
 """
-function blur!(mc::MarchingCubes, intensity::Real=1)
+function marching_cubes_blur!(mc::MarchingCubes, intensity::Real=1)
     k = _mc_finite(intensity, "blur intensity")
     field = mc.field
     copy_field = copy(field)
@@ -1941,13 +1949,13 @@ function blur!(mc::MarchingCubes, intensity::Real=1)
 end
 
 """
-    reset!(mc::MarchingCubes) -> mc
+    marching_cubes_reset!(mc::MarchingCubes) -> mc
 
 Clear the field and the palette and invalidate the normal cache (three.js
 `reset()`, which zeroes the first component of every cached normal; a cached
 normal is recomputed when that component is zero).
 """
-function reset!(mc::MarchingCubes)
+function marching_cubes_reset!(mc::MarchingCubes)
     fill!(mc.field, 0f0)
     fill!(mc.palette, 0f0)
     @inbounds for i in 1:3:length(mc.normal_cache)
@@ -2142,7 +2150,7 @@ is unindexed (`indices = 1:n_vertices`).
 
 Cells in the outer layer are not polygonised, as in three.js. Normals are
 computed lazily into `mc.normal_cache` and stay cached until
-[`reset!`](@ref), so editing the field without a reset keeps three.js's stale
+[`marching_cubes_reset!`](@ref), so editing the field without a reset keeps three.js's stale
 normals. three.js stops writing at its `maxPolyCount` buffer size (and warns);
 this function returns every triangle.
 """
