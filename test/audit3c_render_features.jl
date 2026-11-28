@@ -576,8 +576,9 @@ end
     scene, camera, mesh = _bump_scene()
     @test_throws ArgumentError render_msaa!(RenderTarget(8, 8), scene, camera; samples=4)
     @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
-    @test_throws ArgumentError Diff3D._web_case_json(
-        WebGLExportCase("b", "B", "", scene; camera=camera))
+    # The WebGL export perturbs the normal per pixel as well (test/deepdebug_viewer.jl).
+    @test occursin("\"bumpScale\":", Diff3D._web_case_json(
+        WebGLExportCase("b", "B", "", scene; camera=camera)))
     mesh.flat_shading = true
     @test_throws ArgumentError render!(RenderTarget(8, 8), scene, camera)
     instanced_scene = Scene()
