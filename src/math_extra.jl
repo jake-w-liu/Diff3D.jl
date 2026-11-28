@@ -2332,3 +2332,208 @@ function color_convert(color::Color3, from::Symbol, to::Symbol)
     target.transfer === :srgb && (c = _color_map(_threejs_linear_to_srgb, c))
     return c
 end
+
+# ========================== ConvexHull ==========================
+# three.js examples/jsm/math/ConvexHull.js, built on the exact-predicate
+# quickhull ConvexGeometry uses (`_convex_quickhull`, geometries_extra.jl).
+
+"""
+    ConvexHull(points::AbstractVector{<:Vec3})
+
+Convex hull of a 3D point set (three.js `ConvexHull.setFromPoints`; see
+[`convex_hull_from_object`](@ref) for `setFromObject`). Fields:
+
+- `points`: the input points as `Vec3{Float64}` (three.js `vertices`, which
+  also holds every input point);
+- `faces`: outward, counter-clockwise triangles as indices into `points`;
+- `normals` and `constants`: each face's unit normal and plane constant
+  (three.js `Face.normal`, `Face.constant`, from `Triangle.getNormal` and the
+  face midpoint);
+- `tolerance`: three.js's `3 * eps(Float64) * (max|x| + max|y| + max|z|)` over
+  the extreme coordinates, used by [`convex_hull_contains_point`](@ref).
+
+Fewer than four points give an empty hull, as in three.js. Points must be
+finite. Exactly repeated points count once (the first is used; three.js may
+keep a later copy). A point on an edge or face of the hull is usually not a
+corner, but can be when it was added before the points that bound it (three.js
+has the same order dependence). The hull is the exact hull of the points:
+beyond-face tests use exact orientation predicates, whereas three.js discards
+points within `tolerance` of a face, so a point that far outside a face can be
+a vertex here but not in three.js. Four or more points that are all coplanar
+raise `ArgumentError` (three.js builds a degenerate hull from them).
+
+[`convex_hull_faces`](@ref) and [`convex_hull_vertices`](@ref) return the
+faces as triangles and the hull's corner points.
+"""
+struct ConvexHull
+    points::Vector{Vec3{Float64}}
+    faces::Vector{NTuple{3,Int}}
+    normals::Vector{Vec3{Float64}}
+    constants::Vector{Float64}
+    tolerance::Float64
+end
+
+function ConvexHull(points::AbstractVector{<:Vec3})
+    raw = Vector{Vec3{Float64}}(undef, length(points))
+    for (k, p) in enumerate(points)
+        q = Vec3(Float64(p.x), Float64(p.y), Float64(p.z))
+        isfinite(q.x) && isfinite(q.y) && isfinite(q.z) ||
+            throw(ArgumentError("ConvexHull points must be finite"))
+        raw[k] = q
+    end
+    length(raw) < 4 && return ConvexHull(raw, NTuple{3,Int}[], Vec3{Float64}[], Float64[], -1.0)
+    # ConvexHull._computeExtremes tolerance (three.js uses Number.EPSILON = eps(Float64)).
+    xmin, xmax = extrema(p -> p.x, raw)
+    ymin, ymax = extrema(p -> p.y, raw)
+    zmin, zmax = extrema(p -> p.z, raw)
+    tolerance = 3 * eps(Float64) * (max(abs(xmin), abs(xmax)) + max(abs(ymin), abs(ymax)) +
+                                    max(abs(zmin), abs(zmax)))
+    # The quickhull runs on centred, scaled coordinates (as ConvexGeometry
+    # does) on pairwise-distinct points; `original` maps them back.
+    center = Vec3(_geometry_midpoint(xmin, xmax), _geometry_midpoint(ymin, ymax),
+                  _geometry_midpoint(zmin, zmax))
+    scale = max(xmax - center.x, center.x - xmin, ymax - center.y, center.y - ymin,
+                zmax - center.z, center.z - zmin)
+    coplanar() = throw(ArgumentError("ConvexHull needs four points that are not coplanar"))
+    scale > 0.0 || coplanar()
+    normalized = Vec3{Float64}[]
+    original = Int[]
+    seen = Set{Vec3{Float64}}()
+    for (k, p) in enumerate(raw)
+        # `+ 0.0` maps -0.0 to 0.0, so equal coordinates hash alike.
+        q = Vec3((p.x - center.x) / scale + 0.0, (p.y - center.y) / scale + 0.0,
+                 (p.z - center.z) / scale + 0.0)
+        q in seen && continue
+        push!(seen, q)
+        push!(normalized, q)
+        push!(original, k)
+    end
+    length(normalized) >= 4 || coplanar()
+    hull = try
+        _convex_quickhull(normalized)
+    catch err
+        # The quickhull's only ArgumentError is its "all points coplanar" exit.
+        err isa ArgumentError ? coplanar() : rethrow()
+    end
+    faces = NTuple{3,Int}[]
+    normals = Vec3{Float64}[]
+    constants = Float64[]
+    for (corners, _) in hull
+        a, b, c = original[corners[1]], original[corners[2]], original[corners[3]]
+        push!(faces, (a, b, c))
+        # Face.compute on Face.create(a, b, c): Triangle(tail, head, next head)
+        # = (c, a, b); Triangle.getNormal and getMidpoint in three.js's order.
+        pa, pb, pc = raw[c], raw[a], raw[b]
+        n = cross(pc - pb, pa - pb)
+        length_sq = _js_dot3(n, n)
+        n = length_sq > 0 ? n * (1 / sqrt(length_sq)) : Vec3(0.0, 0.0, 0.0)
+        midpoint = (pa + pb + pc) * (1 / 3)
+        push!(normals, n)
+        push!(constants, _js_dot3(n, midpoint))
+    end
+    return ConvexHull(raw, faces, normals, constants, tolerance)
+end
+
+"""
+    convex_hull_from_object(object) -> ConvexHull
+
+Convex hull of the vertices of `object` and its descendants in world space
+(three.js `ConvexHull.setFromObject`): every node with a `BufferGeometry`
+contributes its stored positions (no morphing, skinning or instancing, as in
+three.js) placed by its world matrix, and a `Sprite` its unit quad corners
+(three.js's shared sprite geometry).
+"""
+function convex_hull_from_object(object::AbstractObject3D)
+    points = Vec3{Float64}[]
+    _convex_hull_collect!(points, object)
+    return ConvexHull(points)
+end
+
+function _convex_hull_collect!(points::Vector{Vec3{Float64}}, object::AbstractObject3D)
+    if object isa Sprite
+        world = compute_world_matrix(object)
+        # Sprite.js position attribute: (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5), z = 0.
+        for (x, y) in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))
+            push!(points, mat4_transform_point(world, Vec3(x, y, 0.0)))
+        end
+    elseif hasfield(typeof(object), :geometry) && getfield(object, :geometry) isa BufferGeometry
+        geometry = getfield(object, :geometry)
+        _validate_geometry_vertices(geometry, "convex_hull_from_object")
+        world = compute_world_matrix(object)
+        for i in 1:geometry.n_vertices
+            push!(points, mat4_transform_point(world, get_vertex(geometry, i)))
+        end
+    end
+    for child in get_children(object)
+        _convex_hull_collect!(points, child)
+    end
+    return points
+end
+
+"""
+    convex_hull_faces(hull) -> Vector{Triangle{Float64}}
+    convex_hull_vertices(hull) -> Vector{Vec3{Float64}}
+
+The hull's faces as outward, counter-clockwise triangles, and the input points
+that are corners of a face, in input order (three.js `ConvexHull.faces`, whose
+vertices are the edge heads of each face; three.js `vertices` is every input
+point, `hull.points` here).
+"""
+convex_hull_faces(hull::ConvexHull) =
+    [Triangle(hull.points[a], hull.points[b], hull.points[c]) for (a, b, c) in hull.faces]
+@doc (@doc convex_hull_faces)
+function convex_hull_vertices(hull::ConvexHull)
+    used = falses(length(hull.points))
+    for (a, b, c) in hull.faces
+        used[a] = used[b] = used[c] = true
+    end
+    return hull.points[used]
+end
+
+"""
+    convex_hull_contains_point(hull, point) -> Bool
+
+Whether `point` is no farther than `hull.tolerance` outside every face plane
+(three.js `ConvexHull.containsPoint`); an empty hull contains every point, as
+in three.js.
+"""
+function convex_hull_contains_point(hull::ConvexHull, point::Vec3)
+    for f in eachindex(hull.faces)
+        _js_dot3(hull.normals[f], point) - hull.constants[f] > hull.tolerance && return false
+    end
+    return true
+end
+
+"""
+    convex_hull_intersect_ray(hull, ray) -> Union{Vec3, Nothing}
+    convex_hull_intersects_ray(hull, ray) -> Bool
+
+The point where `ray` enters the hull, the point where it leaves when its
+origin is inside, or `nothing` when it misses (three.js
+`ConvexHull.intersectRay` and `intersectsRay`, the same slab test over the
+face planes). For an empty hull three.js returns `ray.at(Infinity)`, and so
+does this.
+"""
+function convex_hull_intersect_ray(hull::ConvexHull, ray::Ray)
+    t_near = -Inf
+    t_far = Inf
+    for f in eachindex(hull.faces)
+        normal = hull.normals[f]
+        vn = _js_dot3(normal, ray.origin) - hull.constants[f]
+        vd = _js_dot3(normal, ray.direction)
+        # The ray starts outside this face's plane and points away from it.
+        (vn > 0 && vd >= 0) && return nothing
+        t = vd != 0 ? -vn / vd : zero(vn / vd)
+        t <= 0 && continue
+        if vd > 0
+            t_far = min(t, t_far)
+        else
+            t_near = max(t, t_near)
+        end
+        t_near > t_far && return nothing
+    end
+    return ray_at(ray, t_near != -Inf ? t_near : t_far)
+end
+@doc (@doc convex_hull_intersect_ray)
+convex_hull_intersects_ray(hull::ConvexHull, ray::Ray) =
+    convex_hull_intersect_ray(hull, ray) !== nothing
