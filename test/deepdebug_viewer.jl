@@ -7,7 +7,11 @@ using Test, Diff3D
 # the expectations were read from headless Chromium (SwiftShader) rendering the exported page
 # and a three.js r186 page of the same scene.
 
-_ddv_viewer_html() = Diff3D._webgl_html("{\"cases\":[]}", "deepdebug-viewer")
+# Every optional viewer group on, as an export that uses each feature gets it.
+const _DDV_ALL_FEATURES = (light_probes=true, shadow_settings=true, camera_offsets=true,
+                           srgb_textures=true, dfg_lut=true)
+_ddv_viewer_html(; viewer_features=_DDV_ALL_FEATURES) =
+    Diff3D._webgl_html("{\"cases\":[]}", "deepdebug-viewer"; viewer_features)
 
 # The exported page for `cases`, as save_webgl_html writes it.
 function _ddv_page(cases)
@@ -268,15 +272,22 @@ end
         page = _ddv_page([WebGLExportCase("shadow", "Shadow", "", _ddv_shadow_scene(light))])
         @test occursin("\"intensity\":" * Diff3D._js_num(0.4) * ",\"normalBias\":0.25", page)
     end
-    # Default settings write neither field, so such exports keep their bytes.
+    # shadowmap_pars_fragment.glsl.js getShadow returns mix(1.0, shadow, shadowIntensity);
+    # shadowmap_vertex.glsl.js offsets the lookup position by normal * normalBias.
+    set = _ddv_page([WebGLExportCase("shadow", "Shadow", "", _ddv_shadow_scene(
+        SpotLight(position=Vec3(0.5, 3.0, 0.2), cast_shadow=true, shadow_normal_bias=0.1)))])
+    for page in (set, _ddv_viewer_html())
+        @test occursin("vec3 q=p+gShadowN*uShadowNormalBias[0]; sh*=mix(1.0,uShadowMode[0]==1?pointShadowSample0(q):shadowSample0(q),uShadowIntensity[0]);", page)
+        @test occursin("uniform1fv(p,\"uShadowIntensity[0]\",su.intensity);", page)
+        @test occursin("gShadowN=n; vec3 irradiance=", page)
+    end
+    # Default settings write neither field, and the page keeps the shadow code without them.
     plain = _ddv_page([WebGLExportCase("shadow", "Shadow", "", _ddv_shadow_scene(
         DirectionalLight(position=Vec3(0.5, 3.0, 0.2), cast_shadow=true)))])
     @test !occursin("\"normalBias\":", plain)
-    # shadowmap_pars_fragment.glsl.js getShadow returns mix(1.0, shadow, shadowIntensity);
-    # shadowmap_vertex.glsl.js offsets the lookup position by normal * normalBias.
-    @test occursin("vec3 q=p+gShadowN*uShadowNormalBias[0]; sh*=mix(1.0,uShadowMode[0]==1?pointShadowSample0(q):shadowSample0(q),uShadowIntensity[0]);", plain)
-    @test occursin("uniform1fv(p,\"uShadowIntensity[0]\",su.intensity);", plain)
-    @test occursin("gShadowN=n; vec3 irradiance=", plain)
+    @test !occursin("uShadowNormalBias", plain) && !occursin("uShadowIntensity", plain)
+    @test !occursin("gShadowN", plain)
+    @test occursin("sh*=uShadowMode[0]==1?pointShadowSample0(p):shadowSample0(p);", plain)
     # Headless Chromium against three.js r186 (BasicShadowMap, 484 sampled pixels): at the
     # pixels where the default-setting shadows of the two agree, shadow intensity 0.4
     # (directional) and 0.6 (spot) match at every pixel, and a normal bias of 0.2-0.25 leaves
@@ -394,11 +405,14 @@ end
     html = _ddv_viewer_html()
     # WebGLRenderer.js binds DFGLUTData (16x16 RG half floats, LinearFilter) as dfgLUT; the
     # viewer carries the same table, Julia's _DFG_LUT, as 16-bit fixed point.
-    bytes = parse.(Int, split(Diff3D._WEB_DFG_LUT_RGBA, ','))
+    bytes = Int.(Diff3D._WEB_DFG_LUT_BYTES)
     @test length(bytes) == 1024
     decoded = [(bytes[2i - 1] * 256 + bytes[2i]) / 65535 for i in 1:512]
     @test maximum(abs.(decoded .- Diff3D._DFG_LUT)) <= 0.5 / 65535
-    @test occursin("const DFG_LUT_RGBA=new Uint8Array([" * Diff3D._WEB_DFG_LUT_RGBA * "]);", html)
+    # The page carries the bytes in base64 (1368 characters, decoded by atob).
+    @test length(Diff3D._WEB_DFG_LUT_BASE64) == 1368
+    @test Diff3D.base64_decode(Diff3D._WEB_DFG_LUT_BASE64) == Diff3D._WEB_DFG_LUT_BYTES
+    @test occursin("const DFG_LUT_RGBA=Uint8Array.from(atob(\"" * Diff3D._WEB_DFG_LUT_BASE64 * "\"),c=>c.charCodeAt(0));", html)
     @test occursin("vec2 dfg=DFG(ndv,rough);", html) && occursin("vec2 ccDfg=DFG(ccNV,ccRough);", html)
     # The shader's lookup (dfgLutShader), transcribed to JavaScript, against Julia's
     # texture2D(dfgLUT, vec2(roughness, dotNV)) emulation _dfg_lut.
@@ -407,7 +421,7 @@ end
     node = Sys.which("node")
     if node !== nothing
         js = """
-            const L=[$(Diff3D._WEB_DFG_LUT_RGBA)];
+            const L=Uint8Array.from(atob("$(Diff3D._WEB_DFG_LUT_BASE64)"),c=>c.charCodeAt(0));
             const tex=(ix,iy)=>{ const b=4*(iy*16+ix); return [(L[b]*256+L[b+1])/65535,(L[b+2]*256+L[b+3])/65535]; };
             const mix=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
             const dfg=(r,nv)=>{ const x=[Math.min(Math.max(r*16-0.5,0),15),Math.min(Math.max(nv*16-0.5,0),15)]; const i=[Math.min(Math.floor(x[0]),14),Math.min(Math.floor(x[1]),14)]; const f=[x[0]-i[0],x[1]-i[1]];
@@ -484,4 +498,64 @@ end
     # skin_wireframe_animated 38,846 -> 25,683, and skin_world_animated forced onto CPU skinning
     # (MAX_BONES=1, no OES_texture_float) 45,702 -> 28,566 (updateSkin plus the M4 products,
     # 22,464 -> 7,044). writeUniform's ~13 KB a frame is unchanged.
+end
+
+@testset "exported viewer splices each new feature in only when the export uses it" begin
+    groups = (light_probes=Diff3D._WEB_LIGHT_PROBE_REWRITES,
+              shadow_settings=Diff3D._WEB_SHADOW_SETTING_REWRITES,
+              camera_offsets=Diff3D._WEB_CAMERA_OFFSET_REWRITES,
+              srgb_textures=Diff3D._WEB_SRGB_TEXTURE_REWRITES,
+              dfg_lut=Diff3D._WEB_DFG_LUT_REWRITES)
+    plain = _ddv_viewer_html(; viewer_features=Diff3D._WEB_NO_VIEWER_FEATURES)
+    full = _ddv_viewer_html()
+    for (name, group) in pairs(groups)
+        # Each splice has exactly one site in the plain page, so it neither misses nor
+        # duplicates code; the plain page has none of the group's code and the full page all.
+        for (needle, replacement) in group
+            @test count(needle, plain) == 1
+            @test !occursin(replacement, plain)
+            @test occursin(replacement, full)
+        end
+        only = _ddv_viewer_html(; viewer_features=merge(Diff3D._WEB_NO_VIEWER_FEATURES, NamedTuple{(name,)}((true,))))
+        @test all(r -> occursin(last(r), only), group)
+    end
+    @test !occursin("srgbExt", plain) && !occursin("dfgLutTex", plain) && !occursin("uProbe", plain)
+    @test !occursin("offAxisPerspective", plain) && !occursin("uShadowNormalBias", plain)
+    # A plain export keeps release-2.1's page size: the new code is all in the groups.
+    @test sizeof(plain) < sizeof(full) - 9_000
+
+    features(scene; camera=nothing) =
+        Diff3D._web_cases_viewer_features([WebGLExportCase("c", "C", "", scene; camera=camera)])
+    mesh_scene(mat) = (s = Scene(); add!(s, Mesh(BoxGeometry(), mat)); s)
+    @test features(mesh_scene(MeshPhongMaterial())) == Diff3D._WEB_NO_VIEWER_FEATURES
+    @test features(mesh_scene(MeshStandardMaterial())).dfg_lut
+    @test features(mesh_scene(MeshPhysicalMaterial(clearcoat=1.0))).dfg_lut
+    @test !features(mesh_scene(MeshLambertMaterial())).dfg_lut
+    # Sprites, points and lines have their own shaders, without the DFG term.
+    sprites = Scene(); add!(sprites, Sprite(SpriteMaterial(map=Texture(fill(0.5, 2, 2, 4); colorspace=:srgb))))
+    @test !features(sprites).dfg_lut && features(sprites).srgb_textures
+    srgb = Texture(fill(0.5, 4, 2, 2); colorspace=:srgb)
+    linear = Texture(fill(0.5, 4, 2, 2); colorspace=:linear)
+    @test features(mesh_scene(MeshLambertMaterial(map=srgb))).srgb_textures
+    @test !features(mesh_scene(MeshLambertMaterial(map=linear))).srgb_textures
+    @test features(mesh_scene(MeshPhongMaterial(emissive_map=srgb))).srgb_textures
+    # A featured node deeper in the tree or in an LOD level still switches the group on.
+    lod = LOD(); add_lod_level!(lod, 0.0, Mesh(BoxGeometry(), MeshStandardMaterial(map=srgb)))
+    g = Group(); add!(g, lod); s = Scene(); add!(s, g)
+    @test features(s).dfg_lut && features(s).srgb_textures
+    @test features(_ddv_probe_scene(LightProbe(Color3(0.2, 0.2, 0.2)))).light_probes
+    @test features(_ddv_shadow_scene(DirectionalLight(cast_shadow=true, shadow_intensity=0.5))).shadow_settings
+    @test features(_ddv_shadow_scene(PointLight(cast_shadow=true, shadow_normal_bias=0.1))).shadow_settings
+    @test !features(_ddv_shadow_scene(SpotLight(cast_shadow=true))).shadow_settings
+    persp = PerspectiveCamera(); persp.film_offset = 1.0
+    @test features(Scene(); camera=persp).camera_offsets
+    ortho = OrthographicCamera(); set_view_offset!(ortho, 200.0, 100.0, 0.0, 0.0, 100.0, 100.0)
+    @test features(Scene(); camera=ortho).camera_offsets
+    @test features(Scene(); camera=ArrayCamera([PerspectiveCamera(), persp], [(0, 0, 160, 240), (160, 0, 160, 240)])).camera_offsets
+    @test !features(Scene(); camera=ArrayCamera([PerspectiveCamera(), PerspectiveCamera()], [(0, 0, 160, 240), (160, 0, 160, 240)])).camera_offsets
+    @test !features(Scene(); camera=PerspectiveCamera()).camera_offsets
+    # save_webgl_html wires the scan in: a probe export carries the probe code, a plain one not.
+    @test occursin("probeIrradiance(n)", _ddv_page([WebGLExportCase("p", "P", "", _ddv_probe_scene(LightProbe(Color3(0.2, 0.2, 0.2))))]))
+    page = _ddv_page([WebGLExportCase("m", "M", "", mesh_scene(MeshPhongMaterial()))])
+    @test !occursin("probeIrradiance", page) && !occursin("dfgLutShader", page) && !occursin("srgbExt", page)
 end
