@@ -1592,9 +1592,14 @@ function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects)
     return count
 end
 
+# A function barrier for abstractly typed object lists: a dynamically dispatched
+# call that returned the key tuple would box it for every object.
+@noinline _has_nonzero_render_order(object::AbstractObject3D) =
+    _render_order_key(object) != (0.0, 0.0)
+
 function _has_render_order(objects)
     @inbounds for object in objects
-        _render_order_key(object) == (0.0, 0.0) || return true
+        _has_nonzero_render_order(object) && return true
     end
     return false
 end

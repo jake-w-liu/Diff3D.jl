@@ -106,3 +106,25 @@ end
     results = fetch.([Threads.@spawn [Diff3D._object_layer_mask(o) for o in objects] for _ in 1:8])
     @test all(==(expected), results)
 end
+
+@testset "cached render! does not regrow its transparent list or box render-order keys" begin
+    # A sprite is drawn in the transparent pass. The cached item list used to be
+    # shrunk by a size hint every frame and regrown by the push, and the
+    # render-order key of each line, point or sprite object was boxed by a
+    # dynamically dispatched call: 600 bytes per frame on Julia 1.10, where 2.0
+    # accounted 376.
+    camera = PerspectiveCamera(fov=π / 4, aspect=1.0, near=0.1, far=100.0)
+    texture = Texture(ones(Float64, 2, 2, 3); filter=:nearest, colorspace=:linear)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, Sprite(SpriteMaterial(color=Color3(1.0, 1.0, 1.0), map=texture)))
+    direct = RenderTarget(32, 32)
+    render!(direct, scene, camera)
+    target = RenderTarget(32, 32)
+    cache = RenderCache()
+    probe = () -> render!(target, scene, camera; cache=cache)
+    probe(); probe()
+    @test target.color == direct.color
+    if Base.JLOptions().opt_level > 0 && Base.JLOptions().code_coverage == 0
+        @test (@allocated probe()) <= 384
+    end
+end

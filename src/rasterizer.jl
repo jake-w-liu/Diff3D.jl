@@ -2129,10 +2129,13 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # transforms into one back-to-front draw list. Depth writes follow each
     # material's `depth_write` field. The order is required for blending and is
     # kept regardless of `sort_objects`.
-    transparent_items = cache === nothing ? _TransparentRenderItem[] :
-                        cache.transparent_items
-    empty!(transparent_items)
-    sizehint!(transparent_items, length(transparent))
+    transparent_items = if cache === nothing
+        sizehint!(_TransparentRenderItem[], length(transparent))
+    else
+        # The cached list keeps its capacity between frames; a size hint here
+        # would shrink it and make the pushes below grow it again every frame.
+        empty!(cache.transparent_items)
+    end
     @inbounds for index in eachindex(transparent)
         mesh = transparent[index]
         push!(transparent_items, _TransparentRenderItem(
@@ -2180,27 +2183,9 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             _render_order_key(mesh, sort_objects)...))
     end
     @inbounds for primitive_index in eachindex(primitives)
-        object = primitives[primitive_index]
-        _render_primitive_blends(object) || continue
-        base = primitive_worlds[primitive_index]
-        center = _render_primitive_sort_center(object, bounds_cache)
-        if object isa InstancedMesh
-            for instance_index in eachindex(object.instance_matrices)
-                world = base * object.instance_matrices[instance_index]
-                kind = _instanced_line_drawable(object) ?
-                       _TRANSPARENT_INSTANCED_LINE_ITEM :
-                       _TRANSPARENT_INSTANCED_POINT_ITEM
-                push!(transparent_items, _TransparentRenderItem(
-                    _render_sort_depth(world, view, center), kind,
-                    primitive_index, instance_index, object.id,
-                    _render_order_key(object, sort_objects)...))
-            end
-        else
-            push!(transparent_items, _TransparentRenderItem(
-                _render_sort_depth(base, view, center),
-                _render_primitive_item_kind(object), primitive_index, 0,
-                object.id, _render_order_key(object, sort_objects)...))
-        end
+        _push_transparent_primitive_items!(
+            transparent_items, primitives[primitive_index], primitive_index,
+            primitive_worlds[primitive_index], view, bounds_cache, sort_objects)
     end
     if !isempty(transparent_items)
         _sort_transparent_items!(transparent_items)
@@ -2776,6 +2761,36 @@ struct _TransparentRenderItem
     id::Int
     group_order::Float64
     render_order::Float64
+end
+
+# Transparent-pass items of one line, point or sprite object. This is a
+# function barrier: the object comes from an abstractly typed list, and reading
+# its sort centre and render-order key through dynamic dispatch at the call
+# site would box each of them on every frame.
+@noinline function _push_transparent_primitive_items!(
+        transparent_items::Vector{_TransparentRenderItem}, object::AbstractObject3D,
+        primitive_index::Int, base::Mat4{Float64}, view, bounds_cache,
+        sort_objects::Bool)
+    _render_primitive_blends(object) || return nothing
+    center = _render_primitive_sort_center(object, bounds_cache)
+    if object isa InstancedMesh
+        kind = _instanced_line_drawable(object) ?
+               _TRANSPARENT_INSTANCED_LINE_ITEM :
+               _TRANSPARENT_INSTANCED_POINT_ITEM
+        @inbounds for instance_index in eachindex(object.instance_matrices)
+            world = base * object.instance_matrices[instance_index]
+            push!(transparent_items, _TransparentRenderItem(
+                _render_sort_depth(world, view, center), kind,
+                primitive_index, instance_index, object.id,
+                _render_order_key(object, sort_objects)...))
+        end
+    else
+        push!(transparent_items, _TransparentRenderItem(
+            _render_sort_depth(base, view, center),
+            _render_primitive_item_kind(object), primitive_index, 0,
+            object.id, _render_order_key(object, sort_objects)...))
+    end
+    return nothing
 end
 
 _TransparentRenderItem(depth, kind, object_index, instance_index, id) =
