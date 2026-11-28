@@ -381,7 +381,9 @@ export
     action_warp!, action_stop_warping!, action_halt!,
 
     # Loaders and exporters
-    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader,
+    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
+    load_vtk, VTKLoader, parse_3mf, load_3mf, ThreeMFLoader, parse_collada,
+    load_collada, ColladaAsset, ColladaLoader,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,

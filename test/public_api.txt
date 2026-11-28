@@ -39,6 +39,8 @@ CatmullRomCurve
 CatmullRomCurveGeometry
 CircleGeometry
 Clock
+ColladaAsset
+ColladaLoader
 Color3
 ConeGeometry
 ConvexGeometry
@@ -187,12 +189,14 @@ TetrahedronGeometry
 TextGeometry
 Texture
 TextureLoader
+ThreeMFLoader
 TorusGeometry
 TorusKnotGeometry
 TrackballControls
 TransformControls
 Triangle
 TubeGeometry
+VTKLoader
 Vec2
 Vec3
 Vec4
@@ -487,7 +491,9 @@ line3_delta
 line3_length
 line_to!
 linear_to_srgb
+load_3mf
 load_audio
+load_collada
 load_dds
 load_exr
 load_font
@@ -511,6 +517,7 @@ load_stl
 load_svg
 load_tga
 load_ttf
+load_vtk
 load_wav
 load_xyz
 local_to_world
@@ -648,7 +655,10 @@ orbit_wheel!
 orbit_zoom!
 outline_pass
 output_pass
+parse_3mf
+parse_collada
 parse_ies
+parse_vtk
 parse_xyz
 pingpong
 plane_apply_matrix4
