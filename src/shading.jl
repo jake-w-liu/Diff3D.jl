@@ -1234,14 +1234,20 @@ function _shade_depth_faces!(colors::Vector{Color3{Float64}},
                              material::MeshDepthMaterial, orthographic::Bool)
     _validate_depth_material(material)
     length(colors) == geo.n_faces || resize!(colors, geo.n_faces)
+    # The orthographic (linear) value keeps 2.0's multiply by the reciprocal
+    # range so those face colours stay bit-identical; `_depth_material_value`
+    # divides, which can differ in the last bit.
+    inverse_range = 1.0 / (material.far - material.near)
     @inbounds for face in 1:geo.n_faces
         i1, i2, i3 = get_face(geo, face)
         v1 = mat4_transform_point(modelview, get_vertex(geo, i1))
         v2 = mat4_transform_point(modelview, get_vertex(geo, i2))
         v3 = mat4_transform_point(modelview, get_vertex(geo, i3))
-        view_depth = -_mean3_scaled(v1.z, v2.z, v3.z)
-        colors[face] = _depth_material_fragment_color(
-            material, Float64(view_depth), orthographic)
+        view_depth = Float64(-_mean3_scaled(v1.z, v2.z, v3.z))
+        colors[face] = orthographic ?
+            _depth_material_color(material, clamp(
+                (view_depth - material.near) * inverse_range, 0.0, 1.0)) :
+            _depth_material_fragment_color(material, view_depth, false)
     end
     return colors
 end
