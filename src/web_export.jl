@@ -1167,15 +1167,19 @@ function _web_blend_function(blending::MaterialBlending)
     throw(ArgumentError("blending :$mode has no blend function"))
 end
 
+@inline _web_blending_is_default(blending::MaterialBlending) =
+    blending.mode === :normal && !blending.premultiplied_alpha
+
+# Written only for a non-default blend; the viewer reads a missing
+# `premultiplyColor` as false and a missing `blend` as NormalBlending, so
+# exports without blend settings keep the 2.1 data byte for byte.
 function _web_write_blending(io::IO, mat, premultiply_shader::Bool, num_buf)
     blending = material_blending(mat)
-    write(io, ",\"premultiplyColor\":")
-    write(io, blending.premultiplied_alpha && premultiply_shader ? "true" : "false")
-    write(io, ",\"blend\":")
-    if blending.mode === :normal && !blending.premultiplied_alpha
-        write(io, "null")
-        return nothing
+    _web_blending_is_default(blending) && return nothing
+    if blending.premultiplied_alpha && premultiply_shader
+        write(io, ",\"premultiplyColor\":true")
     end
+    write(io, ",\"blend\":")
     if blending.mode === :none
         write(io, "{\"off\":true}")
         return nothing
@@ -4477,7 +4481,8 @@ end
 function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4),
                                extra_rewrites=(), chrome::Bool=true,
-                               render_order::Bool=false)
+                               render_order::Bool=false,
+                               material_features::Bool=false)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
@@ -4666,7 +4671,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   const NORMAL_TRANSFORM_GLSL=NORMALIZE_GLSL+`float linearOrientation(mat3 m){ float sx=max(max(abs(m[0].x),abs(m[0].y)),abs(m[0].z)),sy=max(max(abs(m[1].x),abs(m[1].y)),abs(m[1].z)),sz=max(max(abs(m[2].x),abs(m[2].y)),abs(m[2].z)); if(sx==0.0||sy==0.0||sz==0.0) return 1.0; return dot(m[0]/sx,cross(m[1]/sy,m[2]/sz))<0.0?-1.0:1.0; } vec3 normalTransform(mat3 m,vec3 n){ float scale=max(max(max(abs(m[0].x),abs(m[0].y)),max(abs(m[0].z),abs(m[1].x))),max(max(abs(m[1].y),abs(m[1].z)),max(max(abs(m[2].x),abs(m[2].y)),abs(m[2].z)))); if(scale==0.0) return vec3(0.0); m=m/scale; vec3 c0=cross(m[1],m[2]),c1=cross(m[2],m[0]),c2=cross(m[0],m[1]); float determinant=dot(m[0],c0); if(determinant==0.0) return vec3(0.0); return safeNormal(mat3(c0,c1,c2)*safeNormal(n)*(determinant<0.0?-1.0:1.0)); } `;
   const MAX_BONES=64;
   const SKINNING_GLSL=`attribute vec3 aPosition; attribute vec4 aSkinIndex; attribute vec4 aSkinWeight; uniform mat4 uBindMatrix,uBindMatrixInverse; uniform int uUseSkin; uniform mat4 uBoneMatrices[64]; mat4 boneMat(float idx){ for(int i=0;i<64;i++){ if(float(i)==idx) return uBoneMatrices[i]; } return mat4(1.0); } mat4 skinMatrix(){ if(uUseSkin==0) return mat4(1.0); return aSkinWeight.x*boneMat(aSkinIndex.x)+aSkinWeight.y*boneMat(aSkinIndex.y)+aSkinWeight.z*boneMat(aSkinIndex.z)+aSkinWeight.w*boneMat(aSkinIndex.w); } vec4 skinPosition(mat4 skin){ vec4 p=vec4(aPosition,1.0); vec4 posed=uUseSkin==1?uBindMatrixInverse*(skin*(uBindMatrix*p)):p; return posed.w!=0.0?posed/posed.w:posed; } `;
-  const VSH=INSTANCING_GLSL+SKINNING_GLSL+NORMAL_TRANSFORM_GLSL+`attribute vec3 aNormal; attribute vec4 aTangent; attribute vec3 aColor; attribute vec2 aUv; attribute vec2 aUv2; uniform mat4 uModel,uView,uProj; uniform mat3 uNormalMat; uniform float uFrontFaceCW; varying vec3 vNormal,vWorld,vColor,vObjectPosition; varying vec4 vTangent; varying vec2 vUv,vUv2; varying float vViewZ; void main(){ mat4 skin=skinMatrix(); mat4 inst=instMatrix(); vec4 w=uModel*(inst*skinPosition(skin)); mat3 deformation=uUseSkin==1?mat3(uBindMatrixInverse)*mat3(skin)*mat3(uBindMatrix):mat3(1.0); vec3 skinnedNormal=normalTransform(mat3(inst)*deformation,aNormal); mat3 tangentTransform=mat3(uModel)*mat3(inst)*deformation; vec3 skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vObjectPosition=aPosition; vViewZ=(uView*w).z; vUv=aUv; vUv2=aUv2; vColor=aColor*instColor(); vNormal=safeNormal(uNormalMat*skinnedNormal); vTangent=vec4(safeNormal(skinnedTangent),aTangent.w*linearOrientation(tangentTransform)*(uFrontFaceCW>0.5?-1.0:1.0)); gl_Position=uProj*uView*w; }`;
+  const VSH=INSTANCING_GLSL+SKINNING_GLSL+NORMAL_TRANSFORM_GLSL+`attribute vec3 aNormal; attribute vec4 aTangent; attribute vec3 aColor; attribute vec2 aUv; attribute vec2 aUv2; uniform mat4 uModel,uView,uProj; uniform mat3 uNormalMat; uniform float uFrontFaceCW; varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2 vUv,vUv2; varying float vViewZ; void main(){ mat4 skin=skinMatrix(); mat4 inst=instMatrix(); vec4 w=uModel*(inst*skinPosition(skin)); mat3 deformation=uUseSkin==1?mat3(uBindMatrixInverse)*mat3(skin)*mat3(uBindMatrix):mat3(1.0); vec3 skinnedNormal=normalTransform(mat3(inst)*deformation,aNormal); mat3 tangentTransform=mat3(uModel)*mat3(inst)*deformation; vec3 skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vViewZ=(uView*w).z; vUv=aUv; vUv2=aUv2; vColor=aColor*instColor(); vNormal=safeNormal(uNormalMat*skinnedNormal); vTangent=vec4(safeNormal(skinnedTangent),aTangent.w*linearOrientation(tangentTransform)*(uFrontFaceCW>0.5?-1.0:1.0)); gl_Position=uProj*uView*w; }`;
   function boneTextureShader(source){ return source
     .replace("uniform int uUseSkin; uniform mat4 uBoneMatrices[64];",
              "uniform int uUseSkin,uUseBoneTexture; uniform mat4 uBoneMatrices[64]; uniform sampler2D uBoneTexture; uniform vec2 uBoneTextureSize;")
@@ -4687,12 +4692,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   const FSH_EMISSIVE=`#extension GL_OES_standard_derivatives : enable
   `+FRAGMENT_PRECISION+NORMALIZE_GLSL+`
   const int MAX_DIR=4; const int MAX_POINT=4; const int MAX_SPOT=4; const int MAX_HEMI=4; const int MAX_RECT=4; const int MAX_CLIP=4; const int MAX_SHADOW=2;
-  varying vec3 vNormal,vWorld,vColor,vObjectPosition; varying vec4 vTangent; varying vec2 vUv,vUv2; varying float vViewZ;
+  varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2 vUv,vUv2; varying float vViewZ;
   uniform mat3 uViewNormalMat;
   uniform vec3 uColor,uCamera,uAmbientColor,uEmissive,uFogColor;
   uniform float uToneExposure;
   uniform vec3 uEnvColor[6];
-  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash;
   uniform vec3 uDirColor[MAX_DIR],uDirLight[MAX_DIR],uPointColor[MAX_POINT],uPointPos[MAX_POINT],uSpotColor[MAX_SPOT],uSpotPos[MAX_SPOT],uSpotDir[MAX_SPOT],uHemiSky[MAX_HEMI],uHemiGround[MAX_HEMI],uHemiDir[MAX_HEMI],uRectColor[MAX_RECT],uRectPos[MAX_RECT],uRectForward[MAX_RECT],uRectU[MAX_RECT],uRectV[MAX_RECT];
   uniform vec2 uRectSize[MAX_RECT];
   uniform mat3 uMapMatrix,uAlphaMatrix,uEmissiveMatrix,uAoMatrix,uLightMatrix,uRoughnessMatrix,uMetalnessMatrix,uNormalMatrix,uClearcoatNormalMatrix,uClearcoatMatrix,uClearcoatRoughnessMatrix,uTransmissionMatrix,uSheenRoughnessMatrix,uIridescenceMatrix,uIridescenceThicknessMatrix,uSpecularIntensityMatrix,uThicknessMatrix,uAnisotropyMatrix,uSheenColorMatrix,uSpecularColorMatrix;
@@ -4736,14 +4740,6 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   vec3 mappedNormal(vec3 n, vec2 uv){ if(uUseNormalMap<0.5) return n; vec3 map=texture2D(uNormalMap,uv).xyz*2.0-1.0; map.xy*=uNormalScale; if(uUseTangents==1){ vec3 tr=vTangent.xyz-n*dot(n,vTangent.xyz); if(dot(tr,tr)>1e-8){ vec3 t=normalize(tr); vec3 b=normalize(cross(n,t)*vTangent.w); return normalize(mat3(t,b,n)*map); } } vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }
   vec3 mappedClearcoatNormal(vec3 n, vec2 uv){ if(uUseClearcoatNormalMap<0.5) return n; vec3 map=texture2D(uClearcoatNormalMap,uv).xyz*2.0-1.0; map.xy*=uClearcoatNormalScale; if(uUseTangents==1){ vec3 tr=vTangent.xyz-n*dot(n,vTangent.xyz); if(dot(tr,tr)>1e-8){ vec3 t=normalize(tr); vec3 b=normalize(cross(n,t)*vTangent.w); return normalize(mat3(t,b,n)*map); } } vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }
   vec3 envColor(vec3 dir,float rough){ if(uUseEnvCubeMap>0.5) return textureCube(uEnvCubeMap,dir).rgb; vec3 a=abs(dir); if(a.x>=a.y && a.x>=a.z) return dir.x>0.0?uEnvColor[0]:uEnvColor[1]; if(a.y>=a.x && a.y>=a.z) return dir.y>0.0?uEnvColor[2]:uEnvColor[3]; return dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }
-  // envmap_fragment.glsl.js for MeshBasic/Lambert/Phong: the cube texel along the reflected or
-  // refracted view ray (x mirrored for a CubeTexture, WebGLMaterials.js:248-252) combined with
-  // the outgoing light by uEnvCombine (1 multiply, 2 mix, 3 add) and specularStrength*reflectivity.
-  // alphahash_pars_fragment.glsl.js, verbatim: a hashed alpha threshold of the object-space position.
-  float hash2D(vec2 value){ return fract(1.0e4*sin(17.0*value.x+0.1*value.y)*(0.1+abs(sin(13.0*value.y+value.x)))); }
-  float hash3D(vec3 value){ return hash2D(vec2(hash2D(value.xy),value.z)); }
-  float getAlphaHashThreshold(vec3 position){ float maxDeriv=max(length(dFdx(position.xyz)),length(dFdy(position.xyz))); float pixScale=1.0/(0.05*maxDeriv); vec2 pixScales=vec2(exp2(floor(log2(pixScale))),exp2(ceil(log2(pixScale)))); vec2 alpha=vec2(hash3D(floor(pixScales.x*position.xyz)),hash3D(floor(pixScales.y*position.xyz))); float lerpFactor=fract(log2(pixScale)); float x=(1.0-lerpFactor)*alpha.x+lerpFactor*alpha.y; float a=min(lerpFactor,1.0-lerpFactor); vec3 cases=vec3(x*x/(2.0*a*(1.0-a)),(x-0.5*a)/(1.0-a),1.0-((1.0-x)*(1.0-x)/(2.0*a*(1.0-a)))); float threshold=(x<(1.0-a))?((x<a)?cases.x:cases.y):cases.z; return clamp(threshold,1.0e-6,1.0); }
-  vec3 classicEnv(vec3 c,vec3 n,vec3 v,float strength){ if(uEnvCombine<0.5) return c; vec3 i=-v; vec3 d=uEnvRefraction>0.5?refract(i,n,uRefractionRatio):reflect(i,n); vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0); float k=strength*uReflectivity; if(uEnvCombine<1.5) return mix(c,c*e,k); if(uEnvCombine<2.5) return mix(c,e,k); return c+e*k; }
   float rectNode(int i){ return i==0?-0.7745967:(i==1?0.0:0.7745967); }
   float rectWeight(int i){ return i==1?0.8888889:0.5555556; }
   // An occluded sample passes no light: three.js getShadow with shadow.intensity 1
@@ -4812,13 +4808,13 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gDirectSpecular+=irradiance*F*(V_GGX_SmithCorrelated(gAlpha,dotNL,dotNV)*D_GGX(gAlpha,dotNH))*gMultiScatter;
     gDirectDiffuse+=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-F_Schlick(gSpecF0,gF90,dotVH));
   }
-  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 nc=clamp(n*.5+.5,0.0,1.0); nc=mix(nc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(nc),uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; vec4 dc=depthColor(vViewZ); dc.a=depthAlpha; gl_FragColor=dc; return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); mc=mix(mc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(mc)),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; if(uAlphaHash>0.5&&outAlpha<getAlphaHashThreshold(vObjectPosition)) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=classicEnv(bc,n,v,1.0); bc=mix(bc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(bc)),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(clamp(clearcoatRough,0.0525,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFGFit(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); vec3 irradiance=uAmbientColor+lightMapIrradiance;
+  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 nc=clamp(n*.5+.5,0.0,1.0); nc=mix(nc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(nc),uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; vec4 dc=depthColor(vViewZ); dc.a=depthAlpha; gl_FragColor=dc; return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); mc=mix(mc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(mc)),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=mix(bc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(bc)),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(clamp(clearcoatRough,0.0525,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFGFit(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); vec3 irradiance=uAmbientColor+lightMapIrradiance;
     for(int i=0;i<MAX_HEMI;i++){ if(i>=uHemiCount) break; float h=clamp(dot(n,uHemiDir[i])*.5+.5,0.0,1.0); irradiance+=mix(uHemiGround[i],uHemiSky[i],h); }
     for(int i=0;i<MAX_DIR;i++){ if(i>=uDirCount) break; directLight(normalize(uDirLight[i]),uDirColor[i]*shadowFor(1,i,vWorld),n,v,clearcoatN); }
     for(int i=0;i<MAX_RECT;i++){ if(i>=uRectCount) break; float hx=max(uRectSize[i].x,0.0)*0.5; float hy=max(uRectSize[i].y,0.0)*0.5; float area=hx*hy; vec3 f=normalize(uRectForward[i]); for(int ix=0;ix<3;ix++){ for(int iy=0;iy<3;iy++){ float x=rectNode(ix), y=rectNode(iy); vec3 sp=uRectPos[i]+uRectU[i]*(hx*x)+uRectV[i]*(hy*y); vec3 lv=sp-vWorld; float dist2=max(dot(lv,lv),0.0001); vec3 l=lv*inversesqrt(dist2); float emit=max(dot(-l,f),0.0); directLight(l,uRectColor[i]*(area*rectWeight(ix)*rectWeight(iy)*emit/dist2),n,v,clearcoatN); } } }
     for(int i=0;i<MAX_POINT;i++){ if(i>=uPointCount) break; vec3 lv=uPointPos[i]-vWorld; float dist=length(lv); directLight(normalize(lv),uPointColor[i]*(attenuation(dist,uPointDistance[i],uPointDecay[i])*shadowFor(3,i,vWorld)),n,v,clearcoatN); }
     for(int i=0;i<MAX_SPOT;i++){ if(i>=uSpotCount) break; vec3 lv=uSpotPos[i]-vWorld; float dist=length(lv); float theta=dot(normalize(vWorld-uSpotPos[i]),normalize(uSpotDir[i])); directLight(normalize(lv),uSpotColor[i]*(attenuation(dist,uSpotDistance[i],uSpotDecay[i])*spotCone(theta,uSpotConeCos[i],uSpotPenumbraCos[i])*shadowFor(2,i,vWorld)),n,v,clearcoatN); }
-    vec3 indirectDiffuse=vec3(0.0), indirectSpecular=vec3(0.0), sheenIndirect=vec3(0.0), coatIndirect=vec3(0.0); if(!physical) indirectDiffuse=irradiance*gDiffuse*RECIPROCAL_PI; else {   vec3 radiance=uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n,pow2(rough*rough))),rough)*uEnvMapIntensity;   vec3 iblIrradiance=uUseEnvMap*PI_*envColor(n,1.0)*uEnvMapIntensity;   vec3 ssD=vec3(0.0), msD=vec3(0.0); computeMultiscattering(dfg,mix(gSpecF0,iridF0Dielectric,gIridescence),gF90,ssD,msD);   vec3 dif=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-ssD-msD);   float sheenComp=1.0-maxc(gSheenColor)*gSheenAlbedoV; if(maxc(gSheenColor)>0.0){ sheenIndirect+=irradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; dif*=sheenComp; }   indirectDiffuse+=dif;   vec3 ssM=vec3(0.0), msM=vec3(0.0); computeMultiscattering(dfg,mix(base,iridF0Metallic,gIridescence),gF90,ssM,msM);   vec3 ss=mix(ssD,ssM,metal), ms=mix(msD,msM,metal); vec3 cwi=iblIrradiance*RECIPROCAL_PI;   vec3 ispec=radiance*ss+ms*cwi; vec3 idif=gDiffuse*(vec3(1.0)-ssD-msD)*cwi;   if(maxc(gSheenColor)>0.0){ sheenIndirect+=iblIrradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; ispec*=sheenComp; idif*=sheenComp; }   indirectSpecular+=ispec; indirectDiffuse+=idif;   if(gClearcoat>0.0){ float ccRough=clamp(clearcoatRough,0.0525,1.0); float ccNV=sat(dot(clearcoatN,v)); vec2 ccDfg=DFGFit(ccNV,ccRough); coatIndirect+=uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN,pow2(ccRough*ccRough))),ccRough)*uEnvMapIntensity*(vec3(0.04)*ccDfg.x+ccDfg.y); }   indirectSpecular*=uUseEnvMap>0.5?computeSpecularOcclusion(ndv,ambientOcclusion,rough):1.0; } indirectDiffuse*=ambientOcclusion; coatIndirect*=ambientOcclusion; sheenIndirect*=ambientOcclusion; vec3 totalDiffuse=gDirectDiffuse+indirectDiffuse; vec3 totalSpecular=gDirectSpecular+indirectSpecular; float iorF0=pow((uIor-1.0)/(uIor+1.0),2.0); float dispersion=max(uDispersion,0.0); float halfSpread=max(uIor-1.0,0.0)*0.025*dispersion; vec3 dispersionIor=max(vec3(uIor-halfSpread,uIor,uIor+halfSpread),vec3(1.0)); vec3 dispersionF0=pow((dispersionIor-1.0)/(dispersionIor+1.0),vec3(2.0)); vec3 dispersionFresnel=dispersionF0+(vec3(1.0)-dispersionF0)*pow(1.0-ndv,5.0); if(transmission>0.0){ vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001))); vec3 behind=uUseEnvMap>0.5?envColor(-v,rough)*uEnvMapIntensity:irradiance*RECIPROCAL_PI; vec3 transmitted=behind*transmissionAtt*(vec3(1.0)-dispersionFresnel); totalDiffuse=mix(totalDiffuse,transmitted,transmission); } vec3 c=totalDiffuse+totalSpecular+uEmissive*emissiveTex*uEmissiveIntensity+gSheenDirect+sheenIndirect; if(gClearcoat>0.0){ vec3 Fcc=F_Schlick(vec3(0.04),1.0,sat(dot(clearcoatN,v))); c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=classicEnv(c,n,v,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0); c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),outAlpha); }`;
+    vec3 indirectDiffuse=vec3(0.0), indirectSpecular=vec3(0.0), sheenIndirect=vec3(0.0), coatIndirect=vec3(0.0); if(!physical) indirectDiffuse=irradiance*gDiffuse*RECIPROCAL_PI; else {   vec3 radiance=uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n,pow2(rough*rough))),rough)*uEnvMapIntensity;   vec3 iblIrradiance=uUseEnvMap*PI_*envColor(n,1.0)*uEnvMapIntensity;   vec3 ssD=vec3(0.0), msD=vec3(0.0); computeMultiscattering(dfg,mix(gSpecF0,iridF0Dielectric,gIridescence),gF90,ssD,msD);   vec3 dif=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-ssD-msD);   float sheenComp=1.0-maxc(gSheenColor)*gSheenAlbedoV; if(maxc(gSheenColor)>0.0){ sheenIndirect+=irradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; dif*=sheenComp; }   indirectDiffuse+=dif;   vec3 ssM=vec3(0.0), msM=vec3(0.0); computeMultiscattering(dfg,mix(base,iridF0Metallic,gIridescence),gF90,ssM,msM);   vec3 ss=mix(ssD,ssM,metal), ms=mix(msD,msM,metal); vec3 cwi=iblIrradiance*RECIPROCAL_PI;   vec3 ispec=radiance*ss+ms*cwi; vec3 idif=gDiffuse*(vec3(1.0)-ssD-msD)*cwi;   if(maxc(gSheenColor)>0.0){ sheenIndirect+=iblIrradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; ispec*=sheenComp; idif*=sheenComp; }   indirectSpecular+=ispec; indirectDiffuse+=idif;   if(gClearcoat>0.0){ float ccRough=clamp(clearcoatRough,0.0525,1.0); float ccNV=sat(dot(clearcoatN,v)); vec2 ccDfg=DFGFit(ccNV,ccRough); coatIndirect+=uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN,pow2(ccRough*ccRough))),ccRough)*uEnvMapIntensity*(vec3(0.04)*ccDfg.x+ccDfg.y); }   indirectSpecular*=uUseEnvMap>0.5?computeSpecularOcclusion(ndv,ambientOcclusion,rough):1.0; } indirectDiffuse*=ambientOcclusion; coatIndirect*=ambientOcclusion; sheenIndirect*=ambientOcclusion; vec3 totalDiffuse=gDirectDiffuse+indirectDiffuse; vec3 totalSpecular=gDirectSpecular+indirectSpecular; float iorF0=pow((uIor-1.0)/(uIor+1.0),2.0); float dispersion=max(uDispersion,0.0); float halfSpread=max(uIor-1.0,0.0)*0.025*dispersion; vec3 dispersionIor=max(vec3(uIor-halfSpread,uIor,uIor+halfSpread),vec3(1.0)); vec3 dispersionF0=pow((dispersionIor-1.0)/(dispersionIor+1.0),vec3(2.0)); vec3 dispersionFresnel=dispersionF0+(vec3(1.0)-dispersionF0)*pow(1.0-ndv,5.0); if(transmission>0.0){ vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001))); vec3 behind=uUseEnvMap>0.5?envColor(-v,rough)*uEnvMapIntensity:irradiance*RECIPROCAL_PI; vec3 transmitted=behind*transmissionAtt*(vec3(1.0)-dispersionFresnel); totalDiffuse=mix(totalDiffuse,transmitted,transmission); } vec3 c=totalDiffuse+totalSpecular+uEmissive*emissiveTex*uEmissiveIntensity+gSheenDirect+sheenIndirect; if(gClearcoat>0.0){ vec3 Fcc=F_Schlick(vec3(0.04),1.0,sat(dot(clearcoatN,v))); c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),outAlpha); }`;
   const FSH_EMISSIVE_VOLUME=FSH_EMISSIVE
     .replace("float transmission=clamp(uTransmission*transmissionMap,0.0,1.0);",
              "float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); float thickness=max(uThickness*thicknessMap,0.0);")
@@ -4993,10 +4989,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   const meshFragmentShaderRuntime=cubeTexturesEnabled?meshFragmentShaderCubeLod:meshFragmentShaderCubeLod.replace(/\\n  uniform samplerCube uEnvCubeMap;/,"").replace("vec3 envColor(vec3 dir,float rough){ if(uUseEnvCubeMap>0.5) return textureCube(uEnvCubeMap,dir).rgb; ","vec3 envColor(vec3 dir,float rough){ ");
   // Colour programs end in three.js's opaque_fragment step: the material's main runs unchanged,
   // discards included, and an opaque draw then writes alpha 1 (opaque_fragment.glsl.js:2-4).
-  // A premultipliedAlpha material then scales its colour by alpha
-  // (premultiplied_alpha_fragment.glsl.js), except sprites, normals and depth, whose three.js
-  // shaders have no such step; the exporter clears the flag for those.
-  function opaqueOutput(source){ return source.replace("void main(){","uniform float uOpaque,uPremultipliedAlpha; void shadeFragment(){")+" void main(){ shadeFragment(); if(uOpaque>0.5) gl_FragColor.a=1.0; if(uPremultipliedAlpha>0.5) gl_FragColor.rgb*=gl_FragColor.a; }"; }
+  function opaqueOutput(source){ return source.replace("void main(){","uniform float uOpaque; void shadeFragment(){")+" void main(){ shadeFragment(); if(uOpaque>0.5) gl_FragColor.a=1.0; }"; }
   const meshColorShader=opaqueOutput(meshFragmentShaderRuntime), lineColorShader=opaqueOutput(CFSH), pointColorShader=opaqueOutput(PFSH), spriteColorShader=opaqueOutput(SFSH);
   // The mesh shader was built for this context's texture-LOD support; a restored context must match.
   const builtWithTextureLod=!!(cubeTexturesEnabled&&textureLodExt);
@@ -5015,7 +5008,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     checkProgramInterfaces();
   }
   function checkProgramInterfaces(){
-    requireUniforms({meshProgram,meshSkinProgram,meshBoneProgram,colorProgram,colorSkinProgram,colorBoneProgram,pointProgram,spriteProgram},["uModel","uView","uProj","uColor","uOpacity","uOpaque","uPremultipliedAlpha"]);
+    requireUniforms({meshProgram,meshSkinProgram,meshBoneProgram,colorProgram,colorSkinProgram,colorBoneProgram,pointProgram,spriteProgram},["uModel","uView","uProj","uColor","uOpacity","uOpaque"]);
     requireUniforms({depthProgram,depthSkinProgram,depthBoneProgram,pointDepthProgram,pointDepthSkinProgram,pointDepthBoneProgram},["uModel","uViewProj"]);
     requireUniforms({pointDepthProgram,pointDepthSkinProgram,pointDepthBoneProgram},["uPointShadowPos","uPointShadowFar"]);
   }
@@ -5336,7 +5329,6 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     o.posBuf=buf(o.positions,gl.ARRAY_BUFFER,Float32Array,usage); o.nrmBuf=buf(o.normals,gl.ARRAY_BUFFER,Float32Array,usage); o.tanBuf=buf(o.tangents,gl.ARRAY_BUFFER,Float32Array,usage); o.uvBuf=buf(o.uvs); o.uv2Buf=buf(o.uv2s||o.uvs); o.colorBuf=buf(o.colors); o.lineDistanceBuf=buf(o.lineDistances||new Array(vertexCount).fill(0)); o.skinIndexBuf=buf(o.skin?o.skin.indices:defaultSkinIndex); o.skinWeightBuf=buf(o.skin?o.skin.weights:defaultSkinWeight);
     o.tex=makeTexture(o.texture); o.alphaTex=makeTexture(o.alphaTexture); o.emissiveTex=makeTexture(o.emissiveTexture); o.aoTex=makeTexture(o.aoTexture); o.lightTex=makeTexture(o.lightTexture); o.roughnessTex=makeTexture(o.roughnessTexture); o.metalnessTex=makeTexture(o.metalnessTexture); o.normalTex=makeTexture(o.normalTexture); o.clearcoatNormalTex=clearcoatNormalTexturesEnabled?makeTexture(o.clearcoatNormalTexture):null; o.matcapTex=makeTexture(o.matcapTexture); o.gradientTex=makeTexture(o.gradientTexture); o.physicalScalarTex=physicalTexturesEnabled?makeTexture(packedTexture([o.clearcoatTexture,o.clearcoatRoughnessTexture,o.transmissionTexture,o.sheenRoughnessTexture],[0,1,0,3])):null; o.physicalScalar2Tex=physicalTexturesEnabled?makeTexture(packedTexture([o.iridescenceTexture,o.iridescenceThicknessTexture,o.specularIntensityTexture,o.thicknessTexture||o.anisotropyTexture],[0,1,3,o.thicknessTexture?1:2])):null; o.sheenColorTex=physicalTexturesEnabled?makeTexture(o.sheenColorTexture):null; o.specularColorTex=physicalTexturesEnabled?makeTexture(o.specularColorTexture):null; o.boneTex=o.textureSkin?makeBoneTexture(o):null; o.envCubeTex=cubeTexturesEnabled?makeCubeTexture(o.envTexture):null;
     if(o.indexType===gl.UNSIGNED_INT && !gl.getExtension("OES_element_index_uint")) throw new Error("OES_element_index_uint is required for this exported geometry");
-    if(o.blend&&(o.blend.equation===0x8007||o.blend.equation===0x8008)&&!gl.getExtension("EXT_blend_minmax")) throw new Error("EXT_blend_minmax is required for the min and max blend equations");
     o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT ? Uint32Array : Uint16Array);
     const instMats=(o.instanceMatrices&&o.instanceMatrices.length)?o.instanceMatrices:null, instColData=instMats?new Array(instMats.length*3).fill(1):null;
     if(instMats&&o.instanceColors) for(let i=0;i<instMats.length&&i<o.instanceColors.length;i++){ const c=o.instanceColors[i]; instColData[3*i]=c[0]; instColData[3*i+1]=c[1]; instColData[3*i+2]=c[2]; }
@@ -5616,21 +5608,6 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function bindTextureUnit(unit,target,tex){ const key=2*unit+(target===gl.TEXTURE_CUBE_MAP?1:0); if(boundTextures[key]===tex) return; selectTextureUnit(unit); gl.bindTexture(target,tex); boundTextures[key]=tex; }
   function setCapability(cap,key,on){ if(glCache[key]!==on){ if(on) gl.enable(cap); else gl.disable(cap); glCache[key]=on; } }
   function setBlending(on){ setCapability(gl.BLEND,"blend",on); }
-  // A material's blend function (WebGLState.setBlending): o.blend is null for NormalBlending,
-  // {off:true} for NoBlending, else the colour equation and factors the exporter resolved. The
-  // alpha channel keeps ZERO/ONE so the destination alpha stays one, as on the CPU targets;
-  // NoBlending is therefore drawn as the replace function (ONE, ZERO) rather than with BLEND
-  // disabled, which would store the fragment alpha in the page-composited canvas.
-  function applyBlendFunction(o){
-    const b=o.blend;
-    setBlending(true);
-    const key=o.blendKey||(o.blendKey=b?(b.off?"off":[b.equation,b.src,b.dst].concat(b.color).join(",")):"normal");
-    if(glCache.blendKey===key) return;
-    if(b&&b.off){ gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.ONE,gl.ZERO,gl.ZERO,gl.ONE); }
-    else if(b){ gl.blendEquationSeparate(b.equation,gl.FUNC_ADD); gl.blendFuncSeparate(b.src,b.dst,gl.ZERO,gl.ONE); gl.blendColor(b.color[0],b.color[1],b.color[2],b.color[3]); }
-    else { gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA); }
-    glCache.blendKey=key;
-  }
   function setDepthTest(on){ setCapability(gl.DEPTH_TEST,"depthTest",on); }
   function setDepthMask(on){ if(glCache.depthMask!==on){ gl.depthMask(on); glCache.depthMask=on; } }
   function setLineWidth(w){ if(glCache.lineWidth!==w){ gl.lineWidth(w); glCache.lineWidth=w; } }
@@ -5667,7 +5644,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
     gl.viewport(0,0,canvas.width,canvas.height); gl.scissor(0,0,canvas.width,canvas.height);
-    glCache.program=null; glCache.blend=false; glCache.blendKey=""; glCache.cull=false; glCache.cullFace=gl.BACK; glCache.frontFace=gl.CCW; glCache.depthTest=true; glCache.depthMask=true; glCache.lineWidth=1;
+    glCache.program=null; glCache.blend=false; glCache.cull=false; glCache.cullFace=gl.BACK; glCache.frontFace=gl.CCW; glCache.depthTest=true; glCache.depthMask=true; glCache.lineWidth=1;
     boundTextures.length=0; activeTextureUnit=-1; genericAttribs.length=0;
   }
   function webLineWidth(w){ const lo=Math.max(lineWidthRange[0]||1,0.000001), hi=Math.max(lineWidthRange[1]||lo,lo), x=Number.isFinite(w)?w:1; return Math.min(Math.max(x,lo),hi); }
@@ -5739,7 +5716,6 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     // An opaque material writes alpha 1, as three.js opaque_fragment does under OPAQUE
     // (WebGLPrograms.js:264); MeshDepthMaterial's shader has no such step (depth.glsl.js:95-113).
     uniform1f(p,"uOpaque",transparent||o.materialType==="depth"?0:1,REQUIRED);
-    uniform1f(p,"uPremultipliedAlpha",o.premultiplyColor?1:0,REQUIRED);
     if(o.mode==="triangles"){
       uniform1i(p,"uUseTangents",o.hasTangents?1:0);
       uniform1f(p,"uFlatShading",o.flatShading?1:0);
@@ -5805,7 +5781,6 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
       uniform1f(p,"uAoIntensity",o.aoIntensity==null?1:o.aoIntensity);
       uniform1f(p,"uLightMapIntensity",o.lightMapIntensity==null?1:o.lightMapIntensity);
       uniform1f(p,"uEnvMapIntensity",o.envMapIntensity==null?1:o.envMapIntensity);
-      uniform1f(p,"uEnvCombine",o.envCombine||0); uniform1f(p,"uReflectivity",o.reflectivity==null?1:o.reflectivity); uniform1f(p,"uRefractionRatio",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,"uEnvRefraction",o.envRefraction?1:0); uniform1f(p,"uAlphaHash",o.alphaHash?1:0);
       uniform1f(p,"uAlphaTest",o.alphaTest||0);
       uniform1f(p,"uNormalScale",o.normalScale==null?1:o.normalScale);
       uniform1f(p,"uClearcoatNormalScale",o.clearcoatNormalScale==null?1:o.clearcoatNormalScale);
@@ -5943,19 +5918,18 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     setLineWidth(lineMode?webLineWidth(o.linewidth):1);
     setDepthTest(o.depthTest!==false);
     setDepthMask(o.depthWrite!==false);
-    if(transparent) applyBlendFunction(o); else setBlending(false);
+    setBlending(transparent);
     const p=drawProgram(o), info=linkedProgramInfo(p);
     useProgram(p);
     initAttribs();
     attrib(p,"aPosition",o.posBuf);
     // As in three.js, which binds only the attributes a program's features read
     // (WebGLPrograms.getParameters: vertexColors, vertexUvs, vertexTangents), an object without
-    // vertex colours reads the constant white, an object without textures no UV sets, a depth
-    // material or a basic material without an environment map no normals, and only skinned
-    // objects their skin attributes.
+    // vertex colours reads the constant white, an object without textures no UV sets, an unlit
+    // basic or depth material no normals, and only skinned objects their skin attributes.
     if(o.hasVertexColors) attrib(p,"aColor",o.colorBuf); else genericAttrib3(attributeLocation(p,"aColor"),1,1,1);
     if(lineMode) attrib(p,"aLineDistance",o.lineDistanceBuf,1);
-    if(o.mode==="triangles"){ if((o.materialType!=="basic"||o.envCombine)&&o.materialType!=="depth") attrib(p,"aNormal",o.nrmBuf); if(o.hasTangents) attrib(p,"aTangent",o.tanBuf,4); if(o.textureList.length){ attrib(p,"aUv",o.uvBuf,2); attrib(p,"aUv2",o.uv2Buf,2); } }
+    if(o.mode==="triangles"){ if(o.materialType!=="basic"&&o.materialType!=="depth") attrib(p,"aNormal",o.nrmBuf); if(o.hasTangents) attrib(p,"aTangent",o.tanBuf,4); if(o.textureList.length){ attrib(p,"aUv",o.uvBuf,2); attrib(p,"aUv2",o.uv2Buf,2); } }
     if(o.mode!=="points"&&o.mode!=="sprite"){ if(o.shaderSkin||o.textureSkin){ attrib(p,"aSkinIndex",o.skinIndexBuf,4); attrib(p,"aSkinWeight",o.skinWeightBuf,4); } bindSkinState(p,o); }
     if(o.mode==="sprite"){ attrib(p,"aUv",o.uvBuf,2); }
     const gpuInstanced=instanceAttribs(p,o);
@@ -6194,6 +6168,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     )
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
+    material_features &&
+        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6210,6 +6186,87 @@ const _WEB_RENDER_ORDER_REWRITES = (
     "  function reversePainterSortStable(a,b){ if(" =>
         "  function reversePainterSortStable(a,b){ const order=renderOrderCompare(a,b); if(order!==0) return order; if(",
 )
+
+# Viewer code for the round-3 material features (MaterialBlending and
+# premultiplied_alpha, classic environment maps, alpha_hash), spliced in only
+# when an exported drawable uses one (`_web_cases_have_material_features`), so
+# every other export keeps the 2.1 page byte for byte.
+const _WEB_MATERIAL_FEATURE_REWRITES = (
+    "uFrontFaceCW; varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
+        "uFrontFaceCW; varying vec3 vNormal,vWorld,vColor,vObjectPosition; varying vec4 vTangent; varying vec2",
+    "skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vViewZ=(uView*w).z; vUv=aUv" =>
+        "skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vObjectPosition=aPosition; vViewZ=(uView*w).z; vUv=aUv",
+    "  varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
+        "  varying vec3 vNormal,vWorld,vColor,vObjectPosition; varying vec4 vTangent; varying vec2",
+    "uEnvColor[6];\n  uniform vec3" =>
+        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash;\n  uniform vec3",
+    "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  float rectNode(int" =>
+        "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  // envmap_fragment.glsl.js for MeshBasic/Lambert/Phong: the cube texel along the reflected or\n  // refracted view ray (x mirrored for a CubeTexture, WebGLMaterials.js:248-252) combined with\n  // the outgoing light by uEnvCombine (1 multiply, 2 mix, 3 add) and specularStrength*reflectivity.\n  // alphahash_pars_fragment.glsl.js, verbatim: a hashed alpha threshold of the object-space position.\n  float hash2D(vec2 value){ return fract(1.0e4*sin(17.0*value.x+0.1*value.y)*(0.1+abs(sin(13.0*value.y+value.x)))); }\n  float hash3D(vec3 value){ return hash2D(vec2(hash2D(value.xy),value.z)); }\n  float getAlphaHashThreshold(vec3 position){ float maxDeriv=max(length(dFdx(position.xyz)),length(dFdy(position.xyz))); float pixScale=1.0/(0.05*maxDeriv); vec2 pixScales=vec2(exp2(floor(log2(pixScale))),exp2(ceil(log2(pixScale)))); vec2 alpha=vec2(hash3D(floor(pixScales.x*position.xyz)),hash3D(floor(pixScales.y*position.xyz))); float lerpFactor=fract(log2(pixScale)); float x=(1.0-lerpFactor)*alpha.x+lerpFactor*alpha.y; float a=min(lerpFactor,1.0-lerpFactor); vec3 cases=vec3(x*x/(2.0*a*(1.0-a)),(x-0.5*a)/(1.0-a),1.0-((1.0-x)*(1.0-x)/(2.0*a*(1.0-a)))); float threshold=(x<(1.0-a))?((x<a)?cases.x:cases.y):cases.z; return clamp(threshold,1.0e-6,1.0); }\n  vec3 classicEnv(vec3 c,vec3 n,vec3 v,float strength){ if(uEnvCombine<0.5) return c; vec3 i=-v; vec3 d=uEnvRefraction>0.5?refract(i,n,uRefractionRatio):reflect(i,n); vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0); float k=strength*uReflectivity; if(uEnvCombine<1.5) return mix(c,c*e,k); if(uEnvCombine<2.5) return mix(c,e,k); return c+e*k; }\n  float rectNode(int",
+    "if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb" =>
+        "if(outAlpha<uAlphaTest) discard; if(uAlphaHash>0.5&&outAlpha<getAlphaHashThreshold(vObjectPosition)) discard; vec3 base=uColor*vColor*tex.rgb",
+    "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=mix(bc,uFogColor,fogFactor(viewDistance))" =>
+        "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=classicEnv(bc,n,v,1.0); bc=mix(bc,uFogColor,fogFactor(viewDistance))",
+    "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))" =>
+        "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=classicEnv(c,n,v,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0); c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))",
+    "(opaque_fragment.glsl.js:2-4).\n  function opaqueOutput(source)" =>
+        "(opaque_fragment.glsl.js:2-4).\n  // A premultipliedAlpha material then scales its colour by alpha\n  // (premultiplied_alpha_fragment.glsl.js), except sprites, normals and depth, whose three.js\n  // shaders have no such step; the exporter clears the flag for those.\n  function opaqueOutput(source)",
+    "float uOpaque; void shadeFragment()" =>
+        "float uOpaque,uPremultipliedAlpha; void shadeFragment()",
+    "gl_FragColor.a=1.0; }\"; }\n  const" =>
+        "gl_FragColor.a=1.0; if(uPremultipliedAlpha>0.5) gl_FragColor.rgb*=gl_FragColor.a; }\"; }\n  const",
+    ",[\"uModel\",\"uView\",\"uProj\",\"uColor\",\"uOpacity\",\"uOpaque\"]);\n    requireUniforms(" =>
+        ",[\"uModel\",\"uView\",\"uProj\",\"uColor\",\"uOpacity\",\"uOpaque\",\"uPremultipliedAlpha\"]);\n    requireUniforms(",
+    "geometry\");\n    o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT" =>
+        "geometry\");\n    if(o.blend&&(o.blend.equation===0x8007||o.blend.equation===0x8008)&&!gl.getExtension(\"EXT_blend_minmax\")) throw new Error(\"EXT_blend_minmax is required for the min and max blend equations\");\n    o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT",
+    "setCapability(gl.BLEND,\"blend\",on); }\n  function setDepthTest(on)" =>
+        "setCapability(gl.BLEND,\"blend\",on); }\n  // A material's blend function (WebGLState.setBlending): o.blend is null for NormalBlending,\n  // {off:true} for NoBlending, else the colour equation and factors the exporter resolved. The\n  // alpha channel keeps ZERO/ONE so the destination alpha stays one, as on the CPU targets;\n  // NoBlending is therefore drawn as the replace function (ONE, ZERO) rather than with BLEND\n  // disabled, which would store the fragment alpha in the page-composited canvas.\n  function applyBlendFunction(o){\n    const b=o.blend;\n    setBlending(true);\n    const key=o.blendKey||(o.blendKey=b?(b.off?\"off\":[b.equation,b.src,b.dst].concat(b.color).join(\",\")):\"normal\");\n    if(glCache.blendKey===key) return;\n    if(b&&b.off){ gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.ONE,gl.ZERO,gl.ZERO,gl.ONE); }\n    else if(b){ gl.blendEquationSeparate(b.equation,gl.FUNC_ADD); gl.blendFuncSeparate(b.src,b.dst,gl.ZERO,gl.ONE); gl.blendColor(b.color[0],b.color[1],b.color[2],b.color[3]); }\n    else { gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA); }\n    glCache.blendKey=key;\n  }\n  function setDepthTest(on)",
+    "glCache.blend=false; glCache.cull=false" =>
+        "glCache.blend=false; glCache.blendKey=\"\"; glCache.cull=false",
+    "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
+        "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
+    "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+    "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
+        "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
+    "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>
+        "no UV sets, a depth\n    // material or a basic material without an environment map no normals, and only skinned\n    // objects their",
+    "if(o.mode===\"triangles\"){ if(o.materialType!==\"basic\"&&o.materialType!==\"depth\")" =>
+        "if(o.mode===\"triangles\"){ if((o.materialType!==\"basic\"||o.envCombine)&&o.materialType!==\"depth\")",
+)
+
+# Whether a material needs `_WEB_MATERIAL_FEATURE_REWRITES`: exactly the
+# materials for which `_web_write_drawable_json` writes a blend, premultiply,
+# classic environment-map or alpha-hash field.
+_web_material_uses_features(mat) =
+    mat isa AbstractMaterial &&
+    (!_web_blending_is_default(material_blending(mat)) ||
+     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat))
+
+# Whether any node of an export case's scene, visible or not (including LOD
+# levels), carries a material that uses one of those features. Derived
+# drawables (wireframes, sprite proxies) keep their source material's blending,
+# so the source material decides. The walk creates no objects, so object ids,
+# and with them the exported data, stay as they were.
+function _web_cases_have_material_features(cases::AbstractVector{WebGLExportCase})
+    for case in cases
+        _web_node_has_material_features(case.scene) && return true
+    end
+    return false
+end
+
+function _web_node_has_material_features(node::AbstractObject3D)
+    hasproperty(node, :material) &&
+        _web_material_uses_features(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_has_material_features(level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_has_material_features(child) && return true
+    end
+    return false
+end
 
 # Whether any node of an exported scene has a non-zero (or NaN) render order.
 function _web_cases_have_render_order(cases::AbstractVector{WebGLExportCase})
@@ -6285,7 +6342,8 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
     mktemp(dirname(destination)) do temporary, io
         _web_write_webgl_html(io, data_marker, title; light_caps, chrome,
                               extra_rewrites=(data_rewrite,),
-                              render_order=_web_cases_have_render_order(cases))
+                              render_order=_web_cases_have_render_order(cases),
+                              material_features=_web_cases_have_material_features(cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)

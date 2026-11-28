@@ -205,8 +205,10 @@ end
 
     json(layers) = Diff3D._web_case_json(
         WebGLExportCase("b", "B", "", first(_blend_scene(layers)); camera=camera))
-    # Default NormalBlending keeps the viewer's built-in blend function.
-    @test occursin("\"premultiplyColor\":false,\"blend\":null", json([(blending=:normal,)]))
+    # Default NormalBlending writes no blend fields, so the data and the viewer
+    # stay those of an export without blend settings.
+    @test !occursin("premultiplyColor", json([(blending=:normal,)]))
+    @test !occursin("\"blend\"", json([(blending=:normal,)]))
     # WebGLState.setBlending:660 AdditiveBlending → blendFunc(SRC_ALPHA, ONE).
     @test occursin("\"blend\":{\"equation\":32774,\"src\":770,\"dst\":1,",
                    json([(blending=:additive,)]))
@@ -215,8 +217,9 @@ end
     @test occursin("\"premultiplyColor\":true,\"blend\":{\"equation\":32774,\"src\":774,\"dst\":771,",
                    json([(blending=:multiply, premultiplied_alpha=true)]))
     # sprite.glsl.js has no premultiplied_alpha_fragment.
-    @test occursin("\"premultiplyColor\":false",
-                   json([(kind=:sprite, blending=:multiply, premultiplied_alpha=true)]))
+    sprite_json = json([(kind=:sprite, blending=:multiply, premultiplied_alpha=true)])
+    @test !occursin("premultiplyColor", sprite_json)
+    @test occursin("\"blend\":{\"equation\":32774,\"src\":774,\"dst\":771,", sprite_json)
     @test occursin("\"blend\":{\"off\":true}", json([(blending=:none,)]))
     @test occursin("\"blend\":{\"equation\":32776,\"src\":32769,\"dst\":0,\"color\":[0.25,0.5,1,0.75]}",
                    json([(blending=:custom, blend_equation=:max, blend_src=:constant_color,
