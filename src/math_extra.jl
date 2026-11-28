@@ -503,3 +503,208 @@ function vec4_axis_angle_from_rotation_matrix(m::Mat4)
     return Vec4((m32 - m23) / s, (m13 - m31) / s, (m21 - m12) / s,
                 _js_acos((m11 + m22 + m33 - 1) / 2))
 end
+
+# ========================== Box2 ==========================
+# three.js src/math/Box2.js, with the box3_* names of math.jl.
+
+"""
+    Box2(min::Vec2, max::Vec2)
+    Box2()
+
+Axis-aligned 2D box (three.js `Box2`). `Box2()` is the empty box with `+Inf`
+minimum and `-Inf` maximum (three.js `makeEmpty`). Mixed element types promote.
+"""
+struct Box2{T<:Real}
+    min::Vec2{T}
+    max::Vec2{T}
+end
+Box2() = Box2(Vec2(Inf, Inf), Vec2(-Inf, -Inf))
+function Box2(min::Vec2, max::Vec2)
+    T = promote_type(typeof(min.x), typeof(max.x))
+    return Box2{T}(convert(Vec2{T}, min), convert(Vec2{T}, max))
+end
+
+"""
+    box2_is_empty(box)
+
+`true` when some `max` component is below the matching `min` component
+(three.js `Box2.isEmpty`). `Box2()` is empty.
+"""
+box2_is_empty(box::Box2) = box.max.x < box.min.x || box.max.y < box.min.y
+
+"""
+    box2_expand_by_point(box, p)
+    box2_expand_by_vector(box, v)
+    box2_expand_by_scalar(box, s)
+
+`box` grown to contain `p`, or grown by `v` per axis or by `s` on every side
+(three.js `Box2.expandByPoint`, `expandByVector`, `expandByScalar`). Negative
+amounts shrink it.
+"""
+box2_expand_by_point(box::Box2, p::Vec2) =
+    Box2(Vec2(min(box.min.x, p.x), min(box.min.y, p.y)),
+         Vec2(max(box.max.x, p.x), max(box.max.y, p.y)))
+@doc (@doc box2_expand_by_point)
+box2_expand_by_vector(box::Box2, v::Vec2) = Box2(box.min - v, box.max + v)
+@doc (@doc box2_expand_by_point)
+box2_expand_by_scalar(box::Box2, s::Real) =
+    Box2(Vec2(box.min.x + (-s), box.min.y + (-s)), Vec2(box.max.x + s, box.max.y + s))
+
+"""
+    box2_from_points(points) -> Box2
+
+Smallest box containing every `Vec2` of `points` (three.js
+`Box2.setFromPoints`); an empty collection gives `Box2()`.
+"""
+function box2_from_points(points)
+    box = Box2()
+    for point in points
+        box = box2_expand_by_point(box, point)
+    end
+    return box
+end
+
+"""
+    box2_from_center_and_size(center, size) -> Box2
+
+Box centred on `center` with edge lengths `size` (three.js
+`Box2.setFromCenterAndSize`).
+"""
+function box2_from_center_and_size(center::Vec2, size::Vec2)
+    half = size * 0.5
+    return Box2(center - half, center + half)
+end
+
+"""
+    box2_center(box)
+    box2_size(box)
+
+Center and extent `max - min` of `box`; the origin and the zero vector for an
+empty box (three.js `Box2.getCenter`, `Box2.getSize`). As for
+[`box3_center`](@ref), a finite box whose `min + max` overflows still has a
+finite center.
+"""
+function box2_center(box::Box2)
+    if box2_is_empty(box)
+        z = zero(box.min.x) / 2
+        return Vec2(z, z)
+    end
+    return Vec2(_box3_midpoint(box.min.x, box.max.x), _box3_midpoint(box.min.y, box.max.y))
+end
+@doc (@doc box2_center)
+function box2_size(box::Box2)
+    if box2_is_empty(box)
+        z = zero(box.min.x)
+        return Vec2(z, z)
+    end
+    return box.max - box.min
+end
+
+"""
+    box2_contains_point(box, p)
+    box2_contains_box(a, b)
+    box2_intersects_box(a, b)
+
+Whether `p` lies inside or on `box`, whether `b` lies inside `a`, and whether
+`a` and `b` overlap or touch (three.js `Box2.containsPoint`, `containsBox`,
+`intersectsBox`; a NaN coordinate makes each test false).
+"""
+box2_contains_point(box::Box2, p::Vec2) =
+    p.x >= box.min.x && p.x <= box.max.x && p.y >= box.min.y && p.y <= box.max.y
+@doc (@doc box2_contains_point)
+box2_contains_box(a::Box2, b::Box2) =
+    a.min.x <= b.min.x && b.max.x <= a.max.x && a.min.y <= b.min.y && b.max.y <= a.max.y
+@doc (@doc box2_contains_point)
+box2_intersects_box(a::Box2, b::Box2) =
+    b.max.x >= a.min.x && b.min.x <= a.max.x && b.max.y >= a.min.y && b.min.y <= a.max.y
+
+"""
+    box2_get_parameter(box, p) -> Vec2
+
+`(p - min) ./ (max - min)` (three.js `Box2.getParameter`); an axis of zero
+size divides by zero, as in three.js.
+"""
+box2_get_parameter(box::Box2, p::Vec2) =
+    Vec2((p.x - box.min.x) / (box.max.x - box.min.x),
+         (p.y - box.min.y) / (box.max.y - box.min.y))
+
+"""
+    box2_clamp_point(box, p)
+    box2_distance_to_point(box, p)
+
+Closest point of `box` to `p`, and the distance from `p` to `box`, zero inside
+(three.js `Box2.clampPoint`, `Box2.distanceToPoint`).
+"""
+box2_clamp_point(box::Box2, p::Vec2) = vec2_clamp(p, box.min, box.max)
+@doc (@doc box2_clamp_point)
+box2_distance_to_point(box::Box2, p::Vec2) = distance(box2_clamp_point(box, p), p)
+
+"""
+    box2_intersect(a, b)
+    box2_union(a, b)
+
+Overlap of `a` and `b`, and the smallest box containing both (three.js
+`Box2.intersect`, `Box2.union`). Disjoint boxes intersect in `Box2()`, as
+three.js calls `makeEmpty`; integer boxes, which cannot hold infinities,
+return the empty overlap itself.
+"""
+function box2_intersect(a::Box2, b::Box2)
+    result = Box2(Vec2(max(a.min.x, b.min.x), max(a.min.y, b.min.y)),
+                  Vec2(min(a.max.x, b.max.x), min(a.max.y, b.max.y)))
+    box2_is_empty(result) || return result
+    result.min.x isa Integer && return result
+    inf = oftype(result.min.x, Inf)
+    return Box2(Vec2(inf, inf), Vec2(-inf, -inf))
+end
+@doc (@doc box2_intersect)
+box2_union(a::Box2, b::Box2) =
+    Box2(Vec2(min(a.min.x, b.min.x), min(a.min.y, b.min.y)),
+         Vec2(max(a.max.x, b.max.x), max(a.max.y, b.max.y)))
+
+"""
+    box2_translate(box, offset)
+
+`box` moved by `offset` (three.js `Box2.translate`).
+"""
+box2_translate(box::Box2, offset::Vec2) = Box2(box.min + offset, box.max + offset)
+
+"""
+    box2_equals(a, b)
+
+Whether the corners compare equal with `==`, so `0.0` equals `-0.0` (three.js
+`Box2.equals`).
+"""
+box2_equals(a::Box2, b::Box2) = vec2_equals(a.min, b.min) && vec2_equals(a.max, b.max)
+
+# ========================== Matrix2 ==========================
+# three.js src/math/Matrix2.js.
+
+"""
+    Mat2(e::NTuple{4})
+    Mat2()
+
+2×2 matrix with column-major elements `(n11, n21, n12, n22)`, as three.js
+`Matrix2.elements` (three.js `set(n11, n12, n21, n22)` takes the same entries
+row by row). `Mat2()` is the identity (three.js `identity`).
+"""
+struct Mat2{T<:Real}
+    e::NTuple{4,T}
+end
+Mat2{T}() where {T<:Real} = Mat2{T}((one(T), zero(T), zero(T), one(T)))
+Mat2() = Mat2{Float64}()
+@inline Base.convert(::Type{Mat2{T}}, matrix::Mat2{T}) where {T<:Real} = matrix
+@inline Base.convert(::Type{Mat2{T}}, matrix::Mat2) where {T<:Real} =
+    Mat2{T}(ntuple(i -> convert(T, matrix.e[i]), Val(4)))
+
+"""
+    mat2_from_array(values, offset=0) -> Mat2
+
+Matrix whose column-major elements are `values[begin + offset]` to
+`values[begin + offset + 3]` (three.js `Matrix2.fromArray(array, offset)`).
+"""
+function mat2_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    offset >= 0 || throw(ArgumentError("mat2_from_array offset must be non-negative"))
+    base = firstindex(values) + offset
+    a, b, c, d = promote(values[base], values[base + 1], values[base + 2], values[base + 3])
+    return Mat2((a, b, c, d))
+end
