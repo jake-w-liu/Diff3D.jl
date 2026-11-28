@@ -714,3 +714,820 @@ function _fbx_parse_tree(bytes::Vector{UInt8})
     version < 7000 && _fbx_error("FBX version not supported, FileVersion: $(_fmt_number(version))")
     return _fbx_parse_text(text)
 end
+
+# ========================== Scene builder state ==========================
+
+struct _FBXRel
+    id::Int64
+    relationship::Any        # nothing (undefined) or the connection's property name
+end
+
+struct _FBXConn
+    parents::Vector{_FBXRel}
+    children::Vector{_FBXRel}
+end
+
+# userData.transformData (getTransformData, FBXLoader.js:1487-1512).
+mutable struct _FBXTransformData
+    inherit_type::Int
+    euler_order::Union{Nothing,Symbol}
+    translation::Union{Nothing,Vec3{Float64}}
+    pre_rotation::Union{Nothing,Vec3{Float64}}
+    rotation::Union{Nothing,Vec3{Float64}}
+    post_rotation::Union{Nothing,Vec3{Float64}}
+    scale::Union{Nothing,Vec3{Float64}}
+    scaling_offset::Union{Nothing,Vec3{Float64}}
+    scaling_pivot::Union{Nothing,Vec3{Float64}}
+    rotation_offset::Union{Nothing,Vec3{Float64}}
+    rotation_pivot::Union{Nothing,Vec3{Float64}}
+    parent_matrix::Union{Nothing,Mat4{Float64}}
+    parent_matrix_world::Union{Nothing,Mat4{Float64}}
+end
+_FBXTransformData() = _FBXTransformData(0, nothing, nothing, nothing, nothing, nothing, nothing,
+                                        nothing, nothing, nothing, nothing, nothing, nothing)
+
+# A Skin deformer (parseSkeleton, FBXLoader.js:826-863).
+struct _FBXRawBone
+    id::Int64
+    indices::Vector{Int64}
+    weights::Vector{Float64}
+    transform_link::Mat4{Float64}
+end
+
+mutable struct _FBXSkeleton
+    id::Int64
+    geometry_id::Int64
+    raw_bones::Vector{_FBXRawBone}
+    bones::Vector{Union{Nothing,Bone}}
+end
+
+struct _FBXRawMorphTarget
+    name::Any
+    initial_weight::Any
+    id::Int64
+    geo_id::Int64
+end
+
+struct _FBXMorphTarget
+    id::Int64
+    raw_targets::Vector{_FBXRawMorphTarget}
+end
+
+mutable struct _FBXState
+    tree::_FBXObj
+    objects::_FBXObj
+    conns::Dict{Int64,_FBXConn}
+    base_path::String
+    root::Group
+    model_id::IdDict{AbstractObject3D,Int64}
+    tdata::IdDict{AbstractObject3D,_FBXTransformData}
+    world::IdDict{AbstractObject3D,Mat4{Float64}}       # three.js matrixWorld as last stored
+    user_data::IdDict{AbstractObject3D,Dict{String,Any}}
+end
+
+_fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
+
+# An FBX id read as a JavaScript number: a whole number in the Int64 range.
+function _fbx_id(v, what::AbstractString)
+    if v isa Int64
+        return v
+    elseif v isa Real && !(v isa Bool) && isfinite(v) && isinteger(v) && -2.0^63 <= v < 2.0^63
+        return Int64(v)
+    end
+    _fbx_error("$what is not an integer id (got $(repr(v)))")
+end
+
+# parseInt(nodeID) for a key of an object map; FBX object ids are integers.
+function _fbx_key_id(key::String, kind::String)
+    v = _fbx_parse_id(key)
+    (v isa Int64 && string(v) == key) || _fbx_error("Objects.$kind has the entry \"$key\", which is not an integer id")
+    return v
+end
+
+# The entries of Objects.<kind> in JavaScript key order, as (id, node).
+function _fbx_object_entries(st::_FBXState, kind::String)
+    map = _fbx_objects_of(st, kind)
+    map === nothing && return Tuple{Int64,_FBXObj}[]
+    map isa _FBXObj || _fbx_error("Objects.$kind is not a list of objects")
+    out = Tuple{Int64,_FBXObj}[]
+    for k in _fbx_keys(map)
+        node = _fbx_get(map, k)
+        node isa _FBXObj || _fbx_error("Objects.$kind entry \"$k\" is not an object node")
+        push!(out, (_fbx_key_id(k, kind), node))
+    end
+    return out
+end
+
+function _fbx_object(st::_FBXState, kind::String, id::Int64)
+    map = _fbx_objects_of(st, kind)
+    map isa _FBXObj || return nothing
+    node = _fbx_get(map, string(id))
+    return node isa _FBXObj ? node : nothing
+end
+
+# connections.get(id); three.js reads .parents/.children of a missing entry
+# and throws a TypeError.
+function _fbx_conn(st::_FBXState, id::Int64, what::AbstractString)
+    c = get(st.conns, id, nothing)
+    c === nothing && _fbx_error("$what (id $id) has no connections")
+    return c
+end
+
+# parseConnections (FBXLoader.js:220-264).
+function _fbx_parse_connections!(st::_FBXState)
+    conns = _fbx_get(st.tree, "Connections")
+    _fbx_has(st.tree, "Connections") || return nothing
+    raw = _fbx_get(conns, "connections")
+    raw === nothing && _fbx_error("Connections has no C records")
+    raw isa Vector{Any} || _fbx_error("Connections.connections is not a list")
+    for c in raw
+        (c isa AbstractVector && length(c) >= 2) || _fbx_error("a connection does not name two objects")
+        from = _fbx_id(c[1], "a connection's child")
+        to = _fbx_id(c[2], "a connection's parent")
+        rel = length(c) >= 3 ? c[3] : nothing
+        rel === _JS_UNDEF && (rel = nothing)
+        get!(() -> _FBXConn(_FBXRel[], _FBXRel[]), st.conns, from).parents |> p -> push!(p, _FBXRel(to, rel))
+        get!(() -> _FBXConn(_FBXRel[], _FBXRel[]), st.conns, to).children |> p -> push!(p, _FBXRel(from, rel))
+    end
+    return nothing
+end
+
+# A property object's value (`node.Name.value`), or nothing when the key is
+# missing or its value undefined.
+function _fbx_pvalue(node, key::String)
+    p = _fbx_get(node, key)
+    return p isa _FBXObj ? _fbx_get(p, "value") : nothing
+end
+
+_fbx_number(v) = v isa Real && !(v isa Bool) ? Float64(v) : nothing
+
+# JavaScript truthiness of a tree value.
+_fbx_truthy(v) = !(v === nothing || v === false || v == "" || (v isa Real && !(v isa Bool) && (iszero(v) || isnan(v))))
+
+# fromArray(value) of a three-component property: three finite numbers.
+function _fbx_vec3(v, what::AbstractString)
+    _fbx_truthy(v) || return nothing
+    if v isa AbstractVector && length(v) >= 3
+        x, y, z = _fbx_number(v[1]), _fbx_number(v[2]), _fbx_number(v[3])
+        if x !== nothing && y !== nothing && z !== nothing && isfinite(x) && isfinite(y) && isfinite(z)
+            return Vec3(x, y, z)
+        end
+    end
+    _fbx_error("$what is not three finite numbers (got $(repr(v)))")
+end
+
+# getEulerOrder (FBXLoader.js:4585-4608): the three.js intrinsic order of an
+# FBX extrinsic RotationOrder (6, spheric XYZ, reads as 0).
+const _FBX_EULER_ORDERS = (:ZYX, :YZX, :XZY, :ZXY, :YXZ, :XYZ)
+function _fbx_euler_order(v)
+    n = _fbx_truthy(v) ? _fbx_number(v) : 0.0
+    n === nothing && _fbx_error("RotationOrder is not a number (got $(repr(v)))")
+    n == 6 && return :ZYX
+    (isinteger(n) && 0 <= n <= 5) || _fbx_error("RotationOrder $(repr(v)) is not one of the FBX orders 0-6")
+    return _FBX_EULER_ORDERS[Int(n) + 1]
+end
+
+# parseInt(value): the integer part of a number (NaN reads as 0 where used).
+function _fbx_parse_int_value(v)
+    n = v isa AbstractString ? _js_parse_int(v) : _fbx_number(v)
+    n === nothing && return 0
+    (isfinite(n) && abs(n) < 1e21) || return 0
+    return Int(trunc(n))
+end
+
+# MathUtils.degToRad applied to each angle, as an Euler in `order`.
+_fbx_euler_deg(v::Vec3, order::Symbol) = Euler(v.x * (π / 180), v.y * (π / 180), v.z * (π / 180), order)
+
+# PropertyBinding.sanitizeNodeName: whitespace becomes "_", and the reserved
+# characters [ ] . : / are removed.
+function _fbx_sanitize_name(name)
+    name isa AbstractString || _fbx_error("the object name $(repr(name)) is not a string")
+    s = String(name)
+    bytes = codeunits(s)
+    n = length(bytes)
+    out = IOBuffer(sizehint=n)
+    i = 1
+    while i <= n
+        k = _js_space_len(bytes, i, n)
+        if k > 0
+            write(out, UInt8('_'))
+            i += k
+            continue
+        end
+        b = bytes[i]
+        b in (UInt8('['), UInt8(']'), UInt8('.'), UInt8(':'), UInt8('/')) || write(out, b)
+        i += 1
+    end
+    return String(take!(out))
+end
+
+_fbx_model_name(attr_name) = _fbx_truthy(attr_name) ? _fbx_sanitize_name(attr_name) : ""
+
+# Color.fromArray(value) then colorSpaceToWorking(..., SRGBColorSpace)
+# (ColorManagement.js:205-209).
+_fbx_srgb_to_linear(c::Float64) = c < 0.04045 ? c * 0.0773993808 : (c * 0.9478672986 + 0.0521327014)^2.4
+function _fbx_color(v, what::AbstractString)
+    c = _fbx_vec3(v isa AbstractVector ? v : (v === nothing ? nothing : v), what)
+    c === nothing && _fbx_error("$what is not a colour (got $(repr(v)))")
+    return Color3(_fbx_srgb_to_linear(c.x), _fbx_srgb_to_linear(c.y), _fbx_srgb_to_linear(c.z))
+end
+
+# ========================== Transforms ==========================
+
+# Matrix4.lookAt (Matrix4.js) with three.js's degenerate-direction handling.
+function _fbx_look_at_rotation(eye::Vec3, target::Vec3, up::Vec3)
+    z = eye - target
+    dot(z, z) == 0 && (z = Vec3(z.x, z.y, 1.0))
+    z = z / norm(z)
+    x = cross(up, z)
+    if dot(x, x) == 0
+        z = abs(up.z) == 1 ? Vec3(z.x + 0.0001, z.y, z.z) : Vec3(z.x, z.y, z.z + 0.0001)
+        z = z / norm(z)
+        x = cross(up, z)
+    end
+    x = x / norm(x)
+    y = cross(z, x)
+    return Mat4((x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0))
+end
+
+_fbx_translation(v::Vec3) = mat4_translation(v.x, v.y, v.z)
+
+# Matrix4.invert: the zero matrix for a singular input, where the transform
+# chain below produces NaN; FBX files with such transforms are rejected.
+function _fbx_invert(m::Mat4{Float64}, what::AbstractString)
+    d = mat4_determinant(m)
+    (isfinite(d) && d != 0) || _fbx_error("$what is not invertible")
+    return mat4_inverse(m)
+end
+
+function _fbx_extract_rotation(m::Mat4{Float64})
+    e = m.e
+    sx = 1 / norm(Vec3(e[1], e[2], e[3]))
+    sy = 1 / norm(Vec3(e[5], e[6], e[7]))
+    sz = 1 / norm(Vec3(e[9], e[10], e[11]))
+    return Mat4((e[1] * sx, e[2] * sx, e[3] * sx, 0.0, e[5] * sy, e[6] * sy, e[7] * sy, 0.0,
+                 e[9] * sz, e[10] * sz, e[11] * sz, 0.0, 0.0, 0.0, 0.0, 1.0))
+end
+
+_fbx_position_only(m::Mat4{Float64}) = mat4_translation(m.e[13], m.e[14], m.e[15])
+
+# generateTransform (FBXLoader.js:4466-4581): the FBX transform chain
+# T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1, with
+# the inherited rotation and scale of InheritType 0 (RrSs), 1 (RSrs) or
+# other (Rrs), returned relative to the parent.
+function _fbx_generate_transform(td::_FBXTransformData, what::AbstractString)
+    I = Mat4()
+    t = td.translation === nothing ? I : _fbx_translation(td.translation)
+    pre = td.pre_rotation === nothing ? I :
+          mat4_rotation_from_euler(_fbx_euler_deg(td.pre_rotation, :ZYX))
+    rot = td.rotation === nothing ? I :
+          mat4_rotation_from_euler(_fbx_euler_deg(td.rotation, something(td.euler_order, :ZYX)))
+    post = td.post_rotation === nothing ? I :
+           _fbx_invert(mat4_rotation_from_euler(_fbx_euler_deg(td.post_rotation, :ZYX)), "$what PostRotation")
+    s = td.scale === nothing ? I : mat4_scaling(td.scale.x, td.scale.y, td.scale.z)
+    soff = td.scaling_offset === nothing ? I : _fbx_translation(td.scaling_offset)
+    sp = td.scaling_pivot === nothing ? I : _fbx_translation(td.scaling_pivot)
+    roff = td.rotation_offset === nothing ? I : _fbx_translation(td.rotation_offset)
+    rp = td.rotation_pivot === nothing ? I : _fbx_translation(td.rotation_pivot)
+    parent_lx = I
+    parent_gx = I
+    if td.parent_matrix_world !== nothing
+        parent_lx = td.parent_matrix
+        parent_gx = td.parent_matrix_world
+    end
+    lrm = pre * rot * post
+    parent_grm = _fbx_extract_rotation(parent_gx)
+    parent_tm = _fbx_position_only(parent_gx)
+    parent_grsm = _fbx_invert(parent_tm, "$what parent translation") * parent_gx
+    parent_gsm = _fbx_invert(parent_grm, "$what parent rotation") * parent_grsm
+    global_rs = if td.inherit_type == 0
+        parent_grm * lrm * parent_gsm * s
+    elseif td.inherit_type == 1
+        parent_grm * parent_gsm * lrm * s
+    else
+        ls = mat4_get_scale(parent_lx)
+        parent_lsm = mat4_scaling(ls.x, ls.y, ls.z)
+        parent_gsm_nolocal = parent_gsm * _fbx_invert(parent_lsm, "$what parent scale")
+        parent_grm * lrm * parent_gsm_nolocal * s
+    end
+    local_t = t * roff * rp * pre * rot * post * _fbx_invert(rp, "$what RotationPivot") *
+              soff * sp * s * _fbx_invert(sp, "$what ScalingPivot")
+    global_translation = parent_gx * _fbx_position_only(local_t)
+    transform = _fbx_position_only(global_translation) * global_rs
+    return _fbx_invert(parent_gx, "$what parent world matrix") * transform
+end
+
+# getTransformData (FBXLoader.js:1487-1512).
+function _fbx_transform_data(node::_FBXObj, what::AbstractString)
+    td = _FBXTransformData()
+    _fbx_has(node, "InheritType") && (td.inherit_type = _fbx_parse_int_value(_fbx_pvalue(node, "InheritType")))
+    td.euler_order = _fbx_euler_order(_fbx_has(node, "RotationOrder") ? _fbx_pvalue(node, "RotationOrder") : 0)
+    td.translation = _fbx_vec3(_fbx_pvalue(node, "Lcl_Translation"), "$what Lcl Translation")
+    td.pre_rotation = _fbx_vec3(_fbx_pvalue(node, "PreRotation"), "$what PreRotation")
+    td.rotation = _fbx_vec3(_fbx_pvalue(node, "Lcl_Rotation"), "$what Lcl Rotation")
+    td.post_rotation = _fbx_vec3(_fbx_pvalue(node, "PostRotation"), "$what PostRotation")
+    td.scale = _fbx_vec3(_fbx_pvalue(node, "Lcl_Scaling"), "$what Lcl Scaling")
+    td.scaling_offset = _fbx_vec3(_fbx_pvalue(node, "ScalingOffset"), "$what ScalingOffset")
+    td.scaling_pivot = _fbx_vec3(_fbx_pvalue(node, "ScalingPivot"), "$what ScalingPivot")
+    td.rotation_offset = _fbx_vec3(_fbx_pvalue(node, "RotationOffset"), "$what RotationOffset")
+    td.rotation_pivot = _fbx_vec3(_fbx_pvalue(node, "RotationPivot"), "$what RotationPivot")
+    return td
+end
+
+# Object3D.applyMatrix4: premultiply the local matrix, then decompose it
+# into position, quaternion (kept as an XYZ Euler) and scale.
+function _fbx_apply_matrix!(obj::AbstractObject3D, m::Mat4{Float64}, what::AbstractString)
+    local_m = m * compute_local_matrix(obj)
+    p, q, s = mat4_decompose(local_m)
+    all(isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z)) ||
+        _fbx_error("$what has a transform that is not finite")
+    obj.position = p
+    obj.rotation = euler_from_quaternion(q, :XYZ)
+    obj.scale = s
+    return obj
+end
+
+_fbx_set_quaternion!(obj::AbstractObject3D, q) = (obj.rotation = euler_from_quaternion(q, :XYZ); obj)
+
+# The matrix three.js holds in Object3D.matrix after updateMatrix().
+_fbx_local(obj::AbstractObject3D) = compute_local_matrix(obj)
+_fbx_world(st::_FBXState, obj) = obj === nothing ? Mat4() : get(st.world, obj, Mat4())
+
+function _fbx_add!(parent::AbstractObject3D, child::AbstractObject3D, what::AbstractString)
+    parent === child && _fbx_error("$what is connected to itself as its parent")
+    try
+        add!(parent, child)
+    catch err
+        err isa ArgumentError || rethrow()
+        _fbx_error("$what: the model connections form a cycle ($(err.msg))")
+    end
+    return nothing
+end
+
+# ========================== Models ==========================
+
+# The last NodeAttribute among a model's children (createCamera and
+# createLight read `fbxTree.Objects.NodeAttribute[child.ID]`, which throws
+# when the file has no NodeAttribute objects).
+# The last NodeAttribute child of a camera or light model, or nothing
+# (createCamera and createLight, FBXLoader.js:1152-1166; three.js throws a
+# TypeError when the model has children and the file has no NodeAttribute).
+function _fbx_node_attribute(st::_FBXState, conn::_FBXConn, what::AbstractString)
+    isempty(conn.children) || _fbx_objects_of(st, "NodeAttribute") isa _FBXObj ||
+        _fbx_error("$what has children, and the file has no NodeAttribute")
+    attr = nothing
+    for child in conn.children
+        a = _fbx_object(st, "NodeAttribute", child.id)
+        a === nothing || (attr = a)
+    end
+    return attr
+end
+
+# v === n for a JavaScript number n.
+_fbx_is(v, n) = v isa Real && !(v isa Bool) && v == n
+
+_fbx_num_or(v, default::Float64, what::AbstractString) =
+    v === nothing ? default : (n = _fbx_number(v); n === nothing ? _fbx_error("$what is not a number (got $(repr(v)))") : n)
+
+# createCamera (FBXLoader.js:1152-1241). three.js takes the aspect ratio of
+# a camera without AspectWidth/AspectHeight from the browser window; Diff3D
+# uses 1.
+function _fbx_create_camera(st::_FBXState, conn::_FBXConn, what::AbstractString)
+    attr = _fbx_node_attribute(st, conn, what)
+    attr === nothing && return Object3D(; name="")
+    type = _fbx_is(_fbx_pvalue(attr, "CameraProjectionType"), 1) ? 1 : 0
+    near = _fbx_get(attr, "NearPlane") !== nothing ? _fbx_num_or(_fbx_pvalue(attr, "NearPlane"), NaN, "$what NearPlane") / 1000 : 1.0
+    far = _fbx_get(attr, "FarPlane") !== nothing ? _fbx_num_or(_fbx_pvalue(attr, "FarPlane"), NaN, "$what FarPlane") / 1000 : 1000.0
+    width, height = 1.0, 1.0
+    if _fbx_get(attr, "AspectWidth") !== nothing && _fbx_get(attr, "AspectHeight") !== nothing
+        width = _fbx_num_or(_fbx_pvalue(attr, "AspectWidth"), NaN, "$what AspectWidth")
+        height = _fbx_num_or(_fbx_pvalue(attr, "AspectHeight"), NaN, "$what AspectHeight")
+    end
+    fov = _fbx_get(attr, "FieldOfView") !== nothing ? _fbx_num_or(_fbx_pvalue(attr, "FieldOfView"), NaN, "$what FieldOfView") : 45.0
+    has_focal = _fbx_truthy(_fbx_get(attr, "FocalLength"))
+    type == 1 && return Object3D(; name="")    # orthographic cameras: an Object3D in three.js
+    camera = _fmt_with_context("FBX: $what") do
+        PerspectiveCamera(; fov=fov * (π / 180), aspect=width / height, near=near, far=far,
+                          name="", rotation_driven=true)
+    end
+    camera.position = Vec3()
+    if has_focal
+        f = _fbx_num_or(_fbx_pvalue(attr, "FocalLength"), NaN, "$what FocalLength")
+        _fmt_with_context(() -> set_focal_length!(camera, f), "FBX: $what FocalLength")
+    end
+    return camera
+end
+
+# createLight (FBXLoader.js:1244-1368).
+function _fbx_create_light(st::_FBXState, conn::_FBXConn, what::AbstractString)
+    attr = _fbx_node_attribute(st, conn, what)
+    attr === nothing && return Object3D(; name="")
+    type = _fbx_get(attr, "LightType") === nothing ? 0.0 : _fbx_num_or(_fbx_pvalue(attr, "LightType"), NaN, "$what LightType")
+    color = _fbx_get(attr, "Color") === nothing ? Color3(1.0, 1.0, 1.0) : _fbx_color(_fbx_pvalue(attr, "Color"), "$what Color")
+    intensity = _fbx_get(attr, "Intensity") === nothing ? 1.0 :
+                _fbx_num_or(_fbx_pvalue(attr, "Intensity"), NaN, "$what Intensity") / 100
+    _fbx_get(attr, "CastLightOnObject") !== nothing && _fbx_is(_fbx_pvalue(attr, "CastLightOnObject"), 0) && (intensity = 0.0)
+    distance = 0.0
+    if _fbx_get(attr, "FarAttenuationEnd") !== nothing
+        if !(_fbx_get(attr, "EnableFarAttenuation") !== nothing && _fbx_is(_fbx_pvalue(attr, "EnableFarAttenuation"), 0))
+            distance = _fbx_num_or(_fbx_pvalue(attr, "FarAttenuationEnd"), NaN, "$what FarAttenuationEnd")
+        end
+    end
+    cast = _fbx_get(attr, "CastShadows") !== nothing && _fbx_is(_fbx_pvalue(attr, "CastShadows"), 1)
+    return _fmt_with_context("FBX: $what") do
+        if type == 0
+            PointLight(; color, intensity, distance, decay=1.0, name="", cast_shadow=cast)
+        elseif type == 1
+            DirectionalLight(; color, intensity, name="", cast_shadow=cast)
+        elseif type == 2
+            angle = π / 3
+            penumbra = 0.0
+            if _fbx_get(attr, "OuterAngle") !== nothing
+                outer = _fbx_num_or(_fbx_pvalue(attr, "OuterAngle"), NaN, "$what OuterAngle")
+                angle = outer * (π / 180)
+                if _fbx_get(attr, "InnerAngle") !== nothing
+                    inner = _fbx_num_or(_fbx_pvalue(attr, "InnerAngle"), NaN, "$what InnerAngle")
+                    penumbra = max(0.0, 1 - inner / outer)
+                end
+            elseif _fbx_get(attr, "InnerAngle") !== nothing
+                angle = _fbx_num_or(_fbx_pvalue(attr, "InnerAngle"), NaN, "$what InnerAngle") * (π / 180)
+            end
+            SpotLight(; color, intensity, distance, angle, penumbra, decay=1.0, name="", cast_shadow=cast)
+        else
+            # An unknown LightType gives new PointLight(color, intensity): decay 2.
+            PointLight(; color, intensity, name="", cast_shadow=cast)
+        end
+    end
+end
+
+# buildSkeleton (FBXLoader.js:1104-1149): a model that a cluster links to
+# becomes a Bone; when several skins share it, each skin gets its own Bone
+# and the earlier one becomes a child of the later.
+function _fbx_build_skeleton(st::_FBXState, conn::_FBXConn, skeletons, id::Int64, name)
+    bone = nothing
+    for parent in conn.parents
+        for skeleton in skeletons
+            for (i, raw) in enumerate(skeleton.raw_bones)
+                raw.id == parent.id || continue
+                sub = bone
+                bone = Bone(; name=_fbx_model_name(name))
+                st.world[bone] = raw.transform_link
+                st.model_id[bone] = id
+                st.user_data[bone] = Dict{String,Any}("originalName" => name)
+                skeleton.bones[i] = bone
+                sub === nothing || _fbx_add!(bone, sub, "bone $id")
+            end
+        end
+    end
+    return bone
+end
+
+# parseModels (FBXLoader.js:1048-1102).
+function _fbx_parse_models(st::_FBXState, skeletons, geometry_map, material_map)
+    models = Tuple{Int64,AbstractObject3D}[]
+    index = Dict{Int64,AbstractObject3D}()
+    for (id, node) in _fbx_object_entries(st, "Model")
+        what = "model $id"
+        conn = _fbx_conn(st, id, what)
+        attr_name = _fbx_get(node, "attrName")
+        model = _fbx_build_skeleton(st, conn, skeletons, id, attr_name)
+        if model === nothing
+            type = _fbx_get(node, "attrType")
+            model = if type == "Camera"
+                _fbx_create_camera(st, conn, what)
+            elseif type == "Light"
+                _fbx_create_light(st, conn, what)
+            elseif type == "Mesh"
+                _fbx_create_mesh(st, conn, geometry_map, material_map, what)
+            elseif type == "NurbsCurve"
+                _fbx_create_curve(st, conn, geometry_map, what)
+            elseif type == "LimbNode" || type == "Root"
+                Bone(; name="")
+            else
+                Group(; name="")
+            end
+            model.name = _fbx_model_name(attr_name)
+            st.user_data[model] = Dict{String,Any}("originalName" => attr_name)
+            st.model_id[model] = id
+        end
+        st.tdata[model] = _fbx_transform_data(node, what)
+        push!(models, (id, model))
+        index[id] = model
+    end
+    return models, index
+end
+
+# setLookAtProperties (FBXLoader.js:1514-1550). Lights aim their target at
+# the LookAtProperty model's translation (three.js adds the target object to
+# the root group; Diff3D keeps it as the light's world-space target, with the
+# root's Z-up rotation applied); other models turn their +z (cameras and
+# lights their -z) towards it.
+function _fbx_set_look_at!(st::_FBXState, model::AbstractObject3D, node::_FBXObj, targets, what::AbstractString)
+    _fbx_has(node, "LookAtProperty") || return nothing
+    for child in _fbx_conn(st, st.model_id[model], what).children
+        child.relationship == "LookAtProperty" || continue
+        target = _fbx_object(st, "Model", child.id)
+        target === nothing && _fbx_error("$what looks at model $(child.id), which is not a model")
+        _fbx_has(target, "Lcl_Translation") || continue
+        pos = _fbx_vec3(_fbx_pvalue(target, "Lcl_Translation"), "model $(child.id) Lcl Translation")
+        pos === nothing && _fbx_error("model $(child.id) Lcl Translation is not three finite numbers")
+        if model isa DirectionalLight || model isa SpotLight
+            push!(targets, (model, pos))
+        else
+            eye_order = model isa AbstractCamera || model isa AbstractLight
+            m = eye_order ? _fbx_look_at_rotation(Vec3(), pos, Vec3(0.0, 1.0, 0.0)) :
+                            _fbx_look_at_rotation(pos, Vec3(), Vec3(0.0, 1.0, 0.0))
+            _fbx_set_quaternion!(model, quat_from_rotation_matrix(m))
+        end
+    end
+    return nothing
+end
+
+# Object3D.traverse order.
+function _fbx_traverse(f, obj::AbstractObject3D)
+    f(obj)
+    for c in copy(get_children(obj))
+        _fbx_traverse(f, c)
+    end
+    return nothing
+end
+
+# parsePoseNodes (FBXLoader.js:1617-1653): node id => bind matrix.
+function _fbx_pose_nodes(st::_FBXState)
+    out = Dict{String,Mat4{Float64}}()
+    for (id, pose) in _fbx_object_entries(st, "Pose")
+        _fbx_get(pose, "attrType") == "BindPose" || continue
+        nb = _fbx_get(pose, "NbPoseNodes")
+        count = nb isa AbstractString ? _js_number(String(nb), 1, ncodeunits(nb)) : _fbx_number(nb)
+        (count !== nothing && count > 0) || continue
+        nodes = _fbx_get(pose, "PoseNode")
+        list = nodes isa Vector{Any} ? nodes : Any[nodes]
+        for pn in list
+            pn isa _FBXObj || _fbx_error("pose $id has a PoseNode that is not a node")
+            node_id = _fbx_get(pn, "Node")
+            matrix = _fbx_get(pn, "Matrix")
+            a = _fbx_get(matrix, "a")
+            (a isa AbstractVector && length(a) >= 16 && all(x -> x isa Real && isfinite(x), view(a, 1:16))) ||
+                _fbx_error("pose $id PoseNode $(repr(node_id)) has no 16-number Matrix")
+            out[_fbx_key(node_id isa Real && !(node_id isa Bool) ? (node_id isa Int64 ? node_id : Float64(node_id)) : node_id)] =
+                Mat4(ntuple(k -> Float64(a[k]), 16))
+        end
+    end
+    return out
+end
+
+# addGlobalSceneSettings (FBXLoader.js:1655-1685).
+function _fbx_global_settings!(st::_FBXState)
+    gs = _fbx_get(st.tree, "GlobalSettings")
+    _fbx_has(st.tree, "GlobalSettings") || return nothing
+    if _fbx_has(gs, "AmbientColor")
+        c = _fbx_vec3(_fbx_pvalue(gs, "AmbientColor"), "GlobalSettings AmbientColor")
+        c === nothing && _fbx_error("GlobalSettings AmbientColor is not three finite numbers")
+        if c.x != 0 || c.y != 0 || c.z != 0
+            color = Color3(_fbx_srgb_to_linear(c.x), _fbx_srgb_to_linear(c.y), _fbx_srgb_to_linear(c.z))
+            add!(st.root, AmbientLight(; color, intensity=1.0, name=""))
+        end
+    end
+    if _fbx_has(gs, "UnitScaleFactor")
+        get!(() -> Dict{String,Any}(), st.user_data, st.root)["unitScaleFactor"] = _fbx_pvalue(gs, "UnitScaleFactor")
+    end
+    return nothing
+end
+
+# ========================== Not read yet ==========================
+# Geometry, materials, textures, skin binding and animation follow in later
+# commits; until then a file that has them is rejected.
+
+function _fbx_pending(st::_FBXState, kind::String)
+    _fbx_objects_of(st, kind) === nothing || _fbx_error("Objects.$kind is not read yet")
+    return Dict{Int64,Any}()
+end
+_fbx_parse_images(st::_FBXState) = _fbx_pending(st, "Video")
+_fbx_parse_textures(st::_FBXState, images) = _fbx_pending(st, "Texture")
+_fbx_parse_materials(st::_FBXState, textures) = _fbx_pending(st, "Material")
+_fbx_parse_geometries(st::_FBXState, deformers) = _fbx_pending(st, "Geometry")
+_fbx_create_mesh(st::_FBXState, conn, geometry_map, material_map, what) = _fbx_error("$what: meshes are not read yet")
+_fbx_create_curve(st::_FBXState, conn, geometry_map, what) = _fbx_error("$what: NURBS curves are not read yet")
+function _fbx_bind_skeletons!(st::_FBXState, skeletons, geometry_map, index)
+    isempty(skeletons) || _fbx_error("skins are not read yet")
+    return nothing
+end
+function _fbx_parse_animations(st::_FBXState)
+    _fbx_pending(st, "AnimationCurve")
+    return AnimationClip[]
+end
+
+# ========================== Deformers ==========================
+
+function _fbx_array_of(node, key::String, what::AbstractString)
+    a = _fbx_get(_fbx_get(node, key), "a")
+    a isa AbstractVector || _fbx_error("$what has no $key array")
+    return a
+end
+
+function _fbx_matrix16(a::AbstractVector, what::AbstractString)
+    (length(a) >= 16 && all(x -> x isa Real && !(x isa Bool) && isfinite(x), view(a, 1:16))) ||
+        _fbx_error("$what is not 16 finite numbers")
+    return Mat4(ntuple(k -> Float64(a[k]), 16))
+end
+
+# parseDeformers (FBXLoader.js:770-821), parseSkeleton and parseMorphTargets.
+function _fbx_parse_deformers(st::_FBXState)
+    skeletons = _FBXSkeleton[]
+    morphs = _FBXMorphTarget[]
+    for (id, node) in _fbx_object_entries(st, "Deformer")
+        what = "deformer $id"
+        conn = _fbx_conn(st, id, what)
+        type = _fbx_get(node, "attrType")
+        if type == "Skin"
+            raw = _FBXRawBone[]
+            for child in conn.children
+                bone = _fbx_object(st, "Deformer", child.id)
+                bone === nothing && _fbx_error("$what has the child $(child.id), which is not a deformer")
+                _fbx_get(bone, "attrType") == "Cluster" || continue
+                cwhat = "cluster $(child.id)"
+                link = _fbx_matrix16(_fbx_array_of(bone, "TransformLink", cwhat), "$cwhat TransformLink")
+                indices = Int64[]
+                weights = Float64[]
+                if _fbx_has(bone, "Indexes")
+                    ia = _fbx_array_of(bone, "Indexes", cwhat)
+                    wa = _fbx_array_of(bone, "Weights", cwhat)
+                    for x in ia
+                        push!(indices, _fbx_id(x, "$cwhat vertex index"))
+                    end
+                    for x in wa
+                        w = _fbx_number(x)
+                        (w !== nothing && isfinite(w)) || _fbx_error("$cwhat has a weight that is not a finite number")
+                        push!(weights, w)
+                    end
+                    length(weights) >= length(indices) ||
+                        _fbx_error("$cwhat has $(length(indices)) indexes but $(length(weights)) weights")
+                end
+                push!(raw, _FBXRawBone(child.id, indices, weights, link))
+            end
+            isempty(conn.parents) && _fbx_error("$what is not attached to a geometry")
+            push!(skeletons, _FBXSkeleton(id, conn.parents[1].id, raw, Union{Nothing,Bone}[nothing for _ in raw]))
+        elseif type == "BlendShape"
+            targets = _FBXRawMorphTarget[]
+            for child in conn.children
+                target = _fbx_object(st, "Deformer", child.id)
+                target === nothing && _fbx_error("$what has the child $(child.id), which is not a deformer")
+                twhat = "blend shape channel $(child.id)"
+                _fbx_array_of(target, "FullWeights", twhat)
+                _fbx_get(target, "attrType") == "BlendShapeChannel" ||
+                    _fbx_error("$what has the child $(child.id), which is not a BlendShapeChannel")
+                geo = nothing
+                for rel in _fbx_conn(st, child.id, twhat).children
+                    rel.relationship === nothing && (geo = rel.id; break)
+                end
+                geo === nothing && _fbx_error("$twhat has no shape geometry")
+                push!(targets, _FBXRawMorphTarget(_fbx_get(target, "attrName"), _fbx_get(target, "DeformPercent"),
+                                                  _fbx_id(_fbx_get(target, "id"), "$twhat id"), geo))
+            end
+            push!(morphs, _FBXMorphTarget(id, targets))
+        end
+    end
+    return (skeletons=skeletons, morph_targets=morphs)
+end
+
+# ========================== Scene ==========================
+
+"""
+    FBXAsset
+
+What [`parse_fbx`](@ref), [`load_fbx`](@ref) and [`FBXLoader`](@ref)
+return, as three.js r186 `FBXLoader.parse` does:
+
+- `scene`: the [`Group`](@ref) three.js returns (the only top-level group
+  itself when the file has a single top-level `Null` model and nothing else);
+- `animations`: a vector of [`AnimationClip`](@ref), one per animation stack
+  (`scene.animations` in three.js);
+- `user_data`: the `userData` three.js leaves on objects: `"originalName"`
+  (the model name before sanitising) for every model and
+  `"unitScaleFactor"` (GlobalSettings `UnitScaleFactor`, not applied) for
+  `scene`.
+"""
+struct FBXAsset
+    scene::AbstractObject3D
+    animations::Vector{AnimationClip}
+    user_data::IdDict{AbstractObject3D,Dict{String,Any}}
+end
+
+# parseScene (FBXLoader.js:902-1045).
+function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
+    models, index = _fbx_parse_models(st, deformers.skeletons, geometry_map, material_map)
+    targets = Tuple{AbstractObject3D,Vec3{Float64}}[]
+    for (id, model) in models
+        what = "model $id"
+        _fbx_set_look_at!(st, model, _fbx_object(st, "Model", id), targets, what)
+        for rel in _fbx_conn(st, id, what).parents
+            parent = get(index, rel.id, nothing)
+            parent === nothing || _fbx_add!(parent, model, what)
+        end
+        get_parent(model) === nothing && add!(st.root, model)
+    end
+    _fbx_global_settings!(st)
+    st.world[st.root] = Mat4()
+    _fbx_traverse(st.root) do node
+        td = get(st.tdata, node, nothing)
+        td === nothing && return
+        parent = get_parent(node)
+        what = "model $(st.model_id[node])"
+        if parent !== nothing
+            td.parent_matrix = _fbx_local(parent)
+            td.parent_matrix_world = _fbx_world(st, parent)
+        end
+        _fbx_apply_matrix!(node, _fbx_generate_transform(td, what), what)
+        st.world[node] = _fbx_world(st, parent) * _fbx_local(node)
+    end
+    # BindPose matrices give the rest pose of bones outside every cluster.
+    bind = _fbx_pose_nodes(st)
+    cluster_ids = Set{Int64}()
+    for skeleton in deformers.skeletons, bone in skeleton.bones
+        bone === nothing || push!(cluster_ids, st.model_id[bone])
+    end
+    _fbx_traverse(st.root) do node
+        (node isa Bone && haskey(st.model_id, node)) || return
+        id = st.model_id[node]
+        id in cluster_ids && return
+        pose = get(bind, string(id), nothing)
+        pose === nothing && return
+        parent = get_parent(node)
+        what = "bone $id"
+        local_m = parent === nothing ? pose : _fbx_invert(_fbx_world(st, parent), "$what parent world matrix") * pose
+        p, q, s = mat4_decompose(local_m)
+        all(isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z)) ||
+            _fbx_error("$what has a bind pose that is not finite")
+        node.position = p
+        node.rotation = euler_from_quaternion(q, :XYZ)
+        node.scale = s
+        st.world[node] = pose
+    end
+    _fbx_bind_skeletons!(st, deformers.skeletons, geometry_map, index)
+    animations = _fbx_parse_animations(st)
+    root = st.root
+    # Light targets are children of the root group in three.js (setLookAtProperties, 1534).
+    target_lights = Base.IdSet{Any}(first.(targets))
+    if length(get_children(root)) + length(target_lights) == 1 && get_children(root)[1] isa Group
+        child = get_children(root)[1]
+        merge!(get!(() -> Dict{String,Any}(), st.user_data, child), get(st.user_data, root, Dict{String,Any}()))
+        delete!(st.user_data, root)
+        remove!(root, child)
+        root = child
+    end
+    gs = _fbx_get(st.tree, "GlobalSettings")
+    if _fbx_has(st.tree, "GlobalSettings") && _fbx_has(gs, "UpAxis") && _fbx_is(_fbx_pvalue(gs, "UpAxis"), 2)
+        root.rotation = Euler(-π / 2, 0.0, 0.0)
+    end
+    root_matrix = compute_local_matrix(root)
+    for (light, pos) in targets
+        light.target = mat4_transform_point(root_matrix, pos)
+    end
+    return FBXAsset(root, animations, st.user_data)
+end
+
+# FBXTreeParser.parse (FBXLoader.js:202-216).
+function _fbx_build(tree::_FBXObj, base_path::String)
+    objects = _fbx_get(tree, "Objects")
+    objects isa _FBXObj || _fbx_error("the file has no Objects section")
+    st = _FBXState(tree, objects, Dict{Int64,_FBXConn}(), base_path, Group(; name=""),
+                   IdDict{AbstractObject3D,Int64}(), IdDict{AbstractObject3D,_FBXTransformData}(),
+                   IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}())
+    _fbx_parse_connections!(st)
+    images = _fbx_parse_images(st)
+    textures = _fbx_parse_textures(st, images)
+    materials = _fbx_parse_materials(st, textures)
+    deformers = _fbx_parse_deformers(st)
+    geometry_map = _fbx_parse_geometries(st, deformers)
+    return _fbx_parse_scene(st, deformers, geometry_map, materials)
+end
+
+"""
+    parse_fbx(bytes; base_path=".") -> FBXAsset
+
+Read an FBX file (binary, version 6400 or later, or ASCII, version 7000 or
+later) as three.js r186 `FBXLoader.parse` does, returning an
+[`FBXAsset`](@ref).
+"""
+function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".")
+    tree = _fbx_parse_tree(Vector{UInt8}(bytes))
+    return _fbx_build(tree, String(base_path))
+end
+
+"""
+    load_fbx(path) -> FBXAsset
+
+Read the FBX file at `path` with [`parse_fbx`](@ref), resolving external
+textures against the file's directory (three.js
+`LoaderUtils.extractUrlBase`).
+"""
+load_fbx(path::AbstractString) = parse_fbx(read(path); base_path=dirname(abspath(path)))
+
+"""
+    FBXLoader(path) -> FBXAsset
+
+Load a `.fbx` file with [`load_fbx`](@ref), matching three.js `FBXLoader`
+naming; the result holds the `scene` group and the `animations` three.js
+returns (three.js puts them on `scene.animations`).
+"""
+FBXLoader(path::AbstractString) = load_fbx(path)
