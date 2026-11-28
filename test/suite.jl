@@ -17382,7 +17382,10 @@ end
             rt_depth_alpha_zero = alpha_map_plane(alpha_zero; material=:depth)
             @test sum(@view rt_depth_alpha_zero.color[16, 16, :]) == 0.0
             rt_depth_alpha_one = alpha_map_plane(alpha_one; material=:depth)
-            @test rt_depth_alpha_one.color[16, 16, 1] > 0.1
+            # View depth 3 with near 0.1 / far 100: three.js depth.glsl.js writes
+            # 1 - fragCoordZ = 1 - 100 * 2.9 / (99.9 * 3) (perspective depth). The
+            # former `> 0.1` bound held only for the linear mapping (XB-5).
+            @test rt_depth_alpha_one.color[16, 16, 1] ≈ 0.0323656990323657 atol = 1e-9
             for material in (:lambert, :phong, :toon, :matcap)
                 rt_alpha_zero = alpha_map_plane(alpha_zero; material=material)
                 @test sum(@view rt_alpha_zero.color[16, 16, :]) == 0.0

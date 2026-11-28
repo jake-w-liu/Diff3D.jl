@@ -200,6 +200,30 @@ end
     return Color3(g, g, g)
 end
 
+# three.js depth.glsl.js writes `1 - fragCoordZ` (BasicDepthPacking) or packs
+# `fragCoordZ`, the window depth `0.5 * gl_Position.z / gl_Position.w + 0.5`.
+# For a perspective projection with planes `near`/`far` that is
+# packing.glsl.js `viewZToPerspectiveDepth(viewZ, near, far)`, which is not
+# linear in view depth; for an orthographic projection it is
+# `viewZToOrthographicDepth`, which is. Diff3D takes the planes from the
+# material, as the exported viewer does (`depthColor` in web_export.jl), so a
+# material whose `near`/`far` equal the camera's reproduces three.js.
+@inline function _depth_material_value(material::MeshDepthMaterial,
+                                       view_depth::Float64, orthographic::Bool)
+    near = material.near
+    far = material.far
+    orthographic && return clamp((view_depth - near) / (far - near), 0.0, 1.0)
+    # A perspective fragment always has positive view depth; a non-positive one
+    # lies at or behind the eye, where the projection is undefined.
+    view_depth > 0.0 || return 0.0
+    return clamp(far * (view_depth - near) / ((far - near) * view_depth), 0.0, 1.0)
+end
+
+@inline _depth_material_fragment_color(material::MeshDepthMaterial,
+                                       view_depth::Float64, orthographic::Bool) =
+    _depth_material_color(material,
+                          _depth_material_value(material, view_depth, orthographic))
+
 # Material opt-in for per-vertex color modulation (three.js `vertexColors`).
 @inline _wants_vertex_colors(m) = hasfield(typeof(m), :vertex_colors) && getfield(m, :vertex_colors)
 
@@ -1195,21 +1219,21 @@ function _classic_env_combine_ray(color::Color3, env::CubeTexture, ray::Vec3,
     return Color3(color.r + texel.r * k, color.g + texel.g * k, color.b + texel.b * k)
 end
 
+# Flat (per-face) depth colour: the depth mapping of the face centroid's view
+# depth. `orthographic` selects the linear mapping of an orthographic camera.
 function _shade_depth_faces!(colors::Vector{Color3{Float64}},
                              geo::BufferGeometry, modelview::Mat4,
-                             material::MeshDepthMaterial)
+                             material::MeshDepthMaterial, orthographic::Bool)
     _validate_depth_material(material)
     length(colors) == geo.n_faces || resize!(colors, geo.n_faces)
-    inverse_range = 1.0 / (material.far - material.near)
     @inbounds for face in 1:geo.n_faces
         i1, i2, i3 = get_face(geo, face)
         v1 = mat4_transform_point(modelview, get_vertex(geo, i1))
         v2 = mat4_transform_point(modelview, get_vertex(geo, i2))
         v3 = mat4_transform_point(modelview, get_vertex(geo, i3))
         view_depth = -_mean3_scaled(v1.z, v2.z, v3.z)
-        depth = clamp(
-            (view_depth - material.near) * inverse_range, 0.0, 1.0)
-        colors[face] = _depth_material_color(material, depth)
+        colors[face] = _depth_material_fragment_color(
+            material, Float64(view_depth), orthographic)
     end
     return colors
 end
@@ -1268,7 +1292,8 @@ function shade_mesh_faces(geo::BufferGeometry, world_mat::Mat4,
     _validate_material_parameters(material)
     return _shade_depth_faces!(
         Vector{Color3{Float64}}(undef, geo.n_faces), geo,
-        _depth_face_modelview(world_mat, cam_pos, camera_view), material)
+        _depth_face_modelview(world_mat, cam_pos, camera_view), material,
+        ortho_dir !== nothing)
 end
 
 function _shade_mesh_faces_fast!(colors::Vector{Color3{Float64}},
@@ -1404,7 +1429,8 @@ function shade_mesh_faces!(colors::Vector{Color3{Float64}},
     _validate_material_parameters(material)
     return _shade_depth_faces!(
         colors, geo,
-        _depth_face_modelview(world_mat, cam_pos, camera_view), material)
+        _depth_face_modelview(world_mat, cam_pos, camera_view), material,
+        ortho_dir !== nothing)
 end
 
 # `shade_mesh_faces!` with the front-face flip of the object matrix supplied by

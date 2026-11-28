@@ -565,7 +565,7 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial}
+        inv_world::Mat4=Mat4(), orthographic::Bool=false) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -578,7 +578,8 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign, inv_world=inv_world)
+            normal_sign=normal_sign, inv_world=inv_world,
+            orthographic=orthographic)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -591,7 +592,8 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign, inv_world=inv_world)
+        normal_sign=normal_sign, inv_world=inv_world,
+        orthographic=orthographic)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -607,7 +609,8 @@ end
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
         normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial, UseVertexColors}
+        inv_world::Mat4=Mat4(),
+        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -809,10 +812,8 @@ end
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
                 if material isa MeshDepthMaterial
-                    depth = clamp(
-                        (fragment_view_depth - material.near) /
-                        (material.far - material.near), 0.0, 1.0)
-                    col = _depth_material_color(material, depth)
+                    col = _depth_material_fragment_color(
+                        material, fragment_view_depth, orthographic)
                 elseif has_specular || has_glossiness
                     specular, shininess = _phong_mapped_terms(
                         material, specular_map, glossiness_map, u, v, u2, v2)
@@ -1080,7 +1081,8 @@ end
         xlo::Int=1, xhi::Int=typemax(Int), ylo::Int=1, yhi::Int=typemax(Int),
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
-        blend::Bool=false, normal_sign::Float64=1.0) where {M<:AbstractMaterial}
+        blend::Bool=false, normal_sign::Float64=1.0,
+        orthographic::Bool=false) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_nomaps_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1090,7 +1092,7 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign)
+            normal_sign=normal_sign, orthographic=orthographic)
     end
     return _rasterize_tri_smooth_nomaps_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1100,7 +1102,7 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign)
+        normal_sign=normal_sign, orthographic=orthographic)
 end
 
 @inline function _rasterize_tri_smooth_nomaps_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -1113,7 +1115,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
-        normal_sign::Float64=1.0) where {M<:AbstractMaterial, UseVertexColors}
+        normal_sign::Float64=1.0,
+        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -1166,10 +1169,8 @@ end
                  normal_sign
             vd = _direction_between(wp, cam_pos)
             if material isa MeshDepthMaterial
-                depth = clamp(
-                    (fragment_view_depth - material.near) /
-                    (material.far - material.near), 0.0, 1.0)
-                col = _depth_material_color(material, depth)
+                col = _depth_material_fragment_color(
+                    material, fragment_view_depth, orthographic)
             elseif UseVertexColors
                 vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                             a0*vc1.g + a1*vc2.g + a2*vc3.g,
@@ -1457,7 +1458,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign, inv_world=inv_world)
+                    normal_sign=normal_sign, inv_world=inv_world,
+                    orthographic=ortho_dir !== nothing)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
@@ -1469,7 +1471,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign)
+                    normal_sign=normal_sign,
+                    orthographic=ortho_dir !== nothing)
             end
         end
     end
@@ -3170,7 +3173,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
         nothing
     elseif mat isa MeshDepthMaterial
         depth_colors = colorbuf === nothing ? Color3{Float64}[] : colorbuf
-        _shade_depth_faces!(depth_colors, geo, modelview, mat)
+        _shade_depth_faces!(depth_colors, geo, modelview, mat, ortho_dir !== nothing)
     else
         _shade_mesh_faces_flip!(
             colorbuf === nothing ? Color3{Float64}[] : colorbuf,
