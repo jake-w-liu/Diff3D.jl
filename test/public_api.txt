@@ -738,6 +738,7 @@ sample_texture_auto
 sample_texture_linear
 sample_texture_lod
 sample_track
+save_exr
 save_glb
 save_gltf
 save_obj
@@ -880,3 +881,4 @@ view_matrix_from_params
 wireframe_geometry
 world_to_local
 zlib_inflate
+zstd_decompress

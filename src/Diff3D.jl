@@ -418,6 +418,9 @@ export
     light_probe_helper_update!, OBB, obb_from_box3, obb_size, obb_clamp_point,
     obb_contains_point, obb_intersects_box3, obb_intersects_sphere,
     obb_intersects_obb, obb_intersects_plane, obb_intersect_ray, obb_intersects_ray,
-    obb_apply_matrix4, improved_noise
+    obb_apply_matrix4, improved_noise,
+
+    # Codecs
+    zstd_decompress, save_exr
 
 end # module Diff3D
