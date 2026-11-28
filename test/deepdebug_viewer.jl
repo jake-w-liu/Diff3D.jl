@@ -96,7 +96,7 @@ end
     # oblique camera, flat shading, a red FogExp2 (three.js ignores it) and both sides of a
     # rotated double-sided or back-sided plane. A zero normal (a singular skin, the
     # skin_normals_singular fixture) keeps packing to 0.5 grey through safeNormal.
-    @test occursin("gl_FragColor=vec4(safeNormal(uViewNormalMat*n)*.5+.5,uOpacity)", branch)
+    @test occursin("vec3 vn=safeNormal(uViewNormalMat*n); gl_FragColor=vec4(vn*.5+.5,uOpacity)", branch)
     @test !occursin("outputColor", branch)
     @test !occursin("uFogColor", branch)
     @test !occursin("fogFactor", branch)
