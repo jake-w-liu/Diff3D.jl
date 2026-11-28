@@ -697,6 +697,9 @@ end
 function _soft_check_blending(material::AbstractMaterial)
     material_blending(material).mode === :normal ||
         throw(ArgumentError("soft_render_scene does not support blending :$(material_blending(material).mode); use render! for blended materials"))
+    # The soft image model shades per face; a bump map needs per-pixel normals.
+    _material_bump_active(material) &&
+        throw(ArgumentError("soft_render_scene shades per face and cannot apply bump_map; use render!"))
     return nothing
 end
 

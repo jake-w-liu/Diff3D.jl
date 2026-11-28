@@ -265,6 +265,7 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                         alpha_test=m.alpha_test, depth_test=m.depth_test,
                         depth_write=m.depth_write,
                         clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -287,6 +288,7 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -307,6 +309,7 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
                          clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
                       blending=m.blending)
 end
 
@@ -327,6 +330,7 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
                       depth_test=m.depth_test, depth_write=m.depth_write,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
                       envmap_mode=m.envmap_mode)
@@ -410,6 +414,7 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                          anisotropy_map=m.anisotropy_map,
                          depth_test=m.depth_test, depth_write=m.depth_write,
                          clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
                       blending=m.blending)
 end
 
@@ -994,6 +999,44 @@ function _mapped_environment_contribution(
         env_map, normal, view_dir, env_albedo,
         eff_mat.metalness, eff_mat.roughness) *
         _material_scalar(eff_mat, :env_map_intensity)
+end
+
+# bumpmap_pars_fragment.glsl.js (Mikkelsen, "Bump Mapping Unparametrized
+# Surfaces on the GPU"). The GPU forms dFdx/dFdy of the bump UV and of the
+# surface position from neighbouring fragments; the CPU rasterizer evaluates
+# the same one-pixel steps from the triangle's screen-space Jacobian: `du_dx`,
+# `dv_dx`, `du_dy`, `dv_dy` are the bump-map UV changes and `dp_dx`, `dp_dy`
+# the world-position changes for one pixel right and one pixel up (window y,
+# as in GL).
+# dHdxy_fwd: forward differences of the scaled height (red channel) one pixel
+# step away in UV. perturbNormalArb: the perturbed normal, with
+# `face_direction` = +1 for front faces and -1 for back faces (gl_FrontFacing).
+# The height is data, read raw like a normal map's texels (three.js bump maps
+# default to NoColorSpace; Diff3D textures default to :srgb).
+@inline function _bump_height(bump_map, u, v)
+    return sample_texture(bump_map, u, v).r
+end
+
+function _perturb_normal_bump(normal::Vec3, bump_map, bump_scale, u, v,
+                              du_dx, dv_dx, du_dy, dv_dy,
+                              dp_dx::Vec3, dp_dy::Vec3, face_direction)
+    h_ll = bump_scale * _bump_height(bump_map, u, v)
+    d_bx = bump_scale * _bump_height(bump_map, u + du_dx, v + dv_dx) - h_ll
+    d_by = bump_scale * _bump_height(bump_map, u + du_dy, v + dv_dy) - h_ll
+    sigma_x = _bump_unit(dp_dx)
+    sigma_y = _bump_unit(dp_dy)
+    r1 = cross(sigma_y, normal)
+    r2 = cross(normal, sigma_x)
+    f_det = dot(sigma_x, r1) * face_direction
+    grad = (r1 * d_bx + r2 * d_by) * sign(f_det)
+    return _bump_unit(normal * abs(f_det) - grad)
+end
+
+# GLSL normalize of a zero vector is undefined; a degenerate pixel footprint or
+# perturbed normal keeps the input direction (zero) instead of NaN.
+@inline function _bump_unit(v::Vec3)
+    n2 = dot(v, v)
+    return n2 > 0 ? v / sqrt(n2) : v
 end
 
 const _ClassicEnvMaterial = Union{MeshBasicMaterial,MeshLambertMaterial,MeshPhongMaterial}

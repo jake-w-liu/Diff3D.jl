@@ -3135,6 +3135,8 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
+    _material_bump_active(mat) && throw(ArgumentError(
+        "WebGL export does not support bump_map; render bump-mapped materials with render!"))
     env_combine = _web_material_env_combine(mat)
     if env_combine != 0
         _validate_classic_env_fields(mat)

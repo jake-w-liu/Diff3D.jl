@@ -368,6 +368,11 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     ss == 1 && return render!(rt, scene, camera; shading=shading, shadows=shadows,
                               logarithmic_depth=logarithmic_depth,
                               cache=cache)
+    # Supersampling would take the bump map's screen derivatives over
+    # subsamples, flattening the bump by the supersampling factor; a GPU
+    # forms them per pixel.
+    _object_tree_has_bump(scene) && throw(ArgumentError(
+        "render_msaa! supersamples and cannot reproduce bump_map's per-pixel derivatives; use render!"))
     big_w = _render_checked_mul(
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
@@ -380,6 +385,17 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     downsample!(rt.color, big.color, ss)
     _resolve_min_depth!(rt.depth, big.depth, ss)
     return rt
+end
+
+function _object_tree_has_bump(object)
+    if hasproperty(object, :material)
+        material = getproperty(object, :material)
+        material isa AbstractMaterial && _material_bump_active(material) && return true
+    end
+    for child in object.children
+        _object_tree_has_bump(child) && return true
+    end
+    return false
 end
 
 # ========================== Pooled rendering (bounded allocation) ==========================
@@ -1613,6 +1629,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     end
     for (instanced_slot, im) in pairs(cache.instanced)
         _validate_instanced_mesh(im, "render_pooled!")
+        _check_instanced_bump(_instanced_material(im), "render_pooled!")
         mat = _instanced_material(im)
         (!is_transparent_material(mat) && !material_wireframe(mat)) ||
             continue
@@ -3712,6 +3729,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")
+        _check_instanced_bump(_instanced_material(im), "render_tiled!")
         (_visible_in_tree(im) && _instanced_triangle_drawable(im)) || continue
         mat = _instanced_material(im)
         (is_transparent_material(mat) && !material_wireframe(mat)) && continue

@@ -388,3 +388,170 @@ end
         end
     end
 end
+
+# ---------------------------------------------------------------------------
+# (c) Bump maps
+# ---------------------------------------------------------------------------
+
+# Height textures of the three.js oracle (DataTexture, flipY false, linear
+# filter, clamp): three.js data row y is v = (y + 0.5) / h from the bottom,
+# Diff3D storage row r counts from the top, so r = h - y.
+function _bump_texture(kind::Symbol; colorspace=:srgb)
+    n = kind === :wave ? 64 : 256
+    data = zeros(n, n, 3)
+    for r in 1:n, c in 1:n
+        x = c - 1
+        y = n - r
+        value = kind === :ramp_u ? x : kind === :ramp_v ? y :
+            floor(128.0 + 127.5 * sin(2pi * (x + 0.5) / 64) * cos(2pi * (y + 0.5) / 64)) # Math.round
+        data[r, c, :] .= value / 255
+    end
+    return Texture(data; wrap_s=:clamp, wrap_t=:clamp, filter=:bilinear, colorspace=colorspace)
+end
+
+function _bump_scene(; kind=:lambert, tex=:ramp_u, scale=3.0, light=(1.0, 0.3, 1.0),
+                     angle_x=0.0, angle_y=0.0, perspective=false, camera_z=5.0)
+    keywords = (color=Color3(0.8, 0.8, 0.8), bump_map=_bump_texture(tex), bump_scale=scale)
+    material = kind === :phong ?
+        MeshPhongMaterial(; specular=Color3(0.0, 0.0, 0.0), keywords...) :
+        kind === :standard ? MeshStandardMaterial(; roughness=1.0, metalness=0.0, keywords...) :
+        MeshLambertMaterial(; keywords...)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, DirectionalLight(position=Vec3(light...), intensity=1.0))
+    mesh = Mesh(PlaneGeometry(width=4.0, height=4.0), material)
+    mesh.rotation = Euler(angle_x, angle_y, 0.0)
+    add!(scene, mesh)
+    camera = perspective ?
+        PerspectiveCamera(fov=deg2rad(50.0), aspect=1.0, near=0.1, far=20.0) :
+        OrthographicCamera(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.0, 0.0, camera_z)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera, mesh
+end
+
+# three.js r186 oracle: 16×16 canvas, red bytes of image rows 8 and 9
+# (columns 5-12); bumpmap_pars_fragment.glsl.js:9-46.
+const _BUMP_CASES = [
+    ("ramp_u", (;), [41, 41, 41, 41, 41, 41, 41, 41], [41, 41, 41, 41, 41, 41, 41, 41]),
+    ("ramp_u_neg", (scale=-3.0,), [49, 49, 49, 49, 49, 49, 49, 49],
+     [49, 49, 49, 49, 49, 49, 49, 49]),
+    ("ramp_v", (tex=:ramp_v, light=(0.2, 1.0, 1.0)), [41, 41, 41, 41, 41, 41, 41, 41],
+     [41, 41, 41, 41, 41, 41, 41, 41]),
+    ("ramp_u_phong", (kind=:phong,), [41, 41, 41, 41, 41, 41, 41, 41],
+     [41, 41, 41, 41, 41, 41, 41, 41]),
+    ("ramp_u_std", (kind=:standard,), [40, 40, 40, 40, 40, 40, 40, 40],
+     [40, 40, 40, 40, 40, 40, 40, 40]),
+    ("wave", (tex=:wave, scale=2.0), [37, 36, 36, 35, 36, 36, 37, 39],
+     [37, 36, 36, 35, 36, 36, 37, 38]),
+    ("wave_persp", (tex=:wave, scale=2.0, perspective=true, camera_z=4.0, angle_y=0.3),
+     [49, 46, 43, 42, 43, 47, 53, 58], [51, 47, 44, 43, 43, 46, 52, 57]),
+    ("ramp_tilted", (angle_y=0.5, angle_x=0.3, light=(-0.5, 0.2, 1.0)),
+     [36, 36, 36, 36, 36, 36, 36, 36], [36, 36, 36, 36, 36, 36, 36, 36]),
+]
+
+@testset "bump_map keywords" begin
+    # MeshLambertMaterial.js / MeshPhongMaterial.js / MeshStandardMaterial.js:
+    # bumpMap null, bumpScale 1.
+    for Material in (MeshLambertMaterial, MeshPhongMaterial, MeshStandardMaterial,
+                     MeshPhysicalMaterial)
+        m = Material()
+        @test m.bump_map === nothing
+        @test m.bump_scale == 1.0
+        @test_throws ArgumentError Material(bump_map=_bump_texture(:ramp_u), bump_scale=NaN)
+        @test_throws ArgumentError Material(bump_map=ones(2, 2, 3))
+        tinted = Diff3D._with_vertex_color(
+            Material(bump_map=_bump_texture(:ramp_u), bump_scale=2.5), Color3(0.5, 0.5, 0.5))
+        @test tinted.bump_map isa Texture && tinted.bump_scale == 2.5
+    end
+end
+
+@testset "CPU bump mapping matches three.js perturbNormalArb" begin
+    # The rasterizer forms dFdx/dFdy of the bump UV and position from the
+    # triangle's screen Jacobian (analytic one-pixel steps) where the GPU uses
+    # finite differences across a 2×2 quad; both agree for these planar
+    # scenes up to the 8-bit framebuffer quantisation and the perspective
+    # second-order term, hence a 2-byte tolerance.
+    for (name, keywords, row8, row9) in _BUMP_CASES
+        scene, camera, _ = _bump_scene(; keywords...)
+        target = RenderTarget(16, 16)
+        render!(target, scene, camera)       # bump forces per-pixel shading
+        image = Int.(render_to_rgb8(target))
+        got8 = image[8, 5:12, 1]
+        got9 = image[9, 5:12, 1]
+        @test maximum(abs.(got8 .- row8)) <= 2 && maximum(abs.(got9 .- row9)) <= 2 ||
+              (println("bump case $name: $got8 / $got9 vs $row8 / $row9"); false)
+        smooth = RenderTarget(16, 16)
+        render!(smooth, scene, camera; shading=:smooth)
+        @test smooth.color == target.color
+        pooled = RenderTarget(16, 16)
+        render_pooled!(pooled, scene, camera, RenderCache())
+        @test pooled.color == target.color
+        tiled = RenderTarget(16, 16)
+        render_tiled!(tiled, scene, camera; tiles=3)
+        @test tiled.color == target.color
+    end
+    # Heights are data: like normal-map texels they are read raw whatever the
+    # texture's colorspace (the oracle's DataTexture uses NoColorSpace).
+    srgb_scene, srgb_camera, _ = _bump_scene(tex=:wave, scale=2.0)
+    linear_scene, _, linear_mesh = _bump_scene(tex=:wave, scale=2.0)
+    linear_mesh.material = MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8),
+        bump_map=_bump_texture(:wave; colorspace=:linear), bump_scale=2.0)
+    a = RenderTarget(16, 16); render!(a, srgb_scene, srgb_camera)
+    b = RenderTarget(16, 16); render!(b, linear_scene, srgb_camera)
+    @test a.color == b.color
+    # A normal map takes precedence (normal_fragment_maps.glsl.js:35).
+    scene, camera, mesh = _bump_scene()
+    flat_normal = Texture(fill(0.5, 2, 2, 3) .+ reshape([0.0, 0.0, 0.5], 1, 1, 3))
+    with_normal = Mesh(mesh.geometry, MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8),
+                       normal_map=flat_normal, bump_map=_bump_texture(:ramp_u),
+                       bump_scale=3.0))
+    without_bump = Mesh(mesh.geometry, MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8),
+                        normal_map=flat_normal))
+    function single(object)
+        s = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(s, DirectionalLight(position=Vec3(1.0, 0.3, 1.0)))
+        add!(s, object)
+        t = RenderTarget(16, 16)
+        render!(t, s, camera; shading=:smooth)
+        return t.color
+    end
+    @test single(with_normal) == single(without_bump)
+end
+
+@testset "bump_map outside the per-pixel CPU path is rejected" begin
+    scene, camera, mesh = _bump_scene()
+    @test_throws ArgumentError render_msaa!(RenderTarget(8, 8), scene, camera; samples=4)
+    @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
+    @test_throws ArgumentError Diff3D._web_case_json(
+        WebGLExportCase("b", "B", "", scene; camera=camera))
+    mesh.flat_shading = true
+    @test_throws ArgumentError render!(RenderTarget(8, 8), scene, camera)
+    instanced_scene = Scene()
+    add!(instanced_scene, InstancedMesh(PlaneGeometry(width=1.0, height=1.0),
+                                        MeshLambertMaterial(bump_map=_bump_texture(:ramp_u)), 2))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), instanced_scene, camera)
+    @test_throws ArgumentError render_pooled!(RenderTarget(8, 8), instanced_scene, camera,
+                                              RenderCache())
+    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), instanced_scene, camera)
+end
+
+function _bump_perturb_allocations(texture)
+    n = Vec3(0.0, 0.0, 1.0)
+    dx = Vec3(0.125, 0.0, 0.0)
+    dy = Vec3(0.0, 0.125, 0.0)
+    Diff3D._perturb_normal_bump(n, texture, 2.0, 0.4, 0.6, 1 / 32, 0.0, 0.0, 1 / 32, dx, dy, 1.0)
+    return @allocated Diff3D._perturb_normal_bump(n, texture, 2.0, 0.4, 0.6, 1 / 32, 0.0,
+                                                   0.0, 1 / 32, dx, dy, 1.0)
+end
+
+@testset "Bump perturbation is allocation-free and generic" begin
+    texture = _bump_texture(:wave)
+    if Base.JLOptions().opt_level > 0
+        @test _bump_perturb_allocations(texture) == 0
+    end
+    # A degenerate footprint keeps a finite normal instead of NaN.
+    zero_step = Vec3(0.0, 0.0, 0.0)
+    flat = Diff3D._perturb_normal_bump(Vec3(0.0, 0.0, 1.0), texture, 2.0, 0.4, 0.6,
+                                       0.0, 0.0, 0.0, 0.0, zero_step, zero_step, 1.0)
+    @test all(isfinite, (flat.x, flat.y, flat.z))
+end

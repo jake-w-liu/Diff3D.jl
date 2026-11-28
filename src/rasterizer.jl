@@ -636,10 +636,28 @@ end
     has_env = env_map !== nothing
     clearcoat_map = _clearcoat_normal_map(material)
     has_clearcoat_map = clearcoat_map !== nothing
+    bump_map = _material_bump_map(material)
+    has_bump = bump_map isa Texture && !has_normalmap
     has_uv_maps = has_albedo || has_alpha_map || has_normalmap || has_roughness ||
                   has_metalness || has_specular || has_glossiness ||
                   has_physical_pbr || has_ao || has_emissive || has_lightmap ||
-                  has_env || has_clearcoat_map
+                  has_env || has_clearcoat_map || has_bump
+    # Barycentric change for one pixel step right (x) and down (screen y);
+    # the bump map's dFdx/dFdy are formed from these (see _perturb_normal_bump).
+    db0_dx = (_canonical_edge_value(edge0, 1.0, 0.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dx = (_canonical_edge_value(edge1, 1.0, 0.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dx = (_canonical_edge_value(edge2, 1.0, 0.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    db0_dy = (_canonical_edge_value(edge0, 0.0, 1.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dy = (_canonical_edge_value(edge1, 0.0, 1.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    bump_uvs = has_bump && _texture_uv_set(bump_map) == 1 ?
+        (uv2_1, uv2_2, uv2_3) : (uv1, uv2, uv3)
     has_clip = !isempty(clipping_planes)
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
@@ -744,6 +762,26 @@ end
                                                         normal_tangent,
                                                         normal_handedness,
                                                         normal_scale)
+                end
+                if has_bump
+                    # Screen derivatives of the perspective-correct bump UV and
+                    # world position: dA = sum(db_k * iw_k * (A_k - A)) / iw for
+                    # one pixel step; GL's dFdy runs up the window, against the
+                    # rasterizer's downward screen y.
+                    bu, bv = _map_uv(bump_map, u, v, u2, v2)
+                    gx0 = db0_dx * iw1 / iw; gx1 = db1_dx * iw2 / iw; gx2 = db2_dx * iw3 / iw
+                    gy0 = -db0_dy * iw1 / iw; gy1 = -db1_dy * iw2 / iw; gy2 = -db2_dy * iw3 / iw
+                    b1uv, b2uv, b3uv = bump_uvs
+                    du_dx = gx0 * (b1uv.x - bu) + gx1 * (b2uv.x - bu) + gx2 * (b3uv.x - bu)
+                    dv_dx = gx0 * (b1uv.y - bv) + gx1 * (b2uv.y - bv) + gx2 * (b3uv.y - bv)
+                    du_dy = gy0 * (b1uv.x - bu) + gy1 * (b2uv.x - bu) + gy2 * (b3uv.x - bu)
+                    dv_dy = gy0 * (b1uv.y - bv) + gy1 * (b2uv.y - bv) + gy2 * (b3uv.y - bv)
+                    dp_dx = (wp1 - wp) * gx0 + (wp2 - wp) * gx1 + (wp3 - wp) * gx2
+                    dp_dy = (wp1 - wp) * gy0 + (wp2 - wp) * gy1 + (wp3 - wp) * gy2
+                    wn = _perturb_normal_bump(wn, bump_map::Texture,
+                                              material.bump_scale, bu, bv,
+                                              du_dx, dv_dx, du_dy, dv_dy,
+                                              dp_dx, dp_dy, normal_sign)
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
                 if material isa MeshDepthMaterial
@@ -1174,12 +1212,14 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     emissive_map = has_uvs ? _material_field(mat, :emissive_map) : nothing
     light_map = has_uvs ? _material_field(mat, :light_map) : nothing
     clearcoat_normal_map = has_uvs ? _clearcoat_normal_map(mat) : nothing
+    has_bump = has_uvs && _material_bump_active(mat)
     has_uv_maps = albedo_map !== nothing || alpha_map !== nothing ||
                   normal_map !== nothing || roughness_map !== nothing ||
                   metalness_map !== nothing || specular_map !== nothing ||
                   glossiness_map !== nothing || physical_pbr_map !== nothing ||
                   ao_map !== nothing || emissive_map !== nothing ||
-                  light_map !== nothing || clearcoat_normal_map !== nothing
+                  light_map !== nothing || clearcoat_normal_map !== nothing ||
+                  has_bump
     has_env = _envmap_field(mat) !== nothing
     has_mapped_inputs = has_uv_maps || has_env
     uv2_attr = _uv2_attribute(geo)
@@ -1763,6 +1803,7 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     end
     for im in instanced
         _validate_instanced_mesh(im, "render!")
+        _check_instanced_bump(_instanced_material(im), "render!")
         _instanced_triangle_drawable(im) || continue
         _validate_triangle_geometry_indices(_instanced_geometry(im), "render!")
     end
@@ -2331,8 +2372,25 @@ end
 end
 
 # Effective shading for a mesh: its override if set, else the renderer default.
-_mesh_is_flat(mesh::Mesh, default_shading::Symbol) =
-    mesh.flat_shading === nothing ? (default_shading === :flat) : mesh.flat_shading
+# A bump map is evaluated per pixel, so a bump-mapped mesh takes the per-pixel
+# path; an explicit `flat_shading = true` cannot honour it and is rejected.
+function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    if _material_bump_active(_mesh_material(mesh))
+        mesh.flat_shading === true && _throw_flat_bump()
+        return false
+    end
+    return mesh.flat_shading === nothing ? (default_shading === :flat) : mesh.flat_shading
+end
+
+@noinline _throw_flat_bump() = throw(ArgumentError(
+    "bump_map is evaluated per pixel; a mesh with flat_shading = true cannot use it"))
+
+# InstancedMesh draws are shaded per face, which cannot evaluate a bump map.
+@inline function _check_instanced_bump(material, context::String)
+    _material_bump_active(material) && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot apply bump_map"))
+    return nothing
+end
 
 # Material face side (defaults to front-facing/back-culled, matching three.js).
 material_side(m::AbstractMaterial) =
