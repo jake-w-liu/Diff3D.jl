@@ -1,0 +1,1294 @@
+# --------------------------------------------------------------------------
+# Image and texture loaders ported from three.js r186 examples/jsm: TIFF
+# (TIFFLoader.js over UTIF, examples/jsm/libs/utif.module.js).
+# Malformed and unsupported files raise an ArgumentError.
+# --------------------------------------------------------------------------
+
+@noinline _image_format_error(msg::AbstractString) = throw(ArgumentError(msg))
+
+@inline function _image_checked_mul(a::Int, b::Int, context::AbstractString)
+    r, overflow = Base.mul_with_overflow(a, b)
+    overflow && _image_format_error("$context is too large")
+    return r
+end
+
+# Run a decoder from another file of this package (inflate, JPEG) whose
+# malformed-input errors are ErrorExceptions, reporting them as ArgumentErrors.
+function _as_argument_error(f, context::AbstractString)
+    try
+        return f()
+    catch err
+        err isa ErrorException || rethrow()
+        _image_format_error("$context: $(err.msg)")
+    end
+end
+
+# ========================== TIFF ==========================
+# UTIF.decode reads the IFD chain; TIFFLoader.parse decodes ifds[0] with
+# UTIF.decodeImage and converts it with UTIF.toRGBA8. The port reproduces the
+# byte layout UTIF builds (strips placed every RowsPerStrip rows of
+# ceil(width * bitsPerPixel / 8) bytes, tiles copied with UTIF._copyTile,
+# 16-bit big-endian samples swapped to little-endian, Predictor 2 undone per
+# row) and the toRGBA8 conversions, so pixels match UTIF byte for byte. Writes
+# past the end of a buffer are dropped, as in a JavaScript typed array.
+
+struct _TiffTag
+    typ::Int
+    count::Int
+    pos::Int          # 1-based index of the first value byte
+end
+
+struct _TiffIFD
+    le::Bool
+    tags::Dict{Int,_TiffTag}
+end
+
+const _TIFF_TYPE_BYTES = (1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4)   # types 1..13
+# Types UTIF._readIFD converts.
+const _TIFF_READ_TYPES = (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13)
+
+@inline _tiff_u16(b::AbstractVector{UInt8}, le::Bool, p::Int) =
+    le ? Int(b[p]) | (Int(b[p + 1]) << 8) : (Int(b[p]) << 8) | Int(b[p + 1])
+@inline _tiff_u32(b::AbstractVector{UInt8}, le::Bool, p::Int) =
+    le ? Int(b[p]) | (Int(b[p + 1]) << 8) | (Int(b[p + 2]) << 16) | (Int(b[p + 3]) << 24) :
+         (Int(b[p]) << 24) | (Int(b[p + 1]) << 16) | (Int(b[p + 2]) << 8) | Int(b[p + 3])
+
+# UTIF.decode: "II" selects little-endian. TIFFLoader decodes ifds[0], the
+# first IFD; the IFD chain after it (which UTIF follows forever when it loops)
+# is not read. Entries of a type UTIF cannot convert (SBYTE, or a type above
+# 13) make UTIF call an undefined `log` and throw; they are ignored here, as
+# TIFF 6.0 asks of readers, since no tag this decoder uses has such a type.
+function _tiff_parse(bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    n >= 8 || _image_format_error("TIFF file is truncated: the header needs 8 bytes, got $n")
+    b1, b2 = bytes[1], bytes[2]
+    le = b1 == 0x49 && b2 == 0x49
+    (le || (b1 == 0x4d && b2 == 0x4d)) || _image_format_error("not a TIFF file (bad byte-order mark)")
+    magic = _tiff_u16(bytes, le, 3)
+    magic == 43 && _image_format_error("BigTIFF files are not supported")
+    magic == 42 || _image_format_error("not a TIFF file (bad magic number $magic)")
+    ifdo = _tiff_u32(bytes, le, 5)
+    ifdo + 2 <= n || _image_format_error("TIFF IFD offset $ifdo is outside the file")
+    cnt = _tiff_u16(bytes, le, ifdo + 1)
+    cnt == 0 && _image_format_error("TIFF IFD at offset $ifdo has no entries")
+    ifdo + 2 + 12 * cnt <= n || _image_format_error("TIFF IFD at offset $ifdo is truncated")
+    tags = Dict{Int,_TiffTag}()
+    for i in 0:(cnt - 1)
+        e = ifdo + 2 + 12 * i + 1
+        tag = _tiff_u16(bytes, le, e)
+        typ = _tiff_u16(bytes, le, e + 2)
+        num = _tiff_u32(bytes, le, e + 4)
+        typ in _TIFF_READ_TYPES || continue
+        size = _TIFF_TYPE_BYTES[typ]
+        inline = typ in (5, 10, 11, 12) ? false : num * size <= 4
+        pos = inline ? e + 8 : _tiff_u32(bytes, le, e + 8) + 1
+        tags[tag] = _TiffTag(typ, num, pos)
+    end
+    return _TiffIFD(le, tags)
+end
+
+_tiff_has(ifd::_TiffIFD, tag::Int) = haskey(ifd.tags, tag)
+
+# Integer values of a tag (BYTE, SHORT, LONG, SSHORT, SLONG, UNDEFINED, IFD).
+function _tiff_ints(bytes::AbstractVector{UInt8}, ifd::_TiffIFD, tag::Int)
+    t = ifd.tags[tag]
+    t.typ in (1, 3, 4, 7, 8, 9, 13) ||
+        _image_format_error("TIFF tag $tag has non-integer type $(t.typ)")
+    size = _TIFF_TYPE_BYTES[t.typ]
+    (t.pos >= 1 && t.count <= (length(bytes) - t.pos + 1) ÷ size) ||
+        _image_format_error("TIFF tag $tag values lie outside the file")
+    out = Vector{Int}(undef, t.count)
+    le = ifd.le
+    @inbounds for j in 1:t.count
+        p = t.pos + (j - 1) * size
+        out[j] = if size == 1
+            Int(bytes[p])
+        elseif size == 2
+            v = _tiff_u16(bytes, le, p)
+            t.typ == 8 && v >= 0x8000 ? v - 0x10000 : v
+        else
+            v = _tiff_u32(bytes, le, p)
+            t.typ == 9 && v >= 0x80000000 ? v - 0x100000000 : v
+        end
+    end
+    return out
+end
+
+function _tiff_first(bytes, ifd::_TiffIFD, tag::Int, default::Int)
+    _tiff_has(ifd, tag) || return default
+    v = _tiff_ints(bytes, ifd, tag)
+    isempty(v) && _image_format_error("TIFF tag $tag has no values")
+    return v[1]
+end
+
+function _tiff_ascii_is(bytes, ifd::_TiffIFD, tag::Int, s::String)
+    _tiff_has(ifd, tag) || return false
+    t = ifd.tags[tag]
+    t.typ == 2 || return false
+    len = max(0, min(t.count - 1, length(bytes) - t.pos + 1))
+    len == ncodeunits(s) || return false
+    return all(k -> bytes[t.pos + k - 1] == codeunit(s, k), 1:len)
+end
+
+# ---- strip and tile decompressors: UTIF.decode._decompress ----
+
+# Decoding state shared by the decompressors of one image.
+mutable struct _TiffDecodeContext
+    bytes::Vector{UInt8}
+    ifd::_TiffIFD
+    width::Int
+    cmpr::Int
+    fill_order::Int
+    t4_2d::Bool
+    jpeg_tables::Vector{UInt8}
+    photometric::Int          # t262 after the JPEG decoder's YCbCr -> RGB rewrite
+    bps::Int                  # min(32, BitsPerSample[0])
+    noc::Int                  # samples per pixel of the buffer being decoded
+    predictor::Int
+    swap16::Bool              # 16-bit big-endian samples converted to little-endian
+    file_le::Bool
+end
+
+# Compression = 1: the strip bytes are copied.
+function _tiff_copy!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+    bytes = ctx.bytes
+    off + len <= length(bytes) ||
+        _image_format_error("TIFF strip or tile at offset $off ($len bytes) runs past the end of the file")
+    m = min(len, length(tgt) - toff)
+    m > 0 && copyto!(tgt, toff + 1, bytes, off + 1, m)
+    return nothing
+end
+
+# Compression = 32773: UTIF.decode._decodePackBits.
+function _tiff_packbits!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+    data = ctx.bytes
+    n = length(data)
+    nt = length(tgt)
+    lim = off + len
+    @inbounds while off < lim && off < n && toff < nt
+        c = Int(data[off + 1])
+        c = c >= 128 ? c - 256 : c
+        off += 1
+        if c >= 0
+            # A literal run is copied whole, even past the strip's byte count;
+            # bytes past the end of the file read as 0 (undefined in UTIF).
+            for _ in 0:c
+                toff < nt && (tgt[toff + 1] = off < n ? data[off + 1] : 0x00)
+                toff += 1
+                off += 1
+            end
+        elseif c >= -127
+            v = off < n ? data[off + 1] : 0x00
+            for _ in 0:(-c)
+                toff < nt && (tgt[toff + 1] = v)
+                toff += 1
+            end
+            off += 1
+        end
+    end
+    return nothing
+end
+
+# Compression = 5: UTIF.decode._decodeLZW. Table entry k holds, at 4k..4k+3,
+# its last byte, the entry index * 4 of its prefix (65535 for none), its
+# length and its first byte; the code width grows one code early, up to 12
+# bits. A code after a Clear must be a literal (UTIF would read table entries
+# left over from an earlier strip). Output past the end of `tgt` is dropped,
+# so decoding stops once the buffer is full.
+function _tiff_lzw!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8},
+                    toff::Int, h::Vector{UInt32})
+    data = ctx.bytes
+    n = length(data)
+    nt = length(tgt)
+    @inbounds for a in 0:257
+        h[4a + 1] = a
+        h[4a + 2] = 65535
+        h[4a + 3] = 1
+        h[4a + 4] = a
+    end
+    e = off << 3
+    stop = (off + len) << 3
+    V = 9
+    K = 258
+    u = toff
+    t = 0
+    while e < stop && u < nt
+        c = _tiff_lzw_code(data, n, e, V)
+        e += V
+        c == 257 && break
+        if c == 256
+            V = 9
+            K = 258
+            c = _tiff_lzw_code(data, n, e, V)
+            e += V
+            c == 257 && break
+            c > 257 && _image_format_error("TIFF LZW data is corrupt: code $c follows a Clear code")
+            u = _tiff_lzw_emit!(tgt, nt, h, c, u)
+        elseif c < K
+            u = _tiff_lzw_emit!(tgt, nt, h, c, u)
+            K, V = _tiff_lzw_add!(h, K, V, t, c)
+        elseif c == K
+            K, V = _tiff_lzw_add!(h, K, V, t, t)
+            u = _tiff_lzw_emit!(tgt, nt, h, K - 1, u)
+        else
+            # UTIF decodes a code past the next table entry as that entry and
+            # then builds on the undefined entry it named.
+            _image_format_error("TIFF LZW data is corrupt: code $c is past the next table entry $K")
+        end
+        t = c
+    end
+    return nothing
+end
+
+@inline _tiff_byte_or_zero(data::Vector{UInt8}, n::Int, s::Int) =
+    s < n ? Int(@inbounds data[s + 1]) : 0
+
+@inline function _tiff_lzw_code(data::Vector{UInt8}, n::Int, e::Int, V::Int)
+    s = e >>> 3
+    A = (_tiff_byte_or_zero(data, n, s) << 16) | (_tiff_byte_or_zero(data, n, s + 1) << 8) |
+        _tiff_byte_or_zero(data, n, s + 2)
+    return (A >>> (24 - (e & 7) - V)) & ((1 << V) - 1)
+end
+
+@inline function _tiff_lzw_emit!(tgt::Vector{UInt8}, nt::Int, h::Vector{UInt32}, code::Int, u::Int)
+    A = code << 2
+    j = Int(@inbounds h[A + 3])
+    a = u + j - 1
+    @inbounds while A != 65535
+        a < nt && (tgt[a + 1] = h[A + 1] % UInt8)
+        a -= 1
+        A = Int(h[A + 2])
+    end
+    return u + j
+end
+
+@inline function _tiff_lzw_add!(h::Vector{UInt32}, K::Int, V::Int, s::Int, c::Int)
+    j = K << 2
+    if j < 16384
+        a = s << 2
+        @inbounds begin
+            h[j + 1] = h[(c << 2) + 4]
+            h[j + 2] = a
+            h[j + 3] = h[a + 3] + 1
+            h[j + 4] = h[a + 4]
+        end
+    end
+    K += 1
+    (K + 1 == 1 << V && V != 12) && (V += 1)
+    return K, V
+end
+
+const _TIFF_INFLATE_LIMIT_MSG = "DEFLATE output exceeds expected size"
+
+# Compression = 8 or 32946: UTIF inflates the bytes between the two-byte zlib
+# header and the four-byte Adler-32 trailer, and drops a strip whose output
+# would not fit in the buffer.
+function _tiff_deflate!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+    len >= 6 || _image_format_error("TIFF Deflate strip or tile at offset $off is shorter than its zlib framing")
+    src = view(ctx.bytes, (off + 3):(off + len - 4))
+    room = length(tgt) - toff
+    out = try
+        _inflate_stream!(_BitReader(src), room)
+    catch err
+        err isa ErrorException || rethrow()
+        err.msg == _TIFF_INFLATE_LIMIT_MSG && return nothing
+        _image_format_error("TIFF Deflate data at offset $off is corrupt: $(err.msg)")
+    end
+    copyto!(tgt, toff + 1, out, 1, length(out))
+    return nothing
+end
+
+# Compression = 7: UTIF.decode._decodeNewJPEG joins JPEGTables (without its
+# EOI) and the strip (without its SOI), decodes it to RGB and copies the
+# samples. UTIF decodes with its own pdf.js-derived decoder; Diff3D uses its
+# libjpeg-turbo decoder (see `load_tiff`).
+function _tiff_jpeg!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+    data = ctx.bytes
+    tables = ctx.jpeg_tables
+    buf = if !isempty(tables)
+        b = UInt8[]
+        sizehint!(b, length(tables) + len)
+        for i in 1:(length(tables) - 1)
+            (tables[i] == 0xff && tables[i + 1] == 0xd9) && break
+            push!(b, tables[i])
+        end
+        if len >= 2 && !(data[off + 1] == 0xff && data[off + 2] == 0xd8)
+            push!(b, data[off + 1], data[off + 2])
+        end
+        for i in 2:(len - 1)
+            push!(b, data[off + i + 1])
+        end
+        b
+    else
+        data[(off + 1):(off + len)]
+    end
+    img = _as_argument_error(() -> _jpeg_decode_rgb8(buf), "TIFF JPEG strip or tile at offset $off")
+    H, W = size(img, 1), size(img, 2)
+    nt = length(tgt)
+    @inbounds for y in 1:H, x in 1:W, c in 1:3
+        q = toff + ((y - 1) * W + (x - 1)) * 3 + c
+        q <= nt && (tgt[q] = img[y, x, c])
+    end
+    ctx.photometric == 6 && (ctx.photometric = 2)
+    return nothing
+end
+
+# Compression = 32809: UTIF.decode._decodeThunder (4-bit ThunderScan). The
+# nibble for output position q goes to the high half when q is even.
+const _TIFF_THUNDER_D2 = (0, 1, 0, -1)
+const _TIFF_THUNDER_D3 = (0, 1, 2, 3, 0, -3, -2, -1)
+
+@inline function _tiff_thunder_put!(tgt::Vector{UInt8}, nt::Int, q::Int, v::Int)
+    k = q >>> 1
+    k < nt && (@inbounds tgt[k + 1] = (Int(tgt[k + 1]) | (v << (4 * ((1 - q) & 1)))) % UInt8)
+    return nothing
+end
+
+function _tiff_thunder!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+    data = ctx.bytes
+    nt = length(tgt)
+    lim = off + len
+    qoff = toff * 2
+    px = 0
+    @inbounds while off < lim && (qoff >>> 1) < nt
+        b = Int(data[off + 1])
+        msk = b >>> 6
+        n = b & 63
+        off += 1
+        if msk == 3
+            px = n & 15
+            _tiff_thunder_put!(tgt, nt, qoff, px)
+            qoff += 1
+        elseif msk == 0
+            for _ in 1:n
+                _tiff_thunder_put!(tgt, nt, qoff, px)
+                qoff += 1
+            end
+        elseif msk == 2
+            for i in 0:1
+                d = (n >>> (3 * (1 - i))) & 7
+                if d != 4
+                    px += _TIFF_THUNDER_D3[d + 1]
+                    _tiff_thunder_put!(tgt, nt, qoff, px)
+                    qoff += 1
+                end
+            end
+        else
+            for i in 0:2
+                d = (n >>> (2 * (2 - i))) & 3
+                if d != 2
+                    px += _TIFF_THUNDER_D2[d + 1]
+                    _tiff_thunder_put!(tgt, nt, qoff, px)
+                    qoff += 1
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# ---- CCITT T.4 / T.6: UTIF.decode._decodeG2/_decodeG3/_decodeG4 ----
+# UTIF matches the bits read so far, as a string, against the run-length code
+# tables (UTIF.decode._lens) and the 2-D mode codes. Here a word of `len` bits
+# with value `v` is keyed by (1 << len) | v. A coded line longer than the
+# width is an error (UTIF stops producing rows).
+
+const _TIFF_CCITT_LENS = let
+    termW = split("00110101,000111,0111,1000,1011,1100,1110,1111,10011,10100,00111,01000,001000,000011,110100,110101," *
+                  "101010,101011,0100111,0001100,0001000,0010111,0000011,0000100,0101000,0101011,0010011,0100100,0011000,00000010,00000011,00011010," *
+                  "00011011,00010010,00010011,00010100,00010101,00010110,00010111,00101000,00101001,00101010,00101011,00101100,00101101,00000100,00000101,00001010," *
+                  "00001011,01010010,01010011,01010100,01010101,00100100,00100101,01011000,01011001,01011010,01011011,01001010,01001011,00110010,00110011,00110100", ",")
+    termB = split("0000110111,010,11,10,011,0011,0010,00011,000101,000100,0000100,0000101,0000111,00000100,00000111,000011000," *
+                  "0000010111,0000011000,0000001000,00001100111,00001101000,00001101100,00000110111,00000101000,00000010111,00000011000,000011001010,000011001011,000011001100,000011001101,000001101000,000001101001," *
+                  "000001101010,000001101011,000011010010,000011010011,000011010100,000011010101,000011010110,000011010111,000001101100,000001101101,000011011010,000011011011,000001010100,000001010101,000001010110,000001010111," *
+                  "000001100100,000001100101,000001010010,000001010011,000000100100,000000110111,000000111000,000000100111,000000101000,000001011000,000001011001,000000101011,000000101100,000001011010,000001100110,000001100111", ",")
+    makeW = split("11011,10010,010111,0110111,00110110,00110111,01100100,01100101,01101000,01100111,011001100,011001101,011010010,011010011,011010100,011010101,011010110," *
+                  "011010111,011011000,011011001,011011010,011011011,010011000,010011001,010011010,011000,010011011", ",")
+    makeB = split("0000001111,000011001000,000011001001,000001011011,000000110011,000000110100,000000110101,0000001101100,0000001101101,0000001001010,0000001001011,0000001001100," *
+                  "0000001001101,0000001110010,0000001110011,0000001110100,0000001110101,0000001110110,0000001110111,0000001010010,0000001010011,0000001010100,0000001010101,0000001011010," *
+                  "0000001011011,0000001100100,0000001100101", ",")
+    makeA = split("00000001000,00000001100,00000001101,000000010010,000000010011,000000010100,000000010101,000000010110,000000010111,000000011100,000000011101,000000011110,000000011111", ",")
+    tables = (fill(Int32(-1), 1 << 14), fill(Int32(-1), 1 << 14))
+    for (tbl, term, make) in ((tables[1], termW, makeW), (tables[2], termB, makeB))
+        for (codes, i0, inc) in ((term, 0, 1), (make, 64, 64), (makeA, 1792, 64))
+            for (i, c) in enumerate(codes)
+                tbl[((1 << length(c)) | parse(Int, c; base=2)) + 1] = i0 + (i - 1) * inc
+            end
+        end
+    end
+    tables
+end
+
+const _TIFF_CCITT_MAX_CODE_BITS = 13
+
+@inline function _ccitt_lookup(clr::Int, wlen::Int, wval::UInt64)
+    wlen <= _TIFF_CCITT_MAX_CODE_BITS || return -1
+    key = (1 << wlen) | Int(wval & ((UInt64(1) << wlen) - 1))
+    return Int(@inbounds _TIFF_CCITT_LENS[clr + 1][key + 1])
+end
+
+# UTIF.decode._dmap: vertical-mode codes and their offsets.
+@inline function _ccitt_vertical(wlen::Int, wval::UInt64)
+    wlen == 1 && wval == 0x1 && return 0
+    if wlen == 3
+        wval == 0x3 && return 1
+        wval == 0x2 && return -1
+    elseif wlen == 6
+        wval == 0x3 && return 2
+        wval == 0x2 && return -2
+    elseif wlen == 7
+        wval == 0x3 && return 3
+        wval == 0x2 && return -3
+    end
+    return typemin(Int)
+end
+
+# One decoded line and the changing elements of the reference line
+# (UTIF.decode._makeDiff: position and new colour, then (len, 0), (len, 1)).
+mutable struct _CcittState
+    line::Vector{Int8}
+    nline::Int
+    width::Int
+    pos::Vector{Int}
+    col::Vector{Int8}
+    npos::Int
+end
+
+function _CcittState(w::Int)
+    st = _CcittState(Vector{Int8}(undef, w), 0, w, Vector{Int}(undef, w + 3),
+                     Vector{Int8}(undef, w + 3), 0)
+    fill!(st.line, Int8(0))
+    st.nline = w
+    _ccitt_make_diff!(st)
+    st.nline = 0
+    return st
+end
+
+function _ccitt_add!(st::_CcittState, n::Int, clr::Int)
+    n <= 0 && return nothing
+    n <= st.width - st.nline ||
+        _image_format_error("TIFF CCITT data is corrupt: a coded line is longer than the image width $(st.width)")
+    fill!(view(st.line, (st.nline + 1):(st.nline + n)), Int8(clr))
+    st.nline += n
+    return nothing
+end
+
+# Reference line from the current line (positions are 0-based like UTIF's).
+function _ccitt_make_diff!(st::_CcittState)
+    k = 0
+    line = st.line
+    len = st.nline
+    @inbounds begin
+        if len >= 1 && line[1] == 1
+            k += 1; st.pos[k] = 0; st.col[k] = 1
+        end
+        for i in 1:(len - 1)
+            if line[i] != line[i + 1]
+                k += 1; st.pos[k] = i; st.col[k] = line[i + 1]
+            end
+        end
+        k += 1; st.pos[k] = len; st.col[k] = 0
+        k += 1; st.pos[k] = len; st.col[k] = 1
+    end
+    st.npos = k
+    return nothing
+end
+
+# UTIF.decode._findDiff: the first changing element at or after x with colour
+# clr. Positions are non-decreasing, so a binary search finds the first one at
+# or after x.
+function _ccitt_find(st::_CcittState, x::Int, clr::Int)
+    lo, hi = 1, st.npos + 1
+    @inbounds while lo < hi
+        mid = (lo + hi) >>> 1
+        st.pos[mid] >= x ? (hi = mid) : (lo = mid + 1)
+    end
+    @inbounds for i in lo:st.npos
+        st.col[i] == clr && return st.pos[i]
+    end
+    _image_format_error("TIFF CCITT data is corrupt: a 2-D code refers past the reference line")
+end
+
+function _ccitt_write!(st::_CcittState, tgt::Vector{UInt8}, boff::Int)
+    nt = length(tgt)
+    @inbounds for i in 0:(st.nline - 1)
+        if st.line[i + 1] == 1
+            q = (boff + i) >>> 3
+            q < nt && (tgt[q + 1] |= UInt8(1) << (7 - ((boff + i) & 7)))
+        end
+    end
+    return nothing
+end
+
+@inline function _ccitt_bit(data::Vector{UInt8}, boff::Int, fo::Int)
+    b = @inbounds data[(boff >>> 3) + 1]
+    return fo == 1 ? Int((b >>> (7 - (boff & 7))) & 0x1) : Int((b >>> (boff & 7)) & 0x1)
+end
+
+# 2-D mode codes (pass "0001", horizontal "001", vertical) for G3 2-D lines and
+# G4. Returns (a0, clr, horizontal, matched).
+@inline function _ccitt_2d_step!(st::_CcittState, a0::Int, clr::Int, wlen::Int, wval::UInt64)
+    if wlen == 4 && wval == 0x1
+        b1 = _ccitt_find(st, a0 + (a0 == 0 ? 0 : 1), 1 - clr)
+        b2 = _ccitt_find(st, b1, clr)
+        _ccitt_add!(st, b2 - a0, clr)
+        return b2, clr, false, true
+    elseif wlen == 3 && wval == 0x1
+        return a0, clr, true, true
+    end
+    d = _ccitt_vertical(wlen, wval)
+    if d != typemin(Int)
+        b1 = _ccitt_find(st, a0 + (a0 == 0 ? 0 : 1), 1 - clr)
+        a1 = b1 + d
+        _ccitt_add!(st, a1 - a0, clr)
+        return a1, 1 - clr, false, true
+    end
+    return a0, clr, false, false
+end
+
+# Bits past the end of the file read as 0 in UTIF; no code is all zeros, so
+# decoding stops there without changing the output.
+function _tiff_g4!(ctx::_TiffDecodeContext, off::Int, slen::Int, tgt::Vector{UInt8}, toff::Int, w::Int)
+    data = ctx.bytes
+    fo = ctx.fill_order
+    st = _CcittState(w)
+    boff = off << 3
+    stop = min(off + slen, length(data))
+    wlen = 0; wval = UInt64(0); runlen = 0
+    a0 = 0; clr = 0; y = 0
+    horizontal = false; to_read = 0
+    bipl = cld(w, 8) * 8
+    while (boff >>> 3) < stop
+        bit = _ccitt_bit(data, boff, fo)
+        boff += 1
+        wlen = min(wlen + 1, 64); wval = (wval << 1) | UInt64(bit)
+        if horizontal
+            dl = _ccitt_lookup(clr, wlen, wval)
+            if dl >= 0
+                wlen = 0; wval = UInt64(0); runlen += dl
+                if dl < 64
+                    _ccitt_add!(st, runlen, clr)
+                    a0 += runlen; clr = 1 - clr; runlen = 0
+                    to_read -= 1
+                    to_read == 0 && (horizontal = false)
+                end
+            end
+        else
+            a0, clr, horizontal, matched = _ccitt_2d_step!(st, a0, clr, wlen, wval)
+            if matched
+                wlen = 0; wval = UInt64(0)
+                horizontal && (to_read = 2)
+            end
+        end
+        if st.nline == w && !horizontal
+            _ccitt_write!(st, tgt, toff * 8 + y * bipl)
+            clr = 0; y += 1; a0 = 0
+            _ccitt_make_diff!(st)
+            st.nline = 0
+        end
+    end
+    return nothing
+end
+
+function _tiff_g3!(ctx::_TiffDecodeContext, off::Int, slen::Int, tgt::Vector{UInt8}, toff::Int, w::Int)
+    data = ctx.bytes
+    fo = ctx.fill_order
+    two_dim = ctx.t4_2d
+    st = _CcittState(w)
+    st.nline = w                 # UTIF starts from a line of w zeros
+    st.npos = 0                  # and no reference line
+    boff = off << 3
+    stop = min(off + slen, length(data))
+    wlen = 0; wval = UInt64(0); runlen = 0
+    a0 = 0; clr = 0; y = -1
+    horizontal = false; to_read = 0; is1d = true
+    bipl = cld(w, 8) * 8
+    while (boff >>> 3) < stop
+        bit = _ccitt_bit(data, boff, fo)
+        boff += 1
+        wlen = min(wlen + 1, 64); wval = (wval << 1) | UInt64(bit)
+        if is1d || horizontal
+            dl = _ccitt_lookup(clr, wlen, wval)
+            if dl >= 0
+                wlen = 0; wval = UInt64(0); runlen += dl
+                if dl < 64
+                    _ccitt_add!(st, runlen, clr)
+                    if !is1d
+                        a0 += runlen
+                        to_read -= 1
+                        to_read == 0 && (horizontal = false)
+                    end
+                    clr = 1 - clr; runlen = 0
+                end
+            end
+        else
+            st.npos == 0 && _image_format_error("TIFF CCITT data is corrupt: a 2-D line has no reference line")
+            a0, clr, horizontal, matched = _ccitt_2d_step!(st, a0, clr, wlen, wval)
+            if matched
+                wlen = 0; wval = UInt64(0)
+                horizontal && (to_read = 2)
+            end
+        end
+        if wlen >= 12 && (wval & 0xfff) == 0x001      # EOL "000000000001"
+            y >= 0 && _ccitt_write!(st, tgt, toff * 8 + y * bipl)
+            if two_dim
+                is1d = (boff >>> 3) < length(data) && _ccitt_bit(data, boff, fo) == 1
+                boff += 1
+            end
+            wlen = 0; wval = UInt64(0); clr = 0; y += 1; a0 = 0
+            _ccitt_make_diff!(st)
+            st.nline = 0
+        end
+    end
+    st.nline == w && _ccitt_write!(st, tgt, toff * 8 + y * bipl)
+    return nothing
+end
+
+function _tiff_g2!(ctx::_TiffDecodeContext, off::Int, slen::Int, tgt::Vector{UInt8}, toff::Int, w::Int)
+    data = ctx.bytes
+    fo = ctx.fill_order
+    st = _CcittState(w)
+    boff = off << 3
+    stop = min(off + slen, length(data))
+    wlen = 0; wval = UInt64(0)
+    clr = 0; y = 0
+    bipl = cld(w, 8) * 8
+    while (boff >>> 3) < stop
+        bit = _ccitt_bit(data, boff, fo)
+        boff += 1
+        wlen = min(wlen + 1, 64); wval = (wval << 1) | UInt64(bit)
+        len = _ccitt_lookup(clr, wlen, wval)
+        if len >= 0
+            _ccitt_add!(st, len, clr)
+            wlen = 0; wval = UInt64(0)
+            len < 64 && (clr = 1 - clr)
+            if st.nline == w
+                _ccitt_write!(st, tgt, toff * 8 + y * bipl)
+                st.nline = 0; y += 1; clr = 0
+                (boff & 7) != 0 && (boff += 8 - (boff & 7))
+                len >= 64 && (boff += 8)
+            end
+        end
+    end
+    return nothing
+end
+
+# ---- UTIF.decode._decompress: dispatch, 16-bit byte swap and predictors ----
+
+@inline _tiff_get(tgt::Vector{UInt8}, nt::Int, i::Int) = i < nt ? Int(@inbounds tgt[i + 1]) : 0
+@inline function _tiff_set!(tgt::Vector{UInt8}, nt::Int, i::Int, v::Int)
+    i < nt && (@inbounds tgt[i + 1] = v % UInt8)
+    return nothing
+end
+
+function _tiff_decompress!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8},
+                           toff::Int, w::Int, h::Int, lzw::Vector{UInt32}, row::Vector{UInt8})
+    toff < length(tgt) || return nothing          # nothing of this strip is kept
+    (off >= 0 && len >= 0 && off + len <= length(ctx.bytes)) ||
+        _image_format_error("TIFF strip or tile at offset $off ($len bytes) runs past the end of the file")
+    cmpr = ctx.cmpr
+    if cmpr == 1
+        _tiff_copy!(ctx, off, len, tgt, toff)
+    elseif cmpr == 2
+        _tiff_g2!(ctx, off, len, tgt, toff, w)
+    elseif cmpr == 3
+        _tiff_g3!(ctx, off, len, tgt, toff, w)
+    elseif cmpr == 4
+        _tiff_g4!(ctx, off, len, tgt, toff, w)
+    elseif cmpr == 5
+        _tiff_lzw!(ctx, off, len, tgt, toff, lzw)
+    elseif cmpr == 7
+        _tiff_jpeg!(ctx, off, len, tgt, toff)
+    elseif cmpr == 8 || cmpr == 32946
+        _tiff_deflate!(ctx, off, len, tgt, toff)
+    elseif cmpr == 32773
+        _tiff_packbits!(ctx, off, len, tgt, toff)
+    else
+        _tiff_thunder!(ctx, off, len, tgt, toff)
+    end
+    bps = ctx.bps
+    noc = ctx.noc
+    bpp = (bps * noc) >>> 3
+    bpl = cld(bps * noc * w, 8)
+    nt = length(tgt)
+    if ctx.swap16
+        @inbounds for y in 0:(h - 1)
+            roff = toff + y * bpl
+            roff >= nt && break
+            for x in 1:2:(bpl - 1)
+                i = roff + x
+                if i < nt
+                    tgt[i + 1], tgt[i] = tgt[i], tgt[i + 1]
+                elseif i - 1 < nt
+                    tgt[i] = 0x00             # swapped with an undefined byte
+                end
+            end
+        end
+    end
+    if ctx.predictor == 2
+        @inbounds for y in 0:(h - 1)
+            ntoff = toff + y * bpl
+            ntoff >= nt && break
+            if bps == 16
+                for j in bpp:2:(bpl - 1)
+                    k = ntoff + j
+                    nv = ((_tiff_get(tgt, nt, k + 1) << 8) | _tiff_get(tgt, nt, k)) +
+                         ((_tiff_get(tgt, nt, k - bpp + 1) << 8) | _tiff_get(tgt, nt, k - bpp))
+                    _tiff_set!(tgt, nt, k, nv & 255)
+                    _tiff_set!(tgt, nt, k + 1, (nv >>> 8) & 255)
+                end
+            elseif noc == 3
+                for j in 3:3:(bpl - 1), c in 0:2
+                    k = ntoff + j + c
+                    _tiff_set!(tgt, nt, k, (_tiff_get(tgt, nt, k) + _tiff_get(tgt, nt, k - 3)) & 255)
+                end
+            else
+                for j in bpp:(bpl - 1)
+                    k = ntoff + j
+                    _tiff_set!(tgt, nt, k, (_tiff_get(tgt, nt, k) + _tiff_get(tgt, nt, k - bpp)) & 255)
+                end
+            end
+        end
+    elseif ctx.predictor == 3
+        _tiff_float_predictor!(tgt, toff, h, bpl, noc, ctx.file_le, row)
+    end
+    return nothing
+end
+
+# Predictor = 3 (floating point, Adobe Photoshop TIFF Technical Note 3), which
+# UTIF ignores: undo the byte-wise horizontal differencing (stride = samples
+# per pixel), then regroup the byte planes (most significant first) into
+# 32-bit samples in the file's byte order, as uncompressed data would be.
+function _tiff_float_predictor!(tgt::Vector{UInt8}, toff::Int, h::Int, bpl::Int,
+                                noc::Int, file_le::Bool, row::Vector{UInt8})
+    nt = length(tgt)
+    wc = bpl ÷ 4
+    @inbounds for y in 0:(h - 1)
+        r0 = toff + y * bpl
+        r0 + bpl <= nt || break
+        for i in (noc + 1):bpl
+            tgt[r0 + i] += tgt[r0 + i - noc]
+        end
+        copyto!(row, 1, tgt, r0 + 1, bpl)
+        for k in 0:(wc - 1), b in 0:3
+            src = row[b * wc + k + 1]                  # byte plane b: significance 3 - b
+            tgt[r0 + 4k + (file_le ? 3 - b : b) + 1] = src
+        end
+    end
+    return nothing
+end
+
+# UTIF._copyTile
+function _tiff_copy_tile!(tb::Vector{UInt8}, tw::Int, th::Int, b::Vector{UInt8}, w::Int,
+                          h::Int, xoff::Int, yoff::Int)
+    xlim = min(tw, w - xoff)
+    ylim = min(th, h - yoff)
+    nb = length(b)
+    ntb = length(tb)
+    @inbounds for y in 0:(ylim - 1)
+        tof = (yoff + y) * w + xoff
+        sof = y * tw
+        for x in 0:(xlim - 1)
+            tof + x < nb || break
+            b[tof + x + 1] = sof + x < ntb ? tb[sof + x + 1] : 0x00
+        end
+    end
+    return nothing
+end
+
+const _TIFF_COMPRESSION_NAMES = Dict(
+    6 => "old-style JPEG (6)", 9 => "JPEG XL / VC-5 (9)", 32767 => "Sony ARW (32767)",
+    34316 => "Panasonic RW2 (34316)", 34676 => "SGI LogLuv32 (34676)",
+    34677 => "SGI LogLuv24 (34677)", 34712 => "JPEG 2000 (34712)", 34713 => "Nikon NEF (34713)",
+    34887 => "LERC (34887)", 34892 => "lossy JPEG (34892)", 34925 => "LZMA (34925)",
+    50000 => "Zstandard (50000)", 50001 => "WebP (50001)", 32771 => "NeXT 2-bit (32771)")
+
+# Maximum decoded bytes per file byte for each compression (no slack for
+# uncompressed data, which must lie in the file; its buffer can be up to 1.5
+# times the data for 2x1-subsampled YCbCr, so 2 is allowed): PackBits repeats one byte
+# 128 times from 2, an LZW code of 12 bits yields at most 3839 bytes, DEFLATE
+# at most 1032 bytes per byte, a baseline JPEG block needs 2 bits, and a
+# ThunderScan byte expands to 63 4-bit pixels.
+function _tiff_max_ratio(cmpr::Int)
+    cmpr == 1 && return 2
+    cmpr == 32773 && return 64
+    cmpr == 5 && return 2560
+    (cmpr == 8 || cmpr == 32946) && return 1032
+    cmpr == 7 && return 1024
+    cmpr == 32809 && return 32
+    return 4096                                  # CCITT
+end
+
+const _TIFF_DECODE_SLACK = 1 << 24
+
+# Decode the strips or tiles at `soff`/`bcnt` (0-based offsets, used from
+# index `first`) into a `w`×`h` buffer of `bipp`-bit pixels laid out as
+# UTIF.decodeImage does. Returns the number of decoded bytes (UTIF's
+# ceil(bilen / 8)).
+function _tiff_decode_into!(ctx::_TiffDecodeContext, buf::Vector{UInt8}, w::Int, h::Int,
+                            bipp::Int, soff::Vector{Int}, bcnt::Vector{Int}, first::Int,
+                            tiled::Bool, tw::Int, th::Int, rps::Int, nchunks::Int,
+                            lzw::Vector{UInt32}, row::Vector{UInt8})
+    if tiled
+        tx = cld(w, tw)
+        ty = cld(h, th)
+        tbuff = zeros(UInt8, cld(tw * th * bipp, 8))
+        for y in 0:(ty - 1), x in 0:(tx - 1)
+            i = first + y * tx + x
+            fill!(tbuff, 0x00)
+            _tiff_decompress!(ctx, soff[i + 1], bcnt[i + 1], tbuff, 0, tw, th, lzw, row)
+            _tiff_copy_tile!(tbuff, cld(tw * bipp, 8), th, buf, cld(w * bipp, 8), h,
+                             cld(x * tw * bipp, 8), y * th)
+        end
+        return length(buf)
+    end
+    bipl = cld(w * bipp, 8) * 8
+    bilen = 0
+    for k in 0:(nchunks - 1)
+        i = first + k
+        _tiff_decompress!(ctx, soff[i + 1], bcnt[i + 1], buf, cld(bilen, 8), w, rps, lzw, row)
+        bilen += bipl * rps
+    end
+    return cld(min(bilen, length(buf) * 8), 8)
+end
+
+# Validate the photometric interpretation, sample layout and the UTIF.toRGBA8
+# branch that will convert the image, before anything is decoded.
+function _tiff_check_conversion(intp::Int, bps::Int, smpls::Int, sfmt::Int, ifd::_TiffIFD,
+                                bytes, tiled::Bool, w::Int, cmpr::Int)
+    combo = "photometric interpretation $intp with $smpls $bps-bit sample(s)"
+    if intp == 0 || intp == 1
+        if intp == 1 && bps == 32 && sfmt != 3
+            _image_format_error("TIFF greyscale images with 32-bit samples must be floating point (SampleFormat 3)")
+        end
+        bps in (1, 2, 4, 8, 16) || (intp == 1 && bps == 32) ||
+            _image_format_error("TIFF $combo is not supported")
+        # UTIF skips extra samples only for 8-bit black-is-zero data and
+        # misreads the others.
+        smpls == 1 || (intp == 1 && bps == 8) ||
+            _image_format_error("TIFF greyscale $combo is not supported: three.js (UTIF) reads it with the wrong sample stride")
+        intp == 1 && bps == 32 && !ifd.le &&
+            _image_format_error("TIFF big-endian 32-bit greyscale samples are not supported: three.js (UTIF) reads them as little-endian")
+    elseif intp == 2
+        ok = (bps == 8 && smpls != 2) || (bps == 16 && smpls in (3, 4)) ||
+             (bps == 32 && smpls in (3, 4))
+        ok || _image_format_error("TIFF RGB $combo is not supported")
+    elseif intp == 3
+        bps in (1, 2, 4, 8) || _image_format_error("TIFF palette $combo is not supported")
+        smpls == 1 || bps == 8 ||
+            _image_format_error("TIFF palette $combo is not supported: three.js (UTIF) reads it with the wrong sample stride")
+        _tiff_has(ifd, 320) || _image_format_error("TIFF palette image has no ColorMap")
+    elseif intp == 5
+        (bps == 8 && smpls >= 4) || _image_format_error("TIFF CMYK $combo is not supported")
+    elseif intp == 6
+        cmpr == 7 && return nothing
+        (bps == 8 && smpls == 3) || _image_format_error("TIFF YCbCr $combo is not supported")
+        tiled && _image_format_error("TIFF tiled YCbCr images are not supported")
+        _tiff_has(ifd, 278) || _image_format_error("TIFF YCbCr image has no RowsPerStrip")
+        sub = _tiff_has(ifd, 530) ? _tiff_ints(bytes, ifd, 530) : [2, 2]
+        sub == [2, 1] || _image_format_error("TIFF YCbCr subsampling $(join(sub, "x")) is not supported; three.js (UTIF) decodes only 2x1")
+        iseven(w) || _image_format_error("TIFF YCbCr images must have an even width")
+    elseif intp == 32803
+        _image_format_error("TIFF colour filter array (raw sensor) images are not supported")
+    else
+        _image_format_error("TIFF photometric interpretation $intp is not supported")
+    end
+    return nothing
+end
+
+# JavaScript `~~x` stored into a Uint8Array: truncate, wrap modulo 256; NaN
+# and infinities become 0.
+@inline _js_uint8(x::Float64) = isfinite(x) ? UInt8(mod(trunc(x), 256.0)) : 0x00
+
+@inline function _tiff_f32le(d::AbstractVector{UInt8}, p::Int)
+    return reinterpret(Float32, UInt32(d[p]) | (UInt32(d[p + 1]) << 8) |
+                                (UInt32(d[p + 2]) << 16) | (UInt32(d[p + 3]) << 24))
+end
+
+# UTIF.toRGBA8's gamma table (pmap) for 32-bit RGB floats: sRGB encoding of
+# k / 65535, as Float64 values.
+const _TIFF_SRGB_TABLE = let
+    g(x) = x < 0.0031308 ? 12.92 * x : 1.055 * x^(1.0 / 2.4) - 0.055
+    [g(k / 65535) for k in 0:65535]
+end
+
+# UTIF.toRGBA8 for a decoded buffer `data` holding `dlen` bytes.
+function _tiff_to_rgba8(data::Vector{UInt8}, dlen::Int, w::Int, h::Int, intp::Int, bps::Int,
+                        smpls::Int, ifd::_TiffIFD, bytes, scratch_rps::Int)
+    area = w * h
+    img = zeros(UInt8, 4 * area)
+    bpl = cld(smpls * bps * w, 8)
+    @inbounds if intp == 0
+        for y in 0:(h - 1)
+            off = y * bpl
+            io = y * w
+            for i in 0:(w - 1)
+                qi = (io + i) << 2
+                v = if bps == 1
+                    (1 - ((data[off + (i >> 3) + 1] >> (7 - (i & 7))) & 1)) * 255
+                elseif bps == 2
+                    (3 - ((data[off + (i >> 2) + 1] >> (6 - 2 * (i & 3))) & 3)) * 85
+                elseif bps == 4
+                    (15 - ((data[off + (i >> 1) + 1] >> (4 - 4 * (i & 1))) & 15)) * 17
+                elseif bps == 8
+                    255 - data[off + i + 1]
+                else
+                    o = off + 2i
+                    px = (Int(data[o + 2]) << 8) | data[o + 1]
+                    min(255, 255 - (px >> 8))
+                end
+                img[qi + 1] = img[qi + 2] = img[qi + 3] = v % UInt8
+                img[qi + 4] = 0xff
+            end
+        end
+    elseif intp == 1
+        for y in 0:(h - 1)
+            off = y * bpl
+            io = y * w
+            for i in 0:(w - 1)
+                qi = (io + i) << 2
+                v = if bps == 1
+                    ((data[off + (i >> 3) + 1] >> (7 - (i & 7))) & 1) * 0xff
+                elseif bps == 2
+                    ((data[off + (i >> 2) + 1] >> (6 - 2 * (i & 3))) & 3) * 0x55
+                elseif bps == 4
+                    ((data[off + (i >> 1) + 1] >> (4 - 4 * (i & 1))) & 15) * 0x11
+                elseif bps == 8
+                    data[off + i * smpls + 1]
+                elseif bps == 16
+                    o = off + 2i
+                    UInt8(min(255, ((Int(data[o + 2]) << 8) | data[o + 1]) >> 8))
+                else
+                    _js_uint8(0.5 + 255 * Float64(_tiff_f32le(data, off + 4i + 1)))
+                end
+                img[qi + 1] = img[qi + 2] = img[qi + 3] = v
+                img[qi + 4] = 0xff
+            end
+        end
+    elseif intp == 2
+        if bps == 8
+            if smpls == 1
+                for i in 0:(area - 1)
+                    img[4i + 1] = img[4i + 2] = img[4i + 3] = data[i + 1]
+                    img[4i + 4] = 0xff
+                end
+            elseif smpls == 3
+                for i in 0:(area - 1)
+                    ti = 3i
+                    img[4i + 1] = data[ti + 1]; img[4i + 2] = data[ti + 2]; img[4i + 3] = data[ti + 3]
+                    img[4i + 4] = 0xff
+                end
+            else
+                for i in 0:(area - 1)
+                    ti = i * smpls
+                    img[4i + 1] = data[ti + 1]; img[4i + 2] = data[ti + 2]
+                    img[4i + 3] = data[ti + 3]; img[4i + 4] = data[ti + 4]
+                end
+            end
+        elseif bps == 16
+            for i in 0:(area - 1)
+                ti = smpls == 4 ? 8i + 1 : 6i + 1
+                img[4i + 1] = data[ti + 1]; img[4i + 2] = data[ti + 3]; img[4i + 3] = data[ti + 5]
+                img[4i + 4] = smpls == 4 ? data[ti + 7] : 0xff
+            end
+        else
+            # The whole buffer is read as little-endian Float32s; if any is
+            # negative UTIF assumes big-endian data and byte-swaps every word
+            # (Math.min propagates NaN, which disables the swap).
+            nf = length(data) >>> 2
+            mn = 0.0
+            for k in 0:(nf - 1)
+                v = Float64(_tiff_f32le(data, 4k + 1))
+                mn = (isnan(mn) || isnan(v)) ? NaN : min(mn, v)
+            end
+            if mn < 0
+                for k in 0:4:(dlen - 1)
+                    k + 3 < length(data) || break
+                    data[k + 1], data[k + 4] = data[k + 4], data[k + 1]
+                    data[k + 2], data[k + 3] = data[k + 3], data[k + 2]
+                end
+            end
+            gam(k) = begin
+                cv = Float64(_tiff_f32le(data, 4k + 1))
+                cv = isnan(cv) ? NaN : max(0.0, min(1.0, cv))
+                idx = isnan(cv) ? 0 : Int(trunc(0.5 + cv * 65535))
+                Float64(Float32(_TIFF_SRGB_TABLE[idx + 1]))
+            end
+            for i in 0:(area - 1)
+                ti = i * smpls
+                img[4i + 1] = _js_uint8(0.5 + gam(ti) * 255)
+                img[4i + 2] = _js_uint8(0.5 + gam(ti + 1) * 255)
+                img[4i + 3] = _js_uint8(0.5 + gam(ti + 2) * 255)
+                img[4i + 4] = smpls == 4 ? _js_uint8(0.5 + gam(ti + 3) * 255) : 0xff
+            end
+        end
+    elseif intp == 3
+        map = _tiff_ints(bytes, ifd, 320)
+        nmap = length(map)
+        cn = 1 << bps
+        nexta = bps == 8 && smpls > 1 && _tiff_has(ifd, 338) &&
+                _tiff_first(bytes, ifd, 338, 0) != 0
+        mapv(k) = k < nmap ? (map[k + 1] >> 8) % UInt8 : 0x00
+        for y in 0:(h - 1), x in 0:(w - 1)
+            qi = (y * w + x) << 2
+            dof = y * bpl
+            mi = if bps == 1
+                Int((data[dof + (x >>> 3) + 1] >>> (7 - (x & 7))) & 1)
+            elseif bps == 2
+                Int((data[dof + (x >>> 2) + 1] >>> (6 - 2 * (x & 3))) & 3)
+            elseif bps == 4
+                Int((data[dof + (x >>> 1) + 1] >>> (4 - 4 * (x & 1))) & 15)
+            else
+                Int(data[dof + x * smpls + 1])
+            end
+            img[qi + 1] = mapv(mi); img[qi + 2] = mapv(cn + mi); img[qi + 3] = mapv(2cn + mi)
+            img[qi + 4] = nexta ? data[dof + x * smpls + 2] : 0xff
+        end
+    elseif intp == 5
+        got_alpha = smpls > 4
+        for i in 0:(area - 1)
+            si = i * smpls
+            C = 255 - Int(data[si + 1]); M = 255 - Int(data[si + 2]); Y = 255 - Int(data[si + 3])
+            K = (255 - Int(data[si + 4])) * (1 / 255)
+            img[4i + 1] = UInt8(trunc(C * K + 0.5))
+            img[4i + 2] = UInt8(trunc(M * K + 0.5))
+            img[4i + 3] = UInt8(trunc(Y * K + 0.5))
+            # 255*(1-gotAlpha) + data[si+4]*gotAlpha: the byte after the last
+            # pixel is undefined, which makes the last alpha NaN, stored as 0.
+            img[4i + 4] = got_alpha ? data[si + 5] : (si + 4 < dlen ? 0xff : 0x00)
+        end
+    else                                          # intp == 6, 2x1 subsampled YCbCr
+        rps = scratch_rps
+        for y in 0:rps:(h - 1)
+            i = y * w
+            for j in 0:(rps * w - 1)
+                qi = 4 * (i + j)
+                qi < 4 * area || break
+                si = 3i + 4 * (j >>> 1)
+                Yv = Int(data[si + (j & 1) + 1])
+                Cb = Int(data[si + 3]) - 128
+                Cr = Int(data[si + 4]) - 128
+                r = Yv + ((Cr >> 2) + (Cr >> 3) + (Cr >> 5))
+                g = Yv - ((Cb >> 2) + (Cb >> 4) + (Cb >> 5)) - ((Cr >> 1) + (Cr >> 3) + (Cr >> 4) + (Cr >> 5))
+                b = Yv + (Cb + (Cb >> 1) + (Cb >> 2) + (Cb >> 6))
+                img[qi + 1] = clamp(r, 0, 255) % UInt8
+                img[qi + 2] = clamp(g, 0, 255) % UInt8
+                img[qi + 3] = clamp(b, 0, 255) % UInt8
+                img[qi + 4] = 0xff
+            end
+        end
+    end
+    return img
+end
+
+# UTIF.decode + UTIF.decodeImage + UTIF.toRGBA8 on ifds[0] (TIFFLoader.parse).
+# Returns (width, height, RGBA8 bytes in row-major order, top row first).
+function _tiff_decode_rgba8(bytes::Vector{UInt8})
+    ifd = _tiff_parse(bytes)
+    n = length(bytes)
+    get1(tag, default) = _tiff_first(bytes, ifd, tag, default)
+    _tiff_has(ifd, 256) || _image_format_error("TIFF image has no ImageWidth")
+    _tiff_has(ifd, 257) || _image_format_error("TIFF image has no ImageLength")
+    w = get1(256, 0)
+    h = get1(257, 0)
+    (w > 0 && h > 0) || _image_format_error("TIFF image size $(w)x$(h) is invalid")
+    cmpr = get1(259, 1)
+    if _tiff_ascii_is(bytes, ifd, 271, "Panasonic") && get1(45, 0) == 6
+        cmpr = 34316
+    end
+    cmpr in (1, 2, 3, 4, 5, 7, 8, 32946, 32773, 32809) ||
+        _image_format_error("TIFF compression $(get(_TIFF_COMPRESSION_NAMES, cmpr, string(cmpr))) is not supported")
+    fo = get1(266, 1)
+    cmpr in (2, 3, 4) && !(fo in (1, 2)) && _image_format_error("TIFF FillOrder $fo is invalid")
+    t258 = _tiff_has(ifd, 258) ? _tiff_ints(bytes, ifd, 258) : Int[]
+    _tiff_has(ifd, 258) && isempty(t258) && _image_format_error("TIFF BitsPerSample has no values")
+    cmpr == 7 && length(t258) > 3 && (t258 = t258[1:3])
+    has277 = _tiff_has(ifd, 277)
+    spp = get1(277, 1)
+    spp >= 1 || _image_format_error("TIFF SamplesPerPixel $spp is invalid")
+    !has277 && length(t258) > 1 &&
+        _image_format_error("TIFF image lists $(length(t258)) BitsPerSample values but no SamplesPerPixel")
+    bps0 = isempty(t258) ? 1 : t258[1]
+    bps0 in (1, 2, 4, 8, 16, 32) || _image_format_error("TIFF $bps0-bit samples are not supported")
+    all(==(bps0), t258) || _image_format_error("TIFF images with differing BitsPerSample values $(t258) are not supported")
+    get1(50885, 0) == 4 && _image_format_error("TIFF Canon sRAW data is not supported")
+    has262 = _tiff_has(ifd, 262)
+    !has262 && (cmpr == 7 || (cmpr == 1 && _tiff_has(ifd, 279) && _tiff_has(ifd, 278))) &&
+        _image_format_error("TIFF image has no PhotometricInterpretation")
+    bps = min(32, bps0)
+    intp = has262 ? get1(262, 2) : (bps == 1 ? 0 : 2)
+    if cmpr == 7
+        intp in (2, 6) || _image_format_error("TIFF JPEG-compressed images must be RGB or YCbCr, got photometric interpretation $intp")
+        (spp == 3 && bps0 == 8) || _image_format_error("TIFF JPEG-compressed images must have three 8-bit samples")
+    end
+    cmpr in (2, 3, 4, 32809) && bps * spp != (cmpr == 32809 ? 4 : 1) &&
+        _image_format_error("TIFF compression $cmpr needs $(cmpr == 32809 ? 4 : 1)-bit pixels, got $(bps * spp)")
+    smpls = spp
+    sfmt = get1(339, 1)
+    tiled = _tiff_has(ifd, 322)
+    _tiff_check_conversion(cmpr == 7 ? 2 : intp, bps, smpls, sfmt, ifd, bytes, tiled, w, cmpr)
+    predictor = get1(317, 1)
+    predictor == 3 && bps0 != 32 &&
+        _image_format_error("TIFF floating-point predictor needs 32-bit samples, got $bps0-bit")
+    predictor == 3 && sfmt != 3 &&
+        _image_format_error("TIFF floating-point predictor needs floating-point samples (SampleFormat 3)")
+    planar = get1(284, 1)
+    planar in (1, 2) || _image_format_error("TIFF PlanarConfiguration $planar is invalid")
+    separate = planar == 2 && spp > 1
+    separate && !(bps0 in (8, 16, 32)) &&
+        _image_format_error("TIFF planar (separate) images need 8, 16 or 32-bit samples, got $bps0-bit")
+    separate && cmpr in (7, 32809, 2, 3, 4) &&
+        _image_format_error("TIFF planar (separate) images cannot use compression $cmpr")
+    bipp = bps0 * spp
+    bipl = _image_checked_mul(cld(_image_checked_mul(w, bipp, "TIFF image row"), 8), 8, "TIFF image row")
+    total = _image_checked_mul(h, bipl >>> 3, "TIFF image")
+    total <= _tiff_max_ratio(cmpr) * n + (cmpr == 1 ? 0 : _TIFF_DECODE_SLACK) ||
+        _image_format_error("TIFF image $(w)x$(h) ($total decoded bytes) is implausibly large for a $n-byte file")
+    # Strip or tile layout.
+    tw = th = 0
+    rps = 0
+    nchunks = 0
+    if tiled
+        (_tiff_has(ifd, 323) && _tiff_has(ifd, 324) && _tiff_has(ifd, 325)) ||
+            _image_format_error("TIFF tiled image lacks TileLength, TileOffsets or TileByteCounts")
+        tw = get1(322, 0)
+        th = get1(323, 0)
+        (tw > 0 && th > 0) || _image_format_error("TIFF tile size $(tw)x$(th) is invalid")
+        _image_checked_mul(_image_checked_mul(tw, th, "TIFF tile"), bipp, "TIFF tile") <=
+            8 * (_tiff_max_ratio(cmpr) * n + (cmpr == 1 ? 0 : _TIFF_DECODE_SLACK)) ||
+            _image_format_error("TIFF tile size $(tw)x$(th) is implausibly large for a $n-byte file")
+        soff = _tiff_ints(bytes, ifd, 324)
+        bcnt = _tiff_ints(bytes, ifd, 325)
+        nchunks = cld(w, tw) * cld(h, th)
+    else
+        (_tiff_has(ifd, 273) || _tiff_has(ifd, 324)) ||
+            _image_format_error("TIFF image has no StripOffsets")
+        soff = _tiff_has(ifd, 273) ? _tiff_ints(bytes, ifd, 273) : _tiff_ints(bytes, ifd, 324)
+        if cmpr == 1 && length(soff) == 1 && !separate
+            bcnt = [h * (bipl >>> 3)]
+        elseif _tiff_has(ifd, 279)
+            bcnt = _tiff_ints(bytes, ifd, 279)
+        elseif _tiff_has(ifd, 325)
+            bcnt = _tiff_ints(bytes, ifd, 325)
+        else
+            _image_format_error("TIFF image has no StripByteCounts")
+        end
+        rps = min(get1(278, h), h)
+        rps > 0 || _image_format_error("TIFF RowsPerStrip $rps is invalid")
+        nchunks = cld(h, rps)
+    end
+    need = separate ? spp * nchunks : nchunks
+    length(soff) >= need ||
+        _image_format_error("TIFF image needs $need $(tiled ? "tiles" : "strips") but lists $(length(soff)) offsets")
+    length(bcnt) >= need ||
+        _image_format_error("TIFF image needs $need $(tiled ? "tile" : "strip") byte counts but lists $(length(bcnt))")
+    if !tiled
+        # UTIF decodes every listed strip, each RowsPerStrip rows further on;
+        # strips after the image are invisible.
+        nchunks = separate ? nchunks : length(soff)
+        length(bcnt) >= nchunks ||
+            _image_format_error("TIFF image lists $(length(soff)) strips but $(length(bcnt)) byte counts")
+    end
+    jpeg_tables = cmpr == 7 && _tiff_has(ifd, 347) ? _tiff_ints(bytes, ifd, 347) .% UInt8 : UInt8[]
+    swap16 = bps == 16 && !ifd.le && !_tiff_has(ifd, 33422)
+    ctx = _TiffDecodeContext(bytes, ifd, w, cmpr, fo, (get1(292, 0) & 1) == 1, jpeg_tables,
+                             intp, bps, separate ? 1 : spp, predictor, swap16, ifd.le)
+    lzw = cmpr == 5 ? Vector{UInt32}(undef, 4096 * 4) : UInt32[]
+    row = predictor == 3 ? Vector{UInt8}(undef, separate ? cld(w * bps0, 8) : cld(w * bipp, 8)) :
+          UInt8[]
+    buf = zeros(UInt8, total)
+    dlen = if separate
+        # PlanarConfiguration 2, which UTIF rejects: decode each plane as a
+        # one-sample image and interleave the samples.
+        sb = bps0 >>> 3
+        plane = zeros(UInt8, h * cld(w * bps0, 8))
+        for p in 0:(spp - 1)
+            fill!(plane, 0x00)
+            _tiff_decode_into!(ctx, plane, w, h, bps0, soff, bcnt, p * nchunks, tiled, tw, th,
+                               rps, nchunks, lzw, row)
+            @inbounds for px in 0:(w * h - 1), k in 1:sb
+                buf[(px * spp + p) * sb + k] = plane[px * sb + k]
+            end
+        end
+        total
+    else
+        _tiff_decode_into!(ctx, buf, w, h, bipp, soff, bcnt, 0, tiled, tw, th, rps, nchunks,
+                           lzw, row)
+    end
+    dlen >= total || _image_format_error("TIFF strips do not cover the image")
+    rgba = _tiff_to_rgba8(buf, dlen, w, h, ctx.photometric == 6 && cmpr == 7 ? 2 : ctx.photometric,
+                          bps, smpls, ifd, bytes, tiled ? 0 : get1(278, h))
+    return w, h, rgba
+end
+
+function _decode_tiff(bytes::Vector{UInt8})
+    w, h, rgba = _tiff_decode_rgba8(bytes)
+    img = Array{Float64}(undef, h, w, 4)
+    @inbounds for c in 1:4, x in 1:w, y in 1:h
+        img[y, x, c] = _JPEG_N0F8_TO_FLOAT64[rgba[((y - 1) * w + (x - 1)) * 4 + c] + 1]
+    end
+    return img
+end
+
+"""
+    load_tiff(path) -> Array{Float64,3}
+
+Decode the first image of a TIFF file into an H×W×4 RGBA array with values in
+[0, 1] and row 1 at the top of the image, with the pixels three.js
+`TIFFLoader` produces (it decodes `ifds[0]` with UTIF.js and converts it with
+`UTIF.toRGBA8`).
+
+Supported: little- and big-endian files; strips and tiles; compression none,
+CCITT modified Huffman (2), CCITT T.4 (3, 1-D and 2-D) and T.6 (4), LZW (5),
+JPEG (7, three 8-bit RGB or YCbCr samples), Deflate (8 and 32946), PackBits
+(32773) and ThunderScan (32809); horizontal differencing (Predictor 2) and
+the floating-point predictor (3); white-is-zero and black-is-zero greyscale of
+1, 2, 4, 8 and 16 bits and 32-bit floats, RGB of 8 and 16 bits (with alpha as
+a fourth sample) and 32-bit floats, palette images of 1, 2, 4 and 8 bits
+(8-bit with an extra alpha sample), 8-bit CMYK (a fifth sample is alpha) and
+2×1-subsampled YCbCr.
+
+Conversions follow UTIF: samples of more than 8 bits keep their high byte;
+32-bit RGB floats are clamped to [0, 1] and sRGB-encoded (the whole buffer is
+byte-swapped when any word read as little-endian is negative), while 32-bit
+greyscale floats are scaled by 255 and wrapped modulo 256 without encoding;
+8-bit greyscale drops an alpha sample; CMYK is `(255 - c) (255 - k) / 255`
+per channel, and the last pixel of 4-sample CMYK has alpha 0 as in UTIF;
+alpha samples are returned as stored, whether associated or unassociated.
+The Orientation tag is not applied, and only the first image (IFD) is read.
+
+Pixels match UTIF byte for byte except for JPEG data, which is decoded with
+Diff3D's libjpeg-turbo-compatible decoder instead of UTIF's own (pdf.js)
+decoder, so JPEG pixels differ by small rounding and chroma-upsampling
+amounts, and for Deflate strips that inflate to more than about 16 times
+their compressed size: UTIF's inflater stops short there and three.js
+returns the rest of the strip as transparent black, while these strips are
+inflated completely. Beyond three.js, planar (`PlanarConfiguration = 2`) images and the
+floating-point predictor are decoded; three.js throws on the first and
+ignores the second. 2-bit white-is-zero and 4-bit black-is-zero images, which
+UTIF leaves transparent black, are scaled like the other depths.
+
+Malformed and unsupported files raise an `ArgumentError`, including those
+three.js decodes to scrambled or blank pixels: old-style JPEG and the raw
+camera compressions, LogLuv, YCbCr subsampling other than 2×1, greyscale with
+extra samples (other than 8-bit black-is-zero), big-endian 32-bit greyscale
+floats, BigTIFF, and strips or tiles that do not cover the image
+or lie outside the file. Tags of a type UTIF cannot read (which make
+three.js throw) are ignored.
+"""
+load_tiff(path::AbstractString) = _decode_tiff(read(path))
+
+"""
+    TIFFLoader(path; kwargs...) -> Texture
+
+Load a `.tif`/`.tiff` file with [`load_tiff`](@ref) into a [`Texture`](@ref);
+keywords are passed to `Texture`. three.js `TIFFLoader` returns a
+`DataTexture` with `flipY = true` (Diff3D's row order, so UVs sample the same
+texels), linear magnification, trilinear minification and clamp-to-edge
+wrapping (TIFFLoader.js:48-53, DataTextureLoader.js:127-131), which are the
+defaults here (`min_filter = :linear_mipmap_linear`, `wrap_s = wrap_t =
+:clamp`). The colour space is `Texture`'s default `:srgb`, as the three.js
+documentation example sets it.
+"""
+TIFFLoader(path::AbstractString; min_filter=:linear_mipmap_linear, wrap_s=:clamp, wrap_t=:clamp, kwargs...) =
+    Texture(load_tiff(path); min_filter=min_filter, wrap_s=wrap_s, wrap_t=wrap_t, kwargs...)

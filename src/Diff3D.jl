@@ -93,6 +93,7 @@ include("zstd.jl")
 include("loaders_extra.jl")
 
 # ========================== API documentation ==========================
+include("loaders_image_formats.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================

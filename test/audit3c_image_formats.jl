@@ -1,0 +1,742 @@
+using Test, Diff3D, Base64, SHA
+
+# Image-format loaders ported from three.js r186: TIFF (TIFFLoader.js over
+# UTIF, examples/jsm/libs/utif.module.js).
+#
+# ============================== TIFF ==============================
+# Oracle: three.js r186 examples/jsm/loaders/TIFFLoader.js run under Node 26
+# on the bytes the generators below produce. Fixtures are built here; the
+# CCITT and JPEG strip payloads (base64) were written by libtiff 4 `tiffcp`
+# from the uncompressed images these generators make, as noted at each.
+
+# Deterministic pseudo-random bytes (xorshift32) for image content.
+function _tf_rand_bytes(n::Integer, seed::UInt32)
+    s = seed
+    out = Vector{UInt8}(undef, n)
+    for i in 1:n
+        s ⊻= s << 13; s ⊻= s >> 17; s ⊻= s << 5
+        out[i] = UInt8(s >> 24)
+    end
+    return out
+end
+
+# Smooth test image: `n` samples per pixel, `nbytes` bytes per sample,
+# little-endian sample bytes, rows top first.
+function _tf_image(w::Int, h::Int, n::Int; nbytes::Int=1, seed::UInt32=0x9e3779b9)
+    noise = _tf_rand_bytes(w * h * n, seed)
+    out = UInt8[]
+    for y in 0:(h - 1), x in 0:(w - 1), c in 0:(n - 1)
+        v = (37 * x + 53 * y + 91 * c + (noise[(y * w + x) * n + c + 1] >> 4)) % 256
+        if nbytes == 1
+            push!(out, UInt8(v))
+        else
+            v16 = (v << 8) | ((x * 7 + c) % 256)
+            push!(out, UInt8(v16 & 0xff), UInt8(v16 >> 8))
+        end
+    end
+    return out
+end
+
+_tf_put16!(io, le, v) = le ? append!(io, (UInt8(v & 0xff), UInt8((v >> 8) & 0xff))) :
+                              append!(io, (UInt8((v >> 8) & 0xff), UInt8(v & 0xff)))
+_tf_put32!(io, le, v) = le ? append!(io, (UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff))) :
+                              append!(io, (UInt8((v >> 24) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 8) & 0xff), UInt8(v & 0xff)))
+
+# Assemble a classic TIFF: header, then for each page its chunks (strips or
+# tiles) and one IFD whose entries are `tags` (tag => (type, values)) plus the
+# chunk offsets and byte counts (tags 273/279, or 324/325 when `tiled`).
+_tf_tiff(tags::Vector{Pair{Int,Tuple{Int,Vector{Int}}}}, chunks::Vector{Vector{UInt8}};
+         le::Bool=true, tiled::Bool=false) = _tf_tiff_pages([(tags, chunks)]; le=le, tiled=tiled)
+
+function _tf_tiff_pages(pages; le::Bool=true, tiled::Bool=false)
+    io = UInt8[]
+    append!(io, le ? b"II" : b"MM")
+    _tf_put16!(io, le, 42)
+    link = 4                                       # where the next IFD offset goes
+    _tf_put32!(io, le, 0)
+    sizes = Dict(1 => 1, 2 => 1, 3 => 2, 4 => 4, 6 => 1, 7 => 1, 8 => 2, 9 => 4)
+    for (tags, chunks) in pages
+        offsets = Int[]
+        for c in chunks
+            push!(offsets, length(io))
+            append!(io, c)
+            isodd(length(io)) && push!(io, 0x00)
+        end
+        all_tags = copy(tags)
+        push!(all_tags, (tiled ? 324 : 273) => (4, offsets))
+        push!(all_tags, (tiled ? 325 : 279) => (4, [length(c) for c in chunks]))
+        sort!(all_tags; by=first)
+        ifd = length(io)
+        patch = UInt8[]; _tf_put32!(patch, le, ifd)
+        io[(link + 1):(link + 4)] = patch
+        extra_at = ifd + 2 + 12 * length(all_tags) + 4
+        extra = UInt8[]
+        _tf_put16!(io, le, length(all_tags))
+        for (tag, (typ, vals)) in all_tags
+            _tf_put16!(io, le, tag); _tf_put16!(io, le, typ); _tf_put32!(io, le, length(vals))
+            payload = UInt8[]
+            for v in vals
+                sz = sizes[typ]
+                sz == 1 ? push!(payload, UInt8(v & 0xff)) : sz == 2 ? _tf_put16!(payload, le, v) :
+                    _tf_put32!(payload, le, v)
+            end
+            if length(payload) <= 4
+                append!(io, payload); append!(io, zeros(UInt8, 4 - length(payload)))
+            else
+                _tf_put32!(io, le, extra_at + length(extra))
+                append!(extra, payload)
+                isodd(length(extra)) && push!(extra, 0x00)
+            end
+        end
+        link = length(io)
+        _tf_put32!(io, le, 0)
+        append!(io, extra)
+    end
+    return io
+end
+
+# Baseline tag set for a strip image.
+function _tf_basic_tags(w, h, bps::Vector{Int}, photometric, compression; rps=h, extra=Pair{Int,Tuple{Int,Vector{Int}}}[])
+    tags = Pair{Int,Tuple{Int,Vector{Int}}}[
+        256 => (4, [w]), 257 => (4, [h]), 258 => (3, bps), 259 => (3, [compression]),
+        262 => (3, [photometric]), 277 => (3, [length(bps)]), 278 => (4, [rps])]
+    append!(tags, extra)
+    return tags
+end
+
+# PackBits encoder (TIFF 6.0 section 9): runs of 2+ equal bytes as repeats.
+function _tf_packbits(data::Vector{UInt8})
+    out = UInt8[]
+    i = 1
+    n = length(data)
+    while i <= n
+        j = i
+        while j < n && data[j + 1] == data[i] && j - i < 127
+            j += 1
+        end
+        if j > i
+            push!(out, UInt8(257 - (j - i + 1)), data[i])
+            i = j + 1
+        else
+            k = i
+            while k < n && k - i < 127 && !(k + 1 < n && data[k + 1] == data[k + 2])
+                k += 1
+            end
+            push!(out, UInt8(k - i))
+            append!(out, data[i:k])
+            i = k + 1
+        end
+    end
+    return out
+end
+
+# TIFF LZW encoder (TIFF 6.0 section 13): MSB-first codes, Clear first, the
+# code width grows one code early, the table resets before code 4094.
+function _tf_lzw(data::Vector{UInt8})
+    out = UInt8[]
+    acc = UInt64(0); nacc = 0
+    width = 9
+    put(code) = begin
+        acc = (acc << width) | UInt64(code); nacc += width
+        while nacc >= 8
+            push!(out, UInt8((acc >> (nacc - 8)) & 0xff)); nacc -= 8
+        end
+    end
+    table = Dict{Vector{UInt8},Int}()
+    next = 258
+    put(256)
+    w = UInt8[]
+    for b in data
+        wb = vcat(w, b)
+        if length(wb) == 1 || haskey(table, wb)
+            w = wb
+        else
+            put(length(w) == 1 ? Int(w[1]) : table[w])
+            table[wb] = next
+            next += 1
+            if next == (1 << width) && width < 12
+                width += 1
+            end
+            if next == 4094
+                put(256); empty!(table); next = 258; width = 9
+            end
+            w = UInt8[b]
+        end
+    end
+    isempty(w) || put(length(w) == 1 ? Int(w[1]) : table[w])
+    put(257)
+    nacc > 0 && push!(out, UInt8((acc << (8 - nacc)) & 0xff))
+    return out
+end
+
+# Horizontal differencing (Predictor 2) of rows of `n` samples per pixel.
+function _tf_predict(data::Vector{UInt8}, w::Int, h::Int, n::Int, nbytes::Int; le::Bool=true)
+    out = copy(data)
+    stride = n * nbytes
+    rowlen = w * stride
+    for y in 0:(h - 1), x in (w - 1):-1:1, c in 0:(n - 1)
+        p = y * rowlen + x * stride + c * nbytes + 1
+        q = p - stride
+        if nbytes == 1
+            out[p] = data[p] - data[q]
+        else
+            cur = le ? UInt16(data[p]) | (UInt16(data[p + 1]) << 8) : (UInt16(data[p]) << 8) | UInt16(data[p + 1])
+            prv = le ? UInt16(data[q]) | (UInt16(data[q + 1]) << 8) : (UInt16(data[q]) << 8) | UInt16(data[q + 1])
+            d = cur - prv
+            out[p], out[p + 1] = le ? (UInt8(d & 0xff), UInt8(d >> 8)) : (UInt8(d >> 8), UInt8(d & 0xff))
+        end
+    end
+    return out
+end
+
+# Floating-point predictor (Predictor 3) of a row of 32-bit samples stored in
+# the file byte order: byte planes most significant first, then byte-wise
+# differencing with a stride of `n` bytes.
+function _tf_float_predict(data::Vector{UInt8}, w::Int, h::Int, n::Int; le::Bool=true)
+    out = similar(data)
+    wc = w * n
+    rowlen = 4 * wc
+    for y in 0:(h - 1)
+        r0 = y * rowlen
+        row = Vector{UInt8}(undef, rowlen)
+        for k in 0:(wc - 1), b in 0:3                  # b = 0: most significant
+            row[b * wc + k + 1] = data[r0 + 4k + (le ? 3 - b : b) + 1]
+        end
+        for i in rowlen:-1:(n + 1)
+            row[i] -= row[i - n]
+        end
+        out[(r0 + 1):(r0 + rowlen)] = row
+    end
+    return out
+end
+
+# Swap 16-bit (or 32-bit) little-endian sample bytes to big-endian.
+function _tf_swap(data::Vector{UInt8}, nbytes::Int)
+    out = copy(data)
+    for i in 1:nbytes:length(data)
+        out[i:(i + nbytes - 1)] = reverse(data[i:(i + nbytes - 1)])
+    end
+    return out
+end
+
+# Split image bytes into strips of `rps` rows of `rowlen` bytes.
+_tf_strips(data, rowlen, h, rps) =
+    [data[(y * rowlen + 1):(min(h, y + rps) * rowlen)] for y in 0:rps:(h - 1)]
+
+# Tiles of tw x th pixels of `pbytes` bytes, zero padded at the edges.
+function _tf_tiles(data, w, h, pbytes, tw, th)
+    tiles = Vector{UInt8}[]
+    for ty in 0:th:(h - 1), tx in 0:tw:(w - 1)
+        t = zeros(UInt8, tw * th * pbytes)
+        for y in 0:(th - 1), x in 0:(tw - 1)
+            (ty + y < h && tx + x < w) || continue
+            src = ((ty + y) * w + tx + x) * pbytes
+            t[(y * tw + x) * pbytes .+ (1:pbytes)] = data[src .+ (1:pbytes)]
+        end
+        push!(tiles, t)
+    end
+    return tiles
+end
+
+_tf_float_bytes(vals::Vector{Float32}) = collect(reinterpret(UInt8, htol.(vals)))
+
+# Smooth RGB image for lossy (JPEG) cases.
+_tf_smooth(w, h) = UInt8[round(Int, 127.5 + 100 * sin(0.21 * x + 0.13 * y + 1.7 * c) * cos(0.09 * (x - y) + c))
+                         for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:2]
+const _TF = Pair{Int,Tuple{Int,Vector{Int}}}
+
+const _TF_CCITT = [
+    ("ccitt_g3_1d", 3, nothing, 19, ["ABNY8ePHuABNUePHj0wAaR5xjx44APxwz/HwAcjgoiPDgAxHEusQ9AAI8cS6ZUsABNc85xHL7wAT0G8eHO6gAM7BT0G8dAA9eR7BTwANxzncM84ALxxcvI9YAJrHnGPeOlwAJqj3BspTABpHBikcAH49Yh4+ADkePHjw4AMR48ePQA=="]),
+    ("ccitt_g3_2d", 3, 1, 19, ["ABmsePHj3AAoQQQQQQQQUAHSPOMePHABBBBCLCCCgA8jgoiPDgAgggiJZrEIIKADHjiXTKlgAJBBGdBBYQUAGeg3jw53UABBBRCCCwglAB9eR7BTwAIIJwgkEEFABvHFy8j1gAgggjOGEEEggoAM1R7g2UpgAhCCDCCCgA/j1iHj4AIIIIInggglABxHjx49AA=="]),
+    ("ccitt_g4", 4, nothing, 7, ["JrE8TxPE9hBBBBBBBBRCCCCLjCCCChBBCLCCChBBBhBBKEEERLNYhBBQgggggg0EFABABA==",
+                                 "Jrk8XMxE5H6IQSQQQRh2EFCCiEEFhBKEFCCCiEFCCcIJBBBQggmEEgggoQQRnDCCCQQUAEAE",
+                                 "JqiePBsNKIQQYQQUIII1ggggoQQQRPBBBKEEEEEEEEEFABAB"])]
+
+# Bilevel test pattern: an ellipse ring and diagonal stripes (1 = black).
+_tf_bilevel(w, h) = [Int(abs((x - w ÷ 2)^2 + 4 * (y - h ÷ 2)^2 - 150) < 60 || (x + 2y) % 13 < 3)
+                     for y in 0:(h - 1), x in 0:(w - 1)]
+
+# Pack a 0/1 matrix to MSB-first rows (1 = set bit).
+function _tf_pack_bits(m::Matrix{Int})
+    h, w = size(m)
+    rowlen = cld(w, 8)
+    out = zeros(UInt8, rowlen * h)
+    for y in 1:h, x in 1:w
+        m[y, x] == 1 && (out[(y - 1) * rowlen + (x - 1) ÷ 8 + 1] |= 0x80 >> ((x - 1) % 8))
+    end
+    return out
+end
+
+function _tf_cases()
+    cases = Pair{String,Vector{UInt8}}[]
+    w, h = 23, 17
+    rgb = _tf_image(w, h, 3)
+    rgba = _tf_image(w, h, 4; seed=0x01234567)
+    ga = _tf_image(w, h, 2; seed=0x0badf00d)
+    g8 = _tf_image(w, h, 1; seed=0x13572468)
+    rgb16 = _tf_image(w, h, 3; nbytes=2)
+    rgba16 = _tf_image(w, h, 4; nbytes=2, seed=0x2468ace0)
+    g16 = _tf_image(w, h, 1; nbytes=2, seed=0x00c0ffee)
+    # 8-bit RGB: none (single strip, LE and BE), 5-row strips with each compression
+    push!(cases, "rgb8_none" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 1), [rgb]))
+    push!(cases, "rgb8_none_be" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 1), [rgb]; le=false))
+    s5 = _tf_strips(rgb, 3w, h, 5)
+    push!(cases, "rgb8_packbits" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 32773; rps=5), _tf_packbits.(s5)))
+    push!(cases, "rgb8_lzw" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 5; rps=5), _tf_lzw.(s5)))
+    push!(cases, "rgb8_deflate" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 8; rps=5), Diff3D._zlib_deflate.(s5)))
+    push!(cases, "rgb8_deflate32946_be" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 32946; rps=5), Diff3D._zlib_deflate.(s5); le=false))
+    p5 = _tf_strips(_tf_predict(rgb, w, h, 3, 1), 3w, h, 5)
+    push!(cases, "rgb8_lzw_pred" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 5; rps=5, extra=_TF[317 => (3, [2])]), _tf_lzw.(p5)))
+    # RGBA (unassociated and associated alpha), grey + alpha, 16-bit
+    push!(cases, "rgba8_lzw_pred" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8, 8], 2, 5; extra=_TF[317 => (3, [2]), 338 => (3, [2])]),
+                                            [_tf_lzw(_tf_predict(rgba, w, h, 4, 1))]))
+    push!(cases, "rgba8_assoc_packbits" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8, 8], 2, 32773; extra=_TF[338 => (3, [1])]), [_tf_packbits(rgba)]))
+    push!(cases, "graya8_lzw" => _tf_tiff(_tf_basic_tags(w, h, [8, 8], 1, 5; extra=_TF[338 => (3, [2])]), [_tf_lzw(ga)]))
+    push!(cases, "rgb16_deflate_pred" => _tf_tiff(_tf_basic_tags(w, h, [16, 16, 16], 2, 8; rps=4, extra=_TF[317 => (3, [2])]),
+                                                Diff3D._zlib_deflate.(_tf_strips(_tf_predict(rgb16, w, h, 3, 2), 6w, h, 4))))
+    push!(cases, "rgb16_lzw_pred_be" => _tf_tiff(_tf_basic_tags(w, h, [16, 16, 16], 2, 5; extra=_TF[317 => (3, [2])]),
+                                               [_tf_lzw(_tf_predict(_tf_swap(rgb16, 2), w, h, 3, 2; le=false))]; le=false))
+    push!(cases, "rgba16_none_be" => _tf_tiff(_tf_basic_tags(w, h, [16, 16, 16, 16], 2, 1; extra=_TF[338 => (3, [2])]),
+                                            [_tf_swap(rgba16, 2)]; le=false))
+    # greyscale: white-is-zero and black-is-zero, all depths
+    for (bits, intp) in ((1, 0), (2, 0), (4, 0), (8, 0), (1, 1), (2, 1), (4, 1), (8, 1))
+        rowlen = cld(w * bits, 8)
+        data = _tf_rand_bytes(rowlen * h, UInt32(0x1000 + 16bits + intp))
+        push!(cases, "gray$(bits)_$(intp == 0 ? "wiz" : "biz")" =>
+                     _tf_tiff(_tf_basic_tags(w, h, [bits], intp, 32773; rps=3), _tf_packbits.(_tf_strips(data, rowlen, h, 3))))
+    end
+    push!(cases, "gray16_biz_lzw_pred" => _tf_tiff(_tf_basic_tags(w, h, [16], 1, 5; extra=_TF[317 => (3, [2])]), [_tf_lzw(_tf_predict(g16, w, h, 1, 2))]))
+    push!(cases, "gray16_wiz_be" => _tf_tiff(_tf_basic_tags(w, h, [16], 0, 1), [_tf_swap(g16, 2)]; le=false))
+    push!(cases, "gray8_deflate_pred" => _tf_tiff(_tf_basic_tags(w, h, [8], 1, 8; extra=_TF[317 => (3, [2])]), [Diff3D._zlib_deflate(_tf_predict(g8, w, h, 1, 1))]))
+    # palette 1/2/4/8 bits, 8-bit with alpha
+    for bits in (1, 2, 4, 8)
+        rowlen = cld(w * bits, 8)
+        data = _tf_rand_bytes(rowlen * h, UInt32(0x2000 + bits))
+        cmap = [(37 * k * 257 + 11 * c * 4099) % 65536 for c in 0:2 for k in 0:((1 << bits) - 1)]
+        push!(cases, "pal$bits" => _tf_tiff(_tf_basic_tags(w, h, [bits], 3, 5; extra=_TF[320 => (3, cmap)]), [_tf_lzw(data)]))
+    end
+    cmap8 = [(k * 251 + c * 7919) % 65536 for c in 0:2 for k in 0:255]
+    push!(cases, "pal8_alpha" => _tf_tiff(_tf_basic_tags(w, h, [8, 8], 3, 1; extra=_TF[320 => (3, cmap8), 338 => (3, [2])]), [ga]))
+    # CMYK with 4 and 5 samples
+    push!(cases, "cmyk4" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8, 8], 5, 5), [_tf_lzw(rgba)]))
+    cmyka = _tf_image(w, h, 5; seed=0x55aa55aa)
+    push!(cases, "cmyk5" => _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8, 8, 8], 5, 1; extra=_TF[338 => (3, [2])]), [cmyka]))
+    # 2x1 subsampled YCbCr: per 2 pixels Y0 Y1 Cb Cr
+    wy = 22
+    ycc = _tf_rand_bytes(2 * wy * h, 0x00000ccc)
+    push!(cases, "ycbcr21" => _tf_tiff(_tf_basic_tags(wy, h, [8, 8, 8], 6, 1; rps=4, extra=_TF[530 => (3, [2, 1])]),
+                                     _tf_strips(ycc, 2wy, h, 4)))
+    # 32-bit floats: RGB LE, RGBA BE, RGB with a negative value, grey
+    fr = Float32[(x + 2y + c) / 40 for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:2]
+    fra = Float32[mod(0.37f0 * x + 0.21f0 * y + 0.5f0 * c, 1.3f0) for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:3]
+    fneg = copy(fr); fneg[5] = -0.25f0
+    fg = Float32[(x - y) / 20 for y in 0:(h - 1) for x in 0:(w - 1)]
+    ft = _TF[339 => (3, [3, 3, 3])]
+    push!(cases, "rgbf32" => _tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 1; extra=ft), [_tf_float_bytes(fr)]))
+    push!(cases, "rgbaf32_be" => _tf_tiff(_tf_basic_tags(w, h, [32, 32, 32, 32], 2, 1; extra=_TF[339 => (3, [3, 3, 3, 3]), 338 => (3, [2])]),
+                                        [_tf_swap(_tf_float_bytes(fra), 4)]; le=false))
+    push!(cases, "rgbf32_negative" => _tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 32773; extra=ft), [_tf_packbits(_tf_float_bytes(fneg))]))
+    push!(cases, "grayf32" => _tf_tiff(_tf_basic_tags(w, h, [32], 1, 1; extra=_TF[339 => (3, [3])]), [_tf_float_bytes(fg)]))
+    # tiles: 16x16 with partial edge tiles
+    tl = _tf_tiles(rgb, w, h, 3, 16, 16)
+    ttags(c; extra=_TF[]) = vcat(_TF[256 => (4, [w]), 257 => (4, [h]), 258 => (3, [8, 8, 8]), 259 => (3, [c]),
+                                     262 => (3, [2]), 277 => (3, [3]), 322 => (3, [16]), 323 => (3, [16])], extra)
+    push!(cases, "rgb8_tiles_none" => _tf_tiff(ttags(1), tl; tiled=true))
+    push!(cases, "rgb8_tiles_lzw_pred" => _tf_tiff(ttags(5; extra=_TF[317 => (3, [2])]),
+                                                 [_tf_lzw(_tf_predict(t, 16, 16, 3, 1)) for t in tl]; tiled=true))
+    push!(cases, "rgb8_tiles_deflate_be" => _tf_tiff(ttags(8), Diff3D._zlib_deflate.(tl); tiled=true, le=false))
+    tl16 = _tf_tiles(g16, w, h, 2, 16, 16)
+    push!(cases, "gray16_tiles_be" => _tf_tiff(vcat(_TF[256 => (4, [w]), 257 => (4, [h]), 258 => (3, [16]), 259 => (3, [32773]),
+                                                       262 => (3, [1]), 277 => (3, [1]), 322 => (3, [16]), 323 => (3, [16])]),
+                                                 [_tf_packbits(_tf_swap(t, 2)) for t in tl16]; tiled=true, le=false))
+    # ThunderScan 4-bit (white-is-zero): set 5, repeat 3, +1 +2, +1 (skip) -1, set 15, deltas -3 -1
+    thunder = UInt8[0xc5, 0x03, 0x8a, 0x5b, 0xcf, 0xaf, 0x83, 0x3f, 0xc0, 0x10]
+    push!(cases, "thunder" => _tf_tiff(_tf_basic_tags(16, 6, [4], 0, 32809), [repeat(thunder, 6)]))
+    # multi-page: the first IFD is used
+    rgb2 = _tf_image(7, 5, 3; seed=0x77777777)
+    push!(cases, "multipage" => _tf_tiff_pages([(_tf_basic_tags(w, h, [8, 8, 8], 2, 1), [rgb]),
+                                                (_tf_basic_tags(7, 5, [8, 8, 8], 2, 1), [rgb2])]))
+    # CCITT strips written by libtiff 4 tiffcp (-c g3, -c g3:2d, -c g4 -r 7) from
+    # the uncompressed bilevel pattern _tf_bilevel(61, 19), white-is-zero
+    bw, bh = 61, 19
+    for (name, c, t4, rps, strips) in _TF_CCITT
+        push!(cases, name => _tf_tiff(_tf_basic_tags(bw, bh, [1], 0, c; rps=rps, extra=t4 === nothing ? _TF[] : _TF[292 => (4, [t4])]),
+                                      base64decode.(strips)))
+    end
+    # CCITT modified Huffman (2), coded by hand from the T.4 run-length tables:
+    # W8 B4 W4 | W0 B16 | W16, each row padded to a byte
+    push!(cases, "ccitt_mh" => _tf_tiff(_tf_basic_tags(16, 3, [1], 0, 2), [UInt8[0x9b, 0xb0, 0x35, 0x05, 0xc0, 0xa8]]))
+    return cases
+end
+
+
+# JPEG-in-TIFF: libtiff 4 tiffcp -c jpeg:90 -r 16 of the uncompressed 23x17
+# _tf_smooth image (YCbCr, 2x2 subsampling, JPEGTables), and the 16x12 progressive
+# 1x1-sampled "prog" stream of test/jpeg_decoder.jl as a single RGB strip.
+const _TF_JPEG_TABLES = "/9j/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/xAAfAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgv/xAC1EAACAQMDAgQDBQUEBAAAAX0BAgMABBEFEiExQQYTUWEHInEUMoGRoQgjQrHBFVLR8CQzYnKCCQoWFxgZGiUmJygpKjQ1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4eLj5OXm5+jp6vHy8/T19vf4+fr/xAAfAQADAQEBAQEBAQEBAAAAAAAAAQIDBAUGBwgJCgv/xAC1EQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2Q=="
+const _TF_JPEG_STRIPS = ["/9j/wAARCAAQABcDASIAAhEBAxEB/9oADAMBAAIRAxEAPwD1rxDqVnpSkAqCK4a++JEVsWCOPzryfx58TpLqd1SQ9exrkNO1C81aXgsQaUqGKrZIubqj63i36tlOS06XWx6P4t+JM1wMJIevrRWBb+DLm+QFlJor5/KeGITwqlLdtnhZBj19Qhyo/9k=",
+                         "/9j/wAARCAABABcDASIAAhEBAxEB/9oADAMBAAIRAxEAPwD551v/AI/G+tdn4D+8lFFfZ1f+RFD0NvE7/cqZ7fo/+oX6UUUV4+Vf7qji4b/5FlM//9k="]
+const _TF_JPEG_PROG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wgARCAAMABADAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQAG/8QAFwEBAQEBAAAAAAAAAAAAAAAABwYECP/aAAwDAQACEAMQAAABpW5HSjrH5+hR0o6//8QAGRAAAgMBAAAAAAAAAAAAAAAAAQQCBRIT/9oACAEBAAEFAl7KHNmyhtcnkyTv/8QAGREAAgMBAAAAAAAAAAAAAAAAAAIBBRME/9oACAEDAQE/AeevbEta9tDnWMS1WND/xAAZEQADAAMAAAAAAAAAAAAAAAAAAgUEERL/2gAIAQIBAT8Bx5zdE2c2jHReiai6P//EABYQAQEBAAAAAAAAAAAAAAAAADEAEP/aAAgBAQAGPwJxm//EABkQAAMAAwAAAAAAAAAAAAAAAAAxQQFRkf/aAAgBAQABPyGaRVwXC2VHT//aAAwDAQACAAMAAAAQIo//xAAXEQADAQAAAAAAAAAAAAAAAAAAEUEh/9oACAEDAQE/EI8H+EeD/D//xAAWEQADAAAAAAAAAAAAAAAAAAAAESH/2gAIAQIBAT8QQQQwSQSw/8QAGBABAAMBAAAAAAAAAAAAAAAAABFRcaH/2gAIAQEAAT8QgehsVogmyn//2Q=="
+
+function _tf_jpeg_cases()
+    tables = base64decode(_TF_JPEG_TABLES)
+    jt = _TF[256 => (4, [23]), 257 => (4, [17]), 258 => (3, [8, 8, 8]), 259 => (3, [7]), 262 => (3, [6]),
+             277 => (3, [3]), 278 => (4, [16]), 347 => (7, Int.(tables)), 530 => (3, [2, 2])]
+    prog = _TF[256 => (4, [16]), 257 => (4, [12]), 258 => (3, [8, 8, 8]), 259 => (3, [7]), 262 => (3, [2]),
+               277 => (3, [3]), 278 => (4, [12])]
+    return ["jpeg_ycbcr_tables" => _tf_tiff(jt, base64decode.(_TF_JPEG_STRIPS)),
+            "jpeg_prog_rgb" => _tf_tiff(prog, [base64decode(_TF_JPEG_PROG)])]
+end
+
+# SHA-256 of the RGBA8 bytes three.js r186 TIFFLoader.parse returns
+# (UTIF.decode + decodeImage + toRGBA8, examples/jsm/loaders/TIFFLoader.js:44-46)
+# for each generated case, from Node 26 on the same bytes (window = {} as in a
+# browser). Cases that hash alike decode to the same pixels.
+const _TIFF_UTIF_SHA256 = Dict(
+    "rgb8_none" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_none_be" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_packbits" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_lzw" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_deflate" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_deflate32946_be" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_lzw_pred" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgba8_lzw_pred" => "4d41f931a11ad351a85c8a26b58f5ede4cb06b8e2cef198718226cfef9991d52",
+    "rgba8_assoc_packbits" => "4d41f931a11ad351a85c8a26b58f5ede4cb06b8e2cef198718226cfef9991d52",
+    "graya8_lzw" => "772be9aac939cd1df88225951639bf94f52b59c0b3d64c4e88c61e3105920e85",
+    "rgb16_deflate_pred" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb16_lzw_pred_be" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgba16_none_be" => "a14486df7306db75c3a0ed15a049261a7301ce25f2f5423239228c697d723ba4",
+    "gray1_wiz" => "201df7586fe125ff0319e760042f4eb9aeef82e2830d16fcf0a4db57bd651f32",
+    "gray4_wiz" => "0aa0e622ec842ba90edf5d920bf9d4bef484db779b4153eb143ef85457600f92",
+    "gray8_wiz" => "6b960b45fc9089c656eafc88b764278d5990aa43d066cc9bfef5312a9f5043ef",
+    "gray1_biz" => "89fa20bf1f5e67800b51175c8d8c50f805872b30232451f364a3f111e1d71da0",
+    "gray2_biz" => "1a25e80068017eb53002f78df407422d1da4ce8064058bab1551b1fafb2454ec",
+    "gray8_biz" => "fcc62d59732d740eeb011a0001230cfa1fb33416306b66c651c649c8d9d5b419",
+    "gray16_biz_lzw_pred" => "4a535261c7be6abc3f184d097f0666a4bb9a149887318b6a97d3cd70540271dc",
+    "gray16_wiz_be" => "ce37898fe677bd213a9999b50c65275ddb29970a3e19650b84317e670d29caae",
+    "gray8_deflate_pred" => "58773c4e9280fb9bbe45b5362edd59a596ee16c742d1f17acfa30c1d4053bdfd",
+    "pal1" => "5a3bc0465c66c5d07ae835c5bd69322cfc26b1bab1ea38e4627ca46b9e4c1b6f",
+    "pal2" => "e01739ca3957be0c56477920b7367c2bdbf067605ba5bf0c468310dec6147fa7",
+    "pal4" => "63ddbd77519575eb7406d6e38c7d3479860ba91d0766c29abd73bd1607cc0629",
+    "pal8" => "a75224490eea65a776c5c1695585aa278528573e0202eabac397996f6d64041c",
+    "pal8_alpha" => "d34ac44abce0388db5316a45d6e3a88bb4397aa4f0e02cc3d01fb125e0e64945",
+    "cmyk4" => "96477305e00ef41de6690c3bbcc06059e92cf77c2198225eb5c39af1aa96935d",
+    "cmyk5" => "718b9a90b3c078dfd5e6f94d571f612c193d24f20885280ed5e8555acef7b766",
+    "ycbcr21" => "5b191f7b2175cbf460a0847e7f9415af21b11f666a6a09ff9a29ce0b3ed1d1d9",
+    "rgbf32" => "8e9c6995bfa851db6b27796e654ec800d25815b622c4a803b875cc45906edffc",
+    "rgbaf32_be" => "7d63906346496f7ee188ff3c039623b0c1788620f23670356ab2229b4f14093c",
+    "rgbf32_negative" => "9bc352cbd975b0e48b84b743dadde12070f313fce9d45b7cdff40fcaac576a46",
+    "grayf32" => "07a6dca18cf8896bb86bb717c2c623abfee1f8bee1893c31cdb22e80b5e15e32",
+    "rgb8_tiles_none" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_tiles_lzw_pred" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "rgb8_tiles_deflate_be" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "gray16_tiles_be" => "4a535261c7be6abc3f184d097f0666a4bb9a149887318b6a97d3cd70540271dc",
+    "thunder" => "62cf946aaedd1e90231e3caa7722362013751befacf791be8c43955c677e4b9d",
+    "multipage" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
+    "ccitt_g3_1d" => "c6bb4bd5868705fa959610cffd61117dee326b795330e53cf6440ea953a8c5e9",
+    "ccitt_g3_2d" => "c6bb4bd5868705fa959610cffd61117dee326b795330e53cf6440ea953a8c5e9",
+    "ccitt_g4" => "c6bb4bd5868705fa959610cffd61117dee326b795330e53cf6440ea953a8c5e9",
+    "ccitt_mh" => "e77866afcca70ac320754b4b3cd5a6104cd3d1a545c3835258084c55834181de",
+)
+
+# UTIF leaves these all zero (transparent black): toRGBA8 has no branch for
+# 2-bit white-is-zero or 4-bit black-is-zero (utif.module.js:1316-1338).
+const _TIFF_UTIF_BLANK_SHA256 = "dd0a8ab83ad0ac36cb27968e73c3b8c87f5d3080854b214a74b53c152f534036"
+
+_tiff_rgba(bytes) = Diff3D._tiff_decode_rgba8(bytes)
+
+# A file name in a fresh temporary directory holding `bytes`.
+function _tf_write_temp(bytes)
+    path = joinpath(mktempdir(), "case.tif")
+    write(path, bytes)
+    return path
+end
+
+@testset "TIFF decodes as three.js TIFFLoader (UTIF) byte for byte" begin
+    cases = Dict(_tf_cases())
+    for (name, sha) in _TIFF_UTIF_SHA256
+        w, h, rgba = _tiff_rgba(cases[name])
+        @test (name, bytes2hex(sha256(rgba))) == (name, sha)
+        @test length(rgba) == 4 * w * h
+    end
+    # Spot values from the formulas of UTIF.toRGBA8 (utif.module.js:1300-1460).
+    w, h, rgb = _tiff_rgba(cases["rgb8_none"])
+    src = _tf_image(23, 17, 3)
+    @test (w, h) == (23, 17)
+    @test rgb[1:4] == [src[1:3]; 0xff]
+    # 16-bit samples keep their high byte (data[ti + 1] of little-endian words)
+    _, _, r16 = _tiff_rgba(cases["rgb16_deflate_pred"])
+    @test r16 == rgb
+    # CMYK: (255 - c) * ((255 - k) / 255) + 0.5 truncated; the last pixel of
+    # 4-sample CMYK reads data[si + 4] past the buffer, so its alpha is 0
+    _, _, cmyk = _tiff_rgba(cases["cmyk4"])
+    s = _tf_image(23, 17, 4; seed=0x01234567)
+    K = (255 - Int(s[4])) * (1 / 255)
+    @test cmyk[1:4] == UInt8[trunc((255 - s[1]) * K + 0.5), trunc((255 - s[2]) * K + 0.5),
+                             trunc((255 - s[3]) * K + 0.5), 255]
+    @test cmyk[end] == 0x00 && all(==(0xff), cmyk[4:4:(end - 4)])
+    # 8-bit grey + alpha: the alpha sample is dropped (utif.module.js:1332)
+    _, _, ga = _tiff_rgba(cases["graya8_lzw"])
+    gsrc = _tf_image(23, 17, 2; seed=0x0badf00d)
+    @test ga[1:8] == UInt8[gsrc[1], gsrc[1], gsrc[1], 255, gsrc[3], gsrc[3], gsrc[3], 255]
+    # 32-bit grey floats: ~~(0.5 + 255 v) stored modulo 256, no encoding
+    _, _, gf = _tiff_rgba(cases["grayf32"])
+    @test gf[4 * 22 + 1] == UInt8(trunc(0.5 + 255 * Float64(22.0f0 / 20)) % 256)   # v = 1.1 wraps
+    @test gf[4 * 23 * 16 + 1] == 0x35                           # v = -0.8: ~~(-203.5) = -203 = 53 mod 256
+    # The first IFD of a multi-page file is decoded (TIFFLoader.js:44 ifds[0])
+    @test _tiff_rgba(cases["multipage"])[1:2] == (23, 17)
+    # CCITT G3 1-D, G3 2-D and G4 strips decode to the uncompressed pattern
+    ref = _tf_bilevel(61, 19)
+    for name in ("ccitt_g3_1d", "ccitt_g3_2d", "ccitt_g4")
+        img = Diff3D.load_tiff(_tf_write_temp(cases[name]))
+        @test (img[:, :, 1] .== 0) == (ref .== 1)
+    end
+    # Modified Huffman rows W8 B4 W4 | W0 B16 | W16 (white-is-zero)
+    mh = Diff3D.load_tiff(_tf_write_temp(cases["ccitt_mh"]))
+    @test mh[:, :, 1] == [ones(1, 8) zeros(1, 4) ones(1, 4); zeros(1, 16); ones(1, 16)]
+end
+
+@testset "load_tiff and TIFFLoader return Diff3D textures" begin
+    cases = Dict(_tf_cases())
+    path = _tf_write_temp(cases["rgba8_lzw_pred"])
+    img = Diff3D.load_tiff(path)
+    w, h, rgba = _tiff_rgba(cases["rgba8_lzw_pred"])
+    @test size(img) == (17, 23, 4)
+    @test img[1, 1, :] == rgba[1:4] ./ 255
+    @test img[17, 23, :] == rgba[(end - 3):end] ./ 255          # row 1 is the top row (flipY)
+    tex = Diff3D.TIFFLoader(path)
+    @test tex isa Texture && tex.data == img
+    @test tex.min_filter == :linear_mipmap_linear && tex.mag_filter == :linear   # TIFFLoader.js:52-53
+    @test tex.wrap_s == :clamp && tex.wrap_t == :clamp               # DataTextureLoader.js:127-128
+    @test tex.colorspace == :srgb                                    # TIFFLoader.js:15 doc example
+    @test Diff3D.TIFFLoader(path; min_filter=:nearest, colorspace=:linear).min_filter == :nearest
+end
+
+@testset "TIFF decoding beyond three.js" begin
+    cases = Dict(_tf_cases())
+    w, h = 23, 17
+    # 2-bit white-is-zero and 4-bit black-is-zero: UTIF returns all zeros
+    # (_TIFF_UTIF_BLANK_SHA256); Diff3D scales like the other depths.
+    for (name, bits, intp, scale) in (("gray2_wiz", 2, 0, 85), ("gray4_biz", 4, 1, 17))
+        _, _, rgba = _tiff_rgba(cases[name])
+        @test bytes2hex(sha256(rgba)) != _TIFF_UTIF_BLANK_SHA256
+        data = _tf_rand_bytes(cld(w * bits, 8) * h, UInt32(0x1000 + 16bits + intp))
+        px = Int(data[1] >> (8 - bits))
+        @test rgba[1:4] == UInt8[fill(intp == 0 ? ((1 << bits) - 1 - px) * scale : px * scale, 3); 255]
+    end
+    # PlanarConfiguration 2 (UTIF calls an undefined `log` and throws,
+    # utif.module.js:97) decodes like the chunky image.
+    rgb = _tf_image(w, h, 3)
+    planes = [rgb[c:3:end] for c in 1:3]
+    sep = _tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 5; rps=6, extra=_TF[284 => (3, [2]), 317 => (3, [2])]),
+                   vcat([_tf_lzw.(_tf_strips(_tf_predict(p, w, h, 1, 1), w, h, 6)) for p in planes]...))
+    @test _tiff_rgba(sep)[3] == _tiff_rgba(cases["rgb8_none"])[3]
+    rgb16 = _tf_image(w, h, 3; nbytes=2)
+    planes16 = [vcat([rgb16[(6i + 2c - 1):(6i + 2c)] for i in 0:(w * h - 1)]...) for c in 1:3]
+    sep16 = _tf_tiff(_tf_basic_tags(w, h, [16, 16, 16], 2, 1; extra=_TF[284 => (3, [2])]),
+                     [_tf_swap(p, 2) for p in planes16]; le=false)
+    @test _tiff_rgba(sep16)[3] == _tiff_rgba(cases["rgb8_none"])[3]
+    # Floating-point predictor (Predictor 3), which UTIF ignores
+    fr = Float32[(x + 2y + c) / 40 for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:2]
+    ft = _TF[339 => (3, [3, 3, 3]), 317 => (3, [3])]
+    for le in (true, false)
+        raw = _tf_float_bytes(fr)
+        le || (raw = _tf_swap(raw, 4))
+        fp = _tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 8; extra=ft),
+                      [Diff3D._zlib_deflate(_tf_float_predict(raw, w, h, 3; le=le))]; le=le)
+        @test _tiff_rgba(fp)[3] == _tiff_rgba(cases["rgbf32"])[3]
+    end
+    # Deflate strips are inflated completely. UTIF._inflateRaw sizes its output
+    # to 8x the input and doubles it at most once per block (H.H.W,
+    # utif.module.js:1581), so three.js zero-fills the end of a strip that
+    # inflates to more than 16x its size; this strip inflates 391 x 3 zero
+    # bytes from a few dozen.
+    flat = zeros(UInt8, 3w * h)
+    z = Diff3D._zlib_deflate(flat)
+    @test 16 * (length(z) - 6) < length(flat)
+    _, _, rz = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 8), [z]))
+    @test rz == repeat(UInt8[0, 0, 0, 255], w * h)
+    # A tag of a type UTIF cannot read (SBYTE) makes it throw; it is ignored.
+    sb = _tf_tiff(vcat(_TF[254 => (6, [0])], _tf_basic_tags(w, h, [8, 8, 8], 2, 1)), [rgb])
+    @test _tiff_rgba(sb)[3] == _tiff_rgba(cases["rgb8_none"])[3]
+end
+
+@testset "TIFF JPEG strips use Diff3D's JPEG decoder" begin
+    jc = Dict(_tf_jpeg_cases())
+    # With JPEGTables: the joined stream (tables without EOI, strip without SOI,
+    # utif.module.js:705-725) decoded by Diff3D's libjpeg-turbo decoder.
+    w, h, rgba = _tiff_rgba(jc["jpeg_ycbcr_tables"])
+    @test (w, h) == (23, 17)
+    tables = base64decode(_TF_JPEG_TABLES)
+    s1, s2 = base64decode.(_TF_JPEG_STRIPS)
+    j1 = Diff3D._jpeg_decode_rgb8(vcat(tables[1:(end - 2)], s1[3:end]))
+    j2 = Diff3D._jpeg_decode_rgb8(vcat(tables[1:(end - 2)], s2[3:end]))
+    expect = vcat([vcat(j1[y, x, :], 0xff) for y in 1:16 for x in 1:23]...,
+                  [vcat(j2[1, x, :], 0xff) for x in 1:23]...)
+    @test rgba == expect
+    # UTIF's own (pdf.js) decoder replicates subsampled chroma instead of
+    # interpolating it: on the middle row (UTIF values below) the two differ by
+    # at most 14, and over the image by 3.66 on average (Node measurement);
+    # the RGB sums are 139005 (UTIF) and 138854.
+    utif_mid = [206, 157, 101, 199, 150, 94, 219, 120, 123, 212, 113, 116, 222, 89, 144, 214, 81, 136, 197,
+                76, 143, 194, 73, 140, 157, 81, 128, 155, 79, 126, 118, 96, 109, 116, 94, 107, 81, 116, 78,
+                81, 116, 78, 56, 131, 49, 55, 130, 48, 51, 130, 41, 51, 130, 41, 71, 117, 42, 69, 115, 40,
+                94, 91, 72, 91, 88, 69, 107, 72, 104]
+    mid = [Int(rgba[4 * (8 * 23 + x) + c]) for x in 0:22 for c in 1:3]
+    @test maximum(abs.(mid .- utif_mid)) == 14
+    @test sum(Int(rgba[4i + c]) for i in 0:(w * h - 1) for c in 1:3) == 138854
+    # 1x1-sampled progressive JPEG, no tables: within 2 of UTIF everywhere
+    # (Node measurement); middle row of UTIF's output below.
+    w, h, rgba = _tiff_rgba(jc["jpeg_prog_rgb"])
+    prog = Diff3D._jpeg_decode_rgb8(base64decode(_TF_JPEG_PROG))
+    @test rgba == vcat([vcat(prog[y, x, :], 0xff) for y in 1:12 for x in 1:16]...)
+    utif_mid = [142, 64, 51, 169, 63, 63, 195, 63, 76, 207, 64, 82, 217, 64, 92, 224, 63, 104, 215, 64, 115,
+                198, 65, 120, 176, 65, 134, 156, 64, 141, 127, 64, 153, 101, 65, 163, 81, 65, 174, 68, 63,
+                183, 64, 63, 193, 63, 65, 202]
+    mid = [Int(rgba[4 * (6 * 16 + x) + c]) for x in 0:15 for c in 1:3]
+    @test maximum(abs.(mid .- utif_mid)) <= 2
+end
+
+function _tf_decode_allocations(bytes)
+    Diff3D._tiff_decode_rgba8(bytes)
+    return @allocated Diff3D._tiff_decode_rgba8(bytes)
+end
+
+@testset "TIFF decoding allocates per image, not per pixel" begin
+    # Bound: the RGBA8 output, the decoded sample buffer (times 5 for Deflate,
+    # whose inflater returns a vector per strip), the 4096-entry LZW table and
+    # 64 KiB of fixed overhead. One heap object per pixel (>= 16 bytes) would
+    # exceed it by more than 2x at 256x256.
+    for n in (64, 256)
+        rgb = _tf_image(n, n, 3)
+        st = _tf_strips(rgb, 3n, n, 16)
+        pst = _tf_strips(_tf_predict(rgb, n, n, 3, 1), 3n, n, 16)
+        raw = 3n^2
+        for (name, bytes, decoded) in
+            (("none", _tf_tiff(_tf_basic_tags(n, n, [8, 8, 8], 2, 1; rps=16), st), raw),
+             ("packbits", _tf_tiff(_tf_basic_tags(n, n, [8, 8, 8], 2, 32773; rps=16), _tf_packbits.(st)), raw),
+             ("lzw", _tf_tiff(_tf_basic_tags(n, n, [8, 8, 8], 2, 5; rps=16, extra=_TF[317 => (3, [2])]),
+                              _tf_lzw.(pst)), raw + 4096 * 18),
+             ("deflate", _tf_tiff(_tf_basic_tags(n, n, [8, 8, 8], 2, 8; rps=16), Diff3D._zlib_deflate.(st)), 5raw),
+             ("bilevel", _tf_tiff(_tf_basic_tags(n, n, [1], 0, 1), [_tf_pack_bits(_tf_bilevel(n, n))]), n^2 ÷ 8))
+            @test (name, n, _tf_decode_allocations(bytes) <= 4n^2 + decoded + 65536) == (name, n, true)
+        end
+    end
+end
+
+# Replace bytes [p, p + length(v)) of a copy of `b`.
+function _tf_patch(b, p, v)
+    c = copy(b)
+    c[p:(p + length(v) - 1)] = v
+    return c
+end
+
+# Byte position (1-based) of the value field of `tag` in a little-endian file
+# made by _tf_tiff, and of the entry itself.
+function _tf_entry(b, tag)
+    ifd = Int(b[5]) | Int(b[6]) << 8 | Int(b[7]) << 16 | Int(b[8]) << 24
+    cnt = Int(b[ifd + 1]) | Int(b[ifd + 2]) << 8
+    for i in 0:(cnt - 1)
+        e = ifd + 2 + 12i + 1
+        Int(b[e]) | Int(b[e + 1]) << 8 == tag && return e
+    end
+    error("tag $tag not found")
+end
+_tf_u32le(v) = UInt8[v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff]
+
+# 9-bit MSB-first LZW codes.
+function _tf_codes9(codes)
+    bits = vcat([[(c >> (8 - k)) & 1 for k in 0:8] for c in codes]...)
+    append!(bits, zeros(Int, (8 - length(bits) % 8) % 8))
+    return UInt8[sum(bits[8i + k] << (8 - k) for k in 1:8) for i in 0:(length(bits) ÷ 8 - 1)]
+end
+
+@testset "TIFF hostile input raises ArgumentError" begin
+    cases = Dict(_tf_cases())
+    w, h = 23, 17
+    base = cases["rgb8_lzw"]
+    bad(b) = @test_throws ArgumentError _tiff_rgba(b)
+    # truncated files and headers
+    for n in (0, 4, 7, 9, 30, length(base) - 20)
+        bad(base[1:n])
+    end
+    bad(_tf_patch(base, 1, b"XX"))                       # byte-order mark
+    bad(_tf_patch(base, 3, UInt8[43, 0]))                # BigTIFF
+    bad(_tf_patch(base, 5, _tf_u32le(10^6)))             # IFD offset outside the file
+    # strip offsets and counts outside the file
+    e = _tf_entry(base, 279)
+    vp = Int(base[e + 8]) | Int(base[e + 9]) << 8 | Int(base[e + 10]) << 16
+    bad(_tf_patch(base, vp + 1, _tf_u32le(10^7)))
+    e = _tf_entry(base, 273)
+    vp = Int(base[e + 8]) | Int(base[e + 9]) << 8 | Int(base[e + 10]) << 16
+    bad(_tf_patch(base, vp + 1, _tf_u32le(2^31)))
+    bad(_tf_patch(base, _tf_entry(base, 273) + 4, _tf_u32le(2^30)))   # value count past the file
+    # fewer strips or tiles than the image needs
+    rgb = _tf_image(w, h, 3)
+    bad(_tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 1; rps=5), _tf_strips(rgb, 3w, h, 5)[1:2]))
+    tl = _tf_tiles(rgb, w, h, 3, 16, 16)
+    tt = _TF[256 => (4, [w]), 257 => (4, [h]), 258 => (3, [8, 8, 8]), 259 => (3, [1]), 262 => (3, [2]),
+             277 => (3, [3]), 322 => (3, [16]), 323 => (3, [16])]
+    bad(_tf_tiff(tt, tl[1:3]; tiled=true))
+    bad(_tf_tiff(vcat(tt[1:6], _TF[322 => (3, [0]), 323 => (3, [16])]), tl; tiled=true))
+    bad(_tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 1; rps=0), [rgb]))
+    # absurd dimensions and decompression bombs
+    for (ww, hh) in ((0, 5), (5, 0), (2^31, 2^31), (65535, 65535))
+        bad(_tf_tiff(_tf_basic_tags(ww, hh, [8, 8, 8], 2, 8), [Diff3D._zlib_deflate(zeros(UInt8, 1000))]))
+    end
+    bad(_tf_tiff(_tf_basic_tags(4096, 4096, [8, 8, 8], 2, 1), [rgb]))
+    # a 1 MiB Deflate bomb into a 4-pixel image keeps only what fits (UTIF
+    # drops a strip that overflows its buffer, utif.module.js:165)
+    bomb = Diff3D._zlib_deflate(zeros(UInt8, 1 << 20))
+    @test _tiff_rgba(_tf_tiff(_tf_basic_tags(2, 2, [8, 8, 8], 2, 8), [bomb]))[3] == repeat(UInt8[0, 0, 0, 255], 4)
+    # corrupt LZW: a code past the next table entry makes UTIF loop forever
+    # (its table entry is undefined); a Clear followed by a non-literal
+    bad(_tf_tiff(_tf_basic_tags(8, 1, [8], 1, 5), [_tf_codes9([256, 65, 300, 257])]))
+    bad(_tf_tiff(_tf_basic_tags(8, 1, [8], 1, 5), [_tf_codes9([256, 300, 257])]))
+    @test _tiff_rgba(_tf_tiff(_tf_basic_tags(2, 1, [8], 1, 5), [_tf_codes9([256, 65, 258, 257])]))[3] ==
+          UInt8[65, 65, 65, 255, 65, 65, 65, 255]                            # KwKwK code
+    # corrupt Deflate and CCITT data
+    bad(_tf_tiff(_tf_basic_tags(w, h, [8, 8, 8], 2, 8), [UInt8[0x78, 0x9c, 0xff, 0xff, 0xff, 0, 0, 0, 0]]))
+    bad(_tf_tiff(_tf_basic_tags(8, 2, [1], 0, 4), [UInt8[0x06, 0x00]]))     # VR3 past the width
+    bad(_tf_tiff(_tf_basic_tags(8, 2, [1], 0, 2), [UInt8[0x40, 0x00]]))     # white 11 > width 8
+    # unsupported variants three.js decodes to scrambled or no pixels, or throws on
+    for (bps, intp, cmpr, extra) in (([8, 8, 8], 2, 6, _TF[]), ([8, 8, 8], 2, 34676, _TF[]),
+                                     ([8, 8], 0, 32773, _TF[]), ([16, 16], 1, 1, _TF[]),
+                                     ([8, 8, 8], 6, 1, _TF[530 => (3, [2, 2])]), ([8, 8, 8], 32803, 1, _TF[]),
+                                     ([8, 8, 8], 4, 1, _TF[]), ([12], 1, 1, _TF[]), ([8], 3, 1, _TF[]),
+                                     ([8, 8, 8], 2, 1, _TF[317 => (3, [3])]), ([8], 1, 3, _TF[]),
+                                     ([8], 1, 7, _TF[]), ([8, 8, 8], 2, 1, _TF[284 => (3, [3])]))
+        n = w * h * length(bps) * 2
+        bad(_tf_tiff(_tf_basic_tags(w, h, bps, intp, cmpr; extra=extra), [zeros(UInt8, n)]))
+    end
+    bad(_tf_tiff(_tf_basic_tags(w, h, [32], 1, 1; extra=_TF[339 => (3, [3])]), [zeros(UInt8, 4w * h)]; le=false))
+    # the IFD chain after the first IFD is not followed, so a loop is harmless
+    ifd = Int(base[5]) | Int(base[6]) << 8
+    cnt = Int(base[ifd + 1]) | Int(base[ifd + 2]) << 8
+    looped = _tf_patch(base, ifd + 2 + 12cnt + 1, _tf_u32le(ifd))
+    @test _tiff_rgba(looped)[3] == _tiff_rgba(base)[3]
+    # fixed-seed mutation fuzz: only ArgumentError, bounded time
+    seeds = [cases[k] for k in ("rgb8_lzw", "rgb8_deflate", "rgb8_packbits", "ccitt_g4", "ccitt_g3_2d",
+                                "rgb8_tiles_lzw_pred", "pal4", "thunder", "ycbcr21", "rgbaf32_be")]
+    push!(seeds, Dict(_tf_jpeg_cases())["jpeg_ycbcr_tables"])
+    state = UInt32(0x2545f491)
+    nextr() = (state ⊻= state << 13; state ⊻= state >> 17; state ⊻= state << 5; Int(state))
+    failures = String[]
+    t0 = time()
+    for k in 1:1500
+        b = copy(seeds[k % length(seeds) + 1])
+        for _ in 1:(1 + nextr() % 4)
+            p = nextr() % length(b) + 1
+            r = nextr() % 4
+            r == 0 ? (b[p] = UInt8(nextr() & 0xff)) : r == 1 ? (b[p] ⊻= UInt8(1 << (nextr() % 8))) :
+            r == 2 ? (b[p] = 0xff) : (b = b[1:max(1, p - 1)])
+        end
+        try
+            _tiff_rgba(b)
+        catch err
+            err isa ArgumentError || push!(failures, "case $k: $(typeof(err))")
+        end
+    end
+    @test isempty(failures)
+    @test time() - t0 < 120
+end
