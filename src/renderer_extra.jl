@@ -1337,11 +1337,16 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
                                      flat_iw=nothing,
                                      mirrored::Union{Nothing,Bool}=nothing)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
-    if _has_render_fog(rt.view_state) || _render_pooled_uses_fragment_alpha(geo, mat)
+    # Material clipping planes discard fragments per pixel, as `render!` does
+    # (three.js material.clippingPlanes); the plain loop below has no plane test.
+    planes = material_clipping_planes(mat)
+    if _has_render_fog(rt.view_state) || !isempty(planes) ||
+       _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
         return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj, view,
                                     near, cam_pos,
                                     tri, clipped, sx, sy, sz; colorbuf=colorbuf,
+                                    clipping_planes=planes,
                                     log_depth=!iszero(inv_log_far), inv_log_far=inv_log_far,
                                     xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
                                     ortho_dir=ortho_dir,
@@ -3731,6 +3736,13 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
                           alpha_alpha_map)
 end
 
+# A material's clipping planes as the concrete vector a draw record stores.
+@inline function _tiled_planes(mat::AbstractMaterial)
+    planes = material_clipping_planes(mat)
+    planes isa Vector{Plane{Float64}} && return planes
+    return _material_clipping_planes(planes)
+end
+
 # Rasterize the part of one recorded draw that falls in rows `ylo:yhi`.
 function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
                              thread_caches::Vector{RenderCache}, ylo::Int, yhi::Int)
@@ -3802,8 +3814,8 @@ function _record_tiled_mesh_material!(scratch::RenderCache, worker::Int,
                                       view::Mat4, near, cam_pos::Vec3,
                                       ortho_dir) where {M<:AbstractMaterial}
     return _record_tiled_flat!(scratch, worker, rt, _mesh_geometry(mesh), world,
-                               _world_mirrors_faces(world), mat, _NO_PLANES, lights,
-                               proj, view, near, cam_pos, ortho_dir)
+                               _world_mirrors_faces(world), mat, _tiled_planes(mat),
+                               lights, proj, view, near, cam_pos, ortho_dir)
 end
 
 function _record_tiled_mesh!(scratch::RenderCache, worker::Int, rt::RenderTarget,
@@ -3854,7 +3866,8 @@ function _record_tiled_instances_material!(draws::Vector{_TiledFlatDraw},
     @inbounds for instance_index in first_instance:last_instance
         draws[first_draw + instance_index - first_instance] =
             _record_tiled_flat!(scratch, worker, rt, geo, base * matrices[instance_index],
-                                mirrored, materials[instance_index], _NO_PLANES,
+                                mirrored, materials[instance_index],
+                                _tiled_planes(materials[instance_index]),
                                 lights, proj, view, near, cam_pos, ortho_dir)
     end
     return nothing

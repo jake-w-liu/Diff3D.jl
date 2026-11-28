@@ -103,3 +103,137 @@ end
         @test budgets[2] <= 32768
     end
 end
+
+function _parity_texture()
+    data = zeros(4, 4, 4)
+    for row in 1:4, column in 1:4
+        data[row, column, 1] = row / 4
+        data[row, column, 2] = column / 4
+        data[row, column, 3] = 0.5
+        data[row, column, 4] = isodd(row + column) ? 1.0 : 0.2
+    end
+    return Texture(data; filter=:nearest)
+end
+
+function _lit_scene()
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.25))
+    light = DirectionalLight(intensity=1.4)
+    light.position = Vec3(1.0, 2.0, 3.0)
+    add!(scene, light)
+    return scene
+end
+
+# One opaque feature per scene, so draw order cannot decide a pixel.
+function _flat_parity_scenes()
+    clip = [Plane(Vec3(-1.0, 0.0, 0.0), 0.1)]
+    scenes = Pair{String,Scene}[]
+    let s = _lit_scene()
+        add!(s, Mesh(SphereGeometry(radius=1.0), MeshLambertMaterial(clipping_planes=clip)))
+        push!(scenes, "material clipping" => s)
+    end
+    let s = _lit_scene()
+        s.fog = Fog(color=Color3(0.6, 0.6, 0.7), near=3.0, far=7.0)
+        add!(s, Mesh(SphereGeometry(radius=1.0), MeshPhongMaterial(clipping_planes=clip)))
+        push!(scenes, "clipping with fog" => s)
+    end
+    let s = _lit_scene()
+        material = MeshBasicMaterial(map=_parity_texture(), alpha_test=0.5, side=:double,
+                                     clipping_planes=clip)
+        add!(s, Mesh(PlaneGeometry(width=2.0, height=2.0), material))
+        push!(scenes, "clipping with alpha test" => s)
+    end
+    let s = _lit_scene()
+        instances = InstancedMesh(BoxGeometry(width=0.6, height=0.6, depth=0.6),
+                                  MeshStandardMaterial(clipping_planes=clip), 3)
+        for index in 1:3
+            set_instance_matrix!(instances, index, mat4_translation(0.7(index - 2), 0.0, 0.0))
+            set_instance_color!(instances, index, Color3(index / 3, 0.5, 1 - index / 3))
+        end
+        add!(s, instances)
+        push!(scenes, "instanced clipping" => s)
+    end
+    let s = _lit_scene()
+        s.fog = FogExp2(color=Color3(0.3, 0.3, 0.3), density=0.15)
+        add!(s, Mesh(TorusGeometry(radius=0.8, tube=0.3), MeshToonMaterial()))
+        push!(scenes, "fog" => s)
+    end
+    let s = _lit_scene()
+        add!(s, Mesh(PlaneGeometry(width=2.0, height=2.0),
+                     MeshBasicMaterial(map=_parity_texture(), alpha_test=0.5)))
+        push!(scenes, "alpha test" => s)
+    end
+    let s = _lit_scene()
+        geometry = BoxGeometry()
+        colors = Float64[]
+        for vertex in 1:geometry.n_vertices
+            append!(colors, (mod(vertex, 3) / 2, mod(vertex, 5) / 4, 0.5))
+        end
+        set_attribute!(geometry, :color, colors, 3)
+        mesh = Mesh(geometry, MeshLambertMaterial(vertex_colors=true))
+        mesh.rotation = Euler(0.4, 0.6, 0.0)
+        add!(s, mesh)
+        push!(scenes, "vertex colours" => s)
+    end
+    let s = _lit_scene()
+        mesh = Mesh(SphereGeometry(radius=1.0), MeshPhongMaterial(side=:back))
+        mesh.scale = Vec3(-1.0, 1.0, 1.0)
+        add!(s, mesh)
+        push!(scenes, "back side, mirrored" => s)
+    end
+    let s = _lit_scene()
+        add!(s, Mesh(SphereGeometry(radius=1.0),
+                     MeshBasicMaterial(color=Color3(0.2, 0.9, 0.4), depth_write=false)))
+        push!(scenes, "depth_write=false" => s)
+    end
+    let s = _lit_scene()
+        add!(s, Mesh(TorusKnotGeometry(), MeshDepthMaterial()))
+        push!(scenes, "depth material" => s)
+    end
+    let s = _lit_scene()
+        add!(s, Mesh(SphereGeometry(radius=1.0), MeshNormalMaterial()))
+        push!(scenes, "normal material" => s)
+    end
+    return scenes
+end
+
+function _parity_cameras()
+    perspective = PerspectiveCamera(fov=0.9, aspect=1.0, near=0.1, far=40.0)
+    perspective.position = Vec3(0.4, 0.3, 4.0)
+    orthographic = OrthographicCamera(left=-2.0, right=2.0, bottom=-2.0, top=2.0,
+                                      near=0.1, far=40.0)
+    orthographic.position = Vec3(0.0, 0.0, 4.0)
+    return (perspective, orthographic)
+end
+
+@testset "render_pooled!/render_tiled! match render! on flat opaque features (XB-2, ARO-1)" begin
+    # render_pooled!/render_tiled! promise the render! image for what they draw
+    # (renderer_extra.jl docstrings). three.js applies material.clippingPlanes
+    # per fragment (clipping_planes_fragment.glsl.js), so the clipped half of a
+    # flat mesh or instance must be discarded on every path.
+    for (name, scene) in _flat_parity_scenes(), camera in _parity_cameras(),
+        logarithmic_depth in (false, true)
+        expected = RenderTarget(36, 30)
+        render!(expected, scene, camera; logarithmic_depth=logarithmic_depth)
+        @test maximum(expected.color) > 0.05
+        pooled = RenderTarget(36, 30)
+        render_pooled!(pooled, scene, camera, RenderCache();
+                       logarithmic_depth=logarithmic_depth)
+        @test pooled.color == expected.color
+        @test isequal(pooled.depth, expected.depth)
+        for tiles in (1, 3, 30)
+            tiled = RenderTarget(36, 30)
+            render_tiled!(tiled, scene, camera; tiles=tiles,
+                          logarithmic_depth=logarithmic_depth)
+            @test tiled.color == expected.color
+            @test isequal(tiled.depth, expected.depth)
+        end
+    end
+    # The clipped half is empty: the plane keeps x <= 0.1 (normal -x).
+    scene = last(first(_flat_parity_scenes()))
+    camera = first(_parity_cameras())
+    target = RenderTarget(36, 30)
+    render_pooled!(target, scene, camera, RenderCache())
+    @test all(iszero, target.color[:, 20:end, :])
+    @test any(>(0.05), target.color[:, 1:14, :])
+end
