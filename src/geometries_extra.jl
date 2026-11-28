@@ -281,7 +281,95 @@ function _convex_clean_points(points::AbstractVector{<:Vec3})
     return raw, normalized, eps
 end
 
+# Whether the normalized points (|x| <= 1) span a volume: some triangle has
+# |cross| > eps and some point lies off its plane by |cross · d| > eps^3.
+# Linear time for flat and for solid inputs: the base triangle is the
+# extreme pair (a, the point farthest from the first point; b, the point
+# farthest from a) and the point c farthest from line ab, followed by one
+# pass over the points for the plane test. Every triangle and every
+# quadruple of the set is bounded through the cylinder around ab that holds
+# all points (radius h, the distance of c from the line; length W along it)
+# and, for quadruples, the slab around plane abc that holds them. Inputs
+# where those bounds do not settle the answer go to the exhaustive scan,
+# which stops at its first accepted quadruple.
 function _convex_has_volume(points::Vector{Vec3{Float64}}, eps::Float64)
+    n = length(points)
+    n >= 4 || return false
+    p1 = points[1]
+    a = 1
+    da = -1.0
+    @inbounds for i in 1:n
+        d = norm(points[i] - p1)
+        d > da && (da = d; a = i)
+    end
+    pa = points[a]
+    b = a
+    db = -1.0
+    @inbounds for i in 1:n
+        d = norm(points[i] - pa)
+        d > db && (db = d; b = i)
+    end
+    db > 0.0 || return false   # every point coincides: no triangle
+    axis = points[b] - pa
+    c = a
+    best = -1.0
+    @inbounds for i in 1:n
+        len = norm(cross(axis, points[i] - pa))
+        len > best && (best = len; c = i)
+    end
+    # All points lie within h of line ab and span W along it. Splitting each
+    # edge of a triangle into its parts along and across the axis,
+    # |cross(q - p, r - p)| <= 2 W (2h) + (2h)^2.
+    h = best / db
+    unit = axis * (1 / db)
+    tmin = Inf
+    tmax = -Inf
+    @inbounds for i in 1:n
+        t = dot(points[i] - pa, unit)
+        tmin = min(tmin, t)
+        tmax = max(tmax, t)
+    end
+    width = tmax - tmin
+    if !(best > eps)
+        # No triangle has |cross| > eps. The relative and absolute margins
+        # cover the rounding of the computed |cross| values (coordinates are
+        # at most 1 in magnitude).
+        bound = 4 * width * h + 4 * h * h
+        bound * (1 + 1e-6) + 1e-12 <= eps && return false
+        return _convex_has_volume_scan(points, eps)
+    end
+    nrm = cross(axis, points[c] - pa)
+    height = 0.0
+    @inbounds for l in 1:n
+        height = max(height, abs(dot(nrm, points[l] - pa)))
+    end
+    # Every point lies within delta = height / |nrm| of plane abc, and
+    # |nrm| = db * h. Splitting the edges u, v, w of any quadruple into their
+    # parts in that plane and along its normal (at most 2 delta each),
+    # det(u, v, w) keeps only the terms with one normal part, each bounded by
+    # 2 delta times a planar |cross|, which the cylinder bound above limits
+    # (projecting onto a plane through ab moves no point away from the line
+    # or along it): |det| <= 24 delta h (W + h) = 24 height (W + h) / db.
+    # Below eps^3 no quadruple passes the plane test: flat. (height itself
+    # only bounds the quadruples on base triangle abc; quadruples on other
+    # triangles of a thin strip reach about four times more.)
+    24 * height * (width + h) / db * (1 + 1e-6) <= eps^3 && return false
+    # |det| = |cross(base)| * distance, and every distance is at most the
+    # diameter 2db, so each of the four base triangles of the tetrahedron
+    # (a, b, c, l) with the largest |det| has |cross| > eps; whichever three
+    # of its points come first, the exhaustive scan accepts it. The 1e-12
+    # terms cover the rounding of the computed |det| and |cross|.
+    height > 2 * db * (eps + 1e-12) + 1e-12 && return true
+    # Thin slabs and strips near the eps scale: the exhaustive scan decides
+    # (it stops at the first accepted quadruple).
+    return _convex_has_volume_scan(points, eps)
+end
+
+# Exhaustive form of the volume test over every ordered quadruple, O(n^4) on
+# flat inputs; `_convex_has_volume` defers to it only for sets within a few
+# eps of a line or a plane, where its cylinder and slab bounds do not settle
+# the answer.
+function _convex_has_volume_scan(points::Vector{Vec3{Float64}}, eps::Float64)
     n = length(points)
     threshold = eps^3
     for i in 1:(n - 3), j in (i + 1):(n - 2), k in (j + 1):(n - 1)
@@ -2003,18 +2091,24 @@ _curve_resolution(::Union{LineCurve,LineCurve3}, divisions::Int) = 1
 _curve_resolution(c::SplineCurve, divisions::Int) = divisions * length(c.points)
 _curve_resolution(::Curve, divisions::Int) = divisions
 
+# Vector2.equals / Vector3.equals: component `===`, under which 0 and -0 are
+# equal (Julia `==` on the vectors compares the bits of each component).
+@inline _curve_point_equals(a::Vec2, b::Vec2) = a.x == b.x && a.y == b.y
+@inline _curve_point_equals(a::Vec3, b::Vec3) = a.x == b.x && a.y == b.y && a.z == b.z
+
 function get_points(c::_CompositeCurve, divisions::Integer=12)
     P = _curve_point_type(c)
     n = _geometry_positive_int(divisions, "get_points divisions")
     points = P[]
     for curve in c.curves
         for point in get_points(curve, _curve_resolution(curve, n))
-            # CurvePath.js:197-201 skips consecutive duplicates.
-            !isempty(points) && points[end] == point && continue
+            # CurvePath.js:218 skips consecutive duplicates.
+            !isempty(points) && _curve_point_equals(points[end], point) && continue
             push!(points, point)
         end
     end
-    if c.auto_close && length(points) > 1 && points[end] != points[1]
+    # CurvePath.js:227 closes the path unless it already ends at its start.
+    if c.auto_close && length(points) > 1 && !_curve_point_equals(points[end], points[1])
         push!(points, points[1])
     end
     return points
@@ -4985,8 +5079,9 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2},
     path, closed, eps = _extrude_clean_path(path_in)
     tangents = _extrude_path_tangents(path, closed, eps)
     nr = length(path)
+    # Only the normals are stored: each binormal of this transport is exactly
+    # cross(tangent, normal), which the sweep forms itself.
     frame_n = Vector{Vec3{Float64}}(undef, nr)
-    frame_b = Vector{Vec3{Float64}}(undef, nr)
     T = tangents[1]
     refv = abs(T.y) < 0.99 ? Vec3(0.0, 1.0, 0.0) : Vec3(1.0, 0.0, 0.0)
     N = normalize(cross(refv, T))
@@ -5010,15 +5105,9 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2},
             N = norm(projected) > eps ? normalize(projected) : normalize(cross(B, T))
             B = cross(T, N)
         end
-        Nr, Br = N, B
-        if twist != 0.0
-            Nr = _tube_rotate(N, T, twist * (i - 1))
-            Br = cross(T, Nr)
-        end
-        frame_n[i] = Nr
-        frame_b[i] = Br
+        frame_n[i] = twist != 0.0 ? _tube_rotate(N, T, twist * (i - 1)) : N
     end
-    return _extrude_sweep_geometry(outer, holes, path, closed, tangents, frame_n, frame_b)
+    return _extrude_sweep_geometry(outer, holes, path, closed, tangents, frame_n, nothing)
 end
 
 # A 3D Curve extrude_path, sampled as three.js ExtrudeGeometry samples it:
@@ -5043,12 +5132,20 @@ function _extrude_path_geometry(shape_in::AbstractVector{<:Vec2}, curve::Curve{V
                                    frames.normals[1:nr], frames.binormals[1:nr])
 end
 
+# Binormal of ring `i`: the stored one, or cross(tangent, normal) when the
+# caller's frames are defined that way and it passed `nothing`.
+@inline _extrude_frame_binormal(::Nothing, tangents, frame_n, i::Int) =
+    @inbounds cross(tangents[i], frame_n[i])
+@inline _extrude_frame_binormal(frame_b::Vector{Vec3{Float64}}, tangents, frame_n, i::Int) =
+    @inbounds frame_b[i]
+
 # Profile rings swept along `path` with frames (frame_n, frame_b): ring `i`
 # places shape point (x, y) at path[i] + x * frame_n[i] + y * frame_b[i],
 # shares vertices between wall quads (smooth normals) and caps an open path.
 function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, closed::Bool,
                                  tangents::Vector{Vec3{Float64}},
-                                 frame_n::Vector{Vec3{Float64}}, frame_b::Vector{Vec3{Float64}})
+                                 frame_n::Vector{Vec3{Float64}},
+                                 frame_b::Union{Nothing,Vector{Vec3{Float64}}})
     shape, ranges = _extrude_loops(outer, holes)
     shape_normals = isempty(holes) ? _extrude_shape_vertex_normals(shape) :
         reduce(vcat, (_extrude_shape_vertex_normals(shape[r]) for r in ranges))
@@ -5079,7 +5176,7 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
 
     @inbounds for i in 1:nr
         Nr = frame_n[i]
-        Br = frame_b[i]
+        Br = _extrude_frame_binormal(frame_b, tangents, frame_n, i)
         for j in 1:np
             pt = shape[j]
             normal2 = shape_normals[j]
@@ -5124,7 +5221,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
         cap_normal = -tangents[1]
         @inbounds for j in 1:np
             pt = shape[j]
-            p = path[1] + frame_n[1] * pt.x + frame_b[1] * pt.y
+            p = path[1] + frame_n[1] * pt.x +
+                _extrude_frame_binormal(frame_b, tangents, frame_n, 1) * pt.y
             _geometry_check_position(p.x, p.y, p.z, "ExtrudeGeometry")
             vi = start + j
             pbase = 3vi - 2
@@ -5149,7 +5247,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
         cap_normal = tangents[end]
         @inbounds for j in 1:np
             pt = shape[j]
-            p = path[nr] + frame_n[nr] * pt.x + frame_b[nr] * pt.y
+            p = path[nr] + frame_n[nr] * pt.x +
+                _extrude_frame_binormal(frame_b, tangents, frame_n, nr) * pt.y
             _geometry_check_position(p.x, p.y, p.z, "ExtrudeGeometry")
             vi = start + j
             pbase = 3vi - 2
