@@ -1350,3 +1350,761 @@ function raycast(rc::Raycaster, root::AbstractObject3D; recursive::Bool=true)
         empty!(hits)
     end
 end
+
+# ========================== Capsule and Octree ==========================
+# three.js r186 examples/jsm/math/Capsule.js and examples/jsm/math/Octree.js.
+# The geometric tests below repeat the three.js formulas operation by
+# operation (Box3.intersectsTriangle, Ray.intersectBox/intersectTriangle,
+# Triangle.getPlane/containsPoint, ...), so an octree built from the same
+# triangles has the same subdivision and the same collision results.
+
+"""
+    Capsule(start=Vec3(0,0,0), finish=Vec3(0,1,0), radius=1.0)
+
+Segment from `start` to `finish` swept by a sphere of `radius` (three.js
+`Capsule`, examples/jsm/math/Capsule.js; three.js names the second point
+`end`). Diff3D capsules are immutable values: [`capsule_translate`](@ref)
+returns a new capsule, and three.js `set`, `copy` and `clone` are the
+constructor and assignment. See [`capsule_center`](@ref) and
+[`capsule_intersects_box`](@ref).
+"""
+struct Capsule{T<:Real}
+    start::Vec3{T}
+    finish::Vec3{T}
+    radius::T
+end
+
+function Capsule(start::Vec3=Vec3(0.0, 0.0, 0.0), finish::Vec3=Vec3(0.0, 1.0, 0.0),
+                 radius::Real=1.0)
+    s, f = _promote_vec3s(start, finish)
+    T = promote_type(typeof(s.x), typeof(radius))
+    return Capsule{T}(convert(Vec3{T}, s), convert(Vec3{T}, f), convert(T, radius))
+end
+
+# Float64 copies of the query shapes the octree stores and compares.
+_octree_f64(v::Vec3) = Vec3{Float64}(Float64(v.x), Float64(v.y), Float64(v.z))
+_octree_f64(t::Triangle) = Triangle{Float64}(_octree_f64(t.a), _octree_f64(t.b), _octree_f64(t.c))
+_octree_f64(b::Box3) = Box3{Float64}(_octree_f64(b.min), _octree_f64(b.max))
+_octree_f64(r::Ray) = Ray{Float64}(_octree_f64(r.origin), _octree_f64(r.direction))
+_octree_f64(s::BoundingSphere) = BoundingSphere{Float64}(_octree_f64(s.center), Float64(s.radius))
+_octree_f64(c::Capsule) =
+    Capsule{Float64}(_octree_f64(c.start), _octree_f64(c.finish), Float64(c.radius))
+
+"""
+    capsule_center(capsule) -> Vec3
+
+Midpoint of the capsule's segment (three.js `Capsule.getCenter`).
+"""
+capsule_center(c::Capsule) =
+    Vec3((c.finish.x + c.start.x) * 0.5, (c.finish.y + c.start.y) * 0.5,
+         (c.finish.z + c.start.z) * 0.5)
+
+"""
+    capsule_translate(capsule, v) -> Capsule
+
+The capsule moved by `v` (three.js `Capsule.translate`).
+"""
+capsule_translate(c::Capsule, v::Vec3) =
+    Capsule(Vec3(c.start.x + v.x, c.start.y + v.y, c.start.z + v.z),
+            Vec3(c.finish.x + v.x, c.finish.y + v.y, c.finish.z + v.z), c.radius)
+
+# Capsule.js checkAABBAxis.
+@inline _capsule_check_aabb_axis(p1x, p1y, p2x, p2y, minx, maxx, miny, maxy, radius) =
+    (minx - p1x < radius || minx - p2x < radius) &&
+    (p1x - maxx < radius || p2x - maxx < radius) &&
+    (miny - p1y < radius || miny - p2y < radius) &&
+    (p1y - maxy < radius || p2y - maxy < radius)
+
+"""
+    capsule_intersects_box(capsule, box::Box3) -> Bool
+
+three.js `Capsule.intersectsBox`: a conservative test that the capsule's
+segment, widened by its radius, overlaps `box` in each of the xy, xz and yz
+projections. It can report an overlap for a capsule that only passes near a
+box corner.
+"""
+function capsule_intersects_box(c::Capsule, box::Box3)
+    s, e, r = c.start, c.finish, c.radius
+    return _capsule_check_aabb_axis(s.x, s.y, e.x, e.y, box.min.x, box.max.x,
+                                    box.min.y, box.max.y, r) &&
+           _capsule_check_aabb_axis(s.x, s.z, e.x, e.z, box.min.x, box.max.x,
+                                    box.min.z, box.max.z, r) &&
+           _capsule_check_aabb_axis(s.y, s.z, e.y, e.z, box.min.y, box.max.y,
+                                    box.min.z, box.max.z, r)
+end
+
+# Octree triangle: a reference, so a triangle shared by several cells is
+# collected once, as three.js `indexOf` finds the same Triangle object, while
+# two equal triangles added separately stay two triangles.
+mutable struct _OctreeTriangle
+    triangle::Triangle{Float64}
+end
+
+"""
+    Octree(box=nothing)
+
+Spatial index of world-space triangles for collision queries (three.js
+`Octree`, examples/jsm/math/Octree.js). Fill it with
+[`octree_from_graph_node`](@ref), or with [`octree_add_triangle!`](@ref)
+followed by [`octree_build!`](@ref), then query it with
+[`octree_ray_intersect`](@ref), [`octree_sphere_intersect`](@ref),
+[`octree_capsule_intersect`](@ref) and [`octree_box_intersect`](@ref).
+
+Building sets the cell `box` from the triangle `bounds` (its minimum lowered
+by 0.01) and splits it into eight equal octants per level, keeping the
+non-empty ones as `sub_trees` and splitting again an octant with more than
+`triangles_per_leaf` (8) triangles while its level is below `max_level`
+(16), exactly as three.js does, so the same triangles give the same tree.
+`layers` selects the meshes `octree_from_graph_node` reads. The fields
+`box`, `bounds`, `layers`, `triangles_per_leaf`, `max_level` and `sub_trees`
+are public; a cell's triangles are internal (three.js marks them private).
+As in three.js, a cell's own `triangles_per_leaf` and `max_level` decide
+whether its octants split, and the octants it creates start with the
+defaults.
+"""
+mutable struct Octree
+    box::Union{Nothing,Box3{Float64}}
+    bounds::Box3{Float64}
+    layers::Layers
+    triangles_per_leaf::Int
+    max_level::Int
+    sub_trees::Vector{Octree}
+    triangles::Vector{_OctreeTriangle}
+end
+
+Octree(box::Union{Nothing,Box3}=nothing) =
+    Octree(box === nothing ? nothing : _octree_f64(box), Box3(), Layers(),
+           8, 16, Octree[], _OctreeTriangle[])
+
+function Base.show(io::IO, tree::Octree)
+    print(io, "Octree(", length(tree.sub_trees), " sub-trees, ",
+          length(tree.triangles), " triangles)")
+end
+
+@noinline _throw_octree(msg::AbstractString) = throw(ArgumentError(msg))
+
+_octree_finite(v::Vec3) = isfinite(v.x) && isfinite(v.y) && isfinite(v.z)
+
+"""
+    octree_add_triangle!(octree, triangle::Triangle) -> octree
+
+Add a world-space triangle to the root cell and grow `octree.bounds` by its
+corners (three.js `Octree.addTriangle`). Call [`octree_build!`](@ref) after
+the last one. The corners must be finite.
+"""
+function octree_add_triangle!(tree::Octree, tri::Triangle)
+    t = _octree_f64(tri)
+    (_octree_finite(t.a) && _octree_finite(t.b) && _octree_finite(t.c)) ||
+        _throw_octree("octree_add_triangle!: triangle corners must be finite")
+    b = tree.bounds
+    tree.bounds = Box3(Vec3(min(b.min.x, t.a.x, t.b.x, t.c.x), min(b.min.y, t.a.y, t.b.y, t.c.y),
+                            min(b.min.z, t.a.z, t.b.z, t.c.z)),
+                       Vec3(max(b.max.x, t.a.x, t.b.x, t.c.x), max(b.max.y, t.a.y, t.b.y, t.c.y),
+                            max(b.max.z, t.a.z, t.b.z, t.c.z)))
+    push!(tree.triangles, _OctreeTriangle(t))
+    return tree
+end
+
+"""
+    octree_calc_box!(octree) -> octree
+
+Set `octree.box` to `octree.bounds` with its minimum lowered by 0.01 on each
+axis (three.js `Octree.calcBox`, which offsets "to account for regular
+grid").
+"""
+function octree_calc_box!(tree::Octree)
+    b = tree.bounds
+    tree.box = Box3(Vec3(b.min.x - 0.01, b.min.y - 0.01, b.min.z - 0.01), b.max)
+    return tree
+end
+
+# Box3.getCenter.
+@inline function _octree_box_center(box::Box3)
+    (box.max.x < box.min.x || box.max.y < box.min.y || box.max.z < box.min.z) &&
+        return Vec3(0.0, 0.0, 0.0)
+    return Vec3((box.min.x + box.max.x) * 0.5, (box.min.y + box.max.y) * 0.5,
+                (box.min.z + box.max.z) * 0.5)
+end
+
+@inline _octree_sub(a::Vec3, b::Vec3) = Vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+@inline _octree_add(a::Vec3, b::Vec3) = Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+@inline _octree_scale(a::Vec3, s) = Vec3(a.x * s, a.y * s, a.z * s)
+@inline _octree_dot(a::Vec3, b::Vec3) = a.x * b.x + a.y * b.y + a.z * b.z
+@inline _octree_cross(a::Vec3, b::Vec3) =
+    Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+@inline _octree_length(a::Vec3) = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+@inline function _octree_distance_squared(a::Vec3, b::Vec3)
+    dx = a.x - b.x
+    dy = a.y - b.y
+    dz = a.z - b.z
+    return dx * dx + dy * dy + dz * dz
+end
+# Vector3.normalize: divideScalar(length() || 1), a multiply by the inverse.
+@inline function _octree_normalize(a::Vec3)
+    len = _octree_length(a)
+    return _octree_scale(a, 1 / (len == 0 || isnan(len) ? 1.0 : len))
+end
+
+# Box3.js satForAxes for one axis.
+@inline function _octree_sat_axis(ax, ay, az, v0::Vec3, v1::Vec3, v2::Vec3, ext::Vec3)
+    r = ext.x * abs(ax) + ext.y * abs(ay) + ext.z * abs(az)
+    p0 = v0.x * ax + v0.y * ay + v0.z * az
+    p1 = v1.x * ax + v1.y * ay + v1.z * az
+    p2 = v2.x * ax + v2.y * ay + v2.z * az
+    return !(max(-max(p0, p1, p2), min(p0, p1, p2)) > r)
+end
+
+# Box3.intersectsTriangle (src/math/Box3.js intersectsTriangle, satForAxes).
+function _octree_box_intersects_triangle(box::Box3, t::Triangle)
+    (box.max.x < box.min.x || box.max.y < box.min.y || box.max.z < box.min.z) &&
+        return false
+    c = _octree_box_center(box)
+    ext = _octree_sub(box.max, c)
+    v0 = _octree_sub(t.a, c)
+    v1 = _octree_sub(t.b, c)
+    v2 = _octree_sub(t.c, c)
+    f0 = _octree_sub(v1, v0)
+    f1 = _octree_sub(v2, v1)
+    f2 = _octree_sub(v0, v2)
+    for f in (f0, f1, f2)
+        _octree_sat_axis(0.0, -f.z, f.y, v0, v1, v2, ext) || return false
+    end
+    for f in (f0, f1, f2)
+        _octree_sat_axis(f.z, 0.0, -f.x, v0, v1, v2, ext) || return false
+    end
+    for f in (f0, f1, f2)
+        _octree_sat_axis(-f.y, f.x, 0.0, v0, v1, v2, ext) || return false
+    end
+    _octree_sat_axis(1.0, 0.0, 0.0, v0, v1, v2, ext) || return false
+    _octree_sat_axis(0.0, 1.0, 0.0, v0, v1, v2, ext) || return false
+    _octree_sat_axis(0.0, 0.0, 1.0, v0, v1, v2, ext) || return false
+    n = _octree_cross(f0, f1)
+    return _octree_sat_axis(n.x, n.y, n.z, v0, v1, v2, ext)
+end
+
+"""
+    octree_split!(octree, level) -> octree
+
+Split `octree.box` into its eight octants and move every triangle of the
+cell into each octant whose box it intersects; non-empty octants become
+`sub_trees`, and those holding more than `triangles_per_leaf` triangles are
+split again while `level < max_level` (three.js `Octree.split`). Throws
+`ArgumentError` when the cell has no box yet (three.js returns without
+splitting); [`octree_calc_box!`](@ref) gives it one.
+"""
+function octree_split!(tree::Octree, level::Integer)
+    box = tree.box
+    box === nothing &&
+        _throw_octree("octree_split!: the octree has no box; call octree_calc_box! or octree_build!")
+    half = _octree_scale(_octree_sub(box.max, box.min), 0.5)
+    subs = Octree[]
+    for x in 0:1, y in 0:1, z in 0:1
+        mn = _octree_add(box.min, Vec3(x * half.x, y * half.y, z * half.z))
+        push!(subs, Octree(Box3(mn, _octree_add(mn, half))))
+    end
+    # `while (triangle = this.triangles.pop())`: the last triangle first.
+    while !isempty(tree.triangles)
+        ot = pop!(tree.triangles)
+        for sub in subs
+            _octree_box_intersects_triangle(sub.box::Box3{Float64}, ot.triangle) &&
+                push!(sub.triangles, ot)
+        end
+    end
+    for sub in subs
+        n = length(sub.triangles)
+        n > tree.triangles_per_leaf && level < tree.max_level && octree_split!(sub, level + 1)
+        n != 0 && push!(tree.sub_trees, sub)
+    end
+    return tree
+end
+
+"""
+    octree_build!(octree) -> octree
+
+[`octree_calc_box!`](@ref) then [`octree_split!`](@ref) from level 0
+(three.js `Octree.build`).
+"""
+function octree_build!(tree::Octree)
+    octree_calc_box!(tree)
+    return octree_split!(tree, 0)
+end
+
+"""
+    octree_clear!(octree) -> octree
+
+Empty the octree: no box, empty bounds, no cells or triangles (three.js
+`Octree.clear`).
+"""
+function octree_clear!(tree::Octree)
+    tree.box = nothing
+    tree.bounds = Box3()
+    empty!(tree.sub_trees)
+    empty!(tree.triangles)
+    return tree
+end
+
+# Vector3.applyMatrix4, with the projective divide.
+@inline function _octree_apply_matrix4(e, x, y, z)
+    w = 1 / (e[4] * x + e[8] * y + e[12] * z + e[16])
+    return Vec3((e[1] * x + e[5] * y + e[9] * z + e[13]) * w,
+                (e[2] * x + e[6] * y + e[10] * z + e[14]) * w,
+                (e[3] * x + e[7] * y + e[11] * z + e[15]) * w)
+end
+
+"""
+    octree_from_graph_node(octree, root) -> octree
+    octree_from_graph_node(root) -> Octree
+
+Add a triangle for every three consecutive (de-indexed) positions of each
+`Mesh`, `SkinnedMesh` and `InstancedMesh` in `root`'s subtree whose layers
+share a channel with `octree.layers`, placed by the node's world matrix, then
+[`octree_build!`](@ref) (three.js `Octree.fromGraphNode`). As in three.js,
+invisible nodes are included, skinned meshes use their rest positions,
+instanced meshes their geometry once, without instance matrices, and morph
+targets, groups and draw ranges are ignored. A geometry whose position (or
+index) count is not a multiple of three throws `ArgumentError`, as does a
+triangle corner that is not finite.
+"""
+function octree_from_graph_node(tree::Octree, root::AbstractObject3D)
+    traverse(root, obj -> _octree_add_mesh!(tree, obj))
+    return octree_build!(tree)
+end
+
+octree_from_graph_node(root::AbstractObject3D) = octree_from_graph_node(Octree(), root)
+
+_octree_add_mesh!(::Octree, ::AbstractObject3D) = nothing
+function _octree_add_mesh!(tree::Octree, obj::Union{Mesh,SkinnedMesh,InstancedMesh})
+    layers_test(tree.layers, object_layers(obj)) || return nothing
+    geometry = obj.geometry
+    geometry isa BufferGeometry ||
+        _throw_octree("octree_from_graph_node needs a BufferGeometry on $(nameof(typeof(obj)))")
+    e = (compute_world_matrix(obj)::Mat4{Float64}).e
+    p = geometry.positions
+    vertex(i) = _octree_apply_matrix4(e, p[3i - 2], p[3i - 1], p[3i])
+    if isempty(geometry.indices)
+        n = geometry.n_vertices
+        n % 3 == 0 || _throw_octree(
+            "octree_from_graph_node: a non-indexed mesh needs a multiple of three positions, got $n")
+        for i in 1:3:n
+            octree_add_triangle!(tree, Triangle(vertex(i), vertex(i + 1), vertex(i + 2)))
+        end
+    else
+        idx = geometry.indices
+        length(idx) % 3 == 0 || _throw_octree(
+            "octree_from_graph_node: the index count must be a multiple of three")
+        for k in 1:3:length(idx)
+            octree_add_triangle!(tree, Triangle(vertex(idx[k]), vertex(idx[k + 1]),
+                                                vertex(idx[k + 2])))
+        end
+    end
+    return nothing
+end
+
+# Ray.intersectBox as a hit test (Ray.intersectsBox).
+function _octree_ray_intersects_box(ray::Ray, box::Box3)
+    o = ray.origin
+    invx = 1 / ray.direction.x
+    invy = 1 / ray.direction.y
+    invz = 1 / ray.direction.z
+    if invx >= 0
+        tmin = (box.min.x - o.x) * invx
+        tmax = (box.max.x - o.x) * invx
+    else
+        tmin = (box.max.x - o.x) * invx
+        tmax = (box.min.x - o.x) * invx
+    end
+    if invy >= 0
+        tymin = (box.min.y - o.y) * invy
+        tymax = (box.max.y - o.y) * invy
+    else
+        tymin = (box.max.y - o.y) * invy
+        tymax = (box.min.y - o.y) * invy
+    end
+    (tmin > tymax || tymin > tmax) && return false
+    (tymin > tmin || isnan(tmin)) && (tmin = tymin)
+    (tymax < tmax || isnan(tmax)) && (tmax = tymax)
+    if invz >= 0
+        tzmin = (box.min.z - o.z) * invz
+        tzmax = (box.max.z - o.z) * invz
+    else
+        tzmin = (box.max.z - o.z) * invz
+        tzmax = (box.min.z - o.z) * invz
+    end
+    (tmin > tzmax || tzmin > tmax) && return false
+    (tzmin > tmin || isnan(tmin)) && (tmin = tzmin)
+    (tzmax < tmax || isnan(tmax)) && (tmax = tzmax)
+    return !(tmax < 0)
+end
+
+# Sphere.intersectsBox = Box3.intersectsSphere (clampPoint, distanceToSquared).
+@inline function _octree_sphere_intersects_box(s::BoundingSphere, box::Box3)
+    c = s.center
+    p = Vec3(max(box.min.x, min(box.max.x, c.x)), max(box.min.y, min(box.max.y, c.y)),
+             max(box.min.z, min(box.max.z, c.z)))
+    return _octree_distance_squared(p, c) <= s.radius * s.radius
+end
+
+@inline _octree_boxes_intersect(a::Box3, b::Box3) =
+    !(b.max.x < a.min.x || b.min.x > a.max.x || b.max.y < a.min.y ||
+      b.min.y > a.max.y || b.max.z < a.min.z || b.min.z > a.max.z)
+
+# Octree.getRayTriangles/getSphereTriangles/getBoxTriangles/
+# getCapsuleTriangles: the triangles of every leaf whose box `accepts`
+# accepts, each once, in visiting order.
+function _octree_collect!(out::Vector{_OctreeTriangle}, seen::IdSet{_OctreeTriangle},
+                          tree::Octree, accepts)
+    for sub in tree.sub_trees
+        accepts(sub.box::Box3{Float64}) || continue
+        if !isempty(sub.triangles)
+            for ot in sub.triangles
+                ot in seen && continue
+                push!(seen, ot)
+                push!(out, ot)
+            end
+        else
+            _octree_collect!(out, seen, sub, accepts)
+        end
+    end
+    return out
+end
+
+_octree_candidates(tree::Octree, accepts) =
+    _octree_collect!(_OctreeTriangle[], IdSet{_OctreeTriangle}(), tree, accepts)
+
+_octree_triangle_values(cands::Vector{_OctreeTriangle}) =
+    Triangle{Float64}[ot.triangle for ot in cands]
+
+"""
+    octree_ray_triangles(octree, ray) -> Vector{Triangle}
+    octree_sphere_triangles(octree, sphere::BoundingSphere) -> Vector{Triangle}
+    octree_box_triangles(octree, box::Box3) -> Vector{Triangle}
+    octree_capsule_triangles(octree, capsule) -> Vector{Triangle}
+
+The triangles of every leaf cell whose box the ray, sphere, box or capsule
+reaches, each once, in the order three.js `Octree.getRayTriangles`,
+`getSphereTriangles`, `getBoxTriangles` and `getCapsuleTriangles` collect
+them (the capsule test is [`capsule_intersects_box`](@ref)).
+"""
+function octree_ray_triangles(tree::Octree, ray::Ray)
+    r = _octree_f64(ray)
+    return _octree_triangle_values(_octree_candidates(tree, b -> _octree_ray_intersects_box(r, b)))
+end
+
+@doc (@doc octree_ray_triangles)
+function octree_sphere_triangles(tree::Octree, sphere::BoundingSphere)
+    s = _octree_f64(sphere)
+    return _octree_triangle_values(
+        _octree_candidates(tree, b -> _octree_sphere_intersects_box(s, b)))
+end
+
+@doc (@doc octree_ray_triangles)
+function octree_box_triangles(tree::Octree, box::Box3)
+    q = _octree_f64(box)
+    return _octree_triangle_values(_octree_candidates(tree, b -> _octree_boxes_intersect(q, b)))
+end
+
+@doc (@doc octree_ray_triangles)
+function octree_capsule_triangles(tree::Octree, capsule::Capsule)
+    c = _octree_f64(capsule)
+    return _octree_triangle_values(_octree_candidates(tree, b -> capsule_intersects_box(c, b)))
+end
+
+# Triangle.getPlane = Plane.setFromCoplanarPoints(a, b, c): (normal, constant).
+@inline function _octree_triangle_plane(t::Triangle)
+    n = _octree_normalize(_octree_cross(_octree_sub(t.c, t.b), _octree_sub(t.a, t.b)))
+    return n, -_octree_dot(t.a, n)
+end
+
+@inline _octree_plane_distance(n::Vec3, constant, p::Vec3) = _octree_dot(n, p) + constant
+
+# Triangle.containsPoint via Triangle.getBarycoord.
+function _octree_triangle_contains(t::Triangle, p::Vec3)
+    v0 = _octree_sub(t.c, t.a)
+    v1 = _octree_sub(t.b, t.a)
+    v2 = _octree_sub(p, t.a)
+    dot00 = _octree_dot(v0, v0)
+    dot01 = _octree_dot(v0, v1)
+    dot02 = _octree_dot(v0, v2)
+    dot11 = _octree_dot(v1, v1)
+    dot12 = _octree_dot(v1, v2)
+    denom = dot00 * dot11 - dot01 * dot01
+    denom == 0 && return false
+    inv = 1 / denom
+    u = (dot11 * dot02 - dot01 * dot12) * inv
+    v = (dot00 * dot12 - dot01 * dot02) * inv
+    x = 1 - u - v
+    return x >= 0 && v >= 0 && x + v <= 1
+end
+
+# Octree.js lineToLineClosestPoints (EPS = 1e-10).
+function _octree_line_closest_points(s1::Vec3, e1::Vec3, s2::Vec3, e2::Vec3)
+    r = _octree_sub(e1, s1)
+    s = _octree_sub(e2, s2)
+    w = _octree_sub(s2, s1)
+    a = _octree_dot(r, s)
+    b = _octree_dot(r, r)
+    c = _octree_dot(s, s)
+    d = _octree_dot(s, w)
+    e = _octree_dot(r, w)
+    divisor = b * c - a * a
+    if abs(divisor) < 1e-10
+        d1 = -d / c
+        d2 = (a - d) / c
+        if abs(d1 - 0.5) < abs(d2 - 0.5)
+            t1 = 0.0
+            t2 = d1
+        else
+            t1 = 1.0
+            t2 = d2
+        end
+    else
+        t1 = (d * a + e * c) / divisor
+        t2 = (t1 * a - d) / c
+    end
+    t2 = max(0.0, min(1.0, t2))
+    t1 = max(0.0, min(1.0, t1))
+    return _octree_add(_octree_scale(r, t1), s1), _octree_add(_octree_scale(s, t2), s2)
+end
+
+@inline _octree_edges(t::Triangle) = ((t.a, t.b), (t.b, t.c), (t.c, t.a))
+
+"""
+    octree_triangle_capsule_intersect(octree, capsule, triangle)
+        -> Union{Nothing, NamedTuple{(:normal, :point, :depth)}}
+    octree_triangle_sphere_intersect(octree, sphere::BoundingSphere, triangle)
+    octree_triangle_box_intersect(octree, box::Box3, triangle)
+
+Contact of one shape with one triangle, or `nothing` (three.js
+`Octree.triangleCapsuleIntersect`, `triangleSphereIntersect` and
+`triangleBoxIntersect`, which return `false`): `normal` is the direction to
+push the shape out, `point` the contact point and `depth` the penetration.
+They read nothing from `octree`; the argument keeps the three.js method form.
+"""
+function octree_triangle_capsule_intersect(::Octree, capsule::Capsule, tri::Triangle)
+    t = _octree_f64(tri)
+    cap = _octree_f64(capsule)
+    n, constant = _octree_triangle_plane(t)
+    radius = cap.radius
+    s, e = cap.start, cap.finish
+    d1 = _octree_plane_distance(n, constant, s) - radius
+    d2 = _octree_plane_distance(n, constant, e) - radius
+    ((d1 > 0 && d2 > 0) || (d1 < -radius && d2 < -radius)) && return nothing
+    delta = abs(d1 / (abs(d1) + abs(d2)))
+    # Vector3.lerp.
+    point = Vec3(s.x + (e.x - s.x) * delta, s.y + (e.y - s.y) * delta,
+                 s.z + (e.z - s.z) * delta)
+    _octree_triangle_contains(t, point) &&
+        return (normal=n, point=point, depth=abs(min(d1, d2)))
+    r2 = radius * radius
+    for (a, b) in _octree_edges(t)
+        p1, p2 = _octree_line_closest_points(s, e, a, b)
+        if _octree_distance_squared(p1, p2) < r2
+            return (normal=_octree_normalize(_octree_sub(p1, p2)), point=p2,
+                    depth=radius - sqrt(_octree_distance_squared(p1, p2)))
+        end
+    end
+    return nothing
+end
+
+@doc (@doc octree_triangle_capsule_intersect)
+function octree_triangle_box_intersect(::Octree, box::Box3, tri::Triangle)
+    t = _octree_f64(tri)
+    q = _octree_f64(box)
+    (max(t.a.x, t.b.x, t.c.x) < q.min.x || min(t.a.x, t.b.x, t.c.x) > q.max.x ||
+     max(t.a.y, t.b.y, t.c.y) < q.min.y || min(t.a.y, t.b.y, t.c.y) > q.max.y ||
+     max(t.a.z, t.b.z, t.c.z) < q.min.z || min(t.a.z, t.b.z, t.c.z) > q.max.z) &&
+        return nothing
+    _octree_box_intersects_triangle(q, t) || return nothing
+    n, constant = _octree_triangle_plane(t)
+    corner = Vec3(n.x > 0 ? q.min.x : q.max.x, n.y > 0 ? q.min.y : q.max.y,
+                  n.z > 0 ? q.min.z : q.max.z)
+    distance = _octree_plane_distance(n, constant, corner)
+    # addScaledVector(normal, distance).
+    point = Vec3(corner.x + n.x * distance, corner.y + n.y * distance,
+                 corner.z + n.z * distance)
+    return (normal=n, point=point, depth=-distance)
+end
+
+@doc (@doc octree_triangle_capsule_intersect)
+function octree_triangle_sphere_intersect(::Octree, sphere::BoundingSphere, tri::Triangle)
+    t = _octree_f64(tri)
+    sph = _octree_f64(sphere)
+    n, constant = _octree_triangle_plane(t)
+    c = sph.center
+    abs(_octree_plane_distance(n, constant, c)) <= sph.radius || return nothing
+    depth = abs(_octree_plane_distance(n, constant, c) - sph.radius)
+    r2 = sph.radius * sph.radius - depth * depth
+    # Plane.projectPoint: addScaledVector(normal, -distanceToPoint).
+    dc = -_octree_plane_distance(n, constant, c)
+    plain = Vec3(c.x + n.x * dc, c.y + n.y * dc, c.z + n.z * dc)
+    _octree_triangle_contains(t, c) &&
+        return (normal=n, point=plain,
+                depth=abs(_octree_plane_distance(n, constant, c) - sph.radius))
+    for (a, b) in _octree_edges(t)
+        # Line3.closestPointToPoint(plainPoint, clamp = true).
+        start_p = _octree_sub(plain, a)
+        start_end = _octree_sub(b, a)
+        param = _octree_dot(start_end, start_p) / _octree_dot(start_end, start_end)
+        param = max(0.0, min(1.0, param))
+        q = _octree_add(_octree_scale(start_end, param), a)
+        d = _octree_distance_squared(q, c)
+        d < r2 && return (normal=_octree_normalize(_octree_sub(c, q)), point=q,
+                          depth=sph.radius - sqrt(d))
+    end
+    return nothing
+end
+
+"""
+    octree_box_intersect(octree, box::Box3) -> Union{Nothing, NamedTuple{(:normal, :depth)}}
+
+Push `box` out of every candidate triangle it touches, one after the other,
+and return the total push as a unit `normal` and its length `depth`, or
+`nothing` without contact (three.js `Octree.boxIntersect`). The candidates
+are the triangles of the cells the original `box` reaches.
+"""
+function octree_box_intersect(tree::Octree, box::Box3)
+    q = _octree_f64(box)
+    moved = q
+    hit = false
+    for ot in _octree_candidates(tree, b -> _octree_boxes_intersect(q, b))
+        result = octree_triangle_box_intersect(tree, moved, ot.triangle)
+        result === nothing && continue
+        hit = true
+        push = _octree_scale(result.normal, result.depth)
+        moved = Box3(_octree_add(moved.min, push), _octree_add(moved.max, push))
+    end
+    hit || return nothing
+    v = _octree_sub(_octree_box_center(moved), _octree_box_center(q))
+    return (normal=_octree_normalize(v), depth=_octree_length(v))
+end
+
+"""
+    octree_sphere_intersect(octree, sphere::BoundingSphere)
+        -> Union{Nothing, NamedTuple{(:normal, :depth)}}
+
+As [`octree_box_intersect`](@ref) for a sphere (three.js
+`Octree.sphereIntersect`): each contact moves the sphere's centre.
+"""
+function octree_sphere_intersect(tree::Octree, sphere::BoundingSphere)
+    s = _octree_f64(sphere)
+    moved = s
+    hit = false
+    for ot in _octree_candidates(tree, b -> _octree_sphere_intersects_box(s, b))
+        result = octree_triangle_sphere_intersect(tree, moved, ot.triangle)
+        result === nothing && continue
+        hit = true
+        moved = BoundingSphere(_octree_add(moved.center,
+                                           _octree_scale(result.normal, result.depth)),
+                               moved.radius)
+    end
+    hit || return nothing
+    v = _octree_sub(moved.center, s.center)
+    return (normal=_octree_normalize(v), depth=_octree_length(v))
+end
+
+"""
+    octree_capsule_intersect(octree, capsule) -> Union{Nothing, NamedTuple{(:normal, :depth)}}
+
+As [`octree_box_intersect`](@ref) for a [`Capsule`](@ref) (three.js
+`Octree.capsuleIntersect`, the collision query of three.js's
+games_fps example).
+"""
+function octree_capsule_intersect(tree::Octree, capsule::Capsule)
+    c = _octree_f64(capsule)
+    moved = c
+    hit = false
+    for ot in _octree_candidates(tree, b -> capsule_intersects_box(c, b))
+        result = octree_triangle_capsule_intersect(tree, moved, ot.triangle)
+        result === nothing && continue
+        hit = true
+        moved = capsule_translate(moved, _octree_scale(result.normal, result.depth))
+    end
+    hit || return nothing
+    v = _octree_sub(capsule_center(moved), capsule_center(c))
+    return (normal=_octree_normalize(v), depth=_octree_length(v))
+end
+
+# Ray.intersectTriangle with backface culling (src/math/Ray.js
+# intersectTriangle): the hit point, or nothing.
+function _octree_ray_triangle(ray::Ray, a::Vec3, b::Vec3, c::Vec3)
+    o = ray.origin
+    dx, dy, dz = ray.direction.x, ray.direction.y, ray.direction.z
+    aox = a.x - o.x; aoy = a.y - o.y; aoz = a.z - o.z
+    bo_x = b.x - o.x; boy = b.y - o.y; boz = b.z - o.z
+    cox = c.x - o.x; coy = c.y - o.y; coz = c.z - o.z
+    adx = abs(dx); ady = abs(dy); adz = abs(dz)
+    if adx >= ady && adx >= adz
+        dkz = dx; akz = aox; bkz = bo_x; ckz = cox
+        if dx >= 0
+            dkx = dy; dky = dz
+            akx = aoy; aky = aoz; bkx = boy; bky = boz; ckx = coy; cky = coz
+        else
+            dkx = dz; dky = dy
+            akx = aoz; aky = aoy; bkx = boz; bky = boy; ckx = coz; cky = coy
+        end
+    elseif ady >= adz
+        dkz = dy; akz = aoy; bkz = boy; ckz = coy
+        if dy >= 0
+            dkx = dz; dky = dx
+            akx = aoz; aky = aox; bkx = boz; bky = bo_x; ckx = coz; cky = cox
+        else
+            dkx = dx; dky = dz
+            akx = aox; aky = aoz; bkx = bo_x; bky = boz; ckx = cox; cky = coz
+        end
+    else
+        dkz = dz; akz = aoz; bkz = boz; ckz = coz
+        if dz >= 0
+            dkx = dx; dky = dy
+            akx = aox; aky = aoy; bkx = bo_x; bky = boy; ckx = cox; cky = coy
+        else
+            dkx = dy; dky = dx
+            akx = aoy; aky = aox; bkx = boy; bky = bo_x; ckx = coy; cky = cox
+        end
+    end
+    dkz == 0 && return nothing
+    sx = dkx / dkz; sy = dky / dkz; sz = 1 / dkz
+    ax = akx - sx * akz; ay = aky - sy * akz
+    bx = bkx - sx * bkz; by = bky - sy * bkz
+    cx = ckx - sx * ckz; cy = cky - sy * ckz
+    u = cx * by - cy * bx
+    v = ax * cy - ay * cx
+    w = bx * ay - by * ax
+    (u < 0 || v < 0 || w < 0) && return nothing
+    det = u + v + w
+    det == 0 && return nothing
+    t_scaled = sz * (u * akz + v * bkz + w * ckz)
+    (det > 0 ? t_scaled < 0 : t_scaled > 0) && return nothing
+    t = t_scaled / det
+    # Ray.at: origin.addScaledVector(direction, t).
+    return Vec3(o.x + dx * t, o.y + dy * t, o.z + dz * t)
+end
+
+"""
+    octree_ray_intersect(octree, ray::Ray)
+        -> Union{Nothing, NamedTuple{(:distance, :triangle, :position)}}
+
+Nearest front-facing triangle the ray hits among the candidate cells
+(three.js `Octree.rayIntersect`, which culls back faces): its distance from
+the ray origin, the `Triangle` and the hit `position`, or `nothing` without
+a hit. As in three.js, the first of equally distant hits wins and hits at
+1e100 or farther are not reported.
+"""
+function octree_ray_intersect(tree::Octree, ray::Ray)
+    r = _octree_f64(ray)
+    distance = 1e100
+    best = Triangle(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
+    position = Vec3(0.0, 0.0, 0.0)
+    for ot in _octree_candidates(tree, b -> _octree_ray_intersects_box(r, b))
+        t = ot.triangle
+        p = _octree_ray_triangle(r, t.a, t.b, t.c)
+        p === nothing && continue
+        offset = _octree_sub(p, r.origin)
+        nd = _octree_length(offset)
+        if distance > nd
+            position = _octree_add(offset, r.origin)
+            distance = nd
+            best = t
+        end
+    end
+    return distance < 1e100 ? (distance=distance, triangle=best, position=position) : nothing
+end

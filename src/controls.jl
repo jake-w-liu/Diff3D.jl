@@ -11405,6 +11405,52 @@ function Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
                  name="Box3Helper")
 end
 
+# OctreeHelper.js update(): the 12 edges of one cell box, in its vertex order.
+function _octree_helper_box!(out::Vector{Float64}, mn::Vec3, mx::Vec3)
+    for (p, q) in ((mx.x, mx.y, mx.z) => (mn.x, mx.y, mx.z),
+                   (mn.x, mx.y, mx.z) => (mn.x, mn.y, mx.z),
+                   (mn.x, mn.y, mx.z) => (mx.x, mn.y, mx.z),
+                   (mx.x, mn.y, mx.z) => (mx.x, mx.y, mx.z),
+                   (mx.x, mx.y, mn.z) => (mn.x, mx.y, mn.z),
+                   (mn.x, mx.y, mn.z) => (mn.x, mn.y, mn.z),
+                   (mn.x, mn.y, mn.z) => (mx.x, mn.y, mn.z),
+                   (mx.x, mn.y, mn.z) => (mx.x, mx.y, mn.z),
+                   (mx.x, mx.y, mx.z) => (mx.x, mx.y, mn.z),
+                   (mn.x, mx.y, mx.z) => (mn.x, mx.y, mn.z),
+                   (mn.x, mn.y, mx.z) => (mn.x, mn.y, mn.z),
+                   (mx.x, mn.y, mx.z) => (mx.x, mn.y, mn.z))
+        append!(out, p)
+        append!(out, q)
+    end
+    return out
+end
+
+function _octree_helper_traverse!(out::Vector{Float64}, trees::Vector{Octree})
+    for tree in trees
+        box = tree.box::Box3{Float64}
+        _octree_helper_box!(out, box.min, box.max)
+        _octree_helper_traverse!(out, tree.sub_trees)
+    end
+    return out
+end
+
+"""
+    OctreeHelper(octree::Octree; color=Color3(1, 1, 0)) -> LineSegments
+
+Wireframe of every cell of a built [`Octree`](@ref) (three.js
+`OctreeHelper`, examples/jsm/helpers/OctreeHelper.js): the 12 edges of each
+sub-tree box, depth first in `sub_trees` order, with the vertex order of
+three.js. The root box itself is not drawn, as in three.js, so an octree
+without sub-trees gives an empty geometry. Like the other Diff3D helpers it
+is built once; build a new helper after changing the octree. Positions keep
+`Float64` (three.js stores them as `Float32`).
+"""
+function OctreeHelper(octree::Octree; color=Color3(1.0, 1.0, 0.0))
+    positions = _octree_helper_traverse!(Float64[], octree.sub_trees)
+    return LineSegments(_line_geo(positions), LineBasicMaterial(color=color);
+                        name="OctreeHelper")
+end
+
 """
     ArrowHelper(dir=Vec3(0,0,1), origin=Vec3(0,0,0), length=1.0;
                 color=Color3(1,1,0), head_length=0.2length,

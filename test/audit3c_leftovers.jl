@@ -1,4 +1,4 @@
-using Test, Diff3D
+using Test, Diff3D, SHA
 
 # Remaining three.js r186 core gaps (Diff3D 2.1). Oracle numbers come from
 # three.js r186 (0.186.0) run under Node; file:line references are to that
@@ -309,4 +309,190 @@ _quat_close(q, e; atol=1e-12) =
     Diff3D.drag_pointer_move!(dc, sb[1] - 50, sb[2] - 30; pointer_type=:touch)
     @test _vec_close(b.position, (-1.8436813280024824, 0.22043671942332155, 0.3570151894318254))
     Diff3D.drag_pointer_up!(dc)
+end
+
+# --- 4. Octree, Capsule and OctreeHelper -------------------------------------
+
+# Park-Miller minimal standard generator, exact in Float64 (the oracle script
+# draws the same numbers in JavaScript).
+mutable struct _ParkMiller
+    seed::Float64
+end
+_pm_next!(g::_ParkMiller) = (g.seed = mod(g.seed * 16807, 2147483647); g.seed / 2147483647)
+_pm(g::_ParkMiller, lo, hi) = lo + (hi - lo) * _pm_next!(g)
+
+_hex64(x::Float64) = string(reinterpret(UInt64, x); base=16, pad=16)
+_hexes(v::Vec3) = (_hex64(v.x), _hex64(v.y), _hex64(v.z))
+
+# Canonical form of a tree, hashed by both sides: per node its box, triangle
+# count, sub-tree count and triangles, depth first.
+function _octree_canonical!(parts, tree)
+    push!(parts, "N", _hexes(tree.box.min)..., _hexes(tree.box.max)...,
+          string(length(tree.triangles)), string(length(tree.sub_trees)))
+    for ot in tree.triangles
+        t = ot.triangle
+        push!(parts, _hexes(t.a)..., _hexes(t.b)..., _hexes(t.c)...)
+    end
+    for sub in tree.sub_trees
+        _octree_canonical!(parts, sub)
+    end
+    return parts
+end
+
+_octree_count(tree) = 1 + sum(_octree_count, tree.sub_trees; init=0)
+_octree_depth(tree) = isempty(tree.sub_trees) ? 0 : 1 + maximum(_octree_depth, tree.sub_trees)
+
+_sha_hex(s::String) = bytes2hex(SHA.sha256(s))
+
+@testset "audit3c leftovers: Octree matches three.js on a random triangle soup" begin
+    # three.js r186 examples/jsm/math/Octree.js (addTriangle, calcBox, split,
+    # build, rayIntersect, sphereIntersect, capsuleIntersect, boxIntersect)
+    # and Capsule.js, run under Node on the same 120 seeded triangles plus a
+    # duplicate. Both sides hash the bits of every cell box, count and
+    # triangle (same tree shape), and the bits of 160 query results.
+    g = _ParkMiller(20261128.0)
+    tris = Triangle{Float64}[]
+    for _ in 1:120
+        a = Vec3(_pm(g, -5, 5), _pm(g, -2, 2), _pm(g, -5, 5))
+        b = a + Vec3(_pm(g, -2, 2), _pm(g, -1, 1), _pm(g, -2, 2))
+        c = a + Vec3(_pm(g, -2, 2), _pm(g, -1, 1), _pm(g, -2, 2))
+        push!(tris, Triangle(a, b, c))
+    end
+    push!(tris, tris[8])     # a separately added equal triangle stays two
+    tree = Diff3D.Octree()
+    for t in tris
+        Diff3D.octree_add_triangle!(tree, t)
+    end
+    Diff3D.octree_build!(tree)
+    @test _octree_count(tree) == 128 && _octree_depth(tree) == 3
+    @test length(tree.sub_trees) == 8
+    @test _rows_match([[tree.box.min.x, tree.box.min.y, tree.box.min.z,
+                        tree.box.max.x, tree.box.max.y, tree.box.max.z]],
+                      [[-6.083628291987641, -2.7037118189845755, -6.334409215396461,
+                        6.497417301636848, 2.8696333495292965, 6.282269913368983]])
+    @test _sha_hex(join(_octree_canonical!(String[], tree), ",")) ==
+          "4b87fce436ff4543155e4ce10589fca394bdaf7b52507228427cdfe66a5681e2"
+
+    q = String[]
+    hits = Dict('r' => 0, 's' => 0, 'c' => 0, 'b' => 0)
+    first_hit = Dict{Char,Vector{Float64}}()
+    function record(name, x)
+        if x === nothing
+            push!(q, name * ":none")
+            return
+        end
+        vals = hasproperty(x, :distance) ?
+            [x.distance, x.position.x, x.position.y, x.position.z,
+             x.triangle.a.x, x.triangle.a.y, x.triangle.a.z] :
+            [x.normal.x, x.normal.y, x.normal.z, x.depth]
+        hits[name[1]] += 1
+        haskey(first_hit, name[1]) || (first_hit[name[1]] = vals)
+        push!(q, name * ":" * join(_hex64.(vals), ","))
+    end
+    for i in 0:39
+        o = Vec3(_pm(g, -6, 6), _pm(g, -3, 3), _pm(g, -6, 6))
+        d = Vec3(_pm(g, -1, 1), _pm(g, -1, 1), _pm(g, -1, 1))
+        # Vector3.normalize: multiply by 1 / length.
+        d = d * (1 / sqrt(d.x * d.x + d.y * d.y + d.z * d.z))
+        record("r$i", Diff3D.octree_ray_intersect(tree, Ray(o, d)))
+    end
+    for i in 0:39
+        s = BoundingSphere(Vec3(_pm(g, -5, 5), _pm(g, -2, 2), _pm(g, -5, 5)), _pm(g, 0.2, 1.2))
+        record("s$i", Diff3D.octree_sphere_intersect(tree, s))
+    end
+    for i in 0:39
+        a = Vec3(_pm(g, -5, 5), _pm(g, -2, 2), _pm(g, -5, 5))
+        finish = a + Vec3(_pm(g, -1, 1), _pm(g, 0, 2), _pm(g, -1, 1))
+        record("c$i", Diff3D.octree_capsule_intersect(tree, Diff3D.Capsule(a, finish, _pm(g, 0.2, 0.8))))
+    end
+    for i in 0:39
+        mn = Vec3(_pm(g, -5, 5), _pm(g, -2, 2), _pm(g, -5, 5))
+        bx = Box3(mn, mn + Vec3(_pm(g, 0.2, 1.5), _pm(g, 0.2, 1.5), _pm(g, 0.2, 1.5)))
+        record("b$i", Diff3D.octree_box_intersect(tree, bx))
+    end
+    @test hits == Dict('r' => 5, 's' => 23, 'c' => 17, 'b' => 20)
+    # First hit of each query kind (oracle rows r1, s1, c1, b1).
+    @test _rows_match([first_hit['r']], [[0.8610830840991331, 2.680594241485429,
+        0.7939630180386712, -4.451131055178303, 2.782820648412603, 0.3466551482429052,
+        -4.417308703724904]])
+    @test _rows_match([first_hit['s']], [[0.1844985129221551, 0.962003786312822,
+        -0.20126851181769015, 0.5669341352657494]])
+    @test _rows_match([first_hit['c']], [[-0.4036202311197076, 0.9049068303886633,
+        0.13503457833761284, 0.8250180273203417]])
+    @test _rows_match([first_hit['b']], [[0.3998770899020201, 0.6839578551868427,
+        -0.6101638839686478, 0.4287399835472425]])
+    @test _sha_hex(join(q, ";")) ==
+          "e03a5b8f95aa2e9387ff332b099a5f30e88dd88da8753593d8f88b9cc5244e3d"
+end
+
+@testset "audit3c leftovers: Octree.fromGraphNode, Capsule and OctreeHelper" begin
+    # Octree.fromGraphNode (Octree.js fromGraphNode): every mesh, visible or
+    # not, whose layers pass, de-indexed and placed by its world matrix.
+    # Oracle: three.js r186 under Node with the same scene. Translations and
+    # scales are dyadic so both sides compose bit-identical world matrices
+    # (Matrix4.compose is not Octree code); the hash covers every cell box,
+    # count and triangle bit for bit.
+    root = Group()
+    root.position = Vec3(0.5, -1.0, 0.25)
+    root.scale = Vec3(1.5, 0.75, 1.25)
+    box = Mesh(BoxGeometry(width=2.0, height=1.0, depth=3.0, width_segments=2,
+                           height_segments=1, depth_segments=2), MeshBasicMaterial())
+    box.position = Vec3(1.0, 0.5, -1.0)
+    box.scale = Vec3(1.5, 1.0, 0.5)
+    add!(root, box)
+    plane = Mesh(to_non_indexed(PlaneGeometry(width=12.0, height=12.0, width_segments=3,
+                                              height_segments=3)), MeshBasicMaterial())
+    plane.position = Vec3(0.0, 0.0, 0.375)
+    plane.visible = false
+    add!(root, plane)
+    hidden = Mesh(BoxGeometry(), MeshBasicMaterial())
+    layers_set!(object_layers(hidden), 2)
+    add!(root, hidden)
+    tree = Diff3D.octree_from_graph_node(root)
+    @test _octree_count(tree) == 60
+    @test _rows_match([[tree.box.min.x, tree.box.min.y, tree.box.min.z,
+                        tree.box.max.x, tree.box.max.y, tree.box.max.z]],
+                      [[-8.51, -5.51, -1.9475, 9.5, 3.5, 0.71875]])
+    @test _sha_hex(join(_octree_canonical!(String[], tree), ",")) ==
+          "dd4b98ccee6606cf9bee3fa69ed4800ed9c94261f007f68cd87adcebf168e1b8"
+    hit = Diff3D.octree_capsule_intersect(tree, Diff3D.Capsule(Vec3(1.0, -0.9, 0.0),
+                                                                Vec3(1.0, 0.5, 0.0), 0.35))
+    @test _rows_match([[hit.normal.x, hit.normal.y, hit.normal.z, hit.depth]],
+                      [[0.0, -1.834281518945911e-15, 1.0, 0.2875]])
+
+    # OctreeHelper.js update(): 24 vertices per cell below the root; three.js
+    # rounds them to Float32, Diff3D keeps Float64.
+    helper = Diff3D.OctreeHelper(tree)
+    @test helper isa LineSegments && helper.name == "OctreeHelper"
+    @test helper.geometry.n_vertices == 1416 == 24 * (_octree_count(tree) - 1)
+    first_box = tree.sub_trees[1].box
+    @test get_vertex(helper.geometry, 1) == first_box.max
+    @test get_vertex(helper.geometry, 24) ==
+          Vec3(first_box.max.x, first_box.min.y, first_box.min.z)
+    v1 = get_vertex(helper.geometry, 1)
+    v24 = get_vertex(helper.geometry, 24)
+    @test Float32[v1.x, v1.y, v1.z, v24.x, v24.y, v24.z] ==
+          Float32[0.4950000047683716, 3.5, -0.6143749952316284, 0.4950000047683716,
+                  -1.0049999952316284, -1.9474999904632568]
+    @test Diff3D.OctreeHelper(Diff3D.Octree()).geometry.n_vertices == 0
+
+    # Capsule.intersectsBox and getCenter (Capsule.js).
+    cap = Diff3D.Capsule(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 2.0, 3.0), 0.5)
+    boxes = [Box3(Vec3(0.9, 2.4, 3.1), Vec3(2.0, 3.0, 4.0)),
+             Box3(Vec3(1.6, 2.6, 3.6), Vec3(2.0, 3.0, 4.0)),
+             Box3(Vec3(-0.4, -0.4, -0.4), Vec3(-0.1, -0.1, -0.1)),
+             Box3(Vec3(2.0, -1.0, 0.0), Vec3(3.0, 0.0, 1.0))]
+    @test [Diff3D.capsule_intersects_box(cap, b) for b in boxes] == [true, false, true, false]
+    @test Diff3D.capsule_center(cap) == Vec3(0.5, 1.0, 1.5)
+    @test Diff3D.capsule_translate(cap, Vec3(1.0, 0.0, -1.0)).finish == Vec3(2.0, 2.0, 2.0)
+    @test Diff3D.Capsule().finish == Vec3(0.0, 1.0, 0.0) && Diff3D.Capsule().radius == 1.0
+
+    # Inputs three.js would turn into NaN geometry are rejected; a cleared
+    # tree has no cells.
+    @test_throws ArgumentError Diff3D.octree_add_triangle!(Diff3D.Octree(),
+        Triangle(Vec3(NaN, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)))
+    @test_throws ArgumentError Diff3D.octree_split!(Diff3D.Octree(), 0)
+    Diff3D.octree_clear!(tree)
+    @test tree.box === nothing && isempty(tree.sub_trees) && box3_is_empty(tree.bounds)
+    @test Diff3D.octree_ray_intersect(tree, Ray(Vec3(0.0, 0.0, 5.0), Vec3(0.0, 0.0, -1.0))) === nothing
 end
