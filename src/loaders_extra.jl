@@ -2550,12 +2550,10 @@ function _exr_b44_decode(src::AbstractVector{UInt8}, nlines::Int, channels, plin
                     cx = bx * 4 + px
                     cx >= chan_w && continue
                     val = block[py * 4 + px + 1]
-                    for dy in 0:(ys - 1)
-                        fy = cy * ys + dy
-                        fy >= nlines && continue
-                        for dx in 0:(xs - 1)
-                            fx = cx * xs + dx
-                            fx >= width && continue
+                    # The footprint is clipped to the block first, so a huge
+                    # (corrupt) sampling factor costs nothing.
+                    for fy in (cy * ys):min(cy * ys + ys - 1, nlines - 1)
+                        for fx in (cx * xs):min(cx * xs + xs - 1, width - 1)
                             oi = fy * row_bytes + cbyte * width + fx * 2
                             out[oi + 1] = UInt8(val & 0xff)
                             out[oi + 2] = UInt8((val >> 8) & 0xff)
@@ -3346,6 +3344,53 @@ function _exr_pxr24_inflated_size(nlines::Int, width::Int, channels)
     return _checked_mul_int(nlines, row_bytes, "EXR PXR24 block")
 end
 
+# Bytes of an uncompressed block with subsampled channels: a channel sampled
+# every (xs, ys) pixels stores cld(width, xs) samples on every ys-th line of
+# the block (the line and column counts the B44 path decodes).
+function _exr_subsampled_raw_size(nlines::Int, width::Int, channels, sampling)
+    total = 0
+    for (ci, (_, pt)) in enumerate(channels)
+        xs, ys = sampling[ci]
+        samples = _checked_mul_int(cld(nlines, ys), cld(width, xs), "EXR block")
+        total = _checked_add_int(total, _checked_mul_int(samples, _exr_chan_size(pt), "EXR block"),
+                                 "EXR block")
+    end
+    return total
+end
+
+# Expand an uncompressed subsampled block (per line, the samples of each
+# channel sampled on that line) to the full-resolution block layout,
+# replicating each HALF sample over its xs x ys footprint and skipping
+# subsampled non-HALF channels, as `_exr_b44_decode` does.
+function _exr_expand_subsampled(src::AbstractVector{UInt8}, nlines::Int, width::Int,
+                                channels, sampling, row_bytes::Int)
+    out = zeros(UInt8, nlines * row_bytes)
+    so = firstindex(src)
+    for y in 0:(nlines - 1)
+        cbyte = 0
+        for (ci, (_, pt)) in enumerate(channels)
+            psize = _exr_chan_size(pt)
+            xs, ys = sampling[ci]
+            if y % ys == 0
+                cw = cld(width, xs)
+                if xs == 1 && ys == 1
+                    copyto!(out, y * row_bytes + cbyte * width + 1, src, so, cw * psize)
+                elseif pt == 1
+                    @inbounds for cx in 0:(cw - 1), fy in y:min(y + ys - 1, nlines - 1),
+                                  fx in (cx * xs):min(cx * xs + xs - 1, width - 1)
+                        o = fy * row_bytes + cbyte * width + fx * 2
+                        out[o + 1] = src[so + 2cx]
+                        out[o + 2] = src[so + 2cx + 1]
+                    end
+                end
+                so += cw * psize
+            end
+            cbyte += psize
+        end
+    end
+    return out
+end
+
 # Decompress one EXR block (scanline group or tile) of `nlines` x `width` pixels.
 function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width::Int,
                           compression::Int, channels, plinear,
@@ -3360,6 +3405,15 @@ function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width
     row_bytes = _checked_mul_int(width, bytes_per_pixel, "EXR block")
     uncompressed = _checked_mul_int(nlines, row_bytes, "EXR block")
     dsize = length(blockbytes)
+    # With subsampled channels OpenEXR's uncompressed size counts only the
+    # stored samples, so a block of exactly that size is raw (OpenEXR writes
+    # the trailing 2-line block of its own comp_b44.exr test image this way;
+    # three.js EXRLoader compares with the full-resolution size and B44-decodes
+    # those bytes, which misreads them).
+    if sampling !== nothing &&
+       dsize == _exr_subsampled_raw_size(nlines, width, channels, sampling)
+        return _exr_expand_subsampled(blockbytes, nlines, width, channels, sampling, row_bytes)
+    end
     # A block is stored uncompressed (per OpenEXR) whenever its compressed size
     # would be >= the uncompressed size — common for small/incompressible data
     # and trailing partial blocks. This must be checked BEFORE the codec
@@ -3901,9 +3955,12 @@ Rec.709 colour conversion and its `toLinear` curve, whatever the `pLinear`
 flag); where three.js misreads valid files (lossy channels outside the R/G/B
 set, several RLE channels, `DEFLATE` AC data, FLOAT lossy channels) the
 OpenEXR layout is read instead, and channels without a `DWA` rule are
-rejected, as in three.js. Multi-part tiled parts, deep tiled images,
-`RIPMAP` tiles and subsampled channels outside `B44`/`B44A` raise a clear
-error rather than being approximated.
+rejected, as in three.js. A `B44`/`B44A` block of subsampled channels whose
+size equals its stored samples is read raw, as OpenEXR writes it (three.js
+B44-decodes it and returns NaNs). Multi-part tiled parts, deep tiled images,
+`RIPMAP` tiles and subsampled channels outside `B44`/`B44A` (three.js returns
+an all-zero image for subsampled `PIZ`) raise a clear error rather than being
+approximated.
 """
 load_exr(path::String; part::Integer=0) = _decode_exr(read(path); part)
 
@@ -3964,15 +4021,39 @@ const _DEFLATE_CL_ORDER = (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2
 const _DEFLATE_FIXED_LIT = [i <= 143 ? 8 : i <= 255 ? 9 : i <= 279 ? 7 : 8 for i in 0:287]
 const _DEFLATE_FIXED_DIST = fill(5, 30)
 
+# Scratch memory of the encoder, reused across the blocks of a stream and
+# across the streams of one save_exr call. `head` and `prev` hold match
+# positions offset by `base`; a slot at or below `base` belongs to an earlier
+# stream and reads as empty, so the 32768-entry tables never need clearing.
+mutable struct _DeflateWorkspace
+    head::Vector{Int}
+    prev::Vector{Int}
+    base::Int
+    tokens::Vector{UInt32}
+    leaves::Vector{Int}                               # package-merge items and levels
+    weight::Vector{Int}
+    child1::Vector{Int}
+    child2::Vector{Int}
+    cur::Vector{Int}
+    merged::Vector{Int}
+    stack::Vector{Int}
+end
+_DeflateWorkspace() = _DeflateWorkspace(zeros(Int, 1 << 15), zeros(Int, 1 << 15), 0, UInt32[],
+                                        Int[], Int[], Int[], Int[], Int[], Int[], Int[])
+
 # Huffman code lengths of at most `limit` bits by package-merge; a tree with
 # fewer than two used symbols gets two codes of length 1 so every code is
 # complete (zlib's inflate accepts no other incomplete codes).
-function _deflate_lengths(freq::Vector{Int}, limit::Int)
+function _deflate_lengths(freq::Vector{Int}, limit::Int, ws::_DeflateWorkspace=_DeflateWorkspace())
     n = length(freq)
     lens = zeros(Int, n)
-    syms = [i for i in 1:n if freq[i] > 0]
-    if length(syms) <= 1
-        a = isempty(syms) ? 1 : syms[1]
+    leaves = empty!(ws.leaves)
+    for i in 1:n
+        freq[i] > 0 && push!(leaves, i)
+    end
+    nsyms = length(leaves)
+    if nsyms <= 1
+        a = nsyms == 0 ? 1 : leaves[1]
         lens[a] = 1
         lens[a == 1 ? 2 : 1] = 1
         return lens
@@ -3980,17 +4061,19 @@ function _deflate_lengths(freq::Vector{Int}, limit::Int)
     # Items are leaves (child1 = -symbol) or packages of two earlier items;
     # each level merges the sorted leaves with the packaged previous level,
     # a leaf first on equal weight.
-    leaves = sort(syms; by=s -> (freq[s], s))
-    weight = [freq[s] for s in leaves]
-    child1 = [-s for s in leaves]
-    child2 = zeros(Int, length(leaves))
-    cur = collect(1:length(leaves))
+    sort!(leaves; by=s -> (freq[s], s))
+    weight = empty!(ws.weight); child1 = empty!(ws.child1); child2 = empty!(ws.child2)
+    for s in leaves
+        push!(weight, freq[s]); push!(child1, -s); push!(child2, 0)
+    end
+    cur = empty!(ws.cur)
+    append!(cur, 1:nsyms)
+    merged = ws.merged
     for _ in 2:limit
-        merged = Int[]
-        sizehint!(merged, length(leaves) + length(cur) ÷ 2)
+        empty!(merged)
         i = 1; j = 1; npk = length(cur) ÷ 2
-        while i <= length(leaves) || j <= npk
-            if j > npk || (i <= length(leaves) && weight[i] <= weight[cur[2j - 1]] + weight[cur[2j]])
+        while i <= nsyms || j <= npk
+            if j > npk || (i <= nsyms && weight[i] <= weight[cur[2j - 1]] + weight[cur[2j]])
                 push!(merged, i); i += 1
             else
                 push!(weight, weight[cur[2j - 1]] + weight[cur[2j]])
@@ -3998,12 +4081,13 @@ function _deflate_lengths(freq::Vector{Int}, limit::Int)
                 push!(merged, length(weight)); j += 1
             end
         end
-        cur = merged
+        cur, merged = merged, cur
     end
+    ws.cur = cur; ws.merged = merged
     # A symbol's code length is how often its leaf occurs under the first
     # 2n - 2 items of the last level.
-    stack = Int[]
-    for k in 1:(2 * length(syms) - 2)
+    stack = empty!(ws.stack)
+    for k in 1:(2 * nsyms - 2)
         push!(stack, cur[k])
         while !isempty(stack)
             it = pop!(stack)
@@ -4044,19 +4128,24 @@ function _deflate_codes(lens::Vector{Int})
 end
 
 # Greedy LZ77: tokens are literals (< 256) or (length << 16) | distance.
-function _deflate_lz77(data::Vector{UInt8})
+# The tokens live in `ws.tokens` until the next call.
+function _deflate_lz77(data::Vector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
     n = length(data)
-    tokens = UInt32[]
-    sizehint!(tokens, n ÷ 2)
-    head = zeros(Int, 1 << 15)
-    prev = zeros(Int, 1 << 15)
+    tokens = empty!(ws.tokens)
+    # A reused workspace keeps its capacity (sizehint! may shrink it on 1.11+).
+    ws.base == 0 && sizehint!(tokens, n ÷ 2)
+    head = ws.head
+    prev = ws.prev
+    base = ws.base
+    # Slots store base + i; reading subtracts base, so a slot from an earlier
+    # stream gives a position <= 0, the same "empty" a zeroed table gives.
     hash(i) = ((Int(data[i]) << 10) ⊻ (Int(data[i + 1]) << 5) ⊻ Int(data[i + 2])) & 0x7fff
-    link!(i) = (h = hash(i); prev[(i & 0x7fff) + 1] = head[h + 1]; head[h + 1] = i)
+    link!(i) = (h = hash(i); prev[(i & 0x7fff) + 1] = head[h + 1]; head[h + 1] = base + i)
     i = 1
     @inbounds while i <= n
         best_len = 0; best_dist = 0
         if i + 2 <= n
-            cand = head[hash(i) + 1]
+            cand = head[hash(i) + 1] - base
             chain = 0
             maxlen = min(258, n - i + 1)
             while cand > 0 && i - cand <= 32768 && chain < 128
@@ -4071,7 +4160,7 @@ function _deflate_lz77(data::Vector{UInt8})
                         len >= min(maxlen, 128) && break
                     end
                 end
-                next = prev[(cand & 0x7fff) + 1]
+                next = prev[(cand & 0x7fff) + 1] - base
                 next < cand || break                  # stale slot from an older window
                 cand = next
                 chain += 1
@@ -4089,6 +4178,7 @@ function _deflate_lz77(data::Vector{UInt8})
             i += 1
         end
     end
+    ws.base = base + n                                # every slot now reads as empty
     return tokens
 end
 
@@ -4154,9 +4244,10 @@ function _deflate_emit_tokens!(w::_DeflateWriter, tokens, range, lcodes, llens, 
 end
 
 # Raw DEFLATE stream of `data`.
-_deflate(data::AbstractVector{UInt8}) = _deflate(Vector{UInt8}(data))
-function _deflate(data::Vector{UInt8})
-    tokens = _deflate_lz77(data)
+_deflate(data::AbstractVector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace()) =
+    _deflate(Vector{UInt8}(data), ws)
+function _deflate(data::Vector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
+    tokens = _deflate_lz77(data, ws)
     w = _DeflateWriter(UInt8[], UInt64(0), 0)
     sizehint!(w.out, length(data) ÷ 2 + 64)
     fixed_lcodes = _deflate_codes(_DEFLATE_FIXED_LIT)
@@ -4181,8 +4272,8 @@ function _deflate(data::Vector{UInt8})
             end
         end
         lit_freq[257] += 1
-        llens = _deflate_lengths(lit_freq, 15)
-        dlens = _deflate_lengths(dist_freq, 15)
+        llens = _deflate_lengths(lit_freq, 15, ws)
+        dlens = _deflate_lengths(dist_freq, 15, ws)
         hlit = max(257, findlast(>(0), llens))
         hdist = max(1, findlast(>(0), dlens))
         runs = _deflate_cl_runs(vcat(llens[1:hlit], dlens[1:hdist]))
@@ -4190,7 +4281,7 @@ function _deflate(data::Vector{UInt8})
         for (s, _) in runs
             cl_freq[s + 1] += 1
         end
-        cl_lens = _deflate_lengths(cl_freq, 7)
+        cl_lens = _deflate_lengths(cl_freq, 7, ws)
         hclen = max(4, findlast(k -> cl_lens[_DEFLATE_CL_ORDER[k] + 1] > 0, 1:19))
         dyn_bits = 3 + 14 + 3 * hclen +
                    sum(cl_lens[s + 1] + (s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0) for (s, _) in runs) +
@@ -4240,9 +4331,9 @@ end
 
 # zlib stream (RFC 1950): CMF 0x78 (deflate, 32 KiB window), FLG 0x9c
 # (default level, check bits), DEFLATE data, Adler-32 big-endian.
-function _zlib_deflate(data::AbstractVector{UInt8})
+function _zlib_deflate(data::AbstractVector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
     out = UInt8[0x78, 0x9c]
-    append!(out, _deflate(data))
+    append!(out, _deflate(data, ws))
     a = _zlib_adler32(data)
     append!(out, (UInt8(a >> 24), UInt8((a >> 16) & 0xff), UInt8((a >> 8) & 0xff), UInt8(a & 0xff)))
     return out
@@ -4308,6 +4399,8 @@ function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
     nblocks = cld(H, lines)
     ssize = 2 * dtype
     chunks = Vector{Vector{UInt8}}(undef, nblocks)
+    ws = comp == 0 ? nothing : _DeflateWorkspace()
+    t = UInt8[]                                       # ZIP pre-pass buffer, reused
     for b in 1:nblocks
         y0 = (b - 1) * lines
         nl = min(lines, H - y0)
@@ -4332,11 +4425,18 @@ function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
             # OpenEXR ZIP pre-pass (EXRExporter compressZIP): even bytes, then
             # odd bytes, then byte deltas offset by 128.
             n = length(raw)
-            t = vcat(raw[1:2:n], raw[2:2:n])
+            resize!(t, n)
+            half = cld(n, 2)
+            @inbounds for i in 1:half
+                t[i] = raw[2i - 1]
+            end
+            @inbounds for i in 1:(n - half)
+                t[half + i] = raw[2i]
+            end
             for i in n:-1:2
                 t[i] = UInt8((Int(t[i]) - Int(t[i - 1]) + 384) & 0xff)
             end
-            z = _zlib_deflate(t)
+            z = _zlib_deflate(t, ws)
             length(z) < n ? z : raw
         end
     end

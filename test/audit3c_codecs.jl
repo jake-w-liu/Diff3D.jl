@@ -1029,6 +1029,78 @@ end
     @test_throws "block data is truncated" Diff3D._decode_exr(blockfile(good[1:(end - 3)]))
 end
 
+# Reviewer checks of the OpenEXR layouts where three.js EXRLoader r186 and
+# OpenEXR differ (internal_dwa_decoder.h, internal_dwa_compressor.h,
+# compression.c). Their oracles are derivations, not three.js output: three.js
+# misreads all three files below (it restarts the AC/DC cursors for every
+# single lossy channel, restarts the RLE cursor for every RLE channel, and
+# B44-decodes a raw subsampled block).
+@testset "OpenEXR DWA and B44 layouts follow OpenEXR where three.js misreads them" begin
+    w, h = 40, 30
+    nb = cld(w, 8) * cld(h, 8)
+    r = _ex_lcg(777)
+    streams = [_ex_dwa_stream(r, nb) for _ in 1:3]
+    single(s) = Diff3D._decode_exr(_ex_file([(_ex_header([("Y", 1, 0, 1, 1)], 8, w, h),
+        [_ex_scan_chunk(0, _ex_dwa_block([("Y", -1, 1, 1)], s[1], vcat(s[2]...), UInt8[]))])]))[:, :, 1]
+    chs = [("B", 1, 0, 1, 1), ("G", 1, 0, 1, 1), ("R", 1, 0, 1, 1)]
+    # Three single lossy channels (no complete CSC set): each takes the next
+    # DC and AC values, so channel k decodes as a Y file of its own stream.
+    blk = _ex_dwa_block([("R", -1, 1, 1), ("G", -1, 1, 1), ("B", -1, 1, 1)],
+                        vcat([s[1] for s in streams]...), vcat([vcat(s[2]...) for s in streams]...), UInt8[])
+    img = Diff3D._decode_exr(_ex_file([(_ex_header(chs, 8, w, h), [_ex_scan_chunk(0, blk)])]))
+    @test img[:, :, 3] == single(streams[1])            # B, first in file order
+    @test img[:, :, 2] == single(streams[2])
+    @test img[:, :, 1] == single(streams[3])
+    @test img[:, :, 2] != img[:, :, 3]
+    # Two RLE channels: the second one's byte planes follow the first's.
+    bv = [Float16((r() % 1000) / 250) for _ in 1:(w * h)]
+    gv = [Float16(-Int(r() % 1000) / 333) for _ in 1:(w * h)]
+    planar(v) = (b = vcat([_ex_half(x) for x in v]...); vcat(b[1:2:end], b[2:2:end]))
+    blk2 = _ex_dwa_block([("B", -1, 1, 2), ("G", -1, 1, 2), ("R", -1, 1, 1)],
+                         streams[3][1], vcat(streams[3][2]...), vcat(planar(bv), planar(gv)))
+    img2 = Diff3D._decode_exr(_ex_file([(_ex_header(chs, 8, w, h), [_ex_scan_chunk(0, blk2)])]))
+    @test img2[:, :, 3] == permutedims(reshape(Float64.(bv), w, h))
+    @test img2[:, :, 2] == permutedims(reshape(Float64.(gv), w, h))
+    @test img2[:, :, 1] == single(streams[3])
+
+    # A B44 block whose size equals the stored (subsampled) sample count is
+    # raw, as OpenEXR's own comp_b44.exr stores its last block. Expected: the
+    # NONE file holding the same samples at full resolution, chroma repeated
+    # over its 2x2 footprint.
+    W, H = 5, 3
+    ys_vals = [Float16((x + 2y) / 7) for y in 0:(H - 1), x in 0:(W - 1)]
+    ry_vals = [Float16(0.1 * (cx + 1) - 0.05 * cy) for cy in 0:1, cx in 0:2]
+    by_vals = [Float16(-0.07 * (cx + 1) + 0.03 * cy) for cy in 0:1, cx in 0:2]
+    sub = [("BY", 1, 0, 2, 2), ("RY", 1, 0, 2, 2), ("Y", 1, 0, 1, 1)]
+    raw = UInt8[]
+    for y in 0:(H - 1)
+        if iseven(y)
+            for v in by_vals[y ÷ 2 + 1, :]; append!(raw, _ex_half(v)); end
+            for v in ry_vals[y ÷ 2 + 1, :]; append!(raw, _ex_half(v)); end
+        end
+        for v in ys_vals[y + 1, :]; append!(raw, _ex_half(v)); end
+    end
+    @test length(raw) == 54                         # B44 coding of this block takes 56
+    full = [("BY", 1, 0, 1, 1), ("RY", 1, 0, 1, 1), ("Y", 1, 0, 1, 1)]
+    none_lines = [vcat([_ex_half(by_vals[y ÷ 2 + 1, x ÷ 2 + 1]) for x in 0:(W - 1)]...,
+                       [_ex_half(ry_vals[y ÷ 2 + 1, x ÷ 2 + 1]) for x in 0:(W - 1)]...,
+                       [_ex_half(ys_vals[y + 1, x + 1]) for x in 0:(W - 1)]...) for y in 0:(H - 1)]
+    want = Diff3D._decode_exr(_ex_file([(_ex_header(full, 0, W, H),
+                                         [_ex_scan_chunk(y, none_lines[y + 1]) for y in 0:(H - 1)])]))
+    for comp in (6, 7)                              # B44, B44A
+        got = Diff3D._decode_exr(_ex_file([(_ex_header(sub, comp, W, H), [_ex_scan_chunk(0, raw)])]))
+        @test got == want
+    end
+    # A huge (corrupt) sampling factor costs one write per covered pixel, not
+    # one loop step per factor unit.
+    huge = _ex_fixture_yc(false)
+    at = findfirst(_ex_cstr("RY"), huge)[end] + 9       # RY xSampling field
+    huge[at:(at + 3)] = _ex_le32(1 << 16); huge[(at + 4):(at + 7)] = _ex_le32(1 << 16)
+    decode_huge() = try; Diff3D._decode_exr(huge); catch e; e; end
+    decode_huge()
+    @test (@elapsed decode_huge()) < 1.0
+end
+
 
 # ============================== DEFLATE encoder / save_exr ==============================
 
@@ -1073,6 +1145,16 @@ end
     @test maximum(lens) == 15 && sum(2.0^-l for l in lens) == 1.0
     @test Diff3D._deflate_lengths([0, 5, 0], 15) == [1, 1, 0]
     @test Diff3D._deflate_lengths([0, 0, 0], 7) == [1, 1, 0]
+    # Reviewer: one workspace reused across streams (as save_exr does for its
+    # chunks) gives the same bytes as a fresh one per stream, in any order,
+    # and a small stream then costs kilobytes, not the 512 KiB match tables.
+    ws = Diff3D._DeflateWorkspace()
+    for d in vcat(ins, reverse(ins), ins[[11, 1, 11, 3]])
+        @test Diff3D._zlib_deflate(d, ws) == Diff3D._zlib_deflate(d)
+    end
+    small = ins[5]
+    Diff3D._zlib_deflate(small, ws)
+    @test (@allocated Diff3D._zlib_deflate(small, ws)) < 32 * 1024
 end
 
 # Test images: deterministic values plus NaN, ±Inf, a subnormal-range value,
