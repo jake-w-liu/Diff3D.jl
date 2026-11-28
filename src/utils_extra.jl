@@ -1925,3 +1925,143 @@ function _parallel_traverse!(lookup, meshes, a::AbstractObject3D, b::AbstractObj
     end
     return lookup
 end
+
+# ========================== curves/CurveExtras.js ==========================
+
+# The CurveExtras classes are 3D `Curve`s defined by a closed-form getPoint,
+# so get_point_at, get_tangent, get_points, TubeGeometry and ExtrudeGeometry's
+# extrude_path work with them as with the core curves. Each formula keeps
+# three.js's operation order; Math.pow is evaluated with a Float64 exponent.
+
+"""
+    GrannyKnot()
+    HeartCurve(scale=5)
+    VivianiCurve(scale=70)
+    KnotCurve()
+    HelixCurve()
+    TrefoilKnot(scale=10)
+    TorusKnot(scale=10)
+    CinquefoilKnot(scale=10)
+    TrefoilPolynomialKnot(scale=10)
+    FigureEightPolynomialKnot(scale=1)
+    DecoratedTorusKnot4a(scale=40)
+    DecoratedTorusKnot4b(scale=40)
+    DecoratedTorusKnot5a(scale=40)
+    DecoratedTorusKnot5c(scale=40)
+
+The parametric 3D curves of three.js `examples/jsm/curves/CurveExtras.js`,
+as [`Curve`](@ref)s: `get_point(curve, t)` evaluates the three.js formula, and
+the curves sweep with [`TubeGeometry`](@ref) and serve as an
+`ExtrudeGeometry` `extrude_path`. `TorusKnot` is the (3, 4) torus-knot curve
+of CurveExtras; the mesh is [`TorusKnotGeometry`](@ref). `scale` must be
+finite.
+"""
+struct GrannyKnot <: Curve{Vec3{Float64}} end
+
+for (name, default) in ((:HeartCurve, 5.0), (:VivianiCurve, 70.0), (:TrefoilKnot, 10.0),
+                        (:TorusKnot, 10.0), (:CinquefoilKnot, 10.0),
+                        (:TrefoilPolynomialKnot, 10.0), (:FigureEightPolynomialKnot, 1.0),
+                        (:DecoratedTorusKnot4a, 40.0), (:DecoratedTorusKnot4b, 40.0),
+                        (:DecoratedTorusKnot5a, 40.0), (:DecoratedTorusKnot5c, 40.0))
+    label = "$name scale"
+    @eval begin
+        struct $name <: Curve{Vec3{Float64}}
+            scale::Float64
+            $name(scale::Real=$default) = new(_geometry_finite_float(scale, $label))
+        end
+        @doc (@doc GrannyKnot) $name
+    end
+end
+
+struct KnotCurve <: Curve{Vec3{Float64}} end
+struct HelixCurve <: Curve{Vec3{Float64}} end
+@doc (@doc GrannyKnot) KnotCurve
+@doc (@doc GrannyKnot) HelixCurve
+
+@inline _scaled_point(x, y, z, s) = Vec3(x * s, y * s, z * s)
+
+function get_point(::GrannyKnot, t::Real)
+    t = 2 * Float64(π) * _curve_t(t)
+    x = -0.22 * cos(t) - 1.28 * sin(t) - 0.44 * cos(3 * t) - 0.78 * sin(3 * t)
+    y = -0.1 * cos(2 * t) - 0.27 * sin(2 * t) + 0.38 * cos(4 * t) + 0.46 * sin(4 * t)
+    z = 0.7 * cos(3 * t) - 0.4 * sin(3 * t)
+    return _scaled_point(x, y, z, 20.0)
+end
+
+function get_point(c::HeartCurve, t::Real)
+    t = _curve_t(t) * (2 * Float64(π))
+    x = 16 * sin(t)^3.0
+    y = 13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t)
+    return _scaled_point(x, y, 0.0, c.scale)
+end
+
+function get_point(c::VivianiCurve, t::Real)
+    t = _curve_t(t) * 4 * Float64(π)
+    a = c.scale / 2
+    return Vec3(a * (1 + cos(t)), a * sin(t), 2 * a * sin(t / 2))
+end
+
+function get_point(::KnotCurve, t::Real)
+    t = _curve_t(t) * (2 * Float64(π))
+    R = 10.0
+    s = 50.0
+    return Vec3(s * sin(t), cos(t) * (R + s * cos(t)), sin(t) * (R + s * cos(t)))
+end
+
+function get_point(::HelixCurve, t::Real)
+    t = _curve_t(t)
+    a = 30.0  # radius
+    b = 150.0 # height
+    t2 = 2 * Float64(π) * t * b / 30
+    return Vec3(cos(t2) * a, sin(t2) * a, b * t)
+end
+
+# TrefoilKnot, TorusKnot (p = 3, q = 4) and CinquefoilKnot (p = 2, q = 5).
+@inline function _torus_knot_point(t::Float64, p::Int, q::Int, s::Float64)
+    t *= Float64(π) * 2
+    return _scaled_point((2 + cos(q * t)) * cos(p * t), (2 + cos(q * t)) * sin(p * t),
+                         sin(q * t), s)
+end
+get_point(c::TrefoilKnot, t::Real) = _torus_knot_point(_curve_t(t), 2, 3, c.scale)
+get_point(c::TorusKnot, t::Real) = _torus_knot_point(_curve_t(t), 3, 4, c.scale)
+get_point(c::CinquefoilKnot, t::Real) = _torus_knot_point(_curve_t(t), 2, 5, c.scale)
+
+function get_point(c::TrefoilPolynomialKnot, t::Real)
+    t = _curve_t(t) * 4 - 2
+    x = t^3.0 - 3 * t
+    y = t^4.0 - 4 * t * t
+    z = 1 / 5 * t^5.0 - 2 * t
+    return _scaled_point(x, y, z, c.scale)
+end
+
+function get_point(c::FigureEightPolynomialKnot, t::Real)
+    t = _curve_t(t) * (4.0 - -4.0) + -4.0   # scaleTo( -4, 4, t )
+    x = 2 / 5 * t * (t * t - 7) * (t * t - 10)
+    y = t^4.0 - 13 * t * t
+    z = 1 / 10 * t * (t * t - 4) * (t * t - 9) * (t * t - 12)
+    return _scaled_point(x, y, z, c.scale)
+end
+
+function get_point(c::DecoratedTorusKnot4a, t::Real)
+    t = _curve_t(t) * (2 * Float64(π))
+    r = 1 + 0.6 * (cos(5 * t) + 0.75 * cos(10 * t))
+    return _scaled_point(cos(2 * t) * r, sin(2 * t) * r, 0.35 * sin(5 * t), c.scale)
+end
+
+function get_point(c::DecoratedTorusKnot4b, t::Real)
+    fi = _curve_t(t) * Float64(π) * 2
+    r = 1 + 0.45 * cos(3 * fi) + 0.4 * cos(9 * fi)
+    return _scaled_point(cos(2 * fi) * r, sin(2 * fi) * r, 0.2 * sin(9 * fi), c.scale)
+end
+
+function get_point(c::DecoratedTorusKnot5a, t::Real)
+    fi = _curve_t(t) * Float64(π) * 2
+    r = 1 + 0.3 * cos(5 * fi) + 0.5 * cos(10 * fi)
+    return _scaled_point(cos(3 * fi) * r, sin(3 * fi) * r, 0.2 * sin(20 * fi), c.scale)
+end
+
+function get_point(c::DecoratedTorusKnot5c, t::Real)
+    fi = _curve_t(t) * Float64(π) * 2
+    r = 1 + 0.5 * (cos(5 * fi) + 0.4 * cos(20 * fi))
+    return _scaled_point(cos(4 * fi) * r, sin(4 * fi) * r, 0.35 * sin(15 * fi), c.scale)
+end

@@ -961,3 +961,88 @@ end
     add!(holder, hips)
     @test_throws ArgumentError Diff3D.clone_skinned(detached)
 end
+
+# ---------------------------------------------------------------------------
+# curves/CurveExtras.js and geometries/BoxLineGeometry.js
+# ---------------------------------------------------------------------------
+
+# Σ (i mod 7 + 1) x_i over a buffer rounded to Float32, as the oracle sums it.
+weighted_checksum(a) = foldl((acc, (i, x)) -> acc + ((i - 1) % 7 + 1) * Float64(Float32(x)),
+                             enumerate(a); init=0.0)
+
+@testset "CurveExtras curves match three.js" begin
+    # (getPoint(0.25), getPoint(0.123456789), getPoint(1.3), getPointAt(0.37),
+    # getLength()) of each default-constructed curve (CurveExtras.js:14-424).
+    expected = Dict(
+        "GrannyKnot" => ([-10.0, 9.599999999999998, 7.999999999999998], [-26.374957585178063, -12.6753180862944, -15.426371963358271], [-20.9372716566431, 15.890323458294269, 16.028519939589046], [-30.380133068626165, -6.033930832953514, -1.159882652052937], 397.69912073150437),
+        "HeartCurve" => ([80.0, 20.000000000000004, 0.0], [27.46556744155002, 57.77930540206973, 0.0], [68.8190960235587, -9.495934690622079, 0.0], [42.74522087396767, -35.616407799132574, 0.0], 510.77456253559876),
+        "VivianiCurve" => ([0.0, 4.2862637970157365e-15, 70.0], [35.67869710604305, 34.99341895611586, 49.015213990933326], [6.684405196876828, -20.57248383023654, 66.57395614066075], [38.6669216109507, -34.807379762043894, 46.83284624313849], 534.7604127061843),
+        "KnotCurve" => ([50.0, 6.123233995736768e-16, 10.000000000000004], [35.010867136380945, 32.624081042180144, 31.997472681644656], [47.55282581475768, 1.6844051968768339, -5.184066144360279], [36.680487078197245, 16.295127331746137, -17.59089795066156], 385.7905595922149),
+        "HelixCurve" => ([9.184850993605149e-15, 30.0, 37.5], [-22.216321104814284, -20.160235032553153, 18.51851835], [-30.0, 1.543426355307618e-13, 195.0], [17.63355756877341, -24.270509831248997, 55.499999999999844], 953.3831743585994),
+        "TrefoilKnot" => ([-19.999999999999996, 2.449293598294706e-15, -10.0], [0.2547554311064453, 13.135113517764491, 7.273736561053558], [-22.72542485937369, -16.510987627325214, -5.877852522924739], [-4.856573928204488, -28.214611356015432, 5.0528235890920286], 318.8697404854033),
+        "TorusKnot" => ([-5.5109105961630896e-15, -30.0, -2.4492935982947065e-15], [-6.867577095103837, 7.279206764382797, 0.38775399471131355], [18.680339887498945, -13.57206136586289, 9.510565162951533], [8.106568931595856, 6.13674852665481, 1.8221121987993727], 459.29955264679313),
+        "CinquefoilKnot" => ([-20.000000000000004, 2.449293598294707e-15, 10.0], [0.24422546211259558, 12.592191478881778, -6.720078344184385], [-8.090169943749478, -5.877852522924726, -1.9606728399089415e-14], [-0.163976108537473, -26.962247231004536, -7.177755233538978], 408.0238858759856),
+        "TrefoilPolynomialKnot" => ([20.0, -30.0, 18.0], [11.016801317762162, -39.278773332587264, 14.62087402604459], [231.68000000000006, 638.9760000000001, 607.0886400000003], [18.397533987923396, -19.72450866782736, 14.676207654733949], 248.86397654165444),
+        "FigureEightPolynomialKnot" => ([-14.400000000000002, -36.0, 0.0], [2.313799442859232, -35.62335770010303, 0.331951470866383], [2691.5880960000018, 1145.2416000000003, 21893.60431104002], [-13.160392108654554, -37.087467328212696, -1.7378690336580092], 608.5021884781444),
+        "DecoratedTorusKnot4a" => ([-22.00000000000001, 2.6942229581241784e-15, 14.0], [0.4648016419271688, 23.965033065009397, -9.408109681858138], [-27.506577808748226, -19.984698577944066, -2.744941975872518e-14], [2.444901330191245, -62.03133633115945, -8.87815953281476], 1044.153547490315),
+        "DecoratedTorusKnot4b" => ([-40.0, 4.898587196589413e-15, 8.0], [0.7737992963899765, 39.8968593285919, 5.142300488157963], [-40.14183272437244, -29.16474862633384, -7.608452130361231], [-9.169498781648304, -54.219325955037625, 7.9960319010816505], 901.0193963512327),
+        "DecoratedTorusKnot5a" => ([-3.673940397442059e-15, -20.0, -9.797174393178826e-15], [-22.680073146486023, 24.039474122874992, 1.5416991926360002], [38.83281572999745, -28.213692110038746, 6.274153087708613e-14], [34.71995119253421, 36.183756342446685, -1.0974373974798275], 1368.9229029381722),
+        "DecoratedTorusKnot5c" => ([48.00000000000001, -1.1756609271814593e-14, -14.0], [-17.32603716767414, 0.6723296369841563, -11.229725583778343], [8.65247584249856, 26.629582456264288, 1.1660370673665248e-13], [-46.119893826878695, 0.058302176818196286, -9.852454959977777], 1589.6044516755119),
+    )
+    xyz(p) = [p.x, p.y, p.z]
+    for (name, (p25, p_odd, p13, at37, len)) in expected
+        curve = getfield(Diff3D, Symbol(name))()
+        @test curve isa Curve{Vec3{Float64}}
+        # Same operation order as three.js; Julia's cos and pow differ from
+        # V8's in the last bit for some arguments (measured: cos 2/104, pow
+        # 25/104 values), so the points agree to 1 ulp of the curve size.
+        scale = maximum(abs, p13) + maximum(abs, p25)
+        @test isapprox(xyz(Diff3D.get_point(curve, 0.25)), p25; atol=4e-16 * scale)
+        @test isapprox(xyz(Diff3D.get_point(curve, 0.123456789)), p_odd; atol=4e-16 * scale)
+        @test isapprox(xyz(Diff3D.get_point(curve, 1.3)), p13; atol=4e-16 * scale)
+        @test isapprox(xyz(Diff3D.get_point_at(curve, 0.37)), at37; atol=1e-12 * scale)
+        @test isapprox(Diff3D.get_length(curve), len; rtol=1e-14)
+    end
+    # Constructor scales (HeartCurve( 2.5 ), VivianiCurve( 10 ), FigureEightPolynomialKnot( 3 )).
+    @test xyz(Diff3D.get_point(Diff3D.HeartCurve(2.5), 0.3)) == [34.40954801177935, -4.74796734531105, 0.0]
+    @test xyz(Diff3D.get_point(Diff3D.VivianiCurve(10), 0.3)) ==
+          [0.9549150281252627, -2.938926261462365, 9.510565162951536]
+    @test xyz(Diff3D.get_point(Diff3D.FigureEightPolynomialKnot(3), 0.3)) ==
+          [-63.42451200000001, -80.1792, 42.02053631999999]
+    @test_throws ArgumentError Diff3D.TrefoilKnot(NaN)
+    @test_throws ArgumentError Diff3D.get_point(Diff3D.GrannyKnot(), Inf)
+
+    # TubeGeometry( new TrefoilKnot(), 40, 1.5, 6, true ): equal after the
+    # Float32 rounding of three.js's attributes (Float32 checksums below).
+    tube = TubeGeometry(Diff3D.TrefoilKnot(); tubular_segments=40, radius=1.5, radial_segments=6, closed=true)
+    @test length(tube.positions) == 861 && length(tube.indices) == 1440
+    @test weighted_checksum(tube.positions) == 982.5313989833048
+    @test weighted_checksum(tube.normals) == 95.00416212011578
+    @test weighted_checksum(tube.uvs) == 1243.6666684523225
+    @test weighted_checksum(tube.indices .- 1) == 823371.0
+    # ExtrudeGeometry( shape, { steps: 30, extrudePath: new CinquefoilKnot( 5 ),
+    # bevelEnabled: false } ); Diff3D's triangulation=:earcut is that build.
+    extruded = ExtrudeGeometry([Vec2(-1.0, -1.0), Vec2(1.0, -1.0), Vec2(0.0, 1.2)]; steps=30,
+                               extrude_path=Diff3D.CinquefoilKnot(5), bevel_enabled=false,
+                               triangulation=:earcut)
+    corners = reduce(vcat, [extruded.positions[3i-2:3i] for i in extruded.indices])
+    @test length(corners) == 1638
+    @test weighted_checksum(corners) == 320.1199877858162
+    @test Float32.(corners[1:6]) == Float32[15.999999046325684, 0.6413278579711914, -0.7672684192657471,
+                                           15.0, -0.768221378326416, 0.9218654632568359]
+end
+
+@testset "BoxLineGeometry matches three.js" begin
+    # BoxLineGeometry( ...args ) positions, Float32 (BoxLineGeometry.js:30-96).
+    for (kwargs, n, checksum, head) in (
+            ((;), 144, 8.0, [-0.5, -0.5, -0.5, -0.5, 0.5, -0.5]),
+            ((; width=2, height=3, depth=1.5, width_segments=2, height_segments=3, depth_segments=4),
+             288, 17.625, [-1.0, -1.5, -0.75, -1.0, 1.5, -0.75]),
+            ((; width=1.7, height=0.3, depth=2.9, width_segments=5, height_segments=1, depth_segments=7),
+             384, 12.290000200271606, Float64.(Float32[-0.85, -0.15, -1.45, -0.85, 0.15, -1.45])))
+        geometry = BoxLineGeometry(; kwargs...)
+        @test length(geometry.positions) == n && geometry.n_faces == 0
+        @test weighted_checksum(geometry.positions) == checksum
+        @test Float64.(Float32.(geometry.positions[1:6])) == head
+    end
+end
