@@ -1718,3 +1718,389 @@ is zero. `LightProbe(; sh=...)` also accepts a `SphericalHarmonics3`, and
 """
 LightProbe(sh::SphericalHarmonics3; intensity=1.0, name="LightProbe") =
     LightProbe(; sh=sh, intensity=intensity, name=name)
+
+# ========================== FrustumArray ==========================
+# three.js src/math/FrustumArray.js.
+
+"""
+    FrustumArray(camera::ArrayCamera)
+    FrustumArray(frustums::AbstractVector{<:Frustum})
+
+The view frustums of the sub-cameras of an [`ArrayCamera`](@ref), one
+[`Frustum`](@ref) per camera from `projection_matrix(c) * view_matrix(c)` (the
+matrices the renderer uses), in camera order (three.js
+`FrustumArray.setFromArrayCamera`). Diff3D cameras use the WebGL clip-space
+depth range without reversed depth, which is three.js's default
+`coordinateSystem`. The value is a snapshot: rebuild it after moving the
+cameras.
+
+`frustum_contains_point`, `frustum_intersects_sphere`, `frustum_intersects_box`,
+`frustum_intersects_object` and `frustum_intersects_sprite` accept a
+`FrustumArray` and return whether any of its frustums passes the test (three.js
+`containsPoint`, `intersectsSphere`, `intersectsBox`, `intersectsObject`,
+`intersectsSprite`); an empty array passes none. `fa.frustums` holds the
+frustums.
+"""
+struct FrustumArray{T<:Real}
+    frustums::Vector{Frustum{T}}
+end
+FrustumArray(frustums::AbstractVector{<:Frustum}) = FrustumArray(collect(frustums))
+FrustumArray(camera::ArrayCamera) = FrustumArray(Frustum{Float64}[
+    frustum_from_matrix(projection_matrix(c) * view_matrix(c)) for c in camera.cameras])
+
+# No method docstrings: they would replace docs.jl's text for these exported
+# functions; the FrustumArray docstring documents the methods.
+function frustum_contains_point(fa::FrustumArray, point::Vec3)
+    for f in fa.frustums
+        frustum_contains_point(f, point) && return true
+    end
+    return false
+end
+function frustum_intersects_sphere(fa::FrustumArray, sphere::BoundingSphere)
+    for f in fa.frustums
+        frustum_intersects_sphere(f, sphere) && return true
+    end
+    return false
+end
+function frustum_intersects_box(fa::FrustumArray, box::Box3)
+    for f in fa.frustums
+        frustum_intersects_box(f, box) && return true
+    end
+    return false
+end
+# `AbstractObject3D` and `Sprite` checks happen in the per-frustum methods
+# (objects.jl, loaded after this file).
+function frustum_intersects_object(fa::FrustumArray, object)
+    for f in fa.frustums
+        frustum_intersects_object(f, object) && return true
+    end
+    return false
+end
+function frustum_intersects_sprite(fa::FrustumArray, sprite)
+    for f in fa.frustums
+        frustum_intersects_sprite(f, sprite) && return true
+    end
+    return false
+end
+
+# ========================== REVISION ==========================
+
+"""
+    REVISION
+
+The three.js release whose behaviour this version of Diff3D follows, as the
+string three.js exports as `THREE.REVISION` (src/constants.js).
+"""
+const REVISION = "186"
+
+# ========================== DataUtils half floats ==========================
+# three.js src/extras/DataUtils.js: the table-driven conversions of
+# http://www.fox-toolkit.org/ftp/fasthalffloatconversion.pdf, built by the same
+# loops so the results are bit-identical.
+
+function _half_float_tables()
+    base = zeros(UInt32, 512)
+    shift = zeros(UInt32, 512)
+    for i in 0:255
+        e = i - 127
+        if e < -27                       # very small number (0, -0)
+            b, s = UInt32(0x0000), UInt32(24)
+        elseif e < -14                   # small number (denormal)
+            b, s = UInt32(0x0400 >> (-e - 14)), UInt32(-e - 1)
+        elseif e <= 15                   # normal number
+            b, s = UInt32((e + 15) << 10), UInt32(13)
+        elseif e < 128                   # large number (Infinity)
+            b, s = UInt32(0x7c00), UInt32(24)
+        else                             # stay (NaN, Infinity)
+            b, s = UInt32(0x7c00), UInt32(13)
+        end
+        base[i + 1] = b
+        base[(i | 0x100) + 1] = b | 0x8000
+        shift[i + 1] = s
+        shift[(i | 0x100) + 1] = s
+    end
+    mantissa = zeros(UInt32, 2048)
+    exponent = zeros(UInt32, 64)
+    offset = zeros(UInt32, 64)
+    for i in 1:1023
+        m = UInt32(i) << 13               # zero pad mantissa bits
+        e = UInt32(0)                     # zero exponent
+        while m & 0x00800000 == 0         # normalized
+            m <<= 1
+            e -= 0x00800000               # decrement exponent (wraps as JS's int32 does)
+        end
+        m &= ~UInt32(0x00800000)          # clear leading 1 bit
+        e += 0x38800000                   # adjust bias
+        mantissa[i + 1] = m | e
+    end
+    for i in 1024:2047
+        mantissa[i + 1] = 0x38000000 + (UInt32(i - 1024) << 13)
+    end
+    for i in 1:30
+        exponent[i + 1] = UInt32(i) << 23
+    end
+    exponent[32] = 0x47800000
+    exponent[33] = 0x80000000
+    for i in 33:62
+        exponent[i + 1] = 0x80000000 + (UInt32(i - 32) << 23)
+    end
+    exponent[64] = 0xc7800000
+    for i in 1:63
+        i == 32 || (offset[i + 1] = 1024)
+    end
+    return base, shift, mantissa, exponent, offset
+end
+const _HALF_BASE, _HALF_SHIFT, _HALF_MANTISSA, _HALF_EXPONENT, _HALF_OFFSET = _half_float_tables()
+
+"""
+    to_half_float(x::Real) -> UInt16
+
+The IEEE binary16 bits three.js `DataUtils.toHalfFloat` produces for `x`: `x`
+is clamped to `[-65504, 65504]` (so `±Inf` gives the largest finite half,
+`0x7bff`/`0xfbff`, and NaN stays NaN), rounded to `Float32`, and the mantissa
+is then truncated, not rounded, to 10 bits. three.js also logs a warning for
+`|x| > 65504`; this function does not.
+"""
+function to_half_float(x::Real)
+    v = Float64(x)
+    # MathUtils.clamp is max(min, min(max, value)); Julia's min/max propagate
+    # NaN as JavaScript's Math.min/Math.max do.
+    v = max(-65504.0, min(65504.0, v))
+    f = reinterpret(UInt32, Float32(v))
+    e = (f >> 23) & 0x1ff
+    return @inbounds UInt16(_HALF_BASE[e + 1] + ((f & 0x007fffff) >> _HALF_SHIFT[e + 1]))
+end
+
+"""
+    from_half_float(h::Integer) -> Float32
+
+The `Float32` whose bits three.js `DataUtils.fromHalfFloat` builds from the
+binary16 bits `h` (`0 ≤ h ≤ 0xffff`, else `ArgumentError`). Every finite
+half, subnormals included, and both infinities convert exactly; a NaN keeps its
+payload and is returned quiet, as the JavaScript number three.js returns is.
+"""
+function from_half_float(h::Integer)
+    0 <= h <= 0xffff || throw(ArgumentError("from_half_float expects 0 ≤ h ≤ 0xffff, got $h"))
+    val = UInt32(h)
+    m = val >> 10
+    bits = @inbounds _HALF_MANTISSA[_HALF_OFFSET[m + 1] + (val & 0x3ff) + 1] + _HALF_EXPONENT[m + 1]
+    # three.js returns the Float32 read as a JavaScript double, which quiets a
+    # signaling NaN (sets the top mantissa bit) and keeps its payload.
+    if bits & 0x7f800000 == 0x7f800000 && bits & 0x007fffff != 0
+        bits |= 0x00400000
+    end
+    return reinterpret(Float32, bits)
+end
+
+# ========================== ShapeUtils ==========================
+# three.js src/extras/ShapeUtils.js, through the implementation
+# ShapeGeometry and ExtrudeGeometry use (geometries_extra.jl).
+
+function _shape_utils_points(points, label::String)
+    out = Vector{Vec2{Float64}}(undef, length(points))
+    for (k, p) in enumerate(points)
+        p isa Vec2 || throw(ArgumentError("$label must be Vec2 values"))
+        x, y = Float64(p.x), Float64(p.y)
+        isfinite(x) && isfinite(y) || throw(ArgumentError("$label must be finite"))
+        out[k] = Vec2(x, y)
+    end
+    return out
+end
+
+"""
+    shape_utils_area(contour) -> Float64
+    shape_utils_is_clockwise(points) -> Bool
+
+Signed area of the closed polygon `contour` (a vector of `Vec2`), positive when
+it winds counter-clockwise, and whether it winds clockwise, i.e. has negative
+area (three.js `ShapeUtils.area`, `ShapeUtils.isClockWise`). The computation
+is in `Float64`; points must be finite.
+"""
+shape_utils_area(contour::AbstractVector) =
+    _shape_utils_area(_shape_utils_points(contour, "shape_utils_area contour"))
+@doc (@doc shape_utils_area)
+shape_utils_is_clockwise(points::AbstractVector) =
+    _shape_utils_is_clockwise(_shape_utils_points(points, "shape_utils_is_clockwise points"))
+
+"""
+    shape_utils_triangulate_shape(contour, holes=[]) -> Vector{NTuple{3,Int}}
+
+Triangulate the polygon `contour` with the hole polygons `holes` by Earcut, as
+three.js `ShapeUtils.triangulateShape` does (the same triangles in the same
+order). A last point equal to the first is dropped from the contour and from
+each hole first; three.js removes it from the caller's arrays, here the inputs
+are not modified. The faces are one-based indices into the contour followed by
+the holes, after those removals. Points must be finite.
+"""
+function shape_utils_triangulate_shape(contour::AbstractVector,
+                                       holes::AbstractVector=Vector{Vec2{Float64}}[])
+    outer = _shape_utils_points(contour, "shape_utils_triangulate_shape contour")
+    inner = Vector{Vec2{Float64}}[_shape_utils_points(h, "shape_utils_triangulate_shape hole")
+                                  for h in holes]
+    flat = _shape_utils_triangulate!(outer, inner)
+    return NTuple{3,Int}[(flat[k] + 1, flat[k + 1] + 1, flat[k + 2] + 1)
+                         for k in 1:3:(length(flat) - 2)]
+end
+
+# ========================== TextureUtils ==========================
+# three.js src/extras/TextureUtils.js.
+
+_texture_image_aspect(texture::Texture) =
+    # three.js: image.width ? width / height : 1 (data is H × W × C).
+    size(texture.data, 2) == 0 ? 1.0 : size(texture.data, 2) / size(texture.data, 1)
+
+"""
+    texture_contain!(texture, aspect) -> texture
+    texture_cover!(texture, aspect) -> texture
+    texture_fill!(texture) -> texture
+
+Set `texture.repeat` and `texture.offset` so the image fits inside
+(`contain`), covers (`cover`) or stretches over (`fill`) a surface of aspect
+ratio `aspect` (width / height), keeping the image centred (three.js
+`TextureUtils.contain`, `cover`, `fill`). The image aspect is the data width
+over its height. The UV matrix follows on the next update when
+`matrix_auto_update` is set, as for any change of these fields.
+"""
+function texture_contain!(texture::Texture, aspect::Real)
+    image_aspect = _texture_image_aspect(texture)
+    if image_aspect > aspect
+        ry = image_aspect / aspect
+        texture.repeat = Vec2(1.0, ry)
+        texture.offset = Vec2(0.0, (1 - ry) / 2)
+    else
+        rx = aspect / image_aspect
+        texture.repeat = Vec2(rx, 1.0)
+        texture.offset = Vec2((1 - rx) / 2, 0.0)
+    end
+    return texture
+end
+@doc (@doc texture_contain!)
+function texture_cover!(texture::Texture, aspect::Real)
+    image_aspect = _texture_image_aspect(texture)
+    if image_aspect > aspect
+        rx = aspect / image_aspect
+        texture.repeat = Vec2(rx, 1.0)
+        texture.offset = Vec2((1 - rx) / 2, 0.0)
+    else
+        ry = image_aspect / aspect
+        texture.repeat = Vec2(1.0, ry)
+        texture.offset = Vec2(0.0, (1 - ry) / 2)
+    end
+    return texture
+end
+@doc (@doc texture_contain!)
+function texture_fill!(texture::Texture)
+    texture.repeat = Vec2(1.0, 1.0)
+    texture.offset = Vec2(0.0, 0.0)
+    return texture
+end
+
+# getTextureTypeByteLength: (byteLength, components) per three.js type constant.
+const _TEXTURE_TYPE_BYTE_LENGTH = Dict{Symbol,Tuple{Int,Int}}(
+    :unsigned_byte => (1, 1), :byte => (1, 1),
+    :unsigned_short => (2, 1), :short => (2, 1), :half_float => (2, 1),
+    :unsigned_short_4444 => (2, 4), :unsigned_short_5551 => (2, 4),
+    :unsigned_int => (4, 1), :int => (4, 1), :float => (4, 1),
+    :unsigned_int_5999 => (4, 3), :unsigned_int_101111 => (4, 3))
+
+# Uncompressed formats: channel count per texel (`nothing` for AlphaFormat,
+# which three.js sizes as width * height whatever the type).
+const _TEXTURE_FORMAT_CHANNELS = Dict{Symbol,Union{Nothing,Int}}(
+    :alpha => nothing, :red => 1, :red_integer => 1, :rg => 2, :rg_integer => 2,
+    :rgb => 3, :rgba => 4, :rgba_integer => 4)
+
+# Block-compressed formats: (block width, block height, bytes per block, rounding),
+# rounding :floor for Math.floor((w + bw - 1) / bw) and :ceil for Math.ceil(w / bw).
+const _TEXTURE_FORMAT_BLOCKS = Dict{Symbol,Tuple{Int,Int,Int}}(
+    :rgb_s3tc_dxt1 => (4, 4, 8), :rgba_s3tc_dxt1 => (4, 4, 8),
+    :rgba_s3tc_dxt3 => (4, 4, 16), :rgba_s3tc_dxt5 => (4, 4, 16),
+    :rgb_etc1 => (4, 4, 8), :rgb_etc2 => (4, 4, 8), :r11_eac => (4, 4, 8),
+    :signed_r11_eac => (4, 4, 8), :rgba_etc2_eac => (4, 4, 16), :rg11_eac => (4, 4, 16),
+    :signed_rg11_eac => (4, 4, 16),
+    :rgba_astc_4x4 => (4, 4, 16), :rgba_astc_5x4 => (5, 4, 16), :rgba_astc_5x5 => (5, 5, 16),
+    :rgba_astc_6x5 => (6, 5, 16), :rgba_astc_6x6 => (6, 6, 16), :rgba_astc_8x5 => (8, 5, 16),
+    :rgba_astc_8x6 => (8, 6, 16), :rgba_astc_8x8 => (8, 8, 16), :rgba_astc_10x5 => (10, 5, 16),
+    :rgba_astc_10x6 => (10, 6, 16), :rgba_astc_10x8 => (10, 8, 16),
+    :rgba_astc_10x10 => (10, 10, 16), :rgba_astc_12x10 => (12, 10, 16),
+    :rgba_astc_12x12 => (12, 12, 16),
+    :rgba_bptc => (4, 4, 16), :rgb_bptc_signed => (4, 4, 16), :rgb_bptc_unsigned => (4, 4, 16),
+    :red_rgtc1 => (4, 4, 8), :signed_red_rgtc1 => (4, 4, 8),
+    :red_green_rgtc2 => (4, 4, 16), :signed_red_green_rgtc2 => (4, 4, 16))
+
+"""
+    texture_byte_length(width, height, format::Symbol, type::Symbol) -> Float64
+
+Bytes of one `width × height` image level in `format` and `type` (three.js
+`TextureUtils.getByteLength`). The names are the three.js constants in snake
+case without their suffix: formats `:alpha`, `:red`, `:red_integer`, `:rg`,
+`:rg_integer`, `:rgb`, `:rgba`, `:rgba_integer` and the compressed
+`:rgb_s3tc_dxt1`, `:rgba_s3tc_dxt1`, `:rgba_s3tc_dxt3`, `:rgba_s3tc_dxt5`,
+`:rgb_pvrtc_2bppv1`, `:rgba_pvrtc_2bppv1`, `:rgb_pvrtc_4bppv1`,
+`:rgba_pvrtc_4bppv1`, `:rgb_etc1`, `:rgb_etc2`, `:rgba_etc2_eac`, `:r11_eac`,
+`:signed_r11_eac`, `:rg11_eac`, `:signed_rg11_eac`, `:rgba_astc_4x4` to
+`:rgba_astc_12x12`, `:rgba_bptc`, `:rgb_bptc_signed`, `:rgb_bptc_unsigned`,
+`:red_rgtc1`, `:signed_red_rgtc1`, `:red_green_rgtc2`,
+`:signed_red_green_rgtc2`; types `:unsigned_byte`, `:byte`, `:unsigned_short`,
+`:short`, `:half_float`, `:unsigned_short_4444`, `:unsigned_short_5551`,
+`:unsigned_int`, `:int`, `:float`, `:unsigned_int_5999`,
+`:unsigned_int_101111`. As in three.js the type is checked for every format,
+and the result is the JavaScript number three.js computes, so packed types
+with an uncompressed format can give a fraction. An unknown name raises
+`ArgumentError`.
+"""
+function texture_byte_length(width::Real, height::Real, format::Symbol, type::Symbol)
+    type_info = get(_TEXTURE_TYPE_BYTE_LENGTH, type, nothing)
+    type_info === nothing && throw(ArgumentError("texture_byte_length: unknown texture type $(repr(type))"))
+    byte_length, components = type_info
+    w, h = Float64(width), Float64(height)
+    if haskey(_TEXTURE_FORMAT_CHANNELS, format)
+        channels = _TEXTURE_FORMAT_CHANNELS[format]
+        channels === nothing && return w * h
+        return ((w * h * channels) / components) * byte_length
+    end
+    if format === :rgb_pvrtc_2bppv1 || format === :rgba_pvrtc_2bppv1
+        return (max(w, 16.0) * max(h, 8.0)) / 4
+    elseif format === :rgb_pvrtc_4bppv1 || format === :rgba_pvrtc_4bppv1
+        return (max(w, 8.0) * max(h, 8.0)) / 2
+    end
+    block = get(_TEXTURE_FORMAT_BLOCKS, format, nothing)
+    block === nothing && throw(ArgumentError(
+        "texture_byte_length: unable to determine the byte length for format $(repr(format))"))
+    bw, bh, bytes = block
+    # BPTC and RGTC use Math.ceil(w / 4); the rest Math.floor((w + 3) / 4).
+    if format in (:rgba_bptc, :rgb_bptc_signed, :rgb_bptc_unsigned, :red_rgtc1,
+                  :signed_red_rgtc1, :red_green_rgtc2, :signed_red_green_rgtc2)
+        return ceil(w / bw) * ceil(h / bh) * bytes
+    end
+    return floor((w + (bw - 1)) / bw) * floor((h + (bh - 1)) / bh) * bytes
+end
+
+# ========================== ImageUtils ==========================
+
+"""
+    image_srgb_to_linear(image::AbstractArray) -> Array
+
+Copy of `image` with every element decoded from sRGB to linear light by
+three.js's `SRGBToLinear` (ColorManagement.js, rounded constants), as three.js
+`ImageUtils.sRGBToLinear` does for image data: `UInt8` elements become
+`floor(SRGBToLinear(v / 255) * 255)`, floating-point elements are converted
+directly. Like three.js it converts every channel, alpha included; drop or
+restore the alpha channel when that is not wanted. Other element types raise
+`ArgumentError`. See [`srgb_to_linear`](@ref) for the exact-constant curve.
+"""
+function image_srgb_to_linear(image::AbstractArray{UInt8})
+    out = similar(image, UInt8)
+    for i in eachindex(image, out)
+        out[i] = unsafe_trunc(UInt8, floor(_threejs_srgb_to_linear(image[i] / 255) * 255))
+    end
+    return out
+end
+function image_srgb_to_linear(image::AbstractArray{T}) where {T<:AbstractFloat}
+    out = similar(image, T)
+    for i in eachindex(image, out)
+        out[i] = _threejs_srgb_to_linear(image[i])
+    end
+    return out
+end
+image_srgb_to_linear(image::AbstractArray) = throw(ArgumentError(
+    "image_srgb_to_linear supports UInt8 and floating-point images, got $(eltype(image))"))

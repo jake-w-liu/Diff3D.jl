@@ -1,4 +1,4 @@
-using Test, Diff3D, ForwardDiff
+using Test, Diff3D, ForwardDiff, SHA
 
 # three.js r186 math parity (src/math_extra.jl). Every expected value below was
 # produced by running the named three.js r186 method under Node on the same
@@ -80,6 +80,61 @@ function allocs(f::F, args::Vararg{Any,N}) where {F,N}
     return @allocated f(args...)
 end
 const CHECK_ALLOCATIONS = Base.JLOptions().opt_level > 0
+
+# ArrayCamera of PerspectiveCameras from (fov in degrees, aspect, near, far,
+# position, target) tuples, the three.js cameras of the FrustumArray tests.
+function array_camera_from(specs)
+    cameras = PerspectiveCamera[]
+    for (fov, aspect, near, far, position, target) in specs
+        camera = PerspectiveCamera(fov=deg2rad(fov), aspect=aspect, near=near, far=far)
+        camera.position = position
+        camera.target = target
+        push!(cameras, camera)
+    end
+    return ArrayCamera(cameras)
+end
+
+# The to_half_float inputs of the three.js generator, rebuilt from the same
+# Mulberry32 stream (seed 0x5eed): 40000 Float32 bit patterns, 40000 Float64 bit
+# patterns (NaN patterns lose one exponent bit), 20000 values m * 2^k with
+# k in -40:19, then the special values.
+function half_float_inputs()
+    state = UInt32(0x5eed)
+    next() = begin
+        state += 0x6d2b79f5
+        t = state
+        t = (t ⊻ (t >> 15)) * (t | 0x00000001)
+        t ⊻= t + (t ⊻ (t >> 7)) * (t | 0x0000003d)
+        t ⊻ (t >> 14)
+    end
+    inputs = Float64[]
+    for _ in 1:40000
+        u = next()
+        if u & 0x7f800000 == 0x7f800000 && u & 0x007fffff != 0
+            u &= 0xff7fffff
+        end
+        push!(inputs, Float64(reinterpret(Float32, u)))
+    end
+    for _ in 1:40000
+        hi = next(); lo = next()
+        if hi & 0x7ff00000 == 0x7ff00000 && (hi & 0x000fffff != 0 || lo != 0)
+            hi &= 0xffefffff
+        end
+        push!(inputs, reinterpret(Float64, (UInt64(hi) << 32) | UInt64(lo)))
+    end
+    for _ in 1:20000
+        k = Int(next() % 60) - 40
+        m = next() / 4294967296 * 2
+        negative = isodd(next())
+        push!(inputs, (negative ? -1.0 : 1.0) * m * 2.0^k)
+    end
+    append!(inputs, (0.0, -0.0, Inf, -Inf, NaN, 65504.0, -65504.0, 65505.0, 65519.0, 65520.0,
+                     -65520.0, 1e9, 5.960464477539063e-8, 2.9802322387695312e-8, 2.98e-8,
+                     6.103515625e-5, 6.1e-5, 1.0, -1.0, 0.1, 1 / 3, 1.0009765625,
+                     1.00048828125, 3e-39))
+    return inputs
+end
+
 @testset "Vector2 methods match three.js r186" begin
     @test same(Vec2(4.627261769492179, -3.116280159447342)[1], 4.627261769492179)
     @test same(Base.setindex(Vec2(4.627261769492179, -3.116280159447342), -0.6230352516286075, 1), Vec2(-0.6230352516286075, -3.116280159447342))
@@ -2407,5 +2462,1092 @@ end
         expected = central_difference(f, x0)
         @test isapprox(ForwardDiff.gradient(f, x0), expected; rtol=1e-6, atol=1e-8)
         @test isapprox(Diff3D.reverse_gradient(f, x0), expected; rtol=1e-6, atol=1e-8)
+    end
+end
+
+@testset "FrustumArray matches three.js r186" begin
+    let fa = Diff3D.FrustumArray(array_camera_from([(60.2630475955084, 1.0283171667251736, 0.855975479260087, 34.641979741863906, Vec3(3.331741252914071, -4.52332611894235, -2.5687390589155257), Vec3(3.635137570090592, 0.02706603379920125, 3.429158313665539)), (74.90470099262893, 0.9197304453700781, 1.0003909155726434, 31.81525715161115, Vec3(0.9049337008036673, 1.6301383124664426, -4.293591172900051), Vec3(3.090801143553108, -1.5201525948941708, -0.30323403188958764))]))
+        @test length(fa.frustums) == 2
+        @test near(fa.frustums[1].planes[1], (0.8782238231642029, 0.30951183279356287, 0.3645892782126494, -0.5894568641245954); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[2], (-0.8369505671282167, 0.30951183279356287, 0.45134928109450456, 5.347924216108645); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[3], (-0.006173834327419415, 0.9925045469039157, -0.12205166178610875, 4.196472487861319); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[4], (0.04659994622738879, -0.38618650037191116, 0.9212428734823951, 0.46432610471722774); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[5], (-0.040266121520404805, -0.6039184822444076, -0.7960283325744852, 29.999626725692643); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[6], (0.04026612152040474, 0.6039184822444079, 0.7960283325744849, 3.786377536911159); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[1], (0.944457689354916, -0.32785910764839005, 0.022540597826458172, -0.22343578775215392); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[2], (-0.4894796760272953, -0.32785910764838994, 0.8080334475058661, 4.446767624783444); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[3], (0.4573039932226339, 0.30650990618456353, 0.8348201813524654, 2.6708932254125592); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[4], (0.023081266565398273, -0.9988452630060041, 0.04213544474908979, 1.7882812891203554); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[5], (-0.394987771142984, 0.5692597637051723, -0.7210603179164895, 28.148784530427633); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[6], (0.39498777114298417, -0.5692597637051732, 0.7210603179164887, 2.6660817056108805); rtol=1e-9, atol=1e-9)
+        @test frustum_contains_point(fa, Vec3(-9.419594365172088, -5.940202418714762, -8.72538413386792)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(5.918285762891173, -2.345125125721097, 5.68469266872853), 1.4515802157111466)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.206276936456561, 1.6947646159678698, -6.127426913008094), Vec3(6.846914365887642, 5.8100458374246955, 9.135895045474172))) == true
+        @test frustum_contains_point(fa, Vec3(-0.2851109905168414, -1.0145362839102745, 8.627343871630728)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-2.576378146186471, -0.8273021737113595, -7.826198399998248), 1.689612706657499)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.060144308023155, -7.456037648953497, -2.102286354638636), Vec3(-8.802169198170304, -2.1726527251303196, 6.785662141628563))) == false
+        @test frustum_contains_point(fa, Vec3(0.8847160823643208, 8.044082135893404, -2.0045927027240396)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(5.243383576162159, -7.672135354951024, 4.538117893971503), 1.331563356332481)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.337478098459542, -9.528727089054883, -2.1367063093930483), Vec3(-1.168023617938161, 0.2770093362778425, 5.5559268314391375))) == true
+        @test frustum_contains_point(fa, Vec3(-1.7372401058673859, 2.6605917885899544, -1.9558290112763643)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(8.118571038357913, -1.4432468451559544, -1.5689939074218273), 1.382254398893565)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.11954916641116142, -0.6794962706044316, 2.344145472161472), Vec3(7.549611767753959, 3.076184461824596, 2.358259013853967))) == true
+        @test frustum_contains_point(fa, Vec3(-0.6682505505159497, -2.69762699957937, -2.071093055419624)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-1.23182802926749, 5.455462699756026, 4.165723053738475), 0.5791701339185238)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-4.223907832056284, -8.429649542085826, -6.8503268994390965), Vec3(5.1224191673099995, -0.8689817553386092, -6.047007134184241))) == false
+        @test frustum_contains_point(fa, Vec3(-5.155964493751526, -6.58728479873389, 9.779033046215773)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-7.6486195251345634, 0.831295377574861, 8.624765104614198), 1.6858223625458777)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.13327361550182104, -8.030106169171631, 3.4257089952006936), Vec3(0.6417958345264196, 5.961525738239288, 3.5403476282954216))) == true
+        @test frustum_contains_point(fa, Vec3(0.6926555139943957, -7.889133878052235, -9.485477535054088)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(2.8777654841542244, -8.896870035678148, -5.418380666524172), 0.650674216914922)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(4.489237768575549, 1.5177666395902634, -8.979810220189393), Vec3(9.02247647754848, 8.74812314286828, -0.01971540506929159))) == true
+        @test frustum_contains_point(fa, Vec3(-3.9059287635609508, 5.059067737311125, -0.6840311456471682)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(8.00970624666661, -8.729794607497752, 9.574180962517858), 0.5434107854962349)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(0.7516640005633235, 1.1576555576175451, -5.161729189567268), Vec3(6.884706290438771, 8.723276476375759, 3.9967157412320375))) == true
+        @test frustum_contains_point(fa, Vec3(-8.311284319497645, 1.8638158403337002, 1.5750338649377227)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-4.2805270338431, 6.560382358729839, -4.552751653827727), 0.06665742676705122)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-6.314600519835949, -2.50514498911798, -0.8572250185534358), Vec3(1.2016609078273177, 4.790110471658409, 0.9522842522710562))) == true
+        @test frustum_contains_point(fa, Vec3(-6.3307836931198835, -4.442138662561774, -4.43571949377656)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-4.461744180880487, 3.661636100150645, -9.967184192501009), 0.6977708782069385)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-5.560012133792043, -1.4078213181346655, -6.053064595907927), Vec3(-1.0834772419184446, 0.4384479019790888, -4.027624097652733))) == false
+        @test frustum_contains_point(fa, Vec3(-0.02692746464163065, -3.537400458008051, -6.68593680486083)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-6.837020665407181, 4.050128445960581, -7.926916908472776), 0.7380811553448439)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-5.040570753626525, 6.8043003138154745, -0.38113353308290243), Vec3(0.6924312375485897, 9.250348075293005, 0.5538657680153847))) == false
+        @test frustum_contains_point(fa, Vec3(5.936625665053725, -0.4473746009171009, 3.263141345232725)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(5.294384700246155, -9.749417370185256, -5.860381154343486), 1.1992337936535478)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.804625703021884, -9.634549007751048, -2.278400738723576), Vec3(2.2256844956427813, -4.30473773740232, 1.5264419186860323))) == true
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-6.604074821807444, -5.948150185868144, 1.6756112407892942); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(7.52620835788548, 4.534677057527006, -9.227039036341012); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(0.49551852978765965, -5.3335536271333694, -2.3515051882714033); m)) == true
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(-0.5207124771550298, 2.104002945125103, -6.807995676063001); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-6.21811153832823, -7.521185618825257, 7.815869017504156); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(-7.362364181317389, 9.483907176181674, -3.545327205210924); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-3.425621963106096, 7.09390324074775, 5.822850042022765); m)) == true
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(4.846275211311877, -8.76408711541444, -8.075711983256042); s)) == false
+    end
+    let fa = Diff3D.FrustumArray(array_camera_from([(75.93261495465413, 0.7720305873081088, 0.5486889869440347, 32.4011171143502, Vec3(-0.286568331066519, -0.4710159869864583, 2.561065990012139), Vec3(-0.12433614581823349, 3.813176406547427, -3.557675573974848)), (47.196134477853775, 0.503770035225898, 1.0613591311499477, 21.784012261778116, Vec3(1.8676319858059287, 2.3530183057300746, -1.159236808307469), Vec3(4.3567946762777865, 1.7117048217914999, 1.6297310101799667)), (61.895303539931774, 0.550931392936036, 0.6397105512674898, 34.22951483633369, Vec3(-1.9163299887441099, 3.619925817474723, -0.4715423728339374), Vec3(-1.0022745886817575, -1.6188772465102375, 3.604332893155515))]))
+        @test length(fa.frustums) == 3
+        @test near(fa.frustums[1].planes[1], (-0.8450611384333896, 0.29590676348982997, -0.44532107476587884, 1.0377057153896472); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[2], (0.8674717103503546, 0.29590676348983, -0.3999150148004005, 1.4121754798441577); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[3], (0.0013765221973565834, 0.9986504624526472, -0.051916847263237094, 0.6037372727299208); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[4], (0.02534052579794022, -0.2931124483776012, -0.9557420940600933, 2.3169197153359584); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[5], (-0.02171418693154872, -0.5734235431862131, 0.818971265799766, 30.027363404248693); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[6], (0.02171418693154875, 0.5734235431862137, -0.8189712657997655, 1.8250647231575035); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[1], (0.8696865203363038, -0.036341328280731736, -0.4922648313703957, -2.109394064265063); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[2], (-0.5875796233378573, -0.03634132828073173, 0.8083498587226535, 2.1199632196741316); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[3], (0.365895088220819, 0.8354935480492619, 0.4099650175123909, -2.1740424446709867); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[4], (0.15954742822370058, -0.9708697418675166, 0.1787639853922058, 2.193728186756423); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[5], (-0.6562812040894279, 0.16908576809746798, -0.735326447359144, 21.759424638746296); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[6], (0.656281204089428, -0.16908576809746803, 0.7353264473591439, -1.036771508118136); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[1], (0.969309530669164, -0.2452573607204106, -0.01696646004278891, 2.737329969167154); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[2], (-0.8837255481321272, -0.2452573607204106, 0.39859501074527964, -0.6177418805407986); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[3], (0.2168928476130028, 0.1325873341780346, 0.9671494669749268, 0.39173390870612235); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[4], (-0.07658241636032638, -0.9367603822289848, -0.34148956029521593, 3.0832191137767864); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[5], (-0.13642114356542698, 0.7818820444079652, -0.6083171378653752, 30.850884602423555); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[6], (0.1364211435654272, -0.781882044407965, 0.6083171378653753, 2.738919682642604); rtol=1e-9, atol=1e-9)
+        @test frustum_contains_point(fa, Vec3(5.2629315527155995, 4.033829676918685, -4.8459795489907265)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-8.47989003174007, -6.32108801510185, 1.1616606079041958), 1.7655504769645631)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-4.354297062382102, 4.7697222931310534, 2.715052836574614), Vec3(-2.816636054776609, 8.020389154553413, 5.620859009213746))) == false
+        @test frustum_contains_point(fa, Vec3(0.6299737002700567, -2.6973995845764875, 9.184949933551252)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-1.346480450592935, 8.907432514242828, -5.4437386291101575), 0.08923662453889847)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(7.2782886400818825, -1.405673767440021, -3.679697960615158), Vec3(9.559395862743258, 7.796374978497624, -0.7336603617295623))) == false
+        @test frustum_contains_point(fa, Vec3(-6.167306900024414, -1.8529595248401165, -7.458739699795842)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-7.693442455492914, -8.210876453667879, -0.995118678547442), 0.08892532391473651)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.8176168892532587, -7.105149491690099, -7.0907286927104), Vec3(1.8816956179216504, -6.0726221557706594, -6.21683091390878))) == false
+        @test frustum_contains_point(fa, Vec3(-2.938210633583367, 6.424442483112216, -1.8032311368733644)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-0.9420927008613944, 1.1374749010428786, 9.224401898682117), 0.426935279276222)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.128909870050848, -7.944168448448181, -3.9377799490466714), Vec3(-1.6845276905223727, 8.075163713656366, 0.5908279912546277))) == true
+        @test frustum_contains_point(fa, Vec3(6.151233869604766, 7.834434090182185, -6.273105256259441)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-5.59460508171469, -6.0060404147952795, 5.56131272111088), 0.4408076535910368)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.768973859027028, -0.7551299408078194, -5.463781733997166), Vec3(-3.914540628902614, 6.5329210832715034, 1.8322326382622123))) == true
+        @test frustum_contains_point(fa, Vec3(0.9525751695036888, 7.525841235183179, -4.255785718560219)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-2.8536322386935353, -5.969278020784259, -3.9189316146075726), 1.4237229493446648)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-7.252944866195321, -7.650006823241711, -8.870683666318655), Vec3(-5.432858606800437, 3.085806407034397, -5.913781002163887))) == true
+        @test frustum_contains_point(fa, Vec3(-2.6849606540054083, 5.112490686587989, 7.531757275573909)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(0.49725309014320374, 0.8359455270692706, -5.215493352152407), 1.3710436513647437)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-4.272226649336517, 7.53773360978812, -5.156556745059788), Vec3(7.170574399642646, 8.159230062738061, 6.264365818351507))) == true
+        @test frustum_contains_point(fa, Vec3(-3.8987417984753847, -0.537228868342936, -1.165835503488779)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(8.674530042335391, 6.400399412959814, 1.964982976205647), 1.6238351557403803)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(5.189161412417889, -9.040982411243021, -7.933803522028029), Vec3(7.580285952426493, -0.9585623117163777, 1.1358705908060074))) == true
+        @test frustum_contains_point(fa, Vec3(-8.32964941393584, -4.624526123516262, -2.0267399214208126)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-5.103420959785581, 5.406771888956428, 7.506887381896377), 0.06739533646032214)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(1.2287261104211211, -9.009349220432341, -3.917890046723187), Vec3(6.137584806419909, -4.225315419025719, -2.3972432734444737))) == false
+        @test frustum_contains_point(fa, Vec3(-5.208496158011258, 9.263238925486803, 8.618765617720783)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(8.61794397700578, 0.8150783134624362, -1.360499239526689), 1.9203876201063395)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-6.523693786002696, 7.755993185564876, 3.894698563963175), Vec3(3.339269026182592, 9.534598849713802, 4.6520425053313375))) == false
+        @test frustum_contains_point(fa, Vec3(-4.130188822746277, 1.0140014393255115, -6.376272430643439)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(8.882827581837773, -8.669847720302641, -5.451706247404218), 0.07499024271965027)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.00007193535566329956, -7.705752970650792, -6.597463488578796), Vec3(7.079656915739179, -0.054391203448176384, 9.319040328264236))) == true
+        @test frustum_contains_point(fa, Vec3(1.8604354141280055, 7.470585270784795, 0.6059970008209348)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(0.3413335280492902, 6.322725513018668, 8.587288758717477), 1.7323178150691092)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-7.787766959518194, -0.27905554976314306, -5.873635769821703), Vec3(-5.276246950961649, 4.436219492927194, 4.343554959632456))) == true
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-9.317176057957113, -4.360485402867198, -6.131599019281566); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(1.2153534730896354, 2.659108592197299, 7.658644523471594); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(9.043615609407425, 7.510086847469211, 4.474657792598009); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(-1.161408545449376, -1.9671137630939484, -4.640057883225381); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(8.937013712711632, -1.9682479090988636, 4.690482318401337); m)) == true
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(9.671018966473639, 0.7097637373954058, 2.7180604496970773); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(0.9896086854860187, -2.3909298377111554, -8.043523570522666); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(7.93809937313199, 6.532446374185383, -7.920351731590927); s)) == true
+    end
+    let fa = Diff3D.FrustumArray(array_camera_from([(42.35836197156459, 1.4252243977971375, 1.0062654534354807, 18.723957324400544, Vec3(-2.013496367726475, 2.7799281175248325, 0.30098832678049803), Vec3(-0.1593560166656971, -1.713275583460927, 2.0095986942760646)), (60.1210283418186, 0.8021397122647613, 0.7993377646431327, 23.56975748669356, Vec3(3.4594186511822045, -2.54991274792701, 3.357849041931331), Vec3(2.2681318293325603, 3.977072495035827, 4.161668682936579)), (62.77307280804962, 1.1220011534169316, 1.0205281564500184, 33.41263784095645, Vec3(-3.1871911860071123, 0.47101552598178387, -3.655325169675052), Vec3(-4.068686277605593, 2.668645007070154, 4.56172457896173)), (79.36313848011196, 0.780569126131013, 1.0458671135362239, 21.549180718138814, Vec3(1.027519959025085, -1.2977999588474631, -4.855181791353971), Vec3(2.625510438811034, -4.132527997717261, -4.662355114705861))]))
+        @test length(fa.frustums) == 4
+        @test near(fa.frustums[1].planes[1], (0.76718139140005, -0.4215675399245657, -0.4834392639943852, 2.862153977813082); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[2], (-0.41925797706649653, -0.42156753992456547, 0.804054449616479, 0.08574204027785307); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[3], (0.7280052630797181, 0.14124046770560536, 0.6708647160274063, 0.8712751570164357); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[4], (-0.4679753049502005, -0.7713802354779223, -0.43124429998643715, 1.3319145294916297); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[5], (-0.3598674164414369, 0.8720794013752874, -0.33162171261949347, 15.674861804340606); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[1].planes[6], (0.3598674164414369, -0.8720794013752874, 0.3316217126194934, 2.042830066624424); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[1], (0.43226818907553877, 0.41123144524813343, 0.802516611138041, -3.1415219648578594); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[2], (-0.5823817815591348, 0.4112314452481341, -0.7012276085174763, 5.417923155257262); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[3], (0.6113796849790802, 0.6753041155972016, -0.41252785633501426, 0.992154555082862); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[4], (-0.789953301290289, 0.3030894476221818, 0.5330202327498034, 1.7158293524315966); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[5], (0.17824763976261151, -0.9766075583016574, -0.12027242405112336, 20.86671685840511); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[2].planes[6], (-0.17824763976261151, 0.9766075583016575, 0.12027242405112339, 1.9037028636452957); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[1], (0.7622581169244583, 0.14516172986472564, 0.6307857285683144, 4.666815873486929); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[2], (-0.8787102790972452, 0.14516172986472564, 0.45474863121456655, -1.2067369675833661); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[3], (-0.0302853395516466, 0.9588446451227712, 0.28231143215893345, 0.48378420151600066); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[4], (-0.0770866433728525, -0.6911587131569954, 0.7185800460913679, 2.7065003434017427); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[5], (0.10308191036943216, -0.2569904782838647, -0.9609006264052586, 30.349821857168116); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[3].planes[6], (-0.1030819103694321, 0.256990478283865, 0.960900626405259, 2.0422878273382343); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[1], (0.36702214188594534, -0.4726962359833532, -0.8011572978214847, -4.880352056191715); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[2], (0.16591369857176114, -0.4726962359833534, 0.8654657203572007, 3.418048614154625); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[3], (0.9774333004456152, -0.17525149506697318, 0.11794514257392057, -0.6591284993059592); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[4], (-0.35141790907497716, -0.9352578634869675, -0.04240497573592079, -1.0585725672676007); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[5], (-0.4902079112503171, 0.8695959885087737, -0.05915251910992096, 22.894244535425884); rtol=1e-9, atol=1e-9)
+        @test near(fa.frustums[4].planes[6], (0.4902079112503173, -0.8695959885087737, 0.05915251910992101, -2.3909309308233215); rtol=1e-9, atol=1e-9)
+        @test frustum_contains_point(fa, Vec3(5.56184709072113, -3.880570763722062, -3.3458212902769446)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(0.857668467797339, -6.364459716714919, 2.7306739520281553), 1.807978488970548)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-9.38898983411491, -4.004247365519404, -1.7446962092071772), Vec3(-1.0968645894899964, -2.2577169071882963, 4.980843192897737))) == true
+        @test frustum_contains_point(fa, Vec3(-1.402596514672041, 8.410148159600794, -2.427742388099432)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(9.294562470167875, -3.583345185033977, 7.321789925917983), 1.172282027080655)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-8.40256423689425, -0.28658151626586914, -4.655181085690856), Vec3(1.401931350119412, 4.699330190196633, -0.08468858432024717))) == true
+        @test frustum_contains_point(fa, Vec3(-7.957304902374744, -0.7722635846585035, -6.006010575219989)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-1.8126176157966256, 3.203077125363052, -6.251593371853232), 0.9705913802608848)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-7.990129850804806, -4.178747241385281, -1.217524604871869), Vec3(-2.5196241214871407, 8.692842833697796, -0.8317378256469965))) == true
+        @test frustum_contains_point(fa, Vec3(2.900173384696245, -0.9840540681034327, -7.105738162063062)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(7.790511199273169, -3.5028782673180103, -4.324176087975502), 0.7941614598967135)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(5.488819908350706, -1.5848995139822364, -9.91218303795904), Vec3(7.838381426408887, 1.0993994167074561, -0.9091480728238821))) == false
+        @test frustum_contains_point(fa, Vec3(4.804812194779515, 6.817614696919918, 9.961634017527103)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-5.975316404365003, 2.2403787495568395, 3.19014148786664), 1.8475559102371335)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(5.347530101425946, -0.8781367400661111, 0.760838738642633), Vec3(7.61816615704447, 3.2811627304181457, 2.0055033871904016))) == false
+        @test frustum_contains_point(fa, Vec3(8.533269334584475, -1.8311580922454596, -0.49264198634773493)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-6.371552897617221, -6.969537381082773, -0.40770433843135834), 0.884563893545419)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-0.6499271374195814, -9.589033075608313, 7.820019097998738), Vec3(5.232574660331011, -2.7461939118802547, 9.840604099445045))) == true
+        @test frustum_contains_point(fa, Vec3(1.5331354178488255, -6.732883672229946, 4.3284646002575755)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-0.9212503442540765, 4.941065781749785, -6.8153645703569055), 0.5206004926003516)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(3.228633627295494, -8.781770546920598, -9.502358105964959), Vec3(5.583791378885508, -5.9937962563708425, -0.2519346261397004))) == true
+        @test frustum_contains_point(fa, Vec3(-2.0170700503513217, -8.113784836605191, -5.9499899204820395)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-4.089311687275767, 9.349292637780309, -7.309185648337007), 1.9243780337274075)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(-8.40888760983944, -6.324073579162359, -1.5423898538574576), Vec3(-3.095735893584788, 4.371312474831939, 0.13838670682162046))) == true
+        @test frustum_contains_point(fa, Vec3(6.376245482824743, -6.00766365416348, -1.246447586454451)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-0.3576159058138728, 5.911237229593098, -2.899030577391386), 0.8665036614984274)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(2.7227947767823935, -0.6327867275103927, -5.245196893811226), Vec3(9.063790370710194, 1.641874206252396, 5.807905104011297))) == true
+        @test frustum_contains_point(fa, Vec3(8.932465887628496, -1.7766967928037047, 2.9690581699833274)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-9.918070957064629, 0.3200748050585389, -2.372967628762126), 1.190150507260114)) == false
+        @test frustum_intersects_box(fa, Box3(Vec3(1.2098612869158387, -5.91643107123673, -4.832181092351675), Vec3(3.15792681183666, 9.479169636033475, -4.050165573135018))) == true
+        @test frustum_contains_point(fa, Vec3(2.832868555560708, 7.885900088585913, 3.9351488649845123)) == true
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(-3.3491278858855367, -2.2352894162759185, 8.211296419613063), 0.08999931439757347)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(1.6443349374458194, -6.584621095098555, -3.3247246081009507), Vec3(5.379789373837411, -5.283200405538082, 6.767772329039872))) == true
+        @test frustum_contains_point(fa, Vec3(-9.803216084837914, 1.8588885385543108, 1.2117640813812613)) == false
+        @test frustum_intersects_sphere(fa, BoundingSphere(Vec3(1.2976409029215574, 4.87367486115545, 7.857228904031217), 1.4800808145664632)) == true
+        @test frustum_intersects_box(fa, Box3(Vec3(-6.768956878222525, 2.3680336913093925, -9.588588224723935), Vec3(8.949839766137302, 7.5125672575086355, -5.740292686969042))) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-9.456099104136229, -8.642041254788637, -7.0582434348762035); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(0.6784707540646195, 0.7565427059307694, -9.139562943018973); s)) == false
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-8.872591410763562, -5.332930749282241, -0.7656799862161279); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(-3.239008360542357, 0.9694704134017229, -2.412981316447258); s)) == true
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(-2.652439964003861, 7.9523196537047625, -2.238668631762266); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(8.892750539816916, -3.891943581402302, -2.0114838145673275); s)) == true
+        @test frustum_intersects_object(fa, (m = Mesh(BoxGeometry(), MeshBasicMaterial()); m.position = Vec3(8.516185893677175, 4.918221398256719, -6.950238239951432); m)) == false
+        @test frustum_intersects_sprite(fa, (s = Sprite(SpriteMaterial()); s.position = Vec3(0.23826629854738712, -5.936543541029096, 9.418052774854004); s)) == true
+    end
+    @test frustum_contains_point(Diff3D.FrustumArray(array_camera_from([])), Vec3(0.0, 0.0, 0.0)) == false
+    @test frustum_intersects_sphere(Diff3D.FrustumArray(array_camera_from([])), BoundingSphere(Vec3(0.0, 0.0, 0.0), 1e9)) == false
+end
+
+@testset "REVISION matches three.js r186" begin
+    @test Diff3D.REVISION == "186"
+    @test Diff3D.REVISION isa String
+end
+
+@testset "DataUtils half-float conversions match three.js r186 bit for bit" begin
+    @test bytes2hex(sha256(reinterpret(UInt8, [reinterpret(UInt32, Diff3D.from_half_float(h)) for h in 0:65535]))) == "b636c5716ff84d972782faf02d0194cb8951526bea4cc487082feb47b1860ddf"
+    @test reinterpret(UInt32, Diff3D.from_half_float(0)) == 0x00000000
+    @test reinterpret(UInt32, Diff3D.from_half_float(1)) == 0x33800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(1023)) == 0x387fc000
+    @test reinterpret(UInt32, Diff3D.from_half_float(1024)) == 0x38800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(15360)) == 0x3f800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(31743)) == 0x477fe000
+    @test reinterpret(UInt32, Diff3D.from_half_float(31744)) == 0x7f800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(31745)) == 0x7fc02000
+    @test reinterpret(UInt32, Diff3D.from_half_float(32256)) == 0x7fc00000
+    @test reinterpret(UInt32, Diff3D.from_half_float(32767)) == 0x7fffe000
+    @test reinterpret(UInt32, Diff3D.from_half_float(32768)) == 0x80000000
+    @test reinterpret(UInt32, Diff3D.from_half_float(32769)) == 0xb3800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(48128)) == 0xbf800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(64511)) == 0xc77fe000
+    @test reinterpret(UInt32, Diff3D.from_half_float(64512)) == 0xff800000
+    @test reinterpret(UInt32, Diff3D.from_half_float(65024)) == 0xffc00000
+    @test reinterpret(UInt32, Diff3D.from_half_float(65535)) == 0xffffe000
+    @test reinterpret(UInt32, Diff3D.from_half_float(4660)) == 0x3a468000
+    @test reinterpret(UInt32, Diff3D.from_half_float(43981)) == 0xbd79a000
+    let inputs = half_float_inputs()
+        @test length(inputs) == 100024
+        @test bytes2hex(sha256(reinterpret(UInt8, inputs))) == "fbc848d413d383e669f81b71f9dc551484cb7fb55aab4ecc8af0fb41d9db5558"
+        @test bytes2hex(sha256(reinterpret(UInt8, map(Diff3D.to_half_float, inputs)))) == "f6d11cd4b4545258b3fe9a36bde35262083b9d8cc0fb4bad421745088da6feb9"
+    end
+    @test Diff3D.to_half_float(0.0) == 0x0000
+    @test Diff3D.to_half_float(-0.0) == 0x8000
+    @test Diff3D.to_half_float(Inf) == 0x7bff
+    @test Diff3D.to_half_float(-Inf) == 0xfbff
+    @test Diff3D.to_half_float(NaN) == 0x7e00
+    @test Diff3D.to_half_float(65504.0) == 0x7bff
+    @test Diff3D.to_half_float(-65504.0) == 0xfbff
+    @test Diff3D.to_half_float(65505.0) == 0x7bff
+    @test Diff3D.to_half_float(65519.0) == 0x7bff
+    @test Diff3D.to_half_float(65520.0) == 0x7bff
+    @test Diff3D.to_half_float(-65520.0) == 0xfbff
+    @test Diff3D.to_half_float(1000000000.0) == 0x7bff
+    @test Diff3D.to_half_float(5.960464477539063e-8) == 0x0001
+    @test Diff3D.to_half_float(2.9802322387695312e-8) == 0x0000
+    @test Diff3D.to_half_float(2.98e-8) == 0x0000
+    @test Diff3D.to_half_float(0.00006103515625) == 0x0400
+    @test Diff3D.to_half_float(0.000061) == 0x03ff
+    @test Diff3D.to_half_float(1.0) == 0x3c00
+    @test Diff3D.to_half_float(-1.0) == 0xbc00
+    @test Diff3D.to_half_float(0.1) == 0x2e66
+    @test Diff3D.to_half_float(0.3333333333333333) == 0x3555
+    @test Diff3D.to_half_float(1.0009765625) == 0x3c01
+    @test Diff3D.to_half_float(1.00048828125) == 0x3c00
+    @test Diff3D.to_half_float(3e-39) == 0x0000
+    @test Diff3D.to_half_float(-0.0000014652280242444249) == 0x8018
+    @test Diff3D.to_half_float(1.6265298882323465e+38) == 0x7bff
+    @test Diff3D.to_half_float(24905814.0) == 0x7bff
+    @test Diff3D.to_half_float(-1.861357091322225e+38) == 0xfbff
+    @test Diff3D.to_half_float(-9.093149566652414e-10) == 0x8000
+    @test Diff3D.to_half_float(-1.80290271358982e-150) == 0x8000
+    @test Diff3D.to_half_float(1.002521037862608e+298) == 0x7bff
+    @test Diff3D.to_half_float(-4.140010517148032e-200) == 0x8000
+    @test Diff3D.to_half_float(3.944386291410592e-164) == 0x0000
+    @test Diff3D.to_half_float(0.005853950140590314) == 0x1dfe
+    @test Diff3D.to_half_float(3676.2581539154053) == 0x6b2e
+    @test Diff3D.to_half_float(Float32(0.1)) == 0x2e66
+    @test Diff3D.to_half_float(3) == 0x4200
+end
+
+@testset "ShapeUtils matches three.js r186" begin
+    @test near(Diff3D.shape_utils_area([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0)]), 16.0)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0)]), false)
+    @test near(Diff3D.shape_utils_area([Vec2(1.0, 1.0), Vec2(1.0, 3.0), Vec2(3.0, 3.0), Vec2(3.0, 1.0)]), -4.0)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0)], [[Vec2(1.0, 1.0), Vec2(1.0, 3.0), Vec2(3.0, 3.0), Vec2(3.0, 1.0)]]) == NTuple{3,Int}[(1, 5, 6), (8, 5, 1), (4, 1, 6), (8, 1, 2), (3, 4, 6), (7, 8, 2), (3, 6, 7), (7, 2, 3)]
+    @test near(Diff3D.shape_utils_area([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0), Vec2(0.0, 0.0)]), 16.0)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0), Vec2(0.0, 0.0)]), false)
+    @test near(Diff3D.shape_utils_area([Vec2(1.0, 1.0), Vec2(1.0, 2.0), Vec2(2.0, 2.0), Vec2(1.0, 1.0)]), -0.5)
+    @test near(Diff3D.shape_utils_area([Vec2(2.5, 2.5), Vec2(2.5, 3.5), Vec2(3.5, 3.5)]), -0.5)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0), Vec2(0.0, 0.0)], [[Vec2(1.0, 1.0), Vec2(1.0, 2.0), Vec2(2.0, 2.0), Vec2(1.0, 1.0)], [Vec2(2.5, 2.5), Vec2(2.5, 3.5), Vec2(3.5, 3.5)]]) == NTuple{3,Int}[(7, 1, 2), (4, 1, 5), (4, 5, 6), (8, 6, 7), (8, 7, 2), (4, 6, 8), (10, 8, 2), (4, 8, 9), (10, 2, 3), (3, 4, 9), (9, 10, 3)]
+    @test near(Diff3D.shape_utils_area([Vec2(2.5, 0.0), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(0.7725424859373681, -2.377641290737884), Vec2(0.8090169943749473, -0.5877852522924734)]), 7.347315653655915)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(2.5, 0.0), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(0.7725424859373681, -2.377641290737884), Vec2(0.8090169943749473, -0.5877852522924734)]), false)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(2.5, 0.0), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(0.7725424859373681, -2.377641290737884), Vec2(0.8090169943749473, -0.5877852522924734)], Vector{Vec2{Float64}}[]) == NTuple{3,Int}[(10, 1, 2), (2, 3, 4), (4, 5, 6), (6, 7, 8), (8, 9, 10), (10, 2, 4), (4, 6, 8), (8, 10, 4)]
+    @test near(Diff3D.shape_utils_area([Vec2(0.8090169943749473, -0.5877852522924734), Vec2(0.7725424859373681, -2.377641290737884), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(2.5, 0.0)]), -7.347315653655913)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(0.8090169943749473, -0.5877852522924734), Vec2(0.7725424859373681, -2.377641290737884), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(2.5, 0.0)]), true)
+    @test near(Diff3D.shape_utils_area([Vec2(-0.3, -0.3), Vec2(0.3, -0.3), Vec2(0.0, 0.3)]), 0.18)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(0.8090169943749473, -0.5877852522924734), Vec2(0.7725424859373681, -2.377641290737884), Vec2(-0.30901699437494756, -0.9510565162951535), Vec2(-2.0225424859373686, -1.4694631307311825), Vec2(-1.0, 1.2246467991473532e-16), Vec2(-2.022542485937368, 1.4694631307311832), Vec2(-0.30901699437494734, 0.9510565162951536), Vec2(0.7725424859373686, 2.3776412907378837), Vec2(0.8090169943749475, 0.5877852522924731), Vec2(2.5, 0.0)], [[Vec2(-0.3, -0.3), Vec2(0.3, -0.3), Vec2(0.0, 0.3)]]) == NTuple{3,Int}[(4, 11, 13), (12, 11, 4), (3, 2, 1), (1, 10, 9), (9, 8, 7), (7, 6, 5), (5, 4, 13), (12, 4, 3), (1, 9, 7), (7, 5, 13), (12, 3, 1), (1, 7, 13), (13, 12, 1)]
+    @test near(Diff3D.shape_utils_area([Vec2(1.0524227963760495, 0.0), Vec2(0.5221624032128603, 0.9044118121669402), Vec2(-0.7403543929103759, 1.2823314241275832), Vec2(-1.90014972910285, 2.3270122836465155e-16), Vec2(-1.3375686372164648, -2.3167368382695783), Vec2(0.680423544952646, -1.1785281505241085)]), 6.761398592373284)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(1.0524227963760495, 0.0), Vec2(0.5221624032128603, 0.9044118121669402), Vec2(-0.7403543929103759, 1.2823314241275832), Vec2(-1.90014972910285, 2.3270122836465155e-16), Vec2(-1.3375686372164648, -2.3167368382695783), Vec2(0.680423544952646, -1.1785281505241085)]), false)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(1.0524227963760495, 0.0), Vec2(0.5221624032128603, 0.9044118121669402), Vec2(-0.7403543929103759, 1.2823314241275832), Vec2(-1.90014972910285, 2.3270122836465155e-16), Vec2(-1.3375686372164648, -2.3167368382695783), Vec2(0.680423544952646, -1.1785281505241085)], Vector{Vec2{Float64}}[]) == NTuple{3,Int}[(5, 6, 1), (1, 2, 3), (3, 4, 5), (5, 1, 3)]
+    @test near(Diff3D.shape_utils_area([Vec2(2.285171356983483, 0.0), Vec2(1.5911459468486782, 1.3351299771499499), Vec2(0.186244633469825, 1.056245803798782), Vec2(-1.4803027107845985, 2.5639595056608635), Vec2(-2.6396909560505213, 0.9607689356640845), Vec2(-2.369494023218078, -0.86242529472305), Vec2(-0.5785478441976016, -1.0020742607596878), Vec2(0.3333747722323219, -1.8906622848803665), Vec2(2.121003974404921, -1.7797336526487155)]), 13.60505631647662)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(2.285171356983483, 0.0), Vec2(1.5911459468486782, 1.3351299771499499), Vec2(0.186244633469825, 1.056245803798782), Vec2(-1.4803027107845985, 2.5639595056608635), Vec2(-2.6396909560505213, 0.9607689356640845), Vec2(-2.369494023218078, -0.86242529472305), Vec2(-0.5785478441976016, -1.0020742607596878), Vec2(0.3333747722323219, -1.8906622848803665), Vec2(2.121003974404921, -1.7797336526487155)]), false)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(2.285171356983483, 0.0), Vec2(1.5911459468486782, 1.3351299771499499), Vec2(0.186244633469825, 1.056245803798782), Vec2(-1.4803027107845985, 2.5639595056608635), Vec2(-2.6396909560505213, 0.9607689356640845), Vec2(-2.369494023218078, -0.86242529472305), Vec2(-0.5785478441976016, -1.0020742607596878), Vec2(0.3333747722323219, -1.8906622848803665), Vec2(2.121003974404921, -1.7797336526487155)], Vector{Vec2{Float64}}[]) == NTuple{3,Int}[(8, 9, 1), (1, 2, 3), (3, 4, 5), (5, 6, 7), (7, 8, 1), (1, 3, 5), (5, 7, 1)]
+    @test near(Diff3D.shape_utils_area([Vec2(1.9883569101803005, 0.0), Vec2(2.080839032377685, 1.2013729754835365), Vec2(1.495475020958111, 2.590238717749579), Vec2(8.081211139071514e-17, 1.3197619337588549), Vec2(-0.5656456523574886, 0.9797270089636131), Vec2(-1.9944412444663162, 1.1514911893755195), Vec2(-1.635271298699081, 2.0026297616893649e-16), Vec2(-2.232535015534724, -1.2889546921942385), Vec2(-1.3042019132990401, -2.258943977162475), Vec2(-2.2193597242048824e-16, -1.20816316222772), Vec2(0.7167863009963186, -1.2415102914949816), Vec2(1.8495691454165593, -1.0678492439910778)]), 11.726779598185448)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(1.9883569101803005, 0.0), Vec2(2.080839032377685, 1.2013729754835365), Vec2(1.495475020958111, 2.590238717749579), Vec2(8.081211139071514e-17, 1.3197619337588549), Vec2(-0.5656456523574886, 0.9797270089636131), Vec2(-1.9944412444663162, 1.1514911893755195), Vec2(-1.635271298699081, 2.0026297616893649e-16), Vec2(-2.232535015534724, -1.2889546921942385), Vec2(-1.3042019132990401, -2.258943977162475), Vec2(-2.2193597242048824e-16, -1.20816316222772), Vec2(0.7167863009963186, -1.2415102914949816), Vec2(1.8495691454165593, -1.0678492439910778)]), false)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(1.9883569101803005, 0.0), Vec2(2.080839032377685, 1.2013729754835365), Vec2(1.495475020958111, 2.590238717749579), Vec2(8.081211139071514e-17, 1.3197619337588549), Vec2(-0.5656456523574886, 0.9797270089636131), Vec2(-1.9944412444663162, 1.1514911893755195), Vec2(-1.635271298699081, 2.0026297616893649e-16), Vec2(-2.232535015534724, -1.2889546921942385), Vec2(-1.3042019132990401, -2.258943977162475), Vec2(-2.2193597242048824e-16, -1.20816316222772), Vec2(0.7167863009963186, -1.2415102914949816), Vec2(1.8495691454165593, -1.0678492439910778)], Vector{Vec2{Float64}}[]) == NTuple{3,Int}[(11, 12, 1), (1, 2, 3), (5, 6, 7), (7, 8, 9), (10, 11, 1), (1, 3, 4), (4, 5, 7), (7, 9, 10), (10, 1, 4), (4, 7, 10)]
+    @test near(Diff3D.shape_utils_area([Vec2(0.0, 0.0), Vec2(1.0, 0.0), Vec2(2.0, 0.0)]), 0.0)
+    @test same(Diff3D.shape_utils_is_clockwise([Vec2(0.0, 0.0), Vec2(1.0, 0.0), Vec2(2.0, 0.0)]), false)
+    @test Diff3D.shape_utils_triangulate_shape([Vec2(0.0, 0.0), Vec2(1.0, 0.0), Vec2(2.0, 0.0)], Vector{Vec2{Float64}}[]) == NTuple{3,Int}[]
+end
+
+@testset "TextureUtils matches three.js r186" begin
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_contain!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 4.0), Vec2(0.0, -1.5)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_cover!(t, 0.5); (t.repeat, t.offset) end, (Vec2(0.25, 1.0), Vec2(0.375, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_contain!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 2.0), Vec2(0.0, -0.5)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_cover!(t, 1.0); (t.repeat, t.offset) end, (Vec2(0.5, 1.0), Vec2(0.25, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_contain!(t, 1.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.3333333333333333), Vec2(0.0, -0.16666666666666663)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_cover!(t, 1.5); (t.repeat, t.offset) end, (Vec2(0.75, 1.0), Vec2(0.125, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_contain!(t, 2.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4)); Diff3D.texture_cover!(t, 2.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(2, 4, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_contain!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_cover!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_contain!(t, 1.0); (t.repeat, t.offset) end, (Vec2(2.0, 1.0), Vec2(-0.5, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_cover!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 0.5), Vec2(0.0, 0.25)))
+    @test same(let t = Texture(zeros(4, 2, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_contain!(t, 1.5); (t.repeat, t.offset) end, (Vec2(3.0, 1.0), Vec2(-1.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_cover!(t, 1.5); (t.repeat, t.offset) end, (Vec2(1.0, 0.3333333333333333), Vec2(0.0, 0.33333333333333337)))
+    @test same(let t = Texture(zeros(4, 2, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_contain!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4)); Diff3D.texture_cover!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(4, 2, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_contain!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 2.0), Vec2(0.0, -0.5)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_cover!(t, 0.5); (t.repeat, t.offset) end, (Vec2(0.5, 1.0), Vec2(0.25, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_contain!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_cover!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_contain!(t, 1.5); (t.repeat, t.offset) end, (Vec2(1.5, 1.0), Vec2(-0.25, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_cover!(t, 1.5); (t.repeat, t.offset) end, (Vec2(1.0, 0.6666666666666666), Vec2(0.0, 0.16666666666666669)))
+    @test same(let t = Texture(zeros(3, 3, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_contain!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4)); Diff3D.texture_cover!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(3, 3, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_contain!(t, 0.5); (t.repeat, t.offset) end, (Vec2(1.0, 1.4285714285714286), Vec2(0.0, -0.2142857142857143)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_cover!(t, 0.5); (t.repeat, t.offset) end, (Vec2(0.7, 1.0), Vec2(0.15000000000000002, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_contain!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.4, 1.0), Vec2(-0.19999999999999996, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_cover!(t, 1.0); (t.repeat, t.offset) end, (Vec2(1.0, 0.7142857142857143), Vec2(0.0, 0.14285714285714285)))
+    @test same(let t = Texture(zeros(7, 5, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_contain!(t, 1.5); (t.repeat, t.offset) end, (Vec2(2.1, 1.0), Vec2(-0.55, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_cover!(t, 1.5); (t.repeat, t.offset) end, (Vec2(1.0, 0.4761904761904762), Vec2(0.0, 0.26190476190476186)))
+    @test same(let t = Texture(zeros(7, 5, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_contain!(t, 0.7142857142857143); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4)); Diff3D.texture_cover!(t, 0.7142857142857143); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(let t = Texture(zeros(7, 5, 4); offset=Vec2(0.3, 0.2), repeat=Vec2(2.0, 3.0)); Diff3D.texture_fill!(t); (t.repeat, t.offset) end, (Vec2(1.0, 1.0), Vec2(0.0, 0.0)))
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_short), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :short), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :half_float), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_short_4444), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_short_5551), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_int), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :int), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :float), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_int_5999), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :alpha, :unsigned_int_101111), 1.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_short), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :short), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :half_float), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_short_4444), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_short_5551), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_int), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :int), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :float), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_int_5999), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :alpha, :unsigned_int_101111), 153.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_short), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :short), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :half_float), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_short_4444), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_short_5551), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_int), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :int), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :float), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_int_5999), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :alpha, :unsigned_int_101111), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_short), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :short), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :half_float), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_short_4444), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_short_5551), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_int), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :int), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :float), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_int_5999), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :alpha, :unsigned_int_101111), 15.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_short), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :short), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :half_float), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_short_4444), 0.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_short_5551), 0.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_int), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :int), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :float), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_int_5999), 1.3333333333333333)
+    @test same(Diff3D.texture_byte_length(1, 1, :red, :unsigned_int_101111), 1.3333333333333333)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_short), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :short), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :half_float), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_short_4444), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_short_5551), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_int), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :int), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :float), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_int_5999), 204.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red, :unsigned_int_101111), 204.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_short), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :short), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :half_float), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_short_4444), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_short_5551), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_int), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :int), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :float), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_int_5999), 43690.666666666664)
+    @test same(Diff3D.texture_byte_length(256, 128, :red, :unsigned_int_101111), 43690.666666666664)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_short), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :short), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :half_float), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_short_4444), 7.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_short_5551), 7.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_int), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :int), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :float), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_int_5999), 20.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red, :unsigned_int_101111), 20.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :byte), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_short), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :short), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :half_float), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_short_4444), 0.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_short_5551), 0.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_int), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :int), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :float), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_int_5999), 1.3333333333333333)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_integer, :unsigned_int_101111), 1.3333333333333333)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :byte), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_short), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :short), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :half_float), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_short_4444), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_short_5551), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_int), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :int), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :float), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_int_5999), 204.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_integer, :unsigned_int_101111), 204.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_short), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :short), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :half_float), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_short_4444), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_short_5551), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_int), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :int), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :float), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_int_5999), 43690.666666666664)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_integer, :unsigned_int_101111), 43690.666666666664)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :byte), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_short), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :short), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :half_float), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_short_4444), 7.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_short_5551), 7.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_int), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :int), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :float), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_int_5999), 20.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_integer, :unsigned_int_101111), 20.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_byte), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :byte), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_short), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :short), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :half_float), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_short_4444), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_short_5551), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_int), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :int), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :float), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_int_5999), 2.6666666666666665)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg, :unsigned_int_101111), 2.6666666666666665)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_byte), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :byte), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_short), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :short), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :half_float), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_short_4444), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_short_5551), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_int), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :int), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :float), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_int_5999), 408.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg, :unsigned_int_101111), 408.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_byte), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :byte), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_short), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :short), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :half_float), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_short_4444), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_short_5551), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_int), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :int), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :float), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_int_5999), 87381.33333333333)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg, :unsigned_int_101111), 87381.33333333333)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_byte), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :byte), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_short), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :short), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :half_float), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_short_4444), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_short_5551), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_int), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :int), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :float), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_int_5999), 40.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg, :unsigned_int_101111), 40.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_byte), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :byte), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_short), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :short), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :half_float), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_short_4444), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_short_5551), 1.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_int), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :int), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :float), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_int_5999), 2.6666666666666665)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg_integer, :unsigned_int_101111), 2.6666666666666665)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_byte), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :byte), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_short), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :short), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :half_float), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_short_4444), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_short_5551), 153.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_int), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :int), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :float), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_int_5999), 408.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg_integer, :unsigned_int_101111), 408.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_byte), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :byte), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_short), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :short), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :half_float), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_short_4444), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_short_5551), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_int), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :int), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :float), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_int_5999), 87381.33333333333)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg_integer, :unsigned_int_101111), 87381.33333333333)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_byte), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :byte), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_short), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :short), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :half_float), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_short_4444), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_short_5551), 15.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_int), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :int), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :float), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_int_5999), 40.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg_integer, :unsigned_int_101111), 40.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_byte), 3.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :byte), 3.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_short), 6.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :short), 6.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :half_float), 6.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_short_4444), 1.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_short_5551), 1.5)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_int), 12.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :int), 12.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :float), 12.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_int_5999), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb, :unsigned_int_101111), 4.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_byte), 459.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :byte), 459.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_short), 918.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :short), 918.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :half_float), 918.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_short_4444), 229.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_short_5551), 229.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_int), 1836.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :int), 1836.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :float), 1836.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_int_5999), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb, :unsigned_int_101111), 612.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_byte), 98304.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :byte), 98304.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_short), 196608.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :short), 196608.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :half_float), 196608.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_short_4444), 49152.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_short_5551), 49152.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_int), 393216.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :int), 393216.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :float), 393216.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_int_5999), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb, :unsigned_int_101111), 131072.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_byte), 45.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :byte), 45.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_short), 90.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :short), 90.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :half_float), 90.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_short_4444), 22.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_short_5551), 22.5)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_int), 180.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :int), 180.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :float), 180.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_int_5999), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb, :unsigned_int_101111), 60.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_byte), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :byte), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_short), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :short), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :half_float), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_short_4444), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_short_5551), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_int), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :int), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :float), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_int_5999), 5.333333333333333)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba, :unsigned_int_101111), 5.333333333333333)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_byte), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :byte), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_short), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :short), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :half_float), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_short_4444), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_short_5551), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_int), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :int), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :float), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_int_5999), 816.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba, :unsigned_int_101111), 816.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_byte), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :byte), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_short), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :short), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :half_float), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_short_4444), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_short_5551), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_int), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :int), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :float), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_int_5999), 174762.66666666666)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba, :unsigned_int_101111), 174762.66666666666)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_byte), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :byte), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_short), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :short), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :half_float), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_short_4444), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_short_5551), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_int), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :int), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :float), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_int_5999), 80.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba, :unsigned_int_101111), 80.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_byte), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :byte), 4.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_short), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :short), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :half_float), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_short_4444), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_short_5551), 2.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_int), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :int), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :float), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_int_5999), 5.333333333333333)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_integer, :unsigned_int_101111), 5.333333333333333)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_byte), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :byte), 612.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_short), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :short), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :half_float), 1224.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_short_4444), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_short_5551), 306.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_int), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :int), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :float), 2448.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_int_5999), 816.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_integer, :unsigned_int_101111), 816.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_byte), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :byte), 131072.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_short), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :short), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :half_float), 262144.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_short_4444), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_short_5551), 65536.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_int), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :int), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :float), 524288.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_int_5999), 174762.66666666666)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_integer, :unsigned_int_101111), 174762.66666666666)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_byte), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :byte), 60.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_short), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :short), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :half_float), 120.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_short_4444), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_short_5551), 30.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_int), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :int), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :float), 240.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_int_5999), 80.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_integer, :unsigned_int_101111), 80.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_s3tc_dxt1, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_s3tc_dxt1, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_s3tc_dxt1, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_s3tc_dxt1, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_s3tc_dxt1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_s3tc_dxt1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_s3tc_dxt1, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_s3tc_dxt1, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt1, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt1, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt1, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt1, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt1, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt1, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt3, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt3, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt3, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt3, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt3, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt3, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt3, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt3, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_s3tc_dxt5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt5, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_s3tc_dxt5, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt5, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_s3tc_dxt5, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt5, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_s3tc_dxt5, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_pvrtc_2bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_pvrtc_2bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_pvrtc_2bppv1, :unsigned_byte), 38.25)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_pvrtc_2bppv1, :byte), 38.25)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_pvrtc_2bppv1, :unsigned_byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_pvrtc_2bppv1, :byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_pvrtc_2bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_pvrtc_2bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_pvrtc_2bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_pvrtc_2bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_pvrtc_2bppv1, :unsigned_byte), 38.25)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_pvrtc_2bppv1, :byte), 38.25)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_pvrtc_2bppv1, :unsigned_byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_pvrtc_2bppv1, :byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_pvrtc_2bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_pvrtc_2bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_pvrtc_4bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_pvrtc_4bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_pvrtc_4bppv1, :unsigned_byte), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_pvrtc_4bppv1, :byte), 76.5)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_pvrtc_4bppv1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_pvrtc_4bppv1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_pvrtc_4bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_pvrtc_4bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_pvrtc_4bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_pvrtc_4bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_pvrtc_4bppv1, :unsigned_byte), 76.5)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_pvrtc_4bppv1, :byte), 76.5)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_pvrtc_4bppv1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_pvrtc_4bppv1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_pvrtc_4bppv1, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_pvrtc_4bppv1, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_etc1, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_etc1, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_etc1, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_etc1, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_etc1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_etc1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_etc1, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_etc1, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_etc2, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_etc2, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_etc2, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_etc2, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_etc2, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_etc2, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_etc2, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_etc2, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_etc2_eac, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_etc2_eac, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_etc2_eac, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_etc2_eac, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_etc2_eac, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_etc2_eac, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_etc2_eac, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_etc2_eac, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :r11_eac, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :r11_eac, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :r11_eac, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :r11_eac, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :r11_eac, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :r11_eac, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :r11_eac, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :r11_eac, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_r11_eac, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_r11_eac, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_r11_eac, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_r11_eac, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_r11_eac, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_r11_eac, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_r11_eac, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_r11_eac, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg11_eac, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rg11_eac, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg11_eac, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rg11_eac, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg11_eac, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rg11_eac, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg11_eac, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rg11_eac, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_rg11_eac, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_rg11_eac, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_rg11_eac, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_rg11_eac, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_rg11_eac, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_rg11_eac, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_rg11_eac, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_rg11_eac, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_4x4, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_4x4, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_4x4, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_4x4, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_4x4, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_4x4, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_4x4, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_4x4, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_5x4, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_5x4, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_5x4, :unsigned_byte), 192.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_5x4, :byte), 192.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_5x4, :unsigned_byte), 26624.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_5x4, :byte), 26624.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_5x4, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_5x4, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_5x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_5x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_5x5, :unsigned_byte), 128.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_5x5, :byte), 128.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_5x5, :unsigned_byte), 21632.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_5x5, :byte), 21632.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_5x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_5x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_6x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_6x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_6x5, :unsigned_byte), 96.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_6x5, :byte), 96.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_6x5, :unsigned_byte), 17888.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_6x5, :byte), 17888.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_6x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_6x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_6x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_6x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_6x6, :unsigned_byte), 96.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_6x6, :byte), 96.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_6x6, :unsigned_byte), 15136.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_6x6, :byte), 15136.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_6x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_6x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x5, :unsigned_byte), 96.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x5, :byte), 96.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x5, :unsigned_byte), 13312.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x5, :byte), 13312.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x6, :unsigned_byte), 96.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x6, :byte), 96.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x6, :unsigned_byte), 11264.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x6, :byte), 11264.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x8, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_8x8, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x8, :unsigned_byte), 96.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_8x8, :byte), 96.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x8, :unsigned_byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_8x8, :byte), 8192.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x8, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_8x8, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x5, :unsigned_byte), 64.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x5, :byte), 64.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x5, :unsigned_byte), 10816.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x5, :byte), 10816.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x5, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x5, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x6, :unsigned_byte), 64.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x6, :byte), 64.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x6, :unsigned_byte), 9152.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x6, :byte), 9152.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x6, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x6, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x8, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x8, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x8, :unsigned_byte), 64.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x8, :byte), 64.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x8, :unsigned_byte), 6656.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x8, :byte), 6656.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x8, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x8, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x10, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_10x10, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x10, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_10x10, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x10, :unsigned_byte), 5408.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_10x10, :byte), 5408.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x10, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_10x10, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_12x10, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_12x10, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_12x10, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_12x10, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_12x10, :unsigned_byte), 4576.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_12x10, :byte), 4576.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_12x10, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_12x10, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_12x12, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_astc_12x12, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_12x12, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_astc_12x12, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_12x12, :unsigned_byte), 3872.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_astc_12x12, :byte), 3872.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_12x12, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_astc_12x12, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_bptc, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgba_bptc, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_bptc, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgba_bptc, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_bptc, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgba_bptc, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_bptc, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgba_bptc, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_bptc_signed, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_bptc_signed, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_bptc_signed, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_bptc_signed, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_bptc_signed, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_bptc_signed, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_bptc_signed, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_bptc_signed, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_bptc_unsigned, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :rgb_bptc_unsigned, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_bptc_unsigned, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :rgb_bptc_unsigned, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_bptc_unsigned, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :rgb_bptc_unsigned, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_bptc_unsigned, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :rgb_bptc_unsigned, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_rgtc1, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_rgtc1, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_rgtc1, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_rgtc1, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_rgtc1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_rgtc1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_rgtc1, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_rgtc1, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_red_rgtc1, :unsigned_byte), 8.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_red_rgtc1, :byte), 8.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_red_rgtc1, :unsigned_byte), 120.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_red_rgtc1, :byte), 120.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_red_rgtc1, :unsigned_byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_red_rgtc1, :byte), 16384.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_red_rgtc1, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_red_rgtc1, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_green_rgtc2, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :red_green_rgtc2, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_green_rgtc2, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :red_green_rgtc2, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_green_rgtc2, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :red_green_rgtc2, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_green_rgtc2, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :red_green_rgtc2, :byte), 32.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_red_green_rgtc2, :unsigned_byte), 16.0)
+    @test same(Diff3D.texture_byte_length(1, 1, :signed_red_green_rgtc2, :byte), 16.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_red_green_rgtc2, :unsigned_byte), 240.0)
+    @test same(Diff3D.texture_byte_length(17, 9, :signed_red_green_rgtc2, :byte), 240.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_red_green_rgtc2, :unsigned_byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(256, 128, :signed_red_green_rgtc2, :byte), 32768.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_red_green_rgtc2, :unsigned_byte), 32.0)
+    @test same(Diff3D.texture_byte_length(3, 5, :signed_red_green_rgtc2, :byte), 32.0)
+end
+
+@testset "ImageUtils.sRGBToLinear matches three.js r186" begin
+    @test Diff3D.image_srgb_to_linear(collect(UInt8, 0:255)) == UInt8[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 13, 13, 13, 14, 14, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 22, 22, 23, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 33, 33, 34, 35, 36, 36, 37, 38, 38, 39, 40, 41, 42, 42, 43, 44, 45, 46, 47, 47, 48, 49, 50, 51, 52, 53, 54, 55, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 92, 93, 94, 95, 97, 98, 99, 101, 102, 103, 105, 106, 107, 109, 110, 112, 113, 114, 116, 117, 119, 120, 122, 123, 125, 126, 128, 129, 131, 132, 134, 135, 137, 139, 140, 142, 144, 145, 147, 148, 150, 152, 153, 155, 157, 159, 160, 162, 164, 166, 167, 169, 171, 173, 175, 176, 178, 180, 182, 184, 186, 188, 190, 192, 193, 195, 197, 199, 201, 203, 205, 207, 209, 211, 213, 215, 218, 220, 222, 224, 226, 228, 230, 232, 235, 237, 239, 241, 243, 245, 248, 250, 252, 255]
+    @test Diff3D.image_srgb_to_linear(reshape(collect(UInt8, 0:255), 8, 8, 4)) == reshape(UInt8[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 13, 13, 13, 14, 14, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 22, 22, 23, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 33, 33, 34, 35, 36, 36, 37, 38, 38, 39, 40, 41, 42, 42, 43, 44, 45, 46, 47, 47, 48, 49, 50, 51, 52, 53, 54, 55, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 92, 93, 94, 95, 97, 98, 99, 101, 102, 103, 105, 106, 107, 109, 110, 112, 113, 114, 116, 117, 119, 120, 122, 123, 125, 126, 128, 129, 131, 132, 134, 135, 137, 139, 140, 142, 144, 145, 147, 148, 150, 152, 153, 155, 157, 159, 160, 162, 164, 166, 167, 169, 171, 173, 175, 176, 178, 180, 182, 184, 186, 188, 190, 192, 193, 195, 197, 199, 201, 203, 205, 207, 209, 211, 213, 215, 218, 220, 222, 224, 226, 228, 230, 232, 235, 237, 239, 241, 243, 245, 248, 250, 252, 255], 8, 8, 4)
+    @test same(Diff3D.image_srgb_to_linear(Float32[0.0, 0.040449999272823334, 1.0, -0.5, 0.3545474410057068, 0.029406020417809486, 0.7022567391395569, 1.0989024639129639, 1.1700655221939087, 0.07062868028879166, 0.5581427216529846, 0.10992628335952759, 0.44372788071632385, 0.8951918482780457, 0.7635253667831421, 0.6662059426307678, 0.28461936116218567, 0.6954416632652283, 0.7867962121963501, 1.1281565427780151, 0.343707412481308, 0.9488526582717896, 0.7896909117698669, 0.4947405159473419, 0.564586341381073, 0.5795943737030029, 0.856757402420044, 0.07910843938589096, 0.6155010461807251, 0.9228066205978394, 0.8877242803573608, 0.08964318782091141, 0.36866942048072815, 0.1288517713546753, 0.90728759765625, 0.8773795962333679, 1.0147078037261963, 0.4384789764881134, 0.024421267211437225, 0.009079251438379288, 0.17850361764431, 0.6478163599967957, 0.5865877270698547, 0.949246883392334, 0.4731691777706146, 0.7195005416870117, 0.8769022226333618, 0.47951874136924744, 0.1791297197341919, 0.6712159514427185, 0.02082735300064087, 0.10444444417953491, 1.1683074235916138, 0.7847052216529846, 1.1282151937484741, 0.5933607220649719, 0.6784045696258545, 1.0224037170410156, 0.501507043838501, 0.2020069807767868, 0.9427486062049866, 0.9356796145439148, 0.3142588436603546, 0.21349458396434784]), Float32[0.0, 0.003130804980173707, 1.0, -0.038699690252542496, 0.10321057587862015, 0.0022760077845305204, 0.4512088894844055, 1.2399379014968872, 1.4314509630203247, 0.0060535091906785965, 0.2718578577041626, 0.01163294818252325, 0.16560249030590057, 0.777931272983551, 0.5438401103019714, 0.4013621509075165, 0.0658530592918396, 0.4415244460105896, 0.5816889405250549, 1.3167259693145752, 0.09677527844905853, 0.8875688314437866, 0.5865011215209961, 0.20920529961585999, 0.27876517176628113, 0.2952466905117035, 0.7045379877090454, 0.007080904673784971, 0.3369401693344116, 0.8332996964454651, 0.7633388638496399, 0.008490030653774738, 0.1119590476155281, 0.015097911469638348, 0.8019103407859802, 0.7433900237083435, 1.0337855815887451, 0.1614503115415573, 0.0018901909934356809, 0.0007027284591458738, 0.02679777704179287, 0.3772372603416443, 0.3031158149242401, 0.8884055614471436, 0.1900419294834137, 0.47626233100891113, 0.7424768805503845, 0.19557130336761475, 0.026970550417900085, 0.40808627009391785, 0.0016120242653414607, 0.010726464912295341, 1.426525592803955, 0.5782272219657898, 1.316882610321045, 0.3108523488044739, 0.4178484082221985, 1.0517255067825317, 0.21543869376182556, 0.033733539283275604, 0.8746711611747742, 0.859872043132782, 0.0804985910654068, 0.037466175854206085])
+end
+
+@testset "FrustumArray, half floats, ShapeUtils, TextureUtils and ImageUtils: types, errors, allocations" begin
+    @test Diff3D.to_half_float(1.0f0) isa UInt16
+    @test Diff3D.from_half_float(0x3c00) === 1.0f0
+    @test Diff3D.from_half_float(UInt16(0xc000)) === -2.0f0
+    @test_throws ArgumentError Diff3D.from_half_float(-1)
+    @test_throws ArgumentError Diff3D.from_half_float(65536)
+    # Round trip of every finite half through three.js's truncating encoder.
+    @test all(h -> (h & 0x7c00 == 0x7c00) ||
+                   Diff3D.to_half_float(Diff3D.from_half_float(h)) == h, 0x0000:0xffff)
+    @test_throws ArgumentError Diff3D.texture_byte_length(4, 4, :rgba, :double)
+    @test_throws ArgumentError Diff3D.texture_byte_length(4, 4, :bgra, :unsigned_byte)
+    # three.js checks the type even for a compressed format (TextureUtils.js getByteLength).
+    @test_throws ArgumentError Diff3D.texture_byte_length(4, 4, :rgba_astc_4x4, :double)
+    @test_throws ArgumentError Diff3D.image_srgb_to_linear([1, 2, 3])
+    @test Diff3D.image_srgb_to_linear(Float32[0.5]) isa Vector{Float32}
+    @test_throws ArgumentError Diff3D.shape_utils_area([Vec2(0.0, 0.0), Vec2(NaN, 1.0), Vec2(1.0, 0.0)])
+    @test_throws ArgumentError Diff3D.shape_utils_area([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
+    # ShapeUtils.triangulateShape drops a closing point in place; Diff3D leaves the
+    # input alone. three.js r186 returns [[1, 2, 0]] for this contour.
+    closed = [Vec2(0.0, 0.0), Vec2(2.0, 0.0), Vec2(2.0, 2.0), Vec2(0.0, 0.0)]
+    @test Diff3D.shape_utils_triangulate_shape(closed) == [(2, 3, 1)]
+    @test length(closed) == 4
+    @test Diff3D.shape_utils_area(Vec2{Float32}[Vec2(0.0f0, 0.0f0), Vec2(1.0f0, 0.0f0), Vec2(0.0f0, 1.0f0)]) === 0.5
+
+    # TextureUtils.contain of a 4 × 2 image on a square: repeat (1, 2), offset (0, -0.5)
+    # in three.js r186.
+    texture = Texture(zeros(2, 4, 4))
+    Diff3D.texture_contain!(texture, 1.0)
+    @test texture.repeat === Vec2(1.0, 2.0) && texture.offset === Vec2(0.0, -0.5)
+    # The UV matrix follows the new repeat/offset on the next update, as for a
+    # texture built with those fields.
+    texture_update_matrix!(texture)
+    reference = Texture(zeros(2, 4, 4); offset=Vec2(0.0, -0.5), repeat=Vec2(1.0, 2.0))
+    texture_update_matrix!(reference)
+    @test texture.matrix === reference.matrix
+
+    camera = array_camera_from([(50.0, 1.0, 0.1, 20.0, Vec3(0.0, 0.0, 5.0), Vec3(0.0, 0.0, 0.0)),
+                                (50.0, 1.0, 0.1, 20.0, Vec3(5.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))])
+    fa = Diff3D.FrustumArray(camera)
+    @test fa isa Diff3D.FrustumArray{Float64}
+    @test Diff3D.FrustumArray(fa.frustums[1:1]).frustums == fa.frustums[1:1]
+    @test Diff3D.FrustumArray(array_camera_from([])).frustums == Frustum{Float64}[]
+    @test_throws MethodError frustum_intersects_object(fa, 1.0)
+    box = Box3(Vec3(-0.5, -0.5, -0.5), Vec3(0.5, 0.5, 0.5))
+    sphere = BoundingSphere(Vec3(0.0, 0.0, 0.0), 0.5)
+    if CHECK_ALLOCATIONS
+        @test allocs(Diff3D.to_half_float, 0.3) == 0
+        @test allocs(Diff3D.from_half_float, 0x3555) == 0
+        @test allocs(frustum_contains_point, fa, Vec3(0.0, 0.0, 0.0)) == 0
+        @test allocs(frustum_intersects_box, fa, box) == 0
+        @test allocs(frustum_intersects_sphere, fa, sphere) == 0
+        @test allocs(Diff3D.texture_byte_length, 17, 9, :rgba_astc_6x5, :unsigned_byte) == 0
+        @test allocs(Diff3D.texture_byte_length, 17, 9, :rgba, :unsigned_short_4444) == 0
+        @test allocs(Diff3D.texture_cover!, texture, 0.7) == 0
     end
 end
