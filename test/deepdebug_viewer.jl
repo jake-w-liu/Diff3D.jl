@@ -76,3 +76,43 @@ end
         end
     end
 end
+
+# The GLSL between `start` and the first `stop` after it in the mesh fragment shader.
+function _ddv_shader_branch(html::AbstractString, start::AbstractString, stop::AbstractString="return; }")
+    a = findfirst(start, html)
+    a === nothing && error("shader branch $start not found")
+    b = findnext(stop, html, last(a))
+    return html[first(a):last(b)]
+end
+
+@testset "exported MeshNormalMaterial writes unencoded, unfogged view-space normals" begin
+    html = _ddv_viewer_html()
+    branch = _ddv_shader_branch(html, "if(uMaterialMode==1){")
+    # meshnormal.glsl.js fragment: gl_FragColor = vec4(normalize(normal)*0.5+0.5, opacity) with
+    # the view-space normal of normal_fragment_begin, and no fog_fragment or
+    # colorspace_fragment include. Headless Chromium, camera on +X looking at a unit sphere:
+    # three.js r186 (69,127,241) at canvas (130,200); the export showed (249,187,222) (sRGB of
+    # the world normal) before, and matches three.js within 1/255 now, as it does for an
+    # oblique camera, flat shading, a red FogExp2 (three.js ignores it) and both sides of a
+    # rotated double-sided or back-sided plane. A zero normal (a singular skin, the
+    # skin_normals_singular fixture) keeps packing to 0.5 grey through safeNormal.
+    @test occursin("gl_FragColor=vec4(safeNormal(uViewNormalMat*n)*.5+.5,uOpacity)", branch)
+    @test !occursin("outputColor", branch)
+    @test !occursin("uFogColor", branch)
+    @test !occursin("fogFactor", branch)
+end
+
+@testset "exported MeshDepthMaterial keeps its packed alpha" begin
+    html = _ddv_viewer_html()
+    branch = _ddv_shader_branch(html, "if(uMaterialMode==2){")
+    # depth.glsl.js:57-80 writes the packing as is: RGBADepthPacking stores a depth byte in
+    # alpha (packDepthToRGBA, packing.glsl.js:21-31), RGB and RG packings alpha 1, and only
+    # BasicDepthPacking the opacity. The viewer overwrote alpha with the map-scaled opacity:
+    # a unit sphere at distance 4 read (248,105,114,255) where three.js r186 reads
+    # (248,105,113,0).
+    @test occursin("gl_FragColor=depthColor(vViewZ); return; }", branch)
+    @test !occursin("dc.a=", branch)
+    # The alpha test still sees opacity x map alpha x alpha map (alphatest_fragment).
+    @test occursin("if(depthAlpha<uAlphaTest) discard;", branch)
+    @test occursin("return vec4(vec3(1.0-d),uOpacity);", html)
+end
