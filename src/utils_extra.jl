@@ -91,13 +91,16 @@ end
 
 Select the color map named `colormap` (falling back to `"rainbow"` for an
 unknown name) and resample the table with `count` colors (three.js
-`Lut.setColorMap`). `count` must be non-negative and the map must have at
-least one stop; otherwise an `ArgumentError` is raised. A sample that falls
+`Lut.setColorMap`). `count` must be non-negative and at most 6,000,000 (the
+package's buffer safety limit) and the map must have at least one stop;
+otherwise an `ArgumentError` is raised. A sample that falls
 inside no stop interval adds no entry, and one inside two overlapping
 intervals adds two, as in three.js.
 """
 function lut_set_colormap!(lut::Lut, colormap::AbstractString, count::Integer=32)
     count >= 0 || throw(ArgumentError("Lut count must be non-negative, got $count"))
+    count <= _GEOMETRY_MAX_BUFFER_ELEMENTS ||
+        throw(ArgumentError("Lut count $count is above the $_GEOMETRY_MAX_BUFFER_ELEMENTS-color safety limit"))
     stops = lock(_LUT_COLORMAPS_LOCK) do
         copy(get(_LUT_COLORMAPS, String(colormap), _LUT_COLORMAPS["rainbow"]))
     end
@@ -143,7 +146,8 @@ function lut_add_colormap!(lut::Lut, name::AbstractString, stops)
         threshold = Float64(stop[1])
         isfinite(threshold) || throw(ArgumentError("Lut color map thresholds must be finite"))
         hex = stop[2]
-        hex isa Integer || throw(ArgumentError("Lut color map colors are 0xRRGGBB integers"))
+        (hex isa Integer && typemin(Int) <= hex <= typemax(Int)) ||
+            throw(ArgumentError("Lut color map colors are 0xRRGGBB integers"))
         push!(entries, (threshold, Int(hex)))
     end
     isempty(entries) && throw(ArgumentError("Lut color map \"$name\" has no stops"))
@@ -190,6 +194,8 @@ canvas).
 function lut_image(lut::Lut)
     n = lut.n
     n > 0 || throw(ArgumentError("lut_image needs a lookup table with at least one color"))
+    n <= _GEOMETRY_MAX_BUFFER_ELEMENTS ||
+        throw(ArgumentError("lut_image: $n rows are above the $_GEOMETRY_MAX_BUFFER_ELEMENTS-row safety limit"))
     stops = lut.map
     data = zeros(UInt8, n, 1, 4)
     @inbounds for row in 1:n
@@ -261,10 +267,17 @@ three.js's `r.random()` returns yields the same table and bit-identical noise.
 `ArgumentError`.
 
 Evaluate it with [`simplex_noise`](@ref). The field `perm` holds the doubled
-permutation table (512 entries, values 0-255).
+permutation table (512 entries, values 0-255); `SimplexNoise(perm)` builds a
+generator from such a table and raises `ArgumentError` for any other. The
+generator only reads the table, so one instance may be shared between threads.
 """
 struct SimplexNoise
     perm::Vector{Int}
+    function SimplexNoise(perm::AbstractVector{<:Integer})
+        (length(perm) == 512 && all(p -> 0 <= p <= 255, perm)) ||
+            throw(ArgumentError("SimplexNoise perm must hold 512 entries in 0:255"))
+        return new(Vector{Int}(perm))
+    end
 end
 
 function SimplexNoise(; random=rand)
@@ -290,7 +303,15 @@ end
 @noinline _throw_simplex_nonfinite() =
     throw(ArgumentError("simplex_noise needs finite coordinates (three.js returns NaN)"))
 
-@inline _simplex_perm(noise::SimplexNoise, index::Int) = @inbounds noise.perm[index + 1]
+# Checked: `perm` is a public mutable vector, so a caller can change its
+# entries or length after construction.
+@noinline _throw_simplex_perm() = throw(ArgumentError(
+    "SimplexNoise perm was changed and no longer holds 512 entries in 0:255"))
+@inline function _simplex_perm(noise::SimplexNoise, index::Int)
+    perm = noise.perm
+    checkbounds(Bool, perm, index + 1) || _throw_simplex_perm()
+    return @inbounds perm[index + 1]
+end
 
 # One corner's contribution: `t < 0 ? 0 : t^4 * dot` with three.js's `t *= t`.
 @inline _simplex_corner(t, d) = t < 0 ? zero(t) : (t2 = t * t; t2 * t2 * d)
@@ -493,8 +514,8 @@ returning numbers in `[0, 1)`, called once to pick the face and twice for the
 barycentric coordinates of every sample, in that order. `weight_attribute`
 (three.js `setWeightAttribute`) names a vertex attribute — `:position`,
 `:normal`, `:uv` or a named attribute such as `:color` — whose first component
-summed over a face's corners scales that face's area. A name the geometry
-lacks raises `ArgumentError` (three.js silently samples by area instead).
+summed over a face's corners scales that face's area. As in three.js, a name
+the geometry lacks samples by area.
 
 As in three.js, the per-face weights and the cumulative distribution are
 stored in `Float32`, so the face chosen for a given random number is the face
@@ -525,12 +546,13 @@ function _sampler_face_count(geo::BufferGeometry)
     return geo.n_vertices ÷ 3
 end
 
+# The weight attribute's data and item size, or `nothing` when the geometry
+# lacks it (three.js `geometry.getAttribute( name )` returns undefined).
 function _sampler_weight_data(geo::BufferGeometry, name::Symbol)
     name === :position && return geo.positions, 3
-    name === :normal && return geo.normals, 3
-    name === :uv && return geo.uvs, 2
-    haskey(geo.attributes, name) ||
-        throw(ArgumentError("MeshSurfaceSampler: the geometry has no attribute :$name"))
+    name === :normal && return isempty(geo.normals) ? nothing : (geo.normals, 3)
+    name === :uv && return isempty(geo.uvs) ? nothing : (geo.uvs, 2)
+    haskey(geo.attributes, name) || return nothing
     attr = geo.attributes[name]
     return attr.data, attr.item_size
 end
@@ -571,30 +593,80 @@ end
 
 Weight faces by the first component of the vertex attribute `name` (three.js
 `MeshSurfaceSampler.setWeightAttribute`); `nothing` restores sampling by area.
-Takes effect at the next [`sampler_build!`](@ref). A name the geometry lacks,
-or an attribute that does not cover every vertex, raises `ArgumentError`.
+Takes effect at the next [`sampler_build!`](@ref). As in three.js, which
+looks the attribute up here and gets `undefined`, a name the geometry lacks
+(including `:normal` or `:uv` on a geometry without normals or UVs) selects
+sampling by area and `sampler.weight_attribute` becomes `nothing`. An
+attribute that does not cover every vertex raises `ArgumentError`.
 """
 function sampler_set_weight_attribute!(sampler::MeshSurfaceSampler, name::Union{Nothing,Symbol})
     if name !== nothing
-        data, item_size = _sampler_weight_data(sampler.geometry, name)
-        _vertex_attribute_cover(data, item_size, sampler.geometry.n_vertices,
-                                "MeshSurfaceSampler", "weight attribute :$name")
+        found = _sampler_weight_data(sampler.geometry, name)
+        if found === nothing
+            name = nothing
+        else
+            data, item_size = found
+            _vertex_attribute_cover(data, item_size, sampler.geometry.n_vertices,
+                                    "MeshSurfaceSampler", "weight attribute :$name")
+        end
     end
     sampler.weight_attribute = name
     return sampler
 end
 
+# The sampler reads arrays it captured at construction; these accessors keep
+# their bounds checks because the caller may have resized those arrays since.
 @inline function _sampler_corners(sampler::MeshSurfaceSampler, face::Int)
     if sampler.indexed
         base = 3face
-        @inbounds return sampler.indices[base + 1], sampler.indices[base + 2], sampler.indices[base + 3]
+        return sampler.indices[base + 1], sampler.indices[base + 2], sampler.indices[base + 3]
     end
     return 3face + 1, 3face + 2, 3face + 3
 end
 
 @inline function _sampler_vec3(data::AbstractVector, item_size::Int, vertex::Int)
     base = (vertex - 1) * item_size
-    @inbounds return Float64(data[base + 1]), Float64(data[base + 2]), Float64(data[base + 3])
+    return Float64(data[base + 1]), Float64(data[base + 2]), Float64(data[base + 3])
+end
+
+@noinline _throw_sampler_stale(label::String) = throw(ArgumentError(
+    "MeshSurfaceSampler: the $label no longer cover the faces; construct a new sampler " *
+    "after changing the geometry"))
+
+# The number of vertices the faces reference, after checking that every array
+# the sampler captured still covers them (the caller may have changed the
+# geometry's arrays in place since the sampler was constructed).
+function _sampler_vertex_bound(sampler::MeshSurfaceSampler)
+    faces = sampler.face_count
+    if sampler.indexed
+        length(sampler.indices) >= 3faces || _throw_sampler_stale("indices")
+        bound = 0
+        for k in 1:3faces
+            index = sampler.indices[k]
+            index >= 1 || _throw_sampler_stale("indices")
+            bound = max(bound, index)
+        end
+    else
+        bound = 3faces
+    end
+    length(sampler.positions) >= 3bound || _throw_sampler_stale("positions")
+    isempty(sampler.normals) || length(sampler.normals) >= 3bound || _throw_sampler_stale("normals")
+    isempty(sampler.uvs) || length(sampler.uvs) >= 2bound || _throw_sampler_stale("uvs")
+    sampler.colors === nothing || length(sampler.colors) >= sampler.color_item_size * bound ||
+        _throw_sampler_stale("colors")
+    return bound
+end
+
+# The per-sample form of `_sampler_vertex_bound` for one face's corners.
+@inline function _sampler_check_corners(sampler::MeshSurfaceSampler, i0::Int, i1::Int, i2::Int)
+    min(i0, i1, i2) >= 1 || _throw_sampler_stale("indices")
+    bound = max(i0, i1, i2)
+    length(sampler.positions) >= 3bound || _throw_sampler_stale("positions")
+    isempty(sampler.normals) || length(sampler.normals) >= 3bound || _throw_sampler_stale("normals")
+    isempty(sampler.uvs) || length(sampler.uvs) >= 2bound || _throw_sampler_stale("uvs")
+    sampler.colors === nothing || length(sampler.colors) >= sampler.color_item_size * bound ||
+        _throw_sampler_stale("colors")
+    return nothing
 end
 
 # Triangle.getArea: |(c - b) × (a - b)| * 0.5 (Triangle.js:321-327).
@@ -637,15 +709,21 @@ end
 Compute the cumulative face-weight distribution (three.js
 `MeshSurfaceSampler.build`): each face's weight is its area times, with a
 weight attribute, the sum of that attribute's first component over its three
-corners. A face whose weight is NaN raises `ArgumentError`.
+corners. A face whose weight is NaN raises `ArgumentError`, as do arrays of
+the geometry that were shrunk in place since the sampler was constructed.
 """
 function sampler_build!(sampler::MeshSurfaceSampler)
+    bound = _sampler_vertex_bound(sampler)
     distribution = Vector{Float32}(undef, sampler.face_count)
     name = sampler.weight_attribute
-    if name === nothing
+    found = name === nothing ? nothing : _sampler_weight_data(sampler.geometry, name)
+    if found === nothing
+        # No weight attribute, or one removed from the geometry since it was set.
         _sampler_fill_weights!(distribution, sampler, nothing, 0)
     else
-        data, item_size = _sampler_weight_data(sampler.geometry, name)
+        data, item_size = found
+        _vertex_attribute_cover(data, item_size, bound, "MeshSurfaceSampler",
+                                "weight attribute :$name")
         _sampler_fill_weights!(distribution, sampler, data, item_size)
     end
     sampler.distribution = distribution
@@ -676,6 +754,15 @@ end
          0.0 + p[2] * u + q[2] * v + r[2] * w,
          0.0 + p[3] * u + q[3] * v + r[3] * w)
 
+@noinline _throw_sampler_random(r) = throw(ArgumentError(
+    "MeshSurfaceSampler random() must return a real number, got $(typeof(r))"))
+
+@inline function _sampler_random(sampler::MeshSurfaceSampler)
+    r = sampler.random()
+    r isa Real || _throw_sampler_random(r)
+    return Float64(r)
+end
+
 @noinline _throw_sampler_no_face() = throw(ArgumentError(
     "sampler_sample found no face: the total weight is zero, negative or not finite " *
     "(three.js returns NaN), or the sampler has no faces or was not built"))
@@ -694,19 +781,22 @@ normals and is normalized; without vertex normals it is the face normal.
 geometry lacks them the given defaults are returned unchanged, as three.js
 leaves its targets untouched. Sampling an unbuilt sampler, a geometry without
 faces, or a distribution with zero, negative or non-finite total weight
-raises `ArgumentError` where three.js produces NaN.
+raises `ArgumentError` where three.js produces NaN, as does a `random()` that
+returns something other than a real number.
 """
 function sampler_sample(sampler::MeshSurfaceSampler; color::Color3=Color3(1.0, 1.0, 1.0),
                         uv::Vec2=Vec2(0.0, 0.0))
     dist = sampler.distribution
     total = isempty(dist) ? NaN : Float64(@inbounds dist[end])
-    face = _sampler_binary_search(dist, Float64(sampler.random()) * total)
+    face = _sampler_binary_search(dist, _sampler_random(sampler) * total)
     face < 0 && _throw_sampler_no_face()
-    u0 = Float64(sampler.random())
-    v0 = Float64(sampler.random())
+    u0 = _sampler_random(sampler)
+    v0 = _sampler_random(sampler)
     u, v = u0 + v0 > 1 ? (1 - u0, 1 - v0) : (u0, v0)
     w = 1 - (u + v)
+    sampler.indexed && length(sampler.indices) < 3face + 3 && _throw_sampler_stale("indices")
     i0, i1, i2 = _sampler_corners(sampler, face)
+    _sampler_check_corners(sampler, i0, i1, i2)
     a = _sampler_vec3(sampler.positions, 3, i0)
     b = _sampler_vec3(sampler.positions, 3, i1)
     c = _sampler_vec3(sampler.positions, 3, i2)
@@ -745,11 +835,9 @@ function sampler_sample(sampler::MeshSurfaceSampler; color::Color3=Color3(1.0, 1
     out_uv = Vec2{Float64}(Float64(uv.x), Float64(uv.y))
     if !isempty(sampler.uvs)
         uvs = sampler.uvs
-        @inbounds begin
-            ua, va = uvs[2i0 - 1], uvs[2i0]
-            ub, vb = uvs[2i1 - 1], uvs[2i1]
-            uc, vc = uvs[2i2 - 1], uvs[2i2]
-        end
+        ua, va = uvs[2i0 - 1], uvs[2i0]
+        ub, vb = uvs[2i1 - 1], uvs[2i1]
+        uc, vc = uvs[2i2 - 1], uvs[2i2]
         out_uv = Vec2(0.0 + ua * u + ub * v + uc * w, 0.0 + va * u + vb * v + vc * w)
     end
     return (position=position, normal=normal, color=out_color, uv=out_uv)
@@ -853,26 +941,44 @@ Copy one attribute out of a packed interleaved buffer (three.js
 """
 function deinterleave_attribute(array::AbstractVector, stride::Integer, offset::Integer,
                                 item_size::Integer)
+    Base.require_one_based_indexing(array)
     stride >= 1 || throw(ArgumentError("deinterleave_attribute stride must be positive"))
     1 <= item_size <= 4 ||
         throw(ArgumentError("deinterleave_attribute supports 1 to 4 components, got $item_size"))
-    0 <= offset && offset + item_size <= stride ||
+    # Compared as `offset <= stride - item_size` so a huge offset cannot overflow.
+    0 <= offset <= stride - item_size ||
         throw(ArgumentError("deinterleave_attribute: offset $offset and item size $item_size do not fit a stride of $stride"))
     rem(length(array), stride) == 0 ||
         throw(ArgumentError("deinterleave_attribute: the array length is not a multiple of the stride"))
-    count = length(array) ÷ stride
+    count = Int(length(array) ÷ stride)
     k = Int(item_size)
+    count == 0 && return BufferAttribute(Vector{eltype(array)}(undef, 0), k)
+    # With a vertex, stride and offset are at most length(array): Int is exact.
+    s = Int(stride)
+    o = Int(offset)
     data = Vector{eltype(array)}(undef, count * k)
     @inbounds for i in 0:(count - 1), c in 1:k
-        data[i * k + c] = array[i * stride + offset + c]
+        data[i * k + c] = array[i * s + o + c]
     end
     return BufferAttribute(data, k)
 end
 
+# The fields of a packed buffer from `interleave_attributes`, checked.
+function _packed_fields(packed::NamedTuple, context::String)
+    all(name -> haskey(packed, name), (:array, :stride, :offsets, :item_sizes)) ||
+        throw(ArgumentError("$context needs the (array, stride, offsets, item_sizes) result of interleave_attributes"))
+    (packed.array isa AbstractVector && packed.stride isa Integer &&
+     packed.offsets isa AbstractVector{<:Integer} && packed.item_sizes isa AbstractVector{<:Integer} &&
+     length(packed.offsets) == length(packed.item_sizes)) ||
+        throw(ArgumentError("$context: malformed packed buffer"))
+    return packed.array, packed.stride, packed.offsets, packed.item_sizes
+end
+
 function deinterleave_attribute(packed::NamedTuple, j::Integer)
-    1 <= j <= length(packed.offsets) ||
-        throw(ArgumentError("deinterleave_attribute: the buffer has $(length(packed.offsets)) attributes, not $j"))
-    return deinterleave_attribute(packed.array, packed.stride, packed.offsets[j], packed.item_sizes[j])
+    array, stride, offsets, item_sizes = _packed_fields(packed, "deinterleave_attribute")
+    1 <= j <= length(offsets) ||
+        throw(ArgumentError("deinterleave_attribute: the buffer has $(length(offsets)) attributes, not $j"))
+    return deinterleave_attribute(array, stride, offsets[j], item_sizes[j])
 end
 
 """
@@ -890,8 +996,9 @@ names, counts or item sizes raise `ArgumentError` before anything changes.
 """
 function deinterleave_geometry!(geometry::BufferGeometry, packed::NamedTuple,
                                 names::AbstractVector{Symbol})
-    length(names) == length(packed.offsets) ||
-        throw(ArgumentError("deinterleave_geometry!: $(length(names)) names for $(length(packed.offsets)) attributes"))
+    _, _, offsets, _ = _packed_fields(packed, "deinterleave_geometry!")
+    length(names) == length(offsets) ||
+        throw(ArgumentError("deinterleave_geometry!: $(length(names)) names for $(length(offsets)) attributes"))
     allunique(names) || throw(ArgumentError("deinterleave_geometry!: attribute names must be distinct"))
     attrs = [deinterleave_attribute(packed, j) for j in eachindex(names)]
     count = isempty(attrs) ? 0 : length(first(attrs).data) ÷ first(attrs).item_size
@@ -964,8 +1071,8 @@ Points of a 2D Hilbert curve in the XZ plane (three.js
 `GeometryUtils.hilbert2D`): `4^(iterations + 1)` points for `iterations >= 0`
 (4 for a negative count), of total width `size`, centred on `center`.
 `corners` are three.js's `v0`-`v3`, the 0-based order of the corners
-(-X-Z, -X+Z, +X+Z, +X-Z). Non-finite input and output above the geometry
-safety limit raise `ArgumentError`.
+(-X-Z, -X+Z, +X+Z, +X-Z). Non-finite input, points that overflow, and
+output above the geometry safety limit raise `ArgumentError`.
 """
 function hilbert2d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::Integer=1,
                    corners=(0, 1, 2, 3))
@@ -974,11 +1081,20 @@ function hilbert2d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::
              _geometry_finite_float(center.y, "hilbert2d center"),
              _geometry_finite_float(center.z, "hilbert2d center"))
     s = _geometry_finite_float(size, "hilbert2d size")
-    levels = max(Int(iterations), 0)
+    # Clamped so every integer type converts and `iterations - 1` cannot wrap;
+    # counts this large fail the safety limit below either way.
+    it = Int(clamp(iterations, -1, 31))
+    levels = max(it, 0)
     _curve_point_limit(levels >= 30 ? typemax(Int) : 4^(levels + 1), "hilbert2d")
     out = Vec3{Float64}[]
     sizehint!(out, 4^(levels + 1))
-    return _hilbert2d!(out, c, s, Int(iterations), v...)
+    return _curve_points_finite(_hilbert2d!(out, c, s, it, v...), "hilbert2d")
+end
+
+function _curve_points_finite(points::Vector{Vec3{Float64}}, label::String)
+    all(p -> isfinite(p.x) && isfinite(p.y) && isfinite(p.z), points) ||
+        throw(ArgumentError("$label points overflow Float64; reduce the size or move the center"))
+    return points
 end
 
 function _hilbert3d!(out::Vector{Vec3{Float64}}, center::Vec3{Float64}, size::Float64,
@@ -1016,8 +1132,8 @@ Points of a 3D Hilbert curve (three.js `GeometryUtils.hilbert3D`):
 `8^(iterations + 1)` points for `iterations >= 0` (8 for a negative count) in
 a cube of edge `size` centred on `center`. `corners` are three.js's
 `v0`-`v7`, the 0-based order of the cube corners (-X+Y-Z, -X+Y+Z, -X-Y+Z,
--X-Y-Z, +X-Y-Z, +X-Y+Z, +X+Y+Z, +X+Y-Z). Non-finite input and output above
-the geometry safety limit raise `ArgumentError`.
+-X-Y-Z, +X-Y-Z, +X-Y+Z, +X+Y+Z, +X+Y-Z). Non-finite input, points that
+overflow, and output above the geometry safety limit raise `ArgumentError`.
 """
 function hilbert3d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::Integer=1,
                    corners=(0, 1, 2, 3, 4, 5, 6, 7))
@@ -1026,11 +1142,12 @@ function hilbert3d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::
              _geometry_finite_float(center.y, "hilbert3d center"),
              _geometry_finite_float(center.z, "hilbert3d center"))
     s = _geometry_finite_float(size, "hilbert3d size")
-    levels = max(Int(iterations), 0)
+    it = Int(clamp(iterations, -1, 21))  # see hilbert2d
+    levels = max(it, 0)
     _curve_point_limit(levels >= 20 ? typemax(Int) : 8^(levels + 1), "hilbert3d")
     out = Vec3{Float64}[]
     sizehint!(out, 8^(levels + 1))
-    return _hilbert3d!(out, c, s, Int(iterations), v)
+    return _curve_points_finite(_hilbert3d!(out, c, s, it, v), "hilbert3d")
 end
 
 # GeometryUtils.js:201-208, the L-system expanded four times.
@@ -1049,8 +1166,8 @@ Points of a Gosper island curve in the XY plane (three.js
 `GeometryUtils.gosper`, which returns them as a flat `[x, y, z, ...]`
 array): the L-system `A -> A+BF++BF-FA--FAFA-BF+`, `B -> -FA+BFBF++BF+FA--FA-B`
 expanded four times from `A` and traced from the origin with turns of 60°,
-each `F` stepping `size * (cos(angle), -sin(angle))`. A non-finite `size`
-raises `ArgumentError`.
+each `F` stepping `size * (cos(angle), -sin(angle))`. A non-finite `size`,
+or one so large that the points overflow, raises `ArgumentError`.
 """
 function gosper(size::Real=1)
     s = _geometry_finite_float(size, "gosper size")
@@ -1070,7 +1187,7 @@ function gosper(size::Real=1)
             push!(points, Vec3(x, y, 0.0))
         end
     end
-    return points
+    return _curve_points_finite(points, "gosper")
 end
 
 # ========================== utils/SortUtils.js ==========================
@@ -1172,9 +1289,10 @@ elements. The sort is stable, so elements with equal keys keep their order,
 and the result is the order three.js produces. `reversed=true` sorts by
 descending key. Keys are converted as JavaScript's `key >>> 0` does
 (integers modulo 2^32, other reals truncated first, NaN and infinities to 0).
-`aux` is a scratch vector of at least `length(array)` elements of the same
-element type (three.js `options.aux`); by default one is allocated. The array
-must use 1-based indexing.
+`aux` is a scratch vector of at least `length(array)` elements whose element
+type can hold the array's elements unchanged (three.js `options.aux`); by
+default one is allocated. The array and `aux` must use 1-based indexing and
+must not share memory; otherwise `ArgumentError`.
 """
 function radix_sort!(array::AbstractVector; aux=nothing, get=identity, reversed::Bool=false)
     Base.require_one_based_indexing(array)
@@ -1185,7 +1303,11 @@ function radix_sort!(array::AbstractVector; aux=nothing, get=identity, reversed:
     Base.require_one_based_indexing(buffer)
     length(buffer) >= n ||
         throw(ArgumentError("radix_sort! aux has $(length(buffer)) elements for $n"))
-    buffer === array && throw(ArgumentError("radix_sort! aux must not be the array itself"))
+    # Elements pass through `aux` and back, so it must hold them unchanged.
+    eltype(array) <: eltype(buffer) ||
+        throw(ArgumentError("radix_sort! aux element type $(eltype(buffer)) cannot hold $(eltype(array)) elements"))
+    (buffer === array || Base.mightalias(array, buffer)) &&
+        throw(ArgumentError("radix_sort! aux must not share memory with the array"))
     bins = zeros(UInt32, 256, 5)
     _radix_block!(array, buffer, get, reversed, bins, 0, 0, n)
     return array
@@ -1404,8 +1526,8 @@ carried, as three.js copies only `geometry.attributes`), drawn with
 `mesh.material[material_index + 1]`. The group copies the mesh's transform,
 name, visibility, render order and layers and a clone of each child. A mesh
 with a single material is returned unchanged, as three.js does. A group whose
-material index has no material raises `ArgumentError` (three.js would fall
-back to a default material).
+material index has no material gets a new `MeshBasicMaterial()`, as three.js
+`new Mesh( geometry, undefined )` falls back to its default material.
 """
 function create_meshes_from_multi_material_mesh(mesh::Mesh)
     materials = mesh.material
@@ -1413,10 +1535,6 @@ function create_meshes_from_multi_material_mesh(mesh::Mesh)
     geometry = mesh.geometry
     geometry isa BufferGeometry ||
         throw(ArgumentError("create_meshes_from_multi_material_mesh needs a BufferGeometry"))
-    for (_, _, material_index) in geometry.groups
-        0 <= material_index < length(materials) ||
-            throw(ArgumentError("create_meshes_from_multi_material_mesh: no material for index $material_index"))
-    end
     # SceneUtils.js:71-76: Group.copy( mesh ) (children clones first), then mergeGroups.
     object = _group_copy_object!(Group(), mesh)
     merge_groups!(geometry)
@@ -1447,7 +1565,9 @@ function create_meshes_from_multi_material_mesh(mesh::Mesh)
                               isempty(geometry.uvs) ? Float64[] :
                                   _gather_vertex_data(geometry.uvs, 2, entries),
                               collect(1:m), m, count, attributes)
-        add!(object, Mesh(part, materials[material_index + 1]))
+        material = checkbounds(Bool, materials, material_index + 1) ?
+                   materials[material_index + 1] : MeshBasicMaterial()
+        add!(object, Mesh(part, material))
     end
     return object
 end
@@ -1536,6 +1656,12 @@ function reduce_vertices(object::AbstractObject3D, f, initial)
     return value
 end
 
+# A comparator result as Array.prototype.sort reads it (a number; NaN acts
+# as 0 because `NaN < 0` is false).
+@inline _instance_order(x::Real) = x
+@noinline _instance_order(x) = throw(ArgumentError(
+    "sort_instanced_mesh! compare must return a real number, got $(typeof(x))"))
+
 """
     sort_instanced_mesh!(instanced::InstancedMesh, compare) -> instanced
 
@@ -1544,13 +1670,14 @@ instance indices `1:count` are sorted stably with the comparator
 `compare(a, b)`, which returns a negative number when instance `a` comes
 first, zero for a tie and a positive number otherwise (as for JavaScript's
 `Array.prototype.sort`, which is stable), and the instance matrices and
-colors are permuted to that order.
+colors are permuted to that order. A `compare` result that is not a real
+number raises `ArgumentError`.
 """
 function sort_instanced_mesh!(instanced::InstancedMesh, compare)
     _validate_instanced_mesh(instanced, "sort_instanced_mesh!")
     count = instanced_count(instanced)
     tokens = collect(1:count)
-    sort!(tokens; lt=(a, b) -> compare(a, b) < 0, alg=MergeSort)
+    sort!(tokens; lt=(a, b) -> _instance_order(compare(a, b)) < 0, alg=MergeSort)
     instanced.instance_matrices = instanced.instance_matrices[tokens]
     # An instanced mesh without colors (three.js instanceColor null) keeps none.
     isempty(instanced.instance_colors) ||
@@ -1753,6 +1880,13 @@ world matrices directly. World matrices are always up to date in Diff3D,
 where three.js reads the caches left by the last `updateMatrixWorld`.
 A source bone with a zero scale raises `ArgumentError` (three.js produces
 NaN).
+
+Deviation: when a source bone's world matrix is sheared (a rotated bone below
+a non-uniformly scaled one), three.js extracts a non-unit quaternion from it
+and keeps that in the target bone's `quaternion`, which then also scales the
+bone. Diff3D bones store Euler angles, so the target bone gets the normalized
+rotation, and bones below it are posed from that normalized rotation; the bone
+states otherwise agree with three.js to rounding.
 """
 function retarget!(target::Union{Skeleton,AbstractObject3D}, source::Union{Skeleton,AbstractObject3D};
                    names::AbstractDict=Dict{String,String}(), get_bone_name=nothing,
@@ -1834,7 +1968,11 @@ function retarget_clip(target::AbstractObject3D, source::Union{Skeleton,Abstract
         last_frame = min(_js_round(t1 * rate), num_frames) - start_frame
         start_time = t0
     end
-    frames = max(0, Int(last_frame))
+    # A trim start far before the clip makes three.js loop over that many
+    # frames; the buffer safety limit bounds the per-bone keyframe arrays.
+    last_frame <= _GEOMETRY_MAX_BUFFER_ELEMENTS ||
+        throw(ArgumentError("retarget_clip would sample $last_frame frames"))
+    frames = last_frame <= 0 ? 0 : Int(last_frame)
     mixer = AnimationMixer(clip; loop=:repeat, repetitions=-1, clamp_when_finished=false,
                            time_scale=1.0)
     matched = [_bone_by_name(_retarget_name_or_own(_retarget_bone_name(bone, names, get_bone_name), bone),
@@ -1940,7 +2078,7 @@ end
     KnotCurve()
     HelixCurve()
     TrefoilKnot(scale=10)
-    TorusKnot(scale=10)
+    TorusKnotCurve(scale=10)
     CinquefoilKnot(scale=10)
     TrefoilPolynomialKnot(scale=10)
     FigureEightPolynomialKnot(scale=1)
@@ -1952,14 +2090,18 @@ end
 The parametric 3D curves of three.js `examples/jsm/curves/CurveExtras.js`,
 as [`Curve`](@ref)s: `get_point(curve, t)` evaluates the three.js formula, and
 the curves sweep with [`TubeGeometry`](@ref) and serve as an
-`ExtrudeGeometry` `extrude_path`. `TorusKnot` is the (3, 4) torus-knot curve
-of CurveExtras; the mesh is [`TorusKnotGeometry`](@ref). `scale` must be
-finite.
+`ExtrudeGeometry` `extrude_path`. `TorusKnotCurve` is the (3, 4) torus-knot
+curve that CurveExtras calls `TorusKnot`; it is renamed so it is not mistaken
+for the mesh, [`TorusKnotGeometry`](@ref). `scale` must be finite.
+
+`get_point` also accepts a `ForwardDiff.Dual` or `ADVar` parameter and then
+returns the point in that number type, so the curves can be differentiated in
+`t`; the other `Curve` functions take plain real parameters.
 """
 struct GrannyKnot <: Curve{Vec3{Float64}} end
 
 for (name, default) in ((:HeartCurve, 5.0), (:VivianiCurve, 70.0), (:TrefoilKnot, 10.0),
-                        (:TorusKnot, 10.0), (:CinquefoilKnot, 10.0),
+                        (:TorusKnotCurve, 10.0), (:CinquefoilKnot, 10.0),
                         (:TrefoilPolynomialKnot, 10.0), (:FigureEightPolynomialKnot, 1.0),
                         (:DecoratedTorusKnot4a, 40.0), (:DecoratedTorusKnot4b, 40.0),
                         (:DecoratedTorusKnot5a, 40.0), (:DecoratedTorusKnot5c, 40.0))
@@ -1980,8 +2122,17 @@ struct HelixCurve <: Curve{Vec3{Float64}} end
 
 @inline _scaled_point(x, y, z, s) = Vec3(x * s, y * s, z * s)
 
+# Plain reals take the core curves' validated Float64 path (`_curve_t`); a
+# dual number keeps its type so `get_point` can be differentiated in `t`.
+@inline function _extras_curve_t(t::Real)
+    primal = _primal_value(t)
+    primal === t && return _curve_t(t)
+    isfinite(primal) || throw(ArgumentError("curve parameter must be finite"))
+    return t
+end
+
 function get_point(::GrannyKnot, t::Real)
-    t = 2 * Float64(π) * _curve_t(t)
+    t = 2 * Float64(π) * _extras_curve_t(t)
     x = -0.22 * cos(t) - 1.28 * sin(t) - 0.44 * cos(3 * t) - 0.78 * sin(3 * t)
     y = -0.1 * cos(2 * t) - 0.27 * sin(2 * t) + 0.38 * cos(4 * t) + 0.46 * sin(4 * t)
     z = 0.7 * cos(3 * t) - 0.4 * sin(3 * t)
@@ -1989,45 +2140,45 @@ function get_point(::GrannyKnot, t::Real)
 end
 
 function get_point(c::HeartCurve, t::Real)
-    t = _curve_t(t) * (2 * Float64(π))
+    t = _extras_curve_t(t) * (2 * Float64(π))
     x = 16 * sin(t)^3.0
     y = 13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t)
     return _scaled_point(x, y, 0.0, c.scale)
 end
 
 function get_point(c::VivianiCurve, t::Real)
-    t = _curve_t(t) * 4 * Float64(π)
+    t = _extras_curve_t(t) * 4 * Float64(π)
     a = c.scale / 2
     return Vec3(a * (1 + cos(t)), a * sin(t), 2 * a * sin(t / 2))
 end
 
 function get_point(::KnotCurve, t::Real)
-    t = _curve_t(t) * (2 * Float64(π))
+    t = _extras_curve_t(t) * (2 * Float64(π))
     R = 10.0
     s = 50.0
     return Vec3(s * sin(t), cos(t) * (R + s * cos(t)), sin(t) * (R + s * cos(t)))
 end
 
 function get_point(::HelixCurve, t::Real)
-    t = _curve_t(t)
+    t = _extras_curve_t(t)
     a = 30.0  # radius
     b = 150.0 # height
     t2 = 2 * Float64(π) * t * b / 30
     return Vec3(cos(t2) * a, sin(t2) * a, b * t)
 end
 
-# TrefoilKnot, TorusKnot (p = 3, q = 4) and CinquefoilKnot (p = 2, q = 5).
-@inline function _torus_knot_point(t::Float64, p::Int, q::Int, s::Float64)
+# TrefoilKnot, TorusKnotCurve (p = 3, q = 4) and CinquefoilKnot (p = 2, q = 5).
+@inline function _torus_knot_point(t::Real, p::Int, q::Int, s::Float64)
     t *= Float64(π) * 2
     return _scaled_point((2 + cos(q * t)) * cos(p * t), (2 + cos(q * t)) * sin(p * t),
                          sin(q * t), s)
 end
-get_point(c::TrefoilKnot, t::Real) = _torus_knot_point(_curve_t(t), 2, 3, c.scale)
-get_point(c::TorusKnot, t::Real) = _torus_knot_point(_curve_t(t), 3, 4, c.scale)
-get_point(c::CinquefoilKnot, t::Real) = _torus_knot_point(_curve_t(t), 2, 5, c.scale)
+get_point(c::TrefoilKnot, t::Real) = _torus_knot_point(_extras_curve_t(t), 2, 3, c.scale)
+get_point(c::TorusKnotCurve, t::Real) = _torus_knot_point(_extras_curve_t(t), 3, 4, c.scale)
+get_point(c::CinquefoilKnot, t::Real) = _torus_knot_point(_extras_curve_t(t), 2, 5, c.scale)
 
 function get_point(c::TrefoilPolynomialKnot, t::Real)
-    t = _curve_t(t) * 4 - 2
+    t = _extras_curve_t(t) * 4 - 2
     x = t^3.0 - 3 * t
     y = t^4.0 - 4 * t * t
     z = 1 / 5 * t^5.0 - 2 * t
@@ -2035,7 +2186,7 @@ function get_point(c::TrefoilPolynomialKnot, t::Real)
 end
 
 function get_point(c::FigureEightPolynomialKnot, t::Real)
-    t = _curve_t(t) * (4.0 - -4.0) + -4.0   # scaleTo( -4, 4, t )
+    t = _extras_curve_t(t) * (4.0 - -4.0) + -4.0   # scaleTo( -4, 4, t )
     x = 2 / 5 * t * (t * t - 7) * (t * t - 10)
     y = t^4.0 - 13 * t * t
     z = 1 / 10 * t * (t * t - 4) * (t * t - 9) * (t * t - 12)
@@ -2043,25 +2194,25 @@ function get_point(c::FigureEightPolynomialKnot, t::Real)
 end
 
 function get_point(c::DecoratedTorusKnot4a, t::Real)
-    t = _curve_t(t) * (2 * Float64(π))
+    t = _extras_curve_t(t) * (2 * Float64(π))
     r = 1 + 0.6 * (cos(5 * t) + 0.75 * cos(10 * t))
     return _scaled_point(cos(2 * t) * r, sin(2 * t) * r, 0.35 * sin(5 * t), c.scale)
 end
 
 function get_point(c::DecoratedTorusKnot4b, t::Real)
-    fi = _curve_t(t) * Float64(π) * 2
+    fi = _extras_curve_t(t) * Float64(π) * 2
     r = 1 + 0.45 * cos(3 * fi) + 0.4 * cos(9 * fi)
     return _scaled_point(cos(2 * fi) * r, sin(2 * fi) * r, 0.2 * sin(9 * fi), c.scale)
 end
 
 function get_point(c::DecoratedTorusKnot5a, t::Real)
-    fi = _curve_t(t) * Float64(π) * 2
+    fi = _extras_curve_t(t) * Float64(π) * 2
     r = 1 + 0.3 * cos(5 * fi) + 0.5 * cos(10 * fi)
     return _scaled_point(cos(3 * fi) * r, sin(3 * fi) * r, 0.2 * sin(20 * fi), c.scale)
 end
 
 function get_point(c::DecoratedTorusKnot5c, t::Real)
-    fi = _curve_t(t) * Float64(π) * 2
+    fi = _extras_curve_t(t) * Float64(π) * 2
     r = 1 + 0.5 * (cos(5 * fi) + 0.4 * cos(20 * fi))
     return _scaled_point(cos(4 * fi) * r, sin(4 * fi) * r, 0.35 * sin(15 * fi), c.scale)
 end

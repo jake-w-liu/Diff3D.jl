@@ -391,9 +391,11 @@ end
     w[nan_weight.indices[4]] = NaN
     set_attribute!(nan_weight, :w, w, 1)
     @test_throws ArgumentError Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(nan_weight; weight_attribute=:w))
-    # Missing weight attribute, short color data, and a vertex count that
-    # `new Float32Array( count / 3 )` rejects.
-    @test_throws ArgumentError Diff3D.MeshSurfaceSampler(geo; weight_attribute=:missing)
+    # A missing weight attribute falls back to area weighting, as
+    # `geometry.getAttribute( name )` returns undefined in three.js
+    # (MeshSurfaceSampler.js:81, 121); short color data, and a vertex count
+    # that `new Float32Array( count / 3 )` rejects.
+    @test Diff3D.MeshSurfaceSampler(geo; weight_attribute=:missing).weight_attribute === nothing
     s = Diff3D.MeshSurfaceSampler(geo)
     @test Diff3D.sampler_set_weight_attribute!(s, :position) === s
     @test Diff3D.sampler_set_weight_attribute!(s, nothing) === s && s.weight_attribute === nothing
@@ -649,8 +651,12 @@ end
     @test multi.geometry.groups == [(1, 118, 0), (119, 90, 1), (209, 80, 2)]
     single = Mesh(audit_box(), material)
     @test Diff3D.create_meshes_from_multi_material_mesh(single) === single
-    bad = Mesh(audit_knot_with_groups(), materials[1:2])
-    @test_throws ArgumentError Diff3D.create_meshes_from_multi_material_mesh(bad)
+    # SceneUtils.js:92,124: `new Mesh( geometry, materials[ 2 ] )` with only two
+    # materials passes undefined, so Mesh.js:47 uses a new MeshBasicMaterial.
+    short = Diff3D.create_meshes_from_multi_material_mesh(Mesh(audit_knot_with_groups(), materials[1:2]))
+    @test [c.material for c in short.children[1:2]] == materials[1:2]
+    @test short.children[3].material isa MeshBasicMaterial &&
+          all(m -> m !== short.children[3].material, materials)
 
     shared = audit_box()
     multi_object = Diff3D.create_multi_material_object(shared, materials)
@@ -989,7 +995,8 @@ weighted_checksum(a) = foldl((acc, (i, x)) -> acc + ((i - 1) % 7 + 1) * Float64(
         "KnotCurve" => ([50.0, 6.123233995736768e-16, 10.000000000000004], [35.010867136380945, 32.624081042180144, 31.997472681644656], [47.55282581475768, 1.6844051968768339, -5.184066144360279], [36.680487078197245, 16.295127331746137, -17.59089795066156], 385.7905595922149),
         "HelixCurve" => ([9.184850993605149e-15, 30.0, 37.5], [-22.216321104814284, -20.160235032553153, 18.51851835], [-30.0, 1.543426355307618e-13, 195.0], [17.63355756877341, -24.270509831248997, 55.499999999999844], 953.3831743585994),
         "TrefoilKnot" => ([-19.999999999999996, 2.449293598294706e-15, -10.0], [0.2547554311064453, 13.135113517764491, 7.273736561053558], [-22.72542485937369, -16.510987627325214, -5.877852522924739], [-4.856573928204488, -28.214611356015432, 5.0528235890920286], 318.8697404854033),
-        "TorusKnot" => ([-5.5109105961630896e-15, -30.0, -2.4492935982947065e-15], [-6.867577095103837, 7.279206764382797, 0.38775399471131355], [18.680339887498945, -13.57206136586289, 9.510565162951533], [8.106568931595856, 6.13674852665481, 1.8221121987993727], 459.29955264679313),
+        # three.js CurveExtras `TorusKnot` (Diff3D's name avoids the clash with TorusKnotGeometry).
+        "TorusKnotCurve" => ([-5.5109105961630896e-15, -30.0, -2.4492935982947065e-15], [-6.867577095103837, 7.279206764382797, 0.38775399471131355], [18.680339887498945, -13.57206136586289, 9.510565162951533], [8.106568931595856, 6.13674852665481, 1.8221121987993727], 459.29955264679313),
         "CinquefoilKnot" => ([-20.000000000000004, 2.449293598294707e-15, 10.0], [0.24422546211259558, 12.592191478881778, -6.720078344184385], [-8.090169943749478, -5.877852522924726, -1.9606728399089415e-14], [-0.163976108537473, -26.962247231004536, -7.177755233538978], 408.0238858759856),
         "TrefoilPolynomialKnot" => ([20.0, -30.0, 18.0], [11.016801317762162, -39.278773332587264, 14.62087402604459], [231.68000000000006, 638.9760000000001, 607.0886400000003], [18.397533987923396, -19.72450866782736, 14.676207654733949], 248.86397654165444),
         "FigureEightPolynomialKnot" => ([-14.400000000000002, -36.0, 0.0], [2.313799442859232, -35.62335770010303, 0.331951470866383], [2691.5880960000018, 1145.2416000000003, 21893.60431104002], [-13.160392108654554, -37.087467328212696, -1.7378690336580092], 608.5021884781444),
@@ -1162,4 +1169,189 @@ end
         @test (c.r, c.g, c.b) == rgb
     end
     @test_throws ArgumentError Diff3D.color_from_kelvin(NaN)
+end
+
+# ---------------------------------------------------------------------------
+# Review additions. The oracle numbers come from three.js r186 under Node v26
+# on the inputs shown; Float32 inputs are written out already rounded.
+# ---------------------------------------------------------------------------
+
+const REVIEW_SAMPLER_P = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.5, 0.0, 1.0, 1.0, 1.0, -1.0, 0.5, 2.0, 2.0, 2.0, -1.0]
+const REVIEW_SAMPLER_N = [0.0, 0.0, 1.0, 0.20000000298023224, 0.0, 1.0, 0.0, 0.30000001192092896, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5]
+const REVIEW_SAMPLER_UV = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.25, 0.75, 0.5]
+# 0-based, as three.js setIndex takes it; face 4 (0, 0, 1) has zero area.
+const REVIEW_SAMPLER_IDX = [0, 1, 2, 1, 3, 2, 2, 3, 4, 0, 0, 1, 3, 5, 4]
+# sampler.distribution, the first sample's (position, normal, uv) and the
+# left-to-right sums of 40 samples, driven by MathUtils.seededRandom's mulberry32.
+const REVIEW_SAMPLER = Dict(
+    "indexed" => (seed=31, weight=nothing,
+        dist=Float32[1.5, 2.7747550010681152, 4.45180606842041, 4.45180606842041, 6.128856658935547],
+        first=[-0.33526694355532527, 0.7892237360356376, 1.4215525279287249, 0.3566888745743232, 0.9045082588310327, 0.23374742022395992, 0.5431427921866998, 0.5607951321289875],
+        sums=[21.296766066923738, 38.967471014824696, 23.057483980199322, 19.810517094596715, 15.842480222003573, 21.754848302209417, 23.112647925911006, 26.36240832635667]),
+    "unindexed" => (seed=32, weight=nothing,
+        dist=Float32[1.5, 2.7747550010681152, 4.45180606842041, 4.45180606842041, 6.128856658935547],
+        first=[1.1568799240048975, 0.818666712846607, 0.7453066234011203, 0.9512064062444417, 0.017745400651739896, 0.3080445965688135, 0.9510932737030089, 0.7942133496981114],
+        sums=[20.470267954515293, 36.92655997059774, 23.607913193060085, 18.707132488155693, 16.801349185633676, 20.514026649875394, 23.08050890895538, 24.28881626634393]),
+    # setWeightAttribute( 'no_such_attribute' ): getAttribute returns undefined
+    # and build() weights by area alone (MeshSurfaceSampler.js:81, 121).
+    "missing" => (seed=33, weight=:no_such_attribute,
+        dist=Float32[1.5, 2.7747550010681152, 4.45180606842041, 4.45180606842041, 6.128856658935547],
+        first=[0.02033808804117143, 0.9504627368878573, 1.0990745262242854, 0.5978630380362102, 0.6888418176789648, 0.40994723802808175, 0.5597063071327284, 0.7303158904542215],
+        sums=[15.241364327725023, 39.50070537638385, 23.578258842462674, 15.70130432424028, 20.820475085056696, 20.434946050076544, 20.899175075814128, 23.26401615474606]),
+    "uvweight" => (seed=34, weight=:uv,
+        dist=Float32[1.5, 4.0495100021362305, 6.565086364746094, 6.565086364746094, 10.338451385498047],
+        first=[0.05483136652037501, 1.3813748062821105, 0.23725038743577898, 0.13039984289004963, 0.34717575836135556, 0.928689869536902, 0.146040876978077, 0.954395244771149],
+        sums=[24.86120195570402, 42.45942884217948, 18.64339656359516, 20.0561790525845, 14.481236542406558, 22.657398112292828, 23.020231547940057, 27.839468071528245]))
+
+@testset "MeshSurfaceSampler falls back to area weighting and replays three.js sequences" begin
+    for (label, c) in REVIEW_SAMPLER
+        indexed = label != "unindexed"
+        expand(a, k) = indexed ? copy(a) : reduce(vcat, [a[k * i + 1:k * i + k] for i in REVIEW_SAMPLER_IDX])
+        n = indexed ? 6 : length(REVIEW_SAMPLER_IDX)
+        geo = BufferGeometry(expand(REVIEW_SAMPLER_P, 3), expand(REVIEW_SAMPLER_N, 3), expand(REVIEW_SAMPLER_UV, 2),
+                             indexed ? REVIEW_SAMPLER_IDX .+ 1 : Int[], n, indexed ? 5 : 0)
+        sampler = Diff3D.MeshSurfaceSampler(geo; random=mulberry32(UInt32(c.seed)))
+        @test Diff3D.sampler_set_weight_attribute!(sampler, c.weight) === sampler
+        @test sampler.weight_attribute === (c.weight === :no_such_attribute ? nothing : c.weight)
+        Diff3D.sampler_build!(sampler)
+        @test sampler.distribution == c.dist
+        sums = zeros(8)
+        first = Float64[]
+        for k in 1:40
+            r = Diff3D.sampler_sample(sampler)
+            v = [r.position.x, r.position.y, r.position.z, r.normal.x, r.normal.y, r.normal.z, r.uv.x, r.uv.y]
+            k == 1 && (first = v)
+            sums .+= v
+        end
+        @test first == c.first
+        @test sums == c.sums
+    end
+    # Arrays changed in place after build() must not be read out of bounds.
+    tri = BufferGeometry([0.0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[], [0.0, 0, 1, 0, 0, 1], [1, 2, 3], 3, 1)
+    stale = Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(tri))
+    resize!(tri.uvs, 1)
+    @test_throws ArgumentError Diff3D.sampler_sample(stale)
+    @test_throws ArgumentError Diff3D.sampler_sample(Diff3D.sampler_build!(Diff3D.MeshSurfaceSampler(
+        BufferGeometry([0.0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[], Float64[], [1, 2, 3], 3, 1); random=() -> "x")))
+end
+
+# radixSort( array, { get } ) on 35 Float64 keys (the radix passes and the
+# insertion sort both run): non-integer, negative and non-finite keys go
+# through `key >>> 0` as in SortUtils.js.
+const REVIEW_RADIX_KEYS = [NaN, Inf, 7.0, -0.5, -1.0, -0.5, Inf, -2147483648.0, 256.0, 7.0, Inf, Inf, NaN, -3.0, -2147483648.0, 4294967295.0, 256.0, 4294967295.0, Inf, Inf, 7.0, -3.0, 255.9, 0.0, 7.0, -1.0, -2147483648.0, -256.0, 7.0, -1.0, 255.9, 4294967295.0, 8589934597.0, -256.0, 7.0]
+const REVIEW_RADIX_ORDER = [1, 2, 4, 6, 7, 11, 12, 13, 19, 20, 24, 33, 3, 10, 21, 25, 29, 35, 23, 31, 9, 17, 8, 15, 27, 28, 34, 14, 22, 5, 16, 18, 26, 30, 32]
+const REVIEW_RADIX_ORDER_REV = [5, 16, 18, 26, 30, 32, 14, 22, 28, 34, 8, 15, 27, 9, 17, 23, 31, 3, 10, 21, 25, 29, 35, 33, 1, 2, 4, 6, 7, 11, 12, 13, 19, 20, 24]
+
+@testset "radix_sort! on wild keys and checked aux buffers" begin
+    tagged = [(k, i) for (i, k) in enumerate(REVIEW_RADIX_KEYS)]
+    @test last.(Diff3D.radix_sort!(copy(tagged); get=first)) == REVIEW_RADIX_ORDER
+    @test last.(Diff3D.radix_sort!(copy(tagged); get=first, reversed=true)) == REVIEW_RADIX_ORDER_REV
+    keys = collect(UInt32, 100:-1:1)
+    @test_throws ArgumentError Diff3D.radix_sort!(keys; aux=keys)
+    @test_throws ArgumentError Diff3D.radix_sort!(keys; aux=view(keys, 1:100))
+    @test_throws ArgumentError Diff3D.radix_sort!(collect(1:40); aux=Vector{Int32}(undef, 40))
+end
+
+# compressNormals on the poles, the octahedral seams and signed zeros
+# (Float32 input, as three.js stores normals).
+const REVIEW_NORMALS = [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0, -0.0, 0.0, 0.0, -1.0, 0.0, -0.0, -0.0, -1.0, -0.5, -0.5, -0.0, 0.6000000238418579, 0.0, -0.800000011920929, -0.0, 0.6000000238418579, -0.800000011920929, -0.7071067690849304, -9.999999717180685e-10, -0.7071067690849304, 1.0000000116860974e-7, 1.0000000116860974e-7, -1.0]
+const REVIEW_NORMALS_ENCODED = Dict(
+    :oct1byte => [0, 0, -128, -128, -127, 0, -127, 0, 0, -127, -128, -128, -63, -63, 127, 73, 73, 127, -127, -63, -128, -128],
+    :oct2byte => [0, 0, -32768, -32768, -32767, 0, -32767, 0, 0, -32767, -32768, -32768, -16383, -16383, 32767, 18725, 18725, 32767, -32767, -16383, -32768, -32768],
+    :angles => [32767, 65535, 32767, 0, 65535, 32767, 0, 32767, 16383, 32767, 0, 0, 8191, 32767, 32767, 6553, 49151, 6553, 0, 9597, 40959, 0])
+
+@testset "Normal compression at poles and seams, deinterleave bounds" begin
+    nv = length(REVIEW_NORMALS) ÷ 3
+    geo = BufferGeometry(zeros(3nv), copy(REVIEW_NORMALS), Float64[], Int[], nv, 0)
+    for (method, expected) in REVIEW_NORMALS_ENCODED
+        @test Int.(Diff3D.compress_normals(geo, method).data) == expected
+    end
+    # The offset check must not overflow `offset + item_size`.
+    @test_throws ArgumentError Diff3D.deinterleave_attribute(Float64[1, 2, 3, 4], 4, typemax(Int), 1)
+    @test_throws ArgumentError Diff3D.deinterleave_attribute(Float64[1, 2, 3, 4], typemax(Int), 0, 1)
+end
+
+# A user colour map with unsorted stops through setColorMap( name, 9 ) and
+# getColor, and Lut( 'blackbody', 0 ) (Lut.js:66-109, 159-176).
+const REVIEW_LUT_UNSORTED = [0.005181516700061659, 0.014443843592229466, 0.02955683443236377, 0.05278555866791161, 0.26430127606598197, 0.15835667600373482, 0.04282601929660754, 0.4031123560535325, 0.12847805788982258, 0.03286647992530345, 0.5419234360410832, 0.09859943977591036, 0.04761904761904761, 0.04761904761904761, 1.0, 0.02290694055399938, 0.6807345160286337, 0.06872082166199814, 0.20634920634920634, 0.20634920634920634, 1.0, 0.012947401182695294, 0.8195455960161843, 0.038842203548085874, 0.36507936507936517, 0.36507936507936517, 1.0, 0.0029878618113912195, 0.9583566760037349, 0.008963585434173665, 0.5238095238095238, 0.5238095238095238, 1.0, 0.6825396825396824, 0.6825396825396824, 1.0, 0.8412698412698412, 0.8412698412698412, 1.0, 1.0, 1.0, 1.0]
+const REVIEW_LUT_UNSORTED_GET = [0.005181516700061659, 0.014443843592229466, 0.02955683443236377, 0.03286647992530345, 0.5419234360410832, 0.09859943977591036, 0.02290694055399938, 0.6807345160286337, 0.06872082166199814, 0.20634920634920634, 0.20634920634920634, 1.0, 0.0029878618113912195, 0.9583566760037349, 0.008963585434173665]
+
+@testset "Lut with unsorted user stops, zero count and oversized inputs" begin
+    lut = Diff3D.Lut("rainbow", 9)
+    Diff3D.lut_add_colormap!(lut, "review_unsorted", [(0.0, 0x102030), (0.7, 0x00ff00), (0.3, 0x0000ff), (1.0, 0xffffff)])
+    Diff3D.lut_set_colormap!(lut, "review_unsorted", 9)
+    @test reduce(vcat, [[c.r, c.g, c.b] for c in lut.lut]) == REVIEW_LUT_UNSORTED
+    @test reduce(vcat, [(c = Diff3D.lut_get_color(lut, v); [c.r, c.g, c.b]) for v in (0, 0.31, 0.5, 0.69, 1)]) ==
+          REVIEW_LUT_UNSORTED_GET
+    @test reduce(vcat, [[c.r, c.g, c.b] for c in Diff3D.Lut("blackbody", 0).lut]) == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    @test_throws ArgumentError Diff3D.lut_add_colormap!(lut, "review_wide", [(0.0, typemax(UInt64))])
+    @test_throws ArgumentError Diff3D.lut_set_colormap!(lut, "rainbow", 10^9)
+end
+
+# DecoratedTorusKnot4b( 15 ).computeFrenetFrames( 10, true ).normals[ 0, 3, 7, 10 ]
+# and every 7th position of TubeGeometry( new TorusKnot( 4 ), 16, 0.5, 4, true ).
+const REVIEW_KNOT_NORMALS = [-0.9999943953329904, -0.003010666427109223, -0.0014646468078554885, 0.9683509053949342, -0.24768346197551389, 0.030812768207922336, 0.9683502345048189, 0.24768210754031683, -0.030844723030840376, -0.9999943948212962, 0.003024661181202759, 0.0014358797755487929]
+const REVIEW_TUBE_POSITIONS = [12.5, -0.0006266988348215818, 0.0002785329706966877, 5.390564918518066, 7.904394626617432, 0.30000069737434387, -3.181957960128784, -5.444456577301025, -4.237893581390381, -0.20306932926177979, -11.99997329711914, 4.014088153839111, 7.693813323974609, 3.1819725036621094, 0.000008609376891399734, -5.5792646408081055, 7.025248050689697, -4.014113426208496, -11.5, -6.765478701709071e-7, 4.237906455993652, -5.579264163970947, -2.545577049255371, -0.30000069737434387, 7.693816184997559, 5.5253777503967285, 0.000021657733668689616, -0.20306932926177979, 5.579266548156738, 3.5764458179473877, -3.181959867477417, -2.474853038787842, 0.00002183018841606099, 5.390564441680908, -7.904393196105957, 0.456905722618103, 12.5]
+
+@testset "CurveExtras through Frenet frames, TubeGeometry and ForwardDiff" begin
+    frames = compute_frenet_frames(Diff3D.DecoratedTorusKnot4b(15), 10, true)
+    @test isapprox(reduce(vcat, [[n.x, n.y, n.z] for n in frames.normals[[1, 4, 8, 11]]]), REVIEW_KNOT_NORMALS;
+                   atol=1e-12)
+    tube = TubeGeometry(Diff3D.TorusKnotCurve(4); tubular_segments=16, radius=0.5, radial_segments=4, closed=true)
+    # three.js stores the positions as Float32.
+    @test isapprox(Float32.(tube.positions[1:7:end]), REVIEW_TUBE_POSITIONS; atol=4e-6)
+    for curve in (Diff3D.TorusKnotCurve(), Diff3D.GrannyKnot(), Diff3D.HeartCurve(), Diff3D.DecoratedTorusKnot5c())
+        f(t) = Diff3D.get_point(curve, t).y
+        derivative = ForwardDiff.derivative(f, 0.3)
+        h = 1e-6
+        @test isapprox(derivative, (f(0.3 + h) - f(0.3 - h)) / 2h; rtol=1e-6, atol=1e-6)
+        @test ForwardDiff.value(Diff3D.get_point(curve, ForwardDiff.Dual(0.3, 1.0)).y) === f(0.3)
+    end
+    @test_throws ArgumentError Diff3D.get_point(Diff3D.TorusKnotCurve(), ForwardDiff.Dual(Inf, 1.0))
+end
+
+@testset "frame_corners! with zoom, film offset, estimated frustum and a parent" begin
+    # CameraUtils.frameCorners, then camera.projectionMatrix and matrixWorldInverse.
+    cases = (
+        (fov=35, aspect=0.6, near=1.5, far=40.0, pos=Vec3(-3.0, 0.2, 2.0), zoom=1.7, film=3.0,
+         corners=(Vec3(-1.0, -1.0, -3.0), Vec3(1.0, -1.0, -3.5), Vec3(-1.0, 1.5, -3.0)), estimate=true, parent=nothing,
+         proj=[4.235294117647059, 0.0, 0.0, 0.0, 0.0, 3.4925130005231946, 0.0, 0.0, 4.058823529411765, 0.040000000000000105, -1.077922077922078, -1.0, 0.0, 0.0, -3.116883116883117, 0.0],
+         view=[0.9701425001453319, 0.0, 0.24253562503633302, 0.0, 0.0, 1.0, 0.0, 0.0, -0.24253562503633302, 0.0, 0.9701425001453319, 0.0, 3.395498750508662, -0.2, -1.2126781251816647, 1.0]),
+        # Parent at (0.5, -1, 2) rotated by Euler( 0.3, -0.5, 0.2 ).
+        (fov=70, aspect=2.0, near=0.05, far=1000.0, pos=Vec3(4.0, -2.0, 9.0), zoom=1.0, film=0.0,
+         corners=(Vec3(-3.0, -2.0, 0.0), Vec3(3.0, -2.0, 0.0), Vec3(-3.0, 2.0, 0.0)), estimate=false,
+         parent=(Vec3(0.5, -1.0, 2.0), Quaternion(0.11964726626912241, -0.25785889528426964, 0.05885678397816543, 0.9569374069273543)),
+         proj=[3.0, 0.0, 0.0, 0.0, 0.0, 4.5, 0.0, 0.0, -1.3333333333333335, 1.0, -1.00010000500025, -1.0, 0.0, 0.0, -0.1000050002500125, 0.0],
+         view=[0.8600893382050472, -0.1743487402881757, -0.47942553860420295, 0.0, 0.05094029267242067, 0.9644408213081466, -0.25934338005223073, 0.0, 0.5075937518217221, 0.19863639886585222, 0.8383866435942036, 0.0, -5.394291880073547, 2.6543423937205297, -10.696403897938534, 1.0]),
+    )
+    for c in cases
+        camera = PerspectiveCamera(fov=deg2rad(c.fov), aspect=c.aspect, near=c.near, far=c.far,
+                                   zoom=c.zoom, film_offset=c.film)
+        camera.position = c.pos
+        if c.parent !== nothing
+            parent = Group()
+            parent.position = c.parent[1]
+            parent.rotation = euler_from_quaternion(c.parent[2], :XYZ)
+            add!(parent, camera)
+        end
+        Diff3D.frame_corners!(camera, c.corners...; estimate_view_frustum=c.estimate)
+        @test isapprox(collect(projection_matrix(camera).e), c.proj; rtol=1e-13, atol=1e-13)
+        @test isapprox(collect(view_matrix(camera).e), c.view; atol=1e-13)
+    end
+end
+
+@testset "Generators reject state and sizes that would escape as other errors" begin
+    noise = Diff3D.SimplexNoise(random=mulberry32(UInt32(9)))
+    noise.perm[1] = 10^6
+    @test_throws ArgumentError Diff3D.simplex_noise(noise, 0.1, 0.2)
+    @test_throws ArgumentError Diff3D.SimplexNoise(zeros(Int, 3))
+    @test_throws ArgumentError Diff3D.hilbert2d(Vec3(0.0, 0.0, 0.0), 10, typemax(Int))
+    @test_throws ArgumentError Diff3D.hilbert3d(Vec3(0.0, 0.0, 0.0), 10, big(10)^30)
+    @test_throws ArgumentError Diff3D.hilbert2d(Vec3(1.7e308, 0.0, 0.0), 1e308, 0)
+    @test_throws ArgumentError Diff3D.gosper(1e307)
+    instanced = InstancedMesh(BoxGeometry(), MeshBasicMaterial(), 3)
+    @test_throws ArgumentError Diff3D.sort_instanced_mesh!(instanced, (a, b) -> "x")
+    source = skel_source()
+    @test_throws ArgumentError Diff3D.retarget_clip(skel_target(), source, skel_source_clip(source);
+                                                    names=SKEL_NAMES, hip="sHip", trim=(-1e300, 1e300))
 end
