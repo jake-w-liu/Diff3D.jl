@@ -286,11 +286,12 @@ end
 # Linear time for flat and for solid inputs: the base triangle is the
 # extreme pair (a, the point farthest from the first point; b, the point
 # farthest from a) and the point c farthest from line ab, followed by one
-# pass over the points for the plane test. When no point is farther than eps
-# from line ab, every triangle of the set is bounded through the cylinder
-# around ab that holds all points. Inputs within a few eps of a plane or a
-# line, where those bounds do not settle the answer, go to the exhaustive
-# scan, which stops at its first accepted quadruple.
+# pass over the points for the plane test. Every triangle and every
+# quadruple of the set is bounded through the cylinder around ab that holds
+# all points (radius h, the distance of c from the line; length W along it)
+# and, for quadruples, the slab around plane abc that holds them. Inputs
+# where those bounds do not settle the answer go to the exhaustive scan,
+# which stops at its first accepted quadruple.
 function _convex_has_volume(points::Vector{Vec3{Float64}}, eps::Float64)
     n = length(points)
     n >= 4 || return false
@@ -316,22 +317,23 @@ function _convex_has_volume(points::Vector{Vec3{Float64}}, eps::Float64)
         len = norm(cross(axis, points[i] - pa))
         len > best && (best = len; c = i)
     end
+    # All points lie within h of line ab and span W along it. Splitting each
+    # edge of a triangle into its parts along and across the axis,
+    # |cross(q - p, r - p)| <= 2 W (2h) + (2h)^2.
+    h = best / db
+    unit = axis * (1 / db)
+    tmin = Inf
+    tmax = -Inf
+    @inbounds for i in 1:n
+        t = dot(points[i] - pa, unit)
+        tmin = min(tmin, t)
+        tmax = max(tmax, t)
+    end
+    width = tmax - tmin
     if !(best > eps)
-        # All points lie within h of line ab and span W along it. Splitting
-        # each edge of a triangle into its parts along and across the axis,
-        # |cross(q - p, r - p)| <= 2 W (2h) + (2h)^2. The relative and
-        # absolute margins cover the rounding of the computed |cross| values
-        # (coordinates are at most 1 in magnitude).
-        h = best / db
-        unit = axis * (1 / db)
-        tmin = Inf
-        tmax = -Inf
-        @inbounds for i in 1:n
-            t = dot(points[i] - pa, unit)
-            tmin = min(tmin, t)
-            tmax = max(tmax, t)
-        end
-        width = tmax - tmin
+        # No triangle has |cross| > eps. The relative and absolute margins
+        # cover the rounding of the computed |cross| values (coordinates are
+        # at most 1 in magnitude).
         bound = 4 * width * h + 4 * h * h
         bound * (1 + 1e-6) + 1e-12 <= eps && return false
         return _convex_has_volume_scan(points, eps)
@@ -341,22 +343,32 @@ function _convex_has_volume(points::Vector{Vec3{Float64}}, eps::Float64)
     @inbounds for l in 1:n
         height = max(height, abs(dot(nrm, points[l] - pa)))
     end
-    # No point off the plane of abc beyond eps^3: flat.
-    height > eps^3 || return false
+    # Every point lies within delta = height / |nrm| of plane abc, and
+    # |nrm| = db * h. Splitting the edges u, v, w of any quadruple into their
+    # parts in that plane and along its normal (at most 2 delta each),
+    # det(u, v, w) keeps only the terms with one normal part, each bounded by
+    # 2 delta times a planar |cross|, which the cylinder bound above limits
+    # (projecting onto a plane through ab moves no point away from the line
+    # or along it): |det| <= 24 delta h (W + h) = 24 height (W + h) / db.
+    # Below eps^3 no quadruple passes the plane test: flat. (height itself
+    # only bounds the quadruples on base triangle abc; quadruples on other
+    # triangles of a thin strip reach about four times more.)
+    24 * height * (width + h) / db * (1 + 1e-6) <= eps^3 && return false
     # |det| = |cross(base)| * distance, and every distance is at most the
     # diameter 2db, so each of the four base triangles of the tetrahedron
     # (a, b, c, l) with the largest |det| has |cross| > eps; whichever three
     # of its points come first, the exhaustive scan accepts it. The 1e-12
     # terms cover the rounding of the computed |det| and |cross|.
     height > 2 * db * (eps + 1e-12) + 1e-12 && return true
-    # Thin slabs and needles near the eps scale: the exhaustive scan decides
+    # Thin slabs and strips near the eps scale: the exhaustive scan decides
     # (it stops at the first accepted quadruple).
     return _convex_has_volume_scan(points, eps)
 end
 
 # Exhaustive form of the volume test over every ordered quadruple, O(n^4) on
-# flat inputs; `_convex_has_volume` defers to it only for needle-shaped sets
-# whose triangles the cylinder bound cannot place below eps.
+# flat inputs; `_convex_has_volume` defers to it only for sets within a few
+# eps of a line or a plane, where its cylinder and slab bounds do not settle
+# the answer.
 function _convex_has_volume_scan(points::Vector{Vec3{Float64}}, eps::Float64)
     n = length(points)
     threshold = eps^3

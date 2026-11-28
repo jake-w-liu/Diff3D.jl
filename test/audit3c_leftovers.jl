@@ -742,6 +742,38 @@ end
     @test accepted[[2, 3, 4, 7, 8, 9]] == zeros(Int, 6)
     @test 0 < accepted[10] < 60 && 0 < accepted[11] <= 60
 
+    # Thin strips (width ~eps across the long axis) in slabs ~eps^3 / width
+    # thick: base triangle abc's plane test alone under-estimates the
+    # determinants of the strip's other quadruples (by up to about 4x), so a
+    # set the exhaustive scan accepts must not be rejected as flat.
+    strip_mismatches = 0
+    strip_accepted = 0
+    for trial in 1:300
+        w = (0.4 + 2 * _pm_next!(g)) * 1e-9
+        zmax = (0.1 + 6 * _pm_next!(g)) * 1e-27 / (2w)
+        p = [Vec3(u(), w * u(), zmax * u()) for _ in 1:(5 + trial % 8)]
+        p[1] = Vec3(-1.0, 0.0, 0.0)
+        fast = Diff3D._convex_has_volume(p, 1e-9)
+        strip_mismatches += fast != Diff3D._convex_has_volume_scan(p, 1e-9)
+        strip_accepted += fast
+    end
+    @test strip_mismatches == 0
+    @test 0 < strip_accepted < 300
+    strip = [Vec3(-1.0, 0.0, 0.0), Vec3(-0.8243155139400338, 1.0494481439889829e-9, 1.042105034762358e-19),
+             Vec3(0.45408116139853605, -6.059112080929387e-10, -4.69556722988915e-21),
+             Vec3(-0.23614510762406526, 8.966280760215502e-10, 2.788758423975995e-20),
+             Vec3(0.9211006843100038, -3.832624874618439e-10, 1.207042828708795e-19),
+             Vec3(-0.7303472087309022, 5.643802537493703e-10, -3.251921937660358e-20),
+             Vec3(-0.28518345683571833, 7.57915068293702e-11, 9.00275000209887e-20),
+             Vec3(0.835460061911071, -6.919393877497645e-10, -2.326862367630268e-19),
+             Vec3(-0.022979857794172664, -5.7825596122847825e-12, 9.285521866009144e-20),
+             Vec3(-0.7521091599923049, -2.791297542712311e-10, -9.247906520692604e-20),
+             Vec3(0.4476248939449867, -1.0486860625115276e-9, -1.4596257329317344e-19),
+             Vec3(-0.771197741620018, -1.024099953941233e-9, 1.565989556514865e-19)]
+    # release-2.1's exhaustive scan accepts this strip.
+    @test Diff3D._convex_has_volume_scan(strip, 1e-9)
+    @test Diff3D._convex_has_volume(strip, 1e-9)
+
     # A large coplanar input is rejected without the quadruple scan.
     flat = [Vec3(u(), u(), 0.0) for _ in 1:3000]
     @test_throws ArgumentError ConvexGeometry(flat)
