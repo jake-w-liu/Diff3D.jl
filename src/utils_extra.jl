@@ -920,3 +920,273 @@ function deinterleave_geometry!(geometry::BufferGeometry, packed::NamedTuple,
     geometry.n_vertices = vertex_count
     return geometry
 end
+
+# ========================== utils/GeometryUtils.js ==========================
+
+function _curve_point_limit(count::Integer, label::String)
+    count <= _GEOMETRY_MAX_BUFFER_ELEMENTS ÷ 3 ||
+        throw(ArgumentError("$label would generate $count points, above the $(_GEOMETRY_MAX_BUFFER_ELEMENTS ÷ 3)-point safety limit"))
+    return nothing
+end
+
+function _hilbert2d!(out::Vector{Vec3{Float64}}, center::Vec3{Float64}, size::Float64,
+                     iterations::Int, v0::Int, v1::Int, v2::Int, v3::Int)
+    half = size / 2
+    corners = (Vec3(center.x - half, center.y, center.z - half),
+               Vec3(center.x - half, center.y, center.z + half),
+               Vec3(center.x + half, center.y, center.z + half),
+               Vec3(center.x + half, center.y, center.z - half))
+    vec = (corners[v0 + 1], corners[v1 + 1], corners[v2 + 1], corners[v3 + 1])
+    iterations -= 1
+    if 0 <= iterations
+        _hilbert2d!(out, vec[1], half, iterations, v0, v3, v2, v1)
+        _hilbert2d!(out, vec[2], half, iterations, v0, v1, v2, v3)
+        _hilbert2d!(out, vec[3], half, iterations, v0, v1, v2, v3)
+        _hilbert2d!(out, vec[4], half, iterations, v2, v1, v0, v3)
+    else
+        append!(out, vec)
+    end
+    return out
+end
+
+function _corner_indices(indices, n::Int, label::String)
+    length(indices) == n || throw(ArgumentError("$label takes $n corner indices"))
+    all(v -> v isa Integer && 0 <= v < n, indices) ||
+        throw(ArgumentError("$label corner indices must be integers in 0:$(n - 1)"))
+    return Int.(Tuple(indices))
+end
+
+"""
+    hilbert2d(center=Vec3(0.0, 0.0, 0.0), size=10, iterations=1, corners=(0, 1, 2, 3))
+        -> Vector{Vec3{Float64}}
+
+Points of a 2D Hilbert curve in the XZ plane (three.js
+`GeometryUtils.hilbert2D`): `4^(iterations + 1)` points for `iterations >= 0`
+(4 for a negative count), of total width `size`, centred on `center`.
+`corners` are three.js's `v0`-`v3`, the 0-based order of the corners
+(-X-Z, -X+Z, +X+Z, +X-Z). Non-finite input and output above the geometry
+safety limit raise `ArgumentError`.
+"""
+function hilbert2d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::Integer=1,
+                   corners=(0, 1, 2, 3))
+    v = _corner_indices(corners, 4, "hilbert2d")
+    c = Vec3(_geometry_finite_float(center.x, "hilbert2d center"),
+             _geometry_finite_float(center.y, "hilbert2d center"),
+             _geometry_finite_float(center.z, "hilbert2d center"))
+    s = _geometry_finite_float(size, "hilbert2d size")
+    levels = max(Int(iterations), 0)
+    _curve_point_limit(levels >= 30 ? typemax(Int) : 4^(levels + 1), "hilbert2d")
+    out = Vec3{Float64}[]
+    sizehint!(out, 4^(levels + 1))
+    return _hilbert2d!(out, c, s, Int(iterations), v...)
+end
+
+function _hilbert3d!(out::Vector{Vec3{Float64}}, center::Vec3{Float64}, size::Float64,
+                     iterations::Int, v::NTuple{8,Int})
+    half = size / 2
+    x, y, z = center.x, center.y, center.z
+    corners = (Vec3(x - half, y + half, z - half), Vec3(x - half, y + half, z + half),
+               Vec3(x - half, y - half, z + half), Vec3(x - half, y - half, z - half),
+               Vec3(x + half, y - half, z - half), Vec3(x + half, y - half, z + half),
+               Vec3(x + half, y + half, z + half), Vec3(x + half, y + half, z - half))
+    vec = ntuple(k -> corners[v[k] + 1], 8)
+    iterations -= 1
+    if iterations >= 0
+        v0, v1, v2, v3, v4, v5, v6, v7 = v
+        # GeometryUtils.js:105-114 corner orders of the eight sub-cubes.
+        _hilbert3d!(out, vec[1], half, iterations, (v0, v3, v4, v7, v6, v5, v2, v1))
+        _hilbert3d!(out, vec[2], half, iterations, (v0, v7, v6, v1, v2, v5, v4, v3))
+        _hilbert3d!(out, vec[3], half, iterations, (v0, v7, v6, v1, v2, v5, v4, v3))
+        _hilbert3d!(out, vec[4], half, iterations, (v2, v3, v0, v1, v6, v7, v4, v5))
+        _hilbert3d!(out, vec[5], half, iterations, (v2, v3, v0, v1, v6, v7, v4, v5))
+        _hilbert3d!(out, vec[6], half, iterations, (v4, v3, v2, v5, v6, v1, v0, v7))
+        _hilbert3d!(out, vec[7], half, iterations, (v4, v3, v2, v5, v6, v1, v0, v7))
+        _hilbert3d!(out, vec[8], half, iterations, (v6, v5, v2, v1, v0, v3, v4, v7))
+    else
+        append!(out, vec)
+    end
+    return out
+end
+
+"""
+    hilbert3d(center=Vec3(0.0, 0.0, 0.0), size=10, iterations=1, corners=(0, 1, ..., 7))
+        -> Vector{Vec3{Float64}}
+
+Points of a 3D Hilbert curve (three.js `GeometryUtils.hilbert3D`):
+`8^(iterations + 1)` points for `iterations >= 0` (8 for a negative count) in
+a cube of edge `size` centred on `center`. `corners` are three.js's
+`v0`-`v7`, the 0-based order of the cube corners (-X+Y-Z, -X+Y+Z, -X-Y+Z,
+-X-Y-Z, +X-Y-Z, +X-Y+Z, +X+Y+Z, +X+Y-Z). Non-finite input and output above
+the geometry safety limit raise `ArgumentError`.
+"""
+function hilbert3d(center::Vec3=Vec3(0.0, 0.0, 0.0), size::Real=10, iterations::Integer=1,
+                   corners=(0, 1, 2, 3, 4, 5, 6, 7))
+    v = _corner_indices(corners, 8, "hilbert3d")
+    c = Vec3(_geometry_finite_float(center.x, "hilbert3d center"),
+             _geometry_finite_float(center.y, "hilbert3d center"),
+             _geometry_finite_float(center.z, "hilbert3d center"))
+    s = _geometry_finite_float(size, "hilbert3d size")
+    levels = max(Int(iterations), 0)
+    _curve_point_limit(levels >= 20 ? typemax(Int) : 8^(levels + 1), "hilbert3d")
+    out = Vec3{Float64}[]
+    sizehint!(out, 8^(levels + 1))
+    return _hilbert3d!(out, c, s, Int(iterations), v)
+end
+
+# GeometryUtils.js:201-208, the L-system expanded four times.
+const _GOSPER_FRACTAL = let input = "A"
+    rules = Dict('A' => "A+BF++BF-FA--FAFA-BF+", 'B' => "-FA+BFBF++BF+FA--FA-B")
+    for _ in 1:4
+        input = join(get(rules, ch, string(ch)) for ch in input)
+    end
+    input
+end
+
+"""
+    gosper(size=1) -> Vector{Vec3{Float64}}
+
+Points of a Gosper island curve in the XY plane (three.js
+`GeometryUtils.gosper`, which returns them as a flat `[x, y, z, ...]`
+array): the L-system `A -> A+BF++BF-FA--FAFA-BF+`, `B -> -FA+BFBF++BF+FA--FA-B`
+expanded four times from `A` and traced from the origin with turns of 60°,
+each `F` stepping `size * (cos(angle), -sin(angle))`. A non-finite `size`
+raises `ArgumentError`.
+"""
+function gosper(size::Real=1)
+    s = _geometry_finite_float(size, "gosper size")
+    step_angle = π / 3
+    x = 0.0
+    y = 0.0
+    angle = 0.0
+    points = [Vec3(0.0, 0.0, 0.0)]
+    for ch in _GOSPER_FRACTAL
+        if ch == '+'
+            angle += step_angle
+        elseif ch == '-'
+            angle -= step_angle
+        elseif ch == 'F'
+            x += s * cos(angle)
+            y += -s * sin(angle)
+            push!(points, Vec3(x, y, 0.0))
+        end
+    end
+    return points
+end
+
+# ========================== utils/SortUtils.js ==========================
+
+# JavaScript `value >>> 0` (ToUint32) of a sort key.
+@inline _js_uint32(x::Unsigned) = x % UInt32
+@inline _js_uint32(x::Signed) = x % UInt32
+@inline function _js_uint32(x::Real)
+    f = Float64(x)
+    isfinite(f) || return UInt32(0)
+    return UInt32(mod(trunc(f), 4294967296.0))
+end
+@inline _js_uint32(x) = throw(ArgumentError("radix_sort! keys must be real numbers, got $(typeof(x))"))
+
+# SortUtils.js:113-142.
+function _radix_insertion!(arr, aux, get::G, reversed::Bool, depth::Int, start::Int, len::Int) where {G}
+    a, b = iseven(depth) ? (arr, aux) : (aux, arr)
+    @inbounds for j in (start + 1):(start + len - 1)
+        p = a[j + 1]
+        t = _js_uint32(get(p))
+        i = j
+        while i > start
+            k = _js_uint32(get(a[i]))
+            if reversed ? k < t : k > t
+                a[i + 1] = a[i]
+                i -= 1
+            else
+                break
+            end
+        end
+        a[i + 1] = p
+    end
+    if isodd(depth)
+        @inbounds for i in start:(start + len - 1)
+            b[i + 1] = a[i + 1]
+        end
+    end
+    return nothing
+end
+
+# SortUtils.js:144-171, with bins[:, d + 1] the three.js `bins[ d ]`.
+function _radix_block!(arr, aux, get::G, reversed::Bool, bins::Matrix{UInt32}, depth::Int,
+                       start::Int, len::Int) where {G}
+    a, b = iseven(depth) ? (arr, aux) : (aux, arr)
+    shift = (3 - depth) << 3
+    stop = start + len
+    cache = depth + 1
+    bin = depth + 2
+    @inbounds begin
+        for j in 1:256
+            bins[j, bin] = 0
+        end
+        for j in start:(stop - 1)
+            k = (_js_uint32(get(a[j + 1])) >> shift) & 0xff
+            bins[k + 1, bin] += 1
+        end
+        if reversed
+            for j in 255:-1:1
+                bins[j, bin] += bins[j + 1, bin]
+            end
+        else
+            for j in 2:256
+                bins[j, bin] += bins[j - 1, bin]
+            end
+        end
+        for j in 1:256
+            bins[j, cache] = bins[j, bin]
+        end
+        for j in (stop - 1):-1:start
+            k = (_js_uint32(get(a[j + 1])) >> shift) & 0xff
+            bins[k + 1, bin] -= 1
+            b[start + Int(bins[k + 1, bin]) + 1] = a[j + 1]
+        end
+    end
+    depth == 3 && return nothing
+    prev = 0
+    for j in (reversed ? (255:-1:0) : (0:255))
+        cur = Int(@inbounds bins[j + 1, cache])
+        diff = cur - prev
+        if diff != 0
+            if diff > 32
+                _radix_block!(arr, aux, get, reversed, bins, depth + 1, start + prev, diff)
+            else
+                _radix_insertion!(arr, aux, get, reversed, depth + 1, start + prev, diff)
+            end
+            prev = cur
+        end
+    end
+    return nothing
+end
+
+"""
+    radix_sort!(array; aux=nothing, get=identity, reversed=false) -> array
+
+Sort `array` in place by the unsigned 32-bit keys `get(element)` with
+three.js's hybrid radix sort (`SortUtils.radixSort`): four 8-bit passes from
+the most significant byte, with insertion sort for buckets of at most 32
+elements. The sort is stable, so elements with equal keys keep their order,
+and the result is the order three.js produces. `reversed=true` sorts by
+descending key. Keys are converted as JavaScript's `key >>> 0` does
+(integers modulo 2^32, other reals truncated first, NaN and infinities to 0).
+`aux` is a scratch vector of at least `length(array)` elements of the same
+element type (three.js `options.aux`); by default one is allocated. The array
+must use 1-based indexing.
+"""
+function radix_sort!(array::AbstractVector; aux=nothing, get=identity, reversed::Bool=false)
+    Base.require_one_based_indexing(array)
+    n = length(array)
+    buffer = aux === nothing ? similar(array, n) : aux
+    buffer isa AbstractVector ||
+        throw(ArgumentError("radix_sort! aux must be a vector"))
+    Base.require_one_based_indexing(buffer)
+    length(buffer) >= n ||
+        throw(ArgumentError("radix_sort! aux has $(length(buffer)) elements for $n"))
+    buffer === array && throw(ArgumentError("radix_sort! aux must not be the array itself"))
+    bins = zeros(UInt32, 256, 5)
+    _radix_block!(array, buffer, get, reversed, bins, 0, 0, n)
+    return array
+end

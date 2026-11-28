@@ -449,3 +449,91 @@ audit_box() = BoxGeometry(width=1.3, height=0.7, depth=2.1, width_segments=2, he
     @test_throws ArgumentError Diff3D.deinterleave_geometry!(sphere, packed, [:position, :normal, :uv])
     @test_throws ArgumentError Diff3D.deinterleave_geometry!(BufferGeometry(), packed, [:position, :normal])
 end
+
+# ---------------------------------------------------------------------------
+# utils/GeometryUtils.js and utils/SortUtils.js
+# ---------------------------------------------------------------------------
+
+flat_points(points) = reduce(vcat, [[p.x, p.y, p.z] for p in points])
+
+@testset "Hilbert and Gosper curves match three.js GeometryUtils" begin
+    # hilbert2D() (GeometryUtils.js:22-55): 16 points.
+    @test flat_points(Diff3D.hilbert2d()) ==
+          [-7.5, 0, -7.5, -2.5, 0, -7.5, -2.5, 0, -2.5, -7.5, 0, -2.5, -7.5, 0, 2.5, -7.5, 0, 7.5,
+           -2.5, 0, 7.5, -2.5, 0, 2.5, 2.5, 0, 2.5, 2.5, 0, 7.5, 7.5, 0, 7.5, 7.5, 0, 2.5, 7.5, 0,
+           -2.5, 2.5, 0, -2.5, 2.5, 0, -7.5, 7.5, 0, -7.5]
+    # hilbert2D( (0.3, -1.25, 2.5), 7.3, 3, 1, 2, 3, 0 ): 256 points.
+    h2 = Diff3D.hilbert2d(Vec3(0.3, -1.25, 2.5), 7.3, 3, (1, 2, 3, 0))
+    @test length(h2) == 256
+    @test flat_points(h2)[1:6] == [-6.543749999999999, -1.25, 9.343750000000002,
+                                   -6.543749999999999, -1.25, 8.43125]
+    @test flat_points(h2)[end-2:end] == [-6.543749999999999, -1.25, -4.34375]
+    @test foldl(+, flat_points(h2)) == 396.8000000000007
+    # A negative iteration count returns the four corners.
+    @test flat_points(Diff3D.hilbert2d(Vec3(1.0, 2.0, 3.0), 2, -2)) ==
+          [0, 2, 2, 0, 2, 4, 2, 2, 4, 2, 2, 2]
+    # hilbert3D() (GeometryUtils.js:75-121): 64 points, the first 8 shown.
+    h3 = Diff3D.hilbert3d()
+    @test length(h3) == 64
+    @test flat_points(h3)[1:24] == [-7.5, 7.5, -7.5, -7.5, 2.5, -7.5, -2.5, 2.5, -7.5, -2.5, 7.5,
+                                    -7.5, -2.5, 7.5, -2.5, -2.5, 2.5, -2.5, -7.5, 2.5, -2.5, -7.5,
+                                    7.5, -2.5]
+    h3a = Diff3D.hilbert3d(Vec3(-0.7, 0.1, 4.0), 3.3, 2, (7, 6, 5, 4, 3, 2, 1, 0))
+    @test length(h3a) == 512
+    @test flat_points(h3a)[1:6] == [2.1875, 2.9875000000000003, 1.1125000000000003,
+                                    1.3624999999999998, 2.9875000000000003, 1.1125000000000003]
+    @test foldl(+, flat_points(h3a)) == 1740.7999999999915
+    # gosper() and gosper(0.37) (GeometryUtils.js:131-218): 2401 points.
+    g = Diff3D.gosper()
+    @test length(g) == 2401 && g[1] == Vec3(0.0, 0.0, 0.0)
+    @test g[2] == Vec3(0.5000000000000001, -0.8660254037844386, 0.0)
+    @test g[101] == Vec3(2.4999999999999893, -11.258330249197709, 0.0)
+    @test g[end] == Vec3(10.49999999999977, -47.6313972081444, 0.0)
+    gb = Diff3D.gosper(0.37)
+    @test gb[2] == Vec3(0.18500000000000003, -0.3204293994002423, 0.0)
+    @test gb[end] == Vec3(3.8849999999999065, -17.623616967013554, 0.0)
+    @test_throws ArgumentError Diff3D.gosper(NaN)
+    @test_throws ArgumentError Diff3D.hilbert2d(Vec3(0.0, 0.0, 0.0), Inf)
+    @test_throws ArgumentError Diff3D.hilbert2d(Vec3(0.0, 0.0, 0.0), 1, 1, (0, 1, 2, 4))
+    @test_throws ArgumentError Diff3D.hilbert3d(Vec3(0.0, 0.0, 0.0), 1, 40)
+end
+
+@testset "radix_sort! reproduces three.js SortUtils.radixSort" begin
+    r = mulberry32(31)
+    keys = [UInt32(floor(r() * 4294967296)) for _ in 1:3000]
+    # Math.floor( r() * 4294967296 ) for the first three draws in Node.
+    @test keys[1:3] == UInt32[2887318033, 3590360892, 3219767129]
+    # radixSort( Uint32Array ) and { reversed: true }.
+    sorted = Diff3D.radix_sort!(copy(keys))
+    @test sorted[1:3] == UInt32[199990, 375065, 804677] && issorted(sorted)
+    sorted_rev = Diff3D.radix_sort!(copy(keys); reversed=true)
+    @test sorted_rev[1:3] == UInt32[4294637353, 4292579970, 4289997584] && issorted(sorted_rev; rev=true)
+    # { get } over objects whose masked keys tie: three.js's order is the
+    # stable order (first 12 original indices, 0-based, from Node).
+    tied = [(k & 0xff0f00f0, i - 1) for (i, k) in enumerate(keys)]
+    order = last.(Diff3D.radix_sort!(copy(tied); get=first))
+    @test order[1:12] == [2479, 1337, 1863, 2398, 307, 390, 1460, 1838, 2420, 2207, 1730, 444]
+    @test order == sortperm(first.(tied); alg=MergeSort) .- 1
+    order_rev = last.(Diff3D.radix_sort!(copy(tied); get=first, reversed=true))
+    @test order_rev[1:12] == [621, 1197, 1556, 1923, 1714, 2134, 2890, 570, 1279, 577, 872, 1107]
+    @test order_rev == sortperm(first.(tied); alg=MergeSort, rev=true) .- 1
+    @test last.(Diff3D.radix_sort!(tied[1:20]; get=first)) ==
+          [3, 15, 6, 19, 10, 5, 4, 13, 12, 9, 0, 16, 14, 11, 2, 17, 8, 1, 18, 7]
+    @test last.(Diff3D.radix_sort!(copy(tied); get=first, aux=similar(tied))) == order
+    # Keys pass through `>>> 0`: negatives wrap, fractions truncate, NaN and
+    # Infinity become 0 (order from Node).
+    odd = Any[(-1, 0), (3.7, 1), (-2.5, 2), (NaN, 3), (Inf, 4), (4294967296 + 5, 5),
+              (2^40 + 9, 6), (0, 7), (17, 8), (-4294967300, 9)]
+    @test last.(Diff3D.radix_sort!(odd; get=first)) == [3, 4, 7, 1, 5, 6, 8, 9, 2, 0]
+    @test Diff3D.radix_sort!(UInt32[]) == UInt32[]
+    @test_throws ArgumentError Diff3D.radix_sort!(copy(keys); aux=UInt32[1, 2])
+    @test_throws ArgumentError Diff3D.radix_sort!(["a", "b"])
+    if allocation_checks_enabled()
+        aux = similar(keys)
+        work = copy(keys)
+        Diff3D.radix_sort!(work; aux)
+        copyto!(work, keys)
+        # Only the 5×256 bin table is allocated.
+        @test (@allocated Diff3D.radix_sort!(work; aux)) <= 8192
+    end
+end
