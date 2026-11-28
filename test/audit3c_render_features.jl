@@ -200,8 +200,13 @@ end
 @testset "Blending outside render!: soft rasterizer rejects, WebGL export carries it" begin
     scene, camera = _blend_scene([(blending=:additive,)])
     @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
-    normal_scene, _ = _blend_scene([(blending=:normal,)])
+    # NormalBlending itself is accepted. The layer is opaque: soft_render_scene
+    # rejects a transparent material at opacity < 1, which it used to draw as an
+    # opaque face (XB-9).
+    normal_scene, _ = _blend_scene([(blending=:normal, transparent=false)])
     @test size(soft_render_scene(normal_scene, camera, 8, 8)) == (8, 8, 3)
+    transparent_scene, _ = _blend_scene([(blending=:normal,)])
+    @test_throws ArgumentError soft_render_scene(transparent_scene, camera, 8, 8)
 
     json(layers) = Diff3D._web_case_json(
         WebGLExportCase("b", "B", "", first(_blend_scene(layers)); camera=camera))

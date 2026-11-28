@@ -798,7 +798,38 @@ function _soft_check_blending(material::AbstractMaterial)
     # Soft coverage has no per-fragment discard.
     _material_alpha_hash(material) &&
         throw(ArgumentError("soft_render_scene cannot apply alpha_hash; use render!"))
+    # render! draws a wireframe material as lines, which the soft triangle
+    # image model has no primitive for.
+    material_wireframe(material) &&
+        throw(ArgumentError("soft_render_scene draws filled triangles and cannot apply wireframe; use render!"))
+    # Material clipping planes discard fragments, which per-face soft coverage
+    # cannot represent.
+    isempty(material_clipping_planes(material)) ||
+        throw(ArgumentError("soft_render_scene cannot apply material clipping_planes; use render!"))
     return nothing
+end
+
+# Soft faces are opaque. `geo` decides whether texture alpha can reach the
+# fragments, as in render! (texture alpha needs UVs). Returns `false` for a mesh
+# render! does not draw at all (opacity below alpha_test with no texture
+# alpha), `true` for one it draws as opaque filled triangles, and throws for
+# per-fragment alpha the soft image model cannot represent.
+function _soft_material_draws_opaque(material::AbstractMaterial, geo::BufferGeometry)
+    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    texture_alpha = has_uvs &&
+        (_has_texture_alpha(_material_field(material, :map)) ||
+         _has_alpha_map(_material_field(material, :alpha_map)))
+    opacity = Float64(material_opacity(material))
+    alpha_test = material_alpha_test(material)
+    if material_transparent(material) && (opacity < 1.0 || texture_alpha)
+        throw(ArgumentError("soft_render_scene draws opaque faces and cannot blend a transparent material with opacity < 1 or texture alpha; use render!"))
+    end
+    if alpha_test > 0.0 && texture_alpha
+        throw(ArgumentError("soft_render_scene cannot apply alpha_test to texture alpha per fragment; use render!"))
+    end
+    # three.js discards every fragment whose alpha (here the opacity) is below
+    # alphaTest (alphatest_fragment.glsl.js); render! then draws nothing.
+    return opacity >= alpha_test
 end
 
 @inline _soft_near_value(v::Vec4, eps) =
@@ -1326,8 +1357,22 @@ end
     end
     _soft_shade_mesh_faces_from_material!(face_colors,geo,world,material,
                                          lights,camera_position,view,ortho_dir,face_flip)
+    # Cull by material side exactly as render! does: the transformed winding
+    # seen from the camera, flipped for a mirrored object matrix (three.js
+    # frontFaceCW; an InstancedMesh passes the flip of its object matrix).
+    side = material_side(material)
+    mirrored = face_flip === nothing ? _world_mirrors_faces(world) : face_flip
     for face in selected
         i1,i2,i3 = get_face(geo,face)
+        if side !== :double
+            w1 = vertices[vertex_offset+i1]
+            w2 = vertices[vertex_offset+i2]
+            w3 = vertices[vertex_offset+i3]
+            front_facing = _face_front_facing(
+                w1, w2, w3, _mean3_vec3(w1, w2, w3), camera_position,
+                ortho_dir) != mirrored
+            (side === :front ? !front_facing : front_facing) && continue
+        end
         face_offset += 1
         faces[face_offset] = (i1+vertex_offset,i2+vertex_offset,i3+vertex_offset)
         colors[face_offset] = face_colors[face]
@@ -1357,6 +1402,17 @@ end
 
 Render visible triangle meshes, posed skins, and triangle instances with soft
 coverage. Honors camera layers, LOD selection, and geometry draw ranges.
+
+Every extracted face is an opaque filled triangle, so extraction keeps exactly
+the faces `render!` draws that way: faces culled by the material `side` (the
+transformed winding as seen from the camera, flipped for a mirrored object
+matrix) are dropped, and a mesh whose opacity is below its `alpha_test` (with
+no texture alpha) is skipped, as `render!` draws nothing for it. A material
+that `render!` would draw some other way raises an `ArgumentError`: `wireframe`,
+material `clipping_planes`, `alpha_test` against texture alpha, a `transparent`
+material with opacity below 1 or texture alpha, `alpha_hash`, a bump map, and
+blending other than `:normal`. A `transparent` material with opacity 1 and no
+texture alpha blends to the same image as an opaque one and is drawn.
 Scene extraction uses `Float64` geometry and colors. For derivatives with
 respect to geometry or cameras, use [`soft_render`](@ref) or
 [`differentiable_render`](@ref) with explicit parametric inputs.
@@ -1417,6 +1473,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         _soft_check_blending(mesh.material)
         selected = _draw_face_range(geo)
         isempty(selected) && continue
+        _soft_material_draws_opaque(mesh.material, geo) || continue
         total_vertices = _geometry_checked_add(
             total_vertices, geo.n_vertices, "soft_render_scene vertex count")
         total_faces = _geometry_checked_add(
@@ -1431,6 +1488,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         selected = _draw_face_range(geo)
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue
+        _soft_material_draws_opaque(_instanced_material(object), geo) || continue
         vertices = _geometry_checked_mul(geo.n_vertices,count,"soft_render_scene instance vertex count")
         faces = _geometry_checked_mul(length(selected),count,"soft_render_scene instance face count")
         total_vertices = _geometry_checked_add(total_vertices,vertices,"soft_render_scene vertex count")
@@ -1451,19 +1509,24 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     face_offset = 0
 
     for mesh in meshes
-        world_mat = compute_world_matrix(mesh)
         geo = _mesh_geometry(mesh)
+        _soft_material_draws_opaque(mesh.material, geo) || continue
+        world_mat = compute_world_matrix(mesh)
         vert_offset,face_offset = _soft_append_geometry!(all_verts,all_faces,all_colors,face_colors,
             geo,world_mat,mesh.material,lights,camera_position,view,ortho_dir,vert_offset,face_offset)
     end
     for (slot,object) in pairs(instanced)
         geo = _instanced_geometry(object)
         isempty(_draw_face_range(geo)) && continue
+        _soft_material_draws_opaque(_instanced_material(object), geo) || continue
         materials = _instanced_materials!(instance_materials,slot,object,
             _instanced_material(object),object.instance_colors)
         vert_offset,face_offset = _soft_append_instances!(all_verts,all_faces,all_colors,face_colors,
             object,materials,lights,camera_position,view,ortho_dir,vert_offset,face_offset)
     end
+    # Side culling can leave fewer faces than the upper bound allocated above.
+    _soft_resize_buffer!(all_faces, face_offset)
+    _soft_resize_buffer!(all_colors, face_offset)
 
     soft_render(all_verts, all_faces, all_colors, vp, width, height, config;
                 workspace=soft_workspace)

@@ -135,3 +135,72 @@ end
         @test rt.color[8, 8, :] ≈ [0.8, 0.6, 0.4] .* (0.7 * 2 / π) atol = 1e-9
     end
 end
+
+# Interior pixel of a red plane in front of a black background, for render!
+# and for soft_render_scene at a sharpness where soft interior pixels match
+# the hard image (test/audit3b_reverse_ad.jl relies on the same agreement).
+function soft_vs_hard(object)
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=50.0)
+    camera.position = Vec3(0.0, 0.0, 4.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, object)
+    rt = RenderTarget(24, 24)
+    render!(rt, scene, camera)
+    soft = soft_render_scene(scene, camera, 24, 24; sigma=1e-4, gamma=1e-4)
+    return rt.color[12, 16, :], soft[12, 16, :]
+end
+
+function red_plane(material; flip=false, mirror=false)
+    mesh = Mesh(PlaneGeometry(width=2.0, height=2.0), material)
+    flip && (mesh.rotation = Euler(0.0, Float64(pi), 0.0))
+    mirror && (mesh.scale = Vec3(-1.0, 1.0, 1.0))
+    return mesh
+end
+
+@testset "soft_render_scene extracts only what render! draws as opaque faces" begin
+    red = Color3(1.0, 0.0, 0.0)
+    black = [0.0, 0.0, 0.0]
+    # Culled by material side (render! draws the background there).
+    for (label, object) in (
+            ("front side seen from behind", red_plane(MeshBasicMaterial(color=red); flip=true)),
+            ("back side seen from the front", red_plane(MeshBasicMaterial(color=red, side=:back))),
+            ("alpha_test above opacity", red_plane(MeshBasicMaterial(color=red, opacity=0.3, alpha_test=0.5))),
+            ("instanced back side seen from the front",
+             InstancedMesh(PlaneGeometry(width=2.0, height=2.0),
+                           MeshBasicMaterial(color=red, side=:back), 1)))
+        @testset "$label" begin
+            hard, soft = soft_vs_hard(object)
+            @test hard == black
+            @test soft ≈ black atol = 1e-6
+        end
+    end
+    # Drawn: back side seen from behind, double side, a mirrored object matrix
+    # (WebGLRenderer frontFaceCW keeps it front-facing), and a transparent
+    # material that blends at opacity 1.
+    for (label, object) in (
+            ("back side seen from behind", red_plane(MeshBasicMaterial(color=red, side=:back); flip=true)),
+            ("double side seen from behind", red_plane(MeshBasicMaterial(color=red, side=:double); flip=true)),
+            ("mirrored object matrix", red_plane(MeshBasicMaterial(color=red); mirror=true)),
+            ("transparent at opacity 1", red_plane(MeshBasicMaterial(color=red, transparent=true))))
+        @testset "$label" begin
+            hard, soft = soft_vs_hard(object)
+            @test hard ≈ [1.0, 0.0, 0.0] atol = 1e-12
+            @test soft ≈ [1.0, 0.0, 0.0] atol = 1e-3
+        end
+    end
+    # render! draws these some other way than opaque filled faces; the soft
+    # image model cannot, so extraction refuses them.
+    alpha = Texture(fill(0.5, 2, 2, 3); filter=:nearest, colorspace=:linear)
+    for (label, material) in (
+            ("transparent opacity 0.25", MeshBasicMaterial(color=red, transparent=true, opacity=0.25)),
+            ("transparent alpha map", MeshBasicMaterial(color=red, transparent=true, alpha_map=alpha)),
+            ("wireframe", MeshBasicMaterial(color=red, wireframe=true)),
+            ("clipping planes", MeshBasicMaterial(color=red,
+                                                  clipping_planes=[Plane(Vec3(-1.0, 0.0, 0.0), 0.0)])),
+            ("alpha_test with alpha map", MeshBasicMaterial(color=red, alpha_test=0.5, alpha_map=alpha)))
+        @testset "$label" begin
+            @test_throws ArgumentError soft_vs_hard(red_plane(material))
+        end
+    end
+end
