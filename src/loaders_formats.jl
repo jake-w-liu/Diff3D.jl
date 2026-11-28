@@ -43,9 +43,16 @@ _fmt_inflate(data::AbstractVector{UInt8}, max_output::Int, context::AbstractStri
 # source. Building the tree allocates only amortised vector growth, so a mesh
 # stored as one element per vertex is read without a heap allocation per
 # vertex. Names are interned; element children are linked lists in document
-# order, as DOM childNodes are. Malformed markup (DOMParser's parsererror),
-# undeclared entities, DOCTYPE entity declarations and nesting deeper than
-# _XML_MAX_DEPTH raise ArgumentError.
+# order, as DOM childNodes are (comments and processing instructions are not
+# kept). Malformed UTF-8 is replaced with U+FFFD, as TextDecoder does. What
+# makes DOMParser report a parsererror raises ArgumentError: malformed markup,
+# characters XML forbids, undeclared entities and bad character references
+# (checked while parsing, so in text that is never read as well), names that
+# are not qualified names, undeclared namespace prefixes and duplicate
+# expanded attribute names. Beyond DOMParser, DOCTYPE declarations (which it
+# would expand) and nesting deeper than _XML_MAX_DEPTH raise too. Not checked:
+# the Unicode name-character classes outside ASCII and the content of the XML
+# declaration.
 
 const _XML_ELEMENT = 0x01
 const _XML_TEXT = 0x03
@@ -92,15 +99,147 @@ end
 _xml_id(doc::_XMLDoc, name::AbstractString) = get(doc.name_ids, name, 0)
 
 @inline _xml_space(b::UInt8) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
-@inline _xml_name_byte(b::UInt8) =
-    !(_xml_space(b) || b == UInt8('>') || b == UInt8('/') || b == UInt8('=') ||
-      b == UInt8('<') || b == UInt8('"') || b == UInt8('\'') || b == UInt8('&'))
+# NameStartChar and NameChar (XML 1.0 section 2.3) for ASCII bytes; every byte
+# of a multi-byte character is accepted.
+@inline _xml_name_start(b::UInt8) =
+    b >= 0x80 || (UInt8('a') <= (b | 0x20) <= UInt8('z')) || b == UInt8('_') || b == UInt8(':')
+@inline _xml_name_char(b::UInt8) =
+    _xml_name_start(b) || UInt8('0') <= b <= UInt8('9') || b == UInt8('-') || b == UInt8('.')
 
 function _xml_find(src::String, pat::String, from::Int)
     r = findnext(pat, src, from)
     r === nothing && return 0
     return first(r)
 end
+
+# TextDecoder('utf-8').decode: every maximal ill-formed subsequence becomes
+# U+FFFD (WHATWG Encoding, UTF-8 decoder).
+function _utf8_replace_invalid(src::String)
+    bytes = codeunits(src)
+    n = length(bytes)
+    out = IOBuffer(sizehint=n + 16)
+    i = 1
+    while i <= n
+        b = bytes[i]
+        if b < 0x80
+            write(out, b)
+            i += 1
+            continue
+        end
+        need, lo, hi = 0xc2 <= b <= 0xdf ? (1, 0x80, 0xbf) :
+                       b == 0xe0 ? (2, 0xa0, 0xbf) :
+                       b == 0xed ? (2, 0x80, 0x9f) :
+                       0xe1 <= b <= 0xef ? (2, 0x80, 0xbf) :
+                       b == 0xf0 ? (3, 0x90, 0xbf) :
+                       b == 0xf4 ? (3, 0x80, 0x8f) :
+                       0xf1 <= b <= 0xf3 ? (3, 0x80, 0xbf) : (0, 0x00, 0x00)
+        j = i + 1
+        seen = 0
+        while seen < need && j <= n && lo <= bytes[j] <= hi
+            lo, hi = 0x80, 0xbf
+            seen += 1
+            j += 1
+        end
+        if need > 0 && seen == need
+            write(out, view(bytes, i:(j - 1)))
+        else
+            write(out, '�')
+        end
+        # A byte that broke the sequence starts the next one.
+        i = need == 0 ? i + 1 : j
+    end
+    return String(take!(out))
+end
+
+# A character XML 1.0 allows (production Char, section 2.2).
+@inline _xml_char_ok(c::UInt32) =
+    c == 0x09 || c == 0x0a || c == 0x0d || (0x20 <= c <= 0xd7ff) ||
+    (0xe000 <= c <= 0xfffd) || (0x10000 <= c <= 0x10ffff)
+
+# Byte of a valid UTF-8 string that starts a character XML 1.0 forbids: a
+# control character other than TAB, LF and CR, or U+FFFE / U+FFFF.
+@inline function _xml_bad_char(bytes, j::Int, n::Int)
+    @inbounds b = bytes[j]
+    b < 0x20 && return !(b == 0x09 || b == 0x0a || b == 0x0d)
+    b == 0xef || return false
+    return j + 2 <= n && @inbounds(bytes[j + 1]) == 0xbf && @inbounds(bytes[j + 2]) >= 0xbe
+end
+
+function _xml_check_chars(bytes, first::Int, last::Int, what::String, context::AbstractString)
+    for j in first:last
+        _xml_bad_char(bytes, j, last) && _fmt_error("$context: invalid character in $what")
+    end
+    return nothing
+end
+
+# The reference that starts with '&' at bytes[i] (i < last): the index of its
+# ';' and its character code (XML 1.0 sections 4.1 and 4.6).
+function _xml_ref(src::String, i::Int, last::Int, context::AbstractString)
+    bytes = codeunits(src)
+    k = i + 1
+    @inbounds while k <= last && bytes[k] != UInt8(';')
+        k += 1
+    end
+    k <= last || _fmt_error("$context: unterminated character reference")
+    if k > i + 1 && bytes[i + 1] == UInt8('#')
+        hex = k > i + 2 && bytes[i + 2] == UInt8('x')
+        d = i + (hex ? 3 : 2)
+        code = UInt32(0)
+        d < k || _fmt_error("$context: invalid character reference $(SubString(src, i, k))")
+        for p in d:(k - 1)
+            b = bytes[p]
+            v = UInt8('0') <= b <= UInt8('9') ? b - UInt8('0') :
+                hex && UInt8('a') <= (b | 0x20) <= UInt8('f') ? (b | 0x20) - UInt8('a') + 0x0a : 0xff
+            (v == 0xff || code > 0x10ffff) &&
+                _fmt_error("$context: invalid character reference $(_fmt_snippet(src, i, k))")
+            code = code * (hex ? 0x10 : 0x0a) + v
+        end
+        _xml_char_ok(code) ||
+            _fmt_error("$context: invalid character reference $(_fmt_snippet(src, i, k))")
+        return k, code
+    end
+    len = k - i - 1
+    ref = view(bytes, (i + 1):(k - 1))
+    code = len == 2 && ref == codeunits("lt") ? UInt32('<') :
+           len == 2 && ref == codeunits("gt") ? UInt32('>') :
+           len == 3 && ref == codeunits("amp") ? UInt32('&') :
+           len == 4 && ref == codeunits("quot") ? UInt32('"') :
+           len == 4 && ref == codeunits("apos") ? UInt32('\'') : UInt32(0)
+    code == 0 && _fmt_error("$context: undeclared entity $(_fmt_snippet(src, i, k))")
+    return k, code
+end
+
+function _xml_check_refs(src::String, first::Int, last::Int, context::AbstractString)
+    bytes = codeunits(src)
+    i = first
+    @inbounds while i <= last
+        if bytes[i] == UInt8('&')
+            i = _xml_ref(src, i, last, context)[1]
+        end
+        i += 1
+    end
+    return nothing
+end
+
+# A name at bytes[j]: (index after it, number of colons, index of the first).
+@inline function _xml_scan_name(bytes, j::Int, n::Int)
+    (j <= n && _xml_name_start(@inbounds bytes[j])) || return (j, 0, 0)
+    colons = 0
+    colon = 0
+    @inbounds while j <= n && _xml_name_char(bytes[j])
+        if bytes[j] == UInt8(':')
+            colons += 1
+            colon == 0 && (colon = j)
+        end
+        j += 1
+    end
+    return (j, colons, colon)
+end
+
+# Namespaces in XML 1.0 (section 3): a QName has at most one colon, with a
+# prefix and a local part on either side.
+@inline _xml_qname_ok(first::Int, last::Int, colons::Int, colon::Int) =
+    colons == 0 || (colons == 1 && first < colon < last)
 
 function _xml_new_node!(doc::_XMLDoc, kind::UInt8, parent::Int)
     push!(doc.kind, kind)
@@ -137,9 +276,86 @@ function _xml_text_node!(doc::_XMLDoc, kind::UInt8, parent::Int, first::Int, las
     return node
 end
 
+# Namespace prefixes declared on the open elements (Namespaces in XML 1.0):
+# interned prefix, the element depth that declares it and the attribute slot
+# holding its URI.
+struct _XMLScope
+    prefix::Vector{Int}
+    depth::Vector{Int}
+    slot::Vector{Int}
+end
+
+function _xml_prefix_slot(scope::_XMLScope, prefix::Int)
+    for t in length(scope.prefix):-1:1
+        scope.prefix[t] == prefix && return scope.slot[t]
+    end
+    return 0
+end
+
+function _xml_close_scope!(scope::_XMLScope, depth::Int)
+    while !isempty(scope.depth) && scope.depth[end] > depth
+        pop!(scope.prefix)
+        pop!(scope.depth)
+        pop!(scope.slot)
+    end
+    return nothing
+end
+
+_xml_attr_value(doc::_XMLDoc, t::Int) =
+    doc.attr_entity[t] ? _xml_decode(doc, doc.attr_vfirst[t], doc.attr_vlast[t], true, "XML attribute") :
+                         _xml_sub(doc.src, doc.attr_vfirst[t], doc.attr_vlast[t])
+
+# The namespace constraints of a start tag whose attributes were just read:
+# declarations go in scope, every prefix used must be declared and no two
+# attributes may share a namespace and local name.
+function _xml_check_namespaces!(doc::_XMLDoc, scope::_XMLScope, node::Int, depth::Int,
+                                qname::SubString{String}, context::AbstractString)
+    src = doc.src
+    first_slot = doc.attr_first[node]
+    last_slot = first_slot + doc.attr_count[node] - 1
+    for t in first_slot:last_slot
+        a = doc.names[doc.attr_name[t]]
+        startswith(a, "xmlns:") || continue
+        prefix = SubString(a, 7)
+        doc.attr_vfirst[t] > doc.attr_vlast[t] &&
+            _fmt_error("$context: namespace prefix $prefix is declared with an empty URI")
+        (prefix == "xmlns" || (prefix == "xml") !=
+         (_xml_attr_value(doc, t) == "http://www.w3.org/XML/1998/namespace")) &&
+            _fmt_error("$context: namespace prefix $prefix cannot be declared that way")
+        push!(scope.prefix, _xml_intern!(doc, prefix))
+        push!(scope.depth, depth)
+        push!(scope.slot, t)
+    end
+    declared(p) = p == "xml" || _xml_prefix_slot(scope, _xml_id(doc, p)) != 0
+    colon = findfirst(==(':'), qname)
+    colon === nothing || declared(SubString(qname, 1, prevind(qname, colon))) ||
+        _fmt_error("$context: namespace prefix of <$qname> is not declared")
+    for t in first_slot:last_slot
+        a = doc.names[doc.attr_name[t]]
+        c = findfirst(==(':'), a)
+        c === nothing && continue
+        p = SubString(a, 1, prevind(a, c))
+        p == "xmlns" && continue
+        declared(p) || _fmt_error("$context: namespace prefix of attribute $a is not declared")
+        uri = p == "xml" ? "xml" : _xml_attr_value(doc, _xml_prefix_slot(scope, _xml_id(doc, p)))
+        for u in (t + 1):last_slot
+            b = doc.names[doc.attr_name[u]]
+            cb = findfirst(==(':'), b)
+            (cb === nothing || SubString(b, cb + 1) != SubString(a, c + 1)) && continue
+            pb = SubString(b, 1, prevind(b, cb))
+            (pb == "xmlns" || !declared(pb)) && continue
+            ub = pb == "xml" ? "xml" : _xml_attr_value(doc, _xml_prefix_slot(scope, _xml_id(doc, pb)))
+            ub == uri && _fmt_error("$context: attributes $a and $b of <$qname> have the same namespace and name")
+        end
+    end
+    return nothing
+end
+
 function _xml_parse(text::AbstractString, context::AbstractString)
     src = String(text)
-    isvalid(src) || _fmt_error("$context: the XML document is not valid UTF-8")
+    # TextDecoder (and the decoding a browser applies to a fetched document)
+    # replaces malformed UTF-8 instead of failing.
+    isvalid(src) || (src = _utf8_replace_invalid(src))
     bytes = codeunits(src)
     n = length(bytes)
     doc = _XMLDoc(src, UInt8[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], Int[],
@@ -148,14 +364,25 @@ function _xml_parse(text::AbstractString, context::AbstractString)
     i = 1
     # UTF-8 byte order mark
     n >= 3 && bytes[1] == 0xef && bytes[2] == 0xbb && bytes[3] == 0xbf && (i = 4)
+    start = i
     stack = Int[]
+    scope = _XMLScope(Int[], Int[], Int[])
     @inbounds while i <= n
         b = bytes[i]
         if b != UInt8('<')
             j = i
             entity = false
-            while j <= n && bytes[j] != UInt8('<')
-                (bytes[j] == UInt8('&') || bytes[j] == 0x0d) && (entity = true)
+            while j <= n
+                bj = bytes[j]
+                bj == UInt8('<') && break
+                if bj == UInt8('&') || bj == 0x0d
+                    entity = true
+                elseif bj == UInt8(']')
+                    j + 2 <= n && bytes[j + 1] == UInt8(']') && bytes[j + 2] == UInt8('>') &&
+                        _fmt_error("$context: ']]>' in character data")
+                elseif (bj < 0x20 || bj == 0xef) && _xml_bad_char(bytes, j, n)
+                    _fmt_error("$context: invalid character in character data")
+                end
                 j += 1
             end
             if isempty(stack)
@@ -164,6 +391,7 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                         _fmt_error("$context: character data outside the root element")
                 end
             else
+                entity && _xml_check_refs(src, i, j - 1, context)
                 _xml_text_node!(doc, _XML_TEXT, stack[end], i, j - 1, entity)
             end
             i = j
@@ -172,19 +400,33 @@ function _xml_parse(text::AbstractString, context::AbstractString)
         i + 1 <= n || _fmt_error("$context: unterminated markup at the end of the document")
         c = bytes[i + 1]
         if c == UInt8('?')
-            k = _xml_find(src, "?>", i + 2)
+            t, _, _ = _xml_scan_name(bytes, i + 2, n)
+            t > i + 2 || _fmt_error("$context: processing instruction without a target")
+            k = _xml_find(src, "?>", t)
             k == 0 && _fmt_error("$context: unterminated processing instruction")
+            if t - (i + 2) == 3 && view(bytes, (i + 2):(t - 1)) == codeunits("xml")
+                i == start || _fmt_error("$context: the XML declaration is not at the start of the document")
+            end
+            (t == k || _xml_space(bytes[t])) ||
+                _fmt_error("$context: malformed processing instruction")
+            _xml_check_chars(bytes, t, k - 1, "a processing instruction", context)
             i = k + 2
         elseif c == UInt8('!')
             if i + 3 <= n && bytes[i + 2] == UInt8('-') && bytes[i + 3] == UInt8('-')
-                k = _xml_find(src, "-->", i + 4)
+                k = _xml_find(src, "--", i + 4)
                 k == 0 && _fmt_error("$context: unterminated comment")
+                (k + 2 <= n && bytes[k + 2] == UInt8('>')) ||
+                    _fmt_error("$context: '--' inside a comment")
+                _xml_check_chars(bytes, i + 4, k - 1, "a comment", context)
                 i = k + 3
             elseif i + 8 <= n && view(bytes, (i + 2):(i + 8)) == codeunits("[CDATA[")
                 isempty(stack) && _fmt_error("$context: CDATA section outside the root element")
                 k = _xml_find(src, "]]>", i + 9)
                 k == 0 && _fmt_error("$context: unterminated CDATA section")
-                _xml_text_node!(doc, _XML_CDATA, stack[end], i + 9, k - 1, false)
+                _xml_check_chars(bytes, i + 9, k - 1, "a CDATA section", context)
+                # Only a CR needs normalising; CDATA holds no references.
+                _xml_text_node!(doc, _XML_CDATA, stack[end], i + 9, k - 1,
+                                0x0d in view(bytes, (i + 9):(k - 1)))
                 i = k + 3
             elseif i + 8 <= n && view(bytes, (i + 2):(i + 8)) == codeunits("DOCTYPE")
                 doc.root == 0 || _fmt_error("$context: DOCTYPE after the root element")
@@ -213,10 +455,7 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                 _fmt_error("$context: malformed markup declaration")
             end
         elseif c == UInt8('/')
-            j = i + 2
-            while j <= n && _xml_name_byte(bytes[j])
-                j += 1
-            end
+            j, _, _ = _xml_scan_name(bytes, i + 2, n)
             j > i + 2 || _fmt_error("$context: end tag without a name")
             name = SubString(src, i + 2, prevind(src, j))
             while j <= n && _xml_space(bytes[j])
@@ -228,27 +467,28 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                 _fmt_error("$context: end tag </$name> does not match " *
                            "<$(doc.names[doc.name[stack[end]]])>")
             pop!(stack)
+            _xml_close_scope!(scope, length(stack))
             i = j + 1
         else
-            j = i + 1
-            while j <= n && _xml_name_byte(bytes[j])
-                j += 1
-            end
+            j, colons, colon = _xml_scan_name(bytes, i + 1, n)
             j > i + 1 || _fmt_error("$context: start tag without a name")
+            qname = SubString(src, i + 1, prevind(src, j))
+            _xml_qname_ok(i + 1, j - 1, colons, colon) ||
+                _fmt_error("$context: element name <$qname> is not a qualified name")
             (doc.root != 0 && isempty(stack)) &&
                 _fmt_error("$context: more than one root element")
             length(stack) < _XML_MAX_DEPTH ||
                 _fmt_error("$context: elements are nested deeper than $_XML_MAX_DEPTH levels")
             parent = isempty(stack) ? 0 : stack[end]
             node = _xml_new_node!(doc, _XML_ELEMENT, parent)
-            qname = SubString(src, i + 1, prevind(src, j))
             doc.name[node] = _xml_intern!(doc, qname)
-            colon = findfirst(==(':'), qname)
-            doc.lname[node] = colon === nothing ? doc.name[node] :
-                              _xml_intern!(doc, SubString(qname, colon + 1))
+            doc.lname[node] = colon == 0 ? doc.name[node] :
+                              _xml_intern!(doc, SubString(src, colon + 1, prevind(src, j)))
             doc.root == 0 && (doc.root = node)
             closed = false
+            prefixed = colon != 0
             while true
+                separated = j <= n && _xml_space(bytes[j])
                 while j <= n && _xml_space(bytes[j])
                     j += 1
                 end
@@ -264,12 +504,14 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                     j += 2
                     break
                 end
+                separated || _fmt_error("$context: attributes of <$qname> are not separated by whitespace")
                 a = j
-                while j <= n && _xml_name_byte(bytes[j])
-                    j += 1
-                end
+                j, acolons, acolon = _xml_scan_name(bytes, j, n)
                 j > a || _fmt_error("$context: malformed attribute in <$qname>")
                 aname = SubString(src, a, prevind(src, j))
+                _xml_qname_ok(a, j - 1, acolons, acolon) ||
+                    _fmt_error("$context: attribute name $aname is not a qualified name")
+                prefixed |= acolon != 0
                 while j <= n && _xml_space(bytes[j])
                     j += 1
                 end
@@ -290,11 +532,15 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                     bk = bytes[k]
                     bk == UInt8('<') &&
                         _fmt_error("$context: '<' in the value of attribute $aname")
-                    (bk == UInt8('&') || bk == 0x09 || bk == 0x0a || bk == 0x0d) &&
-                        (entity = true)
+                    if bk == UInt8('&') || bk == 0x09 || bk == 0x0a || bk == 0x0d
+                        entity = true
+                    elseif (bk < 0x20 || bk == 0xef) && _xml_bad_char(bytes, k, n)
+                        _fmt_error("$context: invalid character in the value of attribute $aname")
+                    end
                     k += 1
                 end
                 k <= n || _fmt_error("$context: unterminated value of attribute $aname")
+                entity && _xml_check_refs(src, v, k - 1, context)
                 aid = _xml_intern!(doc, aname)
                 for t in doc.attr_first[node]:(length(doc.attr_name))
                     doc.attr_name[t] == aid &&
@@ -307,7 +553,13 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                 doc.attr_count[node] += 1
                 j = k + 1
             end
-            closed || push!(stack, node)
+            depth = length(stack) + 1
+            prefixed && _xml_check_namespaces!(doc, scope, node, depth, qname, context)
+            if closed
+                _xml_close_scope!(scope, depth - 1)
+            else
+                push!(stack, node)
+            end
             i = j
         end
     end
@@ -319,43 +571,17 @@ end
 
 # Replace the predefined and character references (XML 1.0 section 4.6),
 # normalise line ends (2.11) and, for attribute values, map whitespace to
-# spaces (3.3.3).
+# spaces (3.3.3). `refs` is false for a CDATA section.
 function _xml_decode(doc::_XMLDoc, first::Int, last::Int, attribute::Bool,
-                     context::AbstractString)
+                     context::AbstractString; refs::Bool=true)
     bytes = codeunits(doc.src)
     out = IOBuffer(sizehint=max(last - first + 1, 0))
     i = first
     @inbounds while i <= last
         b = bytes[i]
-        if b == UInt8('&')
-            k = i + 1
-            while k <= last && bytes[k] != UInt8(';')
-                k += 1
-            end
-            k <= last || _fmt_error("$context: unterminated character reference")
-            ref = SubString(doc.src, i + 1, prevind(doc.src, k))
-            if ref == "lt"
-                write(out, '<')
-            elseif ref == "gt"
-                write(out, '>')
-            elseif ref == "amp"
-                write(out, '&')
-            elseif ref == "quot"
-                write(out, '"')
-            elseif ref == "apos"
-                write(out, '\'')
-            elseif startswith(ref, "#x") || startswith(ref, "#")
-                hex = startswith(ref, "#x")
-                digits = SubString(ref, hex ? 3 : 2)
-                code = isempty(digits) ? nothing :
-                       tryparse(UInt32, digits; base=hex ? 16 : 10)
-                (code === nothing || code == 0 || code > 0x10ffff ||
-                 0xd800 <= code <= 0xdfff) &&
-                    _fmt_error("$context: invalid character reference &$ref;")
-                write(out, Char(code))
-            else
-                _fmt_error("$context: undeclared entity &$ref;")
-            end
+        if refs && b == UInt8('&')
+            k, code = _xml_ref(doc.src, i, last, context)
+            write(out, Char(code))
             i = k + 1
         elseif b == 0x0d
             write(out, attribute ? UInt8(' ') : UInt8('\n'))
@@ -409,9 +635,7 @@ function _xml_attr(doc::_XMLDoc, node::Int, name::AbstractString)
     override === nothing || return override
     t = _xml_attr_slot(doc, node, aid)
     t == 0 && return nothing
-    doc.attr_entity[t] &&
-        return _xml_decode(doc, doc.attr_vfirst[t], doc.attr_vlast[t], true, "XML attribute")
-    return _xml_sub(doc.src, doc.attr_vfirst[t], doc.attr_vlast[t])
+    return _xml_attr_value(doc, t)
 end
 
 function _xml_set_attr!(doc::_XMLDoc, node::Int, name::AbstractString, value::String)
@@ -523,7 +747,8 @@ function _xml_text(doc::_XMLDoc, node::Int, context::AbstractString="XML text")
     kind = doc.kind[node]
     if kind != _XML_ELEMENT
         doc.tentity[node] &&
-            return _xml_decode(doc, doc.tfirst[node], doc.tlast[node], false, context)
+            return _xml_decode(doc, doc.tfirst[node], doc.tlast[node], false, context;
+                               refs=kind != _XML_CDATA)
         return _xml_sub(doc.src, doc.tfirst[node], doc.tlast[node])
     end
     single = _xml_single_text_range(doc, node)
@@ -576,6 +801,65 @@ end
                               b == 0x0b || b == 0x0c
 @inline _js_digit(b::UInt8) = UInt8('0') <= b <= UInt8('9')
 
+# Byte length of the JavaScript WhiteSpace or LineTerminator character that
+# starts at bytes[i] (UTF-8), or 0: the class `\s` of split(/\s+/) and the
+# characters String.prototype.trim, parseFloat and Number skip (ECMA-262
+# WhiteSpace: TAB, VT, FF, SP, U+00A0, U+FEFF and category Zs; LineTerminator:
+# LF, CR, U+2028, U+2029).
+@inline function _js_space_len(bytes, i::Int, last::Int)
+    @inbounds b = bytes[i]
+    _js_space(b) && return 1
+    b < 0xc2 && return 0
+    if b == 0xc2
+        return (i + 1 <= last && @inbounds(bytes[i + 1]) == 0xa0) ? 2 : 0    # U+00A0
+    end
+    i + 2 <= last || return 0
+    @inbounds b1 = bytes[i + 1]
+    @inbounds b2 = bytes[i + 2]
+    if b == 0xe1
+        return (b1 == 0x9a && b2 == 0x80) ? 3 : 0                             # U+1680
+    elseif b == 0xe2
+        # U+2000-U+200A, U+2028, U+2029, U+202F
+        b1 == 0x80 && ((0x80 <= b2 <= 0x8a) || b2 == 0xa8 || b2 == 0xa9 || b2 == 0xaf) &&
+            return 3
+        return (b1 == 0x81 && b2 == 0x9f) ? 3 : 0                             # U+205F
+    elseif b == 0xe3
+        return (b1 == 0x80 && b2 == 0x80) ? 3 : 0                             # U+3000
+    elseif b == 0xef
+        return (b1 == 0xbb && b2 == 0xbf) ? 3 : 0                             # U+FEFF
+    end
+    return 0
+end
+
+# Byte length of the JavaScript whitespace character that ends at bytes[last]
+# (and starts at or after `first`), or 0.
+@inline function _js_space_len_before(bytes, first::Int, last::Int)
+    @inbounds b = bytes[last]
+    _js_space(b) && return 1
+    b >= 0x80 || return 0
+    last - 1 >= first && _js_space_len(bytes, last - 1, last) == 2 && return 2
+    last - 2 >= first && _js_space_len(bytes, last - 2, last) == 3 && return 3
+    return 0
+end
+
+# String.prototype.trim on bytes[first:last]: the trimmed (first, last).
+@inline function _js_trim_range(bytes, first::Int, last::Int)
+    while first <= last
+        k = _js_space_len(bytes, first, last)
+        k == 0 && break
+        first += k
+    end
+    while last >= first
+        k = _js_space_len_before(bytes, first, last)
+        k == 0 && break
+        last -= k
+    end
+    return first, last
+end
+
+_js_trim(s::AbstractString) =
+    (t = String(s); (f, l) = _js_trim_range(codeunits(t), 1, ncodeunits(t)); _xml_sub(t, f, l))
+
 # End (inclusive) of the longest StrDecimalLiteral starting at `i`, or i - 1.
 function _js_decimal_end(bytes, i::Int, last::Int)
     j = i
@@ -626,10 +910,7 @@ end
 # parseFloat(s[first:last]): NaN when no prefix is a number.
 function _js_parse_float(s::String, first::Int, last::Int)
     bytes = codeunits(s)
-    i = first
-    while i <= last && _js_space(bytes[i])
-        i += 1
-    end
+    i, _ = _js_trim_range(bytes, first, last)
     i <= last || return NaN
     e = _js_decimal_end(bytes, i, last)
     e < i && return NaN
@@ -651,10 +932,7 @@ end
 # also reads a 0x prefix as hexadecimal): NaN when no digits lead.
 function _js_parse_int(s::String, first::Int, last::Int; auto_hex::Bool=false)
     bytes = codeunits(s)
-    i = first
-    while i <= last && _js_space(bytes[i])
-        i += 1
-    end
+    i, _ = _js_trim_range(bytes, first, last)
     i <= last || return NaN
     negative = false
     if bytes[i] == UInt8('+') || bytes[i] == UInt8('-')
@@ -689,12 +967,14 @@ _js_parse_int(::Nothing; auto_hex::Bool=false) = NaN
 # The next whitespace-separated token of bytes[i:last] (String.split(/\s+/)
 # after trim) as (first, last), or (0, -1) when none is left.
 @inline function _js_next_token(bytes, i::Int, last::Int)
-    @inbounds while i <= last && _js_space(bytes[i])
-        i += 1
+    while i <= last
+        k = _js_space_len(bytes, i, last)
+        k == 0 && break
+        i += k
     end
     i <= last || return (0, -1)
     j = i
-    @inbounds while j <= last && !_js_space(bytes[j])
+    while j <= last && _js_space_len(bytes, j, last) == 0
         j += 1
     end
     return (i, j - 1)
@@ -748,24 +1028,8 @@ function _vtk_line_ranges(bytes)
     return starts, stops
 end
 
-# String.prototype.trim: whitespace and the byte order mark.
-function _vtk_trim(bytes, first::Int, last::Int)
-    while first <= last
-        b = bytes[first]
-        if _js_space(b)
-            first += 1
-        elseif b == 0xef && first + 2 <= last && bytes[first + 1] == 0xbb &&
-               bytes[first + 2] == 0xbf
-            first += 3
-        else
-            break
-        end
-    end
-    while last >= first && _js_space(bytes[last])
-        last -= 1
-    end
-    return first, last
-end
+# String.prototype.trim.
+_vtk_trim(bytes, first::Int, last::Int) = _js_trim_range(bytes, first, last)
 
 @inline function _vtk_startswith(bytes, first::Int, last::Int, word::String)
     w = codeunits(word)
@@ -880,17 +1144,23 @@ function _vtk_connectivity(bytes, first::Int, last::Int)
         i += 1
     end
     i > first || return (-1, 0, -1)
-    (i <= last && _js_space(bytes[i])) || return (-1, 0, -1)
+    (i <= last && _js_space_len(bytes, i, last) > 0) || return (-1, 0, -1)
     count = 0.0
     for k in first:(i - 1)
         count = count * 10 + (bytes[k] - UInt8('0'))
     end
-    while i <= last && _js_space(bytes[i])
-        i += 1
+    while i <= last && (k = _js_space_len(bytes, i, last)) > 0
+        i += k
     end
     j = i
-    while j <= last && (_js_space(bytes[j]) || _js_digit(bytes[j]))
-        j += 1
+    while j <= last
+        if _js_digit(bytes[j])
+            j += 1
+        elseif (k = _js_space_len(bytes, j, last)) > 0
+            j += k
+        else
+            break
+        end
     end
     return (count, i, j - 1)
 end
@@ -1267,8 +1537,7 @@ function _vtk_array_values(doc::_XMLDoc, arr::_VTPArray, expected::Int, header_b
             _xml_text_span(doc, arr.node, "VTK DataArray")
         end
         # the text node is trimmed (VTKLoader.js:653, 663)
-        while lo <= hi && _js_space(codeunit(s, lo)); lo += 1; end
-        while hi >= lo && _js_space(codeunit(s, hi)); hi -= 1; end
+        lo, hi = _js_trim_range(codeunits(s), lo, hi)
         raw = _vtk_base64(s, lo, hi)
         size = _vtk_element_size(arr.type)
         if compressed
@@ -1286,7 +1555,9 @@ function _vtk_array_values(doc::_XMLDoc, arr::_VTPArray, expected::Int, header_b
             header += header % 3 > 0 ? 3 - header % 3 : 0
             offset = header
             out = UInt8[]
-            sizehint!(out, expected * size)
+            # The header's sizes are not trusted for the reservation: a
+            # deflate stream inflates at most 1032-fold.
+            sizehint!(out, min(expected * size, 1032 * length(raw)))
             for b in 1:nblocks
                 csize = _vtk_read_uint(raw, 1 + (3 + b - 1) * header_bytes, header_bytes, big)
                 csize <= length(raw) - offset || _vtk_error("compressed block $b is truncated")
@@ -1311,6 +1582,10 @@ function _vtk_array_values(doc::_XMLDoc, arr::_VTPArray, expected::Int, header_b
     _vtk_element_size(arr.type)
     s, lo, hi = _xml_text_span(doc, arr.node, "VTK DataArray")
     bytes = codeunits(s)
+    # Each value takes at least one byte and a separator, so a declared count
+    # past that is rejected before anything is allocated for it.
+    expected <= (hi - lo + 2) ÷ 2 ||
+        _vtk_error("DataArray text of $(max(hi - lo + 1, 0)) bytes cannot hold the $expected values needed")
     out = Vector{Float64}(undef, expected)
     k = 0
     integer = arr.type != "Float32"
@@ -1340,13 +1615,13 @@ end
 # xmlToJson trims attribute values (VTKLoader.js:653).
 function _vtk_attr(doc::_XMLDoc, node::Int, name::String)
     v = _xml_attr(doc, node, name)
-    return v === nothing ? nothing : String(strip(v))
+    return v === nothing ? nothing : _js_trim(v)
 end
 
 function _vtk_count_attr(doc::_XMLDoc, node::Int, name::String)
     raw = _xml_attr(doc, node, name)
     raw === nothing && return 0
-    v = _js_parse_int(strip(raw))
+    v = _js_parse_int(raw)
     (isfinite(v) && isinteger(v) && 0 <= v <= 2.0^40) ||
         _vtk_error("Piece $name=$(repr(raw)) is not a valid count")
     return Int(v)
@@ -1403,7 +1678,7 @@ function _vtk_parse_xml(s::String)
     big = byte_order == "BigEndian"
     compressor = _xml_attr(doc, root, "compressor")
     compressed = compressor !== nothing
-    compressed && strip(compressor) != "vtkZLibDataCompressor" &&
+    compressed && _js_trim(compressor) != "vtkZLibDataCompressor" &&
         _vtk_error("compressor $compressor is not supported; VTKLoader inflates zlib data")
 
     sections = ("PointData", "CellData", "Points", "Verts", "Lines", "Strips", "Polys")
@@ -1420,12 +1695,8 @@ function _vtk_parse_xml(s::String)
             _vtk_error("AppendedData encoding $encoding is not supported; VTKLoader reads base64")
         appended_src, appended_first, appended_last =
             _xml_text_span(doc, appended[1], "VTK AppendedData")
-        while appended_first <= appended_last && _js_space(codeunit(appended_src, appended_first))
-            appended_first += 1
-        end
-        while appended_last >= appended_first && _js_space(codeunit(appended_src, appended_last))
-            appended_last -= 1
-        end
+        appended_first, appended_last =
+            _js_trim_range(codeunits(appended_src), appended_first, appended_last)
         (appended_first <= appended_last &&
          codeunit(appended_src, appended_first) == UInt8('_')) ||
             _vtk_error("AppendedData must start with '_'")
@@ -1447,7 +1718,7 @@ function _vtk_parse_xml(s::String)
     if appended_src !== nothing
         for (_, a) in all_arrays
             raw = _xml_attr(doc, a, "offset")
-            v = raw === nothing ? NaN : _js_parse_int(strip(raw))
+            v = raw === nothing ? NaN : _js_parse_int(raw)
             (isfinite(v) && isinteger(v) && v >= 0) ||
                 _vtk_error("appended DataArray needs a non-negative offset")
             push!(appended_offsets, Int(v))
@@ -1487,7 +1758,7 @@ function _vtk_parse_xml(s::String)
         arrs = get(section_arrays, "Points", _VTPArray[])
         length(arrs) == 1 || _vtk_error("Points must hold one DataArray")
         components = arrs[1].components
-        (components !== nothing && strip(components) == "3") ||
+        (components !== nothing && _js_trim(components) == "3") ||
             _vtk_error("Points DataArray must have NumberOfComponents=\"3\"")
         points = values(arrs[1], 3npoints)
     end
@@ -1498,7 +1769,7 @@ function _vtk_parse_xml(s::String)
             for arr in get(section_arrays, "PointData", _VTPArray[])
                 arr.name == normals_name || continue
                 components = arr.components === nothing ? NaN :
-                             _js_parse_int(strip(arr.components))
+                             _js_parse_int(arr.components)
                 components == 3 ||
                     _vtk_error("the Normals DataArray must have NumberOfComponents=\"3\"")
                 normals = values(arr, 3npoints)
@@ -2172,10 +2443,7 @@ end
 function _js_parse_int_radix16(s::AbstractString)
     t = String(s)
     bytes = codeunits(t)
-    i, last = 1, length(bytes)
-    while i <= last && _js_space(bytes[i])
-        i += 1
-    end
+    i, last = _js_trim_range(bytes, 1, length(bytes))
     negative = false
     if i <= last && (bytes[i] == UInt8('+') || bytes[i] == UInt8('-'))
         negative = bytes[i] == UInt8('-')
@@ -2202,14 +2470,7 @@ end
 # Number( pindex ) as an index (the object's default property index).
 function _tmf_number_index(value::Union{Nothing,String})
     value === nothing && return _TMF_ABSENT
-    bytes = codeunits(value)
-    i, j = 1, length(bytes)
-    while i <= j && _js_space(bytes[i])
-        i += 1
-    end
-    while j >= i && _js_space(bytes[j])
-        j -= 1
-    end
+    i, j = _js_trim_range(codeunits(value), 1, ncodeunits(value))
     return _tmf_index(_js_number(value, i, j))
 end
 
@@ -2439,7 +2700,8 @@ object's `pindex` and one without `p2`/`p3` uses `p1`, as for colour groups
 do a malformed or truncated archive, entries that are encrypted or use a
 compression other than stored and deflate, an entry that inflates to more or
 less than its declared size or past $(_TMF_MAX_INFLATED) bytes in total,
-malformed XML or a part that is not valid UTF-8, a missing `_rels/.rels`,
+malformed XML (malformed UTF-8 is read with U+FFFD in its place, as
+TextDecoder does), a missing `_rels/.rels`,
 root model, `resources` or `build`, vertex or property indices outside their
 lists, coordinates that are not finite numbers, colours that are not CSS
 colours, objects without an id, a mesh or components, references to undefined
@@ -4906,7 +5168,7 @@ end
 What [`parse_collada`](@ref) and [`load_collada`](@ref) return, as three.js
 `ColladaLoader.parse` does:
 
-- `scene`: the visual scene the document's `<scene>` instances, a [`Group`](@ref)
+- `scene`: the visual scene that the document's `<scene>` instantiates, a [`Group`](@ref)
   named after it, rotated by (-π/2, 0, 0) for a `Z_UP` asset and scaled by
   the asset's `unit meter` (an empty [`Scene`](@ref) for empty text);
 - `animations`: a vector of [`AnimationClip`](@ref), one per

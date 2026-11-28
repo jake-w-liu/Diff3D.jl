@@ -788,7 +788,6 @@ end
         _sl_3mf(good_model; rels=_sl_rels("/3D/other.model")),                               # missing target
         _sl_3mf(good_model; rels=_sl_rels("/3D/3dmodel.xml")),                               # no model target
         _sl_3mf(replace(good_model, "</model>" => "")),                                      # malformed XML
-        _sl_3mf(replace(good_model, "Diff3D fixture" => "\xff\xfe")),                        # not UTF-8
         _sl_3mf(replace(good_model, r"<build>.*</build>"s => "")),                           # no build
         _sl_tmf(_sl_tetra_object(1), "  <item objectid=\"2\"/>"),                            # undefined item
         _sl_tmf(_sl_tetra_object(1), "  <item/>"),
@@ -1496,4 +1495,115 @@ end
         @test only(asset.scene.children).material.map.wrap_t == :clamp
         @test_throws SystemError Diff3D.ColladaLoader(joinpath(dir, "missing.dae"))
     end
+end
+
+# ------------------------------ review fixes ------------------------------
+# Expectations below were read from three.js r186 (VTKLoader, ThreeMFLoader,
+# ColladaLoader) and DOMParser in headless Chromium on the same bytes.
+
+const _SLR_DAE_HEAD = "<?xml version=\"1.0\"?><COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><asset/>"
+_slr_dae(float_text, p_text; node_attrs="", geometry_attrs="", extra="") = _SLR_DAE_HEAD *
+    "<library_geometries><geometry id=\"g\"$geometry_attrs><mesh><source id=\"p\"><float_array id=\"pa\" count=\"9\">$float_text</float_array>" *
+    "<technique_common><accessor source=\"#pa\" count=\"3\" stride=\"3\"/></technique_common></source>" *
+    "<vertices id=\"v\"><input semantic=\"POSITION\" source=\"#p\"/></vertices><triangles count=\"1\">" *
+    "<input semantic=\"VERTEX\" source=\"#v\" offset=\"0\"/><p>$p_text</p></triangles></mesh></geometry></library_geometries>" *
+    "<library_visual_scenes><visual_scene id=\"s\"><node$node_attrs>$extra<instance_geometry url=\"#g\"/></node></visual_scene>" *
+    "</library_visual_scenes><scene><instance_visual_scene url=\"#s\"/></scene></COLLADA>"
+_slr_vtk_title = "Diff3D review fixture" * " pad"^45
+
+@testset "JavaScript whitespace separates numbers as split(/\\s+/) does" begin
+    nb = "\u00a0"
+    vtk = "# vtk DataFile Version 3.0\n$_slr_vtk_title\nASCII\nDATASET POLYDATA\nPOINTS 4 float\n0 0 0$(nb)1 0 0\n" *
+          "1 1 0 0$(nb)1$(nb)0\nPOLYGONS 1 5\n4 0 1$(nb)2 3\n"
+    for text in (vtk, replace(vtk, nb => "\u2003"), replace(vtk, nb => "\u3000"),
+                 replace(replace(vtk, nb => " "), "\n1 1 0 0" => "\n\u00a01 1 0 0\ufeff"))
+        g = Diff3D.parse_vtk(text)
+        @test g.positions == [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]
+        @test _sl_faces(g) == [0, 1, 2, 0, 2, 3]
+    end
+    # &#160; and a literal U+00A0 inside <float_array> and <p>
+    asset = Diff3D.parse_collada(_slr_dae("0 0 0&#160;1 0 0$(nb)0 1 0", "0$(nb)1 2"))
+    @test only(asset.scene.children).geometry.positions == [0, 0, 0, 1, 0, 0, 0, 1, 0]
+    # U+200B is not JavaScript whitespace
+    @test_throws ArgumentError Diff3D.parse_vtk(replace(vtk, nb => "\u200b"))
+end
+
+@testset "VTK declared counts do not reserve memory the data cannot fill" begin
+    vtp(piece, format, text; extra="") = _sl_vtp(piece, """
+        <Points><DataArray type="Float32" NumberOfComponents="3" format="$format">$text</DataArray></Points>
+        <Polys><DataArray type="Int32" Name="connectivity" format="ascii">0 0 0</DataArray>
+        <DataArray type="Int32" Name="offsets" format="ascii">3</DataArray></Polys>"""; root_attrs="header_type=\"UInt32\"$extra")
+    le32(xs) = reduce(vcat, _sl_le32.(xs))
+    cases = [
+        vtp("NumberOfPoints=\"1099511627776\" NumberOfPolys=\"1\"", "ascii", "0 0 0"),
+        vtp("NumberOfPoints=\"8589934592\" NumberOfPolys=\"1\"", "ascii", "0 0 0"),
+        vtp("NumberOfPoints=\"1\" NumberOfPolys=\"1000000000000\"", "ascii", "0 0 0"),
+        # a self-consistent zlib header declaring one 4 GiB block of 8 bytes
+        vtp("NumberOfPoints=\"357913941\" NumberOfPolys=\"1\"", "binary",
+            base64encode(vcat(le32([1, 4294967292, 0, 8]), UInt8[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+            extra=" compressor=\"vtkZLibDataCompressor\""),
+    ]
+    for text in cases
+        @test_throws ArgumentError Diff3D.parse_vtk(text)
+        @test (@allocated try Diff3D.parse_vtk(text) catch end) < 10_000_000
+    end
+end
+
+@testset "XML well-formedness follows DOMParser" begin
+    # DOMParser reports a parsererror for each: ColladaLoader returns null,
+    # VTKLoader and ThreeMFLoader throw.
+    malformed = [
+        "<!-- a -- b -->", "<!-- a --->", "<a x=\"1\"y=\"2\"/>", "t ]]> u", "t \0 u", "t \v u", "t \f u",
+        "&#1;", "&#xFFFE;", "&# 65;", "&#+65;", "&#x;", "&bogus;", "&nbsp;", "<a x=\"&nbsp;\"/>", "<1a/>",
+        "<a!b/>", "<a 1x=\"1\"/>", "<p:a:b xmlns:p=\"u\"/>", "<p:a/>", "<a p:x=\"1\"/>",
+        "<a xmlns:p=\"\"/>", "<a xmlns:p=\"u\" xmlns:q=\"u\" p:x=\"1\" q:x=\"2\"/>", "<a xmlns:xml=\"u\"/>",
+        "<b xmlns:p=\"u\"/><p:c/>", "<?xml version=\"1.0\"?>", "<? x?>", "<a x=\"\x01\"/>",
+        "<!-- \x02 -->", "<![CDATA[\x03]]>", "\ufffe",
+    ]
+    for frag in malformed
+        @test_throws ArgumentError Diff3D.parse_collada(_slr_dae("0 0 0 1 0 0 0 1 0", "0 1 2"; extra="<extra>$frag</extra>"))
+    end
+    @test_throws ArgumentError Diff3D.parse_collada(" " * _slr_dae("0 0 0 1 0 0 0 1 0", "0 1 2"))
+    # well-formed edge cases DOMParser reads
+    fine = [
+        "<!---->", "<!--->x-->", "<?pi?>", "<?p q?>", "<?xml-stylesheet href=\"s\"?>", "]] ]> ]]x",
+        "&#x10FFFF;&#0000065;&#xd;&#9;&#xFFFD;", "<b xml:lang=\"en\"/>",
+        "<p:b xmlns:p=\"u1\"><p:c xmlns:p=\"u2\" p:x=\"1\"/><p:d p:y=\"2\"/></p:b>",
+        "<b xmlns:p=\"u1\" xmlns:q=\"u2\" p:x=\"1\" q:x=\"2\" x=\"3\"/>", "<b\tc=\"1\"\n d='2'\r\n/>",
+        "<é ü=\"1\"><日本/></é>", "<b xmlns=\"u\"><c xmlns=\"\"/></b>",
+    ]
+    for frag in fine
+        asset = Diff3D.parse_collada(_slr_dae("0 0 0 1 0 0 0 1 0", "0 1 2"; extra="<extra>$frag</extra>"))
+        @test only(asset.scene.children).geometry.positions == [0, 0, 0, 1, 0, 0, 0, 1, 0]
+    end
+    # A CR inside CDATA is normalised as everywhere else in the document.
+    asset = Diff3D.parse_collada(_slr_dae("0 0 0 1 0 0 0 1 0", "0 1 2"; node_attrs=" name=\"n\"",
+                                          geometry_attrs=" name=\"g\""))
+    @test only(asset.scene.children).name == "n"
+    doc = Diff3D._xml_parse("<a><![CDATA[l1\r\nl2\rl3]]></a>", "XML")
+    @test Diff3D._xml_text(doc, doc.root) == "l1\nl2\nl3"
+end
+
+@testset "malformed UTF-8 is decoded as TextDecoder does" begin
+    # each maximal ill-formed subsequence becomes one U+FFFD
+    rep(bytes) = Diff3D._utf8_replace_invalid(String(copy(bytes)))
+    @test rep(UInt8[0x61, 0xe9, 0x62]) == "a\ufffdb"
+    @test rep(UInt8[0xc0, 0x80]) == "\ufffd\ufffd"
+    @test rep(UInt8[0xe0, 0x80, 0x80]) == "\ufffd\ufffd\ufffd"
+    @test rep(UInt8[0xed, 0xa0, 0x80]) == "\ufffd\ufffd\ufffd"
+    @test rep(UInt8[0xf4, 0x90, 0x80, 0x80]) == "\ufffd"^4
+    @test rep(UInt8[0xe6, 0x97, 0x41]) == "\ufffdA"
+    @test rep(UInt8[0xf0, 0x9f, 0x98]) == "\ufffd"
+    @test rep(UInt8[0xe6, 0x97, 0xa5, 0xff]) == "日\ufffd"
+    # three.js reads these documents; names keep the replacement characters
+    dae = Vector{UInt8}(codeunits(_slr_dae("0 0 0 1 0 0 0 1 0", "0 1 2"; node_attrs=" name=\"n\xe9\xff\"")))
+    asset = Diff3D.parse_collada(String(dae))
+    @test only(asset.scene.children).name == "n\ufffd\ufffd"
+    model = _sl_model("<basematerials id=\"5\"><base name=\"r\xe9d\" displaycolor=\"#FF0000\"/></basematerials>" *
+                      _sl_tetra_object(1; attrs="name=\"n\xc0\x80m\" pid=\"5\" pindex=\"0\""), "  <item objectid=\"1\"/>")
+    object = only(Diff3D.parse_3mf(_sl_3mf(model)).children)
+    @test object.name == "n\ufffd\ufffdm"
+    @test only(object.children).name == "n\ufffd\ufffdm"
+    vtp = replace(_SL_VTP_ASCII, "<PolyData>" => "<!-- caf\xe9 --><PolyData>")
+    @test Diff3D.parse_vtk(vtp).positions == Diff3D.parse_vtk(_SL_VTP_ASCII).positions
 end
