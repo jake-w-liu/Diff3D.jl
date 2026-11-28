@@ -2065,3 +2065,342 @@ function get_point(c::DecoratedTorusKnot5c, t::Real)
     r = 1 + 0.5 * (cos(5 * fi) + 0.4 * cos(20 * fi))
     return _scaled_point(cos(4 * fi) * r, sin(4 * fi) * r, 0.35 * sin(15 * fi), c.scale)
 end
+
+# ========================== utils/GeometryCompressionUtils.js ==========================
+
+# Assignment into a JavaScript integer typed array (ToInt8, ToUint8, ToInt16,
+# ToUint16): truncate, wrap modulo 2^bits; NaN and ±Inf become 0.
+@inline function _js_typed(::Type{T}, x::Float64) where {T<:Union{Int8,UInt8,Int16,UInt16}}
+    isfinite(x) || return zero(T)
+    U = T === Int8 ? UInt8 : T === Int16 ? UInt16 : T
+    return reinterpret(T, U(mod(trunc(x), 2.0^(8 * sizeof(T)))))
+end
+
+# parseInt( number ) reads the digits of String( number ): the integer part in
+# decimal notation (1e-6 <= |x| < 1e21), else the leading digit of the
+# exponent notation that JavaScript prints.
+function _js_parse_int(x::Float64)
+    ax = abs(x)
+    (iszero(ax) || 1e-6 <= ax < 1e21) && return trunc(x)
+    digit = Float64(first(string(ax)) - '0')
+    return x < 0 ? -digit : digit
+end
+
+# Attribute values as three.js holds them in a Float32Array.
+function _compression_values(data::AbstractVector, item_size::Int, n_vertices::Int, context::String,
+                             label::String)
+    n = item_size * n_vertices
+    (isempty(data) || n == 0) && throw(ArgumentError("$context: the geometry has no $label"))
+    _vertex_attribute_cover(data, item_size, n_vertices, context, label)
+    values = [Float64(Float32(data[i])) for i in 1:n]
+    all(isfinite, values) || throw(ArgumentError("$context: $label must be finite"))
+    return values
+end
+
+"""
+    PackedNormals
+
+Normals compressed by [`compress_normals`](@ref): `data` holds `item_size`
+integers per vertex (`UInt8` triples for `:default`, `Int8` or `Int16` pairs
+for `:oct1byte` and `:oct2byte`, `UInt16` pairs for `:angles`), as the
+normalized attribute three.js stores; [`decode_normals`](@ref) inverts the
+encoding.
+"""
+struct PackedNormals{T<:Integer}
+    data::Vector{T}
+    item_size::Int
+    method::Symbol
+end
+
+# defaultEncode (GeometryCompressionUtils.js:232-261).
+@inline _default_encode_1(x::Float64) = _js_typed(UInt8, _js_round((x + 1) * 0.5 * 255))
+@inline _default_encode_2(x::Float64) = _js_typed(UInt16, _js_round((x + 1) * 0.5 * 65535))
+
+# octEncodeVec3 (GeometryCompressionUtils.js:311-354).
+@inline function _oct_encode_vec3(x0::Float64, y0::Float64, z0::Float64, ceil_x::Bool, ceil_y::Bool,
+                                  ::Type{T}, half::Float64) where {T}
+    x = x0 / (abs(x0) + abs(y0) + abs(z0))
+    y = y0 / (abs(x0) + abs(y0) + abs(z0))
+    if z0 < 0
+        tempx = (1 - abs(y)) * (x >= 0 ? 1 : -1)
+        tempy = (1 - abs(x)) * (y >= 0 ? 1 : -1)
+        x = tempx
+        y = tempy
+        diff = 1 - abs(x) - abs(y)
+        if diff > 0
+            diff += 0.001
+            x += x > 0 ? diff / 2 : -diff / 2
+            y += y > 0 ? diff / 2 : -diff / 2
+        end
+    end
+    ex = x * half + (x < 0 ? 1 : 0)
+    ey = y * half + (y < 0 ? 1 : 0)
+    return (_js_typed(T, ceil_x ? ceil(ex) : floor(ex)), _js_typed(T, ceil_y ? ceil(ey) : floor(ey)))
+end
+
+# octDecodeVec2 (GeometryCompressionUtils.js:358-395).
+@inline function _oct_decode_vec2(qx::Integer, qy::Integer, one_byte::Bool)
+    x = Float64(qx)
+    y = Float64(qy)
+    if one_byte
+        x /= x < 0 ? 127 : 128
+        y /= y < 0 ? 127 : 128
+    else
+        x /= x < 0 ? 32767 : 32768
+        y /= y < 0 ? 32767 : 32768
+    end
+    z = 1 - abs(x) - abs(y)
+    if z < 0
+        tmpx = x
+        x = (1 - abs(y)) * (x >= 0 ? 1 : -1)
+        y = (1 - abs(tmpx)) * (y >= 0 ? 1 : -1)
+    end
+    len = sqrt(x * x + y * y + z * z)
+    return (x / len, y / len, z / len)
+end
+
+# octEncodeBest (GeometryCompressionUtils.js:272-309): the floor/ceil
+# combination whose decoded normal has the largest cosine to the input.
+function _oct_encode_best(x::Float64, y::Float64, z::Float64, ::Type{T}) where {T}
+    one_byte = T === Int8
+    half = one_byte ? 127.5 : 32767.5
+    best = _oct_encode_vec3(x, y, z, false, false, T, half)
+    d = _oct_decode_vec2(best[1], best[2], one_byte)
+    best_cos = x * d[1] + y * d[2] + z * d[3]
+    for (cx, cy) in ((true, false), (false, true), (true, true))
+        oct = _oct_encode_vec3(x, y, z, cx, cy, T, half)
+        d = _oct_decode_vec2(oct[1], oct[2], one_byte)
+        current = x * d[1] + y * d[2] + z * d[3]
+        if current > best_cos
+            best = oct
+            best_cos = current
+        end
+    end
+    return best
+end
+
+"""
+    compress_normals(geometry, method=:default) -> PackedNormals
+
+Quantize the vertex normals of `geometry` (three.js
+`GeometryCompressionUtils.compressNormals`), read as three.js holds them in
+a `Float32Array`. `method` is `:default` (three bytes,
+`round((n + 1) / 2 * 255)` per component), `:oct1byte` or `:oct2byte` (two
+`Int8` or `Int16` octahedral coordinates, choosing the floor/ceil rounding
+whose decoded normal is closest) or `:angles` (two `UInt16`s for the azimuth
+and `z`; three.js's `'DEFAULT'`, `'OCT1Byte'`, `'OCT2Byte'` and `'ANGLES'`).
+Integer conversion wraps as JavaScript typed arrays do. three.js replaces
+the geometry's normal attribute; Diff3D returns the packed data and leaves
+`geometry` unchanged. A geometry without normals, non-finite normals or an
+unknown method raise `ArgumentError` (three.js logs an error and then fails
+or leaves the normals unpacked).
+"""
+function compress_normals(geometry::BufferGeometry, method::Symbol=:default)
+    method in (:default, :oct1byte, :oct2byte, :angles) ||
+        throw(ArgumentError("compress_normals method must be :default, :oct1byte, :oct2byte or :angles, got :$method"))
+    _validate_geometry_vertex_count(geometry, "compress_normals")
+    values = _compression_values(geometry.normals, 3, geometry.n_vertices, "compress_normals", "normals")
+    count = geometry.n_vertices
+    if method === :default
+        return PackedNormals([_default_encode_1(x) for x in values], 3, method)
+    end
+    T = method === :oct1byte ? Int8 : method === :oct2byte ? Int16 : UInt16
+    data = Vector{T}(undef, 2count)
+    for v in 1:count
+        x, y, z = values[3v - 2], values[3v - 1], values[3v]
+        if method === :angles
+            # anglesEncode (GeometryCompressionUtils.js:263-270).
+            data[2v - 1] = _js_typed(UInt16, _js_parse_int(0.5 * (1.0 + atan(y, x) / Float64(π)) * 65535))
+            data[2v] = _js_typed(UInt16, _js_parse_int(0.5 * (1.0 + z) * 65535))
+        else
+            data[2v - 1], data[2v] = _oct_encode_best(x, y, z, T)
+        end
+    end
+    return PackedNormals(data, 2, method)
+end
+
+"""
+    decode_normals(packed::PackedNormals) -> Vector{Float64}
+
+Flat `xyz` normals from [`compress_normals`](@ref) data: `q / 255 * 2 - 1`
+per component for `:default`; three.js's own octahedral decoder
+(`octDecodeVec2`, unit length) for `:oct1byte` and `:oct2byte`; and for
+`:angles` the unit vector with azimuth `(2q₁ / 65535 - 1)π` and
+`z = 2q₂ / 65535 - 1`.
+"""
+function decode_normals(packed::PackedNormals)
+    data = packed.data
+    method = packed.method
+    if method === :default
+        (packed.item_size == 3 && eltype(data) === UInt8 && length(data) % 3 == 0) ||
+            throw(ArgumentError("decode_normals: :default data must be UInt8 triples"))
+        return [Float64(q) / 255 * 2 - 1 for q in data]
+    end
+    method in (:oct1byte, :oct2byte, :angles) ||
+        throw(ArgumentError("decode_normals: unknown method :$method"))
+    (packed.item_size == 2 && iseven(length(data))) ||
+        throw(ArgumentError("decode_normals: :$method data must be pairs"))
+    out = Vector{Float64}(undef, 3 * (length(data) ÷ 2))
+    for v in 1:(length(data) ÷ 2)
+        a, b = data[2v - 1], data[2v]
+        if method === :angles
+            phi = (Float64(a) / 65535 * 2 - 1) * Float64(π)
+            z = Float64(b) / 65535 * 2 - 1
+            s = sqrt(max(0.0, 1 - z * z))
+            out[3v - 2], out[3v - 1], out[3v] = s * cos(phi), s * sin(phi), z
+        else
+            out[3v - 2], out[3v - 1], out[3v] = _oct_decode_vec2(a, b, method === :oct1byte)
+        end
+    end
+    return out
+end
+
+"""
+    PackedPositions
+
+Positions quantized by [`compress_positions`](@ref): `UInt16` triples and
+three.js's decode matrix (`quantizedEncode`) in three.js's element order;
+after three.js's transpose it holds the scale `(max - min) / 65535` on the
+diagonal and the minimum corner in elements 4, 8 and 12.
+"""
+struct PackedPositions
+    data::Vector{UInt16}
+    decode_matrix::Mat4{Float64}
+end
+
+"""
+    PackedUvs
+
+UVs compressed by [`compress_uvs`](@ref): `UInt16` pairs. With `normalized`
+they encode `round((uv + 1) / 2 * 65535)`; otherwise they are quantized over
+the UV range and `decode_matrix` is three.js's 3×3 decode matrix
+(`quantizedEncodeUV`, three.js element order: scale in elements 1 and 5,
+minimum in elements 3 and 6).
+"""
+struct PackedUvs
+    data::Vector{UInt16}
+    normalized::Bool
+    decode_matrix::Mat3{Float64}
+end
+
+# quantizedEncode / quantizedEncodeUV (GeometryCompressionUtils.js:407-527)
+# with 2 bytes: per-axis Float32 minimum and maximum and Float32 multiplier.
+function _quantized_encode(values::Vector{Float64}, dims::Int)
+    # Number.MAX_VALUE stored in a Float32Array is Infinity.
+    lo = fill(Inf32, dims)
+    hi = fill(-Inf32, dims)
+    for i in 1:dims:length(values), k in 1:dims
+        lo[k] = Float32(min(Float64(lo[k]), values[i + k - 1]))
+        hi[k] = Float32(max(Float64(hi[k]), values[i + k - 1]))
+    end
+    segments = 65535.0
+    scale = [(Float64(hi[k]) - Float64(lo[k])) / segments for k in 1:dims]
+    multiplier = [hi[k] != lo[k] ? Float64(Float32(segments / (Float64(hi[k]) - Float64(lo[k])))) : 0.0
+                  for k in 1:dims]
+    data = Vector{UInt16}(undef, length(values))
+    for i in 1:dims:length(values), k in 1:dims
+        data[i + k - 1] = _js_typed(UInt16, floor((values[i + k - 1] - Float64(lo[k])) * multiplier[k]))
+    end
+    return data, Float64.(lo), scale
+end
+
+"""
+    compress_positions(geometry) -> PackedPositions
+
+Quantize the vertex positions of `geometry` to 16 bits per component over
+their bounding box (three.js `GeometryCompressionUtils.compressPositions`),
+reading them as three.js holds them in a `Float32Array`; the decode matrix
+three.js builds is returned with the data. three.js r186 replaces the
+position attribute and drops that matrix; Diff3D leaves `geometry`
+unchanged. Decode with [`decode_positions`](@ref). A geometry without
+vertices or with non-finite positions raises `ArgumentError`.
+"""
+function compress_positions(geometry::BufferGeometry)
+    _validate_geometry_vertex_count(geometry, "compress_positions")
+    values = _compression_values(geometry.positions, 3, geometry.n_vertices, "compress_positions",
+                                 "positions")
+    data, lo, scale = _quantized_encode(values, 3)
+    # Matrix4.scale, elements[12..14] = min, then transpose.
+    m = Mat4((scale[1], 0.0, 0.0, lo[1], 0.0, scale[2], 0.0, lo[2],
+              0.0, 0.0, scale[3], lo[3], 0.0, 0.0, 0.0, 1.0))
+    return PackedPositions(data, m)
+end
+
+"""
+    decode_positions(packed::PackedPositions) -> Vector{Float64}
+
+Flat `xyz` positions `min + q * (max - min) / 65535` from
+[`compress_positions`](@ref) data.
+"""
+function decode_positions(packed::PackedPositions)
+    e = packed.decode_matrix.e
+    data = packed.data
+    length(data) % 3 == 0 || throw(ArgumentError("decode_positions: data must be triples"))
+    scale = (e[1], e[6], e[11])
+    offset = (e[4], e[8], e[12])
+    return [offset[(i - 1) % 3 + 1] + Float64(data[i]) * scale[(i - 1) % 3 + 1] for i in eachindex(data)]
+end
+
+"""
+    compress_uvs(geometry) -> PackedUvs
+
+Compress the UVs of `geometry` to 16 bits per component (three.js
+`GeometryCompressionUtils.compressUvs`), reading them as three.js holds them
+in a `Float32Array`: when every value lies in `[-1, 1]` as
+`round((uv + 1) / 2 * 65535)`, otherwise quantized over their range with a
+decode matrix. three.js replaces the uv attribute and, in the quantized case,
+drops the matrix; Diff3D returns both and leaves `geometry` unchanged.
+Decode with [`decode_uvs`](@ref). A geometry without UVs or with non-finite
+UVs raises `ArgumentError`.
+"""
+function compress_uvs(geometry::BufferGeometry)
+    _validate_geometry_vertex_count(geometry, "compress_uvs")
+    values = _compression_values(geometry.uvs, 2, geometry.n_vertices, "compress_uvs", "uvs")
+    lo, hi = extrema(values)
+    if lo >= -1.0 && hi <= 1.0
+        return PackedUvs([_default_encode_2(x) for x in values], true, Mat3())
+    end
+    data, low, scale = _quantized_encode(values, 2)
+    # Matrix3.makeScale, elements[6..7] = min, then transpose.
+    m = Mat3((scale[1], 0.0, low[1], 0.0, scale[2], low[2], 0.0, 0.0, 1.0))
+    return PackedUvs(data, false, m)
+end
+
+"""
+    decode_uvs(packed::PackedUvs) -> Vector{Float64}
+
+Flat UVs from [`compress_uvs`](@ref) data: `q / 65535 * 2 - 1` when
+`normalized`, otherwise `min + q * (max - min) / 65535`.
+"""
+function decode_uvs(packed::PackedUvs)
+    data = packed.data
+    iseven(length(data)) || throw(ArgumentError("decode_uvs: data must be pairs"))
+    packed.normalized && return [Float64(q) / 65535 * 2 - 1 for q in data]
+    e = packed.decode_matrix.e
+    return [isodd(i) ? e[3] + Float64(data[i]) * e[1] : e[6] + Float64(data[i]) * e[5]
+            for i in eachindex(data)]
+end
+
+# ========================== utils/ColorUtils.js ==========================
+
+"""
+    color_from_kelvin(kelvin) -> Color3{Float64}
+
+Approximate color of a black body at `kelvin` (three.js
+`ColorUtils.setKelvin`, Tanner Helland's fit): the temperature is clamped to
+`[1000, 40000]`, the sRGB channels are computed by the fit and clamped to
+`[0, 255]`, and the color is returned in the linear working space, as
+three.js `Color.setRGB(r, g, b, SRGBColorSpace)` stores it. `NaN` raises
+`ArgumentError` (three.js produces a `NaN` color).
+"""
+function color_from_kelvin(kelvin::Real)
+    k = Float64(kelvin)
+    isnan(k) && throw(ArgumentError("color_from_kelvin: kelvin must not be NaN"))
+    temp = max(1000.0, min(40000.0, k)) / 100
+    r = temp <= 66 ? 255.0 : 329.698727446 * (temp - 60)^-0.1332047592
+    g = temp <= 66 ? 99.4708025861 * log(temp) - 161.1195681661 :
+        288.1221695283 * (temp - 60)^-0.0755148492
+    b = temp >= 66 ? 255.0 : temp <= 19 ? 0.0 : 138.5177312231 * log(temp - 10) - 305.0447927307
+    channel(c) = max(0.0, min(255.0, c)) / 255
+    return _color_to_working(Color3(channel(r), channel(g), channel(b)), :srgb)
+end

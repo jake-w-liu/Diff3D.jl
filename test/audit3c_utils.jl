@@ -1046,3 +1046,126 @@ end
         @test Float64.(Float32.(geometry.positions[1:6])) == head
     end
 end
+
+# ---------------------------------------------------------------------------
+# utils/GeometryCompressionUtils.js and utils/ColorUtils.js
+# ---------------------------------------------------------------------------
+
+# Normals with the encoders' edge cases (axes, a zero normal, atan2 near -π,
+# a non-unit normal that wraps, negative z), then unit and non-unit random
+# ones; random positions and UVs outside [-1, 1].
+function compression_edge_geometry()
+    r = lcg_unit(11)
+    special = [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0),
+               (0.0, 0.0, -1.0), (0.0, 0.0, 0.0), (0.6, 0.8, 0.0), (-0.6, -0.8, 0.0), (-1.0, -1e-12, 0.0),
+               (1.5, -2.0, 0.3), (0.577, 0.577, -0.577), (-0.3, 0.2, -0.9), (0.999, -0.04, -0.02)]
+    normals = Float64[]
+    for s in special
+        append!(normals, s)
+    end
+    for k in 1:26
+        v = [2r() - 1, 2r() - 1, 2r() - 1]
+        isodd(k) && (v ./= sqrt(sum(abs2, v)))
+        append!(normals, v)
+    end
+    n = length(normals) ÷ 3
+    positions = [10r() - 5 for _ in 1:3n]
+    uvs = [3r() - 1 for _ in 1:2n]
+    return BufferGeometry(positions, normals, uvs, Int[], n, 0)
+end
+
+integer_checksum(a) = sum(((i - 1) % 7 + 1) * Int(x) for (i, x) in enumerate(a))
+
+@testset "Geometry compression matches three.js GeometryCompressionUtils" begin
+    knot = TorusKnotGeometry(radius=1.0, tube=0.3, tubular_segments=24, radial_segments=6)
+    edge = compression_edge_geometry()
+    # compressNormals( geometry, method ) attribute arrays, as checksums and
+    # (edge geometry) leading entries (GeometryCompressionUtils.js:21-120).
+    checksums = Dict(
+        (:knot, :default) => 260807, (:knot, :oct1byte) => 1450, (:knot, :oct2byte) => 245830,
+        (:knot, :angles) => 44324055, (:edge, :default) => 57524, (:edge, :oct1byte) => -344,
+        (:edge, :oct2byte) => -109109, (:edge, :angles) => 10320451)
+    eltypes = Dict(:default => UInt8, :oct1byte => Int8, :oct2byte => Int16, :angles => UInt16)
+    for ((name, method), checksum) in checksums
+        geometry = name === :knot ? knot : edge
+        packed = Diff3D.compress_normals(geometry, method)
+        @test eltype(packed.data) === eltypes[method]
+        @test length(packed.data) == packed.item_size * geometry.n_vertices
+        @test integer_checksum(packed.data) == checksum
+    end
+    @test Diff3D.compress_normals(edge, :default).data[1:42] ==
+          [255, 128, 128, 0, 128, 128, 128, 255, 128, 128, 0, 128, 128, 128, 255, 128, 128, 0, 128, 128,
+           128, 204, 230, 128, 51, 25, 128, 0, 127, 128, 63, 129, 166, 201, 201, 54, 89, 153, 13, 255, 122, 125]
+    # (0, 0, -1) wraps to -128 in the Int8Array (127.5 ceils to 128).
+    @test Diff3D.compress_normals(edge, :oct1byte).data[1:28] ==
+          [127, 0, -127, 0, 0, 127, 0, -127, 0, 0, -128, -128, 0, 0, 55, 73, -54, -72, -127, 0, 50, -67,
+           86, 85, -109, 101, 123, -7]
+    @test Diff3D.compress_normals(edge, :oct2byte).data[1:28] ==
+          [32767, 0, -32767, 0, 0, 32767, 0, -32767, 0, 0, -32768, -32768, 0, 0, 14043, 18725, -14043,
+           -18724, -32767, 0, 12935, -17246, 21845, 21845, -28086, 25746, 31530, -1856]
+    # (-1, -1e-12, 0): parseInt( 1.00…e-8 ) reads 1 (anglesEncode).
+    @test Diff3D.compress_normals(edge, :angles).data[1:28] ==
+          [32767, 32767, 65535, 32767, 49151, 32767, 16383, 32767, 32767, 65535, 32767, 0, 32767, 32767,
+           42439, 32767, 9671, 32767, 1, 32767, 23095, 42597, 40959, 13860, 59402, 3276, 32350, 32112]
+    # Inverse decoders reproduce unit normals to the quantization step.
+    tolerances = Dict(:default => 0.006, :oct1byte => 0.021, :oct2byte => 8e-5, :angles => 7e-4)
+    for (method, tol) in tolerances
+        decoded = Diff3D.decode_normals(Diff3D.compress_normals(knot, method))
+        @test maximum(abs.(decoded .- knot.normals)) <= tol
+    end
+
+    # compressPositions / compressUvs data and the decode matrices quantizedEncode
+    # and quantizedEncodeUV build (GeometryCompressionUtils.js:407-527).
+    for (geometry, position_sum, uv_sum, matrix) in (
+            (knot, 66455126, 70723321,
+             [4.94763390408725e-5, 0, 0, -1.4424411058425903, 0, 4.965133031063789e-5, 0, -1.6261155605316162,
+              0, 0, 2.440874460333407e-5, -0.7998121380805969, 0, 0, 0, 1]),
+            (edge, 14530462, 9769682,
+             [0.00014318464876831083, 0, 0, -4.4242401123046875, 0, 0.00014144630865782598, 0, -4.858930587768555,
+              0, 0, 0.00014998837685870607, -4.909678936004639, 0, 0, 0, 1]))
+        packed = Diff3D.compress_positions(geometry)
+        @test integer_checksum(packed.data) == position_sum
+        @test collect(packed.decode_matrix.e) == matrix
+        @test maximum(abs.(Diff3D.decode_positions(packed) .- geometry.positions)) <= maximum(matrix[[1, 6, 11]])
+        uvs = Diff3D.compress_uvs(geometry)
+        @test integer_checksum(uvs.data) == uv_sum
+        @test uvs.normalized == (geometry === knot)
+        @test maximum(abs.(Diff3D.decode_uvs(uvs) .- geometry.uvs)) <= 5e-5
+    end
+    @test collect(Diff3D.compress_uvs(edge).decode_matrix.e) ==
+          [4.37968108495222e-5, 0, -0.9193439483642578, 0, 4.433924449502426e-5, -0.9428562521934509, 0, 0, 1]
+    scaled = Diff3D.clone(knot)
+    scaled.uvs = scaled.uvs .* 2.5 .- 0.3
+    @test integer_checksum(Diff3D.compress_uvs(scaled).data) == 49696956
+    @test knot.normals == TorusKnotGeometry(radius=1.0, tube=0.3, tubular_segments=24, radial_segments=6).normals
+
+    @test_throws ArgumentError Diff3D.compress_normals(knot, :oct)
+    @test_throws ArgumentError Diff3D.compress_normals(BufferGeometry([0.0, 0, 0], Float64[], Float64[], Int[], 1, 0))
+    @test_throws ArgumentError Diff3D.compress_positions(BufferGeometry())
+    bad = Diff3D.clone(knot)
+    bad.positions[5] = NaN
+    @test_throws ArgumentError Diff3D.compress_positions(bad)
+end
+
+@testset "color_from_kelvin matches three.js ColorUtils.setKelvin" begin
+    # setKelvin( new Color(), k ).toArray() (ColorUtils.js:22-74).
+    expected = [
+        0 => (1.0, 0.05767092230852974, 0.0), 1000 => (1.0, 0.05767092230852974, 0.0),
+        1500 => (1.0, 0.15070518072394382, 0.0), 1900 => (1.0, 0.22985416741107562, 0.0),
+        2000 => (1.0, 0.24963514929018019, 0.004355451817145598),
+        2700 => (1.0, 0.384996332512617, 0.09622815040414821),
+        3500 => (1.0, 0.530398553914474, 0.2656410734124271),
+        5000 => (1.0, 0.7759183875406719, 0.6167382259478024),
+        6500 => (1.0, 0.9920793408468109, 0.9563375706713277), 6600 => (1.0, 1.0, 1.0),
+        6601 => (1.0, 0.9701872310219943, 1.0), 7000 => (0.8930266958074644, 0.8890669704422056, 1.0),
+        10000 => (0.5886807136699941, 0.7016148631853393, 1.0),
+        25000 => (0.37073267025128454, 0.5386327786837365, 1.0),
+        40000 => (0.31251278597569726, 0.4882520843444766, 1.0),
+        50000 => (0.31251278597569726, 0.4882520843444766, 1.0),
+        Inf => (0.31251278597569726, 0.4882520843444766, 1.0), -Inf => (1.0, 0.05767092230852974, 0.0)]
+    for (kelvin, rgb) in expected
+        c = Diff3D.color_from_kelvin(kelvin)
+        @test (c.r, c.g, c.b) == rgb
+    end
+    @test_throws ArgumentError Diff3D.color_from_kelvin(NaN)
+end
