@@ -688,6 +688,7 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
     meshes = collect_meshes(scene)
     _prepare_morph_render_meshes!(meshes)
     _append_skinned_render_meshes!(meshes, scene)
+    _prepare_displaced_render_meshes!(meshes)
     instanced = collect_instanced(scene)
     depth = Matrix{Float64}(undef, res, _shadow_depth_columns(light, res, cube))
     return _compute_shadow_map_from_drawables(meshes, instanced, light, depth;

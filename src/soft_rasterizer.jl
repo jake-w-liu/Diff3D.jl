@@ -786,6 +786,21 @@ end
     end
 end
 
+# The soft image model composites by coverage and depth; it has no framebuffer
+# blend equation, so a material whose blending is not NormalBlending is rejected
+# instead of being drawn as if it were opaque.
+function _soft_check_blending(material::AbstractMaterial)
+    material_blending(material).mode === :normal ||
+        throw(ArgumentError("soft_render_scene does not support blending :$(material_blending(material).mode); use render! for blended materials"))
+    # The soft image model shades per face; a bump map needs per-pixel normals.
+    _material_bump_active(material) &&
+        throw(ArgumentError("soft_render_scene shades per face and cannot apply bump_map; use render!"))
+    # Soft coverage has no per-fragment discard.
+    _material_alpha_hash(material) &&
+        throw(ArgumentError("soft_render_scene cannot apply alpha_hash; use render!"))
+    return nothing
+end
+
 @inline _soft_near_value(v::Vec4, eps) =
     v.z + v.w - eps * abs(v.w)
 @inline _soft_far_value(v::Vec4, eps) =
@@ -1378,6 +1393,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
             scene_workspace.skinned_meshes,scene_workspace.skinning_matrices,
             scene_workspace.morph_positions; layer_mask=layer_mask)
     end
+    _prepare_displaced_render_meshes!(meshes)
     instanced = scene_workspace === nothing ? _collect_instanced_into!(InstancedMesh[],scene) :
         _collect_instanced_into!(scene_workspace.instanced,scene)
     _filter_object_layers!(instanced,nothing,layer_mask)
@@ -1398,6 +1414,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         _validate_triangle_geometry_indices(geo, "soft_render_scene")
         mesh.material isa AbstractMaterial ||
             throw(ArgumentError("soft_render_scene mesh material must be an AbstractMaterial"))
+        _soft_check_blending(mesh.material)
         selected = _draw_face_range(geo)
         isempty(selected) && continue
         total_vertices = _geometry_checked_add(
@@ -1409,6 +1426,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     for object in instanced
         geo = _instanced_geometry(object)
         _validate_triangle_geometry_indices(geo,"soft_render_scene")
+        _soft_check_blending(_instanced_material(object))
+        _check_instanced_bump(_instanced_material(object), "soft_render_scene")
         selected = _draw_face_range(geo)
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue
