@@ -2350,11 +2350,36 @@ function _web_skin_json_sizehint(obj::SkinnedMesh, geo::BufferGeometry)
                              _web_byte_array_sizehint(n_index_nums))
 end
 
-function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8})
+# World matrices of `obj` and its ancestors, memoised in `worlds`: each is
+# world(parent) * local, the product compute_world_matrix forms, so the values are
+# bit-identical while a skeleton costs one matrix product per distinct ancestor
+# instead of one root walk per bone.
+function _web_memo_world_matrix!(worlds::IdDict{AbstractObject3D,Mat4{Float64}},
+                                 obj::AbstractObject3D)
+    cached = get(worlds, obj, nothing)
+    cached === nothing || return cached
+    chain = AbstractObject3D[]
+    node = obj
+    while node !== nothing && !haskey(worlds, node)
+        push!(chain, node)
+        node = get_parent(node)
+    end
+    world = node === nothing ? nothing : worlds[node]
+    for link in Iterators.reverse(chain)
+        local_matrix = compute_local_matrix(link)
+        world = world === nothing ? local_matrix : world * local_matrix
+        worlds[link] = world
+    end
+    return world
+end
+
+function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
+                              worlds::IdDict{AbstractObject3D,Mat4{Float64}}=
+                                  IdDict{AbstractObject3D,Mat4{Float64}}())
     rot = get_rotation(bone)
     parent = get_parent(bone)
     parent_id = parent === nothing ? 0 : parent.id
-    parent_matrix = parent === nothing ? Mat4() : compute_world_matrix(parent)
+    parent_matrix = parent === nothing ? Mat4() : _web_memo_world_matrix!(worlds, parent)
     write(io, "{\"id\":")
     _web_print_int(io, bone.id)
     write(io, ",\"name\":")
@@ -2362,7 +2387,7 @@ function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8})
     write(io, ",\"parentId\":")
     _web_print_int(io, parent_id)
     write(io, ",\"matrix\":")
-    _js_write_mat(io, compute_world_matrix(bone), num_buf)
+    _js_write_mat(io, _web_memo_world_matrix!(worlds, bone), num_buf)
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_matrix, num_buf)
     write(io, ",\"basePosition\":")
@@ -2395,9 +2420,10 @@ function _web_write_skin_json(io::IO, obj, geo::BufferGeometry, num_buf::Vector{
     write(io, ",\"weights\":")
     _js_write_skin_weights_array(io, obj.skin_weights, num_buf)
     write(io, ",\"bones\":[")
+    bone_worlds = IdDict{AbstractObject3D,Mat4{Float64}}()
     for (i, bone) in enumerate(obj.skeleton.bones)
         i == 1 || write(io, ',')
-        _web_write_bone_json(io, bone, num_buf)
+        _web_write_bone_json(io, bone, num_buf, bone_worlds)
     end
     write(io, "],\"bindInverses\":[")
     for i in eachindex(obj.skeleton.bones)

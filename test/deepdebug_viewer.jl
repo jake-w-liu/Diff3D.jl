@@ -177,3 +177,35 @@ end
     @test Diff3D._web_material_toon_steps(MeshToonMaterial(gradient_steps=2)) == 2.0
     @test Diff3D._web_material_toon_steps(MeshLambertMaterial()) == 3.0
 end
+
+@testset "exported skeletons compute each bone world matrix once" begin
+    # A 120-bone chain: each bone's exported world and parent matrices must equal
+    # compute_world_matrix bit for bit (the JSON writes the shortest round-trip form), while the
+    # memo holds one entry per bone, so the skeleton costs one local-matrix product per bone
+    # rather than one root walk per bone (RP-5; three.js updateMatrixWorld is one traversal).
+    nb = 120
+    bones = [Bone() for _ in 1:nb]
+    for i in 2:nb
+        add!(bones[i-1], bones[i])
+        bones[i].position = Vec3(0.0, 0.01, 0.0)
+        bones[i].rotation = Euler(0.001i, 0.0, 0.002)
+        bones[i].scale = Vec3(1.0 + 1e-3i, 1.0, 1.0)
+    end
+    root = Group(); root.position = Vec3(0.5, -0.25, 1.0); add!(root, bones[1])
+    worlds = IdDict{Diff3D.AbstractObject3D,Mat4{Float64}}()
+    @test Diff3D._web_memo_world_matrix!(worlds, bones[end]) === compute_world_matrix(bones[end])
+    @test length(worlds) == nb + 1
+    @test all(b -> worlds[b] === compute_world_matrix(b), bones)
+    geo = BoxGeometry(width=0.2, height=0.2, depth=0.2)
+    skin = SkinnedMesh(geo, MeshStandardMaterial(),
+                       Skeleton(bones, [mat4_inverse(compute_world_matrix(b)) for b in bones]),
+                       fill((1, nb, 1, 1), geo.n_vertices), fill((0.5, 0.5, 0.0, 0.0), geo.n_vertices))
+    io = IOBuffer()
+    Diff3D._web_write_skin_json(io, skin, geo, Diff3D._web_num_buffer())
+    parsed = Diff3D._json_parse("{" * String(take!(io)) * "}")
+    exported = parsed["skin"]["bones"]
+    @test length(exported) == nb
+    @test all(i -> Float64.(exported[i]["matrix"]) == collect(compute_world_matrix(bones[i]).e), 1:nb)
+    @test all(i -> Float64.(exported[i]["parentMatrix"]) ==
+                   collect(compute_world_matrix(get_parent(bones[i])).e), 1:nb)
+end
