@@ -1109,3 +1109,92 @@ function _pen_path_from_json!(path::_PenPath, json::AbstractDict)
     path.current_point = _curve_json_vec(json, "currentPoint", 2)
     return path
 end
+
+# ============================ Texture metadata ============================
+
+const _AnyTexture = Union{Texture,CubeTexture}
+
+"""
+    texture_uuid(texture::Union{Texture,CubeTexture}) -> String
+
+The texture's UUID (three.js `Texture.uuid`), generated with
+[`generate_uuid`](@ref) on first use and stable afterwards (concurrent first
+calls agree). [`clone`](@ref) gives a new one and [`copy!`](@ref) keeps the
+destination's. The texture's `name` field is three.js `Texture.name`.
+"""
+function texture_uuid(t::_AnyTexture)
+    current = @atomic t.uuid
+    current === nothing || return current
+    fresh = generate_uuid()
+    old, ok = @atomicreplace t.uuid nothing => fresh
+    return ok ? fresh : old::String
+end
+
+"""
+    texture_user_data(texture::Union{Texture,CubeTexture}) -> Dict{String,Any}
+
+The texture's user data dictionary (three.js `Texture.userData`), created
+empty on first use. [`copy!`](@ref) and [`clone`](@ref) give the copy a deep
+copy, as three.js `Texture.copy` copies `userData` through JSON. Replace it
+with `@atomic texture.user_data = dict`.
+"""
+function texture_user_data(t::_AnyTexture)
+    current = @atomic t.user_data
+    current === nothing || return current
+    fresh = Dict{String,Any}()
+    old, ok = @atomicreplace t.user_data nothing => fresh
+    return ok ? fresh : old::Dict{String,Any}
+end
+
+# Texture.js:474-521 (copy): the image is shared (`this.source =
+# source.source`), the mipmap list is a new array of the same images, the
+# settings are copied, userData is deep-copied, and `needsUpdate = true`
+# asks the browser runtime to upload the copy. The destination keeps its uuid.
+function _copy_texture_metadata!(dest::_AnyTexture, source::_AnyTexture)
+    dest.name = source.name
+    user_data = @atomic source.user_data
+    @atomic dest.user_data = user_data === nothing ? nothing : deepcopy(user_data)
+    return dest
+end
+
+"""
+    copy!(dest::Texture, source::Texture) -> dest
+    copy!(dest::CubeTexture, source::CubeTexture) -> dest
+
+Make `dest` a copy of `source` (three.js `Texture.copy`): it shares the image
+`data` and the mipmap images (in a new `mipmaps` vector), takes every sampling
+setting, the UV transform, `name` and a deep copy of the user data, keeps its
+own UUID and sets `needs_update`. A `CubeTexture` takes clones of the six
+faces (sharing their images). three.js `DepthTexture.copy` gives the copy a
+new image object holding the same size (it has no pixels on the CPU); a
+Diff3D depth texture is a `Texture` and shares its depth values.
+"""
+function Base.copy!(dest::Texture, source::Texture)
+    dest === source && return dest
+    for name in (:data, :wrap_s, :wrap_t, :filter, :min_filter, :mag_filter,
+                 :colorspace, :offset, :repeat, :rotation, :center, :matrix,
+                 :matrix_auto_update, :matrix_cache_key, :tex_coord, :max_anisotropy)
+        setfield!(dest, name, getfield(source, name))
+    end
+    setfield!(dest, :mipmaps, copy(source.mipmaps))
+    setfield!(dest, :needs_update, true)
+    return _copy_texture_metadata!(dest, source)
+end
+
+function Base.copy!(dest::CubeTexture, source::CubeTexture)
+    dest === source && return dest
+    dest.faces = map(clone, source.faces)
+    return _copy_texture_metadata!(dest, source)
+end
+
+"""
+    clone(texture::Texture) -> Texture
+    clone(texture::CubeTexture) -> CubeTexture
+
+A new texture with a new UUID that shares the image data of `texture` and
+copies everything else (three.js `Texture.clone`, `new
+this.constructor().copy(this)`); see [`copy!`](@ref). `DataTexture`,
+`CanvasTexture` and `DepthTexture` build `Texture`s, so this covers them.
+"""
+clone(t::Texture) = copy!(Texture(t.data), t)
+clone(t::CubeTexture) = copy!(CubeTexture(t.faces), t)

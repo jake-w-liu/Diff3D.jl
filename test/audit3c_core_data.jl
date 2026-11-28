@@ -511,3 +511,60 @@ end
     @test ShapePath().color == Color3(1.0, 1.0, 1.0)
     @test ShapePath(color=Color3(1.0, 0.0, 0.0)).color == Color3(1.0, 0.0, 0.0)
 end
+
+# Oracle: three.js r186 under Node, `t.clone()` of a Texture, DataTexture,
+# DepthTexture and CubeTexture: same class, name copied, new uuid, shared
+# source (DepthTexture.js:81-88 gives a new image object of the same size),
+# mipmaps a new array of the same images, userData deep-copied
+# (Texture.js:515 JSON round trip), version 0 -> 1 (needsUpdate = true,
+# Texture.js:517); `dest.copy(t)` keeps dest.uuid. A new Texture has name ""
+# and userData {}.
+@testset "Texture name, uuid, user_data, clone and copy! (Texture.js:462-521)" begin
+    img = rand(2, 2, 3)
+    mip = rand(1, 1, 3)
+    t = Texture(img; wrap_s=:clamp, mipmaps=[mip], offset=Vec2(0.25, 0.5), rotation=0.3,
+                matrix_auto_update=false, max_anisotropy=4.0, tex_coord=1)
+    @test t.name == "" && isempty(Diff3D.texture_user_data(t))
+    t.name = "albedo"
+    @atomic t.user_data = Dict{String,Any}("nested" => Dict{String,Any}("a" => 1), "b" => [1, 2])
+    id = Diff3D.texture_uuid(t)
+    @test Diff3D.texture_uuid(t) === id && occursin(r"^[0-9a-f-]{36}$", id)
+    c = clone(t)
+    @test c isa Texture && c.name == "albedo" && Diff3D.texture_uuid(c) != id
+    @test c.data === t.data
+    @test c.mipmaps !== t.mipmaps && c.mipmaps[1] === mip
+    ud = Diff3D.texture_user_data(c)
+    @test ud == Diff3D.texture_user_data(t) && ud !== Diff3D.texture_user_data(t)
+    @test ud["nested"] !== Diff3D.texture_user_data(t)["nested"]
+    @test c.needs_update && !t.needs_update
+    @test c.wrap_s === :clamp && c.offset == Vec2(0.25, 0.5) && c.rotation == 0.3
+    @test !c.matrix_auto_update && c.matrix == t.matrix && c.max_anisotropy == 4.0 && c.tex_coord == 1
+    # The clone samples like the source.
+    @test sample_texture(c, 0.3, 0.6) == sample_texture(t, 0.3, 0.6)
+    dest = Texture(rand(1, 1, 3))
+    did = Diff3D.texture_uuid(dest)
+    @test copy!(dest, t) === dest
+    @test Diff3D.texture_uuid(dest) == did && dest.name == "albedo" && dest.data === img
+    # DataTexture / DepthTexture are Textures; their clones keep the filters.
+    d = DataTexture(rand(2, 2, 4))
+    @test clone(d).filter === d.filter && clone(d).min_filter === :nearest
+    z = DepthTexture(rand(2, 2))
+    @test clone(z).data === z.data
+    # Old positional constructor (18 fields) still builds a texture.
+    p = Texture(img, :repeat, :repeat, :bilinear, :linear, :linear, Array{Float64,3}[], :srgb,
+                Vec2(0.0, 0.0), Vec2(1.0, 1.0), 0.0, Vec2(0.0, 0.0), Mat3(), true,
+                Diff3D._TEXTURE_MATRIX_INVALID_KEY, 0, 1.0, false)
+    @test p.name == "" && (@atomic p.uuid) === nothing
+    # CubeTexture.
+    faces = ntuple(_ -> Texture(rand(2, 2, 3); wrap_s=:clamp, wrap_t=:clamp), 6)
+    cube = CubeTexture(faces)
+    cube.name = "sky"
+    Diff3D.texture_user_data(cube)["nested"] = Dict{String,Any}("s" => 1)
+    cc = clone(cube)
+    @test cc isa CubeTexture && cc.name == "sky" && Diff3D.texture_uuid(cc) != Diff3D.texture_uuid(cube)
+    @test all(cc.faces[i] !== faces[i] && cc.faces[i].data === faces[i].data for i in 1:6)
+    @test Diff3D.texture_user_data(cc) == Diff3D.texture_user_data(cube)
+    @test Diff3D.texture_user_data(cc)["nested"] !== Diff3D.texture_user_data(cube)["nested"]
+    dir = normalize(Vec3(0.3, 0.5, -0.8))
+    @test sample_cube(cc, dir) == sample_cube(cube, dir)
+end
