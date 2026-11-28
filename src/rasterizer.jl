@@ -1679,6 +1679,17 @@ bounded.
 interpolates per-vertex world position and normal perspective-correctly and
 shades each pixel, matching three.js smooth shading.
 
+The target holds linear radiance; [`output_pass`](@ref) applies tone mapping and
+the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
+so `render!` followed by `output_pass` equals three.js rendering into a linear
+render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
+three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
+`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
+writes them to the canvas, without tone mapping or colour-space conversion
+(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
+`output_pass`, encodes them).
+
 `frustum_cull=true` (default) skips any mesh whose world-space bounding sphere
 lies entirely outside the camera view-projection frustum (three.js
 `frustumCulled`). It never changes the image for in-view meshes; set it `false`
