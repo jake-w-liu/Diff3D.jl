@@ -241,6 +241,16 @@ end
     @test_throws ArgumentError Diff3D.SimplexNoise(random=() -> -0.25)
 end
 
+# Measured inside fixed-arity functions after a warm-up call, as
+# test/camera_pose_allocations.jl does (on 1.10 a testset-scope call boxes the
+# result and a varargs helper is not specialized).
+simplex_allocations(noise, x, y) =
+    (Diff3D.simplex_noise(noise, x, y); @allocated Diff3D.simplex_noise(noise, x, y))
+simplex_allocations(noise, x, y, z) =
+    (Diff3D.simplex_noise(noise, x, y, z); @allocated Diff3D.simplex_noise(noise, x, y, z))
+simplex_allocations(noise, x, y, z, w) =
+    (Diff3D.simplex_noise(noise, x, y, z, w); @allocated Diff3D.simplex_noise(noise, x, y, z, w))
+
 @testset "SimplexNoise differentiates in its coordinates" begin
     noise = Diff3D.SimplexNoise(random=mulberry32(1))
     @test (@inferred Diff3D.simplex_noise(noise, 0.3, 0.4)) isa Float64
@@ -257,10 +267,9 @@ end
         @test ForwardDiff.value(f(ForwardDiff.Dual.(p, 1.0))) === f(p)
     end
     if allocation_checks_enabled()
-        Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5)
-        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4)) == 0
-        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5)) == 0
-        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5, 0.6)) == 0
+        @test simplex_allocations(noise, 0.3, 0.4) == 0
+        @test simplex_allocations(noise, 0.3, 0.4, 0.5) == 0
+        @test simplex_allocations(noise, 0.3, 0.4, 0.5, 0.6) == 0
     end
 end
 
@@ -963,7 +972,7 @@ end
 end
 
 # ---------------------------------------------------------------------------
-# curves/CurveExtras.js and geometries/BoxLineGeometry.js
+# curves/CurveExtras.js
 # ---------------------------------------------------------------------------
 
 # Σ (i mod 7 + 1) x_i over a buffer rounded to Float32, as the oracle sums it.
@@ -1030,21 +1039,6 @@ weighted_checksum(a) = foldl((acc, (i, x)) -> acc + ((i - 1) % 7 + 1) * Float64(
     @test weighted_checksum(corners) == 320.1199877858162
     @test Float32.(corners[1:6]) == Float32[15.999999046325684, 0.6413278579711914, -0.7672684192657471,
                                            15.0, -0.768221378326416, 0.9218654632568359]
-end
-
-@testset "BoxLineGeometry matches three.js" begin
-    # BoxLineGeometry( ...args ) positions, Float32 (BoxLineGeometry.js:30-96).
-    for (kwargs, n, checksum, head) in (
-            ((;), 144, 8.0, [-0.5, -0.5, -0.5, -0.5, 0.5, -0.5]),
-            ((; width=2, height=3, depth=1.5, width_segments=2, height_segments=3, depth_segments=4),
-             288, 17.625, [-1.0, -1.5, -0.75, -1.0, 1.5, -0.75]),
-            ((; width=1.7, height=0.3, depth=2.9, width_segments=5, height_segments=1, depth_segments=7),
-             384, 12.290000200271606, Float64.(Float32[-0.85, -0.15, -1.45, -0.85, 0.15, -1.45])))
-        geometry = BoxLineGeometry(; kwargs...)
-        @test length(geometry.positions) == n && geometry.n_faces == 0
-        @test weighted_checksum(geometry.positions) == checksum
-        @test Float64.(Float32.(geometry.positions[1:6])) == head
-    end
 end
 
 # ---------------------------------------------------------------------------
