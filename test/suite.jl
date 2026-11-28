@@ -10826,7 +10826,10 @@ end
         end
         write(stress_mtl, String(take!(stress_io)))
         @test length(load_mtl(stress_mtl)) == 512
-        @test_opt_alloc 1_550_000 load_mtl(stress_mtl)
+        # 2.1 appended blending, classic env-map, bump, displacement and alpha-hash
+        # fields to MeshPhongMaterial (240 -> 424 bytes, stored inline in the Dict),
+        # which raised this 512-material load from 1.43 MB to 1.72 MB.
+        @test_opt_alloc 1_900_000 load_mtl(stress_mtl)
         rm(dir; recursive=true)
     end
 
