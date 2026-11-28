@@ -312,3 +312,216 @@ end
     # document (a joint, a binding and a transform list each), not 64.
     @test _lm_allocations(Diff3D.parse_collada, large) < 10 * _lm_allocations(Diff3D.parse_collada, small)
 end
+
+# ---- 3MF beam lattices ----
+# Oracle: three.js r186 examples/jsm/loaders/3MFLoader.js (ThreeMFLoader.parse
+# with its fflate) in the same headless Chromium, on the zips built below.
+# three.js stores positions, normals and uvs as Float32Array, so the numbers
+# below are float32 values and are compared to within float32 rounding.
+
+_lm_le16(x) = UInt8[x & 0xff, (x >> 8) & 0xff]
+_lm_le32(x) = UInt8[x & 0xff, (x >> 8) & 0xff, (x >> 16) & 0xff, (x >> 24) & 0xff]
+
+# A zip archive of stored entries (APPNOTE 4.3: local headers, central
+# directory, end of central directory record).
+function _lm_zip(entries)
+    out = UInt8[]
+    central = UInt8[]
+    for (name, contents) in entries
+        data = Vector{UInt8}(contents)
+        offset = length(out)
+        fn = Vector{UInt8}(name)
+        common = vcat(_lm_le16(20), _lm_le16(0x0800), _lm_le16(0), _lm_le16(0), _lm_le16(0),
+                      _lm_le32(Diff3D._crc32(data)), _lm_le32(length(data)), _lm_le32(length(data)),
+                      _lm_le16(length(fn)), _lm_le16(0))
+        append!(out, _lm_le32(0x04034b50), common, fn, data)
+        append!(central, _lm_le32(0x02014b50), _lm_le16(20), common, _lm_le16(0), _lm_le16(0),
+                _lm_le16(0), _lm_le32(0), _lm_le32(offset), fn)
+    end
+    cd = length(out)
+    append!(out, central)
+    append!(out, _lm_le32(0x06054b50), _lm_le16(0), _lm_le16(0), _lm_le16(length(entries)),
+            _lm_le16(length(entries)), _lm_le32(length(central)), _lm_le32(cd), _lm_le16(0))
+    return out
+end
+
+const _LM_RELS = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"""
+const _LM_BL = "http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02"
+const _LM_BB = "http://schemas.microsoft.com/3dmanufacturing/beamlattice/balls/2020/07"
+
+_lm_3mf_model(resources, build) = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:b="$_LM_BL" xmlns:b2="$_LM_BB">
+ <resources>$resources</resources>
+ <build>$build</build>
+</model>"""
+_lm_3mf(model) = _lm_zip([("_rels/.rels", _LM_RELS), ("3D/3dmodel.model", model)])
+
+_lm_vertices(vs) = "<vertices>" * join("<vertex x=\"$(v[1])\" y=\"$(v[2])\" z=\"$(v[3])\"/>" for v in vs) * "</vertices>"
+_lm_beams(bs) = "<b:beams>" * join("<b:beam v1=\"$(b[1])\" v2=\"$(b[2])\" $(length(b) > 2 ? b[3] : "")/>" for b in bs) * "</b:beams>"
+const _LM_LATTICE_VERTICES = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 5), (0, -10, 0), (0, 0, 0.1)]
+const _LM_LV = _lm_vertices(_LM_LATTICE_VERTICES)
+_lm_lattice_object(id, name, lattice_attrs, beams, extra=""; triangles="") =
+    "<object id=\"$id\" type=\"model\" name=\"$name\"><mesh>$_LM_LV$triangles" *
+    "<b:beamlattice $lattice_attrs>$(_lm_beams(beams))$extra</b:beamlattice></mesh></object>"
+_lm_obj(id, body; name="o") = "<object id=\"$id\" type=\"model\" name=\"$name\"><mesh>$_LM_LV$body</mesh></object>"
+_lm_lat(attrs, inner) = "<b:beamlattice $attrs>$inner</b:beamlattice>"
+_lm_one(body) = _lm_3mf_model(_lm_obj(1, body), "<item objectid=\"1\"/>")
+
+const _LM_TMF_MODELS = Dict(
+    # sphere caps with minlength (beam 0-5 is 0.1 long and skipped), ballmode
+    # "mixed" with explicit balls, a beam along -y (the antiparallel branch of
+    # setFromUnitVectors); butt caps with ballmode "all" and a zero top radius;
+    # a lattice in a prefix it declares itself after a beamlattice of another
+    # namespace, whose unprefixed ballmode is not the balls extension's.
+    "lattice" => _lm_3mf_model(
+        _lm_lattice_object(1, "spheres", "radius=\"1\" minlength=\"0.5\" b2:ballmode=\"mixed\" b2:ballradius=\"1.5\"",
+            [(0, 1), (1, 2, "r1=\"0.5\" r2=\"0.25\""), (2, 3, "r1=\"0.8\""), (0, 4), (0, 5)],
+            "<b2:balls><b2:ball vindex=\"3\" r=\"2\"/><b2:ball vindex=\"5\"/></b2:balls>";
+            triangles="<triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles>") *
+        _lm_lattice_object(2, "butt", "radius=\"0.5\" cap=\"butt\" b2:ballmode=\"all\" b2:ballradius=\"0.3\"",
+            [(0, 1, "r1=\"1\" r2=\"0\""), (1, 2)]) *
+        "<object id=\"3\" type=\"model\"><mesh>$_LM_LV" *
+        "<x:beamlattice xmlns:x=\"urn:not-a-lattice\" radius=\"9\"><x:beams><x:beam v1=\"0\" v2=\"2\"/></x:beams></x:beamlattice>" *
+        "<q:beamlattice xmlns:q=\"$_LM_BL\" radius=\"0.2\" ballmode=\"all\" ballradius=\"4\"><q:beams><q:beam v1=\"0\" v2=\"3\"/></q:beams></q:beamlattice></mesh></object>",
+        "<item objectid=\"1\"/><item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 0 0 20\"/><item objectid=\"3\"/>"),
+    # parseInt(…, 10) reads "1.9" as 1 and "0x2" as 0; a negative and a zero radius
+    "parse" => _lm_one(_lm_lat("radius=\"0.5\"", _lm_beams([("1.9", "0x2"), (2, 3, "r1=\"-1\" r2=\"0.75\""), (3, 4, "r1=\"0\"")]))),
+    # every beam shorter than minlength: only the explicit ball is built
+    "minlength" => _lm_one(_lm_lat("radius=\"1\" minlength=\"100\" b2:ballradius=\"0.5\"",
+                                   _lm_beams([(0, 1), (1, 2)]) * "<b2:balls><b2:ball vindex=\"2\"/></b2:balls>")),
+    # ballmode / ballradius in prefixes the lattice element declares; a ball
+    # radius below a cap sphere's (Math.max keeps the larger); clipping only warns
+    "ns" => _lm_one("<c:beamlattice xmlns:c=\"$_LM_BL\" xmlns:z=\"$_LM_BB\" radius=\"0.3\" cap=\"hemisphere\" z:ballmode=\"all\" z:ballradius=\"0.1\" clippingmode=\"inside\">" *
+                    "<c:beams><c:beam v1=\"0\" v2=\"2\"/><c:beam v1=\"2\" v2=\"3\" r1=\"0.6\"/></c:beams>" *
+                    "<z:balls><z:ball vindex=\"0\" r=\"0.05\"/><z:ball vindex=\"4\" r=\"0.7\"/></z:balls></c:beamlattice>"),
+    # an object without an id is the object "undefined"
+    "noid" => _lm_3mf_model("<object type=\"model\" name=\"anon\"><mesh>$_LM_LV<triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object>",
+                            "<item objectid=\"undefined\"/>"),
+    # a build item and a component without objectid refer to the object "null"
+    "nullid" => _lm_3mf_model(_lm_obj("null", "<triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles>"; name="n") *
+                              "<object id=\"7\" type=\"model\" name=\"c\"><components><component/></components></object>",
+                              "<item/><item objectid=\"7\"/>"),
+)
+
+# three.js: children names; per mesh (traversal order) name, flatShading,
+# vertex and index counts, sum(index[k] * (k % 7 + 1)) over the 0-based index,
+# sums of |position|, |normal| and |uv| components, the world translation, and
+# the position, normal and uv of sample vertices.
+const _LM_TRI = (name="", flat=true, nv=6, nidx=3, ck=8, abs_pos=55.100000001490116, abs_nrm=0.0, abs_uv=0.0, t=[0, 0, 0],
+                 sample=[0, 3, 5], p=[[0.0, 0.0, 0.0], [0.0, 10.0, 5.0], [0.0, 0.0, 0.10000000149011612]], n=nothing, uv=nothing)
+const _LM_TMF_ORACLE = Dict(
+    "lattice" => (children=["spheres", "butt", ""], meshes=[
+        merge(_LM_TRI, (name="spheres",)),
+        (name="spheres", flat=false, nv=450, nidx=1632, ck=1528135, abs_pos=4644.581972524524, abs_nrm=586.2554586976767, abs_uv=450.7500008046627, t=[0, 0, 0], sample=[0, 17, 225, 449], p=[[10.0, 1.1102230246251565e-15, 1.0], [8.881784197001252e-16, -8.65293654108123e-16, 1.0], [9.199999809265137, 10.0, 0.0], [0.0, -1.5, 0.10000000149011612]], n=[[0.0, 0.0, 1.0], [-5.438524531099133e-32, 2.4492937051703357e-16, 1.0], [-1.0, 6.123234262925839e-17, 0.0], [0.0, -1.0, 0.0]], uv=[[0.0, 1.0], [1.0, 0.0], [0.0, 0.5], [0.9375, 0.0]]),
+        (name="butt", flat=false, nv=276, nidx=864, ck=546232, abs_pos=2839.0279461741447, abs_nrm=342.3938434571028, abs_uv=277.8750007599592, t=[0, 0, 20], sample=[0, 17, 138, 275], p=[[10.0, 1.1102230246251565e-15, 0.0], [8.881784197001252e-16, -8.65293654108123e-16, 1.0], [2.7554552528805052e-17, -0.25980761647224426, -0.15000000596046448], [10.0, 9.699999809265137, 0.0]], n=[[0.09950371831655502, 2.209426382217106e-17, 0.9950371980667114], [0.09950371831655502, 2.6580809739214163e-16, 0.9950371980667114], [9.184850732644269e-17, -0.8660253882408142, -0.5], [0.0, -1.0, 0.0]], uv=[[0.0, 1.0], [1.0, 0.0], [0.75, 0.1666666716337204], [0.9375, 0.0]]),
+        (name="", flat=false, nv=144, nidx=528, ck=155881, abs_pos=1104.4072165517011, abs_nrm=190.0169221162796, abs_uv=144.2500002682209, t=[0, 0, 0], sample=[0, 17, 72, 143], p=[[0.0, 9.91055679321289, 5.178885459899902], [-4.8985870794684264e-17, -0.08944268524646759, 0.17888545989990234], [0.0, -0.20000000298023224, 0.0], [0.0, 9.800000190734863, 5.0]], n=[[0.0, -0.4472135901451111, 0.8944271802902222], [-2.4492937051703357e-16, -0.4472135901451111, 0.8944271802902222], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0]], uv=[[0.0, 1.0], [1.0, 0.0], [-0.0625, 0.0], [0.9375, 0.0]])]),
+    "parse" => (children=["o"], meshes=[
+        (name="o", flat=false, nv=369, nidx=1272, ck=1016432, abs_pos=4199.412276119997, abs_nrm=319.70156428567134, abs_uv=369.62500067055225, t=[0, 0, 0], sample=[0, 17, 184, 368], p=[[8.881784197001252e-16, 1.1102230246251565e-15, 0.5], [10.0, -1.2326876834138937e-15, 0.5], [10.0, 10.0, 0.0], [0.0, -10.0, 0.0]], n=[[0.0, 0.0, 1.0], [-5.438524531099133e-32, -2.4492937051703357e-16, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], uv=[[0.0, 1.0], [1.0, 0.0], [0.5625, 1.0], [0.9375, 0.0]])]),
+    "minlength" => (children=["o"], meshes=[
+        (name="o", flat=false, nv=63, nidx=240, ck=29698, abs_pos=1267.1439417600632, abs_nrm=82.36037850379944, abs_uv=63.12500013411045, t=[0, 0, 0], sample=[0, 17, 31, 62], p=[[10.0, 10.5, 0.0], [9.75, 10.433012962341309, -6.123234262925839e-17], [10.5, 10.0, 6.123234262925839e-17], [10.0, 9.5, 0.0]], n=[[0.0, 1.0, 0.0], [-0.5, 0.8660253882408142, -1.2246468525851679e-16], [1.0, 6.123234262925839e-17, 1.2246468525851679e-16], [0.0, -1.0, 0.0]], uv=[[0.0625, 1.0], [1.0, 0.8333333134651184], [0.5, 0.5], [0.9375, 0.0]])]),
+    "ns" => (children=["o"], meshes=[
+        (name="o", flat=false, nv=288, nidx=1056, ck=627138, abs_pos=3414.8177762108216, abs_nrm=382.464082300663, abs_uv=288.5000005364418, t=[0, 0, 0], sample=[0, 17, 144, 287], p=[[10.0, 10.0, 0.30000001192092896], [1.2776579794149256e-09, 1.2776588675933453e-09, 0.30000001192092896], [9.699999809265137, 9.480384826660156, 0.0], [0.0, -10.699999809265137, 0.0]], n=[[0.0, 0.0, 1.0], [-1.7319122530342089e-16, 1.7319122530342089e-16, 1.0], [-0.5, -0.8660253882408142, 0.0], [0.0, -1.0, 0.0]], uv=[[0.0, 1.0], [1.0, 0.0], [0.0, 0.1666666716337204], [0.9375, 0.0]])]),
+    "noid" => (children=["anon"], meshes=[merge(_LM_TRI, (name="anon",))]),
+    "nullid" => (children=["n", "c"], meshes=[merge(_LM_TRI, (name="n",)), merge(_LM_TRI, (name="n",))]),
+)
+
+function _lm_meshes(root)
+    out = Any[]
+    Diff3D.traverse(root, o -> o isa Diff3D.Mesh && push!(out, o))
+    return out
+end
+
+# float32 rounding of the three.js buffers: within 2^-22 of the magnitude,
+# with a floor of 16 for components that are zero up to rounding.
+_lm_f32(a, b) = abs(a - b) <= 2.0^-22 * max(abs(b), 16.0)
+
+@testset "3MF beam lattices match ThreeMFLoader" begin
+    for (name, want) in _LM_TMF_ORACLE
+        group = Diff3D.parse_3mf(_lm_3mf(_LM_TMF_MODELS[name]))
+        @test [c.name for c in group.children] == want.children
+        meshes = _lm_meshes(group)
+        @test length(meshes) == length(want.meshes)
+        for (mesh, w) in zip(meshes, want.meshes)
+            geo = mesh.geometry
+            nv = geo.n_vertices
+            idx = geo.indices[1:3geo.n_faces] .- 1
+            @test (mesh.name, mesh.flat_shading, nv, length(idx)) == (w.name, w.flat, w.nv, w.nidx)
+            @test sum(idx[k] * ((k - 1) % 7 + 1) for k in eachindex(idx)) == w.ck
+            @test isapprox(sum(abs, geo.positions[1:3nv]), w.abs_pos; rtol=1e-6)
+            @test mesh.material isa Diff3D.MeshPhongMaterial
+            @test collect(Diff3D.compute_world_matrix(mesh).e[13:15]) == w.t
+            for (s, p) in zip(w.sample, w.p)
+                @test all(_lm_f32.(geo.positions[3s+1:3s+3], p))
+            end
+            w.n === nothing && continue
+            @test isapprox(sum(abs, geo.normals[1:3nv]), w.abs_nrm; rtol=1e-6)
+            @test isapprox(sum(abs, geo.uvs[1:2nv]), w.abs_uv; rtol=1e-6)
+            for (s, n, uv) in zip(w.sample, w.n, w.uv)
+                @test all(_lm_f32.(geo.normals[3s+1:3s+3], n))
+                @test all(_lm_f32.(geo.uvs[2s+1:2s+2], uv))
+            end
+        end
+    end
+    # Placed clones share the lattice geometry.
+    g = Diff3D.parse_3mf(_lm_3mf(_lm_3mf_model(_lm_obj(1, _lm_lat("radius=\"1\"", _lm_beams([(0, 1)]))),
+                                               "<item objectid=\"1\"/><item objectid=\"1\"/>")))
+    @test g.children[1].children[1].geometry === g.children[2].children[1].geometry
+end
+
+@testset "3MF beam lattice input three.js throws on raises ArgumentError" begin
+    cases = [
+        # TypeError (reading 'index'): mergeGeometries([])
+        "has no beam or ball" => _lm_one(_lm_lat("radius=\"1\"", "<b:beams/>")),
+        "has no beam or ball" => _lm_one(_lm_lat("radius=\"1\" minlength=\"50\"", _lm_beams([(0, 1)]))),
+        # TypeError (reading 'isVector3'): a vertex index past the list
+        "beam 0 refers to vertex 6 of 6" => _lm_one(_lm_lat("radius=\"1\"", _lm_beams([(0, 6)]))),
+        "beam 0 refers to vertex NaN" => _lm_one(_lm_lat("radius=\"1\"", "<b:beams><b:beam v2=\"1\"/></b:beams>")),
+        "ball 0 refers to vertex -1" => _lm_one(_lm_lat("radius=\"1\"", "<b2:balls><b2:ball vindex=\"-1\"/></b2:balls>")),
+        # TypeError (reading 'clone'): a build item without objectid and no object "null"
+        "refers to object null" => _lm_3mf_model(_lm_obj(1, ""), "<item/>"),
+        # NaN geometry in three.js: no radius, an empty r2, a ball without a
+        # ballradius, a kept zero-length beam
+        "beam 0 has a radius that is not a finite number" => _lm_one(_lm_lat("", _lm_beams([(0, 1)]))),
+        "beam 0 has a radius that is not a finite number" => _lm_one(_lm_lat("radius=\"1\"", _lm_beams([(0, 1, "r2=\"\"")]))),
+        "sphere at vertex 1 has a radius" => _lm_one(_lm_lat("radius=\"1\" cap=\"butt\"", _lm_beams([(0, 1)]) * "<b2:balls><b2:ball vindex=\"1\"/></b2:balls>")),
+        "beam 0 has length 0" => _lm_one(_lm_lat("radius=\"1\"", _lm_beams([(0, 0)]))),
+        # Infinity in three.js: a beam of length 1 whose midpoint is past
+        # floatmax; NaN in three.js: a length whose square overflows
+        "too large to represent" => _lm_3mf_model(
+            "<object id=\"1\" type=\"model\"><mesh>" * _lm_vertices([("1e308", 0, 0), ("1e308", 1, 0)]) *
+            _lm_lat("radius=\"1\"", _lm_beams([(0, 1)])) * "</mesh></object>", "<item objectid=\"1\"/>"),
+        "beam 0 has length Inf" => _lm_3mf_model(
+            "<object id=\"1\" type=\"model\"><mesh>" * _lm_vertices([("1e308", 0, 0), ("1.5e308", 0, 0)]) *
+            _lm_lat("radius=\"1\"", _lm_beams([(0, 1)])) * "</mesh></object>", "<item objectid=\"1\"/>"),
+        # an absurd size: 161320 closed beams of 52 vertices each, refused
+        # before the buffers are allocated
+        "more than 8388608 vertices" => _lm_one(_lm_lat("radius=\"1\" cap=\"butt\"", "<b:beams>" * "<b:beam v1=\"0\" v2=\"1\"/>"^161320 * "</b:beams>")),
+    ]
+    for (message, model) in cases
+        @test_throws message Diff3D.parse_3mf(_lm_3mf(model))
+        @test_throws ArgumentError Diff3D.parse_3mf(_lm_3mf(model))
+    end
+    # One beam fewer than the budget allows builds.
+    @test only(_lm_meshes(Diff3D.parse_3mf(_lm_3mf(_lm_one(_lm_lat("radius=\"1\" cap=\"butt\"",
+        "<b:beams>" * "<b:beam v1=\"0\" v2=\"1\"/>"^161319 * "</b:beams>")))))).geometry.n_vertices == 161319 * 52
+    # A mutation fuzz over the lattice models (mutating the XML inside the zip).
+    seeds = [Vector{UInt8}(_LM_TMF_MODELS[k]) for k in ("lattice", "ns", "parse", "nullid")]
+    @test _lm_fuzz(b -> Diff3D.parse_3mf(_lm_3mf(copy(b))), seeds, 1500, 20261130)
+end
+
+@testset "3MF beam lattice building is linear in the lattice" begin
+    function grid(n)
+        v = join("<vertex x=\"$i\" y=\"$j\" z=\"0\"/>" for j in 0:n-1 for i in 0:n-1)
+        beams = join("<b:beam v1=\"$(j*n+i)\" v2=\"$(j*n+i+1)\"/>" for j in 0:n-1 for i in 0:n-2)
+        return _lm_3mf(_lm_3mf_model("<object id=\"1\" type=\"model\"><mesh><vertices>$v</vertices>" *
+                                     _lm_lat("radius=\"0.1\"", "<b:beams>$beams</b:beams>") * "</mesh></object>",
+                                     "<item objectid=\"1\"/>"))
+    end
+    small, large = grid(20), grid(64)
+    geo = only(_lm_meshes(Diff3D.parse_3mf(large))).geometry
+    @test geo.n_vertices == 64 * 63 * 18 + 64 * 64 * 63
+    # Ten times the beams: the same handful of buffers, not an allocation per
+    # beam or vertex.
+    @test _lm_allocations(Diff3D.parse_3mf, large) < 2 * _lm_allocations(Diff3D.parse_3mf, small)
+end

@@ -2086,12 +2086,27 @@ _tmf_is_texture(name::String) = startswith(name, "3D/Texture/") || startswith(na
 
 # ---- model data (3MFLoader.js:278-987) ----
 
+# parseBeamLatticeNode (3MFLoader.js:628-695), radii resolved as
+# buildLatticeMesh reads them: r1 defaults to the lattice radius, r2 to r1, a
+# ball's r to the lattice ballradius (NaN when absent).
+struct _TMFLattice
+    min_length::Float64
+    open_ended::Bool                # cap is not "butt": open cylinders and sphere caps
+    ball_all::Bool                  # ballmode "all": a ball at every beam end
+    ball_radius::Float64
+    beams::Vector{Int}              # 0-based v1 v2 per beam
+    beam_radii::Vector{Float64}     # r1 r2 per beam
+    balls::Vector{Int}              # 0-based vindex per ball
+    ball_radii::Vector{Float64}
+end
+
 mutable struct _TMFMesh
     vertices::Vector{Float64}
     triangles::Vector{Int}          # 0-based v1 v2 v3
     props::Vector{Int}              # p1 p2 p3 per triangle, or _TMF_ABSENT / _TMF_INVALID
     pids::Vector{Int}               # per triangle: index into pid_names, 0 when absent
     pid_names::Vector{String}
+    lattice::Union{Nothing,_TMFLattice}
 end
 
 mutable struct _TMFObject
@@ -2224,13 +2239,323 @@ function _tmf_intern_pid!(names::Vector{String}, doc::_XMLDoc, node::Int, aid::I
     return length(names)
 end
 
+const _TMF_NS_BEAM_LATTICE = "http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02"
+const _TMF_NS_BEAM_BALLS = "http://schemas.microsoft.com/3dmanufacturing/beamlattice/balls/2020/07"
+# Vertices one beam lattice may build (a beam is 18 to 52 vertices, a sphere
+# 63; about 100 bytes each with the indices), so a file of short beam elements
+# cannot ask for unbounded memory.
+const _TMF_MAX_LATTICE_VERTICES = 1 << 23
+
+# Element.getElementsByTagNameNS(ns, name): descendants of `node` with local
+# name `name` in namespace `ns`. The namespace is resolved once per parent and
+# qualified name unless an element declares namespaces itself, so siblings do
+# not each walk their ancestors.
+function _xml_descendants_ns(doc::_XMLDoc, node::Int, ns::String, name::String)
+    out = Int[]
+    cache = Dict{Tuple{Int,Int},Bool}()
+    for c in _xml_descendants(doc, node, name; local_name=true)
+        declares = false
+        first = doc.attr_first[c]
+        for t in first:(first + doc.attr_count[c] - 1)
+            if startswith(doc.names[doc.attr_name[t]], "xmlns")
+                declares = true
+                break
+            end
+        end
+        if declares
+            in_ns = _xml_namespace(doc, c) == ns
+        else
+            key = (doc.parent[c], doc.name[c])
+            known = get(cache, key, nothing)
+            if known === nothing
+                known = _xml_namespace(doc, c) == ns
+                cache[key] = known
+            end
+            in_ns = known
+        end
+        in_ns && push!(out, c)
+    end
+    return out
+end
+
+# Element.getAttributeNS(ns, name): the value of the prefixed attribute with
+# local name `name` whose prefix is bound to `ns`, or nothing.
+function _xml_attr_ns(doc::_XMLDoc, node::Int, ns::String, name::String)
+    first = doc.attr_first[node]
+    for t in first:(first + doc.attr_count[node] - 1)
+        q = doc.names[doc.attr_name[t]]
+        colon = findfirst(':', q)
+        colon === nothing && continue
+        q[nextind(q, colon):end] == name || continue
+        prefix = q[1:prevind(q, colon)]
+        prefix == "xmlns" && continue
+        decl = "xmlns:" * prefix
+        p = node
+        while p != 0
+            uri = _xml_attr(doc, p, decl)
+            if uri !== nothing
+                uri == ns && return _xml_attr_value(doc, t)
+                break
+            end
+            p = doc.parent[p]
+        end
+    end
+    return nothing
+end
+
+_tmf_attr_present(doc::_XMLDoc, node::Int, aid::Int) = aid != 0 && _xml_attr_slot(doc, node, aid) != 0
+
+# 3MFLoader.js:628-695 parseBeamLatticeNode. A vertex index that is not a
+# vertex of the mesh gives NaN coordinates in buildLatticeMesh and raises here.
+# clippingmode (or the legacy clipping) is not applied, as in three.js, which
+# warns that the lattice is rendered unclipped.
+function _tmf_parse_lattice(doc::_XMLDoc, node::Int, nv::Int, label::String)
+    radius = _js_parse_float(_xml_attr(doc, node, "radius"))
+    min_length = _js_parse_float(_xml_attr(doc, node, "minlength"))
+    cap = _xml_attr(doc, node, "cap")
+    mode = _xml_attr_ns(doc, node, _TMF_NS_BEAM_BALLS, "ballmode")
+    ball_radius = _js_parse_float(_xml_attr_ns(doc, node, _TMF_NS_BEAM_BALLS, "ballradius"))
+    function index(n, aid, what, k)
+        value = _tmf_attr_int(doc, n, aid)
+        i = _tmf_index(value)
+        0 <= i < nv || _tmf_error("$label: $what $(k - 1) refers to vertex $(_fmt_number(value)) of $nv")
+        return i
+    end
+    beam_nodes = _xml_descendants_ns(doc, node, _TMF_NS_BEAM_LATTICE, "beam")
+    beams = Vector{Int}(undef, 2 * length(beam_nodes))
+    beam_radii = Vector{Float64}(undef, 2 * length(beam_nodes))
+    a1, a2, ar1, ar2 = _xml_id(doc, "v1"), _xml_id(doc, "v2"), _xml_id(doc, "r1"), _xml_id(doc, "r2")
+    for (k, b) in enumerate(beam_nodes)
+        beams[2k - 1] = index(b, a1, "beam", k)
+        beams[2k] = index(b, a2, "beam", k)
+        r1 = _tmf_attr_present(doc, b, ar1) ? _tmf_attr_float(doc, b, ar1) : radius
+        beam_radii[2k - 1] = r1
+        beam_radii[2k] = _tmf_attr_present(doc, b, ar2) ? _tmf_attr_float(doc, b, ar2) : r1
+    end
+    ball_nodes = _xml_descendants_ns(doc, node, _TMF_NS_BEAM_BALLS, "ball")
+    balls = Vector{Int}(undef, length(ball_nodes))
+    ball_radii = Vector{Float64}(undef, length(ball_nodes))
+    av, ar = _xml_id(doc, "vindex"), _xml_id(doc, "r")
+    for (k, b) in enumerate(ball_nodes)
+        balls[k] = index(b, av, "ball", k)
+        ball_radii[k] = _tmf_attr_present(doc, b, ar) ? _tmf_attr_float(doc, b, ar) : ball_radius
+    end
+    return _TMFLattice(min_length, cap != "butt", mode == "all", ball_radius,
+                       beams, beam_radii, balls, ball_radii)
+end
+
+# sphereRadii.set(v, Math.max(r, sphereRadii.get(v) || 0)), in Map insertion order.
+function _tmf_sphere!(slot::Dict{Int,Int}, order::Vector{Int}, radii::Vector{Float64}, v::Int, r::Float64)
+    k = get(slot, v, 0)
+    if k == 0
+        push!(order, v)
+        push!(radii, max(r, 0.0))
+        slot[v] = length(order)
+    else
+        previous = radii[k]
+        radii[k] = max(r, (previous == 0 || isnan(previous)) ? 0.0 : previous)
+    end
+    return nothing
+end
+
+@inline function _tmf_tri!(idx::Vector{Int}, fk::Int, a::Int, b::Int, c::Int)
+    idx[fk + 1] = a
+    idx[fk + 2] = b
+    idx[fk + 3] = c
+    return fk + 3
+end
+
+# A vertex of a lattice piece: position and normal placed by the 3x3 part `m`
+# and translation `t` (BufferGeometry.applyMatrix4: the normal by the normal
+# matrix, a rotation here, and normalised).
+@inline function _tmf_put!(pos, nrm, uv, k::Int, m::Mat4{Float64}, t::Vec3{Float64},
+                           x, y, z, nx, ny, nz, u, v)
+    e = m.e
+    pos[3k - 2] = e[1] * x + e[5] * y + e[9] * z + t.x
+    pos[3k - 1] = e[2] * x + e[6] * y + e[10] * z + t.y
+    pos[3k] = e[3] * x + e[7] * y + e[11] * z + t.z
+    mx = e[1] * nx + e[5] * ny + e[9] * nz
+    my = e[2] * nx + e[6] * ny + e[10] * nz
+    mz = e[3] * nx + e[7] * ny + e[11] * nz
+    l = sqrt(mx * mx + my * my + mz * mz)
+    s = l == 0 ? 1.0 : 1 / l
+    nrm[3k - 2] = mx * s
+    nrm[3k - 1] = my * s
+    nrm[3k] = mz * s
+    uv[2k - 1] = u
+    uv[2k] = v
+    return nothing
+end
+
+# buildLatticeMesh (3MFLoader.js:1300-1403): per kept beam a
+# CylinderGeometry(r2, r1, length, 8, 1, openEnded) turned from +y onto the
+# beam and centred on it, then a SphereGeometry(radius, 8, 6) per joint, merged
+# in that order. The vertices, normals, uvs and indices are written in the
+# layout of three.js CylinderGeometry (a cap has one centre vertex per segment)
+# and SphereGeometry, straight into the merged buffers instead of building a
+# geometry per beam. A zero or non-finite beam length or a non-finite radius
+# (NaN geometry in three.js) raises.
+function _tmf_lattice_geometry(mesh::_TMFMesh, label::String)
+    lat = mesh.lattice
+    v = mesh.vertices
+    nb = length(lat.beams) ÷ 2
+    keep = falses(nb)
+    slot = Dict{Int,Int}()
+    order = Int[]
+    radii = Float64[]
+    nverts = 0
+    nfaces = 0
+    budget(n) = n <= _TMF_MAX_LATTICE_VERTICES ||
+        _tmf_error("$label: the beam lattice would have more than $_TMF_MAX_LATTICE_VERTICES vertices")
+    for k in 1:nb
+        i1, i2 = lat.beams[2k - 1], lat.beams[2k]
+        dx = v[3i2 + 1] - v[3i1 + 1]
+        dy = v[3i2 + 2] - v[3i1 + 2]
+        dz = v[3i2 + 3] - v[3i1 + 3]
+        len = sqrt(dx * dx + dy * dy + dz * dz)
+        len < lat.min_length && continue      # "consumers must ignore beams shorter than minlength"
+        (isfinite(len) && len > 0) ||
+            _tmf_error("$label: beam $(k - 1) has length $(_fmt_number(len)), which has no direction")
+        r1, r2 = lat.beam_radii[2k - 1], lat.beam_radii[2k]
+        (isfinite(r1) && isfinite(r2)) || _tmf_error("$label: beam $(k - 1) has a radius that is not a finite number")
+        keep[k] = true
+        if lat.open_ended
+            _tmf_sphere!(slot, order, radii, i1, r1)
+            _tmf_sphere!(slot, order, radii, i2, r2)
+        end
+        if lat.ball_all
+            _tmf_sphere!(slot, order, radii, i1, lat.ball_radius)
+            _tmf_sphere!(slot, order, radii, i2, lat.ball_radius)
+        end
+        nverts += 18
+        nfaces += (r2 > 0 ? 8 : 0) + (r1 > 0 ? 8 : 0)
+        if !lat.open_ended
+            nverts += (r2 > 0 ? 17 : 0) + (r1 > 0 ? 17 : 0)
+            nfaces += (r2 > 0 ? 8 : 0) + (r1 > 0 ? 8 : 0)
+        end
+        budget(nverts)
+    end
+    for k in eachindex(lat.balls)
+        _tmf_sphere!(slot, order, radii, lat.balls[k], lat.ball_radii[k])
+    end
+    for k in eachindex(order)
+        isfinite(radii[k]) ||
+            _tmf_error("$label: the sphere at vertex $(order[k]) has a radius that is not a finite number")
+    end
+    nverts += 63 * length(order)
+    nfaces += 80 * length(order)
+    budget(nverts)
+    # mergeGeometries([]) reads geometries[0].index: a TypeError in three.js.
+    nverts == 0 && _tmf_error("$label: the beam lattice has no beam or ball to build")
+    pos = Vector{Float64}(undef, 3nverts)
+    nrm = Vector{Float64}(undef, 3nverts)
+    uv = Vector{Float64}(undef, 2nverts)
+    idx = Vector{Int}(undef, 3nfaces)
+    # The angles of CylinderGeometry (u * thetaLength + thetaStart) and
+    # SphereGeometry (phiStart + u * phiLength) for 8 segments.
+    s8 = ntuple(i -> sin(((i - 1) / 8) * 2π + 0.0), 9)
+    c8 = ntuple(i -> cos(((i - 1) / 8) * 2π + 0.0), 9)
+    vk = 0
+    fk = 0
+    identity3 = Mat4{Float64}()
+    for k in 1:nb
+        keep[k] || continue
+        i1, i2 = lat.beams[2k - 1], lat.beams[2k]
+        p1 = Vec3(v[3i1 + 1], v[3i1 + 2], v[3i1 + 3])
+        p2 = Vec3(v[3i2 + 1], v[3i2 + 2], v[3i2 + 3])
+        delta = p2 - p1
+        len = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)
+        d = delta * (1 / len)                 # divideScalar
+        # Quaternion.setFromUnitVectors((0, 1, 0), d), then normalize().
+        r = d.y + 1
+        qx, qy, qz, qw = r < 1e-8 ? (0.0, -0.0, 1.0, 0.0) :
+                         (d.z - 0.0 * d.y, 0.0 * d.x - 0.0 * d.z, 0.0 * d.y - d.x, r)
+        ql = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        q = ql == 0 ? Quaternion(0.0, 0.0, 0.0, 1.0) : Quaternion(qx / ql, qy / ql, qz / ql, qw / ql)
+        m = mat4_compose(Vec3(0.0, 0.0, 0.0), q, Vec3(1.0, 1.0, 1.0))
+        mid = (p1 + p2) * 0.5
+        rt, rb = lat.beam_radii[2k], lat.beam_radii[2k - 1]
+        half = len / 2
+        side_radial, side_y = _geometry_unit_delta2(0.0, rt, len, rb)
+        o = vk
+        for ys in 0:1
+            t = Float64(ys)
+            rr = _stable_lerp(rt, rb, t)
+            y = half - t * len
+            for xs in 0:8
+                s, c = s8[xs + 1], c8[xs + 1]
+                nx, ny, nz = side_radial * s, side_y, side_radial * c
+                nl = hypot(nx, ny, nz)
+                vk += 1
+                _tmf_put!(pos, nrm, uv, vk, m, mid, rr * s, y, rr * c, nx / nl, ny / nl, nz / nl,
+                          xs / 8, 1.0 - t)
+            end
+        end
+        for xs in 0:7
+            a = o + xs + 1
+            b = a + 9
+            rt > 0 && (fk = _tmf_tri!(idx, fk, a, b, a + 1))
+            rb > 0 && (fk = _tmf_tri!(idx, fk, b, b + 1, a + 1))
+        end
+        lat.open_ended && continue
+        for (cap_y, cap_r, cap_ny) in ((half, rt, 1.0), (-half, rb, -1.0))
+            cap_r > 0 || continue
+            center = vk + 1                   # one centre vertex per segment
+            for xs in 1:8
+                vk += 1
+                _tmf_put!(pos, nrm, uv, vk, m, mid, 0.0, cap_y, 0.0, 0.0, cap_ny, 0.0, 0.5, 0.5)
+            end
+            ring = vk + 1
+            for xs in 0:8
+                s, c = s8[xs + 1], c8[xs + 1]
+                vk += 1
+                _tmf_put!(pos, nrm, uv, vk, m, mid, cap_r * s, cap_y, cap_r * c, 0.0, cap_ny, 0.0,
+                          c * 0.5 + 0.5, s * 0.5 * cap_ny + 0.5)
+            end
+            for xs in 0:7
+                c, i = center + xs, ring + xs
+                fk = cap_ny > 0 ? _tmf_tri!(idx, fk, i, i + 1, c) : _tmf_tri!(idx, fk, i + 1, i, c)
+            end
+        end
+    end
+    for (n, vi) in enumerate(order)
+        radius = radii[n]
+        p = Vec3(v[3vi + 1], v[3vi + 2], v[3vi + 3])
+        o = vk
+        rsq = radius * radius
+        for j in 0:6
+            t = j / 6
+            θ = 0.0 + t * π
+            y = radius * cos(θ)
+            ring = isfinite(rsq) && rsq >= floatmin(Float64) ? sqrt(rsq - y * y) : abs(radius) * abs(sin(θ))
+            u_offset = j == 0 ? 0.5 / 8 : j == 6 ? -0.5 / 8 : 0.0
+            for i in 0:8
+                x = -ring * c8[i + 1]
+                z = ring * s8[i + 1]
+                lsq = x * x + y * y + z * z
+                nl = isfinite(lsq) && lsq >= floatmin(Float64) ? sqrt(lsq) : hypot(x, y, z)
+                inv = nl > 0 ? 1 / nl : 1.0
+                vk += 1
+                _tmf_put!(pos, nrm, uv, vk, identity3, p, x, y, z, x * inv, y * inv, z * inv,
+                          i / 8 + u_offset, 1.0 - t)
+            end
+        end
+        for j in 0:5, i in 0:7
+            a = o + j * 9 + i + 1
+            c = a + 9
+            j != 0 && (fk = _tmf_tri!(idx, fk, a + 1, a, c + 1))
+            j != 5 && (fk = _tmf_tri!(idx, fk, a, c, c + 1))
+        end
+    end
+    # Finite vertices and radii can still overflow here (a midpoint or a radius
+    # near floatmax), where three.js gives Infinity or NaN.
+    (all(isfinite, pos) && all(isfinite, nrm)) ||
+        _tmf_error("$label: the beam lattice has coordinates too large to represent")
+    return BufferGeometry(pos, nrm, uv, idx, nverts, nfaces)
+end
+
 # 3MFLoader.js:536-626 parseMeshNode.
 function _tmf_parse_mesh(doc::_XMLDoc, node::Int, label::String)
-    for lattice in _xml_descendants(doc, node, "beamlattice"; local_name=true)
-        _xml_namespace(doc, lattice) ==
-        "http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02" &&
-            _tmf_error("$label: beam lattices are not supported")
-    end
     vertex_nodes = _xml_select_pair(doc, node, "vertices", "vertex")
     ax, ay, az = _xml_id(doc, "x"), _xml_id(doc, "y"), _xml_id(doc, "z")
     vertices = Vector{Float64}(undef, 3 * length(vertex_nodes))
@@ -2266,7 +2591,10 @@ function _tmf_parse_mesh(doc::_XMLDoc, node::Int, label::String)
         end
         _tmf_attr_truthy(doc, t, apid) && (pids[k] = _tmf_intern_pid!(pid_names, doc, t, apid))
     end
-    return _TMFMesh(vertices, triangles, props, pids, pid_names)
+    # meshNode.getElementsByTagNameNS( NS_BEAM_LATTICE, 'beamlattice' )[ 0 ]
+    lattices = _xml_descendants_ns(doc, node, _TMF_NS_BEAM_LATTICE, "beamlattice")
+    lattice = isempty(lattices) ? nothing : _tmf_parse_lattice(doc, lattices[1], nv, label)
+    return _TMFMesh(vertices, triangles, props, pids, pid_names, lattice)
 end
 
 # 3MFLoader.js:733-752 parseTransform: `split( ' ' )` and parseFloat, so a
@@ -2359,8 +2687,10 @@ function _tmf_parse_model(text::String, part::String)
     objects = Dict{String,_TMFObject}()
     order = String[]
     for o in _xml_descendants(doc, resources, "object"; local_name=true)
+        # parseObjectNode sets objectData.id only for a non-empty id, so an
+        # object without one is stored and built under the key "undefined".
         id = _xml_attr(doc, o, "id")
-        _tmf_truthy(id) || _tmf_error("$part: an object has no id")
+        _tmf_truthy(id) || (id = "undefined")
         label = "$part object $id"
         mesh_node = _xml_select_first(doc, o, "mesh")
         mesh = mesh_node == 0 ? nothing : _tmf_parse_mesh(doc, mesh_node, label)
@@ -2369,8 +2699,8 @@ function _tmf_parse_model(text::String, part::String)
         if components_node != 0
             components = Tuple{String,Union{Nothing,Mat4{Float64}}}[]
             for c in _xml_descendants(doc, components_node, "component"; local_name=true)
-                oid = _xml_attr(doc, c, "objectid")
-                oid === nothing && _tmf_error("$label: a component has no objectid")
+                # getAttribute gives null, so the lookup key is "null".
+                oid = something(_xml_attr(doc, c, "objectid"), "null")
                 push!(components, (oid, _tmf_optional_transform(doc, c, label)))
             end
         end
@@ -2387,8 +2717,7 @@ function _tmf_parse_model(text::String, part::String)
     if build_node != 0
         build = Tuple{String,Union{Nothing,Mat4{Float64}}}[]
         for item in _xml_descendants(doc, build_node, "item"; local_name=true)
-            oid = _xml_attr(doc, item, "objectid")
-            oid === nothing && _tmf_error("$part: a build item has no objectid")
+            oid = something(_xml_attr(doc, item, "objectid"), "null")
             push!(build, (oid, _tmf_optional_transform(doc, item, "$part build item")))
         end
     end
@@ -2612,6 +2941,12 @@ function _tmf_mesh_group(state::_TMFState, model::_TMFModel, obj::_TMFObject, la
         # Other pids (resources 3MFLoader does not build) are skipped, as in
         # buildMeshes' default case.
     end
+    # buildGroup: the lattice mesh after the triangle meshes, with a white
+    # MeshPhongMaterial that is not flat shaded.
+    if mesh.lattice !== nothing
+        push!(meshes, Mesh(_tmf_lattice_geometry(mesh, label), MeshPhongMaterial();
+                           name=obj.name, flat_shading=false))
+    end
     group = Group(name="")
     for m in meshes
         add!(group, m)
@@ -2710,7 +3045,22 @@ Each object's triangles are split by property group as in three.js:
   object with a white `MeshPhongMaterial`.
 
 Meshes are flat shaded (`flat_shading=true`), as three.js's materials set
-`flatShading`. Sub-model parts (`3D/*/*.model`) are read before the root model
+`flatShading`. A mesh's beam lattice (the `beamlattice` extension,
+`http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02`, with the
+`balls/2020/07` ball extension) adds one more mesh after the triangle meshes,
+named after the object, with a white, smoothly shaded `MeshPhongMaterial`, built
+as ThreeMFLoader's `buildLatticeMesh` builds it: each beam at least `minlength`
+long becomes an 8-segment, 1-row cylinder from radius `r1` (default `radius`)
+to `r2` (default `r1`), open unless `cap="butt"`, and each joint becomes an
+8×6 sphere of the largest radius asked for it there (the beam radii unless
+`cap="butt"`, the `ballradius` at every beam end for `ballmode="all"`, and each
+`ball`'s `r`, default `ballradius`), all merged into one indexed geometry in
+three.js's vertex order. Clipping (`clippingmode`) is not applied, as in
+three.js.
+
+An object without an `id` is stored as the object `undefined`, and a build item
+or component without an `objectid` refers to the object `null`, as the keys
+three.js looks them up under. Sub-model parts (`3D/*/*.model`) are read before the root model
 and share its object ids, as in three.js. The model's `unit`, metadata and
 implicit functions are not used, as in three.js; material names are not kept
 (Diff3D materials have no name).
@@ -2719,17 +3069,18 @@ Differences from `ThreeMFLoader`, all on input it misreads: a `transform` is
 any whitespace-separated list of twelve numbers (three.js splits on single
 spaces, so other spacing gives NaN); a texture triangle without `p1` uses the
 object's `pindex` and one without `p2`/`p3` uses `p1`, as for colour groups
-(three.js gives NaN coordinates). Beam lattices raise an `ArgumentError`, as
-do a malformed or truncated archive, entries that are encrypted or use a
-compression other than stored and deflate, an entry that inflates to more or
+(three.js gives NaN coordinates). An `ArgumentError` is raised for a malformed
+or truncated archive, entries that are encrypted or use a compression other than stored and deflate, an entry that inflates to more or
 less than its declared size or past $(_TMF_MAX_INFLATED) bytes in total,
 malformed XML (malformed UTF-8 is read with U+FFFD in its place, as
 TextDecoder does), a missing `_rels/.rels`,
 root model, `resources` or `build`, vertex or property indices outside their
 lists, coordinates that are not finite numbers, colours that are not CSS
-colours, objects without an id, a mesh or components, references to undefined
-objects, components that contain themselves, nesting deeper than
-$_TMF_MAX_DEPTH levels and scenes that need more than $_TMF_MAX_NODES objects (where
+colours, objects without a mesh or components, a beam lattice with nothing to
+build, a beam or ball vertex outside the vertex list, a kept beam of zero
+length, a beam or sphere radius that is not a finite number, a lattice of more
+than $_TMF_MAX_LATTICE_VERTICES vertices, references to undefined objects,
+components that contain themselves, nesting deeper than $_TMF_MAX_DEPTH levels and scenes that need more than $_TMF_MAX_NODES objects (where
 three.js throws a TypeError or RangeError, or builds NaN values). Triangles
 whose `pid` names a resource three.js does not build (a `multiproperties`
 group, for example) are skipped, as in three.js. Entries the loader does not
