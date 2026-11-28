@@ -1291,7 +1291,7 @@ end
     # A target on the link's own position gives a zero axis, which three.js
     # turns into a non-unit quaternion.
     mesh.skeleton.bones[7].position = mesh.skeleton.bones[2].position
-    @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [chain(; links=[L(1)])]))
+    @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [chain(; effector=2, links=[L(1)])]))
     bad = mod_ccd_rig(11, (1.0, 1.0, 1.0))
     bad.skeleton.bones[6].position = Vec3(NaN, 0.0, 0.0)
     @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(bad, [chain(; links=[L(4)])]))
