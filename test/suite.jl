@@ -7577,12 +7577,15 @@ end
             # subsequently appended physical iridescence minimum, and any
             # trailing field appended after the legacy positional signature
             # (e.g. MeshToonMaterial's vertex_colors, and the 2.1 blending,
-            # environment, bump, displacement and alpha-hash fields).
-            fields_2_0 = [n for n in fieldnames(typeof(mat)) if !(n in (
+            # environment, bump, displacement and alpha-hash fields, and the
+            # 2.1 wireframe field of the materials that lacked one, DC-3).
+            fields_2_0 = [n for n in fieldnames(typeof(mat)) if (!(n in (
                 :blending, :envmap, :combine, :reflectivity, :refraction_ratio,
                 :envmap_mode, :bump_map, :bump_scale, :displacement_map,
                 :displacement_scale, :displacement_bias, :alpha_hash)) ||
-                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})]
+                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})) &&
+                !(n === :wireframe && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial,
+                                                    MeshToonMaterial,MeshNormalMaterial})]
             names = (n for n in fields_2_0
                      if n !== :clipping_planes && n !== :iridescence_thickness_min &&
                         !(n === :vertex_colors && last(fields_2_0) === :vertex_colors))

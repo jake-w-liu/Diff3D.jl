@@ -337,3 +337,88 @@ end
     @test Diff3D._rect_area_sample_intensity(2.0, 1e200, 1e200, w, w, 0.9, Inf, Inf, p, far) ≈
           2.0 * w * w * 0.9 rtol = 1e-12
 end
+
+# A 2x2 plane filling most of a 16x16 view, rendered every CPU way.
+function wire_plane_images(material)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, DirectionalLight(position=Vec3(0.0, 0.0, 1.0)))
+    add!(scene, Mesh(PlaneGeometry(width=2.0, height=2.0), material))
+    camera = OrthographicCamera(left=-1.25, right=1.25, top=1.25, bottom=-1.25,
+                                near=0.1, far=10.0)
+    camera.position = Vec3(0.0, 0.0, 5.0)
+    images = Dict{String,Array{Float64,3}}()
+    for shading in (:flat, :smooth)
+        rt = RenderTarget(16, 16)
+        render!(rt, scene, camera; shading=shading)
+        images["render! $shading"] = copy(rt.color)
+    end
+    rt = RenderTarget(16, 16)
+    render_pooled!(rt, scene, camera, RenderCache())
+    images["render_pooled!"] = copy(rt.color)
+    rt = RenderTarget(16, 16)
+    render_tiled!(rt, scene, camera; tiles=2, cache=[RenderCache(), RenderCache()])
+    images["render_tiled!"] = copy(rt.color)
+    return images
+end
+
+@testset "Standard, Physical, Toon and Normal materials draw wireframes" begin
+    # three.js r186: Material.wireframe (MeshStandardMaterial.js, MeshPhysicalMaterial
+    # via MeshStandardMaterial, MeshToonMaterial.js, MeshNormalMaterial.js all
+    # declare `this.wireframe = false`); WebGLRenderer draws the triangles as lines.
+    colour = Color3(0.2, 0.6, 0.9)
+    phong = wire_plane_images(MeshPhongMaterial(color=colour, wireframe=true))
+    # The plane's border and diagonal are drawn, its interior is not.
+    @test phong["render! flat"][1, 1, :] == zeros(3)
+    @test count(>(0.0), phong["render! flat"][:, :, 3]) > 0
+    for Material in (MeshStandardMaterial, MeshPhysicalMaterial, MeshToonMaterial)
+        @test Material().wireframe === false
+        @test Material(color=colour, wireframe=true).wireframe === true
+        @test Diff3D.clone(Material(wireframe=true)).wireframe === true
+        images = wire_plane_images(Material(color=colour, wireframe=true))
+        for (path, image) in images
+            # The CPU wireframe pass draws every material's edges in its colour.
+            @test image == phong[path]
+        end
+        solid = wire_plane_images(Material(color=colour))
+        @test solid["render! flat"] != images["render! flat"]
+    end
+    @test MeshNormalMaterial().wireframe === false
+    normal_wire = wire_plane_images(MeshNormalMaterial(wireframe=true))
+    normal_solid = wire_plane_images(MeshNormalMaterial())
+    drawn(image) = dropdims(sum(image; dims=3); dims=3) .> 0.0
+    for (path, image) in normal_wire
+        # The same edge pixels as Phong's wireframe are drawn, and nothing else.
+        @test drawn(image) == drawn(phong[path])
+        @test drawn(normal_solid[path]) != drawn(image)
+    end
+
+    # Positional constructors with the field lists from before keep working.
+    standard = MeshStandardMaterial(color=colour)
+    @test MeshStandardMaterial(ntuple(i -> getfield(standard, i), 33)...).wireframe === false
+    physical = MeshPhysicalMaterial(color=colour)
+    @test MeshPhysicalMaterial(ntuple(i -> getfield(physical, i), 65)...).wireframe === false
+    normal = MeshNormalMaterial()
+    @test MeshNormalMaterial(ntuple(i -> getfield(normal, i), 7)...).wireframe === false
+    toon = MeshToonMaterial(color=colour)
+    @test MeshToonMaterial(ntuple(i -> getfield(toon, i), 23)...).wireframe === false
+    @test_throws ArgumentError MeshStandardMaterial(wireframe=true, alpha_hash=true)
+    @test_throws ArgumentError MeshPhysicalMaterial(wireframe=true, alpha_hash=true)
+
+    # soft_render_scene refuses wireframes; the WebGL export draws them as lines
+    # exactly as it does Phong.
+    function wire_json(material)
+        scene = Scene()
+        add!(scene, Mesh(PlaneGeometry(), material))
+        return Diff3D._web_case_json(WebGLExportCase("w", "W", "", scene;
+                                                     camera=depth_plane_camera(:perspective)))
+    end
+    for material in (MeshStandardMaterial(wireframe=true), MeshPhysicalMaterial(wireframe=true),
+                     MeshToonMaterial(wireframe=true), MeshNormalMaterial(wireframe=true))
+        scene = Scene()
+        add!(scene, Mesh(PlaneGeometry(), material))
+        @test_throws ArgumentError soft_render_scene(scene, depth_plane_camera(:perspective), 8, 8)
+        @test occursin("\"mode\":\"lines\"", wire_json(material))
+        @test !occursin("\"mode\":\"triangles\"", wire_json(material))
+    end
+    @test occursin("\"mode\":\"triangles\"", wire_json(MeshStandardMaterial()))
+end
