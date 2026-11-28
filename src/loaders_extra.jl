@@ -6488,44 +6488,52 @@ function _ttf_build_glyph!(font::_TTFFont, index::Int, depth::Int=0)
     p += 10
     g.has_points = true
     if contours > 0
-        end_points = [_ttf_u16(data, t, p + 2k, "glyf end points") for k in 0:(contours - 1)]
+        ends_at = p
+        for k in 0:(contours - 1)                 # bounds of every end point
+            _ttf_u16(data, t, ends_at + 2k, "glyf end points")
+        end
+        ncoords = _ttf_u16(data, t, ends_at + 2 * (contours - 1), "glyf end points") + 1
         p += 2contours
         instruction_length = _ttf_u16(data, t, p, "glyf instructions")
         p += 2 + instruction_length
-        ncoords = end_points[end] + 1
-        flags = Int[]
-        sizehint!(flags, ncoords)
+        flags = Vector{UInt8}(undef, ncoords)
         i = 0
         while i < ncoords
             flag = _ttf_u8(data, t, p, "glyf flags")
             p += 1
-            push!(flags, flag)
+            flags[i + 1] = flag
             if flag & 8 != 0
                 repeat = _ttf_u8(data, t, p, "glyf flags")
                 p += 1
+                i + 1 + repeat <= ncoords || _ttf_error("bad glyf flags in glyph $index")
                 for _ in 1:repeat
-                    push!(flags, flag)
                     i += 1
+                    flags[i + 1] = flag
                 end
             end
             i += 1
         end
-        length(flags) == ncoords || _ttf_error("bad glyf flags in glyph $index")
-        ends = Set(end_points)
-        xs = Vector{Int}(undef, ncoords)
-        ys = Vector{Int}(undef, ncoords)
+        # The x pass stores x, the y pass completes each point; a point ends
+        # a contour when its index is one of the end points.
+        points = Vector{_TTFPoint}(undef, ncoords)
         px = 0
         for k in 1:ncoords
-            px, p = _ttf_coordinate(data, t, p, flags[k], px, 2, 16)
-            xs[k] = px
+            px, p = _ttf_coordinate(data, t, p, Int(flags[k]), px, 2, 16)
+            points[k] = _TTFPoint(px, 0.0, flags[k] & 1 != 0, false)
         end
         py = 0
         for k in 1:ncoords
-            py, p = _ttf_coordinate(data, t, p, flags[k], py, 4, 32)
-            ys[k] = py
+            py, p = _ttf_coordinate(data, t, p, Int(flags[k]), py, 4, 32)
+            points[k] = _TTFPoint(points[k].x, py, points[k].on_curve, false)
         end
-        g.simple_points = [_TTFPoint(xs[k], ys[k], flags[k] & 1 != 0, (k - 1) in ends)
-                           for k in 1:ncoords]
+        for k in 0:(contours - 1)
+            e = _ttf_u16(data, t, ends_at + 2k, "glyf end points")
+            if e < ncoords
+                q = points[e + 1]
+                points[e + 1] = _TTFPoint(q.x, q.y, q.on_curve, true)
+            end
+        end
+        g.simple_points = points
     elseif contours < 0
         more = true
         while more
@@ -6589,9 +6597,82 @@ function _ttf_build_glyph!(font::_TTFFont, index::Int, depth::Int=0)
     return g
 end
 
+# Outline pre-count (TrueType). Before any outline is built, the points and
+# contours of every glyph the build will reach are read from the glyf data
+# alone (end points and component records), so a font past
+# _TTF_MAX_FONT_ELEMENTS is rejected before allocating its outlines. A glyph
+# adds its points and its path commands (a move, one segment per point and a
+# close per contour): 2 points + 2 contours, what _ttf_charge! adds when the
+# glyph is built. Glyphs are visited in the build's order with its range,
+# cycle, depth and per-glyph point checks, so the same fonts are accepted.
+function _ttf_precount_outlines!(font::_TTFFont, gids)
+    counts = Dict{Int,NTuple{3,Int}}()           # gid => (points, contours, has_points)
+    active = Set{Int}()
+    total = Ref(0)
+    for gid in gids
+        _ttf_precount_glyph!(font, gid, 0, counts, active, total)
+    end
+    return total[]
+end
+
+function _ttf_precount_glyph!(font::_TTFFont, index::Int, depth::Int,
+                              counts::Dict{Int,NTuple{3,Int}}, active::Set{Int},
+                              total::Base.RefValue{Int})
+    0 <= index < font.num_glyphs || _ttf_error("glyph index $index is beyond numGlyphs")
+    haskey(counts, index) && return counts[index]
+    index in active && _ttf_error("composite glyph $index is part of a component cycle")
+    depth <= _TTF_MAX_COMPONENT_DEPTH || _ttf_error("composite glyphs are nested too deeply")
+    offset = font.loca[index + 1]
+    offset == font.loca[index + 2] && return (counts[index] = (0, 0, 0))
+    data = font.data
+    t = font.glyf
+    p = t.lo + offset
+    ncontours = _ttf_i16(data, t, p, "glyf header")
+    p += 10
+    points = 0
+    contours = 0
+    if ncontours > 0
+        e_last = -1
+        increasing = true
+        for k in 0:(ncontours - 1)
+            e = _ttf_u16(data, t, p + 2k, "glyf end points")
+            increasing &= e > e_last
+            e_last = e
+        end
+        points = e_last + 1
+        # A contour ends at each distinct end point inside the glyph.
+        contours = increasing ? ncontours :
+            length(unique(e for e in (_ttf_u16(data, t, p + 2k, "glyf end points")
+                                      for k in 0:(ncontours - 1)) if e < points))
+    elseif ncontours < 0
+        push!(active, index)
+        more = true
+        while more
+            flags = _ttf_u16(data, t, p, "glyf component")
+            component = _ttf_u16(data, t, p + 2, "glyf component")
+            p += 4 + (flags & 1 != 0 ? 4 : 2) +
+                 (flags & 8 != 0 ? 2 : flags & 64 != 0 ? 4 : flags & 128 != 0 ? 8 : 0)
+            more = flags & 32 != 0
+            cp, cc, has = _ttf_precount_glyph!(font, component, depth + 1, counts, active, total)
+            has == 1 || continue
+            points + cp <= _TTF_MAX_GLYPH_POINTS ||
+                _ttf_error("composite glyph $index has too many points")
+            points += cp
+            contours += cc
+        end
+        delete!(active, index)
+    end
+    total[] += 2 * points + 2 * contours
+    total[] <= _TTF_MAX_FONT_ELEMENTS ||
+        _ttf_error("font outlines exceed $(_TTF_MAX_FONT_ELEMENTS) points and commands")
+    return (counts[index] = (points, contours, 1))
+end
+
 # glyf getPath: quadratic contours with implied on-curve midpoints.
 function _ttf_contour_path(points::Vector{_TTFPoint}, index::Int)
     commands = _TTFCommand[]
+    # Each contour of n points gives a move, n segments and a close.
+    sizehint!(commands, length(points) + 2 * count(pt -> pt.last_of_contour, points))
     contour_start = 1
     for k in eachindex(points)
         points[k].last_of_contour || continue
@@ -6626,29 +6707,38 @@ function _ttf_contour_path(points::Vector{_TTFPoint}, index::Int)
 end
 
 # TTFLoader.js reverseCommands
+# A path is a move and the commands after it up to the next move, `z`
+# dropped; it is held as indices into `commands`.
 function _ttf_reverse_commands(commands::Vector{_TTFCommand})
-    paths = Vector{Vector{_TTFCommand}}()
-    for c in commands
-        if c.kind == 'm'
-            push!(paths, [c])
-        elseif c.kind != 'z'
-            isempty(paths) && _ttf_error("glyph outline does not start with a move")
-            push!(paths[end], c)
-        end
-    end
     reversed = _TTFCommand[]
-    for p in paths
-        push!(reversed, _ttf_cmd('m', p[end].x, p[end].y))
-        for i in length(p):-1:2
-            c = p[i]
-            x1, y1, x2, y2 = if !isnan(c.x2)
-                c.x2, c.y2, c.x1, c.y1
-            elseif !isnan(c.x1)
-                c.x1, c.y1, NaN, NaN
-            else
-                NaN, NaN, NaN, NaN
+    sizehint!(reversed, length(commands))
+    path = Int[]
+    started = false
+    for k in 1:(length(commands) + 1)
+        c = k <= length(commands) ? commands[k] : _ttf_cmd('m')     # sentinel ends the last path
+        if c.kind == 'm'
+            if !isempty(path)
+                last = commands[path[end]]
+                push!(reversed, _ttf_cmd('m', last.x, last.y))
+                for i in length(path):-1:2
+                    cc = commands[path[i]]
+                    before = commands[path[i - 1]]
+                    x1, y1, x2, y2 = if !isnan(cc.x2)
+                        cc.x2, cc.y2, cc.x1, cc.y1
+                    elseif !isnan(cc.x1)
+                        cc.x1, cc.y1, NaN, NaN
+                    else
+                        NaN, NaN, NaN, NaN
+                    end
+                    push!(reversed, _TTFCommand(cc.kind, before.x, before.y, x1, y1, x2, y2))
+                end
+                empty!(path)
             end
-            push!(reversed, _TTFCommand(c.kind, p[i - 1].x, p[i - 1].y, x1, y1, x2, y2))
+            started = true
+            k <= length(commands) && push!(path, k)
+        elseif c.kind != 'z'
+            started || _ttf_error("glyph outline does not start with a move")
+            push!(path, k)
         end
     end
     return reversed
@@ -6656,32 +6746,52 @@ end
 
 # TTFLoader.js token.o, with the FontCommands that _font_parse_outline reads
 # back from it (built from the same rounded values instead of re-parsing).
-function _ttf_outline(commands::Vector{_TTFCommand}, scale::Float64)
-    io = IOBuffer()
-    parsed = FontCommand[]
-    function emit(x, y)
-        point = Vec2(_js_round(x * scale), _js_round(y * scale))
-        # Exact integers print as JavaScript prints them; larger values
-        # (possible only through nested scaled components) are rejected.
-        (abs(point.x) < 2.0^53 && abs(point.y) < 2.0^53) ||
-            _ttf_error("glyph coordinate ($x, $y) is out of range")
-        print(io, Int(point.x), ' ', Int(point.y), ' ')
-        return point
+# Append the decimal digits of `v`, as print(io, v) writes them.
+@inline function _ttf_put_int!(buf::Vector{UInt8}, v::Int)
+    v < 0 && push!(buf, UInt8('-'))
+    u = abs(v)
+    nd = ndigits(u)
+    n0 = length(buf)
+    resize!(buf, n0 + nd)
+    @inbounds for i in (n0 + nd):-1:(n0 + 1)
+        buf[i] = UInt8('0') + UInt8(u % 10)
+        u = u ÷ 10
     end
+    return buf
+end
+
+# One coordinate pair: rounded as Math.round, appended as "x y ".
+@inline function _ttf_emit!(buf::Vector{UInt8}, x::Float64, y::Float64, scale::Float64)
+    point = Vec2(_js_round(x * scale), _js_round(y * scale))
+    # Exact integers print as JavaScript prints them; larger values
+    # (possible only through nested scaled components) are rejected.
+    (abs(point.x) < 2.0^53 && abs(point.y) < 2.0^53) ||
+        _ttf_error("glyph coordinate ($x, $y) is out of range")
+    _ttf_put_int!(buf, Int(point.x)); push!(buf, UInt8(' '))
+    _ttf_put_int!(buf, Int(point.y)); push!(buf, UInt8(' '))
+    return point
+end
+
+function _ttf_outline(commands::Vector{_TTFCommand}, scale::Float64)
+    buf = UInt8[]
+    sizehint!(buf, 12 * length(commands))
+    parsed = FontCommand[]
+    sizehint!(parsed, length(commands))
     for c in commands
-        print(io, c.kind == 'c' ? 'b' : c.kind, ' ')
-        p = isnan(c.x) ? nothing : emit(c.x, c.y)
-        c1 = isnan(c.x1) ? nothing : emit(c.x1, c.y1)
-        c2 = isnan(c.x2) ? nothing : emit(c.x2, c.y2)
+        push!(buf, UInt8(c.kind == 'c' ? 'b' : c.kind), UInt8(' '))
+        # Coordinates print in x, x1, x2 order, each when defined.
+        p = isnan(c.x) ? nothing : _ttf_emit!(buf, c.x, c.y, scale)
+        c1 = isnan(c.x1) ? nothing : _ttf_emit!(buf, c.x1, c.y1, scale)
+        c2 = isnan(c.x2) ? nothing : _ttf_emit!(buf, c.x2, c.y2, scale)
         if c.kind == 'm' || c.kind == 'l'
-            push!(parsed, FontCommand(c.kind == 'm' ? :move : :line, [p]))
+            push!(parsed, FontCommand(c.kind == 'm' ? :move : :line, Vec2{Float64}[p]))
         elseif c.kind == 'q'
-            push!(parsed, FontCommand(:quadratic, [c1, p]))
+            push!(parsed, FontCommand(:quadratic, Vec2{Float64}[c1, p]))
         elseif c.kind == 'c'
-            push!(parsed, FontCommand(:bezier, [c1, c2, p]))
+            push!(parsed, FontCommand(:bezier, Vec2{Float64}[c1, c2, p]))
         end
     end
-    return String(take!(io)), parsed
+    return String(buf), parsed
 end
 
 function _ttf_font(data::Vector{UInt8})
@@ -6738,7 +6848,9 @@ without the `head`, `hhea`, `maxp`, `hmtx`, `cmap`, `name` and `post` tables
 three.js reads. Truncated or corrupt data raises an `ArgumentError`, and so do
 fonts past the work limits: composite glyphs nested over 64 levels or holding
 over 65536 points, over 2^23 outline points and commands in all, and
-charstrings running over 10^6 operations per glyph or 2^26 in all.
+charstrings running over 10^6 operations per glyph or 2^26 in all. For
+TrueType outlines the 2^23 total is counted from the `glyf` end points and
+component records before any outline is built, so such a font fails at once.
 """
 load_ttf(path::AbstractString; reversed::Bool=false) = load_ttf(read(path); reversed=reversed)
 
@@ -6772,6 +6884,8 @@ function load_ttf(bytes::AbstractVector{UInt8}; reversed::Bool=false)
         0 <= gid < font.num_glyphs || _ttf_error("cmap maps U+$(string(c; base=16)) to missing glyph $gid")
         push!(get!(Vector{Int}, unicodes, gid), c)
     end
+    # TrueType outlines past the element limit are rejected before building.
+    font.cff === nothing && _ttf_precount_outlines!(font, keys(unicodes))
     glyphs = Dict{String,FontGlyph}()
     for (gid, list) in unicodes
         g = _ttf_glyph!(font, gid)

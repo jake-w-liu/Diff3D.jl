@@ -309,13 +309,14 @@ end
                 _zs_block(b"x", 1, true; size=1))
     @test_throws "output exceeds the expected size" Diff3D.zstd_decompress(huge; max_output=1 << 20)
     _zs_try(huge; max_output=1 << 20)                    # compile before measuring
-    @test (@allocated _zs_try(huge; max_output=1 << 20)) < 64 * 1024
+    # Allocation bounds hold for optimized code (as in test/camera_pose_allocations.jl).
+    Base.JLOptions().opt_level > 0 && @test (@allocated _zs_try(huge; max_output=1 << 20)) < 64 * 1024
     @test_throws "declares content size 1099511627776" Diff3D.zstd_decompress(huge)
     single_huge = vcat(_zs_le(0xFD2FB528, 4), UInt8[0xe0], _zs_le(1 << 40, 8))
     @test_throws "exceeds the supported 2^31" Diff3D.zstd_decompress(single_huge)
     zeros_frame = vec("zeros", "-3")
     _zs_try(zeros_frame; max_output=1000)
-    @test (@allocated _zs_try(zeros_frame; max_output=1000)) < 64 * 1024
+    Base.JLOptions().opt_level > 0 && @test (@allocated _zs_try(zeros_frame; max_output=1000)) < 64 * 1024
     @test_throws "max_output must be non-negative" Diff3D.zstd_decompress(tiny; max_output=-1)
 end
 
@@ -350,7 +351,7 @@ end
         result = _zs_try(f; max_output=limit)
         ok = result isa Vector{UInt8} || result isa ArgumentError
         ok || (bad += 1; @info "zstd fuzz" trial result)
-        if trial % 97 == 0
+        if trial % 97 == 0 && Base.JLOptions().opt_level > 0
             @test (@allocated _zs_try(f; max_output=limit)) < 2 * limit + (1 << 20)
         end
     end
@@ -1187,5 +1188,299 @@ end
         @test_throws ArgumentError Diff3D.save_exr(p, zeros(2, 2, 3); compression=:piz)
         @test_throws ArgumentError Diff3D.save_exr(p, zeros(2, 2, 3); type=:uint)
     end
+end
+
+
+# ============================== load_ttf cost ==============================
+# TrueType fonts built byte by byte (sfnt with head, hhea, maxp, hmtx, cmap,
+# name, post, glyf, loca).
+
+_cx_be16(x::Integer) = (u = Int(x) & 0xFFFF; UInt8[u >> 8, u & 0xFF])
+_cx_be32(x::Integer) = (u = Int(x) & 0xFFFFFFFF; UInt8[(u >> 24) & 0xFF, (u >> 16) & 0xFF, (u >> 8) & 0xFF, u & 0xFF])
+
+function _cx_sfnt(tables::Vector{Pair{String,Vector{UInt8}}})
+    n = length(tables)
+    out = vcat(UInt8[0, 1, 0, 0], _cx_be16(n), _cx_be16(0), _cx_be16(0), _cx_be16(0))
+    body = UInt8[]
+    for (tag, bytes) in tables
+        append!(out, codeunits(tag), _cx_be32(0), _cx_be32(12 + 16n + length(body)), _cx_be32(length(bytes)))
+        append!(body, bytes)
+        while length(body) % 4 != 0
+            push!(body, 0x00)
+        end
+    end
+    return vcat(out, body)
+end
+
+# Simple glyph from contours of (x, y, on_curve) with short/same/repeat
+# flag encodings; `ends` overrides the end-point list.
+function _cx_simple(contours; ends=nothing)
+    pts = reduce(vcat, contours)
+    xs = [p[1] for p in pts]; ys = [p[2] for p in pts]
+    e = cumsum(length.(contours)) .- 1
+    ends === nothing || (e = ends)
+    out = vcat(_cx_be16(length(e)), _cx_be16(minimum(xs)), _cx_be16(minimum(ys)),
+               _cx_be16(maximum(xs)), _cx_be16(maximum(ys)))
+    foreach(v -> append!(out, _cx_be16(v)), e)
+    append!(out, _cx_be16(0))
+    flags = Int[]; xb = UInt8[]; yb = UInt8[]
+    px = py = 0
+    for (x, y, on) in pts
+        f = on ? 1 : 0
+        for (d, short, same, buf) in ((x - px, 2, 16, xb), (y - py, 4, 32, yb))
+            if d == 0
+                f |= same
+            elseif abs(d) < 256
+                f |= short
+                d > 0 && (f |= same)
+                push!(buf, UInt8(abs(d)))
+            else
+                append!(buf, _cx_be16(d))
+            end
+        end
+        push!(flags, f)
+        px, py = x, y
+    end
+    i = 1
+    while i <= length(flags)
+        j = i
+        while j < length(flags) && flags[j + 1] == flags[i] && j - i < 255
+            j += 1
+        end
+        j > i ? append!(out, UInt8[flags[i] | 8, j - i]) : push!(out, UInt8(flags[i]))
+        i = j + 1
+    end
+    append!(out, xb, yb)
+    isodd(length(out)) && push!(out, 0x00)
+    return out
+end
+
+# Composite glyph from (glyph, flags, argument bytes, transform bytes).
+function _cx_composite(parts)
+    out = vcat(_cx_be16(-1), zeros(UInt8, 8))
+    for (k, (gid, flags, args, xf)) in enumerate(parts)
+        append!(out, _cx_be16(flags | (k < length(parts) ? 32 : 0)), _cx_be16(gid), args, xf)
+    end
+    isodd(length(out)) && push!(out, 0x00)
+    return out
+end
+
+# Format 4 cmap with one segment per (first code, last code, first glyph).
+function _cx_cmap(ranges)
+    segs = [(Int(a), Int(b), Int(g) - Int(a)) for (a, b, g) in ranges]
+    push!(segs, (0xFFFF, 0xFFFF, 1))
+    n = length(segs)
+    body = vcat(_cx_be16(2n), _cx_be16(0), _cx_be16(0), _cx_be16(0))
+    foreach(s -> append!(body, _cx_be16(s[2])), segs); append!(body, _cx_be16(0))
+    foreach(s -> append!(body, _cx_be16(s[1])), segs)
+    foreach(s -> append!(body, _cx_be16(s[3])), segs)
+    foreach(_ -> append!(body, _cx_be16(0)), segs)
+    sub = vcat(_cx_be16(4), _cx_be16(6 + length(body)), _cx_be16(0), body)
+    return vcat(_cx_be16(0), _cx_be16(1), _cx_be16(3), _cx_be16(1), _cx_be32(12), sub)
+end
+
+function _cx_font(glyphs, cmap_ranges; units_per_em=2048)
+    glyf = UInt8[]; offsets = Int[]
+    for g in glyphs
+        push!(offsets, length(glyf)); append!(glyf, g)
+        isodd(length(glyf)) && push!(glyf, 0x00)
+    end
+    push!(offsets, length(glyf))
+    loca = reduce(vcat, [_cx_be32(o) for o in offsets])
+    n = length(glyphs)
+    head = vcat(_cx_be32(0x00010000), _cx_be32(0x00010000), _cx_be32(0), _cx_be32(0x5F0F3CF5), _cx_be16(0),
+                _cx_be16(units_per_em), zeros(UInt8, 16), _cx_be16(-100), _cx_be16(-300), _cx_be16(2400), _cx_be16(1900),
+                _cx_be16(0), _cx_be16(8), _cx_be16(2), _cx_be16(1), _cx_be16(0))
+    hhea = vcat(_cx_be32(0x00010000), _cx_be16(1600), _cx_be16(-400), _cx_be16(0), _cx_be16(2400),
+                zeros(UInt8, 22), _cx_be16(n))
+    maxp = vcat(_cx_be32(0x00005000), _cx_be16(n))
+    hmtx = reduce(vcat, [vcat(_cx_be16(500 + 37k), _cx_be16(0)) for k in 1:n])
+    name = let s = reduce(vcat, [_cx_be16(u) for u in transcode(UInt16, "Cost Test")])
+        vcat(_cx_be16(0), _cx_be16(1), _cx_be16(18), _cx_be16(3), _cx_be16(1), _cx_be16(0x0409), _cx_be16(4),
+             _cx_be16(length(s)), _cx_be16(0), s)
+    end
+    post = vcat(_cx_be32(0x00030000), _cx_be32(0), _cx_be16(-100), _cx_be16(60), zeros(UInt8, 20))
+    return _cx_sfnt(["cmap" => _cx_cmap(cmap_ranges), "glyf" => glyf, "head" => head, "hhea" => hhea,
+                     "hmtx" => hmtx, "loca" => loca, "maxp" => maxp, "name" => name, "post" => post])
+end
+
+# A ring of n points alternating on/off curve (starting off curve, so the
+# path starts at an implied midpoint), radius r around (cx, cy).
+_cx_ring(n, r, cx, cy) = [(round(Int, cx + r * cos(2pi * k / n)), round(Int, cy + r * sin(2pi * k / n)), isodd(k))
+                          for k in 0:(n - 1)]
+
+# The cost fixture: empty glyph, simple glyphs with mixed on/off-curve
+# contours, 8- and 16-bit coordinates and repeated flags, composites (scaled,
+# 2x2 matrix, matched points, nested), non-increasing end points, a large
+# ring glyph, and a glyph reached from two code points.
+function _cx_fixture()
+    g1 = _cx_simple([[(0, 0, true), (1200, 0, true), (1200, 1400, false), (0, 1400, true)],
+                     [(200, 200, false), (900, 200, true), (900, 900, false), (200, 900, false)],
+                     [(-300, -40, true), (-300, -40, true), (-20, -40, true)]])
+    g2 = _cx_composite([(1, 1 | 2 | 8, vcat(_cx_be16(600), _cx_be16(-50)), _cx_be16(8192)),
+                        (1, 2 | 128, UInt8[10, reinterpret(UInt8, Int8(-20))],
+                         vcat(_cx_be16(16384), _cx_be16(4096), _cx_be16(0), _cx_be16(-16384))),
+                        (1, 0, UInt8[3, 0], UInt8[])])
+    g3 = _cx_composite([(2, 1 | 2 | 64, vcat(_cx_be16(-100), _cx_be16(300)), vcat(_cx_be16(12000), _cx_be16(20000))),
+                        (1, 1 | 2, vcat(_cx_be16(2000), _cx_be16(0)), UInt8[])])
+    g4 = _cx_simple([[(0, 0, true), (500, 0, false), (500, 500, true), (0, 500, false)]]; ends=[3, 1, 1])
+    g5 = _cx_simple([_cx_ring(3000, 900, 1000, 800), _cx_ring(1001, 300, 1000, 800)])
+    return _cx_font([UInt8[], g1, g2, g3, g4, g5],
+                    [(0x20, 0x20, 0), (0x41, 0x45, 1), (0x61, 0x61, 1)])
+end
+
+# Hostile: glyph 1 has `points` points in one contour (a few hundred bytes
+# with repeated flags); glyphs 2.. each place glyph 1 once.
+function _cx_hostile(points, copies)
+    big = _cx_simple([[(0, 0, true) for _ in 1:points]])
+    refs = [_cx_composite([(1, 1 | 2, vcat(_cx_be16(k), _cx_be16(0)), UInt8[])]) for k in 1:copies]
+    return _cx_font(vcat([UInt8[], big], refs), [(0x4E00, 0x4E00 + copies, 1)])
+end
+
+# Every field of a FontData, with exact Float64 bits, as one SHA-256.
+function _cx_digest(f)
+    io = IOBuffer()
+    w(x::Float64) = write(io, reinterpret(UInt64, x))
+    w(s::String) = (write(io, Int64(sizeof(s))); write(io, s))
+    w(f.family_name); w(f.resolution); w(f.ascender); w(f.descender); w(f.line_height)
+    write(io, Int64(length(f.kernings)))
+    for k in sort(collect(keys(f.kernings)))
+        w(k[1]); w(k[2]); w(f.kernings[k])
+    end
+    write(io, Int64(length(f.glyphs)))
+    for k in sort(collect(keys(f.glyphs)))
+        g = f.glyphs[k]
+        w(k); w(g.char); w(g.advance_width); w(g.x_min); w(g.x_max); w(g.outline)
+        write(io, Int64(length(g.commands)))
+        for c in g.commands
+            w(String(c.kind)); write(io, Int64(length(c.points)))
+            for p in c.points
+                w(p.x); w(p.y)
+            end
+        end
+    end
+    return bytes2hex(sha256(take!(io)))
+end
+
+# Digests of the full FontData from load_ttf before the cost work (base
+# branch), both orientations; the optimized loader must reproduce them.
+const _CX_DIGESTS = Dict(
+    (:fixture, false) => "0e01a79994891f58921ba49e8a2c9af5b497badab30cdc1273f7cb7689fc4096",
+    (:fixture, true) => "d69fb96bb6b0d0d3d26cebbe90ad89f25258c1a18c8ae96ea764e523a98e022b",
+    (:mid, false) => "fa1897a12312a72ce2cc05f2afe02d145916003ddfcc11cd528b7064bbeb75c1",
+    (:mid, true) => "0518accb9fcae7742f75cedb3a6b8c40f4798a9b9cf3c418f673e82ae482534c")
+
+# Elements (points and path commands) the outline build charges, next to
+# the pre-count over the same glyphs.
+function _cx_charged_and_precount(bytes)
+    font, _, _ = Diff3D._ttf_font(bytes)
+    cmap = Diff3D._ttf_cmap(font.data, font.tables["cmap"])
+    gids = sort(unique(values(cmap)))
+    pc = Diff3D._ttf_precount_outlines!(font, gids)
+    foreach(g -> Diff3D._ttf_build_glyph!(font, g), gids)
+    return font.elements, pc
+end
+
+_cx_err(f) = try
+    f()
+    nothing
+catch e
+    e
+end
+
+@testset "load_ttf output is unchanged by the cost work" begin
+    fx = _cx_fixture()
+    mid = _cx_hostile(6000, 100)
+    for rev in (false, true)
+        @test _cx_digest(Diff3D.load_ttf(fx; reversed=rev)) == _CX_DIGESTS[(:fixture, rev)]
+        @test _cx_digest(Diff3D.load_ttf(mid; reversed=rev)) == _CX_DIGESTS[(:mid, rev)]
+    end
+    f = Diff3D.load_ttf(fx)
+    @test length(f.glyphs) == 7
+    # 'A' is glyph 1, three contours of which one starts off curve.
+    @test count(c -> c.kind == :move, f.glyphs["A"].commands) == 3
+    @test f.glyphs["a"].outline == f.glyphs["A"].outline
+    # Bytes per output command (base branch: 430 on Julia 1.13).
+    Diff3D.load_ttf(mid)
+    ncmd = sum(length(g.commands) for g in values(Diff3D.load_ttf(mid).glyphs))
+    @test ncmd == 606101
+    # Allocation bounds hold for optimized code (as in test/camera_pose_allocations.jl).
+    Base.JLOptions().opt_level > 0 && @test minimum(@allocated(Diff3D.load_ttf(mid)) for _ in 1:3) / ncmd < 300
+end
+
+@testset "load_ttf rejects TrueType fonts past the element limit before building" begin
+    # The pre-count is exact: it equals what the build charges.
+    @test _cx_charged_and_precount(_cx_fixture()) == (8236, 8236)
+    @test _cx_charged_and_precount(_cx_hostile(6000, 100)) == (1212202, 1212202)
+    # A 65535-point glyph is 2 * 65535 + 2 = 131072 elements, as is each
+    # composite copy, so 63 copies reach the limit 2^23 exactly and 64 pass it.
+    at_limit = _cx_hostile(65535, 63)
+    font, _, _ = Diff3D._ttf_font(at_limit)
+    @test Diff3D._ttf_precount_outlines!(font, 1:64) == 2^23
+    over = _cx_hostile(65535, 64)
+    font, _, _ = Diff3D._ttf_font(over)
+    @test _cx_err(() -> Diff3D._ttf_precount_outlines!(font, 1:65)) isa ArgumentError
+    # A 6 KB font asking for about 24 million elements fails at once (base
+    # branch: 6.4 s and 2.3 GiB building outlines up to the limit).
+    hostile = _cx_hostile(60000, 200)
+    @test length(hostile) < 8000
+    _cx_err(() -> Diff3D.load_ttf(hostile))
+    st = @timed _cx_err(() -> Diff3D.load_ttf(hostile))
+    @test st.value isa ArgumentError &&
+          occursin("font outlines exceed 8388608 points and commands", st.value.msg)
+    @test st.time < 1.0
+    Base.JLOptions().opt_level > 0 && @test st.bytes < 16 * 2^20
+    for rev in (false, true)
+        @test _cx_err(() -> Diff3D.load_ttf(over; reversed=rev)) isa ArgumentError
+    end
+    # Cycles, nesting, missing components and oversized composites are
+    # reported by the pre-count as by the build.
+    ring = _cx_simple([[(0, 0, true), (9, 0, true), (9, 9, true)]])
+    ref(g) = _cx_composite([(g, 1 | 2, vcat(_cx_be16(0), _cx_be16(0)), UInt8[])])
+    cases = [
+        _cx_font([UInt8[], ref(2), ref(1)], [(0x41, 0x41, 1)]) => "part of a component cycle",
+        _cx_font(vcat([UInt8[], ring], [ref(k) for k in 1:70]), [(0x41, 0x41, 71)]) => "nested too deeply",
+        _cx_font([UInt8[], ref(9)], [(0x41, 0x41, 1)]) => "glyph index 9 is beyond numGlyphs",
+        _cx_hostile(40000, 1) => nothing,                  # 2 x 80002 elements: loads
+        _cx_font([UInt8[], _cx_simple([[(0, 0, true) for _ in 1:40000]]),
+                  _cx_composite([(1, 1 | 2, vcat(_cx_be16(0), _cx_be16(0)), UInt8[]),
+                                 (1, 1 | 2, vcat(_cx_be16(5), _cx_be16(0)), UInt8[])])],
+                 [(0x41, 0x42, 1)]) => "composite glyph 2 has too many points",
+    ]
+    for (bytes, msg) in cases
+        e = _cx_err(() -> Diff3D.load_ttf(bytes))
+        if msg === nothing
+            @test e === nothing
+        else
+            @test e isa ArgumentError && occursin(msg, e.msg)
+        end
+    end
+end
+
+@testset "load_ttf survives mutation; the pre-count matches the build" begin
+    bases = [_cx_fixture(), _cx_hostile(300, 20)]
+    rng = _ZsLCG(0x7474660000000004)                      # LCG from the Zstandard tests
+    outcomes = Dict{String,Int}()
+    exact = 0
+    worst = 0.0
+    for trial in 1:600
+        b = copy(bases[mod1(trial, 2)])
+        for _ in 1:(1 + _zs_next!(rng) % 4)
+            i = 1 + _zs_next!(rng) % length(b)
+            b[i] = UInt8(_zs_next!(rng) & 0xff)
+        end
+        st = @timed _cx_err(() -> Diff3D.load_ttf(b; reversed=isodd(trial)))
+        worst = max(worst, st.time)
+        k = st.value === nothing ? "loaded" : string(nameof(typeof(st.value)))
+        outcomes[k] = get(outcomes, k, 0) + 1
+        if st.value === nothing && Diff3D._ttf_font(b)[1].cff === nothing
+            charged, pc = _cx_charged_and_precount(b)
+            exact += charged == pc
+        end
+    end
+    @test issubset(keys(outcomes), ("loaded", "ArgumentError"))
+    @test get(outcomes, "loaded", 0) > 100
+    @test exact == outcomes["loaded"]
+    @test worst < 5
 end
 
