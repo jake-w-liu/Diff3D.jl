@@ -784,3 +784,274 @@ const MOD_LOFT_L6 =
     @test_throws ArgumentError Diff3D.LoftGeometry(Dg; cap_end=true)
 end
 
+# SelectionBox.js oracle (node/selbox.mjs): the selected names, the zero-based
+# instance ids of "inst", the end point as three.js leaves it, and for
+# rectangles 0 and 8 the frustum planes (normal..., constant).
+const MOD_SELECTION_CASES = [
+    (cam=:persp, deep=nothing, k=0,
+     objects=String["m8", "m16", "m37"],
+     instances=Int[],
+     end_point=(-0.2678420916199684, -0.5777970249764621, 0.5),
+     planes=((0.08209331853458081, -0.9154162532583605, 0.3940479289660142, -1.313190090162471),
+                 (-0.940999809628365, 0.047730428660852725, 0.33502412518986135, -1.388211788036652),
+                 (-0.10803541572537433, 0.8481824737254853, -0.5185699954817692, 3.154216298055412),
+                 (0.7705782017433934, -0.15700394458378455, -0.617704619039756, 5.72873660158203),
+                 (-0.44517615904436636, 0.7522985159329593, -0.4856594798246731, 4.101250275849413),
+                 (-Inf, -Inf, NaN, NaN),)),
+    (cam=:persp, deep=nothing, k=1,
+     objects=String["m3"],
+     instances=Int[],
+     end_point=(0.8344792793504894, -0.3064046879298985, 0.5)),
+    (cam=:persp, deep=nothing, k=2,
+     objects=String[],
+     instances=Int[],
+     end_point=(-0.2821174571290612, -0.804299296811223, 0.5)),
+    (cam=:persp, deep=nothing, k=3,
+     objects=String["m3", "m3_2", "m13", "m26", "m27", "m34"],
+     instances=Int[],
+     end_point=(0.8034173501655459, -0.9746920149773359, 0.5)),
+    (cam=:persp, deep=nothing, k=4,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.7002907418645918, -0.9405624005012214, 0.5)),
+    (cam=:persp, deep=nothing, k=5,
+     objects=String["m0", "m1", "m2", "m3", "m3_1", "m4", "m5", "m6", "m7", "m9", "m10", "m11", "m12", "m14", "m15", "m16", "m17", "m18", "m19", "m20", "m22", "m23", "m24", "m25", "m28", "m29", "m30", "m31", "m32", "m35", "m36", "m37", "m38", "m39", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c8", "c9", "c10", "c11", "c12", "c13", "c14", "c17", "c18", "c19", "c20", "c22", "c23", "c24", "empty"],
+     instances=Int[6, 7, 13, 15, 19, 21, 23, 24, 25, 27, 37, 40, 42, 48, 49, 59],
+     end_point=(0.7291182167828083, -0.29821586748585105, 0.5)),
+    (cam=:persp, deep=nothing, k=6,
+     objects=String["m6", "c3", "c11", "c13"],
+     instances=Int[],
+     end_point=(0.5008659362792969, 0.2983742989599705, 0.5)),
+    (cam=:persp, deep=nothing, k=7,
+     objects=String["m39"],
+     instances=Int[],
+     end_point=(0.6427170424722135, -0.5139360260218382, 0.5)),
+    (cam=:persp, deep=nothing, k=8,
+     objects=String["m0", "m1", "m2", "m3", "m3_0", "m3_1", "m3_2", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16", "m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24", "m25", "m26", "m27", "m28", "m29", "m30", "m31", "m32", "m33", "m34", "m35", "m36", "m37", "m38", "m39", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13", "c14", "c15", "c16", "c17", "c18", "c19", "c20", "c22", "c23", "c24", "empty"],
+     instances=Int[6, 7, 13, 15, 17, 19, 21, 23, 24, 25, 27, 37, 40, 42, 48, 49, 59],
+     end_point=(1.0, -1.0, 0.5),
+     planes=((-0.006778778368508577, -0.9994475063046026, -0.03253813616884336, 4.408583994350056),
+                 (-0.951930263237668, -0.15819120209401233, -0.26230577102365704, 6.636224850372939),
+                 (-0.13263774578276435, 0.7596510847644122, -0.6366611797572697, 4.99924305537788),
+                 (0.7679870049888154, -0.15819120209401208, -0.6206218685708398, 5.776266216259679),
+                 (-0.5375883986798485, 0.21576640745897577, -0.8151340816191429, 10.374455584186796),
+                 (NaN, -Inf, -Inf, NaN),)),
+    (cam=:persp, deep=nothing, k=9,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.20000000000000023, -0.4, 0.5)),
+    (cam=:persp, deep=nothing, k=10,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.9, -0.5, 0.5)),
+    (cam=:persp, deep=14.0, k=0,
+     objects=String["m8", "m16", "m37"],
+     instances=Int[],
+     end_point=(-0.2678420916199684, -0.5777970249764621, 0.5),
+     planes=((0.08209331853458081, -0.9154162532583605, 0.3940479289660142, -1.313190090162471),
+                 (-0.940999809628365, 0.047730428660852725, 0.33502412518986135, -1.388211788036652),
+                 (-0.10803541572537433, 0.8481824737254853, -0.5185699954817692, 3.154216298055412),
+                 (0.7705782017433934, -0.15700394458378455, -0.617704619039756, 5.72873660158203),
+                 (-0.44517615904436636, 0.7522985159329593, -0.4856594798246731, 4.101250275849413),
+                 (-0.4767894886263198, -0.44722004282557554, -0.7567469965784752, 1.4517491043741755),)),
+    (cam=:persp, deep=14.0, k=1,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.8344792793504894, -0.3064046879298985, 0.5)),
+    (cam=:persp, deep=14.0, k=2,
+     objects=String[],
+     instances=Int[],
+     end_point=(-0.2821174571290612, -0.804299296811223, 0.5)),
+    (cam=:persp, deep=14.0, k=3,
+     objects=String["m3", "m3_2", "m13", "m26", "m27", "m34"],
+     instances=Int[],
+     end_point=(0.8034173501655459, -0.9746920149773359, 0.5)),
+    (cam=:persp, deep=14.0, k=4,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.7002907418645918, -0.9405624005012214, 0.5)),
+    (cam=:persp, deep=14.0, k=5,
+     objects=String["m1", "m2", "m4", "m5", "m6", "m7", "m10", "m11", "m12", "m14", "m15", "m18", "m19", "m20", "m22", "m23", "m25", "m28", "m30", "m31", "m32", "m35", "m36", "m37", "m38", "m39", "c0", "c2", "c5", "c8", "c11", "c12", "c13", "c14", "c18", "c19", "c20", "c24", "empty"],
+     instances=Int[6, 13, 15, 19, 21, 23, 24, 25, 27, 40, 48, 49, 59],
+     end_point=(0.7291182167828083, -0.29821586748585105, 0.5)),
+    (cam=:persp, deep=14.0, k=6,
+     objects=String["m6", "c3", "c11", "c13"],
+     instances=Int[],
+     end_point=(0.5008659362792969, 0.2983742989599705, 0.5)),
+    (cam=:persp, deep=14.0, k=7,
+     objects=String["m39"],
+     instances=Int[],
+     end_point=(0.6427170424722135, -0.5139360260218382, 0.5)),
+    (cam=:persp, deep=14.0, k=8,
+     objects=String["m1", "m2", "m4", "m5", "m6", "m7", "m10", "m11", "m12", "m15", "m18", "m19", "m23", "m25", "m28", "m31", "m32", "m33", "m35", "m37", "c0", "c2", "c5", "c11", "c12", "c13", "c14", "c16", "c19", "c24", "empty"],
+     instances=Int[13, 15, 17, 21, 23, 24, 25, 27, 40, 49],
+     end_point=(1.0, -1.0, 0.5),
+     planes=((-0.006778778368508577, -0.9994475063046026, -0.03253813616884336, 4.408583994350056),
+                 (-0.951930263237668, -0.15819120209401233, -0.26230577102365704, 6.636224850372939),
+                 (-0.13263774578276435, 0.7596510847644122, -0.6366611797572697, 4.99924305537788),
+                 (0.7679870049888154, -0.15819120209401208, -0.6206218685708398, 5.776266216259679),
+                 (-0.5375883986798485, 0.21576640745897577, -0.8151340816191429, 10.374455584186796),
+                 (-0.19245579220820005, -0.33102396259810485, -0.9237878025993645, -1.3483662532761398),)),
+    (cam=:persp, deep=14.0, k=9,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.20000000000000023, -0.4, 0.5)),
+    (cam=:persp, deep=14.0, k=10,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.9, -0.5, 0.5)),
+    (cam=:ortho, deep=nothing, k=0,
+     objects=String["m12", "m16"],
+     instances=Int[],
+     end_point=(-0.2678420916199684, -0.19820059090852737, 0.5),
+     planes=((-0.08633531446374684, -0.8978872704229618, 0.4316765723187314, -0.81082059917125),
+                 (-0.98058067569092, 1.0315736209839726e-16, -0.19611613513818404, -1.4609568633816454),
+                 (0.08633531446374684, 0.8978872704229618, -0.4316765723187314, 2.3637151021764424),
+                 (0.98058067569092, -1.1461929122044141e-16, 0.19611613513818404, 5.401667631654577),
+                 (0.1760901812651247, -0.4402254531628116, -0.880450906325624, 11.25781669160055),
+                 (0.17609018126512588, -0.4402254531628118, -0.8804509063256237, 38.64218330839945),)),
+    (cam=:ortho, deep=nothing, k=1,
+     objects=String["m3", "m3_1"],
+     instances=Int[],
+     end_point=(0.1336046541109681, -0.3064046879298985, 0.5)),
+    (cam=:ortho, deep=nothing, k=2,
+     objects=String["m8", "m16"],
+     instances=Int[],
+     end_point=(-0.3873118325136602, -0.3545987429097295, 0.5)),
+    (cam=:ortho, deep=nothing, k=3,
+     objects=String["m3", "m3_1", "m13", "m26", "m27", "m34", "c7"],
+     instances=Int[],
+     end_point=(0.8034173501655459, -0.0867236191406846, 0.5)),
+    (cam=:ortho, deep=nothing, k=4,
+     objects=String["m21"],
+     instances=Int[],
+     end_point=(-0.6952593601308763, -0.9405624005012214, 0.5)),
+    (cam=:ortho, deep=nothing, k=5,
+     objects=String["m0", "m1", "m3", "m3_1", "m5", "m6", "m7", "m9", "m10", "m11", "m14", "m17", "m18", "m20", "m22", "m23", "m24", "m29", "m35", "m36", "m38", "c0", "c1", "c2", "c3", "c4", "c6", "c8", "c9", "c10", "c13", "c14", "c17", "c18", "c20", "c22", "c23", "empty"],
+     instances=Int[7, 23, 37, 42, 48],
+     end_point=(0.7291182167828083, 0.9634893308393657, 0.5)),
+    (cam=:ortho, deep=nothing, k=6,
+     objects=String["c1"],
+     instances=Int[],
+     end_point=(0.5008659362792969, 0.6217202907428145, 0.5)),
+    (cam=:ortho, deep=nothing, k=7,
+     objects=String["m3", "m27"],
+     instances=Int[],
+     end_point=(0.6427170424722135, -0.5139360260218382, 0.5)),
+    (cam=:ortho, deep=nothing, k=8,
+     objects=String["m0", "m1", "m2", "m3", "m3_0", "m3_1", "m3_2", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14", "m16", "m17", "m18", "m20", "m21", "m22", "m23", "m24", "m26", "m27", "m28", "m29", "m30", "m31", "m32", "m33", "m34", "m35", "m36", "m37", "m38", "m39", "c0", "c1", "c2", "c3", "c4", "c6", "c7", "c8", "c9", "c10", "c12", "c13", "c14", "c15", "c17", "c18", "c20", "c22", "c23", "c24", "empty"],
+     instances=Int[7, 13, 19, 23, 37, 42, 48],
+     end_point=(1.0, -1.0, 0.5),
+     planes=((-0.08633531446374641, -0.8978872704229617, 0.43167657231873163, 4.09090909090909),
+                 (-0.9805806756909202, 6.091270391174318e-17, -0.19611613513818413, 5.454545454545456),
+                 (0.0863353144637464, 0.8978872704229618, -0.4316765723187316, 4.090909090909092),
+                 (0.9805806756909202, -7.831633360081265e-17, 0.1961161351381841, 5.454545454545457),
+                 (0.17609018126512468, -0.4402254531628119, -0.8804509063256238, 11.25781669160055),
+                 (0.17609018126512493, -0.4402254531628121, -0.8804509063256238, 38.64218330839945),)),
+    (cam=:ortho, deep=nothing, k=9,
+     objects=String[],
+     instances=Int[],
+     end_point=(0.20000000000000023, -0.4, 0.5)),
+    (cam=:ortho, deep=nothing, k=10,
+     objects=String[],
+     instances=Int[],
+     end_point=(-0.7, -0.4999999999999998, 0.5))
+]
+
+# The scene of node/selbox.mjs, drawing the same xorshift values in the same order.
+function mod_selection_scene()
+    r = ModXorshift(4242)
+    f(lo, hi) = Float64(Float32(lo + (hi - lo) * r()))
+    function geometry(n)
+        p = [f(-0.6, 0.6) for _ in 1:3n]
+        return BufferGeometry(p, Float64[], Float64[], Int[], n, 0)
+    end
+    function place!(o)
+        o.position = Vec3(f(-5, 5), f(-4, 4), f(-6, 3))
+        o.rotation = Euler(f(-3, 3), f(-3, 3), f(-3, 3))
+        s = f(0.5, 1.8)
+        o.scale = Vec3(s, f(0.5, 1.8), s)
+        return o
+    end
+    mat = MeshBasicMaterial()
+    scene = Scene()
+    meshes = Dict{String, Any}()
+    for i in 0:39
+        o = place!(Mesh(geometry(5), mat; name="m$i"))
+        add!(scene, o)
+        meshes[o.name] = o
+    end
+    group = place!(Group(; name="g"))
+    add!(scene, group)
+    kinds = (Mesh, LineObject, LineSegments, LineLoop, PointsObject)
+    for i in 0:24
+        o = place!(kinds[i % 5 + 1](geometry(4), mat; name="c$i"))
+        add!(group, o)
+    end
+    for i in 0:2
+        add!(meshes["m3"], place!(Mesh(geometry(3), mat; name="m3_$i")))
+    end
+    add!(scene, place!(Sprite(SpriteMaterial(); name="sprite")))
+    add!(scene, place!(Mesh(BufferGeometry(), mat; name="empty")))
+    inst = InstancedMesh(geometry(3), mat, 60; name="inst")
+    place!(inst)
+    add!(group, inst)
+    for i in 1:60
+        sx, sy, sz = f(0.2, 2), f(0.2, 2), f(0.2, 2)
+        tx, ty, tz = f(-4, 4), f(-4, 4), f(-4, 4)
+        inst.instance_matrices[i] = Mat4{Float64}((sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0,
+                                                   0.0, 0.0, sz, 0.0, tx, ty, tz, 1.0))
+    end
+    persp = PerspectiveCamera(; fov=deg2rad(50), aspect=1.4, near=0.1, far=100.0, zoom=1.2)
+    persp.position = Vec3(3.0, 4.0, 12.0)
+    persp.target = Vec3(0.5, -0.3, 0.0)
+    ortho = OrthographicCamera(; left=-6.0, right=6.0, top=4.5, bottom=-4.5, near=0.1, far=50.0,
+                               zoom=1.1)
+    ortho.position = Vec3(-2.0, 5.0, 10.0)
+    ortho.target = Vec3(0.0, 0.0, 0.0)
+    q = ModXorshift(77)
+    rects = [(-1 + 2 * q(), -1 + 2 * q(), -1 + 2 * q(), -1 + 2 * q()) for _ in 1:8]
+    push!(rects, (-1.0, 1.0, 1.0, -1.0), (0.2, 0.3, 0.2, -0.4), (0.9, -0.5, -0.7, -0.5))
+    return (; scene, inst, persp, ortho, rects)
+end
+
+@testset "SelectionBox matches SelectionBox.js" begin
+    world = mod_selection_scene()
+    boxes = Dict((:persp, nothing) => Diff3D.SelectionBox(world.persp, world.scene),
+                 (:persp, 14.0) => Diff3D.SelectionBox(world.persp, world.scene; deep=14),
+                 (:ortho, nothing) => Diff3D.SelectionBox(world.ortho, world.scene))
+    for case in MOD_SELECTION_CASES
+        box = boxes[(case.cam, case.deep)]
+        x0, y0, x1, y1 = world.rects[case.k + 1]
+        sel = Diff3D.selection_box_select(box, Vec3(x0, y0, 0.5), Vec3(x1, y1, 0.5))
+        # Depth-first visiting order (SelectionBox.js:228-298); sprites are skipped.
+        @test [o.name for o in sel.objects] == case.objects
+        @test sel.objects === box.collection && sel.instances === box.instances
+        # Zero-based ids in three.js (SelectionBox.js:236-252).
+        @test sel.instances[world.inst] == case.instances .+ 1
+        # _updateFrustum widens a zero-size rectangle and sorts the perspective
+        # corners in place (SelectionBox.js:123-146).
+        @test (box.end_point.x, box.end_point.y, box.end_point.z) == case.end_point
+        if hasproperty(case, :planes)
+            for (plane, expected) in zip(box.frustum.planes, case.planes)
+                got = (plane.normal.x, plane.normal.y, plane.normal.z, plane.constant)
+                # The default deep (Number.MAX_VALUE) overflows the far plane
+                # to Inf and NaN coefficients, so it rejects no point.
+                @test all(isfinite(e) ? abs(g - e) <= 1e-12 * max(1, abs(e)) : isequal(g, e)
+                          for (g, e) in zip(got, expected))
+            end
+        end
+    end
+    # A whole-screen orthographic selection: z is ignored and the planes are unit.
+    box = boxes[(:ortho, nothing)]
+    Diff3D.selection_box_select(box, Vec3(-1.0, 1.0, 0.0), Vec3(1.0, -1.0, 0.0))
+    @test all(abs(p.normal.x^2 + p.normal.y^2 + p.normal.z^2 - 1) < 1e-12 for p in box.frustum.planes)
+    # Default points reuse the last selection (SelectionBox.js:104-105).
+    again = Diff3D.selection_box_select(box)
+    @test length(again.objects) == 60
+
+    @test_throws ArgumentError Diff3D.SelectionBox(world.persp, world.scene; deep=0)
+    @test_throws ArgumentError Diff3D.SelectionBox(world.persp, world.scene; deep=NaN)
+    @test_throws ArgumentError Diff3D.selection_box_select(box, Vec3(NaN, 0.0, 0.5), Vec3(1.0, 1.0, 0.5))
+    @test_throws ArgumentError Diff3D.selection_box_select(box, Vec3(0.0, 0.0, 0.5), Vec3(Inf, 1.0, 0.5))
+end

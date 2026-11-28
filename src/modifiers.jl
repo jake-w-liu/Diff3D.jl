@@ -2485,3 +2485,212 @@ function LoftGeometry(sections_in::AbstractVector{<:AbstractVector{<:Vec3}};
     indices .+= 1
     return BufferGeometry(positions, normals, uvs, indices, nv, length(indices) ÷ 3)
 end
+
+# ============================ SelectionBox ============================
+
+"""
+    SelectionBox(camera, scene; deep=floatmax(Float64))
+
+Rectangle selection of the scene's objects whose centres lie in the frustum
+spanned by a screen rectangle (three.js `SelectionBox(camera, scene, deep)`,
+examples/jsm/interactive/SelectionBox.js). `camera` is a
+`PerspectiveCamera` or an `OrthographicCamera`; `deep` is the distance of the
+far plane of a perspective selection from the camera (three.js's default
+`Number.MAX_VALUE` overflows that plane's normal to NaN, which makes it
+accept every point, exactly as in three.js). Run a selection with
+[`selection_box_select`](@ref).
+
+Fields, as in three.js: `start_point` and `end_point` (normalized device
+coordinates of the last selection, `end_point` as three.js leaves it after
+its in-place edits), `collection` (the selected objects), `instances`
+(an `IdDict` from each visited `InstancedMesh` to the one-based indices of its
+selected instances; three.js keys by uuid and uses zero-based ids, and keeps
+entries from earlier selections), `frustum` (the last selection frustum,
+plane normals pointing inwards) and `deep`.
+"""
+mutable struct SelectionBox
+    camera::Union{PerspectiveCamera, OrthographicCamera}
+    scene::AbstractObject3D
+    start_point::Vec3{Float64}
+    end_point::Vec3{Float64}
+    collection::Vector{AbstractObject3D}
+    instances::IdDict{InstancedMesh, Vector{Int}}
+    frustum::Frustum{Float64}
+    deep::Float64
+end
+
+function SelectionBox(camera::Union{PerspectiveCamera, OrthographicCamera}, scene::AbstractObject3D;
+                      deep::Real=floatmax(Float64))
+    d = Float64(deep)
+    (isnan(d) || d <= 0) && throw(ArgumentError("SelectionBox deep must be positive (got $deep)"))
+    zero_plane = Plane(Vec3(0.0, 0.0, 0.0), 0.0)
+    return SelectionBox(camera, scene, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0),
+                        AbstractObject3D[], IdDict{InstancedMesh, Vector{Int}}(),
+                        Frustum(ntuple(_ -> zero_plane, 6)), d)
+end
+
+# Vector3.applyMatrix4 (Vector3.js:376-389): the w divide by a reciprocal.
+@inline function _sb_apply_matrix4(m::Mat4, p::Vec3{Float64})
+    e = m.e
+    w = 1 / (e[4] * p.x + e[8] * p.y + e[12] * p.z + e[16])
+    return Vec3((e[1] * p.x + e[5] * p.y + e[9] * p.z + e[13]) * w,
+                (e[2] * p.x + e[6] * p.y + e[10] * p.z + e[14]) * w,
+                (e[3] * p.x + e[7] * p.y + e[11] * p.z + e[15]) * w)
+end
+
+# Vector3.normalize: divideScalar(length() || 1), a multiply by the reciprocal.
+@inline function _sb_normalize(v::Vec3{Float64})
+    l = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    s = 1 / (l == 0 || isnan(l) ? 1.0 : l)
+    return Vec3(v.x * s, v.y * s, v.z * s)
+end
+@inline _sb_sub(a::Vec3{Float64}, b::Vec3{Float64}) = Vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+
+# Plane.setFromCoplanarPoints (Plane.js:84-93).
+function _sb_coplanar_plane(a::Vec3{Float64}, b::Vec3{Float64}, c::Vec3{Float64})
+    u = _sb_sub(c, b)
+    v = _sb_sub(a, b)
+    n = _sb_normalize(Vec3(u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x))
+    return Plane(n, -(a.x * n.x + a.y * n.y + a.z * n.z))
+end
+
+# planes[5].normal.multiplyScalar(-1) flips the normal but keeps the constant.
+_sb_flip_normal(p::Plane{Float64}) = Plane(Vec3(-p.normal.x, -p.normal.y, -p.normal.z), p.constant)
+
+# Frustum.containsPoint with Plane.distanceToPoint = normal · point + constant.
+function _sb_contains(f::Frustum{Float64}, p::Vec3{Float64})
+    for pl in f.planes
+        n = pl.normal
+        n.x * p.x + n.y * p.y + n.z * p.z + pl.constant < 0 && return false
+    end
+    return true
+end
+
+# _updateFrustum (SelectionBox.js:118-226).
+function _sb_update_frustum!(box::SelectionBox)
+    s = box.start_point
+    e = box.end_point
+    s.x == e.x && (e = Vec3(e.x + eps(Float64), e.y, e.z))
+    s.y == e.y && (e = Vec3(e.x, e.y + eps(Float64), e.z))
+    camera = box.camera
+    # Vector3.unproject: projectionMatrixInverse, then matrixWorld. The world
+    # matrix is the transposed rotation of the view matrix with the camera's
+    # world position as its translation (Diff3D views exclude camera scale).
+    v = view_matrix(camera).e
+    position = _camera_world_pose(camera)[1]
+    world = Mat4{Float64}((v[1], v[5], v[9], 0.0, v[2], v[6], v[10], 0.0,
+                           v[3], v[7], v[11], 0.0, position.x, position.y, position.z, 1.0))
+    pinv = mat4_inverse(projection_matrix(camera))
+    unproject(p) = _sb_apply_matrix4(world, _sb_apply_matrix4(pinv, p))
+    if camera isa PerspectiveCamera
+        tmp = Vec3(min(s.x, e.x), max(s.y, e.y), s.z)
+        e = Vec3(max(s.x, e.x), min(s.y, e.y), e.z)
+        near = Vec3(world.e[13], world.e[14], world.e[15])
+        top_left = unproject(tmp)
+        top_right = unproject(Vec3(e.x, tmp.y, 0.0))
+        down_right = unproject(e)
+        down_left = unproject(Vec3(tmp.x, e.y, 0.0))
+        deep = box.deep
+        far(p) = (d = _sb_normalize(_sb_sub(p, near));
+                  Vec3(d.x * deep + near.x, d.y * deep + near.y, d.z * deep + near.z))
+        t1 = far(top_left)
+        t2 = far(top_right)
+        t3 = far(down_right)
+        planes = (_sb_coplanar_plane(near, top_left, top_right),
+                  _sb_coplanar_plane(near, top_right, down_right),
+                  _sb_coplanar_plane(down_right, down_left, near),
+                  _sb_coplanar_plane(down_left, top_left, near),
+                  _sb_coplanar_plane(top_right, down_right, down_left),
+                  _sb_flip_normal(_sb_coplanar_plane(t3, t2, t1)))
+    else
+        left = min(s.x, e.x)
+        top = max(s.y, e.y)
+        right = max(s.x, e.x)
+        down = min(s.y, e.y)
+        top_left = unproject(Vec3(left, top, -1.0))
+        top_right = unproject(Vec3(right, top, -1.0))
+        down_right = unproject(Vec3(right, down, -1.0))
+        down_left = unproject(Vec3(left, down, -1.0))
+        far_top_left = unproject(Vec3(left, top, 1.0))
+        far_top_right = unproject(Vec3(right, top, 1.0))
+        far_down_right = unproject(Vec3(right, down, 1.0))
+        far_down_left = unproject(Vec3(left, down, 1.0))
+        planes = (_sb_coplanar_plane(top_left, far_top_left, far_top_right),
+                  _sb_coplanar_plane(top_right, far_top_right, far_down_right),
+                  _sb_coplanar_plane(far_down_right, far_down_left, down_left),
+                  _sb_coplanar_plane(far_down_left, far_top_left, top_left),
+                  _sb_coplanar_plane(top_right, down_right, down_left),
+                  _sb_flip_normal(_sb_coplanar_plane(far_down_right, far_top_right, far_top_left)))
+    end
+    box.end_point = e
+    box.frustum = Frustum(planes)
+    return box
+end
+
+const _SB_SELECTABLE = Union{Mesh, SkinnedMesh, LineObject, LineSegments, LineLoop, PointsObject}
+
+# _searchChildInFrustum (SelectionBox.js:228-298), depth first in child order.
+function _sb_search!(box::SelectionBox, object::AbstractObject3D)
+    if object isa InstancedMesh
+        world = compute_world_matrix(object)
+        ids = Int[]
+        for (k, m) in enumerate(object.instance_matrices)
+            # decompose() returns the translation column as the position.
+            center = _sb_apply_matrix4(world, Vec3(Float64(m.e[13]), Float64(m.e[14]), Float64(m.e[15])))
+            _sb_contains(box.frustum, center) && push!(ids, k)
+        end
+        box.instances[object] = ids
+    elseif object isa _SB_SELECTABLE
+        geometry = object.geometry
+        geometry isa BufferGeometry ||
+            throw(ArgumentError("selection_box_select: $(nameof(typeof(object))) " *
+                                "$(repr(object.name)) has no BufferGeometry"))
+        sphere = compute_bounding_sphere(geometry)
+        center = _sb_apply_matrix4(compute_world_matrix(object), convert(Vec3{Float64}, sphere.center))
+        _sb_contains(box.frustum, center) && push!(box.collection, object)
+    end
+    for child in get_children(object)
+        _sb_search!(box, child)
+    end
+    return box
+end
+
+"""
+    selection_box_select(box, start_point=box.start_point, end_point=box.end_point)
+        -> (; objects, instances)
+
+Select the objects of `box.scene` whose world-space centre lies inside the
+frustum through the screen rectangle with corners `start_point` and
+`end_point` (three.js `SelectionBox.select`). The points are `Vec3`
+normalized device coordinates: `x` and `y` in `[-1, 1]` and, for a
+perspective camera, `z` as in three.js (the corner depths it unprojects,
+typically 0.5); an orthographic selection spans the whole depth range.
+
+An object is tested as three.js does: a `Mesh`, `SkinnedMesh`, `LineObject`,
+`LineSegments`, `LineLoop` or `PointsObject` by the centre of its geometry's
+bounding sphere (computed afresh: three.js reuses a cached
+`geometry.boundingSphere`) transformed by its world matrix, and each instance
+of an `InstancedMesh` by the translation of its instance matrix. Objects are
+visited depth first in child order, visible or not, and world matrices are
+computed from the current transforms (three.js uses the `matrixWorld` of its
+last update). The camera is unprojected through Diff3D's view and projection
+matrices, so its own scale is ignored (three.js folds it into `matrixWorld`).
+A rectangle of zero width or height is widened by `eps(Float64)` on the end
+point, as three.js does.
+
+Returns `objects` (`box.collection`, in visiting order) and `instances`
+(`box.instances`: one-based instance indices of every visited
+`InstancedMesh`). Throws an `ArgumentError` for non-finite points.
+"""
+function selection_box_select(box::SelectionBox, start_point::Vec3=box.start_point,
+                              end_point::Vec3=box.end_point)
+    for p in (start_point, end_point), c in (p.x, p.y, p.z)
+        isfinite(c) || throw(ArgumentError("selection_box_select points must be finite"))
+    end
+    box.start_point = convert(Vec3{Float64}, start_point)
+    box.end_point = convert(Vec3{Float64}, end_point)
+    box.collection = AbstractObject3D[]
+    _sb_update_frustum!(box)
+    _sb_search!(box, box.scene)
+    return (; objects=box.collection, instances=box.instances)
+end
