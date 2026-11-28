@@ -7577,12 +7577,15 @@ end
             # subsequently appended physical iridescence minimum, and any
             # trailing field appended after the legacy positional signature
             # (e.g. MeshToonMaterial's vertex_colors, and the 2.1 blending,
-            # environment, bump, displacement and alpha-hash fields).
-            fields_2_0 = [n for n in fieldnames(typeof(mat)) if !(n in (
+            # environment, bump, displacement and alpha-hash fields, and the
+            # 2.1 wireframe field of the materials that lacked one, DC-3).
+            fields_2_0 = [n for n in fieldnames(typeof(mat)) if (!(n in (
                 :blending, :envmap, :combine, :reflectivity, :refraction_ratio,
                 :envmap_mode, :bump_map, :bump_scale, :displacement_map,
                 :displacement_scale, :displacement_bias, :alpha_hash)) ||
-                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})]
+                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})) &&
+                !(n === :wireframe && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial,
+                                                    MeshToonMaterial,MeshNormalMaterial})]
             names = (n for n in fields_2_0
                      if n !== :clipping_planes && n !== :iridescence_thickness_min &&
                         !(n === :vertex_colors && last(fields_2_0) === :vertex_colors))
@@ -17391,7 +17394,10 @@ end
             rt_depth_alpha_zero = alpha_map_plane(alpha_zero; material=:depth)
             @test sum(@view rt_depth_alpha_zero.color[16, 16, :]) == 0.0
             rt_depth_alpha_one = alpha_map_plane(alpha_one; material=:depth)
-            @test rt_depth_alpha_one.color[16, 16, 1] > 0.1
+            # View depth 3 with near 0.1 / far 100: three.js depth.glsl.js writes
+            # 1 - fragCoordZ = 1 - 100 * 2.9 / (99.9 * 3) (perspective depth). The
+            # former `> 0.1` bound held only for the linear mapping (XB-5).
+            @test rt_depth_alpha_one.color[16, 16, 1] ≈ 0.0323656990323657 atol = 1e-9
             for material in (:lambert, :phong, :toon, :matcap)
                 rt_alpha_zero = alpha_map_plane(alpha_zero; material=material)
                 @test sum(@view rt_alpha_zero.color[16, 16, :]) == 0.0

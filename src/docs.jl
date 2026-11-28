@@ -101,8 +101,34 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :Bone => "Scene-graph bone node used by `Skeleton` and `SkinnedMesh`.",
     :SkinnedMesh => "Mesh whose vertices are transformed by weighted skeleton bones, with optional morph-target influences and attached/detached bind matrices.",
     :Layers => "32-bit visibility/picking mask compatible with three.js layers.",
-    :Fog => "Linear scene fog with color, near distance, and far distance.",
-    :FogExp2 => "Exponential-squared scene fog with color and density.",
+    :Fog => """
+        Fog(; color=Color3(1, 1, 1), near=1.0, far=1000.0)
+
+    Linear scene fog (three.js `Fog`). Each fragment at camera-space depth `d`
+    takes `f = smoothstep(near, far, d)` (fog_fragment.glsl.js) and the CPU
+    renderers write `mix(c, color, f)` in linear radiance, before tone mapping
+    and sRGB encoding by [`output_pass`](@ref). That is exactly three.js
+    rendering into a linear render target followed by `OutputPass`. Drawing
+    straight to an sRGB canvas, three.js r186 mixes after the output
+    conversion, with the fog colour uploaded in the output colour space
+    (fog_fragment follows colorspace_fragment; WebGLMaterials
+    `refreshFogUniforms`): `mix(srgb(tonemap(c)), srgb(color), f)`. Partly
+    fogged pixels therefore differ from a three.js canvas render: a black
+    surface under `FogExp2(Color3(0.6, 0.6, 0.6), 0.15)` at depth 5.5 encodes
+    to 148/255 here and 100/255 on the canvas. Pixels with `f = 0` agree, and
+    so do pixels with `f = 1` without tone mapping (three.js does not
+    tone-map the fog colour).
+    """,
+    :FogExp2 => """
+        FogExp2(; color=Color3(1, 1, 1), density=0.00025)
+
+    Exponential-squared scene fog (three.js `FogExp2`): each fragment at
+    camera-space depth `d` takes `f = 1 - exp(-(density * d)^2)`
+    (fog_fragment.glsl.js). Blending happens in linear space as described for
+    [`Fog`](@ref): identical to three.js with a linear render target and
+    `OutputPass`, different from three.js drawing straight to an sRGB canvas,
+    which mixes the encoded colour with the encoded fog colour.
+    """,
     :StereoCamera => "Pair of perspective cameras offset for stereo rendering.",
     :ArrayCamera => "Container for multiple sub-cameras rendered as an array.",
     :BufferAttribute => "Named flat vertex attribute with `data` and `item_size` fields.",
@@ -139,7 +165,6 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :MeshStandardMaterial => "Metallic-roughness PBR-style material.",
     :MeshPhysicalMaterial => "Extended physical material with clearcoat, sheen, transmission, anisotropy, and related terms.",
     :MeshNormalMaterial => "Debug material visualizing interpolated normals as color.",
-    :MeshToonMaterial => "Banded toon/diffuse material with optional albedo, alpha, normal, AO, light, emissive, and gradient-map sampling.",
     :MeshMatcapMaterial => "Matcap-style view-facing material approximation with optional albedo, alpha, normal, matcap, and wireframe fields.",
     :MeshDepthMaterial => "Depth-visualization material with basic/RGBA/RGB/RG packing modes plus map alpha, alpha-map, and wireframe fields.",
     :SpriteMaterial => "Material for billboard sprites.",

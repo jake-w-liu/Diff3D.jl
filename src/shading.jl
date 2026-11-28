@@ -200,6 +200,30 @@ end
     return Color3(g, g, g)
 end
 
+# three.js depth.glsl.js writes `1 - fragCoordZ` (BasicDepthPacking) or packs
+# `fragCoordZ`, the window depth `0.5 * gl_Position.z / gl_Position.w + 0.5`.
+# For a perspective projection with planes `near`/`far` that is
+# packing.glsl.js `viewZToPerspectiveDepth(viewZ, near, far)`, which is not
+# linear in view depth; for an orthographic projection it is
+# `viewZToOrthographicDepth`, which is. Diff3D takes the planes from the
+# material, as the exported viewer does (`depthColor` in web_export.jl), so a
+# material whose `near`/`far` equal the camera's reproduces three.js.
+@inline function _depth_material_value(material::MeshDepthMaterial,
+                                       view_depth::Float64, orthographic::Bool)
+    near = material.near
+    far = material.far
+    orthographic && return clamp((view_depth - near) / (far - near), 0.0, 1.0)
+    # A perspective fragment always has positive view depth; a non-positive one
+    # lies at or behind the eye, where the projection is undefined.
+    view_depth > 0.0 || return 0.0
+    return clamp(far * (view_depth - near) / ((far - near) * view_depth), 0.0, 1.0)
+end
+
+@inline _depth_material_fragment_color(material::MeshDepthMaterial,
+                                       view_depth::Float64, orthographic::Bool) =
+    _depth_material_color(material,
+                          _depth_material_value(material, view_depth, orthographic))
+
 # Material opt-in for per-vertex color modulation (three.js `vertexColors`).
 @inline _wants_vertex_colors(m) = hasfield(typeof(m), :vertex_colors) && getfield(m, :vertex_colors)
 
@@ -550,8 +574,16 @@ function _normal_map_tangent_seed(
            handedness
 end
 
+# Tangent-space (x, y) scale of a material normal map: a Real scales both axes.
+@inline _normal_scale_xy(scale::Real) = (Float64(scale), Float64(scale))
+@inline _normal_scale_xy(scale::Vec2) = (Float64(scale.x), Float64(scale.y))
+@inline _material_normal_scale(m) =
+    hasfield(typeof(m), :normal_scale) ?
+    Vec2{Float64}(_normal_scale_xy(getfield(m, :normal_scale))...) : Vec2(1.0, 1.0)
+
 function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
-                                        handedness, normal_scale::Real=1.0)
+                                        handedness,
+                                        normal_scale::Union{Real,Vec2}=1.0)
     T = tangent - face_n * dot(face_n, tangent)       # Gram-Schmidt orthonormalize
     tl2 = norm(T); tl2 < 1e-12 && return face_n
     T = T / tl2
@@ -559,13 +591,13 @@ function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
     # getTangentFrame; otherwise mirrored UVs perturb the normal the wrong way.
     B = cross(face_n, T) * handedness
     s = sample_texture(nmap, u, v)
-    ns = Float64(normal_scale)
-    tn = Vec3((s.r*2 - 1) * ns, (s.g*2 - 1) * ns, s.b*2 - 1)
+    nsx, nsy = _normal_scale_xy(normal_scale)
+    tn = Vec3((s.r*2 - 1) * nsx, (s.g*2 - 1) * nsy, s.b*2 - 1)
     return normalize(T*tn.x + B*tn.y + face_n*tn.z)
 end
 
 function _apply_normal_map(face_n::Vec3, nmap, u, v, p1::Vec3, p2::Vec3, p3::Vec3,
-                           uv1, uv2, uv3, normal_scale::Real=1.0)
+                           uv1, uv2, uv3, normal_scale::Union{Real,Vec2}=1.0)
     ok, tangent, handedness = _normal_map_tangent_seed(p1, p2, p3, uv1, uv2, uv3)
     ok || return face_n
     return _apply_normal_map_tangent_seed(face_n, nmap, u, v, tangent, handedness,
@@ -1195,21 +1227,27 @@ function _classic_env_combine_ray(color::Color3, env::CubeTexture, ray::Vec3,
     return Color3(color.r + texel.r * k, color.g + texel.g * k, color.b + texel.b * k)
 end
 
+# Flat (per-face) depth colour: the depth mapping of the face centroid's view
+# depth. `orthographic` selects the linear mapping of an orthographic camera.
 function _shade_depth_faces!(colors::Vector{Color3{Float64}},
                              geo::BufferGeometry, modelview::Mat4,
-                             material::MeshDepthMaterial)
+                             material::MeshDepthMaterial, orthographic::Bool)
     _validate_depth_material(material)
     length(colors) == geo.n_faces || resize!(colors, geo.n_faces)
+    # The orthographic (linear) value keeps 2.0's multiply by the reciprocal
+    # range so those face colours stay bit-identical; `_depth_material_value`
+    # divides, which can differ in the last bit.
     inverse_range = 1.0 / (material.far - material.near)
     @inbounds for face in 1:geo.n_faces
         i1, i2, i3 = get_face(geo, face)
         v1 = mat4_transform_point(modelview, get_vertex(geo, i1))
         v2 = mat4_transform_point(modelview, get_vertex(geo, i2))
         v3 = mat4_transform_point(modelview, get_vertex(geo, i3))
-        view_depth = -_mean3_scaled(v1.z, v2.z, v3.z)
-        depth = clamp(
-            (view_depth - material.near) * inverse_range, 0.0, 1.0)
-        colors[face] = _depth_material_color(material, depth)
+        view_depth = Float64(-_mean3_scaled(v1.z, v2.z, v3.z))
+        colors[face] = orthographic ?
+            _depth_material_color(material, clamp(
+                (view_depth - material.near) * inverse_range, 0.0, 1.0)) :
+            _depth_material_fragment_color(material, view_depth, false)
     end
     return colors
 end
@@ -1268,7 +1306,8 @@ function shade_mesh_faces(geo::BufferGeometry, world_mat::Mat4,
     _validate_material_parameters(material)
     return _shade_depth_faces!(
         Vector{Color3{Float64}}(undef, geo.n_faces), geo,
-        _depth_face_modelview(world_mat, cam_pos, camera_view), material)
+        _depth_face_modelview(world_mat, cam_pos, camera_view), material,
+        ortho_dir !== nothing)
 end
 
 function _shade_mesh_faces_fast!(colors::Vector{Color3{Float64}},
@@ -1404,7 +1443,8 @@ function shade_mesh_faces!(colors::Vector{Color3{Float64}},
     _validate_material_parameters(material)
     return _shade_depth_faces!(
         colors, geo,
-        _depth_face_modelview(world_mat, cam_pos, camera_view), material)
+        _depth_face_modelview(world_mat, cam_pos, camera_view), material,
+        ortho_dir !== nothing)
 end
 
 # `shade_mesh_faces!` with the front-face flip of the object matrix supplied by
@@ -1462,7 +1502,7 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
     ao_map = _material_field(material, :ao_map)
     emissive_map = _material_field(material, :emissive_map)
     normal_map = _material_field(material, :normal_map)
-    normal_scale = _material_scalar(material, :normal_scale, 1.0)
+    normal_scale = _material_normal_scale(material)
     roughness_map = _material_field(material, :roughness_map)
     metalness_map = _material_field(material, :metalness_map)
     specular_map = _material_field(material, :specular_map)
@@ -1533,7 +1573,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                                    side::Symbol, face_flip::Bool,
                                    use_maps::Bool, albedo_map, ao_map,
                                    emissive_map, normal_map,
-                                   normal_scale::Float64, roughness_map,
+                                   normal_scale::Vec2{Float64}, roughness_map,
                                    metalness_map, specular_map, glossiness_map,
                                    physical_pbr_map, light_map, uv2_attr,
                                    color_attr, use_vertex_colors::Bool,
@@ -2462,15 +2502,26 @@ _direct_response(m::MeshPhongMaterial, n, v, lc, li, ldir) =
     shade_phong(n, ldir, v, lc, li, m.color, m.specular, m.shininess)
 _direct_response(m::Union{MeshStandardMaterial,MeshPhysicalMaterial}, n, v, lc, li, ldir) =
     _direct_response(_lit_surface(m, n, v, m.color), n, v, lc, li, ldir)
-function _direct_response(m::MeshToonMaterial, n, v, lc, li, ldir)
-    dotnl = dot(n, ldir)
-    irradiance = if m.gradient_map isa Texture
+# three.js getGradientIrradiance (gradientmap_pars_fragment.glsl.js) at the
+# half-Lambert coordinate dotNL * 0.5 + 0.5: the gradient map's red channel, or
+# without a map mix(0.7, 1.0, smoothstep(0.7 - fw, 0.7 + fw, coord)). The CPU
+# has no screen-space derivative, so it takes the fw -> 0 limit: 0.7 below the
+# step, 1.0 above it and 0.85 exactly on it. An explicit `gradient_steps`
+# selects Diff3D's quantized bands ceil(max(N·L, 0) * steps) / steps.
+@inline function _toon_irradiance(m::MeshToonMaterial, dotnl)
+    if m.gradient_map isa Texture
         coord = clamp(dotnl * 0.5 + 0.5, 0.0, 1.0)
-        sample_texture(m.gradient_map, coord, 0.0).r
-    else
-        ndotl = max(dotnl, 0.0)
-        ceil(ndotl * m.gradient_steps) / m.gradient_steps
+        return sample_texture(m.gradient_map, coord, 0.0).r
+    elseif m.gradient_steps == 0
+        coord = dotnl * 0.5 + 0.5
+        return coord > 0.7 ? 1.0 : coord < 0.7 ? 0.7 : 0.85
     end
+    ndotl = max(dotnl, 0.0)
+    return ceil(ndotl * m.gradient_steps) / m.gradient_steps
+end
+
+function _direct_response(m::MeshToonMaterial, n, v, lc, li, ldir)
+    irradiance = _toon_irradiance(m, dot(n, ldir))
     m.color * lc * (irradiance * li / π)
 end
 
@@ -2502,14 +2553,7 @@ _direct_response_vertex_color(m::MeshPhongMaterial, n, v, lc, li, ldir,
     shade_phong(n, ldir, v, lc, li, albedo, m.specular, m.shininess)
 function _direct_response_vertex_color(m::MeshToonMaterial, n, v, lc, li, ldir,
                                        albedo::Color3)
-    dotnl = dot(n, ldir)
-    irradiance = if m.gradient_map isa Texture
-        coord = clamp(dotnl * 0.5 + 0.5, 0.0, 1.0)
-        sample_texture(m.gradient_map, coord, 0.0).r
-    else
-        ndotl = max(dotnl, 0.0)
-        ceil(ndotl * m.gradient_steps) / m.gradient_steps
-    end
+    irradiance = _toon_irradiance(m, dot(n, ldir))
     albedo * lc * (irradiance * li / π)
 end
 
@@ -2555,6 +2599,83 @@ end
            bounded_distance_squared
 end
 
+# Intensity carried by one Gauss sample of a RectAreaLight:
+# intensity * A_i * cos_e / d^2 with sub-patch area A_i = hx * hy * w_x * w_y and
+# d^2 floored at 1e-10 (_rect_area_sample_direction). Whenever the direct
+# product is finite it is returned as written, so every light that rendered
+# finitely before keeps its exact value. Otherwise an intermediate left
+# Float64's range (hx * hy or d^2 overflowing gives Inf or Inf/Inf = NaN, and
+# 0 * Inf = NaN for a zero intensity) and the same quadrature term is evaluated
+# in power-of-two scaled form instead.
+@inline function _rect_area_sample_intensity(intensity, area_scale, hx, hy,
+                                             wx, wy, emit, dist2,
+                                             position::Vec3, sample_pos::Vec3)
+    li = intensity * area_scale * wx * wy * emit / dist2
+    isfinite(li) && return li
+    return _rect_area_scaled_sample_intensity(li, intensity, wx * wy, emit,
+                                              hx, hy, position, sample_pos)
+end
+
+# x * 2^e in exact power-of-two steps that all move the magnitude the same way,
+# so no step overflows or underflows unless the result itself does.
+@inline function _rect_area_pow2_scale(x, e::Int)
+    while e > 1000
+        x *= 0x1p1000
+        e -= 1000
+    end
+    while e < -1000
+        x *= 0x1p-1000
+        e += 1000
+    end
+    return x * exp2(Float64(e))
+end
+
+# Splits a positive finite value into (mantissa in [1, 2), binary exponent).
+@inline function _rect_area_pow2_split(x)
+    e = exponent(Float64(_primal_value(x)))
+    return _rect_area_pow2_scale(x, -e), e
+end
+
+# intensity * w * cos_e * hx * hy / d^2 (w = w_x * w_y), with d the sample
+# distance floored at 1e-5 (d^2 at 1e-10, as above), from mantissas and
+# exponents. The distance comes from the halved displacement, which is finite
+# for finite positions even when the difference itself overflows. A value
+# beyond Float64's range saturates at floatmax(Float64) instead of Inf.
+function _rect_area_scaled_sample_intensity(li, intensity, w, emit, hx, hy,
+                                            position::Vec3, sample_pos::Vec3)
+    # Non-finite positions or cosines keep propagating as before.
+    (isfinite(intensity) && isfinite(emit)) || return li
+    (iszero(intensity) || iszero(emit)) && return zero(li)
+    half = sample_pos * 0.5 - position * 0.5
+    _finite_light_vec3(half) || return li
+    s = Float64(max(abs(_primal_value(half.x)), abs(_primal_value(half.y)),
+                    abs(_primal_value(half.z))))
+    if s < 1e-150
+        # d <= 2sqrt3 * s is far below the 1e-5 floor.
+        dm, de = _rect_area_pow2_split(zero(half.x) + 1e-5)
+    else
+        ks = exponent(s)
+        scaled = Vec3(_rect_area_pow2_scale(half.x, -ks),
+                      _rect_area_pow2_scale(half.y, -ks),
+                      _rect_area_pow2_scale(half.z, -ks))
+        # d = 2 * |half| = n * 2^(ks + 1) with n = |scaled| in [1, 2sqrt3).
+        n = norm(scaled)
+        if ks < 0
+            # d is a normal number here (above 1e-150); apply the floor.
+            dm, de = _rect_area_pow2_split(max(_rect_area_pow2_scale(n, ks + 1), 1e-5))
+        else
+            dm, de = n >= 2 ? (n * 0.5, ks + 2) : (n, ks + 1)
+        end
+    end
+    im, ie = _rect_area_pow2_split(intensity)
+    em, ee = _rect_area_pow2_split(emit)
+    xm, xe = _rect_area_pow2_split(hx)
+    ym, ye = _rect_area_pow2_split(hy)
+    value = _rect_area_pow2_scale(im * w * em * xm * ym / (dm * dm),
+                                  ie + ee + xe + ye - 2de)
+    return isfinite(value) ? value : zero(value) + floatmax(Float64)
+end
+
 function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
                              light::RectAreaLight)
     f, u, v, light_position = _rect_area_frame(light)
@@ -2571,7 +2692,9 @@ function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
             _rect_area_sample_direction(position, sample_pos)
         emit = max(dot(-ldir, f), 0.0)
         emit <= 0.0 && continue
-        li = light.intensity * area_scale * weights[ix] * weights[iy] * emit / dist2
+        li = _rect_area_sample_intensity(light.intensity, area_scale, hx, hy,
+                                         weights[ix], weights[iy], emit, dist2,
+                                         position, sample_pos)
         result = result + _direct_response(m, normal, view_dir, light.color, li, ldir)
     end
     return result

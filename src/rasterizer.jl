@@ -51,6 +51,19 @@ end
 @inline _has_render_fog(::Nothing) = false
 @inline _has_render_fog(state::_RenderViewState) = state.model !== nothing
 
+# three.js MeshDepthMaterial and MeshNormalMaterial have no `fog` property, so
+# WebGLPrograms sets useFog false and their shaders (depth.glsl.js,
+# meshnormal.glsl.js) include no fog chunk: scene fog never reaches them. Their
+# meshes draw into the target without the fog model, keeping its depth encoding.
+@inline function _material_fog_target(rt::RenderTarget{T}, mat) where {T}
+    mat isa Union{MeshDepthMaterial,MeshNormalMaterial} || return rt
+    state = rt.view_state
+    _has_render_fog(state) || return rt
+    unfogged = iszero(state.inv_log_far) ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
+end
+
 @inline _render_encoded_depth(::Nothing, ndc_z, w) = ndc_z
 @inline _render_encoded_depth(state::_RenderViewState, ndc_z, w) =
     iszero(state.inv_log_far) ? ndc_z : _encode_log_depth(w, state.inv_log_far)
@@ -565,7 +578,7 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial}
+        inv_world::Mat4=Mat4(), orthographic::Bool=false) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -578,7 +591,8 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign, inv_world=inv_world)
+            normal_sign=normal_sign, inv_world=inv_world,
+            orthographic=orthographic)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -591,7 +605,8 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign, inv_world=inv_world)
+        normal_sign=normal_sign, inv_world=inv_world,
+        orthographic=orthographic)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -607,7 +622,8 @@ end
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
         normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial, UseVertexColors}
+        inv_world::Mat4=Mat4(),
+        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -809,10 +825,8 @@ end
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
                 if material isa MeshDepthMaterial
-                    depth = clamp(
-                        (fragment_view_depth - material.near) /
-                        (material.far - material.near), 0.0, 1.0)
-                    col = _depth_material_color(material, depth)
+                    col = _depth_material_fragment_color(
+                        material, fragment_view_depth, orthographic)
                 elseif has_specular || has_glossiness
                     specular, shininess = _phong_mapped_terms(
                         material, specular_map, glossiness_map, u, v, u2, v2)
@@ -1080,7 +1094,8 @@ end
         xlo::Int=1, xhi::Int=typemax(Int), ylo::Int=1, yhi::Int=typemax(Int),
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
-        blend::Bool=false, normal_sign::Float64=1.0) where {M<:AbstractMaterial}
+        blend::Bool=false, normal_sign::Float64=1.0,
+        orthographic::Bool=false) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_nomaps_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1090,7 +1105,7 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign)
+            normal_sign=normal_sign, orthographic=orthographic)
     end
     return _rasterize_tri_smooth_nomaps_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1100,7 +1115,7 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign)
+        normal_sign=normal_sign, orthographic=orthographic)
 end
 
 @inline function _rasterize_tri_smooth_nomaps_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -1113,7 +1128,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
-        normal_sign::Float64=1.0) where {M<:AbstractMaterial, UseVertexColors}
+        normal_sign::Float64=1.0,
+        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -1166,10 +1182,8 @@ end
                  normal_sign
             vd = _direction_between(wp, cam_pos)
             if material isa MeshDepthMaterial
-                depth = clamp(
-                    (fragment_view_depth - material.near) /
-                    (material.far - material.near), 0.0, 1.0)
-                col = _depth_material_color(material, depth)
+                col = _depth_material_fragment_color(
+                    material, fragment_view_depth, orthographic)
             elseif UseVertexColors
                 vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                             a0*vc1.g + a1*vc2.g + a2*vc3.g,
@@ -1212,6 +1226,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                   stamp_id::Int;
                                   mirrored::Union{Nothing,Bool}=nothing) where {M<:AbstractMaterial}
     _validate_material_parameters(mat)
+    rt = _material_fog_target(rt, mat)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
     _validate_depth_material(mat)
     W, H = rt.width, rt.height
@@ -1231,7 +1246,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     has_uvs = length(geo.uvs) >= geo.n_vertices * 2
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     normal_map = has_uvs ? _material_field(mat, :normal_map) : nothing
-    normal_scale = _material_scalar(mat, :normal_scale, 1.0)
+    normal_scale = _material_normal_scale(mat)
     roughness_map = has_uvs ? _material_field(mat, :roughness_map) : nothing
     metalness_map = has_uvs ? _material_field(mat, :metalness_map) : nothing
     specular_map = has_uvs ? _material_field(mat, :specular_map) : nothing
@@ -1377,7 +1392,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    normal_map, roughness_map, metalness_map,
                                    specular_map, glossiness_map, physical_pbr_map,
                                    ao_map, emissive_map, light_map,
-                                   normal_scale::Float64, has_uv_maps::Bool,
+                                   normal_scale::Vec2{Float64}, has_uv_maps::Bool,
                                    uv2_attr, color_attr,
                                    use_vertex_colors::Bool) where {M<:AbstractMaterial}
     blend = material_transparent(mat) || _material_forces_blending(mat)
@@ -1457,7 +1472,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign, inv_world=inv_world)
+                    normal_sign=normal_sign, inv_world=inv_world,
+                    orthographic=ortho_dir !== nothing)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
@@ -1469,7 +1485,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign)
+                    normal_sign=normal_sign,
+                    orthographic=ortho_dir !== nothing)
             end
         end
     end
@@ -1675,6 +1692,17 @@ bounded.
 `shading=:flat` (default) evaluates one colour per face (fast). `shading=:smooth`
 interpolates per-vertex world position and normal perspective-correctly and
 shades each pixel, matching three.js smooth shading.
+
+The target holds linear radiance; [`output_pass`](@ref) applies tone mapping and
+the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
+so `render!` followed by `output_pass` equals three.js rendering into a linear
+render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
+three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
+`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
+writes them to the canvas, without tone mapping or colour-space conversion
+(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
+`output_pass`, encodes them).
 
 `frustum_cull=true` (default) skips any mesh whose world-space bounding sphere
 lies entirely outside the camera view-projection frustum (three.js
@@ -3171,6 +3199,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               flat_attr_tri=nothing,
                               flat_attr_clipped=nothing,
                               flat_iw=nothing)
+    rt = _material_fog_target(rt, mat)
     W, H = rt.width, rt.height
     modelview = view * world_mat
     blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)
@@ -3185,7 +3214,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
         nothing
     elseif mat isa MeshDepthMaterial
         depth_colors = colorbuf === nothing ? Color3{Float64}[] : colorbuf
-        _shade_depth_faces!(depth_colors, geo, modelview, mat)
+        _shade_depth_faces!(depth_colors, geo, modelview, mat, ortho_dir !== nothing)
     else
         _shade_mesh_faces_flip!(
             colorbuf === nothing ? Color3{Float64}[] : colorbuf,
