@@ -517,6 +517,12 @@ export
     FigureEightPolynomialKnot, DecoratedTorusKnot4a, DecoratedTorusKnot4b,
     DecoratedTorusKnot5a, DecoratedTorusKnot5c, PackedNormals, PackedPositions,
     PackedUvs, compress_normals, decode_normals, compress_positions,
-    decode_positions, compress_uvs, decode_uvs, color_from_kelvin
+    decode_positions, compress_uvs, decode_uvs, color_from_kelvin,
+
+    # Events and updatable helpers
+    EventDispatcher, add_event_listener!, remove_event_listener!,
+    has_event_listener, dispatch_event!, AbstractControls, transform_pointer_down!,
+    transform_pointer_up!, transform_reset!, helper_update!, helper_set_colors!,
+    helper_set_direction!, helper_set_length!, helper_set_color!
 
 end # module Diff3D

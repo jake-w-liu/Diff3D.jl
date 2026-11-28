@@ -3,6 +3,7 @@
 ADVar
 AMFLoader
 AbstractCamera
+AbstractControls
 AbstractFog
 AbstractKeyframeTrack
 AbstractLight
@@ -80,6 +81,7 @@ EXRLoader
 EffectComposer
 EllipseCurve
 Euler
+EventDispatcher
 ExtrudeGeometry
 FigureEightPolynomialKnot
 FirstPersonControls
@@ -275,6 +277,7 @@ action_stop_warping!
 action_sync_with!
 action_warp!
 add!
+add_event_listener!
 add_group!
 add_lod_level!
 add_pass!
@@ -469,6 +472,7 @@ deinterleave_geometry!
 delete_attribute!
 denormalize_component
 differentiable_render
+dispatch_event!
 distance
 dot
 downsample
@@ -566,6 +570,12 @@ gosper
 grayscale_pass
 grid_texture
 has_attribute
+has_event_listener
+helper_set_color!
+helper_set_colors!
+helper_set_direction!
+helper_set_length!
+helper_update!
 hilbert2d
 hilbert3d
 ies_candela
@@ -922,6 +932,7 @@ raycast
 reduce_vertices
 reinhard_pass
 remove!
+remove_event_listener!
 remove_from_parent!
 render!
 render_aa
@@ -1086,6 +1097,9 @@ transform_apply!
 transform_attach!
 transform_detach!
 transform_geometry
+transform_pointer_down!
+transform_pointer_up!
+transform_reset!
 transform_set_axis!
 transform_set_enabled!
 transform_set_mode!
