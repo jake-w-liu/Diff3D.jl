@@ -1615,11 +1615,27 @@ end
 end
 
 # ========================== MeshToonMaterial ==========================
-# Quantized (cel-shaded) diffuse, optionally sampled from a toon gradient map.
+# Cel-shaded diffuse. Without a gradient map the light term follows three.js
+# getGradientIrradiance (gradientmap_pars_fragment.glsl.js): 0.7 below the
+# half-Lambert coordinate 0.7, 1.0 above it. `gradient_steps` opts into
+# Diff3D's quantized N·L bands instead; the stored value 0 means it was not
+# requested.
 
+# Keyword path: `nothing` (the default) selects the three.js gradient; an
+# explicit value must be a positive band count.
 function _toon_gradient_steps(gradient_steps)
+    gradient_steps === nothing && return 0
     steps = Int(gradient_steps)
     steps > 0 || throw(ArgumentError("gradient_steps must be positive"))
+    return steps
+end
+
+# Field path (positional constructor, clone, property animation): also accepts
+# the stored 0 that marks the three.js default gradient.
+function _toon_stored_gradient_steps(gradient_steps)
+    gradient_steps === nothing && return 0
+    steps = Int(gradient_steps)
+    steps >= 0 || throw(ArgumentError("gradient_steps must be positive"))
     return steps
 end
 
@@ -1629,6 +1645,22 @@ function _toon_gradient_map(gradient_map)
     throw(ArgumentError("gradient_map must be a Texture or nothing"))
 end
 
+"""
+    MeshToonMaterial(; color=Color3(1, 1, 1), gradient_steps=nothing,
+                     gradient_map=nothing, kwargs...)
+
+Cel-shaded (three.js `MeshToonMaterial`) diffuse material. Each direct light
+contributes `irradiance * light * color / pi`, where `irradiance` comes from the
+half-Lambert coordinate `N·L * 0.5 + 0.5`: the red channel of `gradient_map`
+when one is given, otherwise three.js's default two-tone gradient (0.7 below
+the coordinate 0.7, 1.0 above it; gradientmap_pars_fragment.glsl.js). The CPU
+renderers draw that step without the derivative-width smoothing three.js
+applies at the band edge. An explicit positive `gradient_steps` instead
+selects Diff3D's quantized bands `ceil(max(N·L, 0) * steps) / steps`; the
+stored `gradient_steps` is 0 when no band count was requested. The other
+keywords (maps, intensities, opacity, side, clipping planes, vertex colours
+and blending) follow the other lit materials.
+"""
 struct MeshToonMaterial <: AbstractMaterial
     color::Color3{Float64}
     emissive::Color3{Float64}
@@ -1665,7 +1697,7 @@ struct MeshToonMaterial <: AbstractMaterial
                               blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING)
         new(_validated_material_color(color, :color),
             _validated_material_color(emissive, :emissive),
-            _toon_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
+            _toon_stored_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
             map, normal_map, _validated_material_normal_scale(normal_scale),
             alpha_map, ao_map, light_map, emissive_map,
             _validated_material_emissive_intensity(emissive_intensity),
@@ -1679,7 +1711,7 @@ struct MeshToonMaterial <: AbstractMaterial
 end
 
 function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
-                           gradient_steps=3, gradient_map=nothing, map=nothing,
+                           gradient_steps=nothing, gradient_map=nothing, map=nothing,
                            normal_map=nothing, normal_scale=1.0,
                            alpha_map=nothing, ao_map=nothing, light_map=nothing,
                            emissive_map=nothing, emissive_intensity=1.0,
@@ -1693,7 +1725,8 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false)
-    MeshToonMaterial(color, emissive, gradient_steps, gradient_map, map, normal_map,
+    MeshToonMaterial(color, emissive, _toon_gradient_steps(gradient_steps),
+                     gradient_map, map, normal_map,
                      normal_scale, alpha_map, ao_map, light_map, emissive_map,
                      emissive_intensity, ao_map_intensity, light_map_intensity,
                      alpha_test, opacity, transparent, side, depth_test, depth_write,

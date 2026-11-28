@@ -86,3 +86,52 @@ end
                               ortho_dir=Vec3(0.0, 0.0, 1.0))
     @test all(c -> isapprox(c.r, 1 - 2.9 / 99.9; atol=1e-12), colors)
 end
+
+# Toon response of a +z facing surface to one directional light whose direction
+# makes `dotnl` with the normal.
+function toon_face(material, dotnl)
+    light_dir = Vec3(sqrt(1 - dotnl^2), 0.0, dotnl)
+    light = DirectionalLight(position=light_dir, intensity=2.0)
+    return shade_face(Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0),
+                      material, AbstractLight[light])
+end
+
+@testset "Default MeshToonMaterial uses the three.js two-tone gradient" begin
+    # three.js r186 gradientmap_pars_fragment.glsl.js getGradientIrradiance
+    # without a gradientMap: coord = dotNL * 0.5 + 0.5 and irradiance
+    # mix(0.7, 1.0, smoothstep(0.7 - fw, 0.7 + fw, coord)); RE_Direct_Toon
+    # adds irradiance * lightColor * BRDF_Lambert(diffuse) = irr * 2 * c / pi.
+    # Headless three.js r186 renders the dotNL = 0.577 case of colour
+    # (0.8, 0.6, 0.4) with irradiance 1.0 (sRGB (189, 166, 138); the former
+    # three ceil bands gave 2/3 and (157, 138, 114)).
+    color = Color3(0.8, 0.6, 0.4)
+    toon = MeshToonMaterial(color=color)
+    @test toon.gradient_steps == 0
+    for (dotnl, irradiance) in ((0.577, 1.0),   # coord 0.7885 > 0.7
+                                (0.2, 0.7),     # coord 0.6 < 0.7
+                                (-0.5, 0.7))    # back-lit: coord 0.25, still 0.7
+        c = toon_face(toon, dotnl)
+        @test [c.r, c.g, c.b] ≈ [color.r, color.g, color.b] .* (irradiance * 2 / π) atol = 1e-12
+    end
+    # An explicit gradient_steps keeps Diff3D's quantized bands
+    # ceil(max(N.L, 0) * steps) / steps: ceil(0.577 * 3) / 3 = 2/3, and 0 below
+    # the horizon.
+    banded = MeshToonMaterial(color=color, gradient_steps=3)
+    @test banded.gradient_steps == 3
+    @test toon_face(banded, 0.577).r ≈ 0.8 * (2 / 3) * 2 / π atol = 1e-12
+    @test toon_face(banded, -0.5).r == 0.0
+    @test_throws ArgumentError MeshToonMaterial(gradient_steps=0)
+    # Clone and positional reconstruction keep the default marker.
+    @test Diff3D.clone(toon).gradient_steps == 0
+    # Same in a full render of a lit plane (flat and smooth CPU paths).
+    for shading in (:flat, :smooth)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, DirectionalLight(position=Vec3(sqrt(1 - 0.2^2), 0.0, 0.2),
+                                     intensity=2.0))
+        add!(scene, Mesh(PlaneGeometry(width=4.0, height=4.0), toon;
+                         flat_shading=shading === :flat))
+        rt = RenderTarget(16, 16)
+        render!(rt, scene, depth_plane_camera(:perspective); shading=shading)
+        @test rt.color[8, 8, :] ≈ [0.8, 0.6, 0.4] .* (0.7 * 2 / π) atol = 1e-9
+    end
+end

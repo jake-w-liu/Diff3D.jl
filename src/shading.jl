@@ -2488,15 +2488,26 @@ _direct_response(m::MeshPhongMaterial, n, v, lc, li, ldir) =
     shade_phong(n, ldir, v, lc, li, m.color, m.specular, m.shininess)
 _direct_response(m::Union{MeshStandardMaterial,MeshPhysicalMaterial}, n, v, lc, li, ldir) =
     _direct_response(_lit_surface(m, n, v, m.color), n, v, lc, li, ldir)
-function _direct_response(m::MeshToonMaterial, n, v, lc, li, ldir)
-    dotnl = dot(n, ldir)
-    irradiance = if m.gradient_map isa Texture
+# three.js getGradientIrradiance (gradientmap_pars_fragment.glsl.js) at the
+# half-Lambert coordinate dotNL * 0.5 + 0.5: the gradient map's red channel, or
+# without a map mix(0.7, 1.0, smoothstep(0.7 - fw, 0.7 + fw, coord)). The CPU
+# has no screen-space derivative, so it takes the fw -> 0 limit: 0.7 below the
+# step, 1.0 above it and 0.85 exactly on it. An explicit `gradient_steps`
+# selects Diff3D's quantized bands ceil(max(N·L, 0) * steps) / steps.
+@inline function _toon_irradiance(m::MeshToonMaterial, dotnl)
+    if m.gradient_map isa Texture
         coord = clamp(dotnl * 0.5 + 0.5, 0.0, 1.0)
-        sample_texture(m.gradient_map, coord, 0.0).r
-    else
-        ndotl = max(dotnl, 0.0)
-        ceil(ndotl * m.gradient_steps) / m.gradient_steps
+        return sample_texture(m.gradient_map, coord, 0.0).r
+    elseif m.gradient_steps == 0
+        coord = dotnl * 0.5 + 0.5
+        return coord > 0.7 ? 1.0 : coord < 0.7 ? 0.7 : 0.85
     end
+    ndotl = max(dotnl, 0.0)
+    return ceil(ndotl * m.gradient_steps) / m.gradient_steps
+end
+
+function _direct_response(m::MeshToonMaterial, n, v, lc, li, ldir)
+    irradiance = _toon_irradiance(m, dot(n, ldir))
     m.color * lc * (irradiance * li / π)
 end
 
@@ -2528,14 +2539,7 @@ _direct_response_vertex_color(m::MeshPhongMaterial, n, v, lc, li, ldir,
     shade_phong(n, ldir, v, lc, li, albedo, m.specular, m.shininess)
 function _direct_response_vertex_color(m::MeshToonMaterial, n, v, lc, li, ldir,
                                        albedo::Color3)
-    dotnl = dot(n, ldir)
-    irradiance = if m.gradient_map isa Texture
-        coord = clamp(dotnl * 0.5 + 0.5, 0.0, 1.0)
-        sample_texture(m.gradient_map, coord, 0.0).r
-    else
-        ndotl = max(dotnl, 0.0)
-        ceil(ndotl * m.gradient_steps) / m.gradient_steps
-    end
+    irradiance = _toon_irradiance(m, dot(n, ldir))
     albedo * lc * (irradiance * li / π)
 end
 
