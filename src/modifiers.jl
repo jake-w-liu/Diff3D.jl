@@ -2694,3 +2694,351 @@ function selection_box_select(box::SelectionBox, start_point::Vec3=box.start_poi
     _sb_search!(box, box.scene)
     return (; objects=box.collection, instances=box.instances)
 end
+
+# ============================ CCDIKSolver ============================
+
+struct _CCDIKLink
+    index::Int
+    enabled::Bool
+    limitation::Union{Nothing, Vec3{Float64}}
+    rotation_min::Union{Nothing, Vec3{Float64}}
+    rotation_max::Union{Nothing, Vec3{Float64}}
+end
+
+struct _CCDIKChain
+    target::Int
+    effector::Int
+    links::Vector{_CCDIKLink}
+    iteration::Int
+    min_angle::Union{Nothing, Float64}
+    max_angle::Union{Nothing, Float64}
+    blend_factor::Union{Nothing, Float64}
+end
+
+"""
+    CCDIKSolver(mesh::SkinnedMesh, iks)
+
+Cyclic-coordinate-descent inverse kinematics on the bones of `mesh.skeleton`
+(three.js `CCDIKSolver(mesh, iks)`, examples/jsm/animation/CCDIKSolver.js).
+Each element of `iks` is a `NamedTuple` mirroring three.js's chain object,
+with snake_case keys and one-based bone indices into `mesh.skeleton.bones`:
+
+- `target`, `effector`: bone indices; the solver turns the links so the
+  effector bone moves towards the target bone.
+- `links`: a vector of `NamedTuple`s, from the effector's parent upwards, each
+  with `index` and optionally `enabled` (default `true`; a disabled link stops
+  the chain there), `limitation` (a unit `Vec3` axis the link may only turn
+  about), `rotation_min` and `rotation_max` (`Vec3` bounds on the link's Euler
+  angles, applied after each step).
+- `iteration` (default 1), `min_angle`, `max_angle` (bounds on each step's
+  angle, radians) and `blend_factor` (overrides the blend passed to
+  [`ccd_ik_update!`](@ref)).
+
+As three.js does, a chain whose links do not each have the previous one as
+parent is accepted with a warning. Call [`ccd_ik_update!`](@ref) to solve;
+`solver.iks` holds the validated chains.
+
+Diff3D bones store an Euler `rotation` where three.js keeps a quaternion and
+derives the Euler from it. The solver reads each link's quaternion from its
+Euler angles (`quat_from_euler`, three.js `setFromEuler`) and writes the
+result back with `euler_from_quaternion` in the bone's order, so the solved
+rotations agree with three.js's to rounding; `rotation_min`/`rotation_max`
+clamp those Euler angles as three.js clamps its synced Euler. Within about
+4.5e-4 rad of a middle angle of ±π/2, Diff3D's Euler extraction (see
+[`euler_from_rotation_matrix`](@ref)) returns different, exact angles where
+three.js approximates, so clamping there can differ.
+"""
+mutable struct CCDIKSolver
+    mesh::SkinnedMesh
+    iks::Vector{_CCDIKChain}
+end
+
+function _ccd_optional_vec(nt::NamedTuple, key::Symbol, context::String)
+    haskey(nt, key) || return nothing
+    v = nt[key]
+    v === nothing && return nothing
+    v isa Vec3 || throw(ArgumentError("$context must be a Vec3 or nothing"))
+    return Vec3(_geometry_finite_float(v.x, context), _geometry_finite_float(v.y, context),
+                _geometry_finite_float(v.z, context))
+end
+
+function _ccd_optional_float(nt::NamedTuple, key::Symbol, context::String)
+    haskey(nt, key) || return nothing
+    v = nt[key]
+    v === nothing && return nothing
+    return _geometry_finite_float(v, context)
+end
+
+function _ccd_bone_index(value, nbones::Int, context::String)
+    value isa Integer || throw(ArgumentError("$context must be an integer bone index"))
+    1 <= value <= nbones ||
+        throw(ArgumentError("$context $value is not a bone index in 1:$nbones"))
+    return Int(value)
+end
+
+function _ccd_parse_link(link, nbones::Int, c::Int, j::Int)
+    context = "CCDIKSolver iks[$c].links[$j]"
+    link isa NamedTuple || throw(ArgumentError("$context must be a NamedTuple"))
+    for key in keys(link)
+        key in (:index, :enabled, :limitation, :rotation_min, :rotation_max) ||
+            throw(ArgumentError("$context has unknown key :$key"))
+    end
+    haskey(link, :index) || throw(ArgumentError("$context needs an index"))
+    index = _ccd_bone_index(link.index, nbones, "$context.index")
+    enabled = get(link, :enabled, true)
+    enabled isa Bool || throw(ArgumentError("$context.enabled must be a Bool"))
+    limitation = _ccd_optional_vec(link, :limitation, "$context.limitation")
+    if limitation !== nothing
+        # The limited quaternion is (axis * sin, cos): a non-unit axis makes a
+        # non-unit quaternion, which three.js keeps and an Euler cannot hold.
+        l = sqrt(limitation.x^2 + limitation.y^2 + limitation.z^2)
+        abs(l - 1) <= 1e-9 || throw(ArgumentError("$context.limitation must be a unit vector"))
+    end
+    return _CCDIKLink(index, enabled, limitation,
+                      _ccd_optional_vec(link, :rotation_min, "$context.rotation_min"),
+                      _ccd_optional_vec(link, :rotation_max, "$context.rotation_max"))
+end
+
+function CCDIKSolver(mesh::SkinnedMesh, iks::AbstractVector=NamedTuple[])
+    bones = mesh.skeleton.bones
+    nbones = length(bones)
+    chains = _CCDIKChain[]
+    for (c, ik) in enumerate(iks)
+        context = "CCDIKSolver iks[$c]"
+        ik isa NamedTuple || throw(ArgumentError("$context must be a NamedTuple"))
+        for key in keys(ik)
+            key in (:target, :effector, :links, :iteration, :min_angle, :max_angle, :blend_factor) ||
+                throw(ArgumentError("$context has unknown key :$key"))
+        end
+        (haskey(ik, :target) && haskey(ik, :effector) && haskey(ik, :links)) ||
+            throw(ArgumentError("$context needs target, effector and links"))
+        target = _ccd_bone_index(ik.target, nbones, "$context.target")
+        effector = _ccd_bone_index(ik.effector, nbones, "$context.effector")
+        links = [_ccd_parse_link(link, nbones, c, j) for (j, link) in enumerate(ik.links)]
+        iteration = get(ik, :iteration, 1)
+        (iteration isa Integer && iteration >= 0) ||
+            throw(ArgumentError("$context.iteration must be a non-negative integer"))
+        push!(chains, _CCDIKChain(target, effector, links, Int(iteration),
+                                  _ccd_optional_float(ik, :min_angle, "$context.min_angle"),
+                                  _ccd_optional_float(ik, :max_angle, "$context.max_angle"),
+                                  _ccd_optional_float(ik, :blend_factor, "$context.blend_factor")))
+        # _valid (CCDIKSolver.js:295-325) only warns.
+        link0 = bones[effector]
+        for link in links
+            link1 = bones[link.index]
+            link0.parent === link1 ||
+                @warn "CCDIKSolver: bone $(link0.name) is not the child of bone $(link1.name)"
+            link0 = link1
+        end
+    end
+    return CCDIKSolver(mesh, chains)
+end
+
+@inline _ccd_translation(m::Mat4) = Vec3(m.e[13], m.e[14], m.e[15])
+
+# Vector3.applyQuaternion (Vector3.js, r186).
+@inline function _ccd_apply_quaternion(v::Vec3{Float64}, q::Quaternion{Float64})
+    tx = 2 * (q.y * v.z - q.z * v.y)
+    ty = 2 * (q.z * v.x - q.x * v.z)
+    tz = 2 * (q.x * v.y - q.y * v.x)
+    return Vec3(v.x + q.w * tx + q.y * tz - q.z * ty,
+                v.y + q.w * ty + q.z * tx - q.x * tz,
+                v.z + q.w * tz + q.x * ty - q.y * tx)
+end
+
+# Quaternion.multiplyQuaternions(a, b).
+@inline _ccd_multiply(a::Quaternion{Float64}, b::Quaternion{Float64}) =
+    Quaternion(a.x * b.w + a.w * b.x + a.y * b.z - a.z * b.y,
+               a.y * b.w + a.w * b.y + a.z * b.x - a.x * b.z,
+               a.z * b.w + a.w * b.z + a.x * b.y - a.y * b.x,
+               a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+
+# Quaternion.slerp (Quaternion.js, r186) from a towards b.
+function _ccd_slerp(a::Quaternion{Float64}, b::Quaternion{Float64}, t::Float64)
+    x, y, z, w = b.x, b.y, b.z, b.w
+    d = a.x * x + a.y * y + a.z * z + a.w * w
+    if d < 0
+        x, y, z, w, d = -x, -y, -z, -w, -d
+    end
+    s = 1 - t
+    if d < 0.9995
+        theta = acos(d)
+        sn = sin(theta)
+        s = sin(s * theta) / sn
+        t = sin(t * theta) / sn
+        return Quaternion(a.x * s + x * t, a.y * s + y * t, a.z * s + z * t, a.w * s + w * t)
+    end
+    # Small angles: lerp, then Quaternion.normalize (length 0 gives identity).
+    q = Quaternion(a.x * s + x * t, a.y * s + y * t, a.z * s + z * t, a.w * s + w * t)
+    l = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    l == 0 && return Quaternion(0.0, 0.0, 0.0, 1.0)
+    l = 1 / l
+    return Quaternion(q.x * l, q.y * l, q.z * l, q.w * l)
+end
+
+@inline function _ccd_quaternion(bone::Bone)
+    r = bone.rotation
+    return quat_from_euler(r.x, r.y, r.z; order=r.order)
+end
+
+# updateOne (CCDIKSolver.js:110-262).
+function _ccd_update_one!(solver::CCDIKSolver, ik::_CCDIKChain, override_blend::Float64)
+    blend = ik.blend_factor === nothing ? override_blend : ik.blend_factor
+    bones = solver.mesh.skeleton.bones
+    effector = bones[ik.effector]
+    target_pos = _ccd_translation(compute_world_matrix(bones[ik.target]))
+    links = ik.links
+    initial = blend < 1 ? [_ccd_quaternion(bones[link.index]) for link in links] :
+              Quaternion{Float64}[]
+    for _ in 1:ik.iteration
+        rotated = false
+        for spec in links
+            spec.enabled || break
+            link = bones[spec.index]
+            link_pos, link_q, _ = mat4_decompose(compute_world_matrix(link))
+            inv_link_q = Quaternion(-link_q.x, -link_q.y, -link_q.z, link_q.w)
+            effector_pos = _ccd_translation(compute_world_matrix(effector))
+            effector_vec = _sb_normalize(_ccd_apply_quaternion(_sb_sub(effector_pos, link_pos), inv_link_q))
+            target_vec = _sb_normalize(_ccd_apply_quaternion(_sb_sub(target_pos, link_pos), inv_link_q))
+            angle = target_vec.x * effector_vec.x + target_vec.y * effector_vec.y +
+                    target_vec.z * effector_vec.z
+            isfinite(angle) || throw(ArgumentError("ccd_ik_update!: non-finite bone positions"))
+            angle = acos(clamp(angle, -1.0, 1.0))
+            # Skip a step too small to matter, against vibration.
+            angle < 1e-5 && continue
+            ik.min_angle !== nothing && angle < ik.min_angle && (angle = ik.min_angle)
+            ik.max_angle !== nothing && angle > ik.max_angle && (angle = ik.max_angle)
+            a = effector_vec
+            b = target_vec
+            axis = Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+            if axis.x == 0 && axis.y == 0 && axis.z == 0
+                # three.js turns about a zero axis, which scales the bone
+                # quaternion to non-unit length (a distorted, non-rotation matrix).
+                throw(ArgumentError("ccd_ik_update!: link bone $(repr(link.name)) has no rotation " *
+                                    "axis (the effector or the target lies on the link's " *
+                                    "position or directly opposite)"))
+            end
+            axis = _sb_normalize(axis)
+            half = angle / 2
+            s = sin(half)
+            q = _ccd_multiply(_ccd_quaternion(link),
+                              Quaternion(axis.x * s, axis.y * s, axis.z * s, cos(half)))
+            limitation = spec.limitation
+            if limitation !== nothing
+                c = min(q.w, 1.0)
+                # Keep the sign of the turn about the axis (CCDIKSolver.js:212-222).
+                dot = q.x * limitation.x + q.y * limitation.y + q.z * limitation.z
+                c2 = (dot < 0 ? -1 : 1) * sqrt(1 - c * c)
+                q = Quaternion(limitation.x * c2, limitation.y * c2, limitation.z * c2, c)
+            end
+            order = link.rotation.order
+            rotation = euler_from_quaternion(q, order)
+            if spec.rotation_min !== nothing
+                m = spec.rotation_min
+                rotation = Euler(max(rotation.x, m.x), max(rotation.y, m.y), max(rotation.z, m.z), order)
+            end
+            if spec.rotation_max !== nothing
+                m = spec.rotation_max
+                rotation = Euler(min(rotation.x, m.x), min(rotation.y, m.y), min(rotation.z, m.z), order)
+            end
+            link.rotation = rotation
+            rotated = true
+        end
+        rotated || break
+    end
+    if blend < 1
+        for (j, spec) in enumerate(links)
+            link = bones[spec.index]
+            q = _ccd_slerp(initial[j], _ccd_quaternion(link), blend)
+            link.rotation = euler_from_quaternion(q, link.rotation.order)
+        end
+    end
+    return solver
+end
+
+"""
+    ccd_ik_update!(solver::CCDIKSolver, global_blend_factor=1.0) -> solver
+
+Solve every chain of `solver` once, in order (three.js `CCDIKSolver.update`).
+For each of the chain's `iteration` passes, each enabled link in turn is
+rotated, in its own world frame, by the angle between the directions to the
+effector and to the target (skipped below 1e-5 rad, clamped to `min_angle`
+and `max_angle`), then constrained to its `limitation` axis and its
+`rotation_min`/`rotation_max` Euler bounds; a pass that rotates nothing ends
+the chain. The target position is read once per chain. With a blend factor
+below 1 (the chain's `blend_factor`, else `global_blend_factor`) each link's
+final rotation is three.js's `slerp` from its rotation before the solve.
+Bone `rotation`s are updated in place.
+
+Throws an `ArgumentError` for non-finite bone positions or blend factor, and
+for a step whose rotation axis is zero (the effector or the target on the
+link's position or directly opposite it), where three.js scales the bone
+quaternion to non-unit length.
+"""
+function ccd_ik_update!(solver::CCDIKSolver, global_blend_factor::Real=1.0)
+    blend = _geometry_finite_float(global_blend_factor, "ccd_ik_update! global_blend_factor")
+    for ik in solver.iks
+        _ccd_update_one!(solver, ik, blend)
+    end
+    return solver
+end
+
+"""
+    CCDIKHelper(solver::CCDIKSolver; sphere_size=0.25) -> Group
+    CCDIKHelper(mesh::SkinnedMesh, iks; sphere_size=0.25) -> Group
+
+three.js `CCDIKHelper` of the chains as a `Group`: for each chain, a sphere
+(`SphereGeometry(sphere_size, 16, 8)`) at the target bone (colour 0xff8888),
+one at the effector (0x88ff88), one at each link (0x8888ff), then a
+`LineObject` (0xff0000) through the target, effector and link positions, in
+three.js's child order. No material tests or writes depth, and the sphere
+materials are transparent (Diff3D's `LineBasicMaterial` has no such flag). As in three.js the group carries the mesh's world transform
+(decomposed into position, rotation and scale) and its children the bone
+positions in the mesh's frame, so add it to the scene root. Like Diff3D's
+other helpers it is a snapshot: build it again after
+[`ccd_ik_update!`](@ref) to show the new pose.
+"""
+function CCDIKHelper(solver::CCDIKSolver; sphere_size::Real=0.25)
+    radius = _geometry_finite_float(sphere_size, "CCDIKHelper sphere_size")
+    radius > 0 || throw(ArgumentError("CCDIKHelper sphere_size must be positive"))
+    bones = solver.mesh.skeleton.bones
+    mesh_world = compute_world_matrix(solver.mesh)
+    inverse = mat4_inverse(mesh_world)
+    position, quaternion, scale = mat4_decompose(mesh_world)
+    group = Group(; name="CCDIKHelper")
+    group.position = position
+    group.rotation = euler_from_quaternion(quaternion, :XYZ)
+    group.scale = scale
+    sphere = SphereGeometry(; radius=radius, width_segments=16, height_segments=8)
+    sphere_material(hex) = MeshBasicMaterial(; color=_helper_hex_color(hex), depth_test=false,
+                                             depth_write=false, transparent=true)
+    target_material = sphere_material(0xff8888)
+    effector_material = sphere_material(0x88ff88)
+    link_material = sphere_material(0x8888ff)
+    # Diff3D's LineBasicMaterial has no transparent flag (three.js sets it).
+    line_material = LineBasicMaterial(; color=_helper_hex_color(0xff0000), depth_test=false,
+                                      depth_write=false)
+    local_position(bone) = _sb_apply_matrix4(inverse, _ccd_translation(compute_world_matrix(bone)))
+    function sphere_mesh(bone, material, name)
+        m = Mesh(sphere, material; name=name)
+        m.position = local_position(bone)
+        return m
+    end
+    for ik in solver.iks
+        add!(group, sphere_mesh(bones[ik.target], target_material, "target"))
+        add!(group, sphere_mesh(bones[ik.effector], effector_material, "effector"))
+        for link in ik.links
+            add!(group, sphere_mesh(bones[link.index], link_material, "link"))
+        end
+        points = Float64[]
+        for index in (ik.target, ik.effector, (link.index for link in ik.links)...)
+            p = local_position(bones[index])
+            push!(points, p.x, p.y, p.z)
+        end
+        add!(group, LineObject(_line_geo(points), line_material; name="line"))
+    end
+    return group
+end
+
+CCDIKHelper(mesh::SkinnedMesh, iks::AbstractVector=NamedTuple[]; sphere_size::Real=0.25) =
+    CCDIKHelper(CCDIKSolver(mesh, iks); sphere_size)
