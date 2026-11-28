@@ -1155,11 +1155,11 @@ end
     @test tex.data == Diff3D.load_ultrahdr(path)
     @test Diff3D.UltraHDRLoader(path; type=:float).data == Diff3D.load_ultrahdr(path; type=:float)
     # JavaScript number parsing of XMP attributes (values from Node 26)
-    @test Diff3D._js_parse_float.(["  1.5e3xyz", ".5", "5e", "1.e2", "+.5e-1q", "  7", "0x10"]) ==
+    @test Diff3D._uhdr_js_parse_float.(["  1.5e3xyz", ".5", "5e", "1.e2", "+.5e-1q", "  7", "0x10"]) ==
           [1500, 0.5, 5, 100, 0.05, 7, 0]
-    @test all(isnan, Diff3D._js_parse_float.(["e5", ".", ""])) && Diff3D._js_parse_float("-Infinityx") == -Inf
-    @test Diff3D._js_number.(["0x10", " 1. ", "", "-.5e1", "0b101", " \t3e2\n", "+7"]) == [16, 1, 0, -5, 5, 300, 7]
-    @test all(isnan, Diff3D._js_number.(["1e", ".", "-0x10", "1_0"])) && Diff3D._js_number("Infinity") == Inf
+    @test all(isnan, Diff3D._uhdr_js_parse_float.(["e5", ".", ""])) && Diff3D._uhdr_js_parse_float("-Infinityx") == -Inf
+    @test Diff3D._uhdr_js_number.(["0x10", " 1. ", "", "-.5e1", "0b101", " \t3e2\n", "+7"]) == [16, 1, 0, -5, 5, 300, 7]
+    @test all(isnan, Diff3D._uhdr_js_number.(["1e", ".", "-0x10", "1_0"])) && Diff3D._uhdr_js_number("Infinity") == Inf
 end
 
 @testset "Ultra HDR gain map resampling follows Chromium's canvas" begin

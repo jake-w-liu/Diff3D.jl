@@ -1481,12 +1481,12 @@ _UltraHDRMeta() = _UltraHDRMeta("", false, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 const _XMP_NAMESPACE = b"http://ns.adobe.com/xap/1.0/\0"
 
 # White space as JavaScript's String.prototype.trim and parseFloat skip it.
-_js_space(c::Char) = isspace(c) || c == '﻿'
+_uhdr_js_space(c::Char) = isspace(c) || c == '﻿'
 
 # JavaScript `parseFloat`: leading white space, then the longest prefix that
 # is a decimal literal or "Infinity" (with an optional sign); NaN otherwise.
-function _js_parse_float(s::AbstractString)
-    t = String(lstrip(_js_space, s))
+function _uhdr_js_parse_float(s::AbstractString)
+    t = String(lstrip(_uhdr_js_space, s))
     b = codeunits(t)
     n = length(b)
     i = 1
@@ -1519,8 +1519,8 @@ end
 
 # JavaScript `Number(string)`: trimmed; empty is 0; 0x/0o/0b integers; else
 # the whole string must be a decimal literal or "Infinity".
-function _js_number(s::AbstractString)
-    t = String(strip(_js_space, s))
+function _uhdr_js_number(s::AbstractString)
+    t = String(strip(_uhdr_js_space, s))
     isempty(t) && return 0.0
     for (pre, base) in (("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2))
         if startswith(t, pre)
@@ -1567,7 +1567,7 @@ function _xml_attribute_value(s::AbstractString)
     return String(take!(io))
 end
 
-_xml_name_char(c::Char) = !(isspace(c) || c in ('/', '>', '=', '<', '"', '\''))
+_uhdr_xml_name_char(c::Char) = !(isspace(c) || c in ('/', '>', '=', '<', '"', '\''))
 
 # The elements of an XML document as (qualified name, attributes) in document
 # order. Malformed XML raises an ArgumentError: a browser DOMParser returns a
@@ -1600,7 +1600,7 @@ function _xml_elements(s::String)
         else
             p = j + 1
             q = p
-            while q <= n && _xml_name_char(s[q]); q = nextind(s, q); end
+            while q <= n && _uhdr_xml_name_char(s[q]); q = nextind(s, q); end
             q == p && bad("empty element name")
             name = s[p:prevind(s, q)]
             attrs = Dict{String,String}()
@@ -1619,7 +1619,7 @@ function _xml_elements(s::String)
                     break
                 end
                 a = p
-                while p <= n && _xml_name_char(s[p]); p = nextind(s, p); end
+                while p <= n && _uhdr_xml_name_char(s[p]); p = nextind(s, p); end
                 a == p && bad("bad attribute in <$name")
                 aname = s[a:prevind(s, p)]
                 p = skip_space(p)
@@ -1668,9 +1668,9 @@ function _uhdr_parse_xmp!(meta::_UltraHDRMeta, section::AbstractVector{UInt8})
     attrs = elems[k][2]
     getattr(name) = get(attrs, name, nothing)
     # `parseFloat( attr || default )`: a missing or empty attribute gives the default
-    pf(name, default) = (v = getattr(name); v === nothing || isempty(v) ? default : _js_parse_float(v))
+    pf(name, default) = (v = getattr(name); v === nothing || isempty(v) ? default : _uhdr_js_parse_float(v))
     # `parseFloat( attr / ( 1 / 64 ) )`: null / (1/64) is 0, else Number(attr) * 64
-    off(name) = (v = getattr(name); v === nothing ? 0.0 : _js_number(v) / (1 / 64))
+    off(name) = (v = getattr(name); v === nothing ? 0.0 : _uhdr_js_number(v) / (1 / 64))
     v = getattr("hdrgm:Version")
     meta.version = v === nothing ? "" : v
     meta.base_is_hdr = getattr("hdrgm:BaseRenditionIsHDR") == "True"
