@@ -748,3 +748,24 @@ end
     @test ConvexGeometry([Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0),
                           Vec3(0.0, 0.0, 1.0)]).n_vertices == 12
 end
+
+# --- 7b. CurvePath.getPoints repeats that differ in the sign of zero ----------
+
+@testset "audit3c leftovers: CurvePath get_points treats 0 and -0 as one point" begin
+    # three.js r186 CurvePath.getPoints (CurvePath.js:217, :226) compares with
+    # Vector2/Vector3.equals (component ===, so -0 === 0). Oracle under Node:
+    # p1 -> [[1,1],[-0,0],[2,0]], p2 -> [[0,0],[1,0],[-0,0]], p3 -> 3 points.
+    p1 = CurvePath([LineCurve(Vec2(1.0, 1.0), Vec2(-0.0, 0.0)),
+                    LineCurve(Vec2(0.0, -0.0), Vec2(2.0, 0.0))])
+    pts = get_points(p1)
+    @test length(pts) == 3
+    @test [(p.x, p.y) for p in pts] == [(1.0, 1.0), (-0.0, 0.0), (2.0, 0.0)]
+    @test signbit(pts[2].x) && !signbit(pts[2].y)
+    p2 = CurvePath([LineCurve(Vec2(0.0, 0.0), Vec2(1.0, 0.0)),
+                    LineCurve(Vec2(1.0, 0.0), Vec2(-0.0, 0.0))]; auto_close=true)
+    pts2 = get_points(p2)
+    @test length(pts2) == 3 && signbit(pts2[3].x)
+    p3 = CurvePath([LineCurve3(Vec3(1.0, 1.0, 1.0), Vec3(0.0, -0.0, 0.0)),
+                    LineCurve3(Vec3(-0.0, 0.0, 0.0), Vec3(0.0, 2.0, 0.0))])
+    @test length(get_points(p3)) == 3
+end

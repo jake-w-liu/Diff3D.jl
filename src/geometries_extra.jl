@@ -2079,18 +2079,24 @@ _curve_resolution(::Union{LineCurve,LineCurve3}, divisions::Int) = 1
 _curve_resolution(c::SplineCurve, divisions::Int) = divisions * length(c.points)
 _curve_resolution(::Curve, divisions::Int) = divisions
 
+# Vector2.equals / Vector3.equals: component `===`, under which 0 and -0 are
+# equal (Julia `==` on the vectors compares the bits of each component).
+@inline _curve_point_equals(a::Vec2, b::Vec2) = a.x == b.x && a.y == b.y
+@inline _curve_point_equals(a::Vec3, b::Vec3) = a.x == b.x && a.y == b.y && a.z == b.z
+
 function get_points(c::_CompositeCurve, divisions::Integer=12)
     P = _curve_point_type(c)
     n = _geometry_positive_int(divisions, "get_points divisions")
     points = P[]
     for curve in c.curves
         for point in get_points(curve, _curve_resolution(curve, n))
-            # CurvePath.js:197-201 skips consecutive duplicates.
-            !isempty(points) && points[end] == point && continue
+            # CurvePath.js:217 skips consecutive duplicates.
+            !isempty(points) && _curve_point_equals(points[end], point) && continue
             push!(points, point)
         end
     end
-    if c.auto_close && length(points) > 1 && points[end] != points[1]
+    # CurvePath.js:226 closes the path unless it already ends at its start.
+    if c.auto_close && length(points) > 1 && !_curve_point_equals(points[end], points[1])
         push!(points, points[1])
     end
     return points
