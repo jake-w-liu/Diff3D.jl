@@ -3028,9 +3028,12 @@ one at the effector (0x88ff88), one at each link (0x8888ff), then a
 three.js's child order. No material tests or writes depth, and the sphere
 materials are transparent (Diff3D's `LineBasicMaterial` has no such flag). As in three.js the group carries the mesh's world transform
 (decomposed into position, rotation and scale) and its children the bone
-positions in the mesh's frame, so add it to the scene root. Like Diff3D's
-other helpers it is a snapshot: build it again after
-[`ccd_ik_update!`](@ref) to show the new pose.
+positions in the mesh's frame, so add it to the scene root.
+[`helper_update!`](@ref)`(helper, solver)` moves the spheres and the lines to
+the bones' current positions after [`ccd_ik_update!`](@ref) (three.js
+`updateMatrixWorld`) and gives the group the mesh's current world transform;
+three.js keeps the transform it copied at construction, which leaves its
+spheres off the bones once the mesh has moved.
 """
 function CCDIKHelper(solver::CCDIKSolver; sphere_size::Real=0.25)
     radius = _geometry_finite_float(sphere_size, "CCDIKHelper sphere_size")
@@ -3076,3 +3079,57 @@ end
 
 CCDIKHelper(mesh::SkinnedMesh, iks::AbstractVector=NamedTuple[]; sphere_size::Real=0.25) =
     CCDIKHelper(CCDIKSolver(mesh, iks); sphere_size)
+
+# helper_update! of a CCDIKHelper (CCDIKSolver.js CCDIKHelper.updateMatrixWorld):
+# the children keep their order (per chain: target, effector, links, line), so
+# a solver whose chains need other children is rejected before anything moves.
+function _ccd_ik_helper_update!(helper::Group, solver::CCDIKSolver)
+    children = get_children(helper)
+    expected = sum(ik -> 3 + length(ik.links), solver.iks; init=0)
+    length(children) == expected || throw(ArgumentError(
+        "this CCDIKHelper holds $(length(children)) parts and the solver's chains need " *
+        "$expected; build a new CCDIKHelper"))
+    bones = solver.mesh.skeleton.bones
+    mesh_world = compute_world_matrix(solver.mesh)
+    inverse = mat4_inverse(mesh_world)
+    local_position(bone) = _sb_apply_matrix4(inverse, _ccd_translation(compute_world_matrix(bone)))
+    spheres = Vec3{Float64}[]
+    lines = Vector{Float64}[]
+    k = 0
+    for ik in solver.iks
+        indices = (ik.target, ik.effector, (link.index for link in ik.links)...)
+        names = ("target", "effector", ntuple(_ -> "link", length(ik.links))...)
+        points = Float64[]
+        for (index, name) in zip(indices, names)
+            k += 1
+            part = children[k]
+            (part isa Mesh && _helper_name(part) == name) || throw(ArgumentError(
+                "part $k of this CCDIKHelper is not the $name sphere of its chain"))
+            p = local_position(bones[index])
+            push!(spheres, p)
+            push!(points, p.x, p.y, p.z)
+        end
+        k += 1
+        line = children[k]
+        (line isa LineObject && _helper_name(line) == "line") || throw(ArgumentError(
+            "part $k of this CCDIKHelper is not the line of its chain"))
+        _helper_geometry(line, "CCDIKHelper")
+        push!(lines, _check_line_positions(points))
+    end
+    position, quaternion, scale = mat4_decompose(mesh_world)
+    helper.position = position
+    helper.rotation = euler_from_quaternion(quaternion, :XYZ)
+    helper.scale = scale
+    k = 0
+    s = 0
+    for (j, ik) in pairs(solver.iks)
+        for _ in 1:(2 + length(ik.links))
+            k += 1
+            s += 1
+            children[k].position = spheres[s]
+        end
+        k += 1
+        _helper_write_positions!(children[k].geometry, lines[j])
+    end
+    return helper
+end

@@ -823,17 +823,18 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     mesh.position = Vec3(-1.0, 0.5, 2.0)
     mesh.rotation = Euler(0.3, 0.2, 0.1)
     mesh.scale = Vec3(2.0, 1.0, 1.0)
-    @test Diff3D.helper_update!(box) === box
+    @test Diff3D.helper_update!(box, mesh) === box
     @test box.geometry === geometry && length(geometry.positions) == 72
     @test _he_close(_he_bounds(_he_world(box)), box_update)
     other = Mesh(SphereGeometry(radius=0.5), MeshBasicMaterial())
     other.position = Vec3(3.0, -1.0, 0.0)
     Diff3D.helper_update!(box, other)
     @test _he_close(_he_bounds(_he_world(box)), box_set)
-    # The new object is the one later updates follow.
     other.position = Vec3(3.0, -1.0, 1.0)
-    Diff3D.helper_update!(box)
+    Diff3D.helper_update!(box, other)
     @test _he_close(_he_bounds(_he_world(box)), box_set .+ [0, 0, 1, 0, 0, 1])
+    # BoxHelper.update keeps the material colour.
+    @test box.material.color == Color3(1.0, 1.0, 0.0)
 
     # Box3Helper.js:54 updateMatrixWorld reads helper.box.
     b3 = Box3Helper(Box3(Vec3(-1.0, -1.0, -1.0), Vec3(1.0, 1.0, 1.0)))
@@ -850,8 +851,8 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     cam.target = Vec3(0.5, 0.0, 0.0)
     cam.fov = deg2rad(35.0)
     cam.far = 20.0
-    Diff3D.helper_update!(ch)
-    Diff3D.helper_update!(chbox)
+    Diff3D.helper_update!(ch, cam)
+    Diff3D.helper_update!(chbox, cam)
     @test _he_close(_he_world(ch), camera; atol=1e-5)
     @test chbox.geometry.positions == CameraHelper(cam).geometry.positions
     hex(h) = Color3(srgb_to_linear(((h >> 16) & 0xff) / 255),
@@ -859,8 +860,9 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     Diff3D.helper_set_colors!(ch, hex(0x112233), hex(0x445566), hex(0x778899), hex(0xaabbcc),
                        hex(0xddeeff))
     @test _he_close(get_attribute(ch.geometry, :color).data, camera_colors)
-    # The colours survive the next update.
-    Diff3D.helper_update!(ch)
+    # The colours survive the next update (CameraHelper.js update only writes
+    # positions).
+    Diff3D.helper_update!(ch, cam)
     @test _he_close(get_attribute(ch.geometry, :color).data, camera_colors)
     @test_throws ArgumentError Diff3D.helper_set_colors!(chbox, hex(0x112233), hex(0x445566),
                                                   hex(0x778899), hex(0xaabbcc), hex(0xddeeff))
@@ -869,7 +871,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     och = CameraHelper(ortho; style=:threejs)
     ortho.zoom = 2.0
     ortho.position = Vec3(1.0, 1.0, 4.0)
-    Diff3D.helper_update!(och)
+    Diff3D.helper_update!(och, ortho)
     @test _he_close(_he_world(och), camera_ortho; atol=1e-5)
 
     # DirectionalLightHelper.js:119 update: plane and target line follow the
@@ -880,7 +882,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     dl.position = Vec3(-1.0, 4.0, 2.0)
     dl.target = Vec3(1.0, 0.0, -1.0)
     dl.color = Color3(0.2, 0.4, 0.6)
-    Diff3D.helper_update!(dh)
+    Diff3D.helper_update!(dh, dl, 0.5)
     @test _he_close(_he_world(dh), dir)
     @test _he_close([dh.material.color.r, dh.material.color.g, dh.material.color.b], dir_color)
 
@@ -891,7 +893,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     hl.position = Vec3(2.0, 1.0, -1.0)
     hl.color = Color3(0.1, 0.9, 0.3)
     hl.ground_color = Color3(0.7, 0.2, 0.5)
-    Diff3D.helper_update!(hh)
+    Diff3D.helper_update!(hh, hl, 0.75)
     @test _he_close(_he_world(hh), hemi)
     @test _he_close(get_attribute(hh.geometry, :color).data, hemi_colors)
 
@@ -901,7 +903,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     ph = PointLightHelper(pl, 0.5)
     pl.position = Vec3(-2.0, 0.5, 3.0)
     pl.color = Color3(0.3, 0.6, 0.9)
-    Diff3D.helper_update!(ph)
+    Diff3D.helper_update!(ph, pl, 0.5)
     @test _he_close(_he_world(ph), point)
     @test _he_close([ph.material.color.r, ph.material.color.g, ph.material.color.b], point_color)
 
@@ -915,7 +917,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     sl.angle = 0.3
     sl.distance = 8.0
     sl.color = Color3(0.9, 0.5, 0.1)
-    Diff3D.helper_update!(sh)
+    Diff3D.helper_update!(sh, sl)
     @test _he_close(_he_world(sh), spot; atol=1e-4)
     @test _he_close([sh.material.color.r, sh.material.color.g, sh.material.color.b], spot_color)
 
@@ -925,12 +927,13 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     add!(b0, b1); add!(b1, b2)
     b1.position = Vec3(0.0, 1.0, 0.0)
     b2.position = Vec3(0.0, 1.0, 0.0)
-    skh = SkeletonHelper(Skeleton([b0, b1, b2]))
+    skel = Skeleton([b0, b1, b2])
+    skh = SkeletonHelper(skel)
     b0.position = Vec3(1.0, 0.0, 0.0)
     b0.rotation = Euler(0.0, 0.0, 0.5)
     b1.rotation = Euler(0.3, 0.0, 0.0)
     b2.position = Vec3(0.5, 1.0, 0.0)
-    Diff3D.helper_update!(skh)
+    Diff3D.helper_update!(skh, skel)
     @test _he_close(_he_world(skh), skeleton)
     Diff3D.helper_set_colors!(skh, Color3(0.25, 0.5, 0.75), Color3(1.0, 0.5, 0.0))
     @test _he_close(get_attribute(skh.geometry, :color).data, skeleton_colors)
@@ -939,18 +942,19 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     plane0 = Plane(Vec3(0.0, 0.0, 1.0), -1.0)
     plane1 = Plane(normalize(Vec3(1.0, 2.0, 2.0)), 0.5)
     plh = PlaneHelper(plane0, 2.0; style=:threejs)
-    Diff3D.helper_update!(plh, plane1; size=3.0)
+    Diff3D.helper_update!(plh, plane1, 3.0)
     @test _he_close(_he_world(plh), plane_line)
     @test _he_close(_he_world(_he_part(plh, "PlaneHelperMesh")), plane_mesh)
     plbox = PlaneHelper(plane0, 2.0)
-    Diff3D.helper_update!(plbox, plane1; size=3.0)
+    Diff3D.helper_update!(plbox, plane1, 3.0)
     @test plbox.geometry.positions == PlaneHelper(plane1, 3.0).geometry.positions
 
     # AxesHelper.js:59 setColors writes both vertices of each axis.
     ax = AxesHelper(2.0)
     Diff3D.helper_set_colors!(ax, Color3(0.1, 0.2, 0.3), Color3(0.4, 0.5, 0.6), Color3(0.7, 0.8, 0.9))
     @test _he_close(get_attribute(ax.geometry, :color).data, axes_colors)
-    @test Diff3D.helper_update!(ax) === ax
+    # An AxesHelper shows no subject.
+    @test_throws ArgumentError Diff3D.helper_update!(ax, Object3D())
 
     # ArrowHelper.js:91 setDirection, :122 setLength, :138 setColor.
     arrow = ArrowHelper(Vec3(0.0, 0.0, 1.0), Vec3(1.0, 2.0, 3.0), 2.0)
@@ -981,7 +985,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     m.position = Vec3(-1.0, 2.0, 0.5)
     m.rotation = Euler(0.4, -0.2, 0.7)
     m.scale = Vec3(1.0, 2.0, 0.5)
-    Diff3D.helper_update!(hn); Diff3D.helper_update!(ht)
+    Diff3D.helper_update!(hn, m, 0.5); Diff3D.helper_update!(ht, m, 0.5)
     @test _he_close(_he_world(hn), normals)
     @test _he_close(_he_world(ht), tangents)
 
@@ -996,7 +1000,7 @@ _he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_point
     rl.height = 0.5
     rl.color = Color3(0.8, 0.4, 0.2)
     rl.intensity = 2.0
-    Diff3D.helper_update!(rh)
+    Diff3D.helper_update!(rh, rl)
     @test _he_close(_he_world(rh), rect_line)
     @test _he_close(_he_world(_he_part(rh, "RectAreaLightHelperMesh")), rect_mesh)
     @test _he_close([rh.material.color.r, rh.material.color.g, rh.material.color.b], rect_color)
@@ -1009,33 +1013,67 @@ end
     helper.material = material_opacity
     helper.position = Vec3(0.0, 0.0, 1.0)
     light.color = Color3(0.0, 0.0, 1.0)
-    Diff3D.helper_update!(helper)
-    # An explicit colour is kept (PointLightHelper.js:85 `this.color`), and so
-    # are the rest of the material and the helper's own transform.
+    geometry, positions = helper.geometry, helper.geometry.positions
+    # An explicit colour given again is kept (PointLightHelper.js:85
+    # `this.color`), and so are the material, the geometry, its buffer and
+    # the helper's own transform.
+    Diff3D.helper_update!(helper, light, 0.5; color=Color3(1.0, 0.0, 0.0))
     @test helper.material === material_opacity
+    @test helper.geometry === geometry && helper.geometry.positions === positions
     @test helper.position == Vec3(0.0, 0.0, 1.0)
+    # Without `color` the light's colour is taken (PointLightHelper.js:91)
+    # and only the colour of the material changes.
+    Diff3D.helper_update!(helper, light, 0.5)
+    @test helper.material.color == Color3(0.0, 0.0, 1.0)
+    @test helper.material.opacity == 0.5
     @test_throws ArgumentError Diff3D.helper_update!(helper, DirectionalLight())
-    @test_throws ArgumentError Diff3D.helper_update!(LineSegments(BufferGeometry(), LineBasicMaterial()))
-    @test_throws ArgumentError Diff3D.helper_update!(GridHelper(); size=2.0)
-    @test Diff3D.helper_update!(GridHelper()) isa LineSegments
+    @test_throws ArgumentError Diff3D.helper_update!(helper, light, 0.5, 2.0)
+    @test_throws ArgumentError Diff3D.helper_update!(helper, light; segments=3)
+    @test_throws ArgumentError Diff3D.helper_update!(helper, light; color=:red)
+    @test_throws ArgumentError Diff3D.helper_update!(helper, light, Inf)
+    @test_throws ArgumentError Diff3D.helper_update!(
+        LineSegments(BufferGeometry(), LineBasicMaterial()), PointLight())
+    renamed = PointLightHelper(light)
+    renamed.name = "lamp"
+    @test_throws ArgumentError Diff3D.helper_update!(renamed, light)
+    for shows_nothing in (GridHelper(), PolarGridHelper(), AxesHelper(), ArrowHelper())
+        @test_throws ArgumentError Diff3D.helper_update!(shows_nothing, light)
+    end
     @test_throws ArgumentError Diff3D.helper_set_colors!(GridHelper(), Color3(1.0, 0.0, 0.0))
     @test_throws ArgumentError Diff3D.helper_set_colors!(AxesHelper(), Color3(1.0, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.helper_set_colors!(
+        SkeletonHelper(Skeleton([Bone(), Bone()]); color=Color3(1.0, 0.0, 0.0)),
+        Color3(1.0, 0.0, 0.0), Color3(0.0, 1.0, 0.0))
     @test_throws ArgumentError Diff3D.helper_set_direction!(AxesHelper(), Vec3(1.0, 0.0, 0.0))
     @test_throws ArgumentError Diff3D.helper_set_direction!(ArrowHelper(), Vec3(0.0, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.helper_set_length!(ArrowHelper(), NaN)
+    @test_throws ArgumentError Diff3D.helper_set_color!(Group(), Color3(1.0, 0.0, 0.0))
     # A rejected update leaves the helper as it was.
-    plane = PlaneHelper(Plane(Vec3(0.0, 0.0, 1.0), -1.0), 2.0)
+    plane0 = Plane(Vec3(0.0, 0.0, 1.0), -1.0)
+    plane = PlaneHelper(plane0, 2.0)
     before = copy(plane.geometry.positions)
     @test_throws ArgumentError Diff3D.helper_update!(plane, Plane(Vec3(0.0, 0.0, 0.0), 0.0))
-    @test_throws ArgumentError Diff3D.helper_update!(plane; size=Inf)
+    @test_throws ArgumentError Diff3D.helper_update!(plane, plane0, Inf)
     @test plane.geometry.positions == before
-    Diff3D.helper_update!(plane)
+    Diff3D.helper_update!(plane, plane0, 2.0)
     @test plane.geometry.positions == before
-    # LightProbeHelper: helper_update! re-bakes with the last probe and size.
+    box_mesh = Mesh(BoxGeometry(), MeshBasicMaterial())
+    box = BoxHelper(box_mesh)
+    before = copy(box.geometry.positions)
+    @test_throws ArgumentError Diff3D.helper_update!(box, Group())
+    @test box.geometry.positions == before
+    # A SkeletonHelper's vertex colours belong to its bone links.
+    bones = [Bone(), Bone(), Bone()]
+    add!(bones[1], bones[2]); add!(bones[2], bones[3])
+    skh = SkeletonHelper(Skeleton(bones[1:2]))
+    @test_throws ArgumentError Diff3D.helper_update!(skh, Skeleton(bones))
+    @test skh.geometry.n_vertices == 2
+    # LightProbeHelper: helper_update! is light_probe_helper_update!.
     probe = LightProbe()
     lp = LightProbeHelper(probe, 2.0)
     expected = copy(get_attribute(lp.geometry, :color).data)
     probe.intensity = 3.0
-    Diff3D.helper_update!(lp)
+    Diff3D.helper_update!(lp, probe, 2.0)
     @test get_attribute(lp.geometry, :color).data ≈ 3 .* expected
     @test lp.scale == Vec3(2.0, 2.0, 2.0)
 end
@@ -1058,25 +1096,28 @@ function _he_orphan_helper()
     return PointLightHelper(light), WeakRef(light)
 end
 
-@testset "Helpers and their subjects are collected with their scene" begin
+@testset "Helpers keep no reference to their subjects" begin
     refs = _he_helper_scene()
     GC.gc(); GC.gc()
     @test all(r -> r.value === nothing, refs)
-    # The helper does not keep its subject alive: once the light is gone an
-    # update says so instead of drawing a stale light.
     helper, light_ref = _he_orphan_helper()
     GC.gc(); GC.gc()
     @test light_ref.value === nothing
-    @test_throws ArgumentError Diff3D.helper_update!(helper)
+    # The update is given the subject.
+    light = PointLight()
+    light.position = Vec3(2.0, 0.0, 0.0)
+    Diff3D.helper_update!(helper, light)
+    @test _he_bounds(helper.geometry.positions) ≈ [1.0, -1.0, -1.0, 3.0, 1.0, 1.0]
 end
 
-@testset "Helper records are safe to use from several threads" begin
-    lights = [PointLight() for _ in 1:32]
-    helpers = Vector{Any}(undef, 32)
-    Threads.@threads for i in 1:32
+@testset "Helpers can be built and updated from several threads" begin
+    lights = [PointLight() for _ in 1:64]
+    helpers = Vector{Any}(undef, 64)
+    Threads.@threads for i in 1:64
         helpers[i] = PointLightHelper(lights[i], 0.25)
         lights[i].position = Vec3(Float64(i), 0.0, 0.0)
-        Diff3D.helper_update!(helpers[i])
+        Diff3D.helper_update!(helpers[i], lights[i], 0.25)
+        GC.safepoint()
     end
-    @test all(i -> _he_bounds(helpers[i].geometry.positions)[1] ≈ i - 0.25, 1:32)
+    @test all(i -> _he_bounds(helpers[i].geometry.positions)[1] ≈ i - 0.25, 1:64)
 end
