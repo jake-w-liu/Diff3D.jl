@@ -702,3 +702,49 @@ end
     @test isapprox(ForwardDiff.derivative(f, 1.4), (f(1.4 + h) - f(1.4 - h)) / (2h); atol=1e-7)
     @test ForwardDiff.derivative(f, 1.4) != 0
 end
+
+# --- 7a. ConvexGeometry volume test in linear time ----------------------------
+
+@testset "audit3c leftovers: linear-time ConvexGeometry volume test keeps its answers" begin
+    # The linear-time decision must accept and reject exactly what the
+    # exhaustive quadruple scan does, on solid, exactly flat, rounding-noisy
+    # flat, near-flat, collinear and needle-shaped sets around the eps = 1e-9
+    # tolerance (coordinates normalized to |x| <= 1, as ConvexGeometry does).
+    g = _ParkMiller(4242.0)
+    u() = 2 * _pm_next!(g) - 1
+    dir() = (d = Vec3(u(), u(), u()); d * (1 / sqrt(d.x^2 + d.y^2 + d.z^2)))
+    gens = (
+        n -> [Vec3(u(), u(), u()) for _ in 1:n],
+        n -> [Vec3(u(), u(), 0.0) for _ in 1:n],
+        n -> [(t = u(); Vec3(t, t, u())) for _ in 1:n],
+        n -> [(a = round(8u()); b = round(8u()); Vec3(a / 8, b / 8, (4 - a - b) / 16)) for _ in 1:n],
+        n -> [(x = u(); y = u(); Vec3(0.6x + 0.1y, 0.8x - 0.05y, 0.3y)) for _ in 1:n],
+        n -> [Vec3(u(), u(), 1e-20 * u()) for _ in 1:n],
+        n -> [Vec3(u(), u(), 1e-30 * u()) for _ in 1:n],
+        n -> (d = dir(); [d * u() for _ in 1:n]),
+        n -> (d = dir(); [d * u() + Vec3(u(), u(), u()) * 1e-12 for _ in 1:n]),
+        n -> (d = dir(); [d * u() + Vec3(u(), u(), u()) * 3e-10 for _ in 1:n]),
+        n -> (d = dir(); [d * u() + Vec3(u(), u(), u()) * 1e-9 for _ in 1:n]),
+        n -> (d = dir(); [d * u() + Vec3(u(), u(), u()) * 1e-8 for _ in 1:n]),
+    )
+    mismatches = 0
+    accepted = zeros(Int, length(gens))
+    for (k, gen) in enumerate(gens), trial in 1:60
+        n = 4 + trial % 20
+        p = gen(n)
+        fast = Diff3D._convex_has_volume(p, 1e-9)
+        mismatches += fast != Diff3D._convex_has_volume_scan(p, 1e-9)
+        accepted[k] += fast
+    end
+    @test mismatches == 0
+    # Every class decided as expected, the needles at 3e-10 and 1e-9 both ways.
+    @test accepted[[1, 5, 6, 12]] == [60, 60, 60, 60]
+    @test accepted[[2, 3, 4, 7, 8, 9]] == zeros(Int, 6)
+    @test 0 < accepted[10] < 60 && 0 < accepted[11] <= 60
+
+    # A large coplanar input is rejected without the quadruple scan.
+    flat = [Vec3(u(), u(), 0.0) for _ in 1:3000]
+    @test_throws ArgumentError ConvexGeometry(flat)
+    @test ConvexGeometry([Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0),
+                          Vec3(0.0, 0.0, 1.0)]).n_vertices == 12
+end
