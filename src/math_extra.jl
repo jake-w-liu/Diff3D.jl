@@ -24,18 +24,12 @@ Base.:-(a::Vec4) = Vec4(-a.x, -a.y, -a.z, -a.w)
 Base.:*(s::Real, a::Vec4) = a * s
 Base.:/(a::Vec4, s::Real) = Vec4(a.x / s, a.y / s, a.z / s, a.w / s)
 
-"""
-    dot(a::Vec4, b::Vec4)
-
-Dot product `a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w` (three.js `Vector4.dot`).
-"""
+# Methods of the exported `dot`, `cross`, `norm`, `normalize`, `distance` and
+# `lerp`, whose generic docstrings live in docs.jl (a method docstring here
+# would replace them). three.js Vector4.dot, Vector2.cross (the scalar
+# a.x*b.y - a.y*b.x), Vector2/Vector4 length, normalize, distanceTo and lerp.
 dot(a::Vec4, b::Vec4) = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
 
-"""
-    cross(a::Vec2, b::Vec2)
-
-Scalar 2D cross product `a.x*b.y - a.y*b.x` (three.js `Vector2.cross`).
-"""
 cross(a::Vec2, b::Vec2) = a.x * b.y - a.y * b.x
 
 norm(a::Vec2) = hypot(a.x, a.y)
@@ -707,4 +701,782 @@ function mat2_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
     base = firstindex(values) + offset
     a, b, c, d = promote(values[base], values[base + 1], values[base + 2], values[base + 3])
     return Mat2((a, b, c, d))
+end
+
+# ========================== Matrix3 ==========================
+# three.js src/math/Matrix3.js members not in math.jl.
+
+"""
+    mat3_from_array(values, offset=0) -> Mat3
+    mat4_from_array(values, offset=0) -> Mat4
+
+Matrix whose column-major elements are the 9 or 16 values starting `offset`
+elements after the first index of `values` (three.js `Matrix3.fromArray`,
+`Matrix4.fromArray`). Reading past the end raises `BoundsError`.
+"""
+function mat3_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    offset >= 0 || throw(ArgumentError("mat3_from_array offset must be non-negative"))
+    base = firstindex(values) + offset
+    checkbounds(values, base:(base + 8))
+    return Mat3(promote(ntuple(i -> values[base + i - 1], Val(9))...))
+end
+@doc (@doc mat3_from_array)
+function mat4_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    offset >= 0 || throw(ArgumentError("mat4_from_array offset must be non-negative"))
+    base = firstindex(values) + offset
+    checkbounds(values, base:(base + 15))
+    return Mat4(promote(ntuple(i -> values[base + i - 1], Val(16))...))
+end
+
+"""
+    mat3_to_array(m) -> Vector
+    mat4_to_array(m) -> Vector
+    mat3_to_array!(dest, m, offset=0) -> dest
+    mat4_to_array!(dest, m, offset=0) -> dest
+
+Column-major elements of `m` as a new vector, or written into `dest` starting
+`offset` elements after its first index (three.js `Matrix3.toArray`,
+`Matrix4.toArray`).
+"""
+mat3_to_array(m::Mat3) = collect(m.e)
+@doc (@doc mat3_to_array) mat4_to_array(m::Mat4) = collect(m.e)
+function _matrix_to_array!(dest::AbstractVector, elements::Tuple, offset::Integer, name)
+    offset >= 0 || throw(ArgumentError("$name offset must be non-negative"))
+    base = firstindex(dest) + offset
+    checkbounds(dest, base:(base + length(elements) - 1))
+    for i in eachindex(elements)
+        dest[base + i - 1] = elements[i]
+    end
+    return dest
+end
+@doc (@doc mat3_to_array)
+mat3_to_array!(dest::AbstractVector, m::Mat3, offset::Integer=0) =
+    _matrix_to_array!(dest, m.e, offset, "mat3_to_array!")
+@doc (@doc mat3_to_array)
+mat4_to_array!(dest::AbstractVector, m::Mat4, offset::Integer=0) =
+    _matrix_to_array!(dest, m.e, offset, "mat4_to_array!")
+
+"""
+    mat3_transpose_into_array!(dest, m, offset=0) -> dest
+
+Write the transpose of `m` column by column into `dest` (three.js
+`Matrix3.transposeIntoArray`, which takes no offset; `offset` counts skipped
+elements).
+"""
+mat3_transpose_into_array!(dest::AbstractVector, m::Mat3, offset::Integer=0) =
+    _matrix_to_array!(dest, mat3_transpose(m).e, offset, "mat3_transpose_into_array!")
+
+"""
+    mat3_equals(a, b)
+    mat4_equals(a, b)
+
+Whether every element compares equal with `==` (three.js `Matrix3.equals`,
+`Matrix4.equals`, which use `!==`: `0.0` equals `-0.0` and NaN equals
+nothing).
+"""
+mat3_equals(a::Mat3, b::Mat3) = all(i -> a.e[i] == b.e[i], 1:9)
+@doc (@doc mat3_equals) mat4_equals(a::Mat4, b::Mat4) = all(i -> a.e[i] == b.e[i], 1:16)
+
+"""
+    mat3_extract_basis(m) -> (x_axis, y_axis, z_axis)
+
+The three columns of `m` (three.js `Matrix3.extractBasis`).
+"""
+mat3_extract_basis(m::Mat3) = (mat3_get_column(m, 1), mat3_get_column(m, 2),
+                               mat3_get_column(m, 3))
+
+"""
+    mat3_multiply_scalar(m, s)
+    mat4_multiply_scalar(m, s)
+
+Every element of `m` multiplied by `s` (three.js `Matrix3.multiplyScalar`,
+`Matrix4.multiplyScalar`).
+"""
+mat3_multiply_scalar(m::Mat3, s::Real) = Mat3(map(x -> x * s, m.e))
+@doc (@doc mat3_multiply_scalar) mat4_multiply_scalar(m::Mat4, s::Real) = Mat4(map(x -> x * s, m.e))
+
+@inline _float_type(a, b) = float(promote_type(typeof(a), typeof(b)))
+
+"""
+    mat3_translation(tx, ty) / mat3_translation(v::Vec2)
+    mat3_rotation(theta)
+    mat3_scaling(sx, sy)
+
+2D homogeneous translation, counter-clockwise rotation by `theta` radians, and
+scale matrices (three.js `Matrix3.makeTranslation`, `makeRotation`,
+`makeScale`). Integer arguments give `Float64` matrices; floating-point types
+are kept.
+"""
+function mat3_translation(tx::Real, ty::Real)
+    T = _float_type(tx, ty)
+    o, l = zero(T), one(T)
+    return Mat3{T}((l, o, o, o, l, o, convert(T, tx), convert(T, ty), l))
+end
+mat3_translation(v::Vec2) = mat3_translation(v.x, v.y)
+@doc (@doc mat3_translation)
+function mat3_rotation(theta::Real)
+    c, s = cos(theta), sin(theta)
+    o, l = zero(c), one(c)
+    return Mat3((c, s, o, -s, c, o, o, o, l))
+end
+@doc (@doc mat3_translation)
+function mat3_scaling(sx::Real, sy::Real)
+    T = _float_type(sx, sy)
+    o, l = zero(T), one(T)
+    return Mat3{T}((convert(T, sx), o, o, o, convert(T, sy), o, o, o, l))
+end
+
+"""
+    mat3_scale(m, sx, sy)
+    mat3_rotate(m, theta)
+    mat3_translate(m, tx, ty)
+
+`m` premultiplied by [`mat3_scaling`](@ref)`(sx, sy)`, by
+[`mat3_rotation`](@ref)`(-theta)`, or by [`mat3_translation`](@ref)`(tx, ty)`
+(three.js `Matrix3.scale`, `rotate` and `translate`, deprecated in three.js
+r185 in favour of the `make*` builders).
+"""
+mat3_scale(m::Mat3, sx::Real, sy::Real) = mat3_scaling(sx, sy) * m
+@doc (@doc mat3_scale) mat3_rotate(m::Mat3, theta::Real) = mat3_rotation(-theta) * m
+@doc (@doc mat3_scale) mat3_translate(m::Mat3, tx::Real, ty::Real) = mat3_translation(tx, ty) * m
+
+# ========================== Matrix4 ==========================
+
+"""
+    mat4_from_mat3(m::Mat3) -> Mat4
+
+Affine matrix with `m` as its upper-left block and an identity remainder
+(three.js `Matrix4.setFromMatrix3`).
+"""
+function mat4_from_mat3(m::Mat3)
+    e = m.e
+    o, l = zero(e[1]), one(e[1])
+    return Mat4((e[1], e[2], e[3], o, e[4], e[5], e[6], o, e[7], e[8], e[9], o, o, o, o, l))
+end
+
+"""
+    mat4_determinant_affine(m)
+
+Determinant of the upper-left 3×3 block of `m` (three.js
+`Matrix4.determinantAffine`).
+"""
+mat4_determinant_affine(m::Mat4) = _mat4_determinant_affine(m)
+
+"""
+    mat4_look_at_rotation(eye, target, up) -> Mat4
+
+Rotation whose columns are the basis of a camera at `eye` looking towards
+`target` with `up` (three.js `Matrix4.lookAt` applied to an identity matrix:
+no translation). [`mat4_look_at`](@ref) returns its inverse with the
+translation, the view matrix.
+"""
+function mat4_look_at_rotation(eye::Vec3, target::Vec3, up::Vec3)
+    view = mat4_look_at(eye, target, up).e
+    o, l = zero(view[1]), one(view[1])
+    return Mat4((view[1], view[5], view[9], o, view[2], view[6], view[10], o,
+                 view[3], view[7], view[11], o, o, o, o, l))
+end
+
+@noinline _throw_coordinate_system(name, value) =
+    throw(ArgumentError("$name coordinate_system must be :webgl or :webgpu, got $(repr(value))"))
+
+"""
+    mat4_make_perspective(left, right, top, bottom, near, far;
+                          coordinate_system=:webgl, reversed_depth=false) -> Mat4
+
+Off-axis perspective projection of the frustum through the near-plane
+rectangle `left`..`right`, `bottom`..`top` (three.js
+`Matrix4.makePerspective`, with its argument order). `coordinate_system` is
+`:webgl` (clip depth `[-1, 1]`) or `:webgpu` (`[0, 1]`); `reversed_depth=true`
+maps `near` to 1 and `far` to 0. As in three.js the bounds are not validated:
+degenerate bounds give infinite or NaN entries. [`mat4_perspective`](@ref)
+builds the symmetric projection from a field of view.
+"""
+function mat4_make_perspective(left::Real, right::Real, top::Real, bottom::Real,
+                               near::Real, far::Real; coordinate_system::Symbol=:webgl,
+                               reversed_depth::Bool=false)
+    coordinate_system === :webgl || coordinate_system === :webgpu ||
+        _throw_coordinate_system("mat4_make_perspective", coordinate_system)
+    x = 2 * near / (right - left)
+    y = 2 * near / (top - bottom)
+    a = (right + left) / (right - left)
+    b = (top + bottom) / (top - bottom)
+    if reversed_depth
+        c = near / (far - near)
+        d = (far * near) / (far - near)
+    elseif coordinate_system === :webgl
+        c = -(far + near) / (far - near)
+        d = (-2 * far * near) / (far - near)
+    else
+        c = -far / (far - near)
+        d = (-far * near) / (far - near)
+    end
+    x, y, a, b, c, d = promote(x, y, a, b, c, d)
+    o = zero(x)
+    return Mat4((x, o, o, o, o, y, o, o, a, b, c, -one(x), o, o, d, o))
+end
+
+# ========================== Quaternion ==========================
+
+"""
+    quat_length_squared(q)
+    quat_length(q)
+
+Squared length and length of `q` as a 4-vector (three.js
+`Quaternion.lengthSq`, `Quaternion.length`).
+"""
+quat_length_squared(q::Quaternion) = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+@doc (@doc quat_length_squared) quat_length(q::Quaternion) = _norm4(q.x, q.y, q.z, q.w)
+
+"""
+    quat_equals(a, b)
+
+Whether the components compare equal with `==` (three.js `Quaternion.equals`).
+"""
+quat_equals(a::Quaternion, b::Quaternion) =
+    a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
+
+"""
+    quat_from_array(values, offset=0) -> Quaternion
+    quat_to_array(q) -> Vector
+    quat_to_array!(dest, q, offset=0) -> dest
+    quat_from_buffer_attribute(attribute, index) -> Quaternion
+
+Array and `BufferAttribute` conversions in `x, y, z, w` order with the
+conventions of [`vec4_from_array`](@ref) (three.js `Quaternion.fromArray`,
+`toArray`, `toJSON` and `fromBufferAttribute`).
+"""
+function quat_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    v = vec4_from_array(values, offset)
+    return Quaternion(v.x, v.y, v.z, v.w)
+end
+@doc (@doc quat_from_array) quat_to_array(q::Quaternion) = [q.x, q.y, q.z, q.w]
+@doc (@doc quat_from_array)
+quat_to_array!(dest::AbstractVector, q::Quaternion, offset::Integer=0) =
+    vec4_to_array!(dest, Vec4(q.x, q.y, q.z, q.w), offset)
+@doc (@doc quat_from_array)
+function quat_from_buffer_attribute(attribute::BufferAttribute, index::Integer)
+    v = vec4_from_buffer_attribute(attribute, index)
+    return Quaternion(v.x, v.y, v.z, v.w)
+end
+
+"""
+    quat_multiply_flat!(dst, dst_offset, src0, src_offset0, src1, src_offset1) -> dst
+
+Product of the quaternions stored at `src0` and `src1` (four consecutive
+`x, y, z, w` elements after the given offsets) written into `dst` (three.js
+`Quaternion.multiplyQuaternionsFlat`). Offsets count skipped elements, as in
+three.js.
+"""
+function quat_multiply_flat!(dst::AbstractVector, dst_offset::Integer,
+                             src0::AbstractVector, src_offset0::Integer,
+                             src1::AbstractVector, src_offset1::Integer)
+    a = vec4_from_array(src0, src_offset0)
+    b = vec4_from_array(src1, src_offset1)
+    x0, y0, z0, w0 = a.x, a.y, a.z, a.w
+    x1, y1, z1, w1 = b.x, b.y, b.z, b.w
+    # three.js's term order (Quaternion.js multiplyQuaternionsFlat).
+    return vec4_to_array!(dst, Vec4(x0 * w1 + w0 * x1 + y0 * z1 - z0 * y1,
+                                    y0 * w1 + w0 * y1 + z0 * x1 - x0 * z1,
+                                    z0 * w1 + w0 * z1 + x0 * y1 - y0 * x1,
+                                    w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1), dst_offset)
+end
+
+"""
+    quat_slerp_flat!(dst, dst_offset, src0, src_offset0, src1, src_offset1, t) -> dst
+
+Spherical interpolation from the quaternion at `src0` to the one at `src1`,
+written into `dst` (three.js `Quaternion.slerpFlat`): identical inputs are
+copied, the shorter arc is taken, and a dot product of at least 0.9995 uses a
+normalized linear interpolation. Offsets count skipped elements.
+"""
+function quat_slerp_flat!(dst::AbstractVector, dst_offset::Integer,
+                          src0::AbstractVector, src_offset0::Integer,
+                          src1::AbstractVector, src_offset1::Integer, t::Real)
+    a = vec4_from_array(src0, src_offset0)
+    b = vec4_from_array(src1, src_offset1)
+    x0, y0, z0, w0 = a.x, a.y, a.z, a.w
+    x1, y1, z1, w1 = b.x, b.y, b.z, b.w
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1
+        d = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        if d < 0
+            x1, y1, z1, w1, d = -x1, -y1, -z1, -w1, -d
+        end
+        s = 1 - t
+        if d < 0.9995
+            theta = acos(d)
+            sine = sin(theta)
+            s = sin(s * theta) / sine
+            t = sin(t * theta) / sine
+            x0, y0, z0, w0 = x0 * s + x1 * t, y0 * s + y1 * t, z0 * s + z1 * t, w0 * s + w1 * t
+        else
+            x0, y0, z0, w0 = x0 * s + x1 * t, y0 * s + y1 * t, z0 * s + z1 * t, w0 * s + w1 * t
+            f = 1 / sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+            x0, y0, z0, w0 = x0 * f, y0 * f, z0 * f, w0 * f
+        end
+    end
+    return vec4_to_array!(dst, Vec4(x0, y0, z0, w0), dst_offset)
+end
+
+# ========================== Euler ==========================
+
+"""
+    euler_reorder(e::Euler, order::Symbol) -> Euler
+
+The same rotation as `e` expressed in intrinsic `order` (three.js
+`Euler.reorder`, through a quaternion; see [`euler_from_quaternion`](@ref) for
+the gimbal-lock band).
+"""
+euler_reorder(e::Euler, order::Symbol) =
+    euler_from_quaternion(quat_from_euler(e.x, e.y, e.z; order=e.order), order)
+
+"""
+    euler_equals(a, b)
+
+Whether the angles compare equal with `==` and the orders match (three.js
+`Euler.equals`).
+"""
+euler_equals(a::Euler, b::Euler) =
+    a.x == b.x && a.y == b.y && a.z == b.z && a.order === b.order
+
+const _EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
+
+"""
+    euler_from_array(values) -> Euler
+    euler_to_array(e) -> (x, y, z, order)
+
+`Euler` from `(x, y, z)` or `(x, y, z, order)`, given as a tuple or vector
+whose optional fourth element is an order `Symbol` (default `:XYZ`), and back
+(three.js `Euler.fromArray`, `Euler.toArray`). An unknown order raises
+`ArgumentError`.
+"""
+function euler_from_array(values::Union{Tuple,AbstractVector})
+    n = length(values)
+    3 <= n <= 4 || throw(ArgumentError("euler_from_array needs 3 or 4 elements, got $n"))
+    first = firstindex(values)
+    order = n == 4 ? values[first + 3] : :XYZ
+    order isa Symbol && order in _EULER_ORDERS ||
+        throw(ArgumentError("euler_from_array order must be one of $(_EULER_ORDERS), got $(repr(order))"))
+    return Euler(values[first], values[first + 1], values[first + 2], order)
+end
+@doc (@doc euler_from_array) euler_to_array(e::Euler) = (e.x, e.y, e.z, e.order)
+
+# ========================== Line3 ==========================
+
+# Vector3.dot as three.js evaluates it, for formulas that branch on its value.
+@inline _js_dot3(a::Vec3, b::Vec3) = a.x * b.x + a.y * b.y + a.z * b.z
+
+"""
+    line3_length_squared(line)
+
+Squared length of the segment (three.js `Line3.distanceSq`;
+[`line3_length`](@ref) is `Line3.distance`).
+"""
+line3_length_squared(l::Line3) = vec3_distance_squared(l.start, l.finish)
+
+"""
+    line3_equals(a, b)
+
+Whether both endpoints compare equal with `==` (three.js `Line3.equals`).
+"""
+line3_equals(a::Line3, b::Line3) =
+    vec3_equals(a.start, b.start) && vec3_equals(a.finish, b.finish)
+
+"""
+    line3_apply_matrix4(line, m)
+
+Both endpoints transformed by `m` with [`mat4_transform_point`](@ref)
+(three.js `Line3.applyMatrix4`).
+"""
+line3_apply_matrix4(l::Line3, m::Mat4) =
+    Line3(mat4_transform_point(m, l.start), mat4_transform_point(m, l.finish))
+
+"""
+    line3_distance_sq_to_line3(a, b) -> (distance_sq, point_on_a, point_on_b)
+
+Squared distance between the segments `a` and `b` and their closest points
+(three.js `Line3.distanceSqToLine3`, after Ericson's Real-Time Collision
+Detection 5.1.9, with its `1e-16` degenerate-segment threshold and the start
+of `a` as the choice for parallel segments).
+"""
+function line3_distance_sq_to_line3(l1::Line3, l2::Line3)
+    epsilon = 1e-8 * 1e-8
+    p1, p2, q1, q2 = l1.start, l2.start, l1.finish, l2.finish
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = _js_dot3(d1, d1)
+    e = _js_dot3(d2, d2)
+    f = _js_dot3(d2, r)
+    if a <= epsilon && e <= epsilon
+        offset = p1 - p2
+        return _js_dot3(offset, offset), p1 + _zero_vec3(p2), p2 + _zero_vec3(p1)
+    end
+    if a <= epsilon
+        t = _js_clamp(f / e, 0, 1)
+        s = zero(t)
+    else
+        c = _js_dot3(d1, r)
+        if e <= epsilon
+            s = _js_clamp(-c / a, 0, 1)
+            t = zero(s)
+        else
+            b = _js_dot3(d1, d2)
+            denom = a * e - b * b
+            s = denom != 0 ? _js_clamp((b * f - c * e) / denom, 0, 1) : zero(f / e)
+            t = (b * s + f) / e
+            if t < 0
+                t = zero(t)
+                s = _js_clamp(-c / a, 0, 1)
+            elseif t > 1
+                t = one(t)
+                s = _js_clamp((b - c) / a, 0, 1)
+            end
+        end
+    end
+    c1 = p1 + d1 * s
+    c2 = p2 + d2 * t
+    return vec3_distance_squared(c1, c2), c1, c2
+end
+
+# ========================== Plane ==========================
+
+"""
+    plane_negate(plane)
+
+The same plane facing the other way: normal and constant negated (three.js
+`Plane.negate`).
+"""
+plane_negate(p::Plane) = Plane(-p.normal, p.constant * -1)
+
+"""
+    plane_distance_to_sphere(plane, sphere)
+
+Signed distance from `plane` to the surface of `sphere` (three.js
+`Plane.distanceToSphere`).
+"""
+plane_distance_to_sphere(p::Plane, s::BoundingSphere) =
+    plane_distance_to_point(p, s.center) - s.radius
+
+"""
+    plane_translate(plane, offset)
+
+`plane` moved by `offset` (three.js `Plane.translate`: the constant decreases
+by `dot(offset, normal)`).
+"""
+plane_translate(p::Plane, offset::Vec3) = Plane(p.normal, p.constant - _js_dot3(offset, p.normal))
+
+"""
+    plane_equals(a, b)
+
+Whether normals and constants compare equal with `==` (three.js
+`Plane.equals`).
+"""
+plane_equals(a::Plane, b::Plane) = vec3_equals(a.normal, b.normal) && a.constant == b.constant
+
+# ========================== Sphere ==========================
+
+"""
+    sphere_from_points(points[, center]) -> BoundingSphere
+
+Sphere around `center` (by default the center of the points' bounding box)
+whose radius reaches the farthest point (three.js `Sphere.setFromPoints`); no
+points give radius 0.
+"""
+function sphere_from_points(points, center::Vec3)
+    max_radius_sq = zero(center.x * center.x)
+    for point in points
+        max_radius_sq = max(max_radius_sq, vec3_distance_squared(center, point))
+    end
+    return BoundingSphere(center, sqrt(max_radius_sq))
+end
+sphere_from_points(points) = sphere_from_points(points, box3_center(box3_from_points(points)))
+
+"""
+    sphere_make_empty() -> BoundingSphere{Float64}
+
+The empty sphere: center at the origin and radius `-1` (three.js
+`Sphere.makeEmpty`); [`sphere_is_empty`](@ref) is `true` for it.
+"""
+sphere_make_empty() = BoundingSphere(Vec3(0.0, 0.0, 0.0), -1.0)
+
+"""
+    sphere_translate(sphere, offset)
+
+`sphere` with its center moved by `offset` (three.js `Sphere.translate`).
+"""
+sphere_translate(s::BoundingSphere, offset::Vec3) = BoundingSphere(s.center + offset, s.radius)
+
+"""
+    sphere_equals(a, b)
+
+Whether centers and radii compare equal with `==` (three.js `Sphere.equals`).
+"""
+sphere_equals(a::BoundingSphere, b::BoundingSphere) =
+    vec3_equals(a.center, b.center) && a.radius == b.radius
+
+# ========================== JSON forms ==========================
+
+"""
+    box3_to_json(box) -> Dict{String,Any}
+    box3_from_json(json::AbstractDict) -> Box3
+    sphere_to_json(sphere) -> Dict{String,Any}
+    sphere_from_json(json::AbstractDict) -> BoundingSphere
+    plane_to_json(plane) -> Dict{String,Any}
+    plane_from_json(json::AbstractDict) -> Plane
+
+The JSON objects of three.js `Box3.toJSON` (`"min"`, `"max"` arrays),
+`Sphere.toJSON` (`"radius"`, `"center"`) and `Plane.toJSON` (`"normal"`,
+`"constant"`), and the values `fromJSON` reads back from them. A missing key
+raises `KeyError`.
+"""
+box3_to_json(b::Box3) = Dict{String,Any}("min" => vec3_to_array(b.min), "max" => vec3_to_array(b.max))
+@doc (@doc box3_to_json)
+box3_from_json(json::AbstractDict) = Box3(vec3_from_array(json["min"]), vec3_from_array(json["max"]))
+@doc (@doc box3_to_json)
+sphere_to_json(s::BoundingSphere) =
+    Dict{String,Any}("radius" => s.radius, "center" => vec3_to_array(s.center))
+@doc (@doc box3_to_json)
+sphere_from_json(json::AbstractDict) =
+    BoundingSphere(vec3_from_array(json["center"]), json["radius"])
+@doc (@doc box3_to_json)
+plane_to_json(p::Plane) = Dict{String,Any}("normal" => vec3_to_array(p.normal), "constant" => p.constant)
+@doc (@doc box3_to_json)
+plane_from_json(json::AbstractDict) = Plane(vec3_from_array(json["normal"]), json["constant"])
+
+# ========================== Spherical ==========================
+
+"""
+    spherical_make_safe(s::Spherical)
+
+`s` with `phi` clamped to `[1e-6, π - 1e-6]`, away from the poles (three.js
+`Spherical.makeSafe`).
+"""
+function spherical_make_safe(s::Spherical)
+    eps = 0.000001
+    return Spherical(s.radius, _js_clamp(s.phi, eps, π - eps), s.theta)
+end
+
+# ========================== Triangle ==========================
+
+"""
+    triangle_from_points_and_indices(points, i0, i1, i2) -> Triangle
+
+Triangle of `points[i0]`, `points[i1]` and `points[i2]` (three.js
+`Triangle.setFromPointsAndIndices`, with Julia indices).
+"""
+triangle_from_points_and_indices(points::AbstractVector{<:Vec3}, i0::Integer, i1::Integer,
+                                 i2::Integer) = Triangle(points[i0], points[i1], points[i2])
+
+"""
+    triangle_from_attribute_and_indices(attribute, i0, i1, i2) -> Triangle
+
+Triangle of items `i0`, `i1`, `i2` (1-based) of a `BufferAttribute` with at
+least three components (three.js `Triangle.setFromAttributeAndIndices`).
+"""
+triangle_from_attribute_and_indices(attribute::BufferAttribute, i0::Integer, i1::Integer,
+                                    i2::Integer) =
+    Triangle(vec3_from_buffer_attribute(attribute, i0), vec3_from_buffer_attribute(attribute, i1),
+             vec3_from_buffer_attribute(attribute, i2))
+
+@inline _attribute_vector(::Type{Vec2}, attribute, index) = vec2_from_buffer_attribute(attribute, index)
+@inline _attribute_vector(::Type{Vec3}, attribute, index) = vec3_from_buffer_attribute(attribute, index)
+@inline _attribute_vector(::Type{Vec4}, attribute, index) = vec4_from_buffer_attribute(attribute, index)
+
+"""
+    triangle_interpolated_attribute(attribute, i1, i2, i3, barycoord::Vec3, V=Vec3)
+
+Items `i1`, `i2`, `i3` (1-based) of a `BufferAttribute`, read as vectors of
+type `V` (`Vec2`, `Vec3` or `Vec4`; the item size must be at least their
+length) and weighted by the components of `barycoord` (three.js
+`Triangle.getInterpolatedAttribute`, whose `target` type selects `V`).
+"""
+function triangle_interpolated_attribute(attribute::BufferAttribute, i1::Integer, i2::Integer,
+                                         i3::Integer, barycoord::Vec3,
+                                         ::Type{V}=Vec3) where {V<:Union{Vec2,Vec3,Vec4}}
+    v1 = _attribute_vector(V, attribute, i1)
+    v2 = _attribute_vector(V, attribute, i2)
+    v3 = _attribute_vector(V, attribute, i3)
+    # target.setScalar(0) followed by three addScaledVector calls, in order.
+    z = zero(v1.x * barycoord.x)
+    origin = V === Vec2 ? Vec2(z, z) : V === Vec3 ? Vec3(z, z, z) : Vec4(z, z, z, z)
+    return ((origin + v1 * barycoord.x) + v2 * barycoord.y) + v3 * barycoord.z
+end
+
+"""
+    triangle_equals(a, b)
+
+Whether all three vertices compare equal with `==` (three.js
+`Triangle.equals`).
+"""
+triangle_equals(a::Triangle, b::Triangle) =
+    vec3_equals(a.a, b.a) && vec3_equals(a.b, b.b) && vec3_equals(a.c, b.c)
+
+# ========================== Color ==========================
+
+"""
+    color_add_scalar(c, s)
+
+`c` with `s` added to every channel (three.js `Color.addScalar`). Adding,
+multiplying and scaling colors are `a + b`, `a * b` and `c * s`.
+"""
+color_add_scalar(c::Color3, s::Real) = Color3(c.r + s, c.g + s, c.b + s)
+
+"""
+    color_sub(a, b)
+
+`a - b` per channel, clamped below at zero (three.js `Color.sub`, which uses
+`Math.max(0, a - b)`).
+"""
+color_sub(a::Color3, b::Color3) =
+    Color3(max(zero(a.r), a.r - b.r), max(zero(a.g), a.g - b.g), max(zero(a.b), a.b - b.b))
+
+"""
+    color_apply_matrix3(c, m::Mat3)
+
+`m * (r, g, b)` (three.js `Color.applyMatrix3`).
+"""
+function color_apply_matrix3(c::Color3, m::Mat3)
+    v = mat3_transform_vec3(m, Vec3(c.r, c.g, c.b))
+    return Color3(v.x, v.y, v.z)
+end
+
+"""
+    color_from_array(values, offset=0) -> Color3
+    color_to_array(c) -> Vector
+    color_to_array!(dest, c, offset=0) -> dest
+    color_from_buffer_attribute(attribute, index) -> Color3
+
+Array and `BufferAttribute` conversions of the working-space `r, g, b`
+channels with the conventions of [`vec3_from_array`](@ref) (three.js
+`Color.fromArray`, `toArray`, `fromBufferAttribute`). three.js `Color.toJSON`
+is [`color_hex`](@ref).
+"""
+function color_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    v = vec3_from_array(values, offset)
+    return Color3(v.x, v.y, v.z)
+end
+@doc (@doc color_from_array) color_to_array(c::Color3) = [c.r, c.g, c.b]
+@doc (@doc color_from_array)
+color_to_array!(dest::AbstractVector, c::Color3, offset::Integer=0) =
+    vec3_to_array!(dest, Vec3(c.r, c.g, c.b), offset)
+@doc (@doc color_from_array)
+function color_from_buffer_attribute(attribute::BufferAttribute, index::Integer)
+    v = vec3_from_buffer_attribute(attribute, index)
+    return Color3(v.x, v.y, v.z)
+end
+
+# ========================== Layers ==========================
+
+"""
+    layers_is_enabled(layers::Layers, channel::Integer) -> Bool
+
+Whether `channel` (0 to 31) is enabled in `layers` (three.js
+`Layers.isEnabled`; as with JavaScript's shift, the channel is taken modulo
+32).
+"""
+function layers_is_enabled(layers, channel::Integer)
+    # `Layers` is defined after this file (objects.jl), so the argument type is
+    # checked here instead of in the signature.
+    layers isa Layers || throw(MethodError(layers_is_enabled, (layers, channel)))
+    return (layers.mask & (UInt32(1) << (channel & 31))) != 0
+end
+
+# ========================== MathUtils ==========================
+
+"""
+    DEG2RAD
+    RAD2DEG
+
+`π / 180` and `180 / π` as `Float64` (three.js `MathUtils.DEG2RAD` and
+`MathUtils.RAD2DEG`); [`deg_to_rad`](@ref) and [`rad_to_deg`](@ref) convert in
+the argument's own type.
+"""
+const DEG2RAD = π / 180
+@doc (@doc DEG2RAD) const RAD2DEG = 180 / π
+
+# three.js MathUtils.lerp, (1 - t) * x + t * y, as a method of the exported
+# `lerp` (documented in docs.jl).
+lerp(x::Real, y::Real, t::Real) = (1 - t) * x + t * y
+
+# ========================== Ray ==========================
+
+"""
+    ray_look_at(ray, point)
+
+`ray` with its direction pointing from the origin to `point`, normalized
+(three.js `Ray.lookAt`).
+"""
+ray_look_at(ray::Ray, point::Vec3) = Ray(ray.origin, normalize(point - ray.origin))
+
+"""
+    ray_recast(ray, t)
+
+`ray` with its origin moved to `ray_at(ray, t)` (three.js `Ray.recast`).
+"""
+ray_recast(ray::Ray, t::Real) = Ray(ray_at(ray, t), ray.direction)
+
+"""
+    ray_equals(a, b)
+
+Whether origins and directions compare equal with `==` (three.js
+`Ray.equals`).
+"""
+ray_equals(a::Ray, b::Ray) =
+    vec3_equals(a.origin, b.origin) && vec3_equals(a.direction, b.direction)
+
+"""
+    ray_intersect_triangle(ray, a, b, c, backface_culling=false) -> Vec3 or nothing
+
+Point where `ray` crosses the triangle `a`, `b`, `c`, or `nothing` (three.js
+r186 `Ray.intersectTriangle`, the watertight test of Woop, Benthin and Wald,
+reproduced branch for branch). With `backface_culling`, only a triangle whose
+counter-clockwise front faces the ray is hit. Unlike
+[`ray_triangle_intersect`](@ref), the raycaster's validated primitive that
+returns a distance with a tolerance, this returns the point and has no
+tolerance.
+"""
+function ray_intersect_triangle(ray::Ray, a::Vec3, b::Vec3, c::Vec3,
+                                backface_culling::Bool=false)
+    origin, direction = ray.origin, ray.direction
+    dx, dy, dz = direction.x, direction.y, direction.z
+    aox, aoy, aoz = a.x - origin.x, a.y - origin.y, a.z - origin.z
+    box, boy, boz = b.x - origin.x, b.y - origin.y, b.z - origin.z
+    cox, coy, coz = c.x - origin.x, c.y - origin.y, c.z - origin.z
+    adx, ady, adz = abs(dx), abs(dy), abs(dz)
+    # Permute so the dominant direction axis becomes k_z, keeping handedness.
+    if adx >= ady && adx >= adz
+        dkz, akz, bkz, ckz = dx, aox, box, cox
+        dkx, dky, akx, aky, bkx, bky, ckx, cky = dx >= 0 ?
+            (dy, dz, aoy, aoz, boy, boz, coy, coz) :
+            (dz, dy, aoz, aoy, boz, boy, coz, coy)
+    elseif ady >= adz
+        dkz, akz, bkz, ckz = dy, aoy, boy, coy
+        dkx, dky, akx, aky, bkx, bky, ckx, cky = dy >= 0 ?
+            (dz, dx, aoz, aox, boz, box, coz, cox) :
+            (dx, dz, aox, aoz, box, boz, cox, coz)
+    else
+        dkz, akz, bkz, ckz = dz, aoz, boz, coz
+        dkx, dky, akx, aky, bkx, bky, ckx, cky = dz >= 0 ?
+            (dx, dy, aox, aoy, box, boy, cox, coy) :
+            (dy, dx, aoy, aox, boy, box, coy, cox)
+    end
+    dkz == 0 && return nothing
+    sx, sy, sz = dkx / dkz, dky / dkz, 1 / dkz
+    ax, ay = akx - sx * akz, aky - sy * akz
+    bx, by = bkx - sx * bkz, bky - sy * bkz
+    cx, cy = ckx - sx * ckz, cky - sy * ckz
+    u = cx * by - cy * bx
+    v = ax * cy - ay * cx
+    w = bx * ay - by * ax
+    if backface_culling
+        (u < 0 || v < 0 || w < 0) && return nothing
+    else
+        ((u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0)) && return nothing
+    end
+    det = u + v + w
+    det == 0 && return nothing
+    t_scaled = sz * (u * akz + v * bkz + w * ckz)
+    (det > 0 ? t_scaled < 0 : t_scaled > 0) && return nothing
+    return ray_at(ray, t_scaled / det)
 end

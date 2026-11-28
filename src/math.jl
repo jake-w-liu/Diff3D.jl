@@ -574,7 +574,21 @@ function _mat4_orthographic_axis(lo, hi, label::String)
     return coefficient, offset
 end
 
-function mat4_orthographic(left, right, bottom, top, near, far)
+"""
+    mat4_orthographic(left, right, bottom, top, near, far;
+                      coordinate_system=:webgl, reversed_depth=false)
+
+Orthographic projection of the box `left`..`right`, `bottom`..`top`,
+`near`..`far` (three.js `Matrix4.makeOrthographic`, which takes `top` before
+`bottom`). `coordinate_system` is the clip-space depth range: `:webgl` for
+`[-1, 1]` or `:webgpu` for `[0, 1]`; `reversed_depth=true` maps `near` to 1
+and `far` to 0, as three.js does for a reversed depth buffer. Bounds must be
+finite and distinct.
+"""
+function mat4_orthographic(left, right, bottom, top, near, far;
+                           coordinate_system::Symbol=:webgl, reversed_depth::Bool=false)
+    coordinate_system === :webgl || coordinate_system === :webgpu ||
+        throw(ArgumentError("mat4_orthographic coordinate_system must be :webgl or :webgpu, got $(repr(coordinate_system))"))
     isfinite(left) && isfinite(right) ||
         throw(ArgumentError("mat4_orthographic left and right must be finite"))
     isfinite(bottom) && isfinite(top) ||
@@ -590,12 +604,24 @@ function mat4_orthographic(left, right, bottom, top, near, far)
         bottom, top, "mat4_orthographic bottom/top")
     sz, tz = _mat4_orthographic_axis(
         near, far, "mat4_orthographic near/far")
+    # three.js Matrix4.makeOrthographic depth terms (src/math/Matrix4.js):
+    # WebGL keeps the scaled form above; WebGPU and reversed depth use
+    # three.js's expressions.
+    cz, dz = if reversed_depth
+        1 / (far - near), far / (far - near)
+    elseif coordinate_system === :webgpu
+        -1 / (far - near), -near / (far - near)
+    else
+        -sz, tz
+    end
+    (isfinite(cz) && isfinite(dz)) ||
+        throw(ArgumentError("mat4_orthographic near/far bounds produce unrepresentable coefficients"))
     T = promote_type(typeof(sx), typeof(tx), typeof(sy), typeof(ty),
-                     typeof(sz), typeof(tz), Float64)
+                     typeof(cz), typeof(dz), Float64)
     Mat4{T}((convert(T, sx), zero(T), zero(T), zero(T),
              zero(T), convert(T, sy), zero(T), zero(T),
-             zero(T), zero(T), convert(T, -sz), zero(T),
-             convert(T, tx), convert(T, ty), convert(T, tz), one(T)))
+             zero(T), zero(T), convert(T, cz), zero(T),
+             convert(T, tx), convert(T, ty), convert(T, dz), one(T)))
 end
 
 @inline function _mat4_inverse_unscale(value, column_scale, row_scale)
@@ -3487,9 +3513,14 @@ box3_translate(box::Box3, offset::Vec3) = Box3(box.min + offset, box.max + offse
 """
     box3_equals(a, b) -> Bool
 
-Whether the corners of `a` and `b` are equal (three.js `Box3.equals`).
+Whether the corners of `a` and `b` compare equal with `==` per component
+(three.js `Box3.equals`, which uses `===`: `0.0` equals `-0.0` and NaN equals
+nothing).
 """
-box3_equals(a::Box3, b::Box3) = a.min == b.min && a.max == b.max
+box3_equals(a::Box3, b::Box3) =
+    # Component `==`, not the struct default (`===` on the bit patterns).
+    a.min.x == b.min.x && a.min.y == b.min.y && a.min.z == b.min.z &&
+    a.max.x == b.max.x && a.max.y == b.max.y && a.max.z == b.max.z
 
 """
     box3_contains_box(a, b) -> Bool
