@@ -214,21 +214,24 @@ function _with_vertex_color(m::LineBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                       opacity=m.opacity, depth_test=m.depth_test,
-                      depth_write=m.depth_write)
+                      depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::LineDashedMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                        scale=m.scale, dash_size=m.dash_size,
                        gap_size=m.gap_size, opacity=m.opacity,
-                       depth_test=m.depth_test, depth_write=m.depth_write)
+                       depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::PointsMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
     PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
                    transparent=m.transparent, map=m.map, alpha_map=m.alpha_map,
                    alpha_test=m.alpha_test, size_attenuation=m.size_attenuation,
-                   depth_test=m.depth_test, depth_write=m.depth_write)
+                   depth_test=m.depth_test, depth_write=m.depth_write,
+                      blending=m.blending)
 end
 function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -241,7 +244,10 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       vertex_colors=m.vertex_colors,
                       alpha_test=m.alpha_test, depth_test=m.depth_test,
                       depth_write=m.depth_write,
-                      clipping_planes=m.clipping_planes)
+                      clipping_planes=m.clipping_planes,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -258,7 +264,15 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                         vertex_colors=m.vertex_colors, light_map=m.light_map,
                         alpha_test=m.alpha_test, depth_test=m.depth_test,
                         depth_write=m.depth_write,
-                        clipping_planes=m.clipping_planes)
+                        clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -277,7 +291,15 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       emissive_intensity=m.emissive_intensity,
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
-                      depth_test=m.depth_test, depth_write=m.depth_write)
+                      depth_test=m.depth_test, depth_write=m.depth_write,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -294,7 +316,13 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
+                      blending=m.blending)
 end
 
 function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
@@ -313,7 +341,15 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       emissive_intensity=m.emissive_intensity,
                       ao_map_intensity=m.ao_map_intensity,
                       light_map_intensity=m.light_map_intensity,
-                      depth_test=m.depth_test, depth_write=m.depth_write)
+                      depth_test=m.depth_test, depth_write=m.depth_write,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
+                      reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
+                      envmap_mode=m.envmap_mode)
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
@@ -393,7 +429,13 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                          anisotropy_rotation=m.anisotropy_rotation,
                          anisotropy_map=m.anisotropy_map,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes,
+                      bump_map=m.bump_map, bump_scale=m.bump_scale,
+                      displacement_map=m.displacement_map,
+                      displacement_scale=m.displacement_scale,
+                      displacement_bias=m.displacement_bias,
+                      alpha_hash=m.alpha_hash,
+                      blending=m.blending)
 end
 
 # Per-face average of the three vertices' RGB colors from the geometry's :color
@@ -979,6 +1021,180 @@ function _mapped_environment_contribution(
         _material_scalar(eff_mat, :env_map_intensity)
 end
 
+# bumpmap_pars_fragment.glsl.js (Mikkelsen, "Bump Mapping Unparametrized
+# Surfaces on the GPU"). The GPU forms dFdx/dFdy of the bump UV and of the
+# surface position from neighbouring fragments; the CPU rasterizer evaluates
+# the same one-pixel steps from the triangle's screen-space Jacobian: `du_dx`,
+# `dv_dx`, `du_dy`, `dv_dy` are the bump-map UV changes and `dp_dx`, `dp_dy`
+# the world-position changes for one pixel right and one pixel up (window y,
+# as in GL).
+# dHdxy_fwd: forward differences of the scaled height (red channel) one pixel
+# step away in UV. perturbNormalArb: the perturbed normal, with
+# `face_direction` = +1 for front faces and -1 for back faces (gl_FrontFacing).
+# The height is data, read raw like a normal map's texels (three.js bump maps
+# default to NoColorSpace; Diff3D textures default to :srgb).
+@inline function _bump_height(bump_map, u, v)
+    return sample_texture(bump_map, u, v).r
+end
+
+function _perturb_normal_bump(normal::Vec3, bump_map, bump_scale, u, v,
+                              du_dx, dv_dx, du_dy, dv_dy,
+                              dp_dx::Vec3, dp_dy::Vec3, face_direction)
+    h_ll = bump_scale * _bump_height(bump_map, u, v)
+    d_bx = bump_scale * _bump_height(bump_map, u + du_dx, v + dv_dx) - h_ll
+    d_by = bump_scale * _bump_height(bump_map, u + du_dy, v + dv_dy) - h_ll
+    sigma_x = _bump_unit(dp_dx)
+    sigma_y = _bump_unit(dp_dy)
+    r1 = cross(sigma_y, normal)
+    r2 = cross(normal, sigma_x)
+    f_det = dot(sigma_x, r1) * face_direction
+    grad = (r1 * d_bx + r2 * d_by) * sign(f_det)
+    return _bump_unit(normal * abs(f_det) - grad)
+end
+
+# GLSL normalize of a zero vector is undefined; a degenerate pixel footprint or
+# perturbed normal keeps the input direction (zero) instead of NaN.
+@inline function _bump_unit(v::Vec3)
+    n2 = dot(v, v)
+    return n2 > 0 ? v / sqrt(n2) : v
+end
+
+# alphahash_pars_fragment.glsl.js (Wyman and McGuire, "Hashed Alpha Testing"):
+# the same hash and scale discretisation, evaluated on primal Float64 values
+# (the discard decision carries no derivative). `dp_dx`, `dp_dy` are the
+# object-space position changes for one pixel step, as dFdx/dFdy. A zero
+# footprint (a degenerate triangle never reaches here) keeps the lowest
+# threshold instead of the shader's undefined log2(inf).
+const _ALPHA_HASH_SCALE = 0.05 # ALPHA_HASH_SCALE in alphahash_pars_fragment.glsl.js
+
+@inline _glsl_fract(x::Float64) = x - floor(x)
+@inline _alpha_hash_2d(x::Float64, y::Float64) =
+    _glsl_fract(1.0e4 * sin(17.0 * x + 0.1 * y) * (0.1 + abs(sin(13.0 * y + x))))
+@inline _alpha_hash_3d(x::Float64, y::Float64, z::Float64) =
+    _alpha_hash_2d(_alpha_hash_2d(x, y), z)
+
+function _alpha_hash_threshold(p::Vec3, dp_dx::Vec3, dp_dy::Vec3)
+    px = Float64(_primal_value(p.x)); py = Float64(_primal_value(p.y))
+    pz = Float64(_primal_value(p.z))
+    lx = sqrt(Float64(_primal_value(dot(dp_dx, dp_dx))))
+    ly = sqrt(Float64(_primal_value(dot(dp_dy, dp_dy))))
+    max_deriv = max(lx, ly)
+    max_deriv > 0.0 || return 1.0e-6
+    pix_scale = 1.0 / (_ALPHA_HASH_SCALE * max_deriv)
+    level = log2(pix_scale)
+    scale_lo = exp2(floor(level))
+    scale_hi = exp2(ceil(level))
+    alpha_lo = _alpha_hash_3d(floor(scale_lo * px), floor(scale_lo * py), floor(scale_lo * pz))
+    alpha_hi = _alpha_hash_3d(floor(scale_hi * px), floor(scale_hi * py), floor(scale_hi * pz))
+    t = _glsl_fract(level)
+    x = (1.0 - t) * alpha_lo + t * alpha_hi
+    a = min(t, 1.0 - t)
+    threshold = x < 1.0 - a ?
+        (x < a ? x * x / (2.0 * a * (1.0 - a)) : (x - 0.5 * a) / (1.0 - a)) :
+        1.0 - (1.0 - x) * (1.0 - x) / (2.0 * a * (1.0 - a))
+    return clamp(threshold, 1.0e-6, 1.0)
+end
+
+const _ClassicEnvMaterial = Union{MeshBasicMaterial,MeshLambertMaterial,MeshPhongMaterial}
+
+# The outgoing light after the environment map. PBR materials add their
+# image-based specular, attenuated by ambient occlusion like other indirect
+# light. MeshBasic/Lambert/Phong combine the cube texel with the outgoing light
+# by `combine`, weighted by specularStrength · reflectivity
+# (envmap_fragment.glsl.js:16-50; ambient occlusion does not reach it).
+@inline function _apply_environment_map(
+        color::Color3, ao_factor, env_map, normal, view_dir, material, eff_mat,
+        mapped_kind::Int, use_surface_color::Bool, surface_color,
+        standard_metalness, standard_roughness, physical_terms, specular_strength)
+    return color + _mapped_environment_contribution(
+        env_map, normal, view_dir, material, eff_mat,
+        mapped_kind, use_surface_color, surface_color,
+        standard_metalness, standard_roughness, physical_terms) * ao_factor
+end
+@inline function _apply_environment_map(
+        color::Color3, ao_factor, env_map, normal, view_dir,
+        material::_ClassicEnvMaterial, eff_mat, mapped_kind::Int,
+        use_surface_color::Bool, surface_color, standard_metalness,
+        standard_roughness, physical_terms, specular_strength)
+    env_map === nothing && return color
+    return _classic_env_combine(color, env_map, normal, view_dir, material,
+                                specular_strength)
+end
+
+# specularmap_fragment.glsl.js: specularStrength is the specular map's red
+# channel (1 without a map). Only MeshPhongMaterial carries a specular map here.
+@inline _env_specular_strength(material, specular_map, u, v, u2, v2) = 1.0
+@inline function _env_specular_strength(material::MeshPhongMaterial, specular_map,
+                                        u, v, u2, v2)
+    specular_map === nothing && return 1.0
+    su, sv = _map_uv(specular_map, u, v, u2, v2)
+    return sample_texture_linear(specular_map, su, sv).r
+end
+
+# GLSL refract(I, N, eta) (GLSL ES 1.00 section 8.4): the zero vector on total
+# internal reflection.
+@inline function _glsl_refract(incident::Vec3, normal::Vec3, eta)
+    d = dot(normal, incident)
+    k = 1 - eta * eta * (1 - d * d)
+    k < 0 && return incident * zero(k)
+    return incident * eta - normal * (eta * d + sqrt(k))
+end
+
+# envmap_fragment.glsl.js:16-50 with ENV_WORLDPOS: the incident ray runs from
+# the camera to the fragment (`-view_dir`), is reflected (CubeReflectionMapping)
+# or refracted by `refraction_ratio` (CubeRefractionMapping) about the shading
+# normal, and samples the cube along envMapRotation · ray. For a CubeTexture
+# three.js premultiplies envMapRotation by diag(-1, 1, 1)
+# (WebGLMaterials.js:9 and :248-252), so the lookup mirrors x.
+function _classic_env_combine(color::Color3, env::CubeTexture, normal::Vec3,
+                              view_dir::Vec3, material::_ClassicEnvMaterial,
+                              specular_strength)
+    return _classic_env_combine_ray(color, env,
+                                    _classic_env_ray(normal, view_dir, material),
+                                    material, specular_strength)
+end
+
+@inline function _classic_env_ray(normal::Vec3, view_dir::Vec3,
+                                  material::_ClassicEnvMaterial)
+    incident = -view_dir
+    return material.envmap_mode === :refraction ?
+        _glsl_refract(incident, normal, material.refraction_ratio) :
+        incident - normal * (2 * dot(normal, incident))
+end
+
+# envmap_vertex.glsl.js without ENV_WORLDPOS, which is MeshBasicMaterial's
+# case (envmap_pars_fragment.glsl.js:6-10 defines it only for bump/normal
+# maps, Phong and Lambert): the vertex shader reflects or refracts the ray from
+# the camera to the vertex about the normalized world normal, negated for
+# BackSide (FLIP_SIDED in defaultnormal_vertex.glsl.js, not for DoubleSide),
+# and the fragment samples the interpolated, unnormalized vReflect.
+@inline function _classic_env_vertex_ray(position::Vec3, normal::Vec3,
+                                         camera_position::Vec3,
+                                         material::MeshBasicMaterial)
+    n = normalize(normal)
+    material.side === :back && (n = -n)
+    return _classic_env_ray(n, _direction_between(position, camera_position),
+                            material)
+end
+
+function _classic_env_combine_ray(color::Color3, env::CubeTexture, ray::Vec3,
+                                  material::_ClassicEnvMaterial, specular_strength)
+    texel = sample_cube(env, Vec3(-ray.x, ray.y, ray.z))
+    k = specular_strength * material.reflectivity
+    combine = material.combine
+    if combine === :multiply
+        # mix(outgoingLight, outgoingLight * envColor, k)
+        return Color3(color.r * (1 - k) + color.r * texel.r * k,
+                      color.g * (1 - k) + color.g * texel.g * k,
+                      color.b * (1 - k) + color.b * texel.b * k)
+    elseif combine === :mix
+        return Color3(color.r * (1 - k) + texel.r * k,
+                      color.g * (1 - k) + texel.g * k,
+                      color.b * (1 - k) + texel.b * k)
+    end
+    return Color3(color.r + texel.r * k, color.g + texel.g * k, color.b + texel.b * k)
+end
+
 function _shade_depth_faces!(colors::Vector{Color3{Float64}},
                              geo::BufferGeometry, modelview::Mat4,
                              material::MeshDepthMaterial)
@@ -1436,10 +1652,12 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 standard_roughness, physical_terms, camera_view, clearcoat_n) :
             Color3(0.0, 0.0, 0.0)
         ao_factor = 1.0
+        specular_strength = 1.0
 
         if use_maps
             u, v = _face_centroid_uv(geo, i1, i2, i3)
             u2, v2 = uv2_attr === nothing ? (u, v) : _face_centroid_uv_attr(uv2_attr, i1, i2, i3)
+            specular_strength = _env_specular_strength(material, specular_map, u, v, u2, v2)
             # three.js keeps emission OUT of the diffuse map chain: remove the
             # base `emissive · intensity` added by `shade_face` before the
             # multiplicative maps below, and add the modulated form
@@ -1492,13 +1710,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
             end
         end
 
-        # Environment reflection is indirect, so AO attenuates it while direct
-        # lighting and emission remain untouched.
-        color = color + _mapped_environment_contribution(
-            env_map, face_n, view_dir, material, eff_mat,
+        # Environment reflection is indirect, so AO attenuates the PBR lobe
+        # while direct lighting and emission remain untouched.
+        color = _apply_environment_map(
+            color, ao_factor, env_map, face_n, view_dir, material, eff_mat,
             mapped_kind, use_surface_color, surface_color,
-            standard_metalness, standard_roughness, physical_terms) *
-            ao_factor
+            standard_metalness, standard_roughness, physical_terms,
+            specular_strength)
 
         colors[fi] = clamp_color(color)
     end
@@ -1646,7 +1864,8 @@ function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
            env_c.b * Fb * spec_scale)
 end
 
-# Dispatch helper: only MeshStandardMaterial / MeshPhysicalMaterial carry envmap.
+# The material's environment cube map (MeshStandard/Physical and, combined by
+# `_classic_env_combine`, MeshBasic/Lambert/Phong).
 @inline _envmap_field(m) = hasfield(typeof(m), :envmap) ? getfield(m, :envmap) : nothing
 
 # --------------------------------------------------------------------------
@@ -2725,6 +2944,25 @@ end
     return falloff * window * window
 end
 
+# Vertical IES angle in degrees between the directions `a` and `b`. acos of a
+# clamped cosine has an infinite derivative on the axis (cosine 1), which a
+# profile with a knot below 0 degrees turns into NaN gradients; atan of |a x b|
+# and a . b is well conditioned at every angle. On the axis itself the angle
+# is a cone point with no derivative: |a x b|^2 and its partials are exactly 0
+# there, and it is used in place of the square root (whose derivative at 0 is
+# infinite), giving the symmetric subgradient 0 that a central finite
+# difference measures.
+# Plain floating-point inputs carry no derivative, so they keep the 2.0
+# expression `acosd(clamp(a . b, -1, 1))` and IES-lit images stay bit-identical.
+@inline _ies_vertical_angle(a::Vec3{<:AbstractFloat}, b::Vec3{<:AbstractFloat}) =
+    acosd(clamp(dot(a, b), -1.0, 1.0))
+@inline function _ies_vertical_angle(a::Vec3, b::Vec3)
+    c = cross(a, b)
+    s2 = dot(c, c)
+    s = _primal_value(s2) > 0 ? sqrt(s2) : s2
+    return rad2deg(atan(s, dot(a, b)))
+end
+
 function light_contribution(light::PointLight, position::Vec3)
     _validate_light_parameters(light)
     dir, dist =
@@ -2737,7 +2975,7 @@ function light_contribution(light::PointLight, position::Vec3)
     # rotated by the light's `rotation` so an oriented luminaire works.
     if light.ies_profile !== nothing
         axis = _light_world_direction(light, Vec3(0.0, -1.0, 0.0))
-        θ = acosd(clamp(dot(-dir, axis), -1.0, 1.0))
+        θ = _ies_vertical_angle(-dir, axis)
         attenuation *= ies_intensity(light.ies_profile, θ)
     end
 
@@ -2766,9 +3004,9 @@ function light_contribution(light::SpotLight, position::Vec3)
     # IES photometric distribution: when a measured profile is attached, modulate
     # the intensity by the profile's normalized candela at the vertical angle θ
     # between the light's aim axis and the light→surface direction (0° = beam
-    # axis). `cos_angle` above is exactly that cosine, so θ = acos(cos_angle).
+    # axis), the angle whose cosine is `cos_angle` above.
     if light.ies_profile !== nothing
-        θ = acosd(clamp(cos_angle, -1.0, 1.0))
+        θ = _ies_vertical_angle(-dir, target_dir)
         attenuation *= ies_intensity(light.ies_profile, θ)
     end
 

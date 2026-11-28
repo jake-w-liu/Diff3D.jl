@@ -101,6 +101,7 @@ LineSegments
 MapControls
 Mat3
 Mat4
+MaterialBlending
 Mesh
 MeshBasicMaterial
 MeshDepthMaterial
@@ -551,6 +552,7 @@ mat4_transform_vec4
 mat4_translation
 mat4_transpose
 material_alpha_test
+material_blending
 material_depth_test
 material_depth_write
 material_opacity

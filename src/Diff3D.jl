@@ -399,6 +399,9 @@ export
     denormalize_component,
 
     # Geometry and fonts
-    earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes
+    earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes,
+
+    # Materials and rendering
+    MaterialBlending, material_blending
 
 end # module Diff3D
