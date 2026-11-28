@@ -614,9 +614,11 @@ function sampler_set_weight_attribute!(sampler::MeshSurfaceSampler, name::Union{
     return sampler
 end
 
-# The sampler reads arrays it captured at construction; these accessors keep
-# their bounds checks because the caller may have resized those arrays since.
-@inline function _sampler_corners(sampler::MeshSurfaceSampler, face::Int)
+# The sampler reads arrays it captured at construction, which the caller may
+# have resized since. These accessors are checked unless the caller is inside
+# an `@inbounds` block, which only `_sampler_fill_weights!` is, after
+# `_sampler_vertex_bound` has validated every index it reads.
+Base.@propagate_inbounds function _sampler_corners(sampler::MeshSurfaceSampler, face::Int)
     if sampler.indexed
         base = 3face
         return sampler.indices[base + 1], sampler.indices[base + 2], sampler.indices[base + 3]
@@ -624,7 +626,7 @@ end
     return 3face + 1, 3face + 2, 3face + 3
 end
 
-@inline function _sampler_vec3(data::AbstractVector, item_size::Int, vertex::Int)
+Base.@propagate_inbounds function _sampler_vec3(data::AbstractVector, item_size::Int, vertex::Int)
     base = (vertex - 1) * item_size
     return Float64(data[base + 1]), Float64(data[base + 2]), Float64(data[base + 3])
 end
@@ -639,13 +641,16 @@ end
 function _sampler_vertex_bound(sampler::MeshSurfaceSampler)
     faces = sampler.face_count
     if sampler.indexed
-        length(sampler.indices) >= 3faces || _throw_sampler_stale("indices")
-        bound = 0
-        for k in 1:3faces
-            index = sampler.indices[k]
-            index >= 1 || _throw_sampler_stale("indices")
+        indices = sampler.indices
+        length(indices) >= 3faces || _throw_sampler_stale("indices")
+        low, bound = typemax(Int), 0
+        # Branch-free so the loop vectorizes; the range was checked above.
+        @inbounds for k in 1:3faces
+            index = indices[k]
+            low = min(low, index)
             bound = max(bound, index)
         end
+        faces == 0 || low >= 1 || _throw_sampler_stale("indices")
     else
         bound = 3faces
     end
