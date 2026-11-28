@@ -165,7 +165,7 @@ end
     @test occursin("if(uToonSteps<0.5){ float fw=fwidth(coord)*0.5; return mix(0.7,1.0,smoothstep(0.7-fw,0.7+fw,coord)); }", html)
     # A gradient map is still sampled at dotNL*0.5+0.5, and a positive step count keeps
     # Diff3D's ceil banding.
-    @test occursin("if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(coord,0.0,1.0),0.0)).r;", html)
+    @test occursin("if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(d*.5+.5,0.0,1.0),0.0)).r;", html)
     @test occursin("return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }", html)
     # `gradient_steps` of nothing or 0 (no explicit step request) selects the three.js default:
     # a unit sphere lit by DirectionalLight(intensity 2) from (1,1,1) then matches three.js r186
