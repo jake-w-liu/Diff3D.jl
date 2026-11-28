@@ -1381,3 +1381,923 @@ function simplify_geometry(geo::BufferGeometry, count::Real)
                           has_uvs ? gather(work.uvs, 2) : Float64[], simplified, m,
                           length(simplified) ÷ 3, out_attributes)
 end
+
+# ============================ MarchingCubes ============================
+
+# MarchingCubes.js:969-1259 (Paul Bourke's tables), reproduced exactly.
+const _MC_EDGE_TABLE = Int32[
+    0x000, 0x109, 0x203, 0x30a, 0x406, 0x50f, 0x605, 0x70c,
+    0x80c, 0x905, 0xa0f, 0xb06, 0xc0a, 0xd03, 0xe09, 0xf00,
+    0x190, 0x099, 0x393, 0x29a, 0x596, 0x49f, 0x795, 0x69c,
+    0x99c, 0x895, 0xb9f, 0xa96, 0xd9a, 0xc93, 0xf99, 0xe90,
+    0x230, 0x339, 0x033, 0x13a, 0x636, 0x73f, 0x435, 0x53c,
+    0xa3c, 0xb35, 0x83f, 0x936, 0xe3a, 0xf33, 0xc39, 0xd30,
+    0x3a0, 0x2a9, 0x1a3, 0x0aa, 0x7a6, 0x6af, 0x5a5, 0x4ac,
+    0xbac, 0xaa5, 0x9af, 0x8a6, 0xfaa, 0xea3, 0xda9, 0xca0,
+    0x460, 0x569, 0x663, 0x76a, 0x066, 0x16f, 0x265, 0x36c,
+    0xc6c, 0xd65, 0xe6f, 0xf66, 0x86a, 0x963, 0xa69, 0xb60,
+    0x5f0, 0x4f9, 0x7f3, 0x6fa, 0x1f6, 0x0ff, 0x3f5, 0x2fc,
+    0xdfc, 0xcf5, 0xfff, 0xef6, 0x9fa, 0x8f3, 0xbf9, 0xaf0,
+    0x650, 0x759, 0x453, 0x55a, 0x256, 0x35f, 0x055, 0x15c,
+    0xe5c, 0xf55, 0xc5f, 0xd56, 0xa5a, 0xb53, 0x859, 0x950,
+    0x7c0, 0x6c9, 0x5c3, 0x4ca, 0x3c6, 0x2cf, 0x1c5, 0x0cc,
+    0xfcc, 0xec5, 0xdcf, 0xcc6, 0xbca, 0xac3, 0x9c9, 0x8c0,
+    0x8c0, 0x9c9, 0xac3, 0xbca, 0xcc6, 0xdcf, 0xec5, 0xfcc,
+    0x0cc, 0x1c5, 0x2cf, 0x3c6, 0x4ca, 0x5c3, 0x6c9, 0x7c0,
+    0x950, 0x859, 0xb53, 0xa5a, 0xd56, 0xc5f, 0xf55, 0xe5c,
+    0x15c, 0x055, 0x35f, 0x256, 0x55a, 0x453, 0x759, 0x650,
+    0xaf0, 0xbf9, 0x8f3, 0x9fa, 0xef6, 0xfff, 0xcf5, 0xdfc,
+    0x2fc, 0x3f5, 0x0ff, 0x1f6, 0x6fa, 0x7f3, 0x4f9, 0x5f0,
+    0xb60, 0xa69, 0x963, 0x86a, 0xf66, 0xe6f, 0xd65, 0xc6c,
+    0x36c, 0x265, 0x16f, 0x066, 0x76a, 0x663, 0x569, 0x460,
+    0xca0, 0xda9, 0xea3, 0xfaa, 0x8a6, 0x9af, 0xaa5, 0xbac,
+    0x4ac, 0x5a5, 0x6af, 0x7a6, 0x0aa, 0x1a3, 0x2a9, 0x3a0,
+    0xd30, 0xc39, 0xf33, 0xe3a, 0x936, 0x83f, 0xb35, 0xa3c,
+    0x53c, 0x435, 0x73f, 0x636, 0x13a, 0x033, 0x339, 0x230,
+    0xe90, 0xf99, 0xc93, 0xd9a, 0xa96, 0xb9f, 0x895, 0x99c,
+    0x69c, 0x795, 0x49f, 0x596, 0x29a, 0x393, 0x099, 0x190,
+    0xf00, 0xe09, 0xd03, 0xc0a, 0xb06, 0xa0f, 0x905, 0x80c,
+    0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x000
+]
+
+const _MC_TRI_TABLE = Int32[
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 8, 3, 9, 8, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, 1, 2, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 2, 10, 0, 2, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 8, 3, 2, 10, 8, 10, 9, 8, -1, -1, -1, -1, -1, -1, -1,
+    3, 11, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 11, 2, 8, 11, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 9, 0, 2, 3, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 11, 2, 1, 9, 11, 9, 8, 11, -1, -1, -1, -1, -1, -1, -1,
+    3, 10, 1, 11, 10, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 10, 1, 0, 8, 10, 8, 11, 10, -1, -1, -1, -1, -1, -1, -1,
+    3, 9, 0, 3, 11, 9, 11, 10, 9, -1, -1, -1, -1, -1, -1, -1,
+    9, 8, 10, 10, 8, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 3, 0, 7, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 9, 8, 4, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 1, 9, 4, 7, 1, 7, 3, 1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, 8, 4, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 4, 7, 3, 0, 4, 1, 2, 10, -1, -1, -1, -1, -1, -1, -1,
+    9, 2, 10, 9, 0, 2, 8, 4, 7, -1, -1, -1, -1, -1, -1, -1,
+    2, 10, 9, 2, 9, 7, 2, 7, 3, 7, 9, 4, -1, -1, -1, -1,
+    8, 4, 7, 3, 11, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    11, 4, 7, 11, 2, 4, 2, 0, 4, -1, -1, -1, -1, -1, -1, -1,
+    9, 0, 1, 8, 4, 7, 2, 3, 11, -1, -1, -1, -1, -1, -1, -1,
+    4, 7, 11, 9, 4, 11, 9, 11, 2, 9, 2, 1, -1, -1, -1, -1,
+    3, 10, 1, 3, 11, 10, 7, 8, 4, -1, -1, -1, -1, -1, -1, -1,
+    1, 11, 10, 1, 4, 11, 1, 0, 4, 7, 11, 4, -1, -1, -1, -1,
+    4, 7, 8, 9, 0, 11, 9, 11, 10, 11, 0, 3, -1, -1, -1, -1,
+    4, 7, 11, 4, 11, 9, 9, 11, 10, -1, -1, -1, -1, -1, -1, -1,
+    9, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 5, 4, 0, 8, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 5, 4, 1, 5, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    8, 5, 4, 8, 3, 5, 3, 1, 5, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, 9, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 0, 8, 1, 2, 10, 4, 9, 5, -1, -1, -1, -1, -1, -1, -1,
+    5, 2, 10, 5, 4, 2, 4, 0, 2, -1, -1, -1, -1, -1, -1, -1,
+    2, 10, 5, 3, 2, 5, 3, 5, 4, 3, 4, 8, -1, -1, -1, -1,
+    9, 5, 4, 2, 3, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 11, 2, 0, 8, 11, 4, 9, 5, -1, -1, -1, -1, -1, -1, -1,
+    0, 5, 4, 0, 1, 5, 2, 3, 11, -1, -1, -1, -1, -1, -1, -1,
+    2, 1, 5, 2, 5, 8, 2, 8, 11, 4, 8, 5, -1, -1, -1, -1,
+    10, 3, 11, 10, 1, 3, 9, 5, 4, -1, -1, -1, -1, -1, -1, -1,
+    4, 9, 5, 0, 8, 1, 8, 10, 1, 8, 11, 10, -1, -1, -1, -1,
+    5, 4, 0, 5, 0, 11, 5, 11, 10, 11, 0, 3, -1, -1, -1, -1,
+    5, 4, 8, 5, 8, 10, 10, 8, 11, -1, -1, -1, -1, -1, -1, -1,
+    9, 7, 8, 5, 7, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 3, 0, 9, 5, 3, 5, 7, 3, -1, -1, -1, -1, -1, -1, -1,
+    0, 7, 8, 0, 1, 7, 1, 5, 7, -1, -1, -1, -1, -1, -1, -1,
+    1, 5, 3, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 7, 8, 9, 5, 7, 10, 1, 2, -1, -1, -1, -1, -1, -1, -1,
+    10, 1, 2, 9, 5, 0, 5, 3, 0, 5, 7, 3, -1, -1, -1, -1,
+    8, 0, 2, 8, 2, 5, 8, 5, 7, 10, 5, 2, -1, -1, -1, -1,
+    2, 10, 5, 2, 5, 3, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1,
+    7, 9, 5, 7, 8, 9, 3, 11, 2, -1, -1, -1, -1, -1, -1, -1,
+    9, 5, 7, 9, 7, 2, 9, 2, 0, 2, 7, 11, -1, -1, -1, -1,
+    2, 3, 11, 0, 1, 8, 1, 7, 8, 1, 5, 7, -1, -1, -1, -1,
+    11, 2, 1, 11, 1, 7, 7, 1, 5, -1, -1, -1, -1, -1, -1, -1,
+    9, 5, 8, 8, 5, 7, 10, 1, 3, 10, 3, 11, -1, -1, -1, -1,
+    5, 7, 0, 5, 0, 9, 7, 11, 0, 1, 0, 10, 11, 10, 0, -1,
+    11, 10, 0, 11, 0, 3, 10, 5, 0, 8, 0, 7, 5, 7, 0, -1,
+    11, 10, 5, 7, 11, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    10, 6, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, 5, 10, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 0, 1, 5, 10, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 8, 3, 1, 9, 8, 5, 10, 6, -1, -1, -1, -1, -1, -1, -1,
+    1, 6, 5, 2, 6, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 6, 5, 1, 2, 6, 3, 0, 8, -1, -1, -1, -1, -1, -1, -1,
+    9, 6, 5, 9, 0, 6, 0, 2, 6, -1, -1, -1, -1, -1, -1, -1,
+    5, 9, 8, 5, 8, 2, 5, 2, 6, 3, 2, 8, -1, -1, -1, -1,
+    2, 3, 11, 10, 6, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    11, 0, 8, 11, 2, 0, 10, 6, 5, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 9, 2, 3, 11, 5, 10, 6, -1, -1, -1, -1, -1, -1, -1,
+    5, 10, 6, 1, 9, 2, 9, 11, 2, 9, 8, 11, -1, -1, -1, -1,
+    6, 3, 11, 6, 5, 3, 5, 1, 3, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 11, 0, 11, 5, 0, 5, 1, 5, 11, 6, -1, -1, -1, -1,
+    3, 11, 6, 0, 3, 6, 0, 6, 5, 0, 5, 9, -1, -1, -1, -1,
+    6, 5, 9, 6, 9, 11, 11, 9, 8, -1, -1, -1, -1, -1, -1, -1,
+    5, 10, 6, 4, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 3, 0, 4, 7, 3, 6, 5, 10, -1, -1, -1, -1, -1, -1, -1,
+    1, 9, 0, 5, 10, 6, 8, 4, 7, -1, -1, -1, -1, -1, -1, -1,
+    10, 6, 5, 1, 9, 7, 1, 7, 3, 7, 9, 4, -1, -1, -1, -1,
+    6, 1, 2, 6, 5, 1, 4, 7, 8, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 5, 5, 2, 6, 3, 0, 4, 3, 4, 7, -1, -1, -1, -1,
+    8, 4, 7, 9, 0, 5, 0, 6, 5, 0, 2, 6, -1, -1, -1, -1,
+    7, 3, 9, 7, 9, 4, 3, 2, 9, 5, 9, 6, 2, 6, 9, -1,
+    3, 11, 2, 7, 8, 4, 10, 6, 5, -1, -1, -1, -1, -1, -1, -1,
+    5, 10, 6, 4, 7, 2, 4, 2, 0, 2, 7, 11, -1, -1, -1, -1,
+    0, 1, 9, 4, 7, 8, 2, 3, 11, 5, 10, 6, -1, -1, -1, -1,
+    9, 2, 1, 9, 11, 2, 9, 4, 11, 7, 11, 4, 5, 10, 6, -1,
+    8, 4, 7, 3, 11, 5, 3, 5, 1, 5, 11, 6, -1, -1, -1, -1,
+    5, 1, 11, 5, 11, 6, 1, 0, 11, 7, 11, 4, 0, 4, 11, -1,
+    0, 5, 9, 0, 6, 5, 0, 3, 6, 11, 6, 3, 8, 4, 7, -1,
+    6, 5, 9, 6, 9, 11, 4, 7, 9, 7, 11, 9, -1, -1, -1, -1,
+    10, 4, 9, 6, 4, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 10, 6, 4, 9, 10, 0, 8, 3, -1, -1, -1, -1, -1, -1, -1,
+    10, 0, 1, 10, 6, 0, 6, 4, 0, -1, -1, -1, -1, -1, -1, -1,
+    8, 3, 1, 8, 1, 6, 8, 6, 4, 6, 1, 10, -1, -1, -1, -1,
+    1, 4, 9, 1, 2, 4, 2, 6, 4, -1, -1, -1, -1, -1, -1, -1,
+    3, 0, 8, 1, 2, 9, 2, 4, 9, 2, 6, 4, -1, -1, -1, -1,
+    0, 2, 4, 4, 2, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    8, 3, 2, 8, 2, 4, 4, 2, 6, -1, -1, -1, -1, -1, -1, -1,
+    10, 4, 9, 10, 6, 4, 11, 2, 3, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 2, 2, 8, 11, 4, 9, 10, 4, 10, 6, -1, -1, -1, -1,
+    3, 11, 2, 0, 1, 6, 0, 6, 4, 6, 1, 10, -1, -1, -1, -1,
+    6, 4, 1, 6, 1, 10, 4, 8, 1, 2, 1, 11, 8, 11, 1, -1,
+    9, 6, 4, 9, 3, 6, 9, 1, 3, 11, 6, 3, -1, -1, -1, -1,
+    8, 11, 1, 8, 1, 0, 11, 6, 1, 9, 1, 4, 6, 4, 1, -1,
+    3, 11, 6, 3, 6, 0, 0, 6, 4, -1, -1, -1, -1, -1, -1, -1,
+    6, 4, 8, 11, 6, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    7, 10, 6, 7, 8, 10, 8, 9, 10, -1, -1, -1, -1, -1, -1, -1,
+    0, 7, 3, 0, 10, 7, 0, 9, 10, 6, 7, 10, -1, -1, -1, -1,
+    10, 6, 7, 1, 10, 7, 1, 7, 8, 1, 8, 0, -1, -1, -1, -1,
+    10, 6, 7, 10, 7, 1, 1, 7, 3, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 6, 1, 6, 8, 1, 8, 9, 8, 6, 7, -1, -1, -1, -1,
+    2, 6, 9, 2, 9, 1, 6, 7, 9, 0, 9, 3, 7, 3, 9, -1,
+    7, 8, 0, 7, 0, 6, 6, 0, 2, -1, -1, -1, -1, -1, -1, -1,
+    7, 3, 2, 6, 7, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 3, 11, 10, 6, 8, 10, 8, 9, 8, 6, 7, -1, -1, -1, -1,
+    2, 0, 7, 2, 7, 11, 0, 9, 7, 6, 7, 10, 9, 10, 7, -1,
+    1, 8, 0, 1, 7, 8, 1, 10, 7, 6, 7, 10, 2, 3, 11, -1,
+    11, 2, 1, 11, 1, 7, 10, 6, 1, 6, 7, 1, -1, -1, -1, -1,
+    8, 9, 6, 8, 6, 7, 9, 1, 6, 11, 6, 3, 1, 3, 6, -1,
+    0, 9, 1, 11, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    7, 8, 0, 7, 0, 6, 3, 11, 0, 11, 6, 0, -1, -1, -1, -1,
+    7, 11, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    7, 6, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 0, 8, 11, 7, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 9, 11, 7, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    8, 1, 9, 8, 3, 1, 11, 7, 6, -1, -1, -1, -1, -1, -1, -1,
+    10, 1, 2, 6, 11, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, 3, 0, 8, 6, 11, 7, -1, -1, -1, -1, -1, -1, -1,
+    2, 9, 0, 2, 10, 9, 6, 11, 7, -1, -1, -1, -1, -1, -1, -1,
+    6, 11, 7, 2, 10, 3, 10, 8, 3, 10, 9, 8, -1, -1, -1, -1,
+    7, 2, 3, 6, 2, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    7, 0, 8, 7, 6, 0, 6, 2, 0, -1, -1, -1, -1, -1, -1, -1,
+    2, 7, 6, 2, 3, 7, 0, 1, 9, -1, -1, -1, -1, -1, -1, -1,
+    1, 6, 2, 1, 8, 6, 1, 9, 8, 8, 7, 6, -1, -1, -1, -1,
+    10, 7, 6, 10, 1, 7, 1, 3, 7, -1, -1, -1, -1, -1, -1, -1,
+    10, 7, 6, 1, 7, 10, 1, 8, 7, 1, 0, 8, -1, -1, -1, -1,
+    0, 3, 7, 0, 7, 10, 0, 10, 9, 6, 10, 7, -1, -1, -1, -1,
+    7, 6, 10, 7, 10, 8, 8, 10, 9, -1, -1, -1, -1, -1, -1, -1,
+    6, 8, 4, 11, 8, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 6, 11, 3, 0, 6, 0, 4, 6, -1, -1, -1, -1, -1, -1, -1,
+    8, 6, 11, 8, 4, 6, 9, 0, 1, -1, -1, -1, -1, -1, -1, -1,
+    9, 4, 6, 9, 6, 3, 9, 3, 1, 11, 3, 6, -1, -1, -1, -1,
+    6, 8, 4, 6, 11, 8, 2, 10, 1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, 3, 0, 11, 0, 6, 11, 0, 4, 6, -1, -1, -1, -1,
+    4, 11, 8, 4, 6, 11, 0, 2, 9, 2, 10, 9, -1, -1, -1, -1,
+    10, 9, 3, 10, 3, 2, 9, 4, 3, 11, 3, 6, 4, 6, 3, -1,
+    8, 2, 3, 8, 4, 2, 4, 6, 2, -1, -1, -1, -1, -1, -1, -1,
+    0, 4, 2, 4, 6, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 9, 0, 2, 3, 4, 2, 4, 6, 4, 3, 8, -1, -1, -1, -1,
+    1, 9, 4, 1, 4, 2, 2, 4, 6, -1, -1, -1, -1, -1, -1, -1,
+    8, 1, 3, 8, 6, 1, 8, 4, 6, 6, 10, 1, -1, -1, -1, -1,
+    10, 1, 0, 10, 0, 6, 6, 0, 4, -1, -1, -1, -1, -1, -1, -1,
+    4, 6, 3, 4, 3, 8, 6, 10, 3, 0, 3, 9, 10, 9, 3, -1,
+    10, 9, 4, 6, 10, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 9, 5, 7, 6, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, 4, 9, 5, 11, 7, 6, -1, -1, -1, -1, -1, -1, -1,
+    5, 0, 1, 5, 4, 0, 7, 6, 11, -1, -1, -1, -1, -1, -1, -1,
+    11, 7, 6, 8, 3, 4, 3, 5, 4, 3, 1, 5, -1, -1, -1, -1,
+    9, 5, 4, 10, 1, 2, 7, 6, 11, -1, -1, -1, -1, -1, -1, -1,
+    6, 11, 7, 1, 2, 10, 0, 8, 3, 4, 9, 5, -1, -1, -1, -1,
+    7, 6, 11, 5, 4, 10, 4, 2, 10, 4, 0, 2, -1, -1, -1, -1,
+    3, 4, 8, 3, 5, 4, 3, 2, 5, 10, 5, 2, 11, 7, 6, -1,
+    7, 2, 3, 7, 6, 2, 5, 4, 9, -1, -1, -1, -1, -1, -1, -1,
+    9, 5, 4, 0, 8, 6, 0, 6, 2, 6, 8, 7, -1, -1, -1, -1,
+    3, 6, 2, 3, 7, 6, 1, 5, 0, 5, 4, 0, -1, -1, -1, -1,
+    6, 2, 8, 6, 8, 7, 2, 1, 8, 4, 8, 5, 1, 5, 8, -1,
+    9, 5, 4, 10, 1, 6, 1, 7, 6, 1, 3, 7, -1, -1, -1, -1,
+    1, 6, 10, 1, 7, 6, 1, 0, 7, 8, 7, 0, 9, 5, 4, -1,
+    4, 0, 10, 4, 10, 5, 0, 3, 10, 6, 10, 7, 3, 7, 10, -1,
+    7, 6, 10, 7, 10, 8, 5, 4, 10, 4, 8, 10, -1, -1, -1, -1,
+    6, 9, 5, 6, 11, 9, 11, 8, 9, -1, -1, -1, -1, -1, -1, -1,
+    3, 6, 11, 0, 6, 3, 0, 5, 6, 0, 9, 5, -1, -1, -1, -1,
+    0, 11, 8, 0, 5, 11, 0, 1, 5, 5, 6, 11, -1, -1, -1, -1,
+    6, 11, 3, 6, 3, 5, 5, 3, 1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 10, 9, 5, 11, 9, 11, 8, 11, 5, 6, -1, -1, -1, -1,
+    0, 11, 3, 0, 6, 11, 0, 9, 6, 5, 6, 9, 1, 2, 10, -1,
+    11, 8, 5, 11, 5, 6, 8, 0, 5, 10, 5, 2, 0, 2, 5, -1,
+    6, 11, 3, 6, 3, 5, 2, 10, 3, 10, 5, 3, -1, -1, -1, -1,
+    5, 8, 9, 5, 2, 8, 5, 6, 2, 3, 8, 2, -1, -1, -1, -1,
+    9, 5, 6, 9, 6, 0, 0, 6, 2, -1, -1, -1, -1, -1, -1, -1,
+    1, 5, 8, 1, 8, 0, 5, 6, 8, 3, 8, 2, 6, 2, 8, -1,
+    1, 5, 6, 2, 1, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 3, 6, 1, 6, 10, 3, 8, 6, 5, 6, 9, 8, 9, 6, -1,
+    10, 1, 0, 10, 0, 6, 9, 5, 0, 5, 6, 0, -1, -1, -1, -1,
+    0, 3, 8, 5, 6, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    10, 5, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    11, 5, 10, 7, 5, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    11, 5, 10, 11, 7, 5, 8, 3, 0, -1, -1, -1, -1, -1, -1, -1,
+    5, 11, 7, 5, 10, 11, 1, 9, 0, -1, -1, -1, -1, -1, -1, -1,
+    10, 7, 5, 10, 11, 7, 9, 8, 1, 8, 3, 1, -1, -1, -1, -1,
+    11, 1, 2, 11, 7, 1, 7, 5, 1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, 1, 2, 7, 1, 7, 5, 7, 2, 11, -1, -1, -1, -1,
+    9, 7, 5, 9, 2, 7, 9, 0, 2, 2, 11, 7, -1, -1, -1, -1,
+    7, 5, 2, 7, 2, 11, 5, 9, 2, 3, 2, 8, 9, 8, 2, -1,
+    2, 5, 10, 2, 3, 5, 3, 7, 5, -1, -1, -1, -1, -1, -1, -1,
+    8, 2, 0, 8, 5, 2, 8, 7, 5, 10, 2, 5, -1, -1, -1, -1,
+    9, 0, 1, 5, 10, 3, 5, 3, 7, 3, 10, 2, -1, -1, -1, -1,
+    9, 8, 2, 9, 2, 1, 8, 7, 2, 10, 2, 5, 7, 5, 2, -1,
+    1, 3, 5, 3, 7, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 7, 0, 7, 1, 1, 7, 5, -1, -1, -1, -1, -1, -1, -1,
+    9, 0, 3, 9, 3, 5, 5, 3, 7, -1, -1, -1, -1, -1, -1, -1,
+    9, 8, 7, 5, 9, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    5, 8, 4, 5, 10, 8, 10, 11, 8, -1, -1, -1, -1, -1, -1, -1,
+    5, 0, 4, 5, 11, 0, 5, 10, 11, 11, 3, 0, -1, -1, -1, -1,
+    0, 1, 9, 8, 4, 10, 8, 10, 11, 10, 4, 5, -1, -1, -1, -1,
+    10, 11, 4, 10, 4, 5, 11, 3, 4, 9, 4, 1, 3, 1, 4, -1,
+    2, 5, 1, 2, 8, 5, 2, 11, 8, 4, 5, 8, -1, -1, -1, -1,
+    0, 4, 11, 0, 11, 3, 4, 5, 11, 2, 11, 1, 5, 1, 11, -1,
+    0, 2, 5, 0, 5, 9, 2, 11, 5, 4, 5, 8, 11, 8, 5, -1,
+    9, 4, 5, 2, 11, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 5, 10, 3, 5, 2, 3, 4, 5, 3, 8, 4, -1, -1, -1, -1,
+    5, 10, 2, 5, 2, 4, 4, 2, 0, -1, -1, -1, -1, -1, -1, -1,
+    3, 10, 2, 3, 5, 10, 3, 8, 5, 4, 5, 8, 0, 1, 9, -1,
+    5, 10, 2, 5, 2, 4, 1, 9, 2, 9, 4, 2, -1, -1, -1, -1,
+    8, 4, 5, 8, 5, 3, 3, 5, 1, -1, -1, -1, -1, -1, -1, -1,
+    0, 4, 5, 1, 0, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    8, 4, 5, 8, 5, 3, 9, 0, 5, 0, 3, 5, -1, -1, -1, -1,
+    9, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 11, 7, 4, 9, 11, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1,
+    0, 8, 3, 4, 9, 7, 9, 11, 7, 9, 10, 11, -1, -1, -1, -1,
+    1, 10, 11, 1, 11, 4, 1, 4, 0, 7, 4, 11, -1, -1, -1, -1,
+    3, 1, 4, 3, 4, 8, 1, 10, 4, 7, 4, 11, 10, 11, 4, -1,
+    4, 11, 7, 9, 11, 4, 9, 2, 11, 9, 1, 2, -1, -1, -1, -1,
+    9, 7, 4, 9, 11, 7, 9, 1, 11, 2, 11, 1, 0, 8, 3, -1,
+    11, 7, 4, 11, 4, 2, 2, 4, 0, -1, -1, -1, -1, -1, -1, -1,
+    11, 7, 4, 11, 4, 2, 8, 3, 4, 3, 2, 4, -1, -1, -1, -1,
+    2, 9, 10, 2, 7, 9, 2, 3, 7, 7, 4, 9, -1, -1, -1, -1,
+    9, 10, 7, 9, 7, 4, 10, 2, 7, 8, 7, 0, 2, 0, 7, -1,
+    3, 7, 10, 3, 10, 2, 7, 4, 10, 1, 10, 0, 4, 0, 10, -1,
+    1, 10, 2, 8, 7, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 9, 1, 4, 1, 7, 7, 1, 3, -1, -1, -1, -1, -1, -1, -1,
+    4, 9, 1, 4, 1, 7, 0, 8, 1, 8, 7, 1, -1, -1, -1, -1,
+    4, 0, 3, 7, 4, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    4, 8, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    9, 10, 8, 10, 11, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 0, 9, 3, 9, 11, 11, 9, 10, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 10, 0, 10, 8, 8, 10, 11, -1, -1, -1, -1, -1, -1, -1,
+    3, 1, 10, 11, 3, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 2, 11, 1, 11, 9, 9, 11, 8, -1, -1, -1, -1, -1, -1, -1,
+    3, 0, 9, 3, 9, 11, 1, 2, 9, 2, 11, 9, -1, -1, -1, -1,
+    0, 2, 11, 8, 0, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    3, 2, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 3, 8, 2, 8, 10, 10, 8, 9, -1, -1, -1, -1, -1, -1, -1,
+    9, 10, 2, 0, 9, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    2, 3, 8, 2, 8, 10, 0, 1, 8, 1, 10, 8, -1, -1, -1, -1,
+    1, 10, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 3, 8, 9, 1, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 9, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 3, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+]
+
+"""
+    MarchingCubes(resolution; enable_uvs=false, enable_colors=false)
+
+The scalar field and polygoniser of three.js `MarchingCubes` (examples/jsm/
+objects/MarchingCubes.js) as a CPU object: build the field with
+[`add_ball!`](@ref), [`add_plane_x!`](@ref), [`add_plane_y!`](@ref),
+[`add_plane_z!`](@ref), [`set_cell!`](@ref), [`blur!`](@ref) and
+[`reset!`](@ref), then call [`marching_cubes_geometry`](@ref) for the
+triangles three.js `update()` writes into its buffers. Put the geometry in a
+`Mesh` to draw it; three.js draws it in the `[-1, 1]` cube of the object's
+local space, as here.
+
+Fields (three.js names in parentheses): `resolution` and `size` (the grid has
+`size^3` cells), `isolation` (default 80), `field` (a `size x size x size`
+`Array{Float32,3}`; `field[x, y, z]` is three.js `field[x-1 + size*(y-1) +
+size^2*(z-1)]`), `normal_cache` and `palette` (`3size^3` Float32 values),
+`delta = 2/size`, `halfsize = size/2`, `enable_uvs` and `enable_colors`. The
+storage is Float32 as in three.js, so every stored value is rounded the way
+three.js's typed arrays round it.
+"""
+mutable struct MarchingCubes
+    resolution::Int
+    size::Int
+    isolation::Float64
+    delta::Float64
+    halfsize::Float64
+    field::Array{Float32,3}
+    normal_cache::Vector{Float32}
+    palette::Vector{Float32}
+    enable_uvs::Bool
+    enable_colors::Bool
+end
+
+function MarchingCubes(resolution::Integer; enable_uvs::Bool=false, enable_colors::Bool=false)
+    resolution isa Bool && throw(ArgumentError("MarchingCubes resolution must be an integer"))
+    resolution >= 1 ||
+        throw(ArgumentError("MarchingCubes resolution must be positive (got $resolution)"))
+    size = Int(resolution)
+    cells = _geometry_checked_mul(_geometry_checked_mul(size, size, "MarchingCubes resolution"),
+                                  size, "MarchingCubes resolution")
+    _geometry_checked_mul(cells, 3, "MarchingCubes resolution")
+    return MarchingCubes(size, size, 80.0, 2.0 / size, size / 2.0,
+                         zeros(Float32, size, size, size), zeros(Float32, 3cells),
+                         zeros(Float32, 3cells), enable_uvs, enable_colors)
+end
+
+function _mc_finite(value::Real, label::String)
+    value isa Bool && throw(ArgumentError("MarchingCubes $label must be a number"))
+    x = Float64(value)
+    isfinite(x) || throw(ArgumentError("MarchingCubes $label must be finite (got $value)"))
+    return x
+end
+
+# three.js `new Color(...)` for the `colors` argument of addBall
+# (MarchingCubes.js:488-511).
+_mc_ball_color(color::Color3, x, y, z) = (Float64(color.r), Float64(color.g), Float64(color.b))
+_mc_ball_color(color::Integer, x, y, z) = _mc_ball_color(color_from_hex(color), x, y, z)
+function _mc_ball_color(color::Union{Tuple,AbstractVector}, x, y, z)
+    length(color) == 3 ||
+        throw(ArgumentError("add_ball! color must have three components (got $(length(color)))"))
+    c = map(v -> min(abs(_mc_finite(v, "ball color")), 1.0), Tuple(color))
+    return (c[1], c[2], c[3])
+end
+_mc_ball_color(::Nothing, x, y, z) = (x, y, z)
+
+# JavaScript `Math.floor(v)` clamped to [lo, hi] as addBall does; ±Inf clamp.
+@inline _mc_floor_clamp(v::Float64, lo::Int, hi::Int) =
+    v < lo ? lo : (v > hi ? hi : Int(floor(v)))
+
+"""
+    add_ball!(mc::MarchingCubes, x, y, z, strength, subtract; color=nothing) -> mc
+
+Add a metaball centred at `(x, y, z)` (in `[0, 1]` grid units) to the field
+(three.js `addBall(ballx, bally, ballz, strength, subtract, colors)`): every
+cell within `size * sqrt(|strength| / subtract)` of the centre, away from the
+outer layer, gains `sign(strength) * (|strength| / (1e-6 + d^2) - subtract)`
+where that is positive, and its palette entry gains the ball colour weighted by
+a smoothstep fall-off. `color` is `nothing` (the colour `(x, y, z)`, as three.js
+uses), a `Color3`, a hex integer (sRGB, converted as `Color.setHex` does) or
+three numbers (each clamped to `min(|c|, 1)`).
+
+Throws an `ArgumentError` for non-finite arguments or a negative `subtract`
+(three.js gets a NaN radius and silently adds nothing).
+"""
+function add_ball!(mc::MarchingCubes, ballx::Real, bally::Real, ballz::Real, strength::Real,
+                   subtract::Real; color::Union{Nothing,Color3,Integer,Tuple,AbstractVector}=nothing)
+    bx = _mc_finite(ballx, "ball x")
+    by = _mc_finite(bally, "ball y")
+    bz = _mc_finite(ballz, "ball z")
+    s = _mc_finite(strength, "ball strength")
+    sub = _mc_finite(subtract, "ball subtract")
+    sub >= 0 || throw(ArgumentError("add_ball! subtract must be non-negative (got $subtract)"))
+    sgn = sign(s)
+    s = abs(s)
+    cr, cg, cb = _mc_ball_color(color, bx, by, bz)
+    size = mc.size
+    radius = size * sqrt(s / sub)
+    isnan(radius) && return mc  # 0 / 0: three.js's loops do not run.
+    zs = bz * size
+    ys = by * size
+    xs = bx * size
+    min_z = _mc_floor_clamp(zs - radius, 1, typemax(Int) ÷ 2)
+    max_z = _mc_floor_clamp(zs + radius, typemin(Int) ÷ 2, size - 1)
+    min_y = _mc_floor_clamp(ys - radius, 1, typemax(Int) ÷ 2)
+    max_y = _mc_floor_clamp(ys + radius, typemin(Int) ÷ 2, size - 1)
+    min_x = _mc_floor_clamp(xs - radius, 1, typemax(Int) ÷ 2)
+    max_x = _mc_floor_clamp(xs + radius, typemin(Int) ÷ 2, size - 1)
+    field = mc.field
+    palette = mc.palette
+    @inbounds for z in min_z:(max_z - 1)
+        fz = z / size - bz
+        fz2 = fz * fz
+        for y in min_y:(max_y - 1)
+            fy = y / size - by
+            fy2 = fy * fy
+            for x in min_x:(max_x - 1)
+                fx = x / size - bx
+                val = s / (0.000001 + fx * fx + fy2 + fz2) - sub
+                if val > 0.0
+                    field[x + 1, y + 1, z + 1] = Float32(Float64(field[x + 1, y + 1, z + 1]) + val * sgn)
+                    ratio = sqrt((x - xs) * (x - xs) + (y - ys) * (y - ys) + (z - zs) * (z - zs)) / radius
+                    contrib = 1 - ratio * ratio * ratio * (ratio * (ratio * 6 - 15) + 10)
+                    p = 3 * (x + size * y + size * size * z)
+                    palette[p + 1] = Float32(Float64(palette[p + 1]) + cr * contrib)
+                    palette[p + 2] = Float32(Float64(palette[p + 2]) + cg * contrib)
+                    palette[p + 3] = Float32(Float64(palette[p + 3]) + cb * contrib)
+                end
+            end
+        end
+    end
+    return mc
+end
+
+# addPlaneX/Y/Z (MarchingCubes.js:600-794): `axis` is the coordinate the
+# plane's distance runs along.
+function _mc_add_plane!(mc::MarchingCubes, strength::Real, subtract::Real, axis::Int, name::String)
+    s = _mc_finite(strength, "$name strength")
+    sub = _mc_finite(subtract, "$name subtract")
+    sub >= 0 || throw(ArgumentError("$name subtract must be non-negative (got $subtract)"))
+    size = mc.size
+    s < 0 && throw(ArgumentError("$name strength must be non-negative (three.js gets a " *
+                                 "NaN distance and adds nothing)"))
+    dist = size * sqrt(s / sub)
+    isnan(dist) && return mc  # 0 / 0: three.js's loop does not run.
+    dist > size && (dist = Float64(size))
+    field = mc.field
+    d = 0
+    @inbounds while d < dist
+        ddiv = d / size
+        dd = ddiv * ddiv
+        val = s / (0.0001 + dd) - sub
+        if val > 0.0
+            for b in 1:size, a in 1:size
+                if axis == 1
+                    field[d + 1, a, b] = Float32(Float64(field[d + 1, a, b]) + val)
+                elseif axis == 2
+                    field[a, d + 1, b] = Float32(Float64(field[a, d + 1, b]) + val)
+                else
+                    field[a, b, d + 1] = Float32(Float64(field[a, b, d + 1]) + val)
+                end
+            end
+        end
+        d += 1
+    end
+    return mc
+end
+
+"""
+    add_plane_x!(mc::MarchingCubes, strength, subtract) -> mc
+
+Add the field of a plane at `x = 0` (three.js `addPlaneX`): each cell layer
+`x` (0-based) within `size * sqrt(strength / subtract)` gains
+`strength / (1e-4 + (x / size)^2) - subtract` where that is positive. Throws an
+`ArgumentError` for non-finite arguments or a negative ratio.
+"""
+add_plane_x!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 1, "add_plane_x!")
+
+"""
+    add_plane_y!(mc::MarchingCubes, strength, subtract) -> mc
+
+As [`add_plane_x!`](@ref) for the plane `y = 0` (three.js `addPlaneY`).
+"""
+add_plane_y!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 2, "add_plane_y!")
+
+"""
+    add_plane_z!(mc::MarchingCubes, strength, subtract) -> mc
+
+As [`add_plane_x!`](@ref) for the plane `z = 0` (three.js `addPlaneZ`).
+"""
+add_plane_z!(mc::MarchingCubes, strength::Real, subtract::Real) =
+    _mc_add_plane!(mc, strength, subtract, 3, "add_plane_z!")
+
+function _mc_cell_index(mc::MarchingCubes, x::Integer, y::Integer, z::Integer, name::String)
+    (1 <= x <= mc.size && 1 <= y <= mc.size && 1 <= z <= mc.size) ||
+        throw(ArgumentError("$name cell ($x, $y, $z) is outside 1:$(mc.size) " *
+                            "(three.js writes another cell or nothing)"))
+    return Int(x), Int(y), Int(z)
+end
+
+"""
+    set_cell!(mc::MarchingCubes, x, y, z, value) -> mc
+
+Set the field value of cell `(x, y, z)` (1-based; three.js `setCell(x - 1,
+y - 1, z - 1, value)`), rounded to Float32. Throws an `ArgumentError` for a
+cell outside `1:size` or a non-finite value.
+"""
+function set_cell!(mc::MarchingCubes, x::Integer, y::Integer, z::Integer, value::Real)
+    i, j, k = _mc_cell_index(mc, x, y, z, "set_cell!")
+    mc.field[i, j, k] = Float32(_mc_finite(value, "cell value"))
+    return mc
+end
+
+"""
+    get_cell(mc::MarchingCubes, x, y, z) -> Float32
+
+The field value of cell `(x, y, z)` (1-based; three.js `getCell(x - 1, y - 1,
+z - 1)`).
+"""
+function get_cell(mc::MarchingCubes, x::Integer, y::Integer, z::Integer)
+    i, j, k = _mc_cell_index(mc, x, y, z, "get_cell")
+    return mc.field[i, j, k]
+end
+
+"""
+    blur!(mc::MarchingCubes, intensity=1) -> mc
+
+Blur the field (three.js `blur(intensity)`): each cell moves towards its up to
+eight diagonal neighbours, `val += intensity * (neighbour - val) / count` with
+`count` counting the cell and the neighbours visited so far, reading the field
+as it was before the call.
+"""
+function blur!(mc::MarchingCubes, intensity::Real=1)
+    k = _mc_finite(intensity, "blur intensity")
+    field = mc.field
+    copy_field = copy(field)
+    size = mc.size
+    @inbounds for x in 0:(size - 1), y in 0:(size - 1), z in 0:(size - 1)
+        val = Float64(copy_field[x + 1, y + 1, z + 1])
+        count = 1
+        for x2 in (-1, 1)
+            x3 = x2 + x
+            (x3 < 0 || x3 >= size) && continue
+            for y2 in (-1, 1)
+                y3 = y2 + y
+                (y3 < 0 || y3 >= size) && continue
+                for z2 in (-1, 1)
+                    z3 = z2 + z
+                    (z3 < 0 || z3 >= size) && continue
+                    val2 = Float64(copy_field[x3 + 1, y3 + 1, z3 + 1])
+                    count += 1
+                    val += k * (val2 - val) / count
+                end
+            end
+        end
+        field[x + 1, y + 1, z + 1] = Float32(val)
+    end
+    return mc
+end
+
+"""
+    reset!(mc::MarchingCubes) -> mc
+
+Clear the field and the palette and invalidate the normal cache (three.js
+`reset()`, which zeroes the first component of every cached normal; a cached
+normal is recomputed when that component is zero).
+"""
+function reset!(mc::MarchingCubes)
+    fill!(mc.field, 0f0)
+    fill!(mc.palette, 0f0)
+    @inbounds for i in 1:3:length(mc.normal_cache)
+        mc.normal_cache[i] = 0f0
+    end
+    return mc
+end
+
+# compNorm (MarchingCubes.js:218-232); `q` is the 0-based cell number.
+@inline function _mc_comp_norm!(mc::MarchingCubes, q::Int)
+    nc = mc.normal_cache
+    f = mc.field
+    yd = mc.size
+    zd = mc.size * mc.size
+    # `=== 0.0` in JavaScript also holds for -0.
+    @inbounds if nc[3q + 1] == 0f0
+        nc[3q + 1] = Float32(Float64(f[q]) - Float64(f[q + 2]))
+        nc[3q + 2] = Float32(Float64(f[q + 1 - yd]) - Float64(f[q + 1 + yd]))
+        nc[3q + 3] = Float32(Float64(f[q + 1 - zd]) - Float64(f[q + 1 + zd]))
+    end
+    return nothing
+end
+
+# VIntX/VIntY/VIntZ (MarchingCubes.js:134-216): the crossing on the edge from
+# cell `q` to the next cell along `axis`, written to edge slot `offset`.
+@inline function _mc_vint!(vlist::Vector{Float32}, nlist::Vector{Float32}, clist::Vector{Float32},
+                           mc::MarchingCubes, axis::Int, q::Int, q2::Int, offset::Int, isol::Float64,
+                           x::Float64, y::Float64, z::Float64, valp1::Float32, valp2::Float32)
+    mu = (isol - valp1) / (Float64(valp2) - valp1)
+    d = mc.delta
+    @inbounds begin
+        vlist[offset + 1] = Float32(axis == 1 ? x + mu * d : x)
+        vlist[offset + 2] = Float32(axis == 2 ? y + mu * d : y)
+        vlist[offset + 3] = Float32(axis == 3 ? z + mu * d : z)
+        nc = mc.normal_cache
+        pal = mc.palette
+        for k in 1:3
+            a = Float64(nc[3q + k])
+            nlist[offset + k] = Float32(a + (Float64(nc[3q2 + k]) - a) * mu)
+            c = Float64(pal[3q + k])
+            clist[offset + k] = Float32(c + (Float64(pal[3q2 + k]) - c) * mu)
+        end
+    end
+    return nothing
+end
+
+struct _MCOutput
+    positions::Vector{Float64}
+    normals::Vector{Float64}
+    uvs::Vector{Float64}
+    colors::Vector{Float64}
+end
+
+# polygonize (MarchingCubes.js:237-430) and posnormtriv (432-526).
+function _mc_polygonize!(out::_MCOutput, vlist::Vector{Float32}, nlist::Vector{Float32},
+                         clist::Vector{Float32}, mc::MarchingCubes, fx::Float64, fy::Float64,
+                         fz::Float64, q::Int, isol::Float64, flat::Bool)
+    yd = mc.size
+    zd = mc.size * mc.size
+    q1 = q + 1
+    qy = q + yd
+    qz = q + zd
+    q1y = q1 + yd
+    q1z = q1 + zd
+    qyz = q + yd + zd
+    q1yz = q1 + yd + zd
+    f = mc.field
+    @inbounds begin
+        field0 = f[q + 1]
+        field1 = f[q1 + 1]
+        field2 = f[qy + 1]
+        field3 = f[q1y + 1]
+        field4 = f[qz + 1]
+        field5 = f[q1z + 1]
+        field6 = f[qyz + 1]
+        field7 = f[q1yz + 1]
+    end
+    cubeindex = 0
+    field0 < isol && (cubeindex |= 1)
+    field1 < isol && (cubeindex |= 2)
+    field2 < isol && (cubeindex |= 8)
+    field3 < isol && (cubeindex |= 4)
+    field4 < isol && (cubeindex |= 16)
+    field5 < isol && (cubeindex |= 32)
+    field6 < isol && (cubeindex |= 128)
+    field7 < isol && (cubeindex |= 64)
+    bits = @inbounds _MC_EDGE_TABLE[cubeindex + 1]
+    bits == 0 && return 0
+    d = mc.delta
+    fx2 = fx + d
+    fy2 = fy + d
+    fz2 = fz + d
+    if bits & 1 != 0
+        _mc_comp_norm!(mc, q); _mc_comp_norm!(mc, q1)
+        _mc_vint!(vlist, nlist, clist, mc, 1, q, q1, 0, isol, fx, fy, fz, field0, field1)
+    end
+    if bits & 2 != 0
+        _mc_comp_norm!(mc, q1); _mc_comp_norm!(mc, q1y)
+        _mc_vint!(vlist, nlist, clist, mc, 2, q1, q1y, 3, isol, fx2, fy, fz, field1, field3)
+    end
+    if bits & 4 != 0
+        _mc_comp_norm!(mc, qy); _mc_comp_norm!(mc, q1y)
+        _mc_vint!(vlist, nlist, clist, mc, 1, qy, q1y, 6, isol, fx, fy2, fz, field2, field3)
+    end
+    if bits & 8 != 0
+        _mc_comp_norm!(mc, q); _mc_comp_norm!(mc, qy)
+        _mc_vint!(vlist, nlist, clist, mc, 2, q, qy, 9, isol, fx, fy, fz, field0, field2)
+    end
+    if bits & 16 != 0
+        _mc_comp_norm!(mc, qz); _mc_comp_norm!(mc, q1z)
+        _mc_vint!(vlist, nlist, clist, mc, 1, qz, q1z, 12, isol, fx, fy, fz2, field4, field5)
+    end
+    if bits & 32 != 0
+        _mc_comp_norm!(mc, q1z); _mc_comp_norm!(mc, q1yz)
+        _mc_vint!(vlist, nlist, clist, mc, 2, q1z, q1yz, 15, isol, fx2, fy, fz2, field5, field7)
+    end
+    if bits & 64 != 0
+        _mc_comp_norm!(mc, qyz); _mc_comp_norm!(mc, q1yz)
+        _mc_vint!(vlist, nlist, clist, mc, 1, qyz, q1yz, 18, isol, fx, fy2, fz2, field6, field7)
+    end
+    if bits & 128 != 0
+        _mc_comp_norm!(mc, qz); _mc_comp_norm!(mc, qyz)
+        _mc_vint!(vlist, nlist, clist, mc, 2, qz, qyz, 21, isol, fx, fy, fz2, field4, field6)
+    end
+    if bits & 256 != 0
+        _mc_comp_norm!(mc, q); _mc_comp_norm!(mc, qz)
+        _mc_vint!(vlist, nlist, clist, mc, 3, q, qz, 24, isol, fx, fy, fz, field0, field4)
+    end
+    if bits & 512 != 0
+        _mc_comp_norm!(mc, q1); _mc_comp_norm!(mc, q1z)
+        _mc_vint!(vlist, nlist, clist, mc, 3, q1, q1z, 27, isol, fx2, fy, fz, field1, field5)
+    end
+    if bits & 1024 != 0
+        _mc_comp_norm!(mc, q1y); _mc_comp_norm!(mc, q1yz)
+        _mc_vint!(vlist, nlist, clist, mc, 3, q1y, q1yz, 30, isol, fx2, fy2, fz, field3, field7)
+    end
+    if bits & 2048 != 0
+        _mc_comp_norm!(mc, qy); _mc_comp_norm!(mc, qyz)
+        _mc_vint!(vlist, nlist, clist, mc, 3, qy, qyz, 33, isol, fx, fy2, fz, field2, field6)
+    end
+    base = cubeindex << 4
+    numtris = 0
+    i = 0
+    @inbounds while _MC_TRI_TABLE[base + i + 1] != -1
+        o = (3 * Int(_MC_TRI_TABLE[base + i + 1]), 3 * Int(_MC_TRI_TABLE[base + i + 2]),
+             3 * Int(_MC_TRI_TABLE[base + i + 3]))
+        for oc in o, k in 1:3
+            push!(out.positions, vlist[oc + k])
+        end
+        if flat
+            nx = (Float64(nlist[o[1] + 1]) + nlist[o[2] + 1] + nlist[o[3] + 1]) / 3
+            ny = (Float64(nlist[o[1] + 2]) + nlist[o[2] + 2] + nlist[o[3] + 2]) / 3
+            nz = (Float64(nlist[o[1] + 3]) + nlist[o[2] + 3] + nlist[o[3] + 3]) / 3
+            n32 = (Float32(nx), Float32(ny), Float32(nz))
+            for _ in 1:3, k in 1:3
+                push!(out.normals, n32[k])
+            end
+        else
+            for oc in o, k in 1:3
+                push!(out.normals, nlist[oc + k])
+            end
+        end
+        if mc.enable_uvs
+            for oc in o
+                push!(out.uvs, vlist[oc + 1])
+                push!(out.uvs, vlist[oc + 3])
+            end
+        end
+        if mc.enable_colors
+            for oc in o, k in 1:3
+                push!(out.colors, clist[oc + k])
+            end
+        end
+        i += 3
+        numtris += 1
+    end
+    return numtris
+end
+
+"""
+    marching_cubes_geometry(mc::MarchingCubes; flat_shading=false) -> BufferGeometry
+
+Polygonise the field of `mc` at `mc.isolation` (three.js `MarchingCubes.update()`)
+and return the triangles three.js writes into its position, normal, `uv` and
+`color` buffers, in the same order and with the same Float32 values: positions
+in `[-1, 1]`, normals from the cached central differences of the field
+(unnormalized, as in three.js), UVs `(x, z)` of each vertex when
+`mc.enable_uvs`, and the interpolated palette as a `:color` attribute when
+`mc.enable_colors`. `flat_shading=true` gives every corner its triangle's
+average normal, as three.js does for a material with `flatShading`. The result
+is unindexed (`indices = 1:n_vertices`).
+
+Cells in the outer layer are not polygonised, as in three.js. Normals are
+computed lazily into `mc.normal_cache` and stay cached until
+[`reset!`](@ref), so editing the field without a reset keeps three.js's stale
+normals. three.js stops writing at its `maxPolyCount` buffer size (and warns);
+this function returns every triangle.
+"""
+function marching_cubes_geometry(mc::MarchingCubes; flat_shading::Bool=false)
+    isol = mc.isolation
+    isnan(isol) && throw(ArgumentError("marching_cubes_geometry isolation must not be NaN"))
+    out = _MCOutput(Float64[], Float64[], Float64[], Float64[])
+    vlist = zeros(Float32, 36)
+    nlist = zeros(Float32, 36)
+    clist = zeros(Float32, 36)
+    size = mc.size
+    smin2 = size - 2
+    halfsize = mc.halfsize
+    for z in 1:(smin2 - 1)
+        z_offset = size * size * z
+        fz = (z - halfsize) / halfsize
+        for y in 1:(smin2 - 1)
+            y_offset = z_offset + size * y
+            fy = (y - halfsize) / halfsize
+            for x in 1:(smin2 - 1)
+                fx = (x - halfsize) / halfsize
+                _mc_polygonize!(out, vlist, nlist, clist, mc, fx, fy, fz, y_offset + x, isol,
+                                flat_shading)
+            end
+        end
+    end
+    n = length(out.positions) ÷ 3
+    attributes = Dict{Symbol,BufferAttribute}()
+    mc.enable_colors && (attributes[:color] = BufferAttribute(out.colors, 3))
+    return BufferGeometry(out.positions, out.normals, mc.enable_uvs ? out.uvs : Float64[],
+                          collect(1:n), n, n ÷ 3, attributes)
+end
+
+"""
+    marching_cubes(field::AbstractArray{<:Real,3}, isolevel; origin=Vec3(0.0, 0.0, 0.0),
+                   spacing=Vec3(1.0, 1.0, 1.0)) -> (; vertices, faces, normals)
+
+Extract the `isolevel` surface of a sampled scalar field with the marching
+cubes tables of three.js `MarchingCubes` (corner `c` of a cell counts as
+outside when `field < isolevel`). Sample `field[i, j, k]` sits at `origin +
+spacing .* (i - 1, j - 1, k - 1)`; every cell of the grid is polygonised.
+
+Returns `vertices::Vector{Vec3{T}}` (one per crossed grid edge, shared by the
+cells around it, at the linear crossing `p1 + (isolevel - f1) / (f2 - f1) *
+(p2 - p1)`), `faces::Vector{NTuple{3,Int}}` (1-based, in three.js's triangle
+order and winding), and unit `normals::Vector{Vec3{T}}` along the negative
+field gradient (central differences, one-sided at the boundary) interpolated
+the same way, zero where the gradient vanishes. `T` follows the field and
+`isolevel`, so the vertex positions are ForwardDiff-differentiable in the field
+values wherever the surface topology (which corners lie below the level)
+stays fixed; `(vertices, faces)` feed [`soft_render`](@ref) directly.
+
+Throws an `ArgumentError` for a field with fewer than two samples along an
+axis, non-finite samples, isolevel, origin or spacing, or a zero spacing.
+"""
+function marching_cubes(field::AbstractArray{<:Real,3}, isolevel::Real;
+                        origin::Vec3=Vec3(0.0, 0.0, 0.0), spacing::Vec3=Vec3(1.0, 1.0, 1.0))
+    Base.require_one_based_indexing(field)
+    nx, ny, nz = size(field)
+    (nx >= 2 && ny >= 2 && nz >= 2) ||
+        throw(ArgumentError("marching_cubes needs at least two samples along each axis " *
+                            "(got $(size(field)))"))
+    for v in field
+        isfinite(v) || throw(ArgumentError("marching_cubes field values must be finite"))
+    end
+    isfinite(isolevel) || throw(ArgumentError("marching_cubes isolevel must be finite"))
+    (isfinite(origin.x) && isfinite(origin.y) && isfinite(origin.z)) ||
+        throw(ArgumentError("marching_cubes origin must be finite"))
+    (isfinite(spacing.x) && isfinite(spacing.y) && isfinite(spacing.z) &&
+     !iszero(spacing.x) && !iszero(spacing.y) && !iszero(spacing.z)) ||
+        throw(ArgumentError("marching_cubes spacing must be finite and non-zero"))
+    T = float(promote_type(eltype(field), typeof(isolevel), typeof(origin.x), typeof(spacing.x)))
+    _marching_cubes_kernel(field, convert(T, isolevel), Vec3{T}(T(origin.x), T(origin.y), T(origin.z)),
+                           Vec3{T}(T(spacing.x), T(spacing.y), T(spacing.z)))
+end
+
+# Cell corner c (0-based, Bourke numbering as in MarchingCubes.js polygonize)
+# as an offset (dx, dy, dz), and the corner pair of each of the 12 edges.
+const _MC_CORNERS = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+                     (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))
+const _MC_EDGES = ((0, 1), (1, 2), (3, 2), (0, 3), (4, 5), (5, 6), (7, 6), (4, 7),
+                   (0, 4), (1, 5), (2, 6), (3, 7))
+
+@inline function _mc_gradient(field::AbstractArray{<:Real,3}, i::Int, j::Int, k::Int,
+                              ::Type{T}) where {T}
+    nx, ny, nz = size(field)
+    @inbounds begin
+        gx = i == 1 ? T(field[2, j, k]) - T(field[1, j, k]) :
+             i == nx ? T(field[nx, j, k]) - T(field[nx - 1, j, k]) :
+             (T(field[i + 1, j, k]) - T(field[i - 1, j, k])) / 2
+        gy = j == 1 ? T(field[i, 2, k]) - T(field[i, 1, k]) :
+             j == ny ? T(field[i, ny, k]) - T(field[i, ny - 1, k]) :
+             (T(field[i, j + 1, k]) - T(field[i, j - 1, k])) / 2
+        gz = k == 1 ? T(field[i, j, 2]) - T(field[i, j, 1]) :
+             k == nz ? T(field[i, j, nz]) - T(field[i, j, nz - 1]) :
+             (T(field[i, j, k + 1]) - T(field[i, j, k - 1])) / 2
+    end
+    return gx, gy, gz
+end
+
+function _marching_cubes_kernel(field::AbstractArray{<:Real,3}, iso::T, origin::Vec3{T},
+                                spacing::Vec3{T}) where {T}
+    nx, ny, nz = size(field)
+    vertices = Vec3{T}[]
+    normals = Vec3{T}[]
+    faces = NTuple{3,Int}[]
+    # One vertex per crossed grid edge: key (axis, i, j, k) of the edge's lower end.
+    edge_vertex = Dict{NTuple{4,Int},Int}()
+    slots = zeros(Int, 12)
+    for k in 1:(nz - 1), j in 1:(ny - 1), i in 1:(nx - 1)
+        cubeindex = 0
+        for (c, bit) in zip(0:7, (1, 2, 4, 8, 16, 32, 64, 128))
+            d = _MC_CORNERS[c + 1]
+            field[i + d[1], j + d[2], k + d[3]] < iso && (cubeindex |= bit)
+        end
+        bits = @inbounds _MC_EDGE_TABLE[cubeindex + 1]
+        bits == 0 && continue
+        for e in 0:11
+            bits & (1 << e) == 0 && continue
+            c1, c2 = _MC_EDGES[e + 1]
+            d1 = _MC_CORNERS[c1 + 1]
+            d2 = _MC_CORNERS[c2 + 1]
+            a = (i + d1[1], j + d1[2], k + d1[3])
+            b = (i + d2[1], j + d2[2], k + d2[3])
+            axis = d1[1] != d2[1] ? 1 : (d1[2] != d2[2] ? 2 : 3)
+            key = (axis, a[1], a[2], a[3])
+            slot = get(edge_vertex, key, 0)
+            if slot == 0
+                f1 = T(field[a[1], a[2], a[3]])
+                f2 = T(field[b[1], b[2], b[3]])
+                mu = (iso - f1) / (f2 - f1)
+                p = Vec3{T}(origin.x + spacing.x * (a[1] - 1 + (axis == 1 ? mu : zero(T))),
+                            origin.y + spacing.y * (a[2] - 1 + (axis == 2 ? mu : zero(T))),
+                            origin.z + spacing.z * (a[3] - 1 + (axis == 3 ? mu : zero(T))))
+                g1 = _mc_gradient(field, a[1], a[2], a[3], T)
+                g2 = _mc_gradient(field, b[1], b[2], b[3], T)
+                gx = -(g1[1] + (g2[1] - g1[1]) * mu) / spacing.x
+                gy = -(g1[2] + (g2[2] - g1[2]) * mu) / spacing.y
+                gz = -(g1[3] + (g2[3] - g1[3]) * mu) / spacing.z
+                len = sqrt(gx * gx + gy * gy + gz * gz)
+                n = iszero(len) ? Vec3{T}(zero(T), zero(T), zero(T)) : Vec3{T}(gx / len, gy / len, gz / len)
+                push!(vertices, p)
+                push!(normals, n)
+                slot = length(vertices)
+                edge_vertex[key] = slot
+            end
+            slots[e + 1] = slot
+        end
+        base = cubeindex << 4
+        t = 0
+        @inbounds while _MC_TRI_TABLE[base + t + 1] != -1
+            push!(faces, (slots[_MC_TRI_TABLE[base + t + 1] + 1], slots[_MC_TRI_TABLE[base + t + 2] + 1],
+                          slots[_MC_TRI_TABLE[base + t + 3] + 1]))
+            t += 3
+        end
+    end
+    return (; vertices, faces, normals)
+end
