@@ -6654,10 +6654,13 @@ function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractO
             (scan.shadow_settings = true)
     end
     if hasproperty(node, :material)
-        # Only triangle drawables run the mesh program's physical path; lines, points and
-        # sprites have their own shaders.
-        _web_scan_viewer_material!(scan, getproperty(node, :material),
-                                   node isa Union{Mesh,SkinnedMesh,InstancedMesh})
+        # Only "triangles" drawables run the mesh program (drawProgram); wireframes, lines,
+        # points and sprites have their own shaders without the DFG term.
+        mat = getproperty(node, :material)
+        triangles = (node isa Union{Mesh,SkinnedMesh} ||
+                     (node isa InstancedMesh && node.draw_mode === :triangles)) &&
+                    !(mat isa AbstractMaterial && material_wireframe(mat))
+        _web_scan_viewer_material!(scan, mat, triangles)
     end
     if node isa LOD
         for level in node.levels
@@ -6689,6 +6692,49 @@ _web_camera_has_offset(camera::OrthographicCamera) = _camera_view_active(camera.
 _web_camera_has_offset(camera::ArrayCamera) = any(_web_camera_has_offset, camera.cameras)
 _web_camera_has_offset(camera) = false
 
+# The same groups read back from an export's data JSON, for `_webgl_html`: the page it
+# writes for the data of some cases equals `save_webgl_html`'s page for them unless the
+# scene walk above enabled a group whose data the export leaves out. The data holds one
+# literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
+function _web_data_viewer_features(data_json::AbstractString)
+    data = _json_parse(replace(data_json, "Infinity" => "0"))
+    probes = shadow_settings = offsets = srgb = dfg = false
+    cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
+    cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
+    for case in cases
+        case isa AbstractDict || continue
+        for light in _web_json_list(case, "lights")
+            light isa AbstractDict || continue
+            get(light, "type", nothing) == "lightProbe" && (probes = true)
+            shadow = get(light, "shadow", nothing)
+            shadow isa AbstractDict && (haskey(shadow, "intensity") || haskey(shadow, "normalBias")) &&
+                (shadow_settings = true)
+        end
+        offsets |= _web_json_camera_has_offset(get(case, "camera", nothing))
+        for entry in _web_json_list(case, "textures")
+            texture = entry isa AbstractDict ? get(entry, "texture", nothing) : nothing
+            texture isa AbstractDict && get(texture, "colorspace", nothing) == "srgb" && (srgb = true)
+        end
+        for obj in _web_json_list(case, "objects")
+            obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
+                get(obj, "materialType", nothing) == "lit" && (dfg = true)
+        end
+    end
+    return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
+            srgb_textures=srgb, dfg_lut=dfg)
+end
+
+function _web_json_list(dict::AbstractDict, key::String)
+    value = get(dict, key, nothing)
+    return value isa AbstractVector ? value : Any[]
+end
+
+function _web_json_camera_has_offset(camera)
+    camera isa AbstractDict || return false
+    (haskey(camera, "viewOffset") || haskey(camera, "filmOffset")) && return true
+    return any(_web_json_camera_has_offset, _web_json_list(camera, "cameras"))
+end
+
 # Whether any node of an exported scene has a non-zero (or NaN) render order.
 function _web_cases_have_render_order(cases::AbstractVector{WebGLExportCase})
     for case in cases
@@ -6707,7 +6753,7 @@ function _web_node_has_render_order(node::AbstractObject3D)
 end
 
 function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4), chrome::Bool=true,
-                     viewer_features=_WEB_NO_VIEWER_FEATURES)
+                     viewer_features=_web_data_viewer_features(data_json))
     io = IOBuffer(sizehint=170_000 + sizeof(data_json))
     _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features)
     return String(take!(io))

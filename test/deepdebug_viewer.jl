@@ -534,7 +534,9 @@ end
     # Sprites, points and lines have their own shaders, without the DFG term.
     sprites = Scene(); add!(sprites, Sprite(SpriteMaterial(map=Texture(fill(0.5, 2, 2, 4); colorspace=:srgb))))
     @test !features(sprites).dfg_lut && features(sprites).srgb_textures
-    srgb = Texture(fill(0.5, 4, 2, 2); colorspace=:srgb)
+    points = Scene(); add!(points, PointsObject(BoxGeometry(), PointsMaterial()))
+    @test !features(points).dfg_lut
+    srgb =Texture(fill(0.5, 4, 2, 2); colorspace=:srgb)
     linear = Texture(fill(0.5, 4, 2, 2); colorspace=:linear)
     @test features(mesh_scene(MeshLambertMaterial(map=srgb))).srgb_textures
     @test !features(mesh_scene(MeshLambertMaterial(map=linear))).srgb_textures
@@ -554,6 +556,33 @@ end
     @test features(Scene(); camera=ArrayCamera([PerspectiveCamera(), persp], [(0, 0, 160, 240), (160, 0, 160, 240)])).camera_offsets
     @test !features(Scene(); camera=ArrayCamera([PerspectiveCamera(), PerspectiveCamera()], [(0, 0, 160, 240), (160, 0, 160, 240)])).camera_offsets
     @test !features(Scene(); camera=PerspectiveCamera()).camera_offsets
+    # _webgl_html reads the same groups back from the data JSON, so it writes the page
+    # save_webgl_html writes for those cases.
+    function data_json(scene; camera=nothing)
+        io = IOBuffer()
+        Diff3D._web_write_data_json(io, [WebGLExportCase("c", "C", "", scene; camera=camera)])
+        return String(take!(io))
+    end
+    far_camera = PerspectiveCamera(); far_camera.far = Inf
+    for (scene, camera) in ((mesh_scene(MeshPhongMaterial()), nothing), (mesh_scene(MeshStandardMaterial()), nothing),
+                            (points, nothing), (sprites, nothing),
+                            (mesh_scene(MeshLambertMaterial(map=srgb)), nothing), (mesh_scene(MeshLambertMaterial(map=linear)), nothing),
+                            (s, nothing), (_ddv_probe_scene(LightProbe(Color3(0.2, 0.2, 0.2))), nothing),
+                            (_ddv_shadow_scene(DirectionalLight(cast_shadow=true, shadow_intensity=0.5)), nothing),
+                            (_ddv_shadow_scene(PointLight(cast_shadow=true, shadow_normal_bias=0.1)), nothing),
+                            (_ddv_shadow_scene(SpotLight(cast_shadow=true)), nothing), (Scene(), persp), (Scene(), ortho),
+                            (Scene(), ArrayCamera([PerspectiveCamera(), persp], [(0, 0, 160, 240), (160, 0, 160, 240)])),
+                            (mesh_scene(MeshStandardMaterial()), far_camera))
+        @test Diff3D._web_data_viewer_features(data_json(scene; camera=camera)) == features(scene; camera=camera)
+    end
+    @test Diff3D._web_data_viewer_features("{\"cases\":[]}") == Diff3D._WEB_NO_VIEWER_FEATURES
+    mktempdir() do dir
+        featured = WebGLExportCase("f", "F", "", _ddv_probe_scene(LightProbe(Color3(0.2, 0.2, 0.2))))
+        path = joinpath(dir, "f.html")
+        save_webgl_html(path, [featured]; title="F")
+        io = IOBuffer(); Diff3D._web_write_data_json(io, [featured])
+        @test read(path, String) == Diff3D._webgl_html(String(take!(io)), "F"; light_caps=Diff3D._web_light_caps([featured]))
+    end
     # save_webgl_html wires the scan in: a probe export carries the probe code, a plain one not.
     @test occursin("probeIrradiance(n)", _ddv_page([WebGLExportCase("p", "P", "", _ddv_probe_scene(LightProbe(Color3(0.2, 0.2, 0.2))))]))
     page = _ddv_page([WebGLExportCase("m", "M", "", mesh_scene(MeshPhongMaterial()))])
