@@ -91,6 +91,7 @@ include("loaders.jl")
 include("jpeg.jl")
 include("zstd.jl")
 include("loaders_extra.jl")
+include("loaders_formats.jl")
 
 # ========================== API documentation ==========================
 include("docs.jl")
