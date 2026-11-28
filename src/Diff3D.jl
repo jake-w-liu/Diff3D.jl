@@ -46,6 +46,7 @@ include("textures.jl")
 
 # ========================== Lights ==========================
 include("lights.jl")
+include("math_extra.jl")
 
 # ========================== Shading ==========================
 include("shading.jl")
