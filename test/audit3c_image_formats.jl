@@ -2,8 +2,10 @@ using Test, Diff3D, Base64, SHA
 
 # Image-format loaders ported from three.js r186: TIFF (TIFFLoader.js over
 # UTIF, examples/jsm/libs/utif.module.js), cube textures
-# (CubeTextureLoader.js, HDRCubeTextureLoader.js) and Ultra HDR
-# (UltraHDRLoader.js).
+# (CubeTextureLoader.js, HDRCubeTextureLoader.js), Ultra HDR
+# (UltraHDRLoader.js) and the meshopt decoders
+# (examples/jsm/libs/meshopt_decoder.module.js, GLTFLoader.js
+# GLTFMeshoptCompression).
 #
 # ============================== TIFF ==============================
 # Oracle: three.js r186 examples/jsm/loaders/TIFFLoader.js run under Node 26
@@ -1250,4 +1252,781 @@ end
         end
     end
     @test isempty(failures)
+end
+
+# ============================== meshopt ==============================
+# Oracle: the meshoptimizer 1.1 WebAssembly decoder three.js r186 ships in
+# examples/jsm/libs/meshopt_decoder.module.js (SIMD build, which Node 26
+# selects), run under Node 26 on the streams the generators below write.
+# three.js vendors no encoder, so the generators follow the format of
+# meshoptimizer src/vertexcodec.cpp and src/indexcodec.cpp; the vertex
+# generator picks control modes and bit widths at random among the valid
+# ones. Hashes are SHA-256 of the decoded bytes (decodeVertexBuffer /
+# decodeIndexBuffer / decodeIndexSequence `target`). The glTF scene was also
+# loaded with three.js GLTFLoader + MeshoptDecoder (Node 26, with a stub
+# ProgressEvent global, which Node lacks).
+
+# Stream generators written from the meshoptimizer 1.1 format
+# (vertexcodec.cpp encodeVertexBlock/encodeBytes, indexcodec.cpp
+# meshopt_encodeIndexBuffer/meshopt_encodeIndexSequence). The vertex encoder
+# picks the control mode and group bit width of every byte at random among
+# the valid ones, so all decoder paths are reached.
+
+mutable struct _MoRng
+    s::UInt32
+end
+_mo_rand!(r::_MoRng) = (s = r.s; s ⊻= s << 13; s ⊻= s >> 17; s ⊻= s << 5; r.s = s; Int(s))
+_mo_bytes!(r::_MoRng, n) = UInt8[_mo_rand!(r) & 0xff for _ in 1:n]
+
+_mo_zz8(d::UInt8) = (d << 1) ⊻ (0x00 - (d >> 7))
+_mo_zz16(d::UInt16) = (d << 1) ⊻ (0x0000 - (d >> 15))
+
+function _mo_enc_group!(out, g::AbstractVector{UInt8}, bits::Int)
+    bits == 0 && return out
+    bits == 8 && return append!(out, g)
+    sentinel = UInt8((1 << bits) - 1)
+    per = 8 ÷ bits
+    for i in 0:per:15
+        byte = 0x00
+        for k in 0:(per - 1)
+            byte = (byte << bits) | min(g[i + k + 1], sentinel)
+        end
+        bits == 1 && (byte = bitreverse(byte))
+        push!(out, byte)
+    end
+    for v in g
+        v >= sentinel && push!(out, v)
+    end
+    return out
+end
+
+# vdata: count * vs bytes. channels: v1 channel byte per 4-byte group
+# (0 bytes, 1 shorts, 2 | rot << 4 xor). noise: random bytes in the padding
+# lanes of the last group of each block (the decoder ignores them).
+function _mo_enc_vertex(vdata::Vector{UInt8}, vs::Int, version::Int, rng::_MoRng;
+                        channels=zeros(UInt8, vs ÷ 4), base=nothing, noise::Bool=false)
+    count = length(vdata) ÷ vs
+    base = base === nothing ? (count > 0 ? vdata[1:vs] : zeros(UInt8, vs)) : base
+    out = UInt8[0xa0 | version]
+    last = copy(base)
+    bs = min((8192 ÷ vs) & ~15, 256)
+    bitsv = version == 0 ? (0, 2, 4, 8) : (0, 1, 2, 4, 8)
+    off = 0
+    while off < count
+        bc = min(bs, count - off)
+        vca = (bc + 15) & ~15
+        cpos = length(out)
+        version == 1 && append!(out, zeros(UInt8, vs ÷ 4))
+        deltas = zeros(UInt8, vca, vs)
+        for k in 0:4:(vs - 1)
+            ch = version == 0 ? 0x00 : channels[k ÷ 4 + 1]
+            for i in 0:(bc - 1)
+                cur = vdata[(off + i) * vs + k + 1:(off + i) * vs + k + 4]
+                prev = i == 0 ? last[k + 1:k + 4] : vdata[(off + i - 1) * vs + k + 1:(off + i - 1) * vs + k + 4]
+                if ch & 3 == 0
+                    deltas[i + 1, k + 1:k + 4] = _mo_zz8.(cur .- prev)
+                elseif ch & 3 == 1
+                    for h in (0, 2)
+                        d = _mo_zz16((UInt16(cur[h + 1]) | UInt16(cur[h + 2]) << 8) -
+                                     (UInt16(prev[h + 1]) | UInt16(prev[h + 2]) << 8))
+                        deltas[i + 1, k + h + 1] = d % UInt8
+                        deltas[i + 1, k + h + 2] = (d >> 8) % UInt8
+                    end
+                else
+                    w(b) = UInt32(b[1]) | UInt32(b[2]) << 8 | UInt32(b[3]) << 16 | UInt32(b[4]) << 24
+                    d = bitrotate(w(cur) ⊻ w(prev), Int(ch >> 4))
+                    deltas[i + 1, k + 1:k + 4] = [(d >> (8j)) % UInt8 for j in 0:3]
+                end
+            end
+        end
+        for k in 0:(vs - 1)
+            col = deltas[:, k + 1]
+            noise && bc < vca && (col[bc + 1:vca] = _mo_bytes!(rng, vca - bc))
+            allzero = all(iszero, col[1:bc])
+            ctrl = 0
+            if version == 1
+                ctrl = allzero && _mo_rand!(rng) % 3 == 0 ? 2 : _mo_rand!(rng) % 4
+                ctrl == 2 && !allzero && (ctrl = 3)
+                out[cpos + k ÷ 4 + 1] |= UInt8(ctrl << (2 * (k % 4)))
+            end
+            if ctrl == 3
+                append!(out, col[1:bc])
+            elseif ctrl != 2
+                groups = vca ÷ 16
+                hpos = length(out)
+                append!(out, zeros(UInt8, (groups + 3) ÷ 4))
+                for g in 0:(groups - 1)
+                    grp = col[16g + 1:16g + 16]
+                    choices = [bk for bk in 0:3 if bitsv[ctrl + bk + 1] != 0 || all(iszero, grp)]
+                    bk = choices[_mo_rand!(rng) % length(choices) + 1]
+                    out[hpos + g ÷ 4 + 1] |= UInt8(bk << (2 * (g % 4)))
+                    _mo_enc_group!(out, grp, bitsv[ctrl + bk + 1])
+                end
+            end
+        end
+        last = vdata[(off + bc - 1) * vs + 1:(off + bc) * vs]
+        off += bc
+    end
+    tail = vs + (version == 0 ? 0 : vs ÷ 4)
+    append!(out, zeros(UInt8, max(tail, version == 0 ? 32 : 24) - tail))
+    append!(out, base)
+    version == 1 && append!(out, channels)
+    return out
+end
+
+function _mo_vbyte_enc!(out, v::UInt32)
+    while true
+        push!(out, UInt8(v & 0x7f) | (v > 0x7f ? 0x80 : 0x00))
+        v >>= 7
+        v == 0 && return out
+    end
+end
+_mo_enc_index!(out, index::UInt32, last::UInt32) =
+    (d = index - last; _mo_vbyte_enc!(out, (d << 1) ⊻ reinterpret(UInt32, reinterpret(Int32, d) >> 31)))
+
+const _MO_CODEAUX = UInt8[0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0x00, 0x00]
+
+# meshopt_encodeIndexBuffer with the encoder version as a parameter.
+function _mo_enc_index_buffer(indices::Vector{UInt32}, version::Int)
+    edges = fill(0xffffffff, 16, 2)
+    fifo = fill(0xffffffff, 16)
+    eoff = 0; voff = 0; next = UInt32(0); last = UInt32(0)
+    ntri = length(indices) ÷ 3
+    code = UInt8[]; data = UInt8[]
+    fecmax = version >= 1 ? 13 : 15
+    rotations = (0, 1, 2, 0, 1)
+    getv(v) = (for i in 0:15; fifo[((voff - 1 - i) & 15) + 1] == v && return i; end; -1)
+    pushv!(v, cond=true) = (fifo[voff + 1] = v; voff = (voff + Int(cond)) & 15)
+    pushe!(a, b) = (edges[eoff + 1, 1] = a; edges[eoff + 1, 2] = b; eoff = (eoff + 1) & 15)
+    for t in 0:(ntri - 1)
+        tri = indices[3t + 1:3t + 3]
+        fer = -1
+        for i in 0:15
+            e = ((eoff - 1 - i) & 15) + 1
+            e0, e1 = edges[e, 1], edges[e, 2]
+            if e0 == tri[1] && e1 == tri[2]
+                fer = i << 2; break
+            elseif e0 == tri[2] && e1 == tri[3]
+                fer = (i << 2) | 1; break
+            elseif e0 == tri[3] && e1 == tri[1]
+                fer = (i << 2) | 2; break
+            end
+        end
+        if fer >= 0 && (fer >> 2) < 15
+            r = fer & 3
+            a, b, c = tri[rotations[r + 1] + 1], tri[rotations[r + 2] + 1], tri[rotations[r + 3] + 1]
+            fe = fer >> 2
+            fc = getv(c)
+            fec = (fc >= 1 && fc < fecmax) ? fc : (c == next ? (next += 0x00000001; 0) : 15)
+            if fec == 15 && version >= 1
+                if c + 0x00000001 == last
+                    fec = 13; last = c
+                end
+                if c == last + 0x00000001
+                    fec = 14; last = c
+                end
+            end
+            push!(code, UInt8((fe << 4) | fec))
+            fec == 15 && (_mo_enc_index!(data, c, last); last = c)
+            (fec == 0 || fec >= fecmax) && pushv!(c)
+            pushe!(c, b); pushe!(a, c)
+        else
+            rot = tri[2] == next ? 1 : (tri[3] == next ? 2 : 0)
+            a, b, c = tri[rotations[rot + 1] + 1], tri[rotations[rot + 2] + 1], tri[rotations[rot + 3] + 1]
+            reset = false
+            if a == 0 && b == 1 && c == 2 && next > 0 && version >= 1
+                reset = true; next = UInt32(0); fill!(fifo, 0xffffffff)
+            end
+            fb = getv(b); fc = getv(c)
+            fea = a == next ? (next += 0x00000001; 0) : 15
+            feb = (fb >= 0 && fb < 14) ? fb + 1 : (b == next ? (next += 0x00000001; 0) : 15)
+            fec = (fc >= 0 && fc < 14) ? fc + 1 : (c == next ? (next += 0x00000001; 0) : 15)
+            codeaux = UInt8((feb << 4) | fec)
+            ci = findfirst(==(codeaux), _MO_CODEAUX)
+            ci = ci === nothing ? -1 : ci - 1
+            if fea == 0 && ci >= 0 && ci < 14 && !reset
+                push!(code, UInt8((15 << 4) | ci))
+            else
+                push!(code, UInt8((15 << 4) | 14 | fea)); push!(data, codeaux)
+            end
+            fea == 15 && (_mo_enc_index!(data, a, last); last = a)
+            feb == 15 && (_mo_enc_index!(data, b, last); last = b)
+            fec == 15 && (_mo_enc_index!(data, c, last); last = c)
+            (fea == 0 || fea == 15) && pushv!(a)
+            (feb == 0 || feb == 15) && pushv!(b)
+            (fec == 0 || fec == 15) && pushv!(c)
+            pushe!(b, a); pushe!(c, b); pushe!(a, c)
+        end
+    end
+    return vcat(UInt8[0xe0 | version], code, data, _MO_CODEAUX)
+end
+
+function _mo_enc_index_sequence(indices::Vector{UInt32})
+    out = UInt8[0xd1]
+    last = UInt32[0, 0]; current = 0
+    for index in indices
+        cd = reinterpret(Int32, index - last[current + 1])
+        current ⊻= Int(abs(Int64(cd)) >= 30)
+        d = index - last[current + 1]
+        v = (d << 1) ⊻ reinterpret(UInt32, reinterpret(Int32, d) >> 31)
+        _mo_vbyte_enc!(out, (v << 1) | UInt32(current))
+        last[current + 1] = index
+    end
+    return append!(out, zeros(UInt8, 4))
+end
+
+_mo_index_bytes(ix::Vector{UInt32}, isz::Int) =
+    isz == 4 ? collect(reinterpret(UInt8, ix)) : collect(reinterpret(UInt8, UInt16.(ix .& 0xffff)))
+
+# The index codec may rotate a triangle (a, b, c) -> (b, c, a) or (c, a, b).
+function _mo_same_triangles(got::Vector{UInt8}, want::Vector{UInt8}, isz::Int)
+    length(got) == length(want) || return false
+    ix(b) = isz == 4 ? reinterpret(UInt32, b) : reinterpret(UInt16, b)
+    g, w = ix(got), ix(want)
+    for t in 0:3:(length(g) - 1)
+        a = (g[t + 1], g[t + 2], g[t + 3])
+        a in ((w[t + 1], w[t + 2], w[t + 3]), (w[t + 2], w[t + 3], w[t + 1]), (w[t + 3], w[t + 1], w[t + 2])) ||
+            return false
+    end
+    return true
+end
+
+# Cases: (name, kind, count, size, filter, stream, roundtrip) where kind is
+# :vertex, :index or :sequence and roundtrip the bytes the stream encodes
+# (nothing for filtered cases).
+function _mo_smooth(rng::_MoRng, count::Int, vs::Int, amp::Int)
+    v = zeros(UInt8, count * vs)
+    acc = _mo_bytes!(rng, vs)
+    for i in 0:(count - 1), k in 1:vs
+        acc[k] += UInt8(mod(_mo_rand!(rng) % (2amp + 1) - amp, 256))
+        v[i * vs + k] = acc[k]
+    end
+    return v
+end
+
+function _mo_cases()
+    rng = _MoRng(0x9e3779b9)
+    cases = Any[]
+    # vertex codec: sizes, counts across block boundaries, channels and data
+    for (vs, count, version, chans, kind) in (
+            (4, 0, 0, 0, :rand), (4, 1, 0, 0, :rand), (4, 17, 0, 0, :smooth), (8, 300, 0, 0, :smooth),
+            (12, 257, 0, 0, :rand), (16, 1000, 0, 0, :smooth), (36, 230, 0, 0, :smooth), (256, 70, 0, 0, :smooth),
+            (4, 0, 1, 0, :rand), (4, 1, 1, 0, :rand), (4, 600, 1, 0, :smooth), (8, 513, 1, 1, :smooth),
+            (12, 255, 1, 2, :smooth), (16, 700, 1, 3, :mixed), (20, 129, 1, 3, :zero), (64, 300, 1, 3, :smooth),
+            (256, 65, 1, 3, :mixed), (32, 16, 1, 3, :rand), (8, 1500, 1, 3, :smooth))
+        data = kind === :rand ? _mo_bytes!(rng, count * vs) :
+               kind === :zero ? repeat(_mo_bytes!(rng, vs), count) :
+               kind === :mixed ? (v = _mo_smooth(rng, count, vs, 3); v[1:2:end] .= 0x00; v) :
+               _mo_smooth(rng, count, vs, kind === :smooth ? 2 : 40)
+        channels = UInt8[chans == 3 ? UInt8[0, 1, 2 | ((_mo_rand!(rng) % 16) << 4)][_mo_rand!(rng) % 3 + 1] :
+                         chans == 2 ? UInt8(2 | (_mo_rand!(rng) % 16) << 4) : UInt8(chans) for _ in 1:(vs ÷ 4)]
+        noise = count % 2 == 1
+        s = _mo_enc_vertex(data, vs, version, rng; channels=channels, noise=noise)
+        push!(cases, ("v$(version)_$(vs)x$(count)_$(kind)_c$(chans)", :vertex, count, vs, :none, s, data))
+    end
+    # arbitrary channel bytes (rotation bits, ignored bits 2-3) and a base vertex unlike the first
+    data = _mo_smooth(rng, 100, 16, 5)
+    s = _mo_enc_vertex(data, 16, 1, rng; channels=UInt8[0xf2, 0x0c, 0x5d, 0x72], base=_mo_bytes!(rng, 16), noise=true)
+    push!(cases, ("v1_channel_bits", :vertex, 100, 16, :none, s, data))
+    # filters on random element bytes and on chosen edge values
+    for (filter, size) in ((:octahedral, 4), (:octahedral, 8), (:quaternion, 8), (:exponential, 4),
+                           (:exponential, 12), (:color, 4), (:color, 8))
+        for (kind, count) in ((:rand, 403), (:edge, 0))
+            data = if kind === :rand
+                _mo_bytes!(rng, count * size)
+            elseif filter === :octahedral && size == 4
+                UInt8[0, 0, 0, 5, 127, 0, 127, 1, 0x81, 0x81, 127, 0, 0, 0, 0x80, 9, 0x40, 0xc0, 0x3f, 0, 1, 0, 0, 0]
+            elseif filter === :octahedral
+                reinterpret(UInt8, Int16[0, 0, 0, 7, 32767, 0, 32767, 1, -32767, -32767, 32767, 2,
+                                         0, 0, -32768, 3, 100, -200, -1, 4, 32767, 32767, 32767, -1]) |> collect
+            elseif filter === :quaternion
+                reinterpret(UInt8, Int16[0, 0, 0, 0, 32767, 32767, 32767, 3, -32768, 1, 2, -1, 5, 6, 7, 1022,
+                                         100, 200, 300, 0x3ff1, 1, 1, 1, -32766, 0, 0, 0, 0x7ffe]) |> collect
+            elseif filter === :exponential
+                reinterpret(UInt8, UInt32[0x80000000, 0x80000001, 0x80ffffff, 0x00000000, 0x7f7fffff, 0x7f800000,
+                                          0x81000001, 0xff000003, 0xe9800000, 0x16123456, 0x00ffffff,
+                                          0x82000001]) |> collect
+            elseif size == 4
+                UInt8[0, 0, 0, 0, 255, 127, 127, 255, 0, 0x80, 0x80, 1, 200, 3, 0xfd, 0x7f, 17, 0, 0, 0x80, 255, 0x80, 0x7f, 64]
+            else
+                reinterpret(UInt8, UInt16[0, 0, 0, 0, 65535, 32767, 32767, 65535, 0, 0x8000, 0x8000, 1,
+                                          40000, 300, 0xfed4, 0x7fff, 1, 0, 0, 0x8000, 65535, 0x8000, 0x7fff, 3]) |> collect
+            end
+            count = length(data) ÷ size
+            s = _mo_enc_vertex(data, size, 1, rng; channels=zeros(UInt8, size ÷ 4))
+            push!(cases, ("f_$(filter)_$(size)_$(kind)", :vertex, count, size, filter, s, nothing))
+        end
+    end
+    # index buffers: a grid in strip order, a shuffled mesh with reuse, resets, large indices
+    grid = UInt32[]
+    for y in 0:9, x in 0:9
+        i = UInt32(y * 11 + x)
+        append!(grid, (i, i + 11, i + 1, i + 1, i + 11, i + 12))
+    end
+    shuffled = UInt32[]
+    for _ in 1:400
+        append!(shuffled, UInt32.((_mo_rand!(rng) % 60, _mo_rand!(rng) % 60, _mo_rand!(rng) % 60)))
+    end
+    resets = UInt32[0, 1, 2, 2, 1, 3, 0, 1, 2, 5, 6, 7, 0, 1, 2, 7, 6, 8, 9, 10, 11, 0, 1, 2]
+    big = UInt32[]
+    for _ in 1:150
+        b = UInt32(_mo_rand!(rng)) & 0xfffffff0
+        append!(big, (b, b + 0x00000001, b + 0x00000003, b + 0x00000003, b + 0x00000001, b + 0x00000005))
+    end
+    wrap = UInt32[0xffffffff, 0, 1, 1, 0, 0xfffffffe, 0x7fffffff, 0x80000000, 3]
+    strip = UInt32[]
+    for i in 0:200
+        append!(strip, isodd(i) ? (UInt32(i), UInt32(i + 2), UInt32(i + 1)) : (UInt32(i), UInt32(i + 1), UInt32(i + 2)))
+    end
+    for (name, ix) in (("grid", grid), ("shuffled", shuffled), ("resets", resets), ("big", big),
+                       ("wrap", wrap), ("strip", strip), ("empty", UInt32[]))
+        for version in (0, 1), isz in (2, 4)
+            s = _mo_enc_index_buffer(ix, version)
+            push!(cases, ("ib$(version)_$(name)_$(isz)", :index, length(ix), isz, :none, s, _mo_index_bytes(ix, isz)))
+        end
+    end
+    # index sequences: both baselines, large jumps, wraparound
+    seqs = (("lines", UInt32[i ÷ 2 + i % 2 for i in 0:500]),
+            ("jumps", UInt32[isodd(i) ? 100000 + i : i for i in 0:300]),
+            ("random", UInt32[UInt32(_mo_rand!(rng)) for _ in 1:200]),
+            ("wrap", UInt32[0xffffffff, 0, 0x80000000, 0x7fffffff, 1, 0xfffffff0]),
+            ("empty", UInt32[]))
+    for (name, ix) in seqs, isz in (2, 4)
+        # deltas of 2^30 or more lose their top bit in the format (v << 1 | baseline)
+        exact = isz == 2 || name in ("lines", "jumps", "empty")
+        push!(cases, ("seq_$(name)_$(isz)", :sequence, length(ix), isz, :none, _mo_enc_index_sequence(ix),
+                      exact ? _mo_index_bytes(ix, isz) : nothing))
+    end
+    return cases
+end
+
+# Fixed-seed mutations of the valid streams above, decoded by both decoders.
+function _mo_mutations(cases, n::Int)
+    rng = _MoRng(0x85ebca6b)
+    out = Any[]
+    for k in 1:n
+        name, kind, count, size, filter, s, _ = cases[_mo_rand!(rng) % length(cases) + 1]
+        b = copy(s)
+        isempty(b) && continue
+        for _ in 1:(1 + _mo_rand!(rng) % 3)
+            isempty(b) && break
+            p = _mo_rand!(rng) % length(b) + 1
+            r = _mo_rand!(rng) % 6
+            r == 0 ? (b[p] = UInt8(_mo_rand!(rng) & 0xff)) : r == 1 ? (b[p] ⊻= UInt8(1 << (_mo_rand!(rng) % 8))) :
+            r == 2 ? (b[p] = 0xff) : r == 3 ? (b[p] = 0x00) : r == 4 ? (b = b[1:p - 1]) : insert!(b, p, UInt8(_mo_rand!(rng) & 0xff))
+        end
+        push!(out, ("m$(k)_$name", kind, count, size, filter, b, nothing))
+    end
+    return out
+end
+
+# A glTF scene whose vertex, index and animation data are meshopt-compressed:
+# buffer 0 holds the streams, buffer 1 is the uri-less fallback buffer.
+_mo_json(x::AbstractString) = "\"" * x * "\""
+_mo_json(x::Bool) = x ? "true" : "false"
+_mo_json(x::Integer) = string(x)
+_mo_json(x::AbstractFloat) = string(Float64(x))
+_mo_json(x::AbstractVector) = "[" * join(map(_mo_json, x), ",") * "]"
+_mo_json(x::AbstractDict) = "{" * join([_mo_json(String(k)) * ":" * _mo_json(v) for (k, v) in sort!(collect(x); by=first)], ",") * "}"
+
+function _mo_gltf_doc(; glb::Bool=false)
+    rng = _MoRng(0x2545f491)
+    n = 50
+    bin = UInt8[]
+    views = Any[]
+    plain = 0                                    # running fallback offset
+    function view!(stream, count, stride, mode, filter, ext; target_stride=nothing)
+        while length(bin) % 4 != 0
+            push!(bin, 0x00)
+        end
+        e = Dict{String,Any}("buffer" => 0, "byteOffset" => length(bin), "byteLength" => length(stream),
+                             "byteStride" => stride, "count" => count, "mode" => mode)
+        filter == "NONE" || (e["filter"] = filter)
+        append!(bin, stream)
+        v = Dict{String,Any}("buffer" => 1, "byteOffset" => plain, "byteLength" => count * stride,
+                             "extensions" => Dict{String,Any}(ext => e))
+        target_stride === nothing || (v["byteStride"] = target_stride)
+        plain += count * stride
+        push!(views, v)
+        return length(views) - 1
+    end
+    w32(x::UInt32) = [(x >> (8j)) % UInt8 for j in 0:3]
+    # POSITION: exponential filter, 10-bit fraction, v1 codec (KHR)
+    pos = UInt8[]
+    pvals = Float64[]
+    for i in 0:(n - 1)
+        for c in (cos(i * 0.4) * (1 + i / 10), sin(i * 0.4) * (1 + i / 10), i / 7 - 3)
+            m = round(Int, c * 1024)
+            push!(pvals, m / 1024)
+            append!(pos, w32((UInt32(m & 0xffffff)) | (UInt32(0xf6) << 24)))
+        end
+    end
+    vpos = view!(_mo_enc_vertex(pos, 12, 1, rng; channels=UInt8[2, 2 | (8 << 4), 1]), n, 12,
+                 "ATTRIBUTES", "EXPONENTIAL", "KHR_meshopt_compression"; target_stride=12)
+    # NORMAL: octahedral 8-bit, v0 codec (EXT)
+    nrm = UInt8[]
+    for i in 0:(n - 1)
+        x = round(Int, 100 * cos(i * 0.9)); y = round(Int, (127 - abs(x)) * sin(i * 1.3))
+        append!(nrm, (x % UInt8, y % UInt8, 0x7f, 0x00))
+    end
+    vnrm = view!(_mo_enc_vertex(nrm, 4, 0, rng), n, 4, "ATTRIBUTES", "OCTAHEDRAL", "EXT_meshopt_compression";
+                 target_stride=4)
+    # TEXCOORD_0: unsigned short, no filter (EXT)
+    uv = collect(reinterpret(UInt8, UInt16[UInt16((i * 1301 + c * 17) % 65536) for i in 0:(n - 1) for c in 0:1]))
+    vuv = view!(_mo_enc_vertex(uv, 4, 0, rng), n, 4, "ATTRIBUTES", "NONE", "EXT_meshopt_compression";
+                target_stride=4)
+    # COLOR_0: YCoCg colour filter, 8-bit (KHR)
+    col = UInt8[]
+    for i in 0:(n - 1)
+        append!(col, (UInt8(60 + i), UInt8(i * 5 % 128), UInt8((200 - 3i) % 128), 0xff))
+    end
+    vcol = view!(_mo_enc_vertex(col, 4, 1, rng; channels=UInt8[0]), n, 4, "ATTRIBUTES", "COLOR",
+                 "KHR_meshopt_compression"; target_stride=4)
+    # indices: TRIANGLES (16-bit) and INDICES (32-bit)
+    tris = UInt32[]
+    for i in 0:(n - 3)
+        append!(tris, isodd(i) ? (i, i + 2, i + 1) : (i, i + 1, i + 2))
+    end
+    vtri = view!(_mo_enc_index_buffer(tris, 1), length(tris), 2, "TRIANGLES", "NONE", "EXT_meshopt_compression")
+    vseq = view!(_mo_enc_index_sequence(reverse(tris)), length(tris), 4, "INDICES", "NONE",
+                 "KHR_meshopt_compression")
+    # animation: times and quaternion-filtered rotations
+    k = 6
+    times = reduce(vcat, [w32(reinterpret(UInt32, Float32(t / 4))) for t in 0:(k - 1)])
+    vtime = view!(_mo_enc_vertex(times, 4, 1, rng; channels=UInt8[2]), k, 4, "ATTRIBUTES", "NONE",
+                  "EXT_meshopt_compression")
+    quat = collect(reinterpret(UInt8, Int16[v for t in 0:(k - 1) for v in
+                                            (Int16(t * 900 - 2000), Int16(1500 - t * 300), Int16(t * 100), Int16(((t % 4) | (1020 << 2)) % Int16))]))
+    vquat = view!(_mo_enc_vertex(quat, 8, 1, rng; channels=UInt8[1, 1]), k, 8, "ATTRIBUTES", "QUATERNION",
+                  "KHR_meshopt_compression")
+    acc(view, ctype, count, type; normalized=false) =
+        (a = Dict{String,Any}("bufferView" => view, "componentType" => ctype, "count" => count, "type" => type);
+         normalized && (a["normalized"] = true); a)
+    lo = [minimum(pvals[c:3:end]) for c in 1:3]
+    hi = [maximum(pvals[c:3:end]) for c in 1:3]
+    accessors = Any[
+        merge(acc(vpos, 5126, n, "VEC3"), Dict{String,Any}("min" => lo, "max" => hi)),
+        acc(vnrm, 5120, n, "VEC3"; normalized=true),
+        acc(vuv, 5123, n, "VEC2"; normalized=true),
+        acc(vcol, 5121, n, "VEC4"; normalized=true),
+        acc(vtri, 5123, length(tris), "SCALAR"),
+        acc(vseq, 5125, length(tris), "SCALAR"),
+        merge(acc(vtime, 5126, k, "SCALAR"), Dict{String,Any}("min" => [0.0], "max" => [(k - 1) / 4])),
+        acc(vquat, 5122, k, "VEC4"; normalized=true)]
+    attrs = Dict{String,Any}("POSITION" => 0, "NORMAL" => 1, "TEXCOORD_0" => 2, "COLOR_0" => 3)
+    exts = ["EXT_meshopt_compression", "KHR_meshopt_compression", "KHR_mesh_quantization"]
+    fallback = Dict{String,Any}("byteLength" => plain, "extensions" => Dict{String,Any}(
+        "EXT_meshopt_compression" => Dict{String,Any}("fallback" => true),
+        "KHR_meshopt_compression" => Dict{String,Any}("fallback" => true)))
+    while length(bin) % 4 != 0
+        push!(bin, 0x00)
+    end
+    main = glb ? Dict{String,Any}("byteLength" => length(bin)) :
+           Dict{String,Any}("byteLength" => length(bin),
+                            "uri" => "data:application/octet-stream;base64," * base64encode(bin))
+    doc = Dict{String,Any}(
+        "asset" => Dict{String,Any}("version" => "2.0"), "extensionsUsed" => exts, "extensionsRequired" => exts,
+        "scene" => 0, "scenes" => [Dict{String,Any}("nodes" => [0])],
+        "nodes" => [Dict{String,Any}("mesh" => 0, "name" => "m")],
+        "meshes" => [Dict{String,Any}("primitives" => [Dict{String,Any}("attributes" => attrs, "indices" => 4),
+                                                       Dict{String,Any}("attributes" => attrs, "indices" => 5)])],
+        "animations" => [Dict{String,Any}("name" => "spin",
+            "samplers" => [Dict{String,Any}("input" => 6, "output" => 7)],
+            "channels" => [Dict{String,Any}("sampler" => 0, "target" => Dict{String,Any}("node" => 0, "path" => "rotation"))])],
+        "accessors" => accessors, "bufferViews" => views, "buffers" => [main, fallback])
+    json = _mo_json(doc)
+    glb || return Vector{UInt8}(codeunits(json)), bin
+    jb = Vector{UInt8}(codeunits(json))
+    while length(jb) % 4 != 0
+        push!(jb, 0x20)
+    end
+    u32(x) = [(UInt32(x) >> (8j)) % UInt8 for j in 0:3]
+    total = 12 + 8 + length(jb) + 8 + length(bin)
+    return vcat(u32(0x46546c67), u32(2), u32(total), u32(length(jb)), u32(0x4e4f534a), jb,
+                u32(length(bin)), u32(0x004e4942), bin), bin
+end
+
+# SHA-256 of the wasm decoder output for each _mo_cases() stream.
+const _MO_WASM_SHA256 = Dict(
+    "v0_4x0_rand_c0" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "v0_4x1_rand_c0" => "c39b44168e0d050c126b49d56d1d3ef2bf4e07a2881e30822510ec97e2b8a169",
+    "v0_4x17_smooth_c0" => "edc0d244dfc75b57c20b2d6d691d649d26719a4c59e3404b8d4628d10c35f109",
+    "v0_8x300_smooth_c0" => "38311b024ed6102c01dd1f25901ac46d76f3cd4f524e91ab153ded8e972f56d2",
+    "v0_12x257_rand_c0" => "d162fd7bd4efeffe8e38a7268053271e7fe1157f0373e52498898c810453387a",
+    "v0_16x1000_smooth_c0" => "cbb4354f275ea43c3b73d434e221b8842a39cc41b04021d98b754f0270818fb7",
+    "v0_36x230_smooth_c0" => "24b9954de5d8e79f536fdf4a87aa044d17727ead2b90e21b83d1bc319f4faa1c",
+    "v0_256x70_smooth_c0" => "491cb129a7a3085ac3df635bafa2bbf6021b7ba43bb03d9857ba2660fd6c3159",
+    "v1_4x0_rand_c0" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "v1_4x1_rand_c0" => "0da10bad86d6755c6318236fd7c53ee587377d3bd7cd8aea323159adf414da49",
+    "v1_4x600_smooth_c0" => "43587028cd4c7488051dc6f17e6159d8bdbb76c91f3fe97ce07691b479a85908",
+    "v1_8x513_smooth_c1" => "a825f9454ad0395512455e2d0537934f70274dc70bc0b5bae6ad83caa2800f32",
+    "v1_12x255_smooth_c2" => "6167700e4472c8486fb4e0ec2ad788fe12de839a0a39009349c3f34e096e5f7f",
+    "v1_16x700_mixed_c3" => "83450a9ad34b5b32579a56bc42588a9b1d4a2c6839093a8c2d06954c66795341",
+    "v1_20x129_zero_c3" => "7e589ddad4bbc67680e25b7cda8c2e59ac2a5ebaffc891b1de61c83d83737757",
+    "v1_64x300_smooth_c3" => "09df256e283ef2fa7705998302ca36c851e22f74af0dbdddcb046077b0ddaf2a",
+    "v1_256x65_mixed_c3" => "29cd534c78f4e4e1d8a2b6baf8fcb26d88cb100664ee1b9a9000cd3dab057720",
+    "v1_32x16_rand_c3" => "bfc52ae9c103bc9e9caab791fa3ba907bfbb4ea8034bd36c726e02e78488c679",
+    "v1_8x1500_smooth_c3" => "14f7f183a72b25bf1e229d8061d36a2a8b52599a2d6e5e563a9a81294879a495",
+    "v1_channel_bits" => "3ae46b6a270f3b3bfb172557568c3f84793c9539b8529abc1127ed4eed6be4c7",
+    "f_octahedral_4_rand" => "2f69e75c234e0e4d201214dc9cb92c5694f966d34cb77e5e20a3d774299fccd8",
+    "f_octahedral_4_edge" => "724bbb9c75c5cd122dfdfec9d3c8301539302de6c612bdb29c684378f42e55cd",
+    "f_octahedral_8_rand" => "c00a3955e4cb5947c9a8b16f639ea979fe9059bee7229aa46f0ea044ffc41c67",
+    "f_octahedral_8_edge" => "74ad3d73f60bc6ecf343b6604b9039114b6e573ff3538f5bad76e91e1d88de79",
+    "f_quaternion_8_rand" => "47f30b10476087502dec68f2c919256f05f934ab2c9e7f09cc8c586ff389f895",
+    "f_quaternion_8_edge" => "6c6cb5402081fe96b37965ac6081bb849ccaa4c943a5523e56c81b8697d74538",
+    "f_exponential_4_rand" => "90efc198e1a2285dd063d7db1c3411217042c7b4d4a3616b795a74ff40e61383",
+    "f_exponential_4_edge" => "691ae5206929eaeb92f4276a798718a27c9e7ac6c61544e9609cd0f758760ded",
+    "f_exponential_12_rand" => "ffb215d7adf7f8c77104cd483fe69a0f9eeeda768becb1a925c60b0de2533c78",
+    "f_exponential_12_edge" => "691ae5206929eaeb92f4276a798718a27c9e7ac6c61544e9609cd0f758760ded",
+    "f_color_4_rand" => "7b00da0cd3c7dfd950cc21d0fcccc0966b4efdce4a1066314ec0bf525c248ecf",
+    "f_color_4_edge" => "a975858dad1c3ce4d0f60c86d351f04850840f6c2ae7ee0e034db5dc151aa0d2",
+    "f_color_8_rand" => "07bca8ffe6c213e5437330f140480e886d2d89637b1925f1a86fc43d53b14498",
+    "f_color_8_edge" => "56a4f2af7a68a1b183745213d3c2c75e2333a4b0e41ae90251c94036fa0c884a",
+    "ib0_grid_2" => "10f9139c4898d5beaa6a25feaed1626713abaa4841ba771f6b558b19a6fc7f89",
+    "ib0_grid_4" => "cbde35849796fc95dd5ab34d9557081f3178309b1106a5113c938b99a7607600",
+    "ib1_grid_2" => "10f9139c4898d5beaa6a25feaed1626713abaa4841ba771f6b558b19a6fc7f89",
+    "ib1_grid_4" => "cbde35849796fc95dd5ab34d9557081f3178309b1106a5113c938b99a7607600",
+    "ib0_shuffled_2" => "427654df0d05aac5f6314997a08ff7c319c99fac3f4562d6d3cbeb0e4cbb5af2",
+    "ib0_shuffled_4" => "fc98a24e14b0ad9bb49bc8d2a7589c4641fe035661190c2eeccbb9b1acc16831",
+    "ib1_shuffled_2" => "427654df0d05aac5f6314997a08ff7c319c99fac3f4562d6d3cbeb0e4cbb5af2",
+    "ib1_shuffled_4" => "fc98a24e14b0ad9bb49bc8d2a7589c4641fe035661190c2eeccbb9b1acc16831",
+    "ib0_resets_2" => "576144f4ed206241d9a7e9e8b1821726d01a6923f04bc2e4984f90c4b91ab987",
+    "ib0_resets_4" => "627ee3bea96cbf07b2bcff861239d51c43dd7cdd6d1f63a69460a66757673de6",
+    "ib1_resets_2" => "576144f4ed206241d9a7e9e8b1821726d01a6923f04bc2e4984f90c4b91ab987",
+    "ib1_resets_4" => "627ee3bea96cbf07b2bcff861239d51c43dd7cdd6d1f63a69460a66757673de6",
+    "ib0_big_2" => "d67da7f9653924e654ea2d6d722f915f90306ef02dc398330775bc28afc5cc8d",
+    "ib0_big_4" => "958be30972d37be2417ab1dccf762723a4d5b42655166b8aaf13324e225e33e1",
+    "ib1_big_2" => "d67da7f9653924e654ea2d6d722f915f90306ef02dc398330775bc28afc5cc8d",
+    "ib1_big_4" => "958be30972d37be2417ab1dccf762723a4d5b42655166b8aaf13324e225e33e1",
+    "ib0_wrap_2" => "f3de68a6f064bb10dadbbdf4b23dbd19eaaec6b4ac84c422d66593082a15e982",
+    "ib0_wrap_4" => "6f6dc1ded8175b61114859c46875860d2a6c1f837300f40253d0f74c29a93894",
+    "ib1_wrap_2" => "f3de68a6f064bb10dadbbdf4b23dbd19eaaec6b4ac84c422d66593082a15e982",
+    "ib1_wrap_4" => "6f6dc1ded8175b61114859c46875860d2a6c1f837300f40253d0f74c29a93894",
+    "ib0_strip_2" => "34d5813ebc899248a9d659e8b55882dab7242c310a27ea39844df66ede88e228",
+    "ib0_strip_4" => "9d80b7dc96b89d5dcdbe13d0c202468aefc7d6204b002887993d7b4a9f07269d",
+    "ib1_strip_2" => "34d5813ebc899248a9d659e8b55882dab7242c310a27ea39844df66ede88e228",
+    "ib1_strip_4" => "9d80b7dc96b89d5dcdbe13d0c202468aefc7d6204b002887993d7b4a9f07269d",
+    "ib0_empty_2" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ib0_empty_4" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ib1_empty_2" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ib1_empty_4" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "seq_lines_2" => "9b1d0e916e68feda1256ba950b564f4d77ee43c2a337d905d18893e2aaf394d3",
+    "seq_lines_4" => "a1f536a4983b12e8afae8f1ef03a23b25154a70955393c530e66584cba9439d9",
+    "seq_jumps_2" => "8557f65bea72ac65ed97a13bba0aaa664ce782f1b2e05f1216f2007488fae4a6",
+    "seq_jumps_4" => "e01fccb65a5b8b600fd121960589a7b303b34df6a5f31a085e6aa7cf7252d246",
+    "seq_random_2" => "3029e0bebb0d4bf4caaa629ffa0ced4a9dcbe38be58d4386a32abf9db346ff1d",
+    "seq_random_4" => "512ad411215ff6357143ebee925992cbf7510fae081da4aeddc45d4be38b0249",
+    "seq_wrap_2" => "8b2376dbd8e0d206e84d728b23ccc5436f2819f8a0bb06028e61c84a51cd80be",
+    "seq_wrap_4" => "eeb609f933b1f5dcc7777d261c0d8fa1fd24177d541ae844357348a1b7da1ca1",
+    "seq_empty_2" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "seq_empty_4" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+)
+
+_mo_decode(kind, count, size, filter, s) =
+    kind === :vertex ? Diff3D.meshopt_decode_vertex_buffer(s, count, size; filter=filter) :
+    kind === :index ? Diff3D.meshopt_decode_index_buffer(s, count, size) :
+    Diff3D.meshopt_decode_index_sequence(s, count, size)
+
+@testset "meshopt decoders match the three.js wasm decoder" begin
+    cases = _mo_cases()
+    @test length(cases) == length(_MO_WASM_SHA256) == 72
+    for (name, kind, count, size, filter, s, rt) in cases
+        out = _mo_decode(kind, count, size, filter, s)
+        @test (name, bytes2hex(sha256(out))) == (name, _MO_WASM_SHA256[name])
+        # the generator's input comes back (the index codec may rotate a triangle)
+        rt === nothing ||
+            @test (name, kind === :index ? _mo_same_triangles(out, rt, size) : out == rt) == (name, true)
+    end
+    # any one-based byte vector is accepted
+    name, _, count, size, _, s, rt = cases[12]
+    @test Diff3D.meshopt_decode_vertex_buffer(view(vcat(0x00, s), 2:(length(s) + 1)), count, size) == rt
+    # MeshoptDecoder.decodeGltfBuffer modes (meshopt_decoder.module.js `decoders`)
+    by = Dict(c[1] => c for c in cases)
+    @test Diff3D.meshopt_decode_gltf_buffer(by["ib1_grid_2"][6], 600, 2, "TRIANGLES") ==
+          Diff3D.meshopt_decode_index_buffer(by["ib1_grid_2"][6], 600, 2)
+    @test Diff3D.meshopt_decode_gltf_buffer(by["seq_jumps_4"][6], 301, 4, "INDICES", "NONE") == by["seq_jumps_4"][7]
+    q = by["f_quaternion_8_rand"]
+    @test Diff3D.meshopt_decode_gltf_buffer(q[6], q[3], 8, "ATTRIBUTES", "QUATERNION") ==
+          Diff3D.meshopt_decode_vertex_buffer(q[6], q[3], 8; filter=:quaternion)
+end
+
+# Decoded bytes of the f_*_edge cases from the wasm build three.js loads where
+# WebAssembly SIMD exists (Node 26). The base (non-SIMD) build rounds with
+# +0.5 and truncation and differs in the 16-bit octahedral, quaternion and
+# colour elements marked below.
+const _MO_EDGE_SIMD = Dict(
+    "f_octahedral_4_edge" => "000000057f00000100008100b7b7b709fe02810000a6a600",
+    # element 4 has z = 0x8000: the SIMD kernel reads z & 0x7fff = 0 (a zero vector)
+    "f_octahedral_8_edge" => "0000000000000700ff7f00000000010000000000018002000000000000000300650036fffe7f0400000000000180ffff",
+    "f_quaternion_8_edge" => "ff7f000000000000295829582958000089037ea5fc4a000088009f00fe7f7100a901fb7f8e001b01ffffffff0180ffff00000000ff7f0000",
+    "f_exponential_4_edge" => "0000c07f000080ff0000807f000000000000807f000080ff000000000000c03f000080bfb0a29154000080bf00008000",
+    "f_exponential_12_edge" => "0000c07f000080ff0000807f000000000000807f000080ff000000000000c03f000080bfb0a29154000080bf00008000",
+    "f_color_4_edge" => "00000000ff7e01ff008000ff9e8c92ff1111110000ff0200",
+    "f_color_8_edge" => "0000000000000000fffffe7f0100ffff0000007f805fffff313d29368138ffff01000100010000000000d6be002affff")
+
+@testset "meshopt filters follow the wasm SIMD kernels" begin
+    by = Dict(c[1] => c for c in _mo_cases())
+    for (name, hex) in _MO_EDGE_SIMD
+        _, _, count, size, filter, s, _ = by[name]
+        @test (name, bytes2hex(Diff3D.meshopt_decode_vertex_buffer(s, count, size; filter=filter))) == (name, hex)
+    end
+    # vertexfilter.cpp decodeFilterExp: bits(2^e) * float(m) for e = v >> 24 and
+    # the sign-extended 24-bit m; e = -128 gives -Inf * m (NaN for m = 0).
+    out = reinterpret(Float32, Diff3D.meshopt_decode_vertex_buffer(by["f_exponential_4_edge"][6], 12, 4;
+                                                                    filter=:exponential))
+    @test out[8] == 1.5f0 && out[9] == -1.0f0 && out[10] == Float32(0x123456) * 2.0f0^22 && out[12] == 2.0f0^-126
+    @test isnan(out[1]) && out[2] == -Inf32 && out[3] == Inf32 && out[5] == Inf32 && out[6] == -Inf32
+    @test out[7] === 0.0f0
+    # octahedral (127, 0, 127) has z = 127 - 127 = 0 and decodes to (127, 0, 0)
+    oct = Diff3D.meshopt_decode_vertex_buffer(by["f_octahedral_4_edge"][6], 6, 4; filter=:octahedral)
+    @test oct[5:8] == UInt8[127, 0, 0, 1]
+end
+
+# SHA-256 of `parser.getDependency('bufferView', i)` for the views of
+# _mo_gltf_doc, from three.js r186 GLTFLoader with setMeshoptDecoder
+# (GLTFLoader.js:1597-1675) under Node 26; .gltf and .glb give the same bytes.
+const _MO_THREE_VIEW_SHA256 = [
+    "5fe19049769d9d87b38777cdcb12598530d2753a25f0b6053d7f5483f9cade0a",
+    "bd429510f70834e1d38532a603130520cf22645a1193e0fecc8c7c47b53bb8c6",
+    "e514d77db4bf716df78d156fbca71bdd09f1faab6957d7a878f10d713b64cf94",
+    "2e5f35a38a0e1f5fa6c3e0827736d3a28d0be1ca57b98912f036ea4b7bdde93c",
+    "888f71ce5e94531e1166d68049968c0a0bb759562f03ca370991642c02670d42",
+    "5bce6144d00654e14a14c2501b63cb209ee02b86b8174307240d7fb7d5404396",
+    "b1290cd43eac8e2fa4ad8d45d9f79f8868fc8a6e08c627c33557814743ffdf3e",
+    "e2c8f07ee82aba33575c9f0f68527b7bb7e26b6a768113893ac8858abaff1c00"]
+
+@testset "glTF EXT_meshopt_compression and KHR_meshopt_compression match three.js" begin
+    @test "EXT_meshopt_compression" in Diff3D._GLTF_SUPPORTED_EXTENSIONS
+    @test "KHR_meshopt_compression" in Diff3D._GLTF_SUPPORTED_EXTENSIONS
+    dir = mktempdir()
+    g, _ = _mo_gltf_doc()
+    b, _ = _mo_gltf_doc(; glb=true)
+    write(joinpath(dir, "scene.gltf"), g)
+    write(joinpath(dir, "scene.glb"), b)
+    doc = Diff3D._json_parse(String(copy(g)))
+    raw = [Diff3D._gltf_read_buffer(x, dir) for x in Diff3D._gltf_document_buffers(doc)]
+    @test isempty(raw[2])                                   # the fallback buffer is not read
+    bufs = Diff3D._gltf_meshopt_buffers(doc, raw)
+    decoded = [bufs[v["buffer"] + 1][(v["byteOffset"] + 1):(v["byteOffset"] + v["byteLength"])]
+               for v in doc["bufferViews"]]
+    @test bytes2hex.(sha256.(decoded)) == _MO_THREE_VIEW_SHA256
+    for asset in (load_gltf_asset(joinpath(dir, "scene.gltf")), load_glb_asset(joinpath(dir, "scene.glb")))
+        meshes = only(get_children(asset.scene)).children
+        geo = meshes[1].geometry
+        # three.js BufferAttribute.getComponent values (Node 26); indices are 1-based here
+        @test geo.positions[1:6] == [1, 0, -3, 1.0126953125, 0.4287109375, -2.857421875]
+        @test geo.positions == Float64.(reinterpret(Float32, decoded[1]))
+        @test geo.indices[1:6] == [0, 1, 2, 2, 1, 3] .+ 1
+        @test meshes[2].geometry.indices[1:6] == [48, 49, 47, 48, 47, 46] .+ 1
+        @test geo.normals[1:6] == [0.968503937007874, 0, 0.25984251968503935, 0.7007874015748031,
+                                   0.7086614173228346, 0.023622047244094488]
+        @test geo.uvs[1:4] == [0, 0.00025940337224383917, 0.019851987487602044, 0.020111390859845885]
+        @test get_attribute(geo, :color).data[1:8] ==
+              [0.9568627450980393, 0.5176470588235295, 0.9568627450980393, 1, 0.9921568627450981,
+               0.5098039215686274, 0.9529411764705882, 1]
+        track = only(only(asset.animations).tracks)
+        @test track.times == [0, 0.25, 0.5, 0.75, 1, 1.25]
+        # three.js keeps the quaternion components as read; Diff3D's rotation
+        # tracks hold unit quaternions (unchanged by this extension).
+        for (q, t) in zip(track.values[1:2], ([0.9014252424240112, -0.34635457396507263, 0.2597735524177551, 0.0],
+                                              [0.01730399578809738, 0.9592882990837097, -0.1904965341091156,
+                                               0.20783105492591858]))
+            @test [q.x, q.y, q.z, q.w] ≈ t ./ sqrt(sum(abs2, t)) atol = 1e-6
+        end
+    end
+    # Malformed extension objects and streams raise an ArgumentError
+    function edited(f)
+        d = Diff3D._json_parse(String(copy(g)))
+        f(d)
+        path = joinpath(dir, "edited.gltf")
+        write(path, _mo_json(d))
+        return path
+    end
+    ext(d, i) = first(values(d["bufferViews"][i + 1]["extensions"]))
+    for f in (d -> ext(d, 0)["byteLength"] = 10^9, d -> ext(d, 0)["byteOffset"] = 4,
+              d -> ext(d, 0)["mode"] = "POINTS", d -> delete!(ext(d, 0), "count"), d -> ext(d, 0)["count"] = -1,
+              d -> ext(d, 0)["buffer"] = 7, d -> ext(d, 0)["buffer"] = 1, d -> ext(d, 0)["byteStride"] = 6,
+              d -> ext(d, 0)["mode"] = 1, d -> ext(d, 4)["filter"] = "OCTAHEDRAL", d -> ext(d, 0)["filter"] = "SPIRAL",
+              d -> ext(d, 0)["count"] = 300, d -> d["bufferViews"][1]["extensions"]["KHR_meshopt_compression"] = 3)
+        @test_throws ArgumentError load_gltf(edited(f))
+    end
+    # a plain buffer view into the fallback buffer has no bytes to read
+    @test_throws "exceeds buffer length" load_gltf(edited(d -> delete!(d["bufferViews"][1], "extensions")))
+end
+
+function _mo_allocations(f)
+    try f() catch end
+    return @allocated try f() catch end
+end
+
+@testset "meshopt hostile streams raise ArgumentError" begin
+    by = Dict(c[1] => c for c in _mo_cases())
+    v1 = by["v1_4x600_smooth_c0"][6]
+    v0 = by["v0_16x1000_smooth_c0"][6]
+    vb(s, n=600, size=4; kw...) = Diff3D.meshopt_decode_vertex_buffer(s, n, size; kw...)
+    @test vb(v1) == by["v1_4x600_smooth_c0"][7]
+    # vertexcodec.cpp meshopt_decodeVertexBuffer return codes -1/-2/-3
+    for s in (UInt8[], vcat(0xb1, v1[2:end]), vcat(0xa2, v1[2:end]), v1[1:(end - 1)], vcat(v1, 0x00),
+              v1[1:30], vcat(0xa1, zeros(UInt8, 23)), (c = copy(v1); c[end] = 0x03; c))
+        @test_throws ArgumentError vb(s)
+    end
+    @test_throws ArgumentError vb(v1, 857)                              # one block more than encoded
+    @test_throws ArgumentError vb(v1, -1)
+    for size in (0, 6, 260)
+        @test_throws ArgumentError vb(v1, 600, size)
+    end
+    @test_throws ArgumentError vb(v1; filter=:quaternion)               # quaternion needs 8 bytes
+    @test_throws ArgumentError vb(v1; filter=:bogus)
+    @test_throws ArgumentError vb(by["v0_12x257_rand_c0"][6], 257, 12; filter=:octahedral)
+    @test_throws ArgumentError vb(by["v0_12x257_rand_c0"][6], 257, 12; filter=:color)
+    # a stream far too short for its count fails before the output is allocated
+    tiny = vcat(0xa1, zeros(UInt8, 39))
+    for n in (10^12, typemax(Int))
+        @test_throws ArgumentError vb(tiny, n, 16)
+        @test _mo_allocations(() -> vb(tiny, n, 16)) < 4096
+    end
+    # index buffers (indexcodec.cpp meshopt_decodeIndexBuffer)
+    ib = by["ib1_grid_4"][6]
+    ixb(s, n=600, size=4) = Diff3D.meshopt_decode_index_buffer(s, n, size)
+    for s in (UInt8[], vcat(0xd1, ib[2:end]), vcat(0xe2, ib[2:end]), ib[1:(end - 1)], vcat(ib, 0x00), ib[1:216])
+        @test_throws ArgumentError ixb(s)
+    end
+    @test_throws ArgumentError ixb(ib, 601)
+    @test_throws ArgumentError ixb(ib, 600, 3)
+    @test_throws ArgumentError ixb(ib, 3 * 10^12)
+    @test _mo_allocations(() -> ixb(ib, 3 * 10^12)) < 4096
+    # index sequences (meshopt_decodeIndexSequence)
+    sq = by["seq_lines_4"][6]
+    sqb(s, n=501, size=4) = Diff3D.meshopt_decode_index_sequence(s, n, size)
+    for s in (UInt8[], vcat(0xe1, sq[2:end]), vcat(0xd2, sq[2:end]), sq[1:(end - 1)], vcat(sq, 0x00))
+        @test_throws ArgumentError sqb(s)
+    end
+    @test_throws ArgumentError sqb(sq, 502)
+    @test_throws ArgumentError sqb(sq, 501, 1)
+    @test_throws ArgumentError sqb(sq, 10^15)
+    @test _mo_allocations(() -> sqb(sq, 10^15)) < 4096
+    # glTF modes and filters (KHR_meshopt_compression README constraints)
+    gb(args...) = Diff3D.meshopt_decode_gltf_buffer(args...)
+    @test_throws ArgumentError gb(ib, 600, 4, "STRIP")
+    @test_throws ArgumentError gb(ib, 600, 4, "TRIANGLES", "OCTAHEDRAL")
+    @test_throws ArgumentError gb(sq, 501, 4, "INDICES", "EXPONENTIAL")
+    @test_throws ArgumentError gb(v1, 600, 4, "ATTRIBUTES", "octahedral")
+    # decoding allocates the output and fixed scratch, not per element
+    @test _mo_allocations(() -> vb(v0, 1000, 16)) <= 16000 + 8192
+    @test _mo_allocations(() -> ixb(ib)) <= 2400 + 4096
+    # fixed-seed mutations of the streams above; the wasm decoder gave the
+    # same result (bytes or failure) for each: 666 decode, 1334 fail
+    statuses = String[]
+    others = String[]
+    for (name, kind, count, size, filter, s, _) in _mo_mutations(_mo_cases(), 2000)
+        push!(statuses, try
+            bytes2hex(sha256(_mo_decode(kind, count, size, filter, s)))
+        catch err
+            err isa ArgumentError || push!(others, "$name: $(typeof(err))")
+            "error"
+        end)
+    end
+    @test isempty(others)
+    @test count(!=("error"), statuses) == 666
+    @test bytes2hex(sha256(join(statuses, "\n"))) == "31b62ae80399881450211336753dde95aba0a092c1f3ce4cb974eb5912e4f388"
 end

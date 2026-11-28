@@ -1,6 +1,9 @@
 # --------------------------------------------------------------------------
 # Image and texture loaders ported from three.js r186 examples/jsm: TIFF
-# (TIFFLoader.js over UTIF, examples/jsm/libs/utif.module.js).
+# (TIFFLoader.js over UTIF, examples/jsm/libs/utif.module.js), cube textures
+# (CubeTextureLoader, HDRCubeTextureLoader.js), Ultra HDR (UltraHDRLoader.js),
+# and the meshopt decoders (examples/jsm/libs/meshopt_decoder.module.js) with
+# the glTF EXT_/KHR_meshopt_compression buffer view hook.
 # Malformed and unsupported files raise an ArgumentError.
 # --------------------------------------------------------------------------
 
@@ -1888,3 +1891,734 @@ UltraHDRLoader(path::AbstractString; type::Symbol=:half, colorspace::Symbol=:lin
                wrap_t=:clamp, min_filter=:linear_mipmap_linear, mag_filter=:linear, kwargs...) =
     Texture(load_ultrahdr(path; type=type); colorspace=colorspace, wrap_s=wrap_s, wrap_t=wrap_t,
             min_filter=min_filter, mag_filter=mag_filter, kwargs...)
+
+# ============================== meshopt ==============================
+# The meshoptimizer 1.1 decoders that three.js r186 ships compiled to
+# WebAssembly in examples/jsm/libs/meshopt_decoder.module.js (decodeVertexBuffer,
+# decodeIndexBuffer, decodeIndexSequence, decodeGltfBuffer), ported from
+# meshoptimizer src/vertexcodec.cpp, src/indexcodec.cpp and src/vertexfilter.cpp.
+# The module instantiates the wasm build with SIMD wherever WebAssembly SIMD is
+# available (meshopt_decoder.module.js: `WebAssembly.validate(detector)`), so
+# the filters reproduce the SIMD kernels of vertexfilter.cpp (SIMD_WASM): float
+# results are rounded to integers by adding 3 << 22 (round half to even, low
+# bits kept), the octahedral 16-bit filter reads z as its low 15 bits, and the
+# quaternion filter sums squares in the kernel's order. Malformed streams raise
+# an ArgumentError where the wasm build returns a negative code.
+
+const _MO_FSNAP = 12582912.0f0          # Float32(3 << 22): vertexfilter.cpp `fsnap`
+const _MO_QUAT_SCALE = 32767.0f0 / sqrt(2.0f0)
+const _MO_BITS_V0 = (0, 2, 4, 8)        # vertexcodec.cpp kBitsV0
+const _MO_BITS_V1 = (0, 1, 2, 4, 8)     # vertexcodec.cpp kBitsV1
+const _MO_FILTERS = (:none, :octahedral, :quaternion, :exponential, :color)
+
+@noinline function _mo_malformed(what::AbstractString, code::Int)
+    reason = code == -1 ? "unsupported header or version" :
+             code == -2 ? "data ends early or is invalid" : "trailing data does not match the format"
+    throw(ArgumentError("meshopt: malformed $what data (code $code: $reason)"))
+end
+
+function _mo_check_counts(count::Integer, size::Integer)
+    count >= 0 || _image_format_error("meshopt: count must be non-negative, got $count")
+    size > 0 || _image_format_error("meshopt: element size must be positive, got $size")
+    count <= typemax(Int) && size <= typemax(Int) ||
+        _image_format_error("meshopt: count or element size is too large")
+    return Int(count), Int(size)
+end
+
+# Low bits of the float->int rounding of vertexfilter.cpp's SIMD kernels:
+# bits(v + 3 << 22) holds round-half-even(v) in its low mantissa bits. A NaN
+# (from 0 * Inf when a length or alpha scale is zero) gives a quiet NaN whose
+# low bits are 0 on every target; it is mapped to 0 explicitly.
+@inline function _mo_snap(v::Float32)
+    r = v + _MO_FSNAP
+    return isnan(r) ? UInt32(0) : reinterpret(UInt32, r)
+end
+
+@inline _mo_u16(b, o::Int) = UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
+@inline _mo_i16(b, o::Int) = reinterpret(Int16, _mo_u16(b, o))
+@inline function _mo_put16!(b, o::Int, v::UInt32)
+    b[o] = v % UInt8
+    b[o + 1] = (v >> 8) % UInt8
+    return nothing
+end
+
+# --------------------------- vertex codec ---------------------------
+
+# vertexcodec.cpp getVertexBlockSize: the block size is part of the format.
+_mo_vertex_block_size(vs::Int) = min((8192 ÷ vs) & ~15, 256)
+
+# decodeBytesGroup: 16 values of `bits` bits (sentinel all-ones = escaped
+# literal byte after the packed bytes). 2- and 4-bit values are packed most
+# significant first, 1-bit values least significant first. `p` is the index
+# of the group's first byte; the caller guarantees 24 readable bytes.
+function _mo_decode_group!(buf::Vector{UInt8}, bo::Int, src, p::Int, bits::Int)
+    if bits == 0
+        for i in 1:16
+            buf[bo + i] = 0x00
+        end
+        return p
+    elseif bits == 8
+        for i in 1:16
+            buf[bo + i] = src[p + i - 1]
+        end
+        return p + 16
+    end
+    return bits == 1 ? _mo_decode_packed!(buf, bo, src, p, Val(1)) :
+           bits == 2 ? _mo_decode_packed!(buf, bo, src, p, Val(2)) :
+           _mo_decode_packed!(buf, bo, src, p, Val(4))
+end
+
+@inline function _mo_decode_packed!(buf::Vector{UInt8}, bo::Int, src, p::Int, ::Val{B}) where {B}
+    sentinel = UInt8((1 << B) - 1)
+    per = 8 ÷ B
+    q = p + 2 * B
+    for i in 0:15
+        byte = src[p + i ÷ per]
+        shift = B == 1 ? i % 8 : 8 - B * (i % per + 1)
+        enc = (byte >> shift) & sentinel
+        if enc == sentinel
+            buf[bo + i + 1] = src[q]
+            q += 1
+        else
+            buf[bo + i + 1] = enc
+        end
+    end
+    return q
+end
+
+# decodeBytes: a 2-bit header per group of 16, then the groups.
+function _mo_decode_bytes!(buf::Vector{UInt8}, bo::Int, src, p::Int, n::Int, vca::Int,
+                           version::Int, ctrl::Int)
+    groups = vca ÷ 16
+    hsize = (groups + 3) ÷ 4
+    n - p + 1 < hsize && _mo_malformed("vertex buffer", -2)
+    hp = p
+    p += hsize
+    for g in 0:(groups - 1)
+        n - p + 1 < 24 && _mo_malformed("vertex buffer", -2)      # kByteGroupDecodeLimit
+        bitsk = (src[hp + g ÷ 4] >> (2 * (g % 4))) & 0x03
+        bits = version == 0 ? _MO_BITS_V0[Int(bitsk) + 1] : _MO_BITS_V1[ctrl + Int(bitsk) + 1]
+        p = _mo_decode_group!(buf, bo + 16 * g, src, p, bits)
+    end
+    return p
+end
+
+function _mo_decode_vertex_buffer(src::AbstractVector{UInt8}, count::Int, vs::Int)
+    Base.require_one_based_indexing(src)
+    vs <= 256 && vs % 4 == 0 ||
+        _image_format_error("meshopt: vertex size must be a multiple of 4 up to 256, got $vs")
+    n = length(src)
+    n < 1 && _mo_malformed("vertex buffer", -2)
+    header = src[1]
+    header & 0xf0 == 0xa0 || _mo_malformed("vertex buffer", -1)
+    version = Int(header & 0x0f)
+    version > 1 && _mo_malformed("vertex buffer", -1)
+    tail = vs + (version == 0 ? 0 : vs ÷ 4)
+    tail_pad = max(tail, version == 0 ? 32 : 24)       # kTailMinSizeV0 / kTailMinSizeV1
+    n - 1 < tail_pad && _mo_malformed("vertex buffer", -2)
+    bs = _mo_vertex_block_size(vs)
+    # Every block reads at least one header byte per vertex byte (v0) or its
+    # control bytes (v1), and a valid stream ends exactly tail_pad bytes before
+    # its end; a shorter stream would fail, so it is refused before the output
+    # is allocated (the output is then at most 1024 times the input).
+    min_block = version == 0 ? vs : vs ÷ 4
+    cld(count, bs) > (n - 1 - tail_pad) ÷ min_block && _mo_malformed("vertex buffer", -2)
+    out = Vector{UInt8}(undef, count * vs)
+    tail_at = n - tail                                  # 0-based offset of the tail
+    last = Vector{UInt8}(undef, vs)
+    copyto!(last, 1, src, tail_at + 1, vs)
+    buf = zeros(UInt8, 4 * 256)
+    p = 2
+    off = 0
+    while off < count
+        bc = min(bs, count - off)
+        vca = (bc + 15) & ~15
+        csize = version == 0 ? 0 : vs ÷ 4
+        n - p + 1 < csize && _mo_malformed("vertex buffer", -2)
+        cpos = p
+        p += csize
+        for k in 0:4:(vs - 1)
+            cbyte = version == 0 ? 0x00 : src[cpos + k ÷ 4]
+            for j in 0:3
+                ctrl = Int((cbyte >> (2 * j)) & 0x03)
+                if ctrl == 3                             # literal bytes
+                    n - p + 1 < vca && _mo_malformed("vertex buffer", -2)
+                    copyto!(buf, j * vca + 1, src, p, bc)
+                    p += bc
+                elseif ctrl == 2                         # all zero
+                    for i in 1:bc
+                        buf[j * vca + i] = 0x00
+                    end
+                else
+                    p = _mo_decode_bytes!(buf, j * vca, src, p, n, vca, version, ctrl)
+                end
+            end
+            channel = version == 0 ? 0x00 : src[tail_at + vs + 1 + k ÷ 4]
+            mode = channel & 0x03
+            if mode == 0                                 # byte deltas, zigzag
+                for j in 0:3
+                    pv = last[k + j + 1]
+                    for i in 0:(bc - 1)
+                        d = buf[j * vca + i + 1]
+                        pv = ((0x00 - (d & 0x01)) ⊻ (d >> 1)) + pv
+                        out[(off + i) * vs + k + j + 1] = pv
+                    end
+                end
+            elseif mode == 1                             # 16-bit deltas, zigzag
+                for jj in (0, 2)
+                    pv = UInt16(last[k + jj + 1]) | (UInt16(last[k + jj + 2]) << 8)
+                    for i in 0:(bc - 1)
+                        d = UInt16(buf[jj * vca + i + 1]) | (UInt16(buf[(jj + 1) * vca + i + 1]) << 8)
+                        pv = ((0x0000 - (d & 0x0001)) ⊻ (d >> 1)) + pv
+                        o = (off + i) * vs + k + jj + 1
+                        out[o] = pv % UInt8
+                        out[o + 1] = (pv >> 8) % UInt8
+                    end
+                end
+            elseif mode == 2                             # 32-bit xor with rotation
+                rot = (32 - Int(channel >> 4)) & 31
+                pv = UInt32(last[k + 1]) | (UInt32(last[k + 2]) << 8) |
+                     (UInt32(last[k + 3]) << 16) | (UInt32(last[k + 4]) << 24)
+                for i in 0:(bc - 1)
+                    d = UInt32(buf[i + 1]) | (UInt32(buf[vca + i + 1]) << 8) |
+                        (UInt32(buf[2 * vca + i + 1]) << 16) | (UInt32(buf[3 * vca + i + 1]) << 24)
+                    pv = bitrotate(d, rot) ⊻ pv
+                    o = (off + i) * vs + k
+                    out[o + 1] = pv % UInt8
+                    out[o + 2] = (pv >> 8) % UInt8
+                    out[o + 3] = (pv >> 16) % UInt8
+                    out[o + 4] = (pv >> 24) % UInt8
+                end
+            else
+                _mo_malformed("vertex buffer", -2)       # invalid channel type
+            end
+        end
+        copyto!(last, 1, out, (off + bc - 1) * vs + 1, vs)
+        off += bc
+    end
+    n - p + 1 == tail_pad || _mo_malformed("vertex buffer", -3)
+    return out
+end
+
+# ---------------------------- index codec ----------------------------
+
+# indexcodec.cpp decodeVByte: up to five 7-bit groups; the caller guarantees
+# five readable bytes.
+@inline function _mo_vbyte(src, p::Int)
+    lead = src[p]
+    p += 1
+    lead < 0x80 && return UInt32(lead), p
+    result = UInt32(lead & 0x7f)
+    shift = 7
+    for _ in 1:4
+        group = src[p]
+        p += 1
+        result |= UInt32(group & 0x7f) << shift
+        shift += 7
+        group < 0x80 && break
+    end
+    return result, p
+end
+
+@inline function _mo_decode_index(src, p::Int, last::UInt32)
+    v, p = _mo_vbyte(src, p)
+    return last + ((v >> 1) ⊻ (UInt32(0) - (v & 0x00000001))), p
+end
+
+@inline function _mo_put_index!(out::Vector{UInt8}, i::Int, isz::Int, v::UInt32)
+    o = i * isz
+    out[o + 1] = v % UInt8
+    out[o + 2] = (v >> 8) % UInt8
+    if isz == 4
+        out[o + 3] = (v >> 16) % UInt8
+        out[o + 4] = (v >> 24) % UInt8
+    end
+    return nothing
+end
+
+function _mo_check_index_size(isz::Int)
+    isz == 2 || isz == 4 || _image_format_error("meshopt: index size must be 2 or 4, got $isz")
+    return nothing
+end
+
+function _mo_decode_index_buffer(src::AbstractVector{UInt8}, count::Int, isz::Int)
+    Base.require_one_based_indexing(src)
+    count % 3 == 0 || _image_format_error("meshopt: index count must be a multiple of 3, got $count")
+    _mo_check_index_size(isz)
+    n = length(src)
+    # header, one code byte per triangle and the 16-byte codeaux table
+    n < 1 + count ÷ 3 + 16 && _mo_malformed("index buffer", -2)
+    src[1] & 0xf0 == 0xe0 || _mo_malformed("index buffer", -1)
+    version = Int(src[1] & 0x0f)
+    version > 1 && _mo_malformed("index buffer", -1)
+    edges = fill(0xffffffff, 32)            # 16 edges (a, b)
+    fifo = fill(0xffffffff, 16)
+    eoff = 0
+    voff = 0
+    next = UInt32(0)
+    last = UInt32(0)
+    fecmax = version >= 1 ? 13 : 15
+    code = 2
+    data = 2 + count ÷ 3
+    safe_end = n - 15                       # index of the codeaux table
+    out = Vector{UInt8}(undef, count * isz)
+    for t in 0:(count ÷ 3 - 1)
+        # a triangle reads at most 16 data bytes; the table pads the end
+        data > safe_end && _mo_malformed("index buffer", -2)
+        codetri = src[code]
+        code += 1
+        if codetri < 0xf0
+            fe = Int(codetri >> 4)
+            e = (eoff - 1 - fe) & 15
+            a = edges[2e + 1]
+            b = edges[2e + 2]
+            fec = Int(codetri & 0x0f)
+            if fec < fecmax
+                cf = fifo[((voff - 1 - fec) & 15) + 1]
+                c = fec == 0 ? next : cf
+                next += UInt32(fec == 0)
+                fifo[voff + 1] = c
+                voff = (voff + Int(fec == 0)) & 15
+            else
+                if fec != 15
+                    c = last + (fec == 13 ? 0xffffffff : 0x00000001)   # fec - (fec ^ 3)
+                else
+                    c, data = _mo_decode_index(src, data, last)
+                end
+                last = c
+                fifo[voff + 1] = c
+                voff = (voff + 1) & 15
+            end
+            edges[2eoff + 1] = c; edges[2eoff + 2] = b; eoff = (eoff + 1) & 15
+            edges[2eoff + 1] = a; edges[2eoff + 2] = c; eoff = (eoff + 1) & 15
+        else
+            if codetri < 0xfe
+                codeaux = src[safe_end + Int(codetri & 0x0f)]
+                feb = Int(codeaux >> 4)
+                fec = Int(codeaux & 0x0f)
+                a = next
+                next += 0x00000001
+                bf = fifo[((voff - feb) & 15) + 1]
+                b = feb == 0 ? next : bf
+                next += UInt32(feb == 0)
+                cf = fifo[((voff - fec) & 15) + 1]
+                c = fec == 0 ? next : cf
+                next += UInt32(fec == 0)
+                pushb = feb == 0
+                pushc = fec == 0
+            else
+                codeaux = src[data]
+                data += 1
+                fea = codetri == 0xfe ? 0 : 15
+                feb = Int(codeaux >> 4)
+                fec = Int(codeaux & 0x0f)
+                codeaux == 0x00 && (next = UInt32(0))           # reset
+                a = UInt32(0)
+                if fea == 0
+                    a = next
+                    next += 0x00000001
+                end
+                if feb == 0
+                    b = next
+                    next += 0x00000001
+                else
+                    b = fifo[((voff - feb) & 15) + 1]
+                end
+                if fec == 0
+                    c = next
+                    next += 0x00000001
+                else
+                    c = fifo[((voff - fec) & 15) + 1]
+                end
+                if fea == 15
+                    a, data = _mo_decode_index(src, data, last)
+                    last = a
+                end
+                if feb == 15
+                    b, data = _mo_decode_index(src, data, last)
+                    last = b
+                end
+                if fec == 15
+                    c, data = _mo_decode_index(src, data, last)
+                    last = c
+                end
+                pushb = feb == 0 || feb == 15
+                pushc = fec == 0 || fec == 15
+            end
+            fifo[voff + 1] = a; voff = (voff + 1) & 15
+            fifo[voff + 1] = b; voff = (voff + Int(pushb)) & 15
+            fifo[voff + 1] = c; voff = (voff + Int(pushc)) & 15
+            edges[2eoff + 1] = b; edges[2eoff + 2] = a; eoff = (eoff + 1) & 15
+            edges[2eoff + 1] = c; edges[2eoff + 2] = b; eoff = (eoff + 1) & 15
+            edges[2eoff + 1] = a; edges[2eoff + 2] = c; eoff = (eoff + 1) & 15
+        end
+        _mo_put_index!(out, 3t, isz, a)
+        _mo_put_index!(out, 3t + 1, isz, b)
+        _mo_put_index!(out, 3t + 2, isz, c)
+    end
+    data == safe_end || _mo_malformed("index buffer", -3)
+    return out
+end
+
+function _mo_decode_index_sequence(src::AbstractVector{UInt8}, count::Int, isz::Int)
+    Base.require_one_based_indexing(src)
+    _mo_check_index_size(isz)
+    n = length(src)
+    # header, one byte per index and a 4-byte tail
+    n < 1 + count + 4 && _mo_malformed("index sequence", -2)
+    src[1] & 0xf0 == 0xd0 || _mo_malformed("index sequence", -1)
+    src[1] & 0x0f > 0x01 && _mo_malformed("index sequence", -1)
+    safe_end = n - 3                         # index of the tail
+    last0 = UInt32(0)
+    last1 = UInt32(0)
+    out = Vector{UInt8}(undef, count * isz)
+    data = 2
+    for i in 0:(count - 1)
+        data >= safe_end && _mo_malformed("index sequence", -2)
+        v, data = _mo_vbyte(src, data)
+        current = v & 0x00000001
+        v >>= 1
+        d = (v >> 1) ⊻ (UInt32(0) - (v & 0x00000001))
+        if current == 0
+            last0 += d
+            _mo_put_index!(out, i, isz, last0)
+        else
+            last1 += d
+            _mo_put_index!(out, i, isz, last1)
+        end
+    end
+    data == safe_end || _mo_malformed("index sequence", -3)
+    return out
+end
+
+# ------------------------------ filters ------------------------------
+# vertexfilter.cpp SIMD_WASM kernels, one element at a time.
+
+@inline function _mo_oct_core(x::Float32, y::Float32, zf::Float32, one::Float32)
+    z = zf - (abs(x) + abs(y))
+    t = signbit(z) ? z : 0.0f0                   # i32x4_min(z, 0)
+    x += signbit(x) ? -t : t
+    y += signbit(y) ? -t : t
+    s = one / sqrt(x * x + (y * y + z * z))
+    return _mo_snap(x * s), _mo_snap(y * s), _mo_snap(z * s)
+end
+
+function _mo_filter_oct!(b::Vector{UInt8}, count::Int, stride::Int)
+    for i in 0:(count - 1)
+        o = i * stride + 1
+        if stride == 4
+            xr, yr, zr = _mo_oct_core(Float32(reinterpret(Int8, b[o])), Float32(reinterpret(Int8, b[o + 1])),
+                                      Float32(reinterpret(Int8, b[o + 2])), 127.0f0)
+            b[o] = xr % UInt8
+            b[o + 1] = yr % UInt8
+            b[o + 2] = zr % UInt8
+        else
+            xr, yr, zr = _mo_oct_core(Float32(_mo_i16(b, o)), Float32(_mo_i16(b, o + 2)),
+                                      Float32(_mo_u16(b, o + 4) & 0x7fff), 32767.0f0)
+            _mo_put16!(b, o, xr)
+            _mo_put16!(b, o + 2, yr)
+            _mo_put16!(b, o + 4, zr)
+        end
+    end
+    return b
+end
+
+function _mo_filter_quat!(b::Vector{UInt8}, count::Int)
+    for i in 0:(count - 1)
+        o = 8i + 1
+        x = Float32(_mo_i16(b, o))
+        y = Float32(_mo_i16(b, o + 2))
+        z = Float32(_mo_i16(b, o + 4))
+        cf = Int32(_mo_i16(b, o + 6))
+        s = Float32(cf | Int32(3))
+        ws = s * s
+        ww = (ws + ws) - (x * x + (y * y + z * z))
+        w = sqrt(signbit(ww) ? 0.0f0 : ww)        # i32x4_max(ww, 0)
+        ss = _MO_QUAT_SCALE / s
+        qc = Int(cf & Int32(3))
+        # lanes w, x, y, z rotated left by qc (rotateleft64 by cf << 4)
+        _mo_put16!(b, o + 2 * (qc & 3), _mo_snap(w * ss))
+        _mo_put16!(b, o + 2 * ((qc + 1) & 3), _mo_snap(x * ss))
+        _mo_put16!(b, o + 2 * ((qc + 2) & 3), _mo_snap(y * ss))
+        _mo_put16!(b, o + 2 * ((qc + 3) & 3), _mo_snap(z * ss))
+    end
+    return b
+end
+
+function _mo_filter_exp!(b::Vector{UInt8}, nwords::Int)
+    for i in 0:(nwords - 1)
+        o = 4i + 1
+        v = UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+        e = reinterpret(Int32, v) >> 24
+        m = reinterpret(Int32, v << 8) >> 8
+        r = reinterpret(Float32, reinterpret(UInt32, e + Int32(127)) << 23) * Float32(m)
+        # -Inf * 0 (exponent -128, mantissa 0) gives NaN; its bits depend on
+        # the CPU under WebAssembly, so the positive quiet NaN is written.
+        bits = isnan(r) ? 0x7fc00000 : reinterpret(UInt32, r)
+        b[o] = bits % UInt8
+        b[o + 1] = (bits >> 8) % UInt8
+        b[o + 2] = (bits >> 16) % UInt8
+        b[o + 3] = (bits >> 24) % UInt8
+    end
+    return b
+end
+
+function _mo_filter_color!(b::Vector{UInt8}, count::Int, stride::Int)
+    for i in 0:(count - 1)
+        o = i * stride + 1
+        if stride == 4
+            yv = Int32(b[o])
+            co = Int32(reinterpret(Int8, b[o + 1]))
+            cg = Int32(reinterpret(Int8, b[o + 2]))
+            af = Int32(b[o + 3])
+            as = af | (af >> 1)
+            as |= as >> 2
+            as |= as >> 4
+            scale = 255.0f0
+        else
+            yv = Int32(_mo_u16(b, o))
+            co = Int32(_mo_i16(b, o + 2))
+            cg = Int32(_mo_i16(b, o + 4))
+            af = Int32(_mo_u16(b, o + 6))
+            as = af | (af >> 1)
+            as |= as >> 2
+            as |= as >> 4
+            as |= as >> 8
+            scale = 65535.0f0
+        end
+        af = ((af << 1) & as) | (af & Int32(1))
+        ss = scale / Float32(as)
+        rr = _mo_snap(Float32(yv + (co - cg)) * ss)
+        gr = _mo_snap(Float32(yv + cg) * ss)
+        br = _mo_snap(Float32(yv - (co + cg)) * ss)
+        ar = _mo_snap(Float32(af) * ss)
+        if stride == 4
+            b[o] = rr % UInt8
+            b[o + 1] = gr % UInt8
+            b[o + 2] = br % UInt8
+            b[o + 3] = ar % UInt8
+        else
+            _mo_put16!(b, o, rr)
+            _mo_put16!(b, o + 2, gr)
+            _mo_put16!(b, o + 4, br)
+            _mo_put16!(b, o + 6, ar)
+        end
+    end
+    return b
+end
+
+function _mo_apply_filter!(out::Vector{UInt8}, count::Int, size::Int, filter::Symbol)
+    if filter === :none
+        return out
+    elseif filter === :octahedral
+        size == 4 || size == 8 ||
+            _image_format_error("meshopt: the octahedral filter needs an element size of 4 or 8, got $size")
+        return _mo_filter_oct!(out, count, size)
+    elseif filter === :quaternion
+        size == 8 || _image_format_error("meshopt: the quaternion filter needs an element size of 8, got $size")
+        return _mo_filter_quat!(out, count)
+    elseif filter === :exponential
+        size % 4 == 0 ||
+            _image_format_error("meshopt: the exponential filter needs an element size divisible by 4, got $size")
+        return _mo_filter_exp!(out, count * (size ÷ 4))
+    elseif filter === :color
+        size == 4 || size == 8 ||
+            _image_format_error("meshopt: the color filter needs an element size of 4 or 8, got $size")
+        return _mo_filter_color!(out, count, size)
+    end
+    _image_format_error("meshopt: unknown filter :$filter; expected one of $(join(_MO_FILTERS, ", "))")
+end
+
+"""
+    meshopt_decode_vertex_buffer(source, count, size; filter=:none) -> Vector{UInt8}
+
+Decode a meshoptimizer vertex buffer stream (`meshopt_encodeVertexBuffer`,
+format version 0 or 1, header byte `0xa0`/`0xa1`) into `count` vertices of
+`size` bytes each and return the `count * size` decoded bytes. This is
+`MeshoptDecoder.decodeVertexBuffer(target, count, size, source, filter)` of
+three.js r186 `examples/jsm/libs/meshopt_decoder.module.js` (meshoptimizer 1.1)
+and gives the same bytes as its WebAssembly decoder.
+
+`size` must be a multiple of 4 no larger than 256. `filter` post-processes the
+decoded elements as the decoder module's filters do:
+
+- `:none` — no filter.
+- `:octahedral` — octahedral unit vectors to signed normalized `x, y, z`
+  (8-bit components for `size == 4`, 16-bit for `size == 8`; the fourth
+  component is kept).
+- `:quaternion` — packed quaternions to four signed 16-bit components
+  (`size == 8`).
+- `:exponential` — 24-bit mantissa / 8-bit exponent words to `Float32`
+  (`size` divisible by 4).
+- `:color` — YCoCg colours with alpha to RGBA (8-bit for `size == 4`,
+  16-bit for `size == 8`).
+
+The filters reproduce the WebAssembly SIMD kernels the module runs wherever
+WebAssembly SIMD is available (rounding half to even). An exponent of `-128`
+with a zero mantissa decodes to the quiet NaN `0x7fc00000`.
+
+A malformed or truncated stream, a size or filter outside these rules, or a
+stream too short for `count` raises an `ArgumentError`; the output is only
+allocated for streams long enough to describe it.
+"""
+function meshopt_decode_vertex_buffer(source::AbstractVector{UInt8}, count::Integer, size::Integer;
+                                      filter::Symbol=:none)
+    c, s = _mo_check_counts(count, size)
+    filter in _MO_FILTERS ||
+        _image_format_error("meshopt: unknown filter :$filter; expected one of $(join(_MO_FILTERS, ", "))")
+    out = _mo_decode_vertex_buffer(source, c, s)
+    return _mo_apply_filter!(out, c, s, filter)
+end
+
+"""
+    meshopt_decode_index_buffer(source, count, size) -> Vector{UInt8}
+
+Decode a meshoptimizer triangle index buffer stream (`meshopt_encodeIndexBuffer`,
+version 0 or 1, header byte `0xe0`/`0xe1`) into `count` indices of `size`
+bytes (2 or 4, little-endian) and return the `count * size` bytes. `count`
+must be a multiple of 3. This is `MeshoptDecoder.decodeIndexBuffer` of three.js
+r186 `examples/jsm/libs/meshopt_decoder.module.js` and gives the same bytes as
+its WebAssembly decoder. Malformed or truncated streams raise an
+`ArgumentError`; a stream must hold at least `17 + count ÷ 3` bytes.
+"""
+function meshopt_decode_index_buffer(source::AbstractVector{UInt8}, count::Integer, size::Integer)
+    c, s = _mo_check_counts(count, size)
+    return _mo_decode_index_buffer(source, c, s)
+end
+
+"""
+    meshopt_decode_index_sequence(source, count, size) -> Vector{UInt8}
+
+Decode a meshoptimizer index sequence stream (`meshopt_encodeIndexSequence`,
+header byte `0xd0`/`0xd1`) into `count` indices of `size` bytes (2 or 4,
+little-endian) and return the `count * size` bytes. This is
+`MeshoptDecoder.decodeIndexSequence` of three.js r186
+`examples/jsm/libs/meshopt_decoder.module.js` and gives the same bytes as its
+WebAssembly decoder. Malformed or truncated streams raise an `ArgumentError`;
+a stream must hold at least `5 + count` bytes.
+"""
+function meshopt_decode_index_sequence(source::AbstractVector{UInt8}, count::Integer, size::Integer)
+    c, s = _mo_check_counts(count, size)
+    return _mo_decode_index_sequence(source, c, s)
+end
+
+const _MO_GLTF_FILTERS = Dict("NONE" => :none, "OCTAHEDRAL" => :octahedral, "QUATERNION" => :quaternion,
+                              "EXPONENTIAL" => :exponential, "COLOR" => :color)
+
+"""
+    meshopt_decode_gltf_buffer(source, count, stride, mode, filter="NONE") -> Vector{UInt8}
+
+Decode the compressed data of a glTF `EXT_meshopt_compression` or
+`KHR_meshopt_compression` buffer view: `mode` is `"ATTRIBUTES"` (vertex
+codec, see [`meshopt_decode_vertex_buffer`](@ref)), `"TRIANGLES"`
+([`meshopt_decode_index_buffer`](@ref)) or `"INDICES"`
+([`meshopt_decode_index_sequence`](@ref)), and `filter` is `"NONE"`,
+`"OCTAHEDRAL"`, `"QUATERNION"`, `"EXPONENTIAL"` or `"COLOR"`. Returns the
+`count * stride` decoded bytes, as `MeshoptDecoder.decodeGltfBuffer` of three.js
+r186 does.
+
+The KHR_meshopt_compression constraints are enforced with an `ArgumentError`:
+`"ATTRIBUTES"` needs a stride divisible by 4 from 4 to 256, `"TRIANGLES"` and
+`"INDICES"` a stride of 2 or 4 and no filter, `"TRIANGLES"` a count divisible
+by 3, and each filter its strides. Unknown modes and filters are also an
+`ArgumentError` (the three.js decoder module ignores an unknown filter name).
+"""
+function meshopt_decode_gltf_buffer(source::AbstractVector{UInt8}, count::Integer, stride::Integer,
+                                    mode::AbstractString, filter::AbstractString="NONE")
+    f = get(_MO_GLTF_FILTERS, filter, nothing)
+    f === nothing && _image_format_error("meshopt: unknown glTF filter \"$filter\"")
+    if mode == "ATTRIBUTES"
+        return meshopt_decode_vertex_buffer(source, count, stride; filter=f)
+    end
+    mode == "TRIANGLES" || mode == "INDICES" || _image_format_error("meshopt: unknown glTF mode \"$mode\"")
+    f === :none || _image_format_error("meshopt: glTF mode $mode does not take filter $filter")
+    return mode == "TRIANGLES" ? meshopt_decode_index_buffer(source, count, stride) :
+           meshopt_decode_index_sequence(source, count, stride)
+end
+
+# ----------------------- glTF buffer view hook -----------------------
+# three.js r186 GLTFLoader.js: GLTFMeshoptCompression (lines 1597-1675) decodes
+# a buffer view carrying either extension from extensionDef.buffer at
+# byteOffset/byteLength with decodeGltfBufferAsync(count, byteStride, source,
+# mode, filter) and uses the count * byteStride decoded bytes as the whole
+# buffer view. The EXT plugin is registered first (GLTFLoader.js:236-246) and
+# parser._invokeOne takes the first plugin that returns a result, so EXT wins
+# when a view carries both. Buffers marked `fallback` are only referenced by
+# compressed views and are never read (KHR_meshopt_compression README,
+# "Fallback buffers"): Diff3D always has the decoder, so their bytes are not
+# loaded and a plain buffer view into one fails its bounds check.
+
+const _GLTF_MESHOPT_EXTENSIONS = ("EXT_meshopt_compression", "KHR_meshopt_compression")
+
+function _gltf_meshopt_extension(def)
+    def isa AbstractDict || return nothing
+    exts = get(def, "extensions", nothing)
+    exts isa AbstractDict || return nothing
+    for name in _GLTF_MESHOPT_EXTENSIONS
+        haskey(exts, name) && return name => exts[name]
+    end
+    return nothing
+end
+
+function _gltf_meshopt_fallback(buf)
+    buf isa AbstractDict || return false
+    exts = get(buf, "extensions", nothing)
+    exts isa AbstractDict || return false
+    for name in _GLTF_MESHOPT_EXTENSIONS
+        ext = get(exts, name, nothing)
+        ext isa AbstractDict && get(ext, "fallback", false) === true && return true
+    end
+    return false
+end
+
+function _gltf_meshopt_int(def, key::String, label::String; default=nothing)
+    raw = get(def, key, default)
+    raw === nothing && _image_format_error("$label requires $key")
+    return _as_argument_error(() -> _gltf_checked_nonnegative_integer(raw, "$label $key"), "glTF")
+end
+
+# Decode every compressed buffer view, append the decoded bytes as new
+# buffers and point the views at them (byteOffset 0, byteLength count *
+# byteStride, the view's own byteStride kept). Returns `buffers` unchanged
+# when no view is compressed.
+function _gltf_meshopt_buffers(gltf, buffers::AbstractVector)
+    views = get(gltf, "bufferViews", nothing)
+    views isa AbstractVector || return buffers
+    out = nothing
+    for i in eachindex(views)
+        found = _gltf_meshopt_extension(views[i])
+        found === nothing && continue
+        name, def = found
+        label = "glTF bufferViews[$(i - 1)] $name"
+        def isa AbstractDict || _image_format_error("$label must be an object")
+        index = _gltf_meshopt_int(def, "buffer", label)
+        index < length(buffers) || _image_format_error("$label buffer $index out of bounds")
+        offset = _gltf_meshopt_int(def, "byteOffset", label; default=0)
+        len = _gltf_meshopt_int(def, "byteLength", label)
+        stride = _gltf_meshopt_int(def, "byteStride", label)
+        count = _gltf_meshopt_int(def, "count", label)
+        mode = get(def, "mode", nothing)
+        mode isa AbstractString || _image_format_error("$label requires a string mode")
+        filter = get(def, "filter", "NONE")
+        filter isa AbstractString || _image_format_error("$label filter must be a string")
+        buf = buffers[index + 1]
+        offset <= length(buf) && len <= length(buf) - offset ||
+            _image_format_error("$label byteLength $len at byteOffset $offset exceeds buffer $index " *
+                                "length $(length(buf))")
+        decoded = meshopt_decode_gltf_buffer(view(buf, (offset + 1):(offset + len)), count, stride,
+                                             String(mode), String(filter))
+        out === nothing && (out = AbstractVector{UInt8}[b for b in buffers])
+        push!(out, decoded)
+        bv = Dict{String,Any}(views[i])
+        exts = Dict{String,Any}(bv["extensions"])
+        for ext in _GLTF_MESHOPT_EXTENSIONS
+            delete!(exts, ext)
+        end
+        bv["extensions"] = exts
+        bv["buffer"] = length(out) - 1
+        bv["byteOffset"] = 0
+        bv["byteLength"] = length(decoded)
+        views[i] = bv
+    end
+    return out === nothing ? buffers : out
+end

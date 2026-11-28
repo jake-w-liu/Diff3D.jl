@@ -13335,6 +13335,7 @@ function _gltf_external_resource_path(dir::String, uri::String)
 end
 
 function _gltf_read_buffer(buf::Dict, dir::String)
+    _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     uri === nothing && error("glTF buffer without uri; use load_glb for binary .glb containers")
     uri = String(uri)
@@ -13912,6 +13913,8 @@ const _GLTF_SUPPORTED_EXTENSIONS = Set([
     "KHR_materials_anisotropy",
     "EXT_mesh_gpu_instancing",
     "KHR_mesh_quantization",
+    "EXT_meshopt_compression",
+    "KHR_meshopt_compression",
 ])
 
 # Accessor component types (unnormalized, normalized) accepted for vertex and
@@ -15830,7 +15833,7 @@ function load_gltf(path::String; custom_attributes::Bool=false)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)]
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
     return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
 end
 
@@ -15848,7 +15851,7 @@ function load_gltf_asset(path::String; custom_attributes::Bool=false)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)]
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
     return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
 end
 
@@ -15857,6 +15860,7 @@ end
 # ordinary `.gltf` loading path.
 function _glb_read_buffer(buf::Dict, dir::String, bin::AbstractVector{UInt8},
                           buffer_index::Int, have_bin::Bool)
+    _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     if uri !== nothing
         return _gltf_read_buffer(buf, dir)
@@ -15922,7 +15926,7 @@ function _parse_glb(path::String)
     dir = dirname(path)
     buffers = [_glb_read_buffer(buffer, dir, bin_bytes, index - 1, have_bin)
                for (index, buffer) in enumerate(_gltf_document_buffers(gltf))]
-    return gltf, buffers, dir
+    return gltf, _gltf_meshopt_buffers(gltf, buffers), dir
 end
 
 """

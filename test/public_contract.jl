@@ -101,7 +101,9 @@ end
 
 @testset "1.0 unsupported formats fail through public entry points" begin
     mktempdir() do directory
-        for extension in ("KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_texture_basisu")
+        # EXT_meshopt_compression became supported in 2.1 (loaders_image_formats.jl);
+        # EXT_texture_webp takes its place as an unsupported required extension.
+        for extension in ("KHR_draco_mesh_compression", "EXT_texture_webp", "KHR_texture_basisu")
             path = joinpath(directory, extension * ".gltf")
             write(path, """{"asset":{"version":"2.0"},"extensionsUsed":["$extension"],"extensionsRequired":["$extension"],"scenes":[{"nodes":[]}],"scene":0}""")
             failure = try
