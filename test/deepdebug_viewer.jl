@@ -389,3 +389,48 @@ end
     # magnified 2x2, an NPOT 3x2, a mipmapped 4x4 and a minified mipmapped 64x64): every
     # sampled pixel matches; the shader decode after filtering was up to 74/255 darker.
 end
+
+@testset "exported physical materials sample the DFG table and add geometryRoughness" begin
+    html = _ddv_viewer_html()
+    # WebGLRenderer.js binds DFGLUTData (16x16 RG half floats, LinearFilter) as dfgLUT; the
+    # viewer carries the same table, Julia's _DFG_LUT, as 16-bit fixed point.
+    bytes = parse.(Int, split(Diff3D._WEB_DFG_LUT_RGBA, ','))
+    @test length(bytes) == 1024
+    decoded = [(bytes[2i - 1] * 256 + bytes[2i]) / 65535 for i in 1:512]
+    @test maximum(abs.(decoded .- Diff3D._DFG_LUT)) <= 0.5 / 65535
+    @test occursin("const DFG_LUT_RGBA=new Uint8Array([" * Diff3D._WEB_DFG_LUT_RGBA * "]);", html)
+    @test occursin("vec2 dfg=DFG(ndv,rough);", html) && occursin("vec2 ccDfg=DFG(ccNV,ccRough);", html)
+    # The shader's lookup (dfgLutShader), transcribed to JavaScript, against Julia's
+    # texture2D(dfgLUT, vec2(roughness, dotNV)) emulation _dfg_lut.
+    @test occursin("vec2 x=clamp(vec2(roughness,dotNV)*16.0-0.5,0.0,15.0); vec2 i=min(floor(x),14.0); vec2 f=x-i;", html)
+    pts = [(r, nv) for r in (0.0525, 0.1, 0.37, 0.5, 0.93, 1.0) for nv in (0.0, 0.02, 0.31, 0.5, 0.77, 1.0)]
+    node = Sys.which("node")
+    if node !== nothing
+        js = """
+            const L=[$(Diff3D._WEB_DFG_LUT_RGBA)];
+            const tex=(ix,iy)=>{ const b=4*(iy*16+ix); return [(L[b]*256+L[b+1])/65535,(L[b+2]*256+L[b+3])/65535]; };
+            const mix=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+            const dfg=(r,nv)=>{ const x=[Math.min(Math.max(r*16-0.5,0),15),Math.min(Math.max(nv*16-0.5,0),15)]; const i=[Math.min(Math.floor(x[0]),14),Math.min(Math.floor(x[1]),14)]; const f=[x[0]-i[0],x[1]-i[1]];
+              return mix(mix(tex(i[0],i[1]),tex(i[0]+1,i[1]),f[0]),mix(tex(i[0],i[1]+1),tex(i[0]+1,i[1]+1),f[0]),f[1]); };
+            console.log(JSON.stringify($(repr([[r, nv] for (r, nv) in pts])).map(p=>dfg(p[0],p[1]))));"""
+        path = tempname() * ".js"
+        try
+            write(path, js)
+            got = Diff3D._json_parse(read(`$node $path`, String))
+            for ((r, nv), g) in zip(pts, got)
+                ref = Diff3D._dfg_lut(r, nv)
+                @test abs(g[1] - ref[1]) < 1e-4 && abs(g[2] - ref[2]) < 1e-4
+            end
+        finally
+            rm(path; force=true)
+        end
+    end
+    # lights_physical_fragment.glsl.js:7-12: the largest view-space derivative of the
+    # unperturbed normal is added to roughness and clearcoat roughness, then clamped to 1.
+    @test occursin("vec3 geometryDxy=max(abs(uViewNormalMat*dFdx(geometryN)),abs(uViewNormalMat*dFdy(geometryN)));", html)
+    @test occursin("float ccRough=min(max(clearcoatRough,0.0525)+geometryRoughness,1.0);", html)
+    # Headless Chromium against three.js r186 (lit sphere): MeshStandard metal at roughness
+    # 0.05, 0.2 and 0.6, a dielectric at 0.3, a clearcoat of roughness 0.08 and a 10x6
+    # low-poly sphere at roughness 0.08 match within 1/255; with DFGFit and no
+    # geometryRoughness the metal at roughness 0.05 was 29/255 off and at 0.2 10/255.
+end
