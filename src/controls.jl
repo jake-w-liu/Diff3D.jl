@@ -4,6 +4,172 @@
 # animation, and line-based scene helpers.
 # --------------------------------------------------------------------------
 
+# ========================== Event dispatcher ==========================
+
+"""
+    EventDispatcher()
+
+A listener registry reproducing three.js `EventDispatcher`
+(src/core/EventDispatcher.js): [`add_event_listener!`](@ref),
+[`has_event_listener`](@ref), [`remove_event_listener!`](@ref) and
+[`dispatch_event!`](@ref) accept an `EventDispatcher` or an object that
+carries one: every camera control (`OrbitControls`, `MapControls`,
+`TrackballControls`, `FlyControls`, `FirstPersonControls`,
+`PointerLockControls`, `DragControls`, `TransformControls`,
+`ArcballControls`) and `AnimationActionMixer`. Listeners are kept per event
+type (a `Symbol`) in the order they were added; the registry is created on
+the first `add_event_listener!`, so a dispatcher nobody listens to costs one
+`nothing` check per event.
+"""
+mutable struct EventDispatcher
+    # three.js `_listeners`: `nothing` until the first addEventListener.
+    listeners::Union{Nothing, Dict{Symbol, Vector{Any}}}
+    EventDispatcher() = new(nothing)
+    EventDispatcher(listeners::Dict{Symbol, Vector{Any}}) = new(listeners)
+end
+
+_event_dispatcher(dispatcher::EventDispatcher) = dispatcher
+_event_dispatcher(target) = throw(ArgumentError(
+    "a $(typeof(target)) is not an event dispatcher; use an EventDispatcher, a camera control or an AnimationActionMixer"))
+
+@noinline function _throw_uncallable_listener(listener)
+    throw(ArgumentError("an event listener must be callable, got a $(typeof(listener))"))
+end
+
+# EventDispatcher.js addEventListener: `indexOf(listener) === -1` before the
+# push, so a listener added twice is stored once (`===` is the identity test).
+function _add_listener!(list::Vector{Any}, listener)
+    any(l -> l === listener, list) || push!(list, listener)
+    return list
+end
+
+# EventDispatcher.js removeEventListener: `splice(indexOf(listener), 1)`.
+function _remove_listener!(list::Vector{Any}, listener)
+    k = findfirst(l -> l === listener, list)
+    k === nothing || deleteat!(list, k)
+    return list
+end
+
+"""
+    add_event_listener!(target, type::Symbol, listener) -> target
+
+Register `listener` for events of `type` on `target` (an
+[`EventDispatcher`](@ref) or an object carrying one; three.js
+`EventDispatcher.addEventListener`). `listener(event)` is called by every
+later [`dispatch_event!`](@ref) of that type, in the order the listeners were
+added. A listener already registered for `type` (by `===`) is not added a
+second time. Throws `ArgumentError` when `listener` has no methods (is not
+callable) or `target` carries no dispatcher.
+"""
+function add_event_listener!(target, type::Symbol, listener)
+    dispatcher = _event_dispatcher(target)
+    isempty(methods(listener)) && _throw_uncallable_listener(listener)
+    listeners = dispatcher.listeners
+    if listeners === nothing
+        listeners = Dict{Symbol, Vector{Any}}()
+        dispatcher.listeners = listeners
+    end
+    _add_listener!(get!(() -> Any[], listeners, type), listener)
+    return target
+end
+
+"""
+    has_event_listener(target, type::Symbol, listener) -> Bool
+
+Whether `listener` is registered for `type` events of `target` (three.js
+`EventDispatcher.hasEventListener`).
+"""
+function has_event_listener(target, type::Symbol, listener)
+    listeners = _event_dispatcher(target).listeners
+    listeners === nothing && return false
+    list = get(listeners, type, nothing)
+    return list !== nothing && any(l -> l === listener, list)
+end
+
+"""
+    remove_event_listener!(target, type::Symbol, listener) -> target
+
+Unregister `listener` from `type` events of `target` (three.js
+`EventDispatcher.removeEventListener`); a listener that is not registered is
+ignored.
+"""
+function remove_event_listener!(target, type::Symbol, listener)
+    listeners = _event_dispatcher(target).listeners
+    listeners === nothing && return target
+    list = get(listeners, type, nothing)
+    list === nothing || _remove_listener!(list, listener)
+    return target
+end
+
+_event_type(event::NamedTuple) = _checked_event_type(get(event, :type, nothing))
+_event_type(event::AbstractDict{Symbol}) = _checked_event_type(get(event, :type, nothing))
+_event_type(event) = throw(ArgumentError(
+    "an event must be a NamedTuple or an AbstractDict{Symbol} with a :type entry, got a $(typeof(event))"))
+_checked_event_type(type::Symbol) = type
+_checked_event_type(type) = throw(ArgumentError(
+    "an event's :type must be a Symbol, got $(repr(type))"))
+
+# EventDispatcher.js dispatchEvent: `event.target = this`, the listeners of a
+# copy of the list (`slice(0)`: one added during the dispatch is not called,
+# one removed during it still is), then `event.target = null`. A NamedTuple
+# cannot be changed, so each listener receives it with `target` merged in; a
+# mutable dictionary gets `:target` set for the dispatch and `nothing` after.
+@noinline function _call_listeners(target, list::Vector{Any}, event::NamedTuple)
+    delivered = merge(event, (target=target,))
+    for listener in copy(list)
+        listener(delivered)
+    end
+    return nothing
+end
+
+@noinline function _call_listeners(target, list::Vector{Any}, event::AbstractDict{Symbol})
+    event[:target] = target
+    for listener in copy(list)
+        listener(event)
+    end
+    event[:target] = nothing
+    return nothing
+end
+
+"""
+    dispatch_event!(target, event) -> nothing
+
+Call the listeners registered for `event`'s type on `target` (three.js
+`EventDispatcher.dispatchEvent`). `event` is a `NamedTuple` or an
+`AbstractDict{Symbol}` whose `:type` is a `Symbol`. The listeners run in the
+order they were added, on a copy of the list taken when the dispatch starts:
+a listener added during the dispatch is first called by the next one, and a
+listener removed during it is still called by this one. Each listener
+receives the event with `target` set to `target`: a `NamedTuple` is passed as
+`merge(event, (target=target,))`; a dictionary has `event[:target] = target`
+during the dispatch and `nothing` after it (three.js sets `event.target` to
+`null`), unless a listener throws, which, as in three.js, ends the dispatch
+with the exception and leaves `:target` set.
+"""
+function dispatch_event!(target, event)
+    dispatcher = _event_dispatcher(target)
+    type = _event_type(event)
+    listeners = dispatcher.listeners
+    listeners === nothing && return nothing
+    list = get(listeners, type, nothing)
+    list === nothing && return nothing
+    return _call_listeners(target, list, event)
+end
+
+# Events of the controls: free when nothing listens (one field load and a
+# `nothing` test), otherwise dispatched with the event built off the hot path.
+@inline function _emit!(target, type::Symbol)
+    _event_dispatcher(target).listeners === nothing && return nothing
+    return _emit_event!(target, (type=type,))
+end
+
+@inline function _emit!(target, event::NamedTuple)
+    _event_dispatcher(target).listeners === nothing && return nothing
+    return _emit_event!(target, event)
+end
+
+@noinline _emit_event!(target, event::NamedTuple) = dispatch_event!(target, event)
+
 # ========================== Camera controls ==========================
 
 @noinline function _throw_control_finite(label::String)
@@ -7939,7 +8105,26 @@ mutable struct AnimationActionMixer
     # EventDispatcher._listeners of the two event types the mixer dispatches.
     finished_listeners::Vector{Any}
     loop_listeners::Vector{Any}
+    # The mixer's EventDispatcher: its :finished and :loop lists are the two
+    # vectors above, so both views always agree.
+    events::EventDispatcher
+    function AnimationActionMixer(time, time_scale, accu_index, actions, n_active_actions,
+                                  bindings, n_active_bindings, control_interpolants,
+                                  n_active_control_interpolants, clips, clip_known_actions,
+                                  clip_roots, clip_root_actions, root,
+                                  finished_listeners, loop_listeners)
+        finished = convert(Vector{Any}, finished_listeners)
+        loop = convert(Vector{Any}, loop_listeners)
+        return new(time, time_scale, accu_index, actions, n_active_actions, bindings,
+                   n_active_bindings, control_interpolants, n_active_control_interpolants,
+                   clips, clip_known_actions, clip_roots, clip_root_actions, root,
+                   finished, loop,
+                   EventDispatcher(Dict{Symbol, Vector{Any}}(:finished => finished,
+                                                              :loop => loop)))
+    end
 end
+
+_event_dispatcher(mixer::AnimationActionMixer) = mixer.events
 
 AnimationActionMixer(root=nothing) =
     AnimationActionMixer(0.0, 1.0, 0, AnimationAction{AnimationActionMixer}[], 0,
@@ -8002,23 +8187,16 @@ end
 
 @inline function _dispatch_action_finished!(action::_MixerAction, direction::Int)
     isempty(action.mixer.finished_listeners) && return nothing
-    return _call_mixer_listeners(action.mixer.finished_listeners,
-                                 (type=:finished, action=action, direction=direction,
-                                  target=action.mixer))
+    return _call_listeners(action.mixer, action.mixer.finished_listeners,
+                           (type=:finished, action=action, direction=direction,
+                            target=action.mixer))
 end
 
 @inline function _dispatch_action_loop!(action::_MixerAction, loop_delta::Float64)
     isempty(action.mixer.loop_listeners) && return nothing
-    return _call_mixer_listeners(action.mixer.loop_listeners,
-                                 (type=:loop, action=action, loop_delta=loop_delta,
-                                  target=action.mixer))
-end
-
-@noinline function _call_mixer_listeners(listeners::Vector{Any}, event)
-    for listener in copy(listeners)
-        listener(event)
-    end
-    return nothing
+    return _call_listeners(action.mixer, action.mixer.loop_listeners,
+                           (type=:loop, action=action, loop_delta=loop_delta,
+                            target=action.mixer))
 end
 
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
@@ -10288,12 +10466,11 @@ removes actions the update has still to step makes the update throw
 after the update instead.
 """
 function mixer_add_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
-    list = _mixer_listener_list(mixer, type)
+    _mixer_listener_list(mixer, type)
     # Checked here rather than failing inside a later mixer_update!.
     isempty(methods(listener)) && throw(ArgumentError(
         "an AnimationActionMixer event listener must be callable, got a $(typeof(listener))"))
-    any(l -> l === listener, list) || push!(list, listener)
-    return mixer
+    return add_event_listener!(mixer, type, listener)
 end
 
 """
@@ -10302,8 +10479,10 @@ end
 Whether `listener` is registered for `type` events of `mixer` (three.js
 `EventDispatcher.hasEventListener`).
 """
-mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener) =
-    any(l -> l === listener, _mixer_listener_list(mixer, type))
+function mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener)
+    _mixer_listener_list(mixer, type)
+    return has_event_listener(mixer, type, listener)
+end
 
 """
     mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener) -> mixer
@@ -10312,10 +10491,8 @@ Unregister `listener` from `type` events of `mixer` (three.js
 `EventDispatcher.removeEventListener`); an unregistered listener is ignored.
 """
 function mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
-    list = _mixer_listener_list(mixer, type)
-    k = findfirst(l -> l === listener, list)
-    k === nothing || deleteat!(list, k)
-    return mixer
+    _mixer_listener_list(mixer, type)
+    return remove_event_listener!(mixer, type, listener)
 end
 
 """
