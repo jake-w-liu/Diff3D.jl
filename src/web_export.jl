@@ -118,8 +118,10 @@ _web_validate_camera(::Nothing) = nothing
 function _web_validate_camera(camera::PerspectiveCamera)
     _validated_perspective_params(camera.fov, camera.aspect, camera.near, camera.far)
     _validated_camera_zoom(camera.zoom)
+    # The viewer rebuilds the off-axis frustum from the exported view window and
+    # film offset; projection_matrix rejects one it cannot represent.
     (_camera_view_active(camera.view) || !iszero(camera.film_offset)) &&
-        throw(ArgumentError("WebGL export does not support PerspectiveCamera view offsets or film offsets"))
+        projection_matrix(camera)
     _web_validate_camera_vectors(camera, "PerspectiveCamera")
     return nothing
 end
@@ -128,8 +130,7 @@ function _web_validate_camera(camera::OrthographicCamera)
     _validated_orthographic_params(camera.left, camera.right, camera.bottom,
                                    camera.top, camera.near, camera.far)
     _validated_camera_zoom(camera.zoom)
-    _camera_view_active(camera.view) &&
-        throw(ArgumentError("WebGL export does not support OrthographicCamera view offsets"))
+    _camera_view_active(camera.view) && projection_matrix(camera)
     _web_validate_camera_vectors(camera, "OrthographicCamera")
     return nothing
 end
@@ -1016,6 +1017,20 @@ function _web_write_render_order(io::IO, object::AbstractObject3D, num_buf::Vect
     return nothing
 end
 
+# An enabled set_view_offset! window as [full_width, full_height, x, y, width, height];
+# nothing is written without one, so cameras without offsets export as before.
+function _web_write_camera_view_offset(io::IO, view, num_buf::Vector{UInt8})
+    _camera_view_active(view) || return nothing
+    write(io, ",\"viewOffset\":[")
+    for (i, value) in enumerate((view.full_width, view.full_height, view.offset_x,
+                                 view.offset_y, view.width, view.height))
+        i == 1 || write(io, ',')
+        _js_write_num(io, value, num_buf)
+    end
+    write(io, ']')
+    return nothing
+end
+
 function _web_write_camera_pose_fields(io::IO, camera, num_buf::Vector{UInt8})
     write(io, ",\"localTarget\":")
     _js_write_vec(io, camera.target, num_buf)
@@ -1059,6 +1074,13 @@ function _web_write_camera_json_validated(io::IO, camera, num_buf::Vector{UInt8}
         end
         write(io, ",\"zoom\":")
         _js_write_num(io, camera.zoom, num_buf)
+        _web_write_camera_view_offset(io, camera.view, num_buf)
+        if !iszero(camera.film_offset)
+            write(io, ",\"filmOffset\":")
+            _js_write_num(io, camera.film_offset, num_buf)
+            write(io, ",\"filmGauge\":")
+            _js_write_num(io, camera.film_gauge, num_buf)
+        end
         _web_write_layer_mask(io, camera, num_buf)
         _web_write_camera_pose_fields(io, camera, num_buf)
         write(io, '}')
@@ -1089,6 +1111,7 @@ function _web_write_camera_json_validated(io::IO, camera, num_buf::Vector{UInt8}
         _js_write_num(io, camera.far, num_buf)
         write(io, ",\"zoom\":")
         _js_write_num(io, camera.zoom, num_buf)
+        _web_write_camera_view_offset(io, camera.view, num_buf)
         _web_write_layer_mask(io, camera, num_buf)
         _web_write_camera_pose_fields(io, camera, num_buf)
         write(io, '}')
@@ -6134,9 +6157,26 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   }
   function cameraProjection(cam,viewport){
     const viewportAspect=viewport&&viewport[3]>0?Math.max(1e-6,viewport[2]/viewport[3]):Math.max(1e-6,canvas.width/canvas.height), aspect=cam&&cam.aspect!=null?cam.aspect:viewportAspect, camZoom=cam&&cam.zoom!=null?Math.max(1e-6,cam.zoom):1, clip=projectionClipPlanes(cam), near=clip.near, far=clip.far;
-    if(cam&&cam.type==="orthographic"){ const left=cam.left==null?-aspect:cam.left, right=cam.right==null?aspect:cam.right, bottom=cam.bottom==null?-1:cam.bottom, top=cam.top==null?1:cam.top, s=orbitDistScale/camZoom, cx=(left+right)*.5, cy=(bottom+top)*.5, hx=(right-left)*.5*s, hy=(top-bottom)*.5*s; return M4.orthographic(cx-hx,cx+hx,cy-hy,cy+hy,near,far); }
-    const fov=cam&&cam.fov?cam.fov:active.fov, zoomedFov=2*Math.atan(Math.tan(fov*.5)/camZoom);
+    if(cam&&cam.type==="orthographic"){ const left=cam.left==null?-aspect:cam.left, right=cam.right==null?aspect:cam.right, bottom=cam.bottom==null?-1:cam.bottom, top=cam.top==null?1:cam.top, s=orbitDistScale/camZoom, cx=(left+right)*.5, cy=(bottom+top)*.5, hx=(right-left)*.5*s, hy=(top-bottom)*.5*s; if(cam.viewOffset) return viewOffsetOrthographic(cam.viewOffset,left,right,bottom,top,s,near,far); return M4.orthographic(cx-hx,cx+hx,cy-hy,cy+hy,near,far); }
+    const fov=cam&&cam.fov?cam.fov:active.fov, zoomedFov=2*Math.atan(Math.tan(fov*.5)/camZoom); if(cam&&(cam.viewOffset||cam.filmOffset)) return offAxisPerspective(M4.perspective(zoomedFov,aspect,near,far),cam,fov,aspect,camZoom,near);
     return M4.perspective(zoomedFov,aspect,near,far);
+  }
+  // PerspectiveCamera.updateProjectionMatrix (PerspectiveCamera.js:366-393) with a view offset
+  // or film offset, as Julia's projection_matrix builds it: the off-axis x/y terms of
+  // Matrix4.makePerspective (Matrix4.js:1140-1184) on the symmetric projection's depth terms.
+  function offAxisPerspective(proj,cam,fov,aspect,zoom,near){
+    let top=near*Math.tan(fov*.5)/zoom, height=2*top, width=aspect*height, left=-.5*width; const v=cam.viewOffset;
+    if(v){ left+=v[2]*width/v[0]; top-=v[3]*height/v[1]; width*=v[4]/v[0]; height*=v[5]/v[1]; }
+    if(cam.filmOffset) left+=near*cam.filmOffset/(cam.filmGauge*Math.min(aspect,1));
+    const right=left+width, bottom=top-height;
+    proj[0]=2*near/(right-left); proj[5]=2*near/(top-bottom); proj[8]=(right+left)/(right-left); proj[9]=(top+bottom)/(top-bottom);
+    return proj;
+  }
+  // OrthographicCamera.updateProjectionMatrix (OrthographicCamera.js:195-223) with a view
+  // offset; `s` is the inverse zoom, including the orbit controls' zoom.
+  function viewOffsetOrthographic(v,left,right,bottom,top,s,near,far){
+    const sw=(right-left)/v[0]*s, sh=(top-bottom)/v[1]*s, cx=(right+left)*.5, cy=(top+bottom)*.5, l=cx-(right-left)*.5*s+sw*v[2], t=cy+(top-bottom)*.5*s-sh*v[3];
+    return M4.orthographic(l,l+sw*v[4],t-sh*v[5],t,near,far);
   }
   function cameraViewState(cam,viewport){ const orbit=cameraOrbitState(cam), view=M4.lookAt(orbit.eye,orbit.target,orbit.up), forward=norm(sub(orbit.target,orbit.eye)); let cameraRight=norm(cross(forward,orbit.up)); if(!isFinite(cameraRight[0])) cameraRight=[1,0,0]; return {camera:cam,eye:orbit.eye,target:orbit.target,view:view,proj:cameraProjection(cam,viewport),basis:{right:cameraRight,up:cross(cameraRight,forward)},viewport:viewport,distance:orbit.distance}; }
   function arrayViewportBounds(cam){ let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity; for(const v of cam.viewports||[]){ const x=Number(v[0])||0, y=Number(v[1])||0, w=Number(v[2])||0, h=Number(v[3])||0; if(w<=0||h<=0) continue; minX=Math.min(minX,x); minY=Math.min(minY,y); maxX=Math.max(maxX,x+w); maxY=Math.max(maxY,y+h); } if(!isFinite(minX)) return {x:0,y:0,w:canvas.width,h:canvas.height}; return {x:minX,y:minY,w:Math.max(1,maxX-minX),h:Math.max(1,maxY-minY)}; }

@@ -282,3 +282,49 @@ end
     # (directional) and 0.6 (spot) match at every pixel, and a normal bias of 0.2-0.25 leaves
     # at most 2 pixels apart, on the shadow edge. The export refused both settings before.
 end
+
+# The viewer's M4 perspective and orthographic builders, for running its projection code.
+function _ddv_m4_prelude(html::AbstractString)
+    lines = split(html, '\n')
+    pick(prefix) = strip(lines[findfirst(l -> startswith(l, "    $prefix("), lines)])
+    return "const M4={" * pick("perspective") * "\n" * pick("orthographic") * "};"
+end
+
+@testset "exported off-axis cameras project as projection_matrix" begin
+    persp = PerspectiveCamera(fov=0.8, aspect=1.25, near=0.1, far=100.0)
+    persp.film_offset = -3.0; persp.zoom = 1.3
+    set_view_offset!(persp, 1000.0, 600.0, 300.0, 50.0, 500.0, 500.0)
+    ortho = OrthographicCamera(left=-2.0, right=2.0, bottom=-1.5, top=2.5, near=0.1, far=100.0)
+    ortho.zoom = 1.25
+    set_view_offset!(ortho, 800.0, 800.0, 100.0, 250.0, 400.0, 400.0)
+    stereo = StereoCamera(eye_sep=0.4)
+    base = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=100.0); base.focus = 6.0
+    stereo_update!(stereo, base)
+    # The refusals are gone: each camera exports.
+    page = _ddv_page([WebGLExportCase("p", "P", "", Scene(); camera=persp),
+                      WebGLExportCase("o", "O", "", Scene(); camera=ortho),
+                      WebGLExportCase("l", "L", "", Scene(); camera=stereo.cameraL)])
+    @test occursin("\"viewOffset\":[1000,600,300,50,500,500]", page)
+    @test occursin("\"viewOffset\":[800,800,100,250,400,400]", page)
+    @test occursin("\"filmOffset\":-3", page)
+    # PerspectiveCamera.updateProjectionMatrix (PerspectiveCamera.js:366-393) and
+    # OrthographicCamera.updateProjectionMatrix (OrthographicCamera.js:195-223), as the
+    # viewer's offAxisPerspective / viewOffsetOrthographic compute them, against Julia.
+    cams = [persp, stereo.cameraL, stereo.cameraR]
+    js_cams = join(["{fov:$(c.fov),aspect:$(c.aspect),zoom:$(c.zoom),near:$(c.near),far:$(c.far),filmOffset:$(c.film_offset),filmGauge:$(c.film_gauge),viewOffset:" *
+                    (Diff3D._camera_view_active(c.view) ? "[$(c.view.full_width),$(c.view.full_height),$(c.view.offset_x),$(c.view.offset_y),$(c.view.width),$(c.view.height)]" : "null") * "}"
+                    for c in cams], ",")
+    html = _ddv_viewer_html()
+    r = _ddv_node_json(html, ["offAxisPerspective", "viewOffsetOrthographic"], """
+        const out=[]; for(const c of [$js_cams]){ const fov=2*Math.atan(Math.tan(c.fov*.5)/c.zoom); out.push(offAxisPerspective(M4.perspective(fov,c.aspect,c.near,c.far),c,c.fov,c.aspect,c.zoom,c.near)); }
+        out.push(viewOffsetOrthographic([800,800,100,250,400,400],-2,2,-1.5,2.5,1/1.25,0.1,100));
+        console.log(JSON.stringify(out));"""; prelude=_ddv_m4_prelude(html))
+    if r !== nothing
+        for (m, c) in zip(r, [cams; ortho])
+            @test maximum(abs.(Float64.(m) .- collect(projection_matrix(c).e))) < 1e-12
+        end
+    end
+    # In headless Chromium the exported pages match three.js r186 pixel for pixel for a
+    # setViewOffset, a filmOffset with zoom, both together, an orthographic setViewOffset
+    # and both StereoCamera eyes; the export refused all of them before.
+end
