@@ -2017,6 +2017,18 @@ function _zip_archive(data::AbstractVector{UInt8})
     return _ZipArchive(bytes, names, entries)
 end
 
+# The zip reader reports errors in the 3MF context; another loader reading an
+# archive gives them its own.
+function _zip_relabel(f, context::AbstractString)
+    try
+        return f()
+    catch err
+        err isa ArgumentError && startswith(err.msg, "$_TMF_CONTEXT: ") &&
+            _fmt_error("$context: " * err.msg[(ncodeunits(_TMF_CONTEXT) + 3):end])
+        rethrow()
+    end
+end
+
 # The bytes of one entry; `budget` is what may still be inflated.
 function _zip_read(zip::_ZipArchive, name::String, budget::Base.RefValue{Int})
     entry = zip.entries[name]
@@ -3621,6 +3633,9 @@ mutable struct _DAEState
     objects::Int
     depth::Int
     work::Int
+    # An image URL to its bytes, or nothing when it is not there; when this is
+    # nothing images are files under base_path.
+    image_bytes::Union{Nothing,Function}
 end
 
 function _dae_count!(st::_DAEState, n::Int)
@@ -4467,17 +4482,25 @@ end
 # getTextureLoader (ColladaComposer.js:1139-1159) and TextureLoader/TGALoader
 # load: the image file is read and decoded when the material is built.
 function _dae_load_image(st::_DAEState, image::String)
-    path = joinpath(st.base_path, _dae_uri_path(image))
+    # The loader's LoadingManager is handed the URL itself (KMZLoader's URL
+    # modifier); a file is looked up under base_path.
+    path = st.image_bytes === nothing ? joinpath(st.base_path, _dae_uri_path(image)) : image
     cached = get(st.images_decoded, path, nothing)
     cached === nothing || return cached
     dot = findlast('.', image)
     extension = dot === nothing ? "" : lowercase(image[nextind(image, dot):end])
-    isfile(path) || _dae_error("image \"$image\" was not found at $path")
-    bytes = try
-        read(path)
-    catch err
-        err isa SystemError || rethrow()
-        _dae_error("image \"$image\" could not be read: $(sprint(showerror, err))")
+    bytes = if st.image_bytes === nothing
+        isfile(path) || _dae_error("image \"$image\" was not found at $path")
+        try
+            read(path)
+        catch err
+            err isa SystemError || rethrow()
+            _dae_error("image \"$image\" could not be read: $(sprint(showerror, err))")
+        end
+    else
+        found = st.image_bytes(image)
+        found === nothing && _dae_error("image \"$image\" is not in the archive")
+        found
     end
     decoded = if extension == "tga"
         _fmt_rethrow_as_argument(() -> _decode_tga(bytes), "$_DAE_CONTEXT: image \"$image\"")
@@ -6082,7 +6105,11 @@ Whole-value `BEZIER` translate and scale tracks keep their parsed
 Diff3D has no Bezier keyframe interpolant (three.js uses
 `InterpolateBezier`).
 """
-function parse_collada(text::AbstractString; base_path::AbstractString=".")
+parse_collada(text::AbstractString; base_path::AbstractString=".") =
+    _parse_collada(text, String(base_path), nothing)
+
+# parse_collada with images read through `image_bytes` (see _DAEState).
+function _parse_collada(text::AbstractString, base_path::String, image_bytes::Union{Nothing,Function})
     if isempty(text)
         return ColladaAsset(Scene(; name=""), AnimationClip[])
     end
@@ -6091,7 +6118,7 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
     (_dae_tag(doc, root) == "parsererror" || !isempty(_xml_descendants(doc, root, "parsererror"; first_only=true))) &&
         _dae_error("the document contains a parsererror element")
     _dae_tag(doc, root) == "COLLADA" || _dae_error("the root element is <$(_dae_tag(doc, root))>, not <COLLADA>")
-    st = _DAEState(doc, String(base_path), _DAEObj{_DAEAnimation}(), _DAEObj{_DAEClip}(),
+    st = _DAEState(doc, base_path, _DAEObj{_DAEAnimation}(), _DAEObj{_DAEClip}(),
                    _DAEObj{_DAEController}(), _DAEObj{String}(), _DAEObj{_DAEEffect}(),
                    _DAEObj{_DAEMaterial}(), _DAEObj{_DAECamera}(), _DAEObj{_DAELight}(),
                    _DAEObj{_DAEGeometry}(), _DAEObj{_DAENode}(), _DAEObj{_DAEVisualScene}(),
@@ -6099,7 +6126,7 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
                    _DAEObj{Vector{_DAEBindJointAxis}}(),
                    0, 0, AnimationClip[], _DAEObj{_DAEObj{_DAEChannels}}(),
                    Dict{String,Dict{String,Group}}(), nothing, Dict{String,Array{Float64,3}}(),
-                   0, 0, 0)
+                   0, 0, 0, image_bytes)
     # parseAsset (ColladaParser.js:205-232).
     asset = _xml_first_child_element(doc, root, "asset")
     asset == 0 && _dae_error("the document has no <asset> element")

@@ -525,3 +525,222 @@ end
     # beam or vertex.
     @test _lm_allocations(Diff3D.parse_3mf, large) < 2 * _lm_allocations(Diff3D.parse_3mf, small)
 end
+
+# ---- KMZ ----
+# Oracle: three.js r186 examples/jsm/loaders/KMZLoader.js (with ColladaLoader,
+# TGALoader and fflate) in the same headless Chromium, on the archives built
+# below; textures were read once their images had loaded.
+
+function _lm_png(w, h, rgb)
+    mktempdir() do dir
+        file = joinpath(dir, "i.png")
+        img = zeros(Float64, h, w, 3)
+        for c in 1:3
+            img[:, :, c] .= rgb[c]
+        end
+        Diff3D.save_png(file, img)
+        return read(file)
+    end
+end
+
+# An uncompressed true-colour TGA (type 2, 24 bits, bottom-up rows of BGR).
+_lm_tga(w, h, bgr) = vcat(UInt8[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, w, 0, h, 0, 24, 0],
+                          repeat(UInt8[bgr...], w * h))
+
+const _LM_DAE_TEX = """<?xml version="1.0"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+<asset><unit meter="0.5"/><up_axis>Z_UP</up_axis></asset>
+<library_images><image id="imgA"><init_from>tex/a.png</init_from></image><image id="img5"><init_from>5</init_from></image><image id="imgT"><init_from>t.tga</init_from></image></library_images>
+<library_effects>
+<effect id="fx"><profile_COMMON><newparam sid="surf"><surface type="2D"><init_from>imgA</init_from></surface></newparam><newparam sid="samp"><sampler2D><source>surf</source></sampler2D></newparam><technique sid="common"><lambert><diffuse><texture texture="samp" texcoord="UV"/></diffuse></lambert></technique></profile_COMMON></effect>
+<effect id="fx5"><profile_COMMON><technique sid="common"><phong><diffuse><texture texture="img5" texcoord="UV"/></diffuse></phong></technique></profile_COMMON></effect>
+<effect id="fxT"><profile_COMMON><technique sid="common"><phong><diffuse><texture texture="imgT" texcoord="UV"/></diffuse></phong></technique></profile_COMMON></effect>
+</library_effects>
+<library_materials><material id="m" name="m"><instance_effect url="#fx"/></material><material id="m5"><instance_effect url="#fx5"/></material><material id="mT"><instance_effect url="#fxT"/></material></library_materials>
+<library_geometries><geometry id="g"><mesh>
+<source id="p"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array><technique_common><accessor source="#pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+<vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+<triangles material="mat" count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+</mesh></geometry></library_geometries>
+<library_visual_scenes><visual_scene id="vs">
+<node id="n" name="tri"><translate>1 2 3</translate><instance_geometry url="#g"><bind_material><technique_common><instance_material symbol="mat" target="#m"/></technique_common></bind_material></instance_geometry></node>
+<node id="n5" name="tri5"><instance_geometry url="#g"><bind_material><technique_common><instance_material symbol="mat" target="#m5"/></technique_common></bind_material></instance_geometry></node>
+<node id="nT" name="triT"><instance_geometry url="#g"><bind_material><technique_common><instance_material symbol="mat" target="#mT"/></technique_common></bind_material></instance_geometry></node>
+</visual_scene></library_visual_scenes>
+<scene><instance_visual_scene url="#vs"/></scene>
+</COLLADA>"""
+const _LM_DAE_PLAIN = replace(_LM_DAE_TEX, r"<library_images>.*</library_materials>"s => "",
+                              r"<bind_material>.*?</bind_material>" => "")
+
+_lm_kml(placemark) = """<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>d</name>$placemark</Document></kml>"""
+_lm_kml_href(href) = _lm_kml("<Placemark><name>p</name><Model><Location/><Link><href>$href</href></Link></Model></Placemark>")
+
+function _lm_kmz_fixtures()
+    tex = [("models/tex/a.png", _lm_png(2, 1, (1, 0, 0))), ("other/tex/a.png", _lm_png(1, 3, (0, 1, 0))),
+           ("x5", _lm_png(4, 1, (0, 0, 1))), ("5", _lm_png(1, 4, (1, 1, 0))), ("models/t.tga", _lm_tga(3, 2, (0, 0, 255)))]
+    plain = Vector{UInt8}(_LM_DAE_PLAIN)
+    bom = vcat(UInt8[0xef, 0xbb, 0xbf], plain)
+    return Dict(
+        # textures found by suffix, the first in key order (the integer-like
+        # name "5" before "x5", models/ before other/), a TGA by extension
+        "basic" => _lm_zip([("doc.kml", _lm_kml_href("models/m.dae")), ("models/m.dae", _LM_DAE_TEX), tex...]),
+        # no doc.kml: the first entry whose extension is dae, in any case
+        # ("dae" has no dot, so all of it is the extension)
+        "nokml" => _lm_zip([("readme.txt", "x"), ("dae", plain), ("a/Model.DAE", replace(_LM_DAE_PLAIN, "\"tri\"" => "\"upper\"")), ("b.dae", plain)]),
+        "nokml_upper" => _lm_zip([("readme.txt", "x"), ("a/Model.DAE", replace(_LM_DAE_PLAIN, "\"tri\"" => "\"upper\"")), ("b.dae", plain)]),
+        # the first href below Link below Model below Placemark, any prefix,
+        # CDATA in its text; a byte order mark before the model
+        "nested" => _lm_zip([("doc.kml", "<?xml version=\"1.0\"?><k:kml xmlns:k=\"http://www.opengis.net/kml/2.2\"><k:Document>" *
+                               "<k:Link><k:href>wrong.dae</k:href></k:Link><k:Model><k:Link><k:href>wrong.dae</k:href></k:Link></k:Model>" *
+                               "<k:Placemark><k:Model><k:x><k:Link><k:y><k:href>m<![CDATA[.d]]>ae</k:href></k:y></k:Link></k:x></k:Model></k:Placemark>" *
+                               "</k:Document></k:kml>"),
+                             ("wrong.dae", "not xml"), ("m.dae", bom)]),
+        # no Placemark Model Link href (type selectors are case-sensitive in
+        # XML), no dae: an empty Group
+        "nohref" => _lm_zip([("doc.kml", _lm_kml("<Model><Link><href>m.dae</href></Link></Model>")), ("m.dae", plain)]),
+        "case" => _lm_zip([("doc.kml", _lm_kml("<placemark><Model><Link><href>m.dae</href></Link></Model></placemark>")), ("m.dae", plain)]),
+        "nodae" => _lm_zip([("readme.txt", "x"), ("m.dae.txt", plain)]),
+        # an href naming no entry (its whitespace is kept), or a model that
+        # decodes to "": an empty Scene
+        "missing" => _lm_zip([("doc.kml", _lm_kml_href(" m.dae")), ("m.dae", plain)]),
+        "bomonly" => _lm_zip([("doc.kml", _lm_kml_href("m.dae")), ("m.dae", UInt8[0xef, 0xbb, 0xbf])]),
+    )
+end
+
+# three.js: scene type, then per object in traversal order its type, name
+# (nothing where three.js leaves it undefined) and, for meshes, the material
+# type and the texture's width, height and first pixel (RGB bytes).
+const _LM_KMZ_SCENE = [("Group", nothing, nothing),
+                       ("Mesh", "tri", ("MeshLambertMaterial", 2, 1, [255, 0, 0])),
+                       ("Mesh", "tri5", ("MeshPhongMaterial", 1, 4, [255, 255, 0])),
+                       ("Mesh", "triT", ("MeshPhongMaterial", 3, 2, [255, 0, 0]))]
+_lm_untextured(name1) = [("Group", nothing, nothing), ("Mesh", name1, ("MeshBasicMaterial",)),
+                         ("Mesh", "tri5", ("MeshBasicMaterial",)), ("Mesh", "triT", ("MeshBasicMaterial",))]
+const _LM_KMZ_ORACLE = Dict(
+    "basic" => ("Group", _LM_KMZ_SCENE),
+    "nokml" => ("Group", _lm_untextured("tri")),
+    "nokml_upper" => ("Group", _lm_untextured("upper")),
+    "nested" => ("Group", _lm_untextured("tri")),
+    "nohref" => ("Group", [("Group", "", nothing)]),
+    "case" => ("Group", [("Group", "", nothing)]),
+    "nodae" => ("Group", [("Group", "", nothing)]),
+    "missing" => ("Scene", [("Scene", "", nothing)]),
+    "bomonly" => ("Scene", [("Scene", "", nothing)]),
+)
+# three.js matrixWorld of "tri": unit meter 0.5, Z_UP, translate 1 2 3.
+const _LM_KMZ_TRI_WORLD = [0.5, 0, 0, 0, 0, 1.1102230246251565e-16, -0.5, 0, 0, 0.5, 1.1102230246251565e-16, 0,
+                           0.5, 1.5000000000000002, -0.9999999999999997, 1]
+
+@testset "KMZ archives load as KMZLoader loads them" begin
+    fixtures = _lm_kmz_fixtures()
+    for (name, (scene_type, want)) in _LM_KMZ_ORACLE
+        asset = Diff3D.parse_kmz(fixtures[name])
+        @test asset isa Diff3D.ColladaAsset
+        @test string(nameof(typeof(asset.scene))) == scene_type
+        objs = Any[]
+        Diff3D.traverse(asset.scene, o -> push!(objs, o))
+        @test length(objs) == length(want)
+        for (o, (type, oname, mesh)) in zip(objs, want)
+            @test string(nameof(typeof(o))) == type
+            oname === nothing || @test o.name == oname
+            mesh === nothing && continue
+            @test string(nameof(typeof(o.material))) == mesh[1]
+            if length(mesh) == 1
+                @test o.material.map === nothing
+            else
+                img = o.material.map.data
+                @test (size(img, 2), size(img, 1)) == (mesh[2], mesh[3])
+                @test round.(Int, 255 .* img[1, 1, 1:3]) == mesh[4]
+            end
+        end
+        if name == "basic"
+            @test collect(Diff3D.compute_world_matrix(objs[2]).e) ≈ _LM_KMZ_TRI_WORLD atol = 1e-15
+        end
+    end
+    # load_kmz and KMZLoader read the file.
+    mktempdir() do dir
+        file = joinpath(dir, "a.kmz")
+        write(file, fixtures["basic"])
+        @test [c.name for c in Diff3D.KMZLoader(file).scene.children] == ["tri", "tri5", "triT"]
+        @test [c.name for c in Diff3D.load_kmz(file).scene.children] == ["tri", "tri5", "triT"]
+    end
+    # findFile: the first name in key order ending with the URL, against a
+    # direct scan, on names sharing suffixes.
+    rng = _LMRng(UInt64(7))
+    names = unique([String(rand_chars) for rand_chars in
+                    ([_lm_rand(rng, collect("ab/1.")) for _ in 1:_lm_rand(rng, 0:6)] for _ in 1:400)])
+    order = Diff3D._js_key_order(names)
+    index = Diff3D._KMZIndex(order)
+    for url in vcat(["", "a", "1", "/", ".a"], names[1:50])
+        scan = isempty(url) ? findfirst(isempty, order) : findfirst(n -> endswith(n, url), order)
+        @test Diff3D._kmz_find(index, url) == (scan === nothing ? nothing : order[scan])
+    end
+end
+
+@testset "KMZ input three.js throws on raises ArgumentError" begin
+    plain = Vector{UInt8}(_LM_DAE_PLAIN)
+    basic = _lm_kmz_fixtures()["basic"]
+    cases = [
+        # TypeError: Failed to execute 'decode' on 'TextDecoder'
+        "an Object.prototype key" => _lm_zip([("doc.kml", _lm_kml_href("constructor")), ("m.dae", plain)]),
+        "an Object.prototype key" => _lm_zip([("doc.kml", _lm_kml_href("__proto__")), ("m.dae", plain)]),
+        # unzipSync makes an entry named __proto__ the result's prototype
+        # (three.js then looks names up through it); refused
+        "named __proto__" => _lm_zip([("__proto__", "x"), ("m.dae", plain)]),
+        # ColladaLoader.parse returns null (a parsererror document)
+        "is not closed" => _lm_zip([("doc.kml", _lm_kml_href("m.dae")), ("m.dae", "<COLLADA><asset/>")]),
+        # DOMParser's error document (three.js reads what came before the error)
+        "KMZ doc.kml" => _lm_zip([("doc.kml", "<kml><Placemark><Model><Link><href>m.dae</href></Link></Model></Placemark>"), ("m.dae", plain)]),
+        # an image the archive does not hold (three.js: an empty texture)
+        "is not in the archive" => _lm_zip([("doc.kml", _lm_kml_href("m.dae")), ("m.dae", _LM_DAE_TEX)]),
+        # unzipSync: not an archive, truncated
+        "KMZ: the data is not a zip archive" => UInt8[],
+        "KMZ: the data is not a zip archive" => Vector{UInt8}("PK not a zip archive at all, no end record"),
+        "KMZ: the data is not a zip archive" => basic[1:end-30],
+        # an end record counting more central headers than there are
+        # (three.js: unknown compression type 200)
+        "KMZ: the zip archive is truncated" => (t = copy(basic); t[end-13:end-10] = UInt8[200, 0, 200, 0]; t),
+    ]
+    # an inflate bomb: a deflate entry declaring 2^31 bytes (three.js:
+    # RangeError: Array buffer allocation failed)
+    bomb = _lm_zip([("doc.kml", _lm_kml_href("m.dae")), ("m.dae", plain)])
+    k = findfirst(Vector{UInt8}("PK\x01\x02"), bomb)[1] - 1          # central header of doc.kml
+    l = 0                                                              # its local header
+    for (off, val) in ((10, _lm_le16(8)), (24, _lm_le32(2^31)))
+        bomb[k + off + 1:k + off + length(val)] = val
+        bomb[l + off - 2 + 1:l + off - 2 + length(val)] = val
+    end
+    push!(cases, "KMZ: zip entry doc.kml inflates to 2147483648 bytes" => bomb)
+    for (message, bytes) in cases
+        @test_throws message Diff3D.parse_kmz(bytes)
+        @test_throws ArgumentError Diff3D.parse_kmz(bytes)
+    end
+    # Deep doc.kml nesting stops at the XML depth limit.
+    deep = _lm_zip([("doc.kml", "<kml>" * "<Placemark>"^600 * "</Placemark>"^600 * "</kml>")])
+    @test_throws ArgumentError Diff3D.parse_kmz(deep)
+    # A mutation fuzz over the archives' bytes (unzipSync does not check CRCs).
+    seeds = [basic, _lm_kmz_fixtures()["nested"], _lm_kmz_fixtures()["nokml"]]
+    @test _lm_fuzz(Diff3D.parse_kmz, seeds, 1500, 20261131)
+    # and over doc.kml inside an archive that holds the models
+    kmls = [Vector{UInt8}(_lm_kml_href("m.dae")), Vector{UInt8}(_lm_kml_href("w.dae"))]
+    @test _lm_fuzz(b -> Diff3D.parse_kmz(_lm_zip([("doc.kml", copy(b)), ("m.dae", plain), ("w.dae", _LM_DAE_TEX)])),
+                   kmls, 1000, 20261132)
+end
+
+@testset "KMZ reading is linear in the archive" begin
+    function kmz(n)
+        images = join("<image id=\"i$k\"><init_from>t$k.png</init_from></image>" for k in 1:n)
+        effects = join("<effect id=\"e$k\"><profile_COMMON><technique sid=\"c\"><phong><diffuse><texture texture=\"i$k\" texcoord=\"UV\"/></diffuse></phong></technique></profile_COMMON></effect>" for k in 1:n)
+        materials = join("<material id=\"m$k\"><instance_effect url=\"#e$k\"/></material>" for k in 1:n)
+        dae = replace(_LM_DAE_PLAIN, "</asset>" => "</asset><library_images>$images</library_images><library_effects>$effects</library_effects><library_materials>$materials</library_materials>")
+        png = _lm_png(1, 1, (0, 0, 1))
+        return _lm_zip(vcat([("doc.kml", _lm_kml_href("m.dae")), ("m.dae", dae)],
+                            [("textures/t$k.png", png) for k in 1:n], [("unused/$k.bin", "x") for k in 1:4n]))
+    end
+    small, large = kmz(100), kmz(800)
+    @test length(Diff3D.parse_kmz(large).scene.children) == 3
+    # 8 times the images and entries: about 8 times the allocations (an image
+    # decode, a material and an index node each), not 64.
+    @test _lm_allocations(Diff3D.parse_kmz, large) < 10 * _lm_allocations(Diff3D.parse_kmz, small)
+end
