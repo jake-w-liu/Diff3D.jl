@@ -2301,3 +2301,187 @@ function _marching_cubes_kernel(field::AbstractArray{<:Real,3}, iso::T, origin::
     end
     return (; vertices, faces, normals)
 end
+
+# ============================ LoftGeometry ============================
+
+@inline _loft_distance(a::Vec3{Float64}, b::Vec3{Float64}) =
+    sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z))
+
+# Vector3.cross / crossVectors(a, b).
+@inline _loft_cross(a::Vec3{Float64}, b::Vec3{Float64}) =
+    Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+@inline _loft_dot(a::Vec3{Float64}, b::Vec3{Float64}) = a.x * b.x + a.y * b.y + a.z * b.z
+@inline _loft_normalize(v::Vec3{Float64}) = Vec3(_threejs_normalize3(v.x, v.y, v.z)...)
+
+# generateCap (LoftGeometry.js:262-358): appends the cap of section `s`.
+function _loft_cap!(positions::Vector{Float64}, uvs::Vector{Float64}, indices::Vector{Int},
+                    sections::Vector{Vector{Vec3{Float64}}}, s::Int)
+    rows = length(sections)
+    section = sections[s]
+    columns = length(section)
+    cx = cy = cz = 0.0
+    nx = ny = nz = 0.0
+    @inbounds for i in 1:columns
+        p = section[i]
+        q = section[i % columns + 1]
+        cx += p.x
+        cy += p.y
+        cz += p.z
+        nx += (p.y - q.y) * (p.z + q.z)
+        ny += (p.z - q.z) * (p.x + q.x)
+        nz += (p.x - q.x) * (p.y + q.y)
+    end
+    # divideScalar(columns) multiplies by 1 / columns.
+    inv = 1 / columns
+    centroid = Vec3(cx * inv, cy * inv, cz * inv)
+    normal = _loft_normalize(Vec3(nx, ny, nz))
+    neighbor = sections[s == 1 ? 2 : rows - 1]
+    vx = vy = vz = 0.0
+    @inbounds for p in neighbor
+        vx += p.x
+        vy += p.y
+        vz += p.z
+    end
+    offset = Vec3(vx * inv - centroid.x, vy * inv - centroid.y, vz * inv - centroid.z)
+    _loft_dot(normal, offset) > 0 && (normal = Vec3(-normal.x, -normal.y, -normal.z))
+    tangent = abs(normal.x) > 0.9 ? Vec3(0.0, 1.0, 0.0) : Vec3(1.0, 0.0, 0.0)
+    bitangent = _loft_normalize(_loft_cross(normal, tangent))
+    tangent = _loft_cross(bitangent, normal)
+    points = copy(section)
+    contour = Vector{Vec2{Float64}}(undef, columns)
+    @inbounds for i in 1:columns
+        d = Vec3(points[i].x - centroid.x, points[i].y - centroid.y, points[i].z - centroid.z)
+        contour[i] = Vec2(_loft_dot(d, tangent), _loft_dot(d, bitangent))
+    end
+    if _shape_utils_is_clockwise(contour)
+        reverse!(contour)
+        reverse!(points)
+    end
+    faces = _shape_utils_triangulate!(contour, Vector{Vec2{Float64}}[])
+    length(contour) == columns ||
+        throw(ArgumentError("LoftGeometry cap of section $s: the first and last points " *
+                            "project to the same cap point (three.js reads past its contour)"))
+    minx = miny = Inf
+    maxx = maxy = -Inf
+    @inbounds for c in contour
+        minx = min(minx, c.x)
+        miny = min(miny, c.y)
+        maxx = max(maxx, c.x)
+        maxy = max(maxy, c.y)
+    end
+    width = max(maxx - minx, eps(Float64))
+    height = max(maxy - miny, eps(Float64))
+    index_offset = length(positions) ÷ 3
+    @inbounds for i in 1:columns
+        p = points[i]
+        push!(positions, p.x, p.y, p.z)
+        push!(uvs, (contour[i].x - minx) / width, (contour[i].y - miny) / height)
+    end
+    for f in faces
+        push!(indices, index_offset + f)
+    end
+    return nothing
+end
+
+"""
+    LoftGeometry(sections; closed=true, cap_start=false, cap_end=false) -> BufferGeometry
+
+Skin a surface through `sections`, a vector of cross sections that each hold
+the same number of `Vec3` points (three.js `LoftGeometry(sections, { closed,
+capStart, capEnd })`, examples/jsm/geometries/LoftGeometry.js). Row `i` of the
+grid is section `i`; with `closed=true` each section is a ring whose first
+point is repeated at its end so UVs wrap continuously, otherwise an open strip.
+UVs follow arc length: `u` is the mean point-to-point distance travelled from
+the first section, `v` the distance along the section, each divided by its
+total (or the index fraction when the total is zero). Every grid cell gives
+the triangles `(a, b, d)` and `(b, c, d)`.
+
+`cap_start` and `cap_end` close the first and last sections with flat caps of
+their own vertices, triangulated by three.js's Earcut in the plane of the
+section's Newell normal (turned away from the neighbouring section), with UVs
+spanning the cap's bounding box. Normals are three.js `computeVertexNormals`
+of the result (area-weighted face normals, summed in Float64 where three.js
+sums in Float32), and for closed sections the two seam vertices of each row
+share their normalized sum.
+
+Throws an `ArgumentError` for fewer than two sections or sections of
+different lengths (three.js logs an error and returns an empty geometry),
+empty sections, non-finite points, and a cap whose first and last points
+project to the same point.
+"""
+function LoftGeometry(sections_in::AbstractVector{<:AbstractVector{<:Vec3}};
+                      closed::Bool=true, cap_start::Bool=false, cap_end::Bool=false)
+    rows = length(sections_in)
+    rows >= 2 || throw(ArgumentError("LoftGeometry requires at least two sections (got $rows)"))
+    columns = length(first(sections_in))
+    sections = Vector{Vector{Vec3{Float64}}}(undef, rows)
+    for (i, section) in enumerate(sections_in)
+        length(section) == columns ||
+            throw(ArgumentError("LoftGeometry sections must have the same number of points " *
+                                "(section 1 has $columns, section $i has $(length(section)))"))
+        sections[i] = [Vec3(_geometry_finite_float(p.x, "LoftGeometry section point"),
+                            _geometry_finite_float(p.y, "LoftGeometry section point"),
+                            _geometry_finite_float(p.z, "LoftGeometry section point"))
+                       for p in section]
+    end
+    columns >= 1 || throw(ArgumentError("LoftGeometry sections must not be empty"))
+    per_row = closed ? columns + 1 : columns
+    n_wall = _geometry_checked_mul(rows, per_row, "LoftGeometry vertex count")
+    n_caps = (cap_start + cap_end) * columns
+    _geometry_mesh_buffer_lengths(n_wall + n_caps,
+                                  _geometry_checked_mul(2(rows - 1), per_row - 1, "LoftGeometry") +
+                                  (cap_start + cap_end) * max(columns - 2, 0), "LoftGeometry")
+    row_u = zeros(Float64, rows)
+    for i in 2:rows
+        distance = 0.0
+        for j in 1:columns
+            distance += _loft_distance(sections[i][j], sections[i - 1][j])
+        end
+        row_u[i] = row_u[i - 1] + distance / columns
+    end
+    total_u = row_u[rows]
+    positions = Float64[]
+    uvs = Float64[]
+    sizehint!(positions, 3(n_wall + n_caps))
+    sizehint!(uvs, 2(n_wall + n_caps))
+    col_v = zeros(Float64, per_row)
+    for i in 1:rows
+        section = sections[i]
+        for j in 2:per_row
+            col_v[j] = col_v[j - 1] + _loft_distance(section[(j - 1) % columns + 1],
+                                                     section[(j - 2) % columns + 1])
+        end
+        total_v = col_v[per_row]
+        for j in 1:per_row
+            p = section[(j - 1) % columns + 1]
+            push!(positions, p.x, p.y, p.z)
+            push!(uvs, total_u > 0 ? row_u[i] / total_u : (i - 1) / (rows - 1),
+                  total_v > 0 ? col_v[j] / total_v : (j - 1) / (per_row - 1))
+        end
+    end
+    indices = Int[]
+    for i in 0:(rows - 2), j in 0:(per_row - 2)
+        a = i * per_row + j
+        b = i * per_row + j + 1
+        c = (i + 1) * per_row + j + 1
+        d = (i + 1) * per_row + j
+        push!(indices, a, b, d, b, c, d)
+    end
+    cap_start && _loft_cap!(positions, uvs, indices, sections, 1)
+    cap_end && _loft_cap!(positions, uvs, indices, sections, rows)
+    nv = length(positions) ÷ 3
+    normals = _threejs_vertex_normals(positions, indices, nv)
+    if closed
+        for i in 0:(rows - 1)
+            a = 3(i * per_row)
+            b = 3(i * per_row + per_row - 1)
+            x, y, z = _threejs_normalize3(normals[a + 1] + normals[b + 1], normals[a + 2] + normals[b + 2],
+                                          normals[a + 3] + normals[b + 3])
+            normals[a + 1] = normals[b + 1] = x
+            normals[a + 2] = normals[b + 2] = y
+            normals[a + 3] = normals[b + 3] = z
+        end
+    end
+    indices .+= 1
+    return BufferGeometry(positions, normals, uvs, indices, nv, length(indices) ÷ 3)
+end

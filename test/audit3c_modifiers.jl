@@ -617,3 +617,170 @@ end
     @test_throws ArgumentError Diff3D.marching_cubes(fill(NaN, 3, 3, 3), 0.5)
     @test_throws ArgumentError Diff3D.marching_cubes(field, 0.35; spacing=Vec3(0.0, 1.0, 1.0))
 end
+
+# Rings of points on a rational circle (angle doubling of (1 - t^2, 2t) / (1 + t^2))
+# with noise, rounded to Float32 (Math.fround) in both scripts so that
+# three.js's Float32 position buffer holds the input points exactly.
+function mod_sections(seed, rows, columns, reverse)
+    r = ModXorshift(seed)
+    out = Vector{Vector{Vec3{Float64}}}()
+    for i in 0:(rows - 1)
+        radius = 1 + 0.5 * r()
+        pts = Vec3{Float64}[]
+        for j in 0:(columns - 1)
+            t = -1 + 2 * j / columns
+            c = (1 - t * t) / (1 + t * t)
+            s = 2 * t / (1 + t * t)
+            x = Float64(Float32(radius * (c * c - s * s) + 0.1 * (r() - 0.5)))
+            z = Float64(Float32(radius * (2 * c * s) + 0.1 * (r() - 0.5)))
+            y = Float64(Float32(i * 0.8 + 0.2 * (r() - 0.5)))
+            push!(pts, Vec3(x, y, z))
+        end
+        reverse && reverse!(pts)
+        push!(out, pts)
+    end
+    return out
+end
+
+function mod_check_loft(geo, oracle)
+    @test geo.n_vertices == oracle.n_vertices
+    @test length(geo.indices) == oracle.n_index && geo.n_faces == oracle.n_index ÷ 3
+    @test mod_shaI(geo.indices .- 1) == oracle.index
+    @test mod_sha32(geo.positions) == oracle.position
+    @test mod_sha32(geo.uvs) == oracle.uv
+    # computeVertexNormals sums in a Float32Array; Diff3D sums in Float64.
+    @test maximum(abs.(Float32.(geo.normals) .- oracle.normal)) <= 1.2f-7
+end
+
+# LoftGeometry.js oracles (node/loft.mjs).
+const MOD_LOFT_L1 =
+    (n_vertices=60, n_index=270,
+     index="d0408d278d4b894c9921c69889ff0cc32e2ee7a1ea1cff3281ad8577f2ff16ed",
+     position="bc852e3e6eee2604ee69ec27712cf72338a697a270b2b6319d32e131fb7fc33b",
+     uv="132217f7b483ca90ad6b6102cc8b8b967ee34a06e60b44f242b7a3f5b6cad9aa",
+     normal=mod_f32("rTV+P/5/0j076G29fO1pP0G9xz1Q5ck+3bsDP8jIJj4Cglc/yqhFvv9AFD6hb3g/HbhOv5w/" *
+                    "MD6RbxA/Ezl1vwXMKT4A/m++E9jivq10/D2cUmO/m8ttPv7BDD6rgHa/5sRHPwQCEj4V3xu/" *
+                    "rTV+P/5/0j076G299H57PxPfJj7d1bq9hj9bP2DeFD5yn/0+MSTUPu68KT42GGU/wDGVvmW2" *
+                    "Oj6JZnA/sUVivwhDRz6cw9k+m+1mv71KHz4aIc6+dcWkvmPyKz7tiW6/dDCyPgVuLD7NF2y/" *
+                    "Qf1YP6A7AD7t/wO/9H57PxPfJj7d1bq9JIl/PwzCO72G1R+9mwBdP0BtIb2BzwA/HSnUPk+H" *
+                    "B71C1Wg/sGSnvpLiPL2ypHE/zlpnv31MJr2VM9o+2y5rv7eGFL0JYsm+UCCpvpf3ibxyl3G/" *
+                    "Du/GPi4j7bwVxWu/uWtRP54gejsEPBO/JIl/PwzCO72G1R+9Ljl/Pz8Nmj1B3qM8GfViP2mG" *
+                    "uj3uOug+ljXBPppFVT2lsmw/51aavtUhbj0/o3M/YAVlvzIyXD33HuM+Y/Npv252fD1Td82+" *
+                    "OjKgvrc/zj2nxnG/p2DCPoON8D3c6mq/GiJVP547xz1Omwu/Ljl/Pz8Nmj1B3qM8TPd/P/6F" *
+                    "ezyqJ7M7jKFWP+4Olrs9hws/ZAzIPhzsZjsWpms/VpCcvhPKq7ymrXM/uAhsv72+SrxPIcY+" *
+                    "86Jqv/Kg2zy+TMy+QaqlvgIQyDzoJXK/hQXNPu7HzryQfWq/7yVaP30vsLzI2gW/TPd/P/6F" *
+                    "ezyqJ7M7k0RuP/VOur7s/RQ9Dl42PxkgyL5yNxU/hqWbPsoPxr6F314/XXTwvkqt0r6J9kc/" *
+                    "J1drv8lPor5D0W4+PjpLvw41jb5Jvgq/YmMpvlDyor5X926/6U3/PpNawL4x+ke/pN5UPwXs" *
+                    "vr4bztK+k0RuP/VOur7s/RQ9"))
+const MOD_LOFT_L2 =
+    (n_vertices=78, n_index=312,
+     index="3a67070931124c73ea6391d3c104323fbe5a7d2a7ed1acc11811ef11fec5f193",
+     position="9c5715cd64434f9f23053365d8e0bcc7e62f345247e25175755d44bda2ee9b5f",
+     uv="45e95eac58f6e91077d7b3edc0027974316cd9d69aa3be60f7b63f4231e5ccc1",
+     normal=mod_f32("rTV+P/5/0j076G29fO1pP0G9xz1Q5ck+3bsDP8jIJj4Cglc/yqhFvv9AFD6hb3g/HbhOv5w/" *
+                    "MD6RbxA/Ezl1vwXMKT4A/m++E9jivq10/D2cUmO/m8ttPv7BDD6rgHa/5sRHPwQCEj4V3xu/" *
+                    "rTV+P/5/0j076G299H57PxPfJj7d1bq9hj9bP2DeFD5yn/0+MSTUPu68KT42GGU/wDGVvmW2" *
+                    "Oj6JZnA/sUVivwhDRz6cw9k+m+1mv71KHz4aIc6+dcWkvmPyKz7tiW6/dDCyPgVuLD7NF2y/" *
+                    "Qf1YP6A7AD7t/wO/9H57PxPfJj7d1bq9JIl/PwzCO72G1R+9mwBdP0BtIb2BzwA/HSnUPk+H" *
+                    "B71C1Wg/sGSnvpLiPL2ypHE/zlpnv31MJr2VM9o+2y5rv7eGFL0JYsm+UCCpvpf3ibxyl3G/" *
+                    "Du/GPi4j7bwVxWu/uWtRP54gejsEPBO/JIl/PwzCO72G1R+9Ljl/Pz8Nmj1B3qM8GfViP2mG" *
+                    "uj3uOug+ljXBPppFVT2lsmw/51aavtUhbj0/o3M/YAVlvzIyXD33HuM+Y/Npv252fD1Td82+" *
+                    "OjKgvrc/zj2nxnG/p2DCPoON8D3c6mq/GiJVP547xz1Omwu/Ljl/Pz8Nmj1B3qM8TPd/P/6F" *
+                    "ezyqJ7M7jKFWP+4Olrs9hws/ZAzIPhzsZjsWpms/VpCcvhPKq7ymrXM/uAhsv72+SrxPIcY+" *
+                    "86Jqv/Kg2zy+TMy+QaqlvgIQyDzoJXK/hQXNPu7HzryQfWq/7yVaP30vsLzI2gW/TPd/P/6F" *
+                    "ezyqJ7M7k0RuP/VOur7s/RQ9Dl42PxkgyL5yNxU/hqWbPsoPxr6F314/XXTwvkqt0r6J9kc/" *
+                    "J1drv8lPor5D0W4+PjpLvw41jb5Jvgq/YmMpvlDyor5X926/6U3/PpNawL4x+ke/pN5UPwXs" *
+                    "vr4bztK+k0RuP/VOur7s/RQ9OK0nPBrkf7/T09+8aXbRPnotaL8Gqs09iokGO2ROf7/2nZa9" *
+                    "HnTuvS6JfL92Zuw9zX2xO5m6f784JTu9aHATPt8wfb9jgQc9iHTquSXQf7+ifhw9MyOVvRHH" *
+                    "er9Nyz8+SHWoPn3DcL8IPK69xyaDPECxfz8GuT29ceSBPY+vdj+Q8YS+L6bvOjmAfj8SSN29" *
+                    "P6kOPUQWfz/qZ529ivbcPEurfz83dDC9Wf/EPRFrfT+V/dS9nL9aPCj6fz/JTW259QuzvC1H" *
+                    "fz81CpO9AA0UP1mxUD/iSwC9"))
+const MOD_LOFT_L3 =
+    (n_vertices=72, n_index=282,
+     index="7b4a6ad5e8510ed952dfc1d899ad11090fd90d695b68a27186deaecf9aca9d34",
+     position="ddf4434cee852dabc468bf5229707fb526b98d9b0a07e01401cff0b58e7e805a",
+     uv="43a1310d8238e0bd02a1f54fd9c3c09d4c72ccb4daa783bbbc90d6a257afa670",
+     normal=mod_f32("ozB8Pz8BwD3PhRM+fO1pP0G9xz1Q5ck+3bsDP8jIJj4Cglc/yqhFvv9AFD6hb3g/HbhOv5w/" *
+                    "MD6RbxA/Ezl1vwXMKT4A/m++E9jivq10/D2cUmO/m8ttPv7BDD6rgHa/3q0qP7B2GD459Dq/" *
+                    "zQl7P0HJGj42S/89hj9bP2DeFD5yn/0+MSTUPu68KT42GGU/wDGVvmW2Oj6JZnA/sUVivwhD" *
+                    "Rz6cw9k+m+1mv71KHz4aIc6+dcWkvmPyKz7tiW6/dDCyPgVuLD7NF2y/jXwxP+dv+j0izzW/" *
+                    "++h0P1kO17vQBpU+mwBdP0BtIb2BzwA/HSnUPk+HB71C1Wg/sGSnvpLiPL2ypHE/zlpnv31M" *
+                    "Jr2VM9o+2y5rv7eGFL0JYsm+UCCpvpf3ibxyl3G/Du/GPi4j7bwVxWu/+88xPwj2U71+sTe/" *
+                    "5Xl5P0ktyLx2VWQ+GfViP2mGuj3uOug+ljXBPppFVT2lsmw/51aavtUhbj0/o3M/YAVlvzIy" *
+                    "XD33HuM+Y/Npv252fD1Td82+OjKgvrc/zj2nxnG/p2DCPoON8D3c6mq/lZ8pP85zST61ATm/" *
+                    "2hN2Pyf18z1dnn4+jKFWP+4Olrs9hws/ZAzIPhzsZjsWpms/VpCcvhPKq7ymrXM/uAhsv72+" *
+                    "SrxPIcY+86Jqv/Kg2zy+TMy+QaqlvgIQyDzoJXK/hQXNPu7HzryQfWq/wmIrP0e66r1q4zu/" *
+                    "+pRZP/Udu74jVMI+Dl42PxkgyL5yNxU/hqWbPsoPxr6F314/XXTwvkqt0r6J9kc/J1drv8lP" *
+                    "or5D0W4+PjpLvw41jb5Jvgq/YmMpvlDyor5X926/6U3/PpNawL4x+ke/xqgnPyDXxb6gQSa/" *
+                    "OK0nPBrkf7/T09+8aXbRPnotaL8Gqs09iokGO2ROf7/2nZa9HnTuvS6JfL92Zuw9zX2xO5m6" *
+                    "f784JTu9aHATPt8wfb9jgQc9iHTquSXQf7+ifhw9MyOVvRHHer9Nyz8+SHWoPn3DcL8IPK69" *
+                    "xyaDPECxfz8GuT29ceSBPY+vdj+Q8YS+L6bvOjmAfj8SSN29P6kOPUQWfz/qZ529ivbcPEur" *
+                    "fz83dDC9Wf/EPRFrfT+V/dS9nL9aPCj6fz/JTW259QuzvC1Hfz81CpO9AA0UP1mxUD/iSwC9"))
+const MOD_LOFT_L4 =
+    (n_vertices=54, n_index=198,
+     index="10a362d54cea8de35f4466eefc8c3a49caf5144693ece5521124b2a04b32acab",
+     position="e5b9a25e2ac7263d27396f79512ec7062b4e3109fb0db348333f76906363e777",
+     uv="27fcf5ef6ae31a90bd654c47346e3004f4cafd42e53991647fa83f86c24f71f0",
+     normal=mod_f32("0oc3v33jyL5FhhM/yoUmvinNw74s2Wg/K+Q0P8cVu75PIBs/stVmP44yvL5dIGm+f0csPja9" *
+                    "o76Qs26/UgAUv49vor4OckC/CTZvv3iTr77bJsW90oc3v33jyL5FhhM/9FFAv1OZYb4CRh8/" *
+                    "HwkvPf7iXL7Qu3k/iRdZP/l3Wb5Im/g+yblZPxhZSL6A+/m+nIYKPeZ6O74ahnu/wYkzv7xg" *
+                    "XL4j+S2/PTl6v0NNWL6iMGW49FFAv1OZYb4CRh8/ePY+v2cI4j29Iyg/9edXPXqU7D2L7X0/" *
+                    "p0RfPzQi9z1kwvI+9NdbP8ACnz0BpwG/mA8gPZrkmj0YEn+/1mE/v4sZ8T1zVSe/7Pl+v/Wq" *
+                    "qz1ORf28ePY+v2cI4j29Iyg/5Xg2v/xiHD4aPy8/BAHCPZxrDz5fUHw/dz1aP3cp2z3c+wI/" *
+                    "jGtbP0gDCT45sv6+4Lv6O2PGLj5tPHy/r3Y7v2IcET5QhSq/juR9v+YEAj5UVYc85Xg2v/xi" *
+                    "HD4aPy8/RU05v5w+gTw8ljA/D6poPtuPYryBR3k/3AlwP/zB2jxQb7E+KVs7P2uutj2b8yy/" *
+                    "OlPmvRYb4j0HzXy//3tQvw/umj0ASxO/ZnR8v0kdeD3DGB4+RU05v5w+gTw8ljA/i2tnvNrw" *
+                    "f7//y4S8xGyZvmvwa78xeXy+s9bpu1Lwf7+wYKm8+9mmPb4Yf78yXqW88hPMPCXof7+Bpyk8" *
+                    "c6oHPZnZf78tgg28Qa7wPTkvfb9f6re9pLpqvIy9fz880i69jGf1vHFEeT8eRme+2zxNvZWf" *
+                    "fz/nx6m8aw8avmpLfD+BAaA9E3RSvVikfz9AHkw86ojru5r0fz9O94y82yO5Pe/mfj+bHqG8"))
+const MOD_LOFT_L5 =
+    (n_vertices=34, n_index=120,
+     index="cb846ad7fbe035d6cdd87b03f7979670c3e6d0fef64a307ec337f7204bfb4b8f",
+     position="0606025004cc1c864ac39fedaf5289d81f222f1c816476394aa27fc72a75191b",
+     uv="75dbeae042a4ac748220ef849c86e3cde98f107fbd91a1f80435242256ec380a",
+     normal=mod_f32("Cxh4P9Q2ej7dMgg9h+BCP8GTfT6FbRk/EBkmvvoThj5EjXM/eNxnv8wzmz5Pt5c+M8QKv5PV" *
+                    "nz6Qu0e/dezhPtVGnz7oe1e/Cxh4P9Q2ej7dMgg9fEt4P/Fbdz7T9Po8+hD2Pu02gz5FslY/" *
+                    "SgUBv29Vhz5fgFI/zLNqv0dLpD4SZnO+H5YfvgjUpD6xEG+/VqssP+eQoz7rYyq/fEt4P/Fb" *
+                    "dz7T9Po8x+tSP1MREb9mJvY7rukNP3m31r5kCjg/f8vHvqWcl75zLl8/PFNrv/eSyb7ZUGc6" *
+                    "U+Wgvo7JGr8DXTu/IF3pPg+II7+jrR6/x+tSP1MREb9mJvY77W9RPymi+L57s50+tA9oPm2T" *
+                    "kb6Sem4/Sd9Nv6gEXb7fxQ0/xylAv2ix377axP2+bFlkPiyfGr9l4UO/Rfc/P9jCF7+xYZa+" *
+                    "7W9RPymi+L57s50+KxdGPfFef7+tp0+9OkzZvSJgdr9HBYC+EJIrPQyMf7/12iy9g50kPX7I" *
+                    "f7/kzxC87/OIPcVqf79D9Q+8KkCiPRowf782kPm7"))
+const MOD_LOFT_L6 =
+    (n_vertices=12, n_index=30,
+     index="c6001b7aa923a954fd5c855f2df840b73ad17fd2ace639072f3e238fa4ee8ad9",
+     position="d733e7248836d0468340003f32194f7b792f30bdd3f3d7056ebf9e823f05a0b3",
+     uv="b3307c2d212bf89a376c8dc5ce3aa1bf27fdffbae85a4ed8a252e8c3badc0fd4",
+     normal=mod_f32("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" *
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+
+@testset "LoftGeometry matches LoftGeometry.js" begin
+    S = mod_sections(31, 6, 9, false)
+    mod_check_loft(Diff3D.LoftGeometry(S), MOD_LOFT_L1)
+    mod_check_loft(Diff3D.LoftGeometry(S; cap_start=true, cap_end=true), MOD_LOFT_L2)
+    mod_check_loft(Diff3D.LoftGeometry(S; closed=false, cap_start=true, cap_end=true), MOD_LOFT_L3)
+    # Clockwise sections: the cap contours are reversed before Earcut
+    # (LoftGeometry.js:296-301).
+    mod_check_loft(Diff3D.LoftGeometry(mod_sections(32, 5, 7, true); cap_start=true, cap_end=true),
+                   MOD_LOFT_L4)
+    # A repeated section (zero row distance) and a collapsed last section.
+    Dg = mod_sections(33, 4, 6, false)
+    Dg[3] = copy(Dg[2])
+    Dg[4] = fill(Vec3(0.25, 3.0, -0.5), 6)
+    mod_check_loft(Diff3D.LoftGeometry(Dg; cap_start=true), MOD_LOFT_L5)
+    # Two identical open sections: zero total u falls back to i / (rows - 1).
+    mod_check_loft(Diff3D.LoftGeometry([Dg[2], copy(Dg[2])]; closed=false), MOD_LOFT_L6)
+    # Closed seams share one normal (LoftGeometry.js:226-246).
+    g = Diff3D.LoftGeometry(S)
+    @test all(g.normals[30i + 1:30i + 3] == g.normals[30i + 28:30i + 30] for i in 0:5)
+
+    # Robustness: three.js logs an error for these and returns an empty geometry.
+    @test_throws ArgumentError Diff3D.LoftGeometry([S[1]])
+    @test_throws ArgumentError Diff3D.LoftGeometry([S[1], S[2][1:5]])
+    @test_throws ArgumentError Diff3D.LoftGeometry([Vec3{Float64}[], Vec3{Float64}[]])
+    @test_throws ArgumentError Diff3D.LoftGeometry([S[1], [Vec3(NaN, 0.0, 0.0); S[2][2:end]]])
+    # The collapsed cap reads past its contour in three.js (TypeError).
+    @test_throws ArgumentError Diff3D.LoftGeometry(Dg; cap_end=true)
+end
+
