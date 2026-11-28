@@ -7577,12 +7577,15 @@ end
             # subsequently appended physical iridescence minimum, and any
             # trailing field appended after the legacy positional signature
             # (e.g. MeshToonMaterial's vertex_colors, and the 2.1 blending,
-            # environment, bump, displacement and alpha-hash fields).
-            fields_2_0 = [n for n in fieldnames(typeof(mat)) if !(n in (
+            # environment, bump, displacement and alpha-hash fields, and the
+            # 2.1 wireframe field of the materials that lacked one, DC-3).
+            fields_2_0 = [n for n in fieldnames(typeof(mat)) if (!(n in (
                 :blending, :envmap, :combine, :reflectivity, :refraction_ratio,
                 :envmap_mode, :bump_map, :bump_scale, :displacement_map,
                 :displacement_scale, :displacement_bias, :alpha_hash)) ||
-                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})]
+                (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})) &&
+                !(n === :wireframe && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial,
+                                                    MeshToonMaterial,MeshNormalMaterial})]
             names = (n for n in fields_2_0
                      if n !== :clipping_planes && n !== :iridescence_thickness_min &&
                         !(n === :vertex_colors && last(fields_2_0) === :vertex_colors))
@@ -10504,7 +10507,9 @@ end
         seed_block = vcat(UInt8[0xBC, 0x00], zeros(UInt8, 12))   # s0 = 0xBC00 → 1.0
         sb = Diff3D._exr_b44_decode(seed_block, 4, [("Y", 1)], [0], 4, false)
         @test (UInt16(sb[1]) | (UInt16(sb[2]) << 8)) == 0x3C00   # pixel (0,0) == 1.0
-        # pLinear B44 channels are rejected. pLinear byte = name"B\0"(2) + ptype(4) + 1.
+        # pLinear B44 channels are decoded through three.js's 8·log(x) table
+        # (EXRLoader.js uncompressB44 `b44LogTable`; since 2.1 — they were
+        # rejected before). pLinear byte = name"B\0"(2) + ptype(4) + 1.
         plin_ch = chlist(chs44); plin_ch[length(cstr("B")) + 4 + 1] = 0x01
         plin_hdr = vcat(le32i(20000630), le32i(2), attr("channels", "chlist", plin_ch),
                         attr("compression", "compression", UInt8[7]),
@@ -10512,7 +10517,9 @@ end
                         attr("lineOrder", "lineOrder", UInt8[0]), UInt8[0x00])
         plin_bytes = vcat(plin_hdr, le64(length(plin_hdr) + 8),
                           vcat(le32i(0), le32i(9), flat44(0x3C00), flat44(0x3C00), flat44(0x3C00)))
-        @test_throws ErrorException Diff3D._decode_exr(plin_bytes)
+        plin_img = Diff3D._decode_exr(plin_bytes)
+        # B (pLinear) holds 8·log(1) = 0; G and R stay 1.
+        @test all(plin_img[:, :, 3] .== 0.0) && all(plin_img[:, :, 1:2] .== 1.0)
 
         # PIZ (wavelet + Huffman): exact, complete verification against the real
         # openexr-images AllHalfValues.exr, whose 256×256 RGB pixels enumerate
@@ -10787,7 +10794,9 @@ end
             nb = comp == 3 ? cld(H, 16) : H
             vcat(hdr, fill(0x00, nb * 8))   # header is enough to reach the comp check
         end
-        @test_throws ErrorException Diff3D._decode_exr(build_exr_comp(2, 2, chs, zero2, 8))  # DWA unsupported
+        # DWAA header whose offset table points at the magic number (DWA itself
+        # is decoded since 2.1; see test/audit3c_codecs.jl).
+        @test_throws ErrorException Diff3D._decode_exr(build_exr_comp(2, 2, chs, zero2, 8))
         @test_throws ErrorException Diff3D._decode_exr(build_exr_none(1, 1, [("Z", 2)], Dict("Z" => zeros(1, 1))))  # no R/G/B/Y
         @test_throws ErrorException Diff3D._decode_exr(build_exr_none(1, 1, chs, Dict("R" => zeros(1, 1), "G" => zeros(1, 1), "B" => zeros(1, 1)); version=(2 | 0x200)))
         @test_throws ErrorException Diff3D._decode_exr(UInt8[0, 1, 2, 3, 4, 5, 6, 7])
@@ -11656,10 +11665,13 @@ end
         helper_mesh = Mesh(BoxGeometry(width=2.0,height=2.0,depth=2.0), MeshBasicMaterial())
         bh = BoxHelper(helper_mesh)
         @test bh.geometry.n_vertices == 24                       # 12 edges × 2 verts
-        @test_opt_alloc 2048 BoxHelper(helper_mesh)
+        # Julia 1.13/1.10 account 1,456/2,144 bytes. Since 2.1 the helper's
+        # line object carries a render order (16 bytes) and its material the
+        # blending state (96 bytes); 2.0 accounted 2,032 bytes on Julia 1.10.
+        @test_opt_alloc 2176 BoxHelper(helper_mesh)
         helper_camera = PerspectiveCamera()
         @test CameraHelper(helper_camera).geometry.n_vertices == 24
-        @test_opt_alloc 2048 CameraHelper(helper_camera)
+        @test_opt_alloc 2176 CameraHelper(helper_camera)
         # DirectionalLightHelper.js: a 4-segment light plane plus the target
         # line; PointLightHelper.js: SphereGeometry(r, 4, 2) wireframe, 8
         # triangles of 3 edges.
@@ -17384,7 +17396,10 @@ end
             rt_depth_alpha_zero = alpha_map_plane(alpha_zero; material=:depth)
             @test sum(@view rt_depth_alpha_zero.color[16, 16, :]) == 0.0
             rt_depth_alpha_one = alpha_map_plane(alpha_one; material=:depth)
-            @test rt_depth_alpha_one.color[16, 16, 1] > 0.1
+            # View depth 3 with near 0.1 / far 100: three.js depth.glsl.js writes
+            # 1 - fragCoordZ = 1 - 100 * 2.9 / (99.9 * 3) (perspective depth). The
+            # former `> 0.1` bound held only for the linear mapping (XB-5).
+            @test rt_depth_alpha_one.color[16, 16, 1] ≈ 0.0323656990323657 atol = 1e-9
             for material in (:lambert, :phong, :toon, :matcap)
                 rt_alpha_zero = alpha_map_plane(alpha_zero; material=material)
                 @test sum(@view rt_alpha_zero.color[16, 16, :]) == 0.0
@@ -34271,3 +34286,13 @@ include("deepdebug_reverse_ad.jl")
 include("deepdebug_soft_gamma.jl")
 include("audit3c_arcball_controls.jl")
 include("audit3c_render_features.jl")
+include("audit3c_leftovers.jl")
+include("audit3c_codecs.jl")
+include("audit3c_scene_loaders.jl")
+include("audit3c_math_parity.jl")
+include("audit3c_modifiers.jl")
+include("audit3c_utils.jl")
+include("audit3c_mesh_formats.jl")
+include("audit3c_image_formats.jl")
+include("audit3c_helpers_events.jl")
+include("deepdebug_cpu_shading.jl")

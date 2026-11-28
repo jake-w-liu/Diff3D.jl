@@ -101,8 +101,34 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :Bone => "Scene-graph bone node used by `Skeleton` and `SkinnedMesh`.",
     :SkinnedMesh => "Mesh whose vertices are transformed by weighted skeleton bones, with optional morph-target influences and attached/detached bind matrices.",
     :Layers => "32-bit visibility/picking mask compatible with three.js layers.",
-    :Fog => "Linear scene fog with color, near distance, and far distance.",
-    :FogExp2 => "Exponential-squared scene fog with color and density.",
+    :Fog => """
+        Fog(; color=Color3(1, 1, 1), near=1.0, far=1000.0)
+
+    Linear scene fog (three.js `Fog`). Each fragment at camera-space depth `d`
+    takes `f = smoothstep(near, far, d)` (fog_fragment.glsl.js) and the CPU
+    renderers write `mix(c, color, f)` in linear radiance, before tone mapping
+    and sRGB encoding by [`output_pass`](@ref). That is exactly three.js
+    rendering into a linear render target followed by `OutputPass`. Drawing
+    straight to an sRGB canvas, three.js r186 mixes after the output
+    conversion, with the fog colour uploaded in the output colour space
+    (fog_fragment follows colorspace_fragment; WebGLMaterials
+    `refreshFogUniforms`): `mix(srgb(tonemap(c)), srgb(color), f)`. Partly
+    fogged pixels therefore differ from a three.js canvas render: a black
+    surface under `FogExp2(Color3(0.6, 0.6, 0.6), 0.15)` at depth 5.5 encodes
+    to 148/255 here and 100/255 on the canvas. Pixels with `f = 0` agree, and
+    so do pixels with `f = 1` without tone mapping (three.js does not
+    tone-map the fog colour).
+    """,
+    :FogExp2 => """
+        FogExp2(; color=Color3(1, 1, 1), density=0.00025)
+
+    Exponential-squared scene fog (three.js `FogExp2`): each fragment at
+    camera-space depth `d` takes `f = 1 - exp(-(density * d)^2)`
+    (fog_fragment.glsl.js). Blending happens in linear space as described for
+    [`Fog`](@ref): identical to three.js with a linear render target and
+    `OutputPass`, different from three.js drawing straight to an sRGB canvas,
+    which mixes the encoded colour with the encoded fog colour.
+    """,
     :StereoCamera => "Pair of perspective cameras offset for stereo rendering.",
     :ArrayCamera => "Container for multiple sub-cameras rendered as an array.",
     :BufferAttribute => "Named flat vertex attribute with `data` and `item_size` fields.",
@@ -139,7 +165,6 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :MeshStandardMaterial => "Metallic-roughness PBR-style material.",
     :MeshPhysicalMaterial => "Extended physical material with clearcoat, sheen, transmission, anisotropy, and related terms.",
     :MeshNormalMaterial => "Debug material visualizing interpolated normals as color.",
-    :MeshToonMaterial => "Banded toon/diffuse material with optional albedo, alpha, normal, AO, light, emissive, and gradient-map sampling.",
     :MeshMatcapMaterial => "Matcap-style view-facing material approximation with optional albedo, alpha, normal, matcap, and wireframe fields.",
     :MeshDepthMaterial => "Depth-visualization material with basic/RGBA/RGB/RG packing modes plus map alpha, alpha-map, and wireframe fields.",
     :SpriteMaterial => "Material for billboard sprites.",
@@ -234,10 +259,10 @@ const _API_FUNCTION_DOCS = Dict{Symbol,String}(
 
 const _GENERIC_DOCS = Dict{Symbol,String}(
     :dot => "Dot product for Diff3D.jl vector types.",
-    :cross => "Cross product for `Vec3` values.",
-    :norm => "Euclidean vector norm.",
-    :normalize => "Return a `Vec3` divided by its length; a zero-length vector returns the zero vector.",
-    :lerp => "Linear interpolation between values.",
+    :cross => "Cross product: a `Vec3` for two `Vec3` values, and for two `Vec2` values the scalar `a.x * b.y - a.y * b.x` (three.js `Vector2.cross`).",
+    :norm => "Euclidean vector norm of a `Vec2`, `Vec3` or `Vec4`.",
+    :normalize => "Return a `Vec2`, `Vec3` or `Vec4` divided by its length; a zero-length vector returns the zero vector.",
+    :lerp => "Linear interpolation between values: `Vec2`, `Vec3` and `Vec4` component-wise, and numbers as `(1 - t) * x + t * y` (three.js `MathUtils.lerp`).",
     :distance => "Euclidean distance between two points.",
     :mat4_get => "Return one 1-based row/column entry from a `Mat4`.",
     :mat4_multiply => "Matrix product for two `Mat4` values.",
@@ -251,7 +276,6 @@ const _GENERIC_DOCS = Dict{Symbol,String}(
     :mat4_rotation_z => "Construct a Z-axis rotation matrix.",
     :mat4_look_at => "Construct a view matrix looking from `eye` to `target`.",
     :mat4_perspective => "Construct a perspective projection matrix.",
-    :mat4_orthographic => "Construct an orthographic projection matrix.",
     :mat4_inverse => "Return the inverse of a `Mat4`.",
     :mat4_transpose => "Return the transpose of a `Mat4`.",
     :quat_from_euler => "Convert Euler angles to a quaternion.",
@@ -275,9 +299,9 @@ const _GENERIC_DOCS = Dict{Symbol,String}(
     :cartesian_to_spherical => "Convert `Vec3` to spherical coordinates.",
     :cylindrical_to_cartesian => "Convert cylindrical coordinates to `Vec3`.",
     :cartesian_to_cylindrical => "Convert `Vec3` to cylindrical coordinates.",
-    :frustum_contains_point => "Return whether a point is inside a frustum.",
-    :frustum_intersects_sphere => "Return whether a sphere intersects a frustum.",
-    :frustum_intersects_box => "Return whether a box intersects a frustum.",
+    :frustum_contains_point => "Return whether a point is inside a `Frustum`, or inside any frustum of a `FrustumArray`.",
+    :frustum_intersects_sphere => "Return whether a sphere intersects a `Frustum`, or any frustum of a `FrustumArray`.",
+    :frustum_intersects_box => "Return whether a box intersects a `Frustum`, or any frustum of a `FrustumArray`.",
     :get_position => "Return an object's position vector.",
     :get_rotation => "Return an object's Euler rotation.",
     :get_scale => "Return an object's scale vector.",

@@ -487,10 +487,13 @@ struct _TiledFlatDraw
     planes::Vector{Plane{Float64}}
     albedo_map::Union{Nothing,Texture}
     alpha_map::Union{Nothing,Texture}
+    # The material draws without scene fog (MeshDepthMaterial and
+    # MeshNormalMaterial, see `_material_fog_target`).
+    fogless::Bool
 end
 
 _TiledFlatDraw() = _TiledFlatDraw(1, 1, 0, _TILED_PLAIN_DRAW, true, true, 0.0, 1.0,
-                                  _NO_PLANES, nothing, nothing)
+                                  _NO_PLANES, nothing, nothing, false)
 
 """
 Reusable scratch buffers for the flat opaque path, so repeated frames allocate a
@@ -1335,6 +1338,7 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
                                      flat_attr_clipped=nothing,
                                      flat_iw=nothing,
                                      mirrored::Union{Nothing,Bool}=nothing)
+    rt = _material_fog_target(rt, mat)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
     # Material clipping planes discard fragments per pixel, as `render!` does
     # (three.js material.clippingPlanes); the plain loop below has no plane test.
@@ -2443,6 +2447,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
                                         xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                         cache::Union{Nothing,RenderCache})
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
+    rt = _material_fog_target(rt, mat)
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
     alpha = _primitive_blend_alpha(mat)
     blending = _blend_state(mat)
@@ -3653,6 +3658,8 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     colorbuf = scratch.colors
     tris = scratch.tiled_tris
     attr_tris = scratch.tiled_attr_tris
+    fogless = _material_has_no_fog(mat)
+    fogless && (rt = _fogless_target(rt))
     W, H = rt.width, rt.height
     state = rt.view_state
     inv_log_far = state === nothing ? 0.0 : state.inv_log_far
@@ -3669,7 +3676,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     face_colors = if lazy_shader_faces
         nothing
     elseif generic && mat isa MeshDepthMaterial
-        _shade_depth_faces!(colorbuf, geo, modelview, mat)
+        _shade_depth_faces!(colorbuf, geo, modelview, mat, ortho_dir !== nothing)
     else
         _shade_mesh_faces_flip!(colorbuf, geo, world_mat, mat, lights, cam_pos,
                                 face_flip; camera_view=view, ortho_dir=ortho_dir)
@@ -3688,7 +3695,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     first = mode === _TILED_PLAIN_DRAW ? length(tris) + 1 : length(attr_tris) + 1
     empty_draw = _TiledFlatDraw(worker, first, first - 1, mode, depth_test,
                                 depth_write, alpha_test, alpha_base, planes,
-                                alpha_albedo_map, alpha_alpha_map)
+                                alpha_albedo_map, alpha_alpha_map, fogless)
     use_fragment_alpha || alpha_base >= alpha_test || return empty_draw
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     attr_tri = scratch.smooth_tri
@@ -3781,7 +3788,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     last = mode === _TILED_PLAIN_DRAW ? length(tris) : length(attr_tris)
     return _TiledFlatDraw(worker, first, last, mode, depth_test, depth_write,
                           alpha_test, alpha_base, planes, alpha_albedo_map,
-                          alpha_alpha_map)
+                          alpha_alpha_map, fogless)
 end
 
 # A material's clipping planes as the concrete vector a draw record stores.
@@ -3795,6 +3802,7 @@ end
 function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
                              thread_caches::Vector{RenderCache}, ylo::Int, yhi::Int)
     draw.first > draw.last && return nothing
+    draw.fogless && (rt = _fogless_target(rt))
     owner = thread_caches[draw.worker]
     xhi = rt.width
     depth_test = draw.depth_test

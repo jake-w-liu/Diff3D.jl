@@ -751,9 +751,19 @@ _web_material_metalness_texture(mat) =
     hasproperty(mat, :metalness_map) && getproperty(mat, :metalness_map) isa Texture ? getproperty(mat, :metalness_map) : nothing
 _web_material_normal_texture(mat) =
     hasproperty(mat, :normal_map) && getproperty(mat, :normal_map) isa Texture ? getproperty(mat, :normal_map) : nothing
+# The viewer has one normal-scale uniform per map, so a per-axis Vec2 exports
+# only when both components agree.
+function _web_scalar_normal_scale(scale, name::Symbol)
+    scale isa Vec2 || return scale
+    scale.x == scale.y ||
+        throw(ArgumentError("WebGL export supports $name with equal x and y components only, got $(scale)"))
+    return scale.x
+end
 _web_material_normal_scale(mat) =
     hasproperty(mat, :normal_scale) ?
-    _validated_material_normal_scale(getproperty(mat, :normal_scale)) : 1.0
+    _web_scalar_normal_scale(
+        _validated_material_normal_scale(getproperty(mat, :normal_scale)),
+        :normal_scale) : 1.0
 _web_material_matcap_texture(mat) =
     hasproperty(mat, :matcap) && getproperty(mat, :matcap) isa Texture ? getproperty(mat, :matcap) : nothing
 _web_material_gradient_texture(mat) =
@@ -766,8 +776,10 @@ _web_material_clearcoat_normal_texture(mat) =
     hasproperty(mat, :clearcoat_normal_map) && getproperty(mat, :clearcoat_normal_map) isa Texture ? getproperty(mat, :clearcoat_normal_map) : nothing
 _web_material_clearcoat_normal_scale(mat) =
     hasproperty(mat, :clearcoat_normal_scale) ?
-    _validated_material_clearcoat_normal_scale(
-        getproperty(mat, :clearcoat_normal_scale)) : 1.0
+    _web_scalar_normal_scale(
+        _validated_material_clearcoat_normal_scale(
+            getproperty(mat, :clearcoat_normal_scale)),
+        :clearcoat_normal_scale) : 1.0
 _web_material_transmission_texture(mat) =
     hasproperty(mat, :transmission_map) && getproperty(mat, :transmission_map) isa Texture ? getproperty(mat, :transmission_map) : nothing
 _web_material_thickness_texture(mat) =

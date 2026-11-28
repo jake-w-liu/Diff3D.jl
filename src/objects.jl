@@ -1632,9 +1632,14 @@ function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects)
     return count
 end
 
+# A function barrier for abstractly typed object lists: a dynamically dispatched
+# call that returned the key tuple would box it for every object.
+@noinline _has_nonzero_render_order(object::AbstractObject3D) =
+    _render_order_key(object) != (0.0, 0.0)
+
 function _has_render_order(objects)
     @inbounds for object in objects
-        _render_order_key(object) == (0.0, 0.0) || return true
+        _has_nonzero_render_order(object) && return true
     end
     return false
 end
@@ -1803,7 +1808,7 @@ end
     clone(object; recursive=true) -> new object
 
 A new node of the same type as `object` with a fresh id, no parent, and the
-state of `object` copied into it by [`copy!`](@ref) (three.js
+state of `object` copied into it by [`copy!`](@ref Base.copy!) (three.js
 `Object3D.clone`). With `recursive=true` the children are cloned too. As in
 three.js, a cloned `SkinnedMesh` keeps the skeleton of `object`, so it is still
 posed by the original bones, and geometry and materials are shared.
@@ -1847,7 +1852,7 @@ end
     clone(geometry::BufferGeometry) -> BufferGeometry
 
 A new geometry with copies of every buffer of `geometry` (three.js
-`BufferGeometry.clone`); see [`copy!`](@ref).
+`BufferGeometry.clone`); see [`copy!`](@ref Base.copy!).
 """
 clone(source::BufferGeometry) = copy!(BufferGeometry(), source)
 

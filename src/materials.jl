@@ -75,10 +75,24 @@ end
     _validated_material_unit_interval(value, :metalness)
 @inline _validated_material_roughness(value) =
     _validated_material_unit_interval(value, :roughness)
+# three.js `normalScale` / `clearcoatNormalScale` are Vector2s that multiply the
+# tangent-space x and y of the sampled normal (normal_fragment_maps.glsl.js:
+# `mapN.xy *= normalScale`); a negative y flips a left-handed normal map. A
+# Real stays stored as one Float64 applied to both axes, as before; a Vec2 is
+# stored per axis.
+const _MaterialNormalScale = Union{Float64,Vec2{Float64}}
+
+@inline function _validated_material_normal_scale_value(value, name::Symbol)
+    value isa Vec2 &&
+        return Vec2{Float64}(_validated_material_finite(value.x, name),
+                             _validated_material_finite(value.y, name))
+    value isa Real && return _validated_material_finite(value, name)
+    throw(ArgumentError("material $name must be a finite Real or a Vec2 with finite components"))
+end
 @inline _validated_material_normal_scale(value) =
-    _validated_material_finite(value, :normal_scale)
+    _validated_material_normal_scale_value(value, :normal_scale)
 @inline _validated_material_clearcoat_normal_scale(value) =
-    _validated_material_finite(value, :clearcoat_normal_scale)
+    _validated_material_normal_scale_value(value, :clearcoat_normal_scale)
 @inline _validated_material_emissive_intensity(value) =
     _validated_material_finite(value, :emissive_intensity)
 @inline _validated_material_ao_map_intensity(value) =
@@ -556,7 +570,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     side::Symbol
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     emissive_map::Any
@@ -807,7 +821,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     specular_map::Any
     glossiness_map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     emissive_map::Any
@@ -1064,7 +1078,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     side::Symbol
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     roughness_map::Any
     metalness_map::Any
     alpha_map::Any
@@ -1088,6 +1102,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
+    wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1108,7 +1123,8 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
+        wireframe=false)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1133,7 +1149,7 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, false))
+        _validated_alpha_hash(alpha_hash, wireframe), wireframe)
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
@@ -1145,6 +1161,8 @@ MeshStandardMaterial(args::Vararg{Any,27}) =
 MeshStandardMaterial(args::Vararg{Any,29}) =
     MeshStandardMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 MeshStandardMaterial(args::Vararg{Any,32}) =
+    MeshStandardMaterial(args..., false)
+MeshStandardMaterial(args::Vararg{Any,33}) =
     MeshStandardMaterial(args..., false)
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
@@ -1173,6 +1191,7 @@ struct MeshNormalMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
+    wireframe::Bool
 end
 
 function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
@@ -1182,20 +1201,22 @@ function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false, wireframe=false)
     MeshNormalMaterial(_validated_material_opacity(opacity), transparent,
                        _validated_material_side(side),
                        depth_test, depth_write,
                        _material_clipping_planes(clipping_planes),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha), wireframe)
 end
 
 MeshNormalMaterial(args::Vararg{Any,5}) =
     MeshNormalMaterial(args..., Plane{Float64}[])
 MeshNormalMaterial(args::Vararg{Any,6}) =
     MeshNormalMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshNormalMaterial(args::Vararg{Any,7}) =
+    MeshNormalMaterial(args..., false)
 
 # ========================== LineBasicMaterial ==========================
 
@@ -1407,7 +1428,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     envmap::Any           # optional CubeTexture for reflection (IBL specular)
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     roughness_map::Any
     metalness_map::Any
     ao_map::Any
@@ -1443,7 +1464,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     specular_color_map::Any
     vertex_colors::Bool
     clearcoat_normal_map::Any
-    clearcoat_normal_scale::Float64
+    clearcoat_normal_scale::_MaterialNormalScale
     dispersion::Float64
     anisotropy::Float64
     anisotropy_rotation::Float64
@@ -1459,6 +1480,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
+    wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -1494,7 +1516,8 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
+        wireframe=false)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1553,7 +1576,7 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, false))
+        _validated_alpha_hash(alpha_hash, wireframe), wireframe)
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
@@ -1567,6 +1590,8 @@ MeshPhysicalMaterial(args::Vararg{Any,59}) =
 MeshPhysicalMaterial(args::Vararg{Any,61}) =
     MeshPhysicalMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 MeshPhysicalMaterial(args::Vararg{Any,64}) =
+    MeshPhysicalMaterial(args..., false)
+MeshPhysicalMaterial(args::Vararg{Any,65}) =
     MeshPhysicalMaterial(args..., false)
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
@@ -1615,11 +1640,27 @@ end
 end
 
 # ========================== MeshToonMaterial ==========================
-# Quantized (cel-shaded) diffuse, optionally sampled from a toon gradient map.
+# Cel-shaded diffuse. Without a gradient map the light term follows three.js
+# getGradientIrradiance (gradientmap_pars_fragment.glsl.js): 0.7 below the
+# half-Lambert coordinate 0.7, 1.0 above it. `gradient_steps` opts into
+# Diff3D's quantized N·L bands instead; the stored value 0 means it was not
+# requested.
 
+# Keyword path: `nothing` (the default) selects the three.js gradient; an
+# explicit value must be a positive band count.
 function _toon_gradient_steps(gradient_steps)
+    gradient_steps === nothing && return 0
     steps = Int(gradient_steps)
     steps > 0 || throw(ArgumentError("gradient_steps must be positive"))
+    return steps
+end
+
+# Field path (positional constructor, clone, property animation): also accepts
+# the stored 0 that marks the three.js default gradient.
+function _toon_stored_gradient_steps(gradient_steps)
+    gradient_steps === nothing && return 0
+    steps = Int(gradient_steps)
+    steps >= 0 || throw(ArgumentError("gradient_steps must be positive"))
     return steps
 end
 
@@ -1629,6 +1670,22 @@ function _toon_gradient_map(gradient_map)
     throw(ArgumentError("gradient_map must be a Texture or nothing"))
 end
 
+"""
+    MeshToonMaterial(; color=Color3(1, 1, 1), gradient_steps=nothing,
+                     gradient_map=nothing, kwargs...)
+
+Cel-shaded (three.js `MeshToonMaterial`) diffuse material. Each direct light
+contributes `irradiance * light * color / pi`, where `irradiance` comes from the
+half-Lambert coordinate `N·L * 0.5 + 0.5`: the red channel of `gradient_map`
+when one is given, otherwise three.js's default two-tone gradient (0.7 below
+the coordinate 0.7, 1.0 above it; gradientmap_pars_fragment.glsl.js). The CPU
+renderers draw that step without the derivative-width smoothing three.js
+applies at the band edge. An explicit positive `gradient_steps` instead
+selects Diff3D's quantized bands `ceil(max(N·L, 0) * steps) / steps`; the
+stored `gradient_steps` is 0 when no band count was requested. The other
+keywords (maps, intensities, opacity, side, clipping planes, vertex colours
+and blending) follow the other lit materials.
+"""
 struct MeshToonMaterial <: AbstractMaterial
     color::Color3{Float64}
     emissive::Color3{Float64}
@@ -1636,7 +1693,7 @@ struct MeshToonMaterial <: AbstractMaterial
     gradient_map::Any
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     ao_map::Any
     light_map::Any
@@ -1653,6 +1710,7 @@ struct MeshToonMaterial <: AbstractMaterial
     clipping_planes::Vector{Plane{Float64}}
     vertex_colors::Bool   # modulate by geometry :color attribute when true
     blending::MaterialBlending
+    wireframe::Bool
 
     function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
                               gradient_map, map, normal_map, normal_scale,
@@ -1662,10 +1720,11 @@ struct MeshToonMaterial <: AbstractMaterial
                               transparent::Bool, side::Symbol, depth_test::Bool,
                               depth_write::Bool, clipping_planes,
                               vertex_colors::Bool=false,
-                              blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING)
+                              blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING,
+                              wireframe=false)
         new(_validated_material_color(color, :color),
             _validated_material_color(emissive, :emissive),
-            _toon_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
+            _toon_stored_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
             map, normal_map, _validated_material_normal_scale(normal_scale),
             alpha_map, ao_map, light_map, emissive_map,
             _validated_material_emissive_intensity(emissive_intensity),
@@ -1674,12 +1733,13 @@ struct MeshToonMaterial <: AbstractMaterial
             _validated_material_alpha_test(alpha_test),
             _validated_material_opacity(opacity),
             transparent, _validated_material_side(side), depth_test, depth_write,
-            _material_clipping_planes(clipping_planes), vertex_colors, blending)
+            _material_clipping_planes(clipping_planes), vertex_colors, blending,
+            wireframe)
     end
 end
 
 function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
-                           gradient_steps=3, gradient_map=nothing, map=nothing,
+                           gradient_steps=nothing, gradient_map=nothing, map=nothing,
                            normal_map=nothing, normal_scale=1.0,
                            alpha_map=nothing, ao_map=nothing, light_map=nothing,
                            emissive_map=nothing, emissive_intensity=1.0,
@@ -1692,15 +1752,16 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
-    MeshToonMaterial(color, emissive, gradient_steps, gradient_map, map, normal_map,
+        premultiplied_alpha=false, wireframe=false)
+    MeshToonMaterial(color, emissive, _toon_gradient_steps(gradient_steps),
+                     gradient_map, map, normal_map,
                      normal_scale, alpha_map, ao_map, light_map, emissive_map,
                      emissive_intensity, ao_map_intensity, light_map_intensity,
                      alpha_test, opacity, transparent, side, depth_test, depth_write,
                      clipping_planes, vertex_colors,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha), wireframe)
 end
 
 function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
@@ -1783,7 +1844,7 @@ struct MeshMatcapMaterial <: AbstractMaterial
     matcap::Any
     map::Any
     normal_map::Any
-    normal_scale::Float64
+    normal_scale::_MaterialNormalScale
     alpha_map::Any
     alpha_test::Float64
     wireframe::Bool

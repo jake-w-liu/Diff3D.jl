@@ -1088,9 +1088,9 @@ end
 """Decode a JPEG/JPG file into an H×W×3 RGB array in [0,1]."""
 load_jpeg(path::String) = _decode_jpeg(read(path); label="JPEG image")
 
-# ===== KTX2 (Khronos texture container) — uncompressed and zlib-supercompressed decode =====
-# Basis Universal (vkFormat 0) and supercompressed payloads need a transcoder
-# and fail clearly rather than being silently approximated.
+# ===== KTX2 (Khronos texture container) — uncompressed, Zstandard- and zlib-supercompressed decode =====
+# Basis Universal (vkFormat 0) and BasisLZ payloads need a transcoder and fail
+# clearly rather than being silently approximated.
 const _KTX2_IDENTIFIER = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB,
                                0x0D, 0x0A, 0x1A, 0x0A]
 
@@ -1175,10 +1175,8 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     # KTX 2.0 supercompressionScheme values: 0 none, 1 BasisLZ, 2 Zstandard, 3 ZLIB.
     superScheme == 1 &&
         error("KTX2 supercompression scheme 1 (BasisLZ) is not supported; Basis Universal transcoding is not implemented")
-    superScheme == 2 &&
-        error("KTX2 supercompression scheme 2 (Zstandard) is not supported; Zstandard decoding is not implemented (three.js KTX2Loader decodes it with zstddec)")
-    superScheme in (0, 3) ||
-        error("KTX2 supercompression scheme $superScheme is not supported; only none (0) and ZLIB (3) are implemented")
+    superScheme in (0, 2, 3) ||
+        error("KTX2 supercompression scheme $superScheme is not supported; only none (0), Zstandard (2) and ZLIB (3) are implemented")
     vkFormat != 0 ||
         error("KTX2 vkFormat 0 (Basis Universal) is not supported; Basis transcoding is not implemented")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
@@ -1201,13 +1199,15 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     pixel_bytes = channels * cbytes
     length(bytes) >= 104 ||                         # 80-byte header + one level entry
         error("KTX2 level index is truncated")
-    # Level data must fit in the file, uncompressed or after DEFLATE's largest
-    # expansion (1032:1, zlib's deflateBound). Bound the dimensions
+    # Level data must fit in the file, uncompressed or after the largest
+    # expansion of its supercompression (DEFLATE 1032:1, zlib's deflateBound;
+    # Zstandard 32768:1, a 4-byte RLE block per 128 KiB). Bound the dimensions
     # (overflow-safe) before computing `expected`, so a crafted huge
     # width/height can neither overflow the Int64 product nor allocate more
     # than the file can describe.
     max_level_bytes = superScheme == 0 ? length(bytes) :
-        _checked_mul_int(length(bytes), _KTX2_MAX_DEFLATE_RATIO, "KTX2 file")
+        _checked_mul_int(length(bytes), superScheme == 2 ? _KTX2_MAX_ZSTD_RATIO :
+                                        _KTX2_MAX_DEFLATE_RATIO, "KTX2 file")
     maxpix = max_level_bytes ÷ max(1, pixel_bytes)
     (pixelWidth <= maxpix && pixelHeight <= maxpix && pixelWidth <= maxpix ÷ pixelHeight) ||
         error("KTX2 dimensions $(pixelWidth)x$(pixelHeight) exceed the $(length(bytes))-byte file")
@@ -1229,6 +1229,22 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
      byteLength <= length(bytes) - byteOffset) ||
         error("KTX2 level 0 data range exceeds the file length $(length(bytes))")
+    if superScheme == 2
+        # Zstandard (RFC 8878) level data, decoded to exactly
+        # `uncompressedByteLength` bytes as three.js KTX2Loader does through
+        # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
+        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+        level = try
+            _zstd_decompress(stream, expected)
+        catch err
+            err isa ArgumentError || rethrow()
+            throw(ArgumentError("KTX2 Zstandard level 0 data is invalid: $(err.msg)"))
+        end
+        length(level) == expected ||
+            throw(ArgumentError("KTX2 Zstandard level 0 decodes to $(length(level)) bytes, expected $expected"))
+        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
+                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+    end
     if superScheme == 3
         # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
         # stream's own header and Adler-32 checks.
@@ -1296,6 +1312,7 @@ end
 
 const _KTX2_BAND_ROWS = 16
 const _KTX2_MAX_DEFLATE_RATIO = 1032
+const _KTX2_MAX_ZSTD_RATIO = 32768
 
 """
     load_ktx2(path) -> Array{Float64,3}
@@ -1304,10 +1321,12 @@ Decode a KTX2 (Khronos texture) file into an `H×W×C` image, matching the
 layout produced by [`load_png`](@ref). Supports single-level 8-bit
 R/RG/RGB/RGBA `UNORM`/`SRGB` formats (decoded to `[0, 1]`) and 16/32-bit
 `SFLOAT` formats (decoded to linear unclamped HDR values), stored without
-supercompression or with ZLIB supercompression (scheme 3, which three.js
-`KTX2Loader` does not read), and honors the `KTXorientation` metadata. Basis
-Universal (`vkFormat` 0, BasisLZ) and Zstandard-supercompressed payloads need
-decoders Diff3D does not have and raise a clear error instead of guessing.
+supercompression, with Zstandard supercompression (scheme 2, decoded by
+[`zstd_decompress`](@ref) as three.js `KTX2Loader` decodes it), or with ZLIB
+supercompression (scheme 3, which three.js `KTX2Loader` does not read), and
+honors the `KTXorientation` metadata. Basis Universal (`vkFormat` 0, BasisLZ)
+payloads need a transcoder Diff3D does not have and raise a clear error
+instead of guessing. Corrupt Zstandard level data raises an `ArgumentError`.
 """
 load_ktx2(path::String) = _decode_ktx2(read(path))
 
@@ -2293,12 +2312,12 @@ row of the file; the rows are reversed here so Diff3D samples the same texels.
 DDSLoader(path::AbstractString; kwargs...) =
     Texture(reverse(load_dds(path); dims=1); kwargs...)
 
-# ========================== OpenEXR (scanline) ==========================
-# Supports single-part scanline and tiled (level 0 of ONE_LEVEL/MIPMAP)
-# images with NONE/RLE/ZIP/ZIPS/PIZ/PXR24/B44/B44A compression and
-# HALF/FLOAT/UINT pixels. Deep, multi-part, DWAA/DWAB, RIPMAP and
-# random-order scanline files fail clearly; three.js EXRLoader reads deep,
-# multi-part and DWAA/DWAB files.
+# ========================== OpenEXR ==========================
+# Supports scanline and tiled (level 0 of ONE_LEVEL/MIPMAP) images with
+# NONE/RLE/ZIP/ZIPS/PIZ/PXR24/B44/B44A/DWAA/DWAB compression and
+# HALF/FLOAT/UINT pixels, luminance-chroma images, multi-part scanline parts
+# and deep scanline images, as three.js EXRLoader does. RIPMAP, multi-part
+# tiled, deep tiled and random-order scanline files fail clearly.
 
 const _EXR_MAGIC = 20000630                      # 0x01312f76
 
@@ -2445,33 +2464,45 @@ end
 
 # B44/B44A 4x4-block HALF decompression, transcribed from three.js EXRLoader
 # `uncompressB44`. HALF channels use 14-byte blocks (or 3-byte flat blocks for
-# B44A); other pixel types are stored raw. pLinear channels (rare) are
-# unsupported and error clearly. Returns the standard scanline block layout.
+# B44A); other pixel types are stored raw. A subsampled channel (`sampling`
+# entry `(xs, ys)`, e.g. the 2x2 RY/BY chroma of luminance-chroma files) is
+# coded at its reduced size and each decoded sample is replicated over its
+# xs x ys footprint, as three.js does; subsampled non-HALF channels are
+# skipped. pLinear HALF channels (stored as exp(x/8)) are mapped back through
+# 8 log(x) with three.js's table. Returns the standard full-resolution
+# scanline block layout.
 function _exr_b44_decode(src::AbstractVector{UInt8}, nlines::Int, channels, plinear,
-                         width::Int, isB44A::Bool)
+                         width::Int, isB44A::Bool; sampling=nothing)
     row_bytes = sum(width * _exr_chan_size(pt) for (_, pt) in channels)
     out = zeros(UInt8, nlines * row_bytes)
     n = length(src)
     so = 1                                        # 1-based read cursor
     cbyte = 0                                     # channel byte offset in a scanline
+    block = Vector{UInt16}(undef, 16)
+    s = Vector{UInt32}(undef, 16)
     for (ci, (_, pt)) in enumerate(channels)
         psize = _exr_chan_size(pt)
+        xs, ys = sampling === nothing ? (1, 1) : sampling[ci]
+        chan_w = cld(width, xs)
+        chan_h = cld(nlines, ys)
+        full = xs == 1 && ys == 1
         if pt != 1                                # non-HALF: raw scanlines
-            for y in 0:(nlines - 1)
-                cnt = width * psize
+            for y in 0:(chan_h - 1)
+                cnt = chan_w * psize
                 (so + cnt - 1 <= n) || error("EXR B44 raw channel is truncated")
-                base = y * row_bytes + cbyte * width
-                @inbounds for k in 0:(cnt - 1)
-                    out[base + k + 1] = src[so + k]
+                if full
+                    base = y * row_bytes + cbyte * width
+                    @inbounds for k in 0:(cnt - 1)
+                        out[base + k + 1] = src[so + k]
+                    end
                 end
                 so += cnt
             end
             cbyte += psize
             continue
         end
-        plinear[ci] == 0 || error("EXR B44 pLinear channels are not supported")
-        nbx = cld(width, 4); nby = cld(nlines, 4)
-        block = Vector{UInt16}(undef, 16)
+        log_table = plinear[ci] == 0 ? nothing : _EXR_B44_LOG_TABLE
+        nbx = cld(chan_w, 4); nby = cld(chan_h, 4)
         for by in 0:(nby - 1), bx in 0:(nbx - 1)
             if isB44A && (so + 2 <= n) && src[so + 2] >= 0x34   # 3-byte flat block
                 t = (UInt16(src[so]) << 8) | UInt16(src[so + 1])
@@ -2485,7 +2516,6 @@ function _exr_b44_decode(src::AbstractVector{UInt8}, nlines::Int, channels, plin
                 bias = UInt32(0x20) << shamt
                 d(a, q) = (a + (UInt32(q) & 0x3f) * (UInt32(1) << shamt) - bias) & 0xffff
                 b = so - 1                         # so src[b+1] == three.js src[srcOffset+0]
-                s = Vector{UInt32}(undef, 16)
                 s[1]  = (UInt32(src[b+1]) << 8) | UInt32(src[b+2])
                 s[5]  = d(s[1],  (UInt32(src[b+3]) << 4) | (UInt32(src[b+4]) >> 4))
                 s[9]  = d(s[5],  (UInt32(src[b+4]) << 2) | (UInt32(src[b+5]) >> 6))
@@ -2508,22 +2538,83 @@ function _exr_b44_decode(src::AbstractVector{UInt8}, nlines::Int, channels, plin
                 end
                 so += 14
             end
+            if log_table !== nothing
+                @inbounds for i in 1:16
+                    block[i] = log_table[Int(block[i]) + 1]
+                end
+            end
             @inbounds for py in 0:3
                 cy = by * 4 + py
-                cy >= nlines && continue
+                cy >= chan_h && continue
                 for px in 0:3
                     cx = bx * 4 + px
-                    cx >= width && continue
+                    cx >= chan_w && continue
                     val = block[py * 4 + px + 1]
-                    oi = cy * row_bytes + cbyte * width + cx * 2
-                    out[oi + 1] = UInt8(val & 0xff)
-                    out[oi + 2] = UInt8((val >> 8) & 0xff)
+                    # The footprint is clipped to the block first, so a huge
+                    # (corrupt) sampling factor costs nothing.
+                    for fy in (cy * ys):min(cy * ys + ys - 1, nlines - 1)
+                        for fx in (cx * xs):min(cx * xs + xs - 1, width - 1)
+                            oi = fy * row_bytes + cbyte * width + fx * 2
+                            out[oi + 1] = UInt8(val & 0xff)
+                            out[oi + 2] = UInt8((val >> 8) & 0xff)
+                        end
+                    end
                 end
             end
         end
         cbyte += 2
     end
     return out
+end
+
+# three.js DataUtils.toHalfFloat: round to Float32, then truncate the
+# mantissa through its base/shift tables (src/extras/DataUtils.js).
+const _THREE_HALF_BASE, _THREE_HALF_SHIFT = let
+    base = zeros(UInt32, 512)
+    shift = zeros(UInt32, 512)
+    for i in 0:255
+        e = i - 127
+        if e < -27
+            base[i + 1] = 0x0000; base[(i | 0x100) + 1] = 0x8000
+            shift[i + 1] = 24; shift[(i | 0x100) + 1] = 24
+        elseif e < -14
+            base[i + 1] = 0x0400 >> (-e - 14)
+            base[(i | 0x100) + 1] = (0x0400 >> (-e - 14)) | 0x8000
+            shift[i + 1] = -e - 1; shift[(i | 0x100) + 1] = -e - 1
+        elseif e <= 15
+            base[i + 1] = (e + 15) << 10; base[(i | 0x100) + 1] = ((e + 15) << 10) | 0x8000
+            shift[i + 1] = 13; shift[(i | 0x100) + 1] = 13
+        elseif e < 128
+            base[i + 1] = 0x7c00; base[(i | 0x100) + 1] = 0xfc00
+            shift[i + 1] = 24; shift[(i | 0x100) + 1] = 24
+        else
+            base[i + 1] = 0x7c00; base[(i | 0x100) + 1] = 0xfc00
+            shift[i + 1] = 13; shift[(i | 0x100) + 1] = 13
+        end
+    end
+    base, shift
+end
+
+function _three_to_half(val::Float64)
+    val = clamp(val, -65504.0, 65504.0)
+    f = reinterpret(UInt32, Float32(val))
+    e = Int((f >> 23) & 0x1ff)
+    return UInt16(_THREE_HALF_BASE[e + 1] + ((f & 0x007fffff) >> _THREE_HALF_SHIFT[e + 1]))
+end
+
+# three.js `b44LogTable` (EXRLoader.js uncompressB44): the inverse of the
+# pLinear exp(x/8) encoding, with infinities, NaNs, negatives and zero -> 0.
+const _EXR_B44_LOG_TABLE = let
+    t = zeros(UInt16, 65536)
+    for i in 0:65535
+        if (i & 0x7c00) == 0x7c00 || i > 0x8000
+            t[i + 1] = 0x0000
+        else
+            f = _half_to_float(UInt16(i))
+            t[i + 1] = f <= 0 ? 0x0000 : _three_to_half(8 * log(f))
+        end
+    end
+    t
 end
 
 _exr_chan_size(pt::Int) = pt == 1 ? 2 : 4        # HALF=2; UINT/FLOAT=4
@@ -2963,6 +3054,283 @@ end
 _exr_piz_decode(blockdata::AbstractVector{UInt8}, nlines::Int, channels, width::Int) =
     _exr_piz_decode(blockdata, nlines, channels, width, _ExrPizWorkspace())
 
+# ----- DWAA / DWAB (lossy DCT), as three.js EXRLoader `uncompressDWA` -----
+# Zig-zag order of three.js `unZigZag`: coefficient i comes from entry
+# _EXR_DWA_UNZIGZAG[i + 1] of the half-float block.
+const _EXR_DWA_UNZIGZAG = (0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+                           3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+                           10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+                           21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63)
+# three.js `dctInverse` constants 0.5·cos(k·3.14159/16) (its 3.14159, not π)
+# and `logBase` = 2.7182818^2.2, as the exact binary64 values Node computes
+# (checked bit for bit against Math.cos/Math.pow in Node 26).
+const _EXR_DWA_DCT = reinterpret.(Float64, (0x3fd6a09f6256d727, 0x3fdf6297e15647e0,
+    0x3fdd906c13587117, 0x3fda9b66bd75e467, 0x3fd1c73cabd9a6c3, 0x3fc87de681d355b6,
+    0x3fb8f8c1c99e98dd))
+const _EXR_DWA_LOG_BASE = reinterpret(Float64, 0x40220cce8aca729b)
+
+# In-place 8x8 inverse DCT of three.js `dctInverse`: Float64 arithmetic with
+# each result stored back to Float32 (its Float32Array), rows then columns.
+function _exr_dwa_idct!(d::Vector{Float32})
+    a, b, c, dd, e, f, g = _EXR_DWA_DCT
+    @inbounds for pass in 1:2
+        for k in 0:7
+            base, step = pass == 1 ? (8k, 1) : (k, 8)
+            x0 = Float64(d[base + 1]); x1 = Float64(d[base + step + 1])
+            x2 = Float64(d[base + 2step + 1]); x3 = Float64(d[base + 3step + 1])
+            x4 = Float64(d[base + 4step + 1]); x5 = Float64(d[base + 5step + 1])
+            x6 = Float64(d[base + 6step + 1]); x7 = Float64(d[base + 7step + 1])
+            alpha0 = c * x2; alpha1 = f * x2; alpha2 = c * x6; alpha3 = f * x6
+            beta0 = b * x1 + dd * x3 + e * x5 + g * x7
+            beta1 = dd * x1 - g * x3 - b * x5 - e * x7
+            beta2 = e * x1 - b * x3 + g * x5 + dd * x7
+            beta3 = g * x1 - e * x3 + dd * x5 - b * x7
+            theta0 = a * (x0 + x4); theta3 = a * (x0 - x4)
+            theta1 = alpha0 + alpha3; theta2 = alpha1 - alpha2
+            gamma0 = theta0 + theta1; gamma1 = theta3 + theta2
+            gamma2 = theta3 - theta2; gamma3 = theta0 - theta1
+            d[base + 1] = Float32(gamma0 + beta0); d[base + step + 1] = Float32(gamma1 + beta1)
+            d[base + 2step + 1] = Float32(gamma2 + beta2); d[base + 3step + 1] = Float32(gamma3 + beta3)
+            d[base + 4step + 1] = Float32(gamma3 - beta3); d[base + 5step + 1] = Float32(gamma2 - beta2)
+            d[base + 6step + 1] = Float32(gamma1 - beta1); d[base + 7step + 1] = Float32(gamma0 - beta0)
+        end
+    end
+    return d
+end
+
+# three.js `toLinear` followed by `DataUtils.toHalfFloat` (`convertToHalf`).
+@inline function _exr_dwa_to_half(x::Float32)
+    v = Float64(x)
+    lin = v <= 1 ? sign(v) * abs(v)^2.2 : sign(v) * _EXR_DWA_LOG_BASE^(abs(v) - 1.0)
+    return _three_to_half(lin)
+end
+
+@inline _exr_dwa_i64(b::AbstractVector{UInt8}, i::Int) =     # 1-based, little-endian
+    reinterpret(Int64, UInt64(_rd_le32(b, i)) | (UInt64(_rd_le32(b, i + 4)) << 32))
+
+# Decode the AC coefficients of one DWA block, stored with OpenEXR's static
+# Huffman code (the PIZ `hufUncompress`, as three.js reads them).
+function _exr_dwa_huffman(blockbytes::AbstractVector{UInt8}, off::Int, ncomp::Int,
+                          nraw::Int, ws::_ExrPizWorkspace)
+    r = _PizBR(blockbytes, off, UInt128(0), 0)
+    stop = off + ncomp
+    ncomp >= 20 || error("EXR DWA AC Huffman data is truncated")
+    im = _piz_ru32le(r); iM = _piz_ru32le(r); r.off += 4
+    nBits = _piz_ru32le(r); r.off += 4
+    (0 <= im < _PIZ_HUF_ENCSIZE && 0 <= iM < _PIZ_HUF_ENCSIZE) || error("EXR DWA AC Huffman HUF_ENCSIZE")
+    freq = _piz_workspace_buffer!(ws.freq, _PIZ_HUF_ENCSIZE, 0)
+    hdec = _piz_workspace_buffer!(ws.hdec, _PIZ_HUF_DECSIZE, _PizHDec(0, 0, 0))
+    empty!(ws.long_codes)
+    prefix_counts = _piz_workspace_buffer!(ws.prefix_counts, _PIZ_HUF_DECSIZE, 0)
+    _piz_unpack_enc_table!(r, im, iM, freq)
+    r.off <= stop || error("EXR DWA AC Huffman code table exceeds its data")
+    nBits <= 8 * (stop - r.off) || error("EXR DWA AC Huffman bit count $nBits exceeds its data")
+    _piz_build_dec_table!(freq, im, iM, hdec, ws.long_codes, prefix_counts)
+    out = Vector{UInt16}(undef, nraw)
+    ooff = Ref(0)
+    _piz_hufdecode!(freq, hdec, ws.long_codes, r, nBits, iM, nraw, out, ooff)
+    ooff[] == nraw || error("EXR DWA AC data decoded to $(ooff[]) values, expected $nraw")
+    return out
+end
+
+# Store one decoded half value of channel `ci` at (x, y) of a DWA block.
+@inline function _exr_dwa_put!(out::Vector{UInt8}, o::Int, size::Int, h::UInt16)
+    @inbounds if size == 2
+        out[o + 1] = UInt8(h & 0xff); out[o + 2] = UInt8(h >> 8)
+    else
+        bits = reinterpret(UInt32, Float32(_half_to_float(h)))
+        for k in 0:3
+            out[o + k + 1] = UInt8((bits >> (8k)) & 0xff)
+        end
+    end
+end
+
+# Decode the lossy channels `cis` (three channels: a CSC set; one: a single
+# channel) of a DWA block: per 8x8 block and component a DC value and its
+# run-length coded AC values (three.js `unRleAC`), un-zig-zag, inverse DCT,
+# `csc709Inverse` for a set, then `toLinear` to half. Returns the next AC
+# and DC positions; the DC values of component k follow those of k - 1.
+function _exr_dwa_lossy!(out::Vector{UInt8}, cis::NTuple{M,Int}, ac::Vector{UInt16}, ac_pos::Int,
+                         dc::Vector{UInt16}, dc_pos::Int, geom, chan_off::Vector{Int},
+                         sizes::Vector{Int}) where {M}
+    width, nlines, nbx, nby, row_bytes = geom
+    dcts = ntuple(_ -> zeros(Float32, 64), M)
+    zig = zeros(UInt16, 64)
+    dc_next = ntuple(k -> dc_pos + (k - 1) * nbx * nby, M)
+    nac = length(ac)
+    @inbounds for by in 0:(nby - 1), bx in 0:(nbx - 1)
+        for k in 1:M
+            fill!(zig, 0x0000)
+            zig[1] = dc[dc_next[k]]
+            dc_next = Base.setindex(dc_next, dc_next[k] + 1, k)
+            i = 1
+            while i < 64
+                ac_pos <= nac || error("EXR DWA AC data is truncated")
+                v = ac[ac_pos]; ac_pos += 1
+                if v == 0xff00
+                    i = 64
+                elseif v >> 8 == 0xff
+                    i += Int(v & 0xff)
+                else
+                    zig[i + 1] = v; i += 1
+                end
+            end
+            d = dcts[k]
+            for j in 1:64
+                d[j] = Float32(_half_to_float(zig[_EXR_DWA_UNZIGZAG[j] + 1]))
+            end
+            _exr_dwa_idct!(d)
+        end
+        if M == 3                                     # three.js csc709Inverse
+            y, cb, cr = dcts[1], dcts[2], dcts[3]
+            for j in 1:64
+                yy = Float64(y[j]); b = Float64(cb[j]); r = Float64(cr[j])
+                y[j] = Float32(yy + 1.5747 * r)
+                cb[j] = Float32(yy - 0.1873 * b - 0.4682 * r)
+                cr[j] = Float32(yy + 1.8556 * b)
+            end
+        end
+        maxy = min(8, nlines - 8by) - 1; maxx = min(8, width - 8bx) - 1
+        for k in 1:M
+            ci = cis[k]; s = sizes[ci]; d = dcts[k]
+            for yy in 0:maxy, xx in 0:maxx
+                o = (8by + yy) * row_bytes + chan_off[ci] + (8bx + xx) * s
+                _exr_dwa_put!(out, o, s, _exr_dwa_to_half(d[8yy + xx + 1]))
+            end
+        end
+    end
+    return ac_pos, dc_pos + M * nbx * nby
+end
+
+# One DWAA/DWAB block of `nlines` x `width` pixels, returned in the
+# uncompressed per-line, per-channel layout. Follows three.js `uncompressDWA`
+# (version >= 2 channel rules matched by name suffix and pixel type; a CSC
+# set R/G/B decoded with `csc709Inverse`; other lossy channels one by one;
+# RLE channels from the byte-planar RLE section; `toLinear` on every lossy
+# value, whatever its pLinear flag). Where three.js mis-indexes valid files
+# Diff3D follows the OpenEXR layout it means to read: AC and DC values run on
+# across lossy decoders, a second RLE channel starts after the first, DEFLATE
+# AC data is acCompressedSize bytes long, and FLOAT lossy channels widen the
+# decoded half (three.js's "convert channels back to float" step).
+function _exr_dwa_decode(blockbytes::AbstractVector{UInt8}, nlines::Int, width::Int,
+                         channels, ws::_ExrPizWorkspace,
+                         tables::Union{Nothing,_InflateTables})
+    n = length(blockbytes)
+    first0 = firstindex(blockbytes) - 1
+    n >= 90 || error("EXR DWA block is truncated")
+    hdr = ntuple(k -> _exr_dwa_i64(blockbytes, first0 + 8k - 7), 11)
+    version, unk_raw, unk_comp, ac_comp, dc_comp, rle_comp, rle_unc, rle_raw,
+        total_ac, total_dc, ac_compression = hdr
+    version >= 2 || error("EXR DWA version $version is not supported; three.js EXRLoader reads version 2")
+    all(>=(0), hdr) || error("EXR DWA block header has a negative size")
+    (unk_raw == 0 && unk_comp == 0) ||
+        error("EXR DWA data for channels without a compression rule is not supported (three.js EXRLoader rejects such channels)")
+    # Channel rules.
+    pos = 89                                          # 1-based within the block
+    rule_size = Int(_rd_le16(blockbytes, first0 + pos)) - 2; pos += 2
+    rules = Tuple{String,Int,Int,Int}[]               # name, csc index, type, compression
+    while rule_size > 0
+        stop = pos
+        while stop <= n && blockbytes[first0 + stop] != 0x00
+            stop += 1
+        end
+        stop + 2 <= n || error("EXR DWA channel rules are truncated")
+        name = String(blockbytes[(first0 + pos):(first0 + stop - 1)])
+        value = Int(blockbytes[first0 + stop + 1])
+        push!(rules, (name, (value >> 4) - 1, Int(blockbytes[first0 + stop + 2]), (value >> 2) & 3))
+        rule_size -= (stop - pos) + 3
+        pos = stop + 3
+    end
+    nch = length(channels)
+    comp = zeros(Int, nch)                            # 0 unknown, 1 lossy DCT, 2 RLE
+    csc = [0, 0, 0]
+    for (ci, (cname, pt)) in enumerate(channels)
+        dot = findlast('.', cname)
+        suffix = dot === nothing ? cname : cname[nextind(cname, dot):end]
+        for (rname, idx, rtype, rcomp) in rules
+            if suffix == rname && pt == rtype
+                comp[ci] = rcomp
+                0 <= idx <= 2 && (csc[idx + 1] = ci)
+            end
+        end
+    end
+    for (ci, (cname, pt)) in enumerate(channels)
+        comp[ci] in (1, 2) ||
+            error("EXR DWA channel '$cname' has no supported compression rule; three.js EXRLoader rejects it")
+        comp[ci] == 1 && pt == 0 && error("EXR DWA lossy compression of UINT channel '$cname' is not supported")
+    end
+    use_csc = all(>(0), csc) && all(ci -> comp[ci] == 1, csc)
+    nbx = cld(width, 8); nby = cld(nlines, 8)
+    nlossy = count(==(1), comp)
+    nblocks = nlossy * nbx * nby
+    total_dc == nblocks || error("EXR DWA block holds $total_dc DC values, expected $nblocks")
+    total_ac <= 63 * nblocks || error("EXR DWA block declares $total_ac AC values, more than $(63 * nblocks)")
+    rle_need = sum((comp[ci] == 2 ? _exr_chan_size(channels[ci][2]) : 0) for ci in 1:nch) * width * nlines
+    rle_raw == rle_need || error("EXR DWA block holds $rle_raw RLE bytes, expected $rle_need")
+    # RLE packs at most 128 bytes per 2 and spends at most 1 byte per 127.
+    rle_unc <= rle_raw + cld(rle_raw, 127) || error("EXR DWA RLE section size $rle_unc is out of range")
+    pos - 1 + ac_comp + dc_comp + rle_comp <= n || error("EXR DWA block data is truncated")
+    # AC, DC and RLE sections, in that order.
+    ac = UInt16[]
+    if ac_comp > 0
+        if ac_compression == 0                       # STATIC_HUFFMAN
+            ac = _exr_dwa_huffman(blockbytes, first0 + pos - 1, Int(ac_comp), Int(total_ac), ws)
+        elseif ac_compression == 1                   # DEFLATE
+            raw = _zlib_inflate(@view(blockbytes[(first0 + pos):(first0 + pos + ac_comp - 1)]),
+                                _inflate_limit_for_exact(2 * Int(total_ac)), tables)
+            length(raw) == 2 * total_ac || error("EXR DWA AC data inflated to $(length(raw)) bytes, expected $(2 * total_ac)")
+            ac = [UInt16(raw[2k - 1]) | (UInt16(raw[2k]) << 8) for k in 1:total_ac]
+        else
+            error("EXR DWA AC compression $ac_compression is not supported")
+        end
+    end
+    pos += ac_comp
+    dc = UInt16[]
+    if dc_comp > 0
+        raw = _zlib_inflate(@view(blockbytes[(first0 + pos):(first0 + pos + dc_comp - 1)]),
+                            _inflate_limit_for_exact(2 * nblocks), tables)
+        length(raw) == 2 * nblocks || error("EXR DWA DC data inflated to $(length(raw)) bytes, expected $(2 * nblocks)")
+        raw = _exr_deinterleave(_exr_unpredict!(raw))
+        dc = [UInt16(raw[2k - 1]) | (UInt16(raw[2k]) << 8) for k in 1:nblocks]
+    end
+    length(dc) == nblocks || error("EXR DWA block has no DC data for its lossy channels")
+    pos += dc_comp
+    rle = UInt8[]
+    if rle_raw > 0
+        packed = _zlib_inflate(@view(blockbytes[(first0 + pos):(first0 + pos + rle_comp - 1)]),
+                               _inflate_limit_for_exact(Int(rle_unc)), tables)
+        length(packed) == rle_unc || error("EXR DWA RLE data inflated to $(length(packed)) bytes, expected $rle_unc")
+        rle = _exr_rle_decompress(packed, Int(rle_raw))
+    end
+
+    sizes = [_exr_chan_size(pt) for (_, pt) in channels]
+    chan_off = cumsum(vcat(0, sizes[1:(end - 1)])) .* width
+    row_bytes = sum(sizes) * width
+    out = zeros(UInt8, nlines * row_bytes)
+    geom = (width, nlines, nbx, nby, row_bytes)
+    ac_pos = 1; dc_pos = 1
+    if use_csc
+        ac_pos, dc_pos = _exr_dwa_lossy!(out, (csc[1], csc[2], csc[3]), ac, ac_pos, dc, dc_pos,
+                                         geom, chan_off, sizes)
+    end
+    rle_base = 0
+    for ci in 1:nch
+        if comp[ci] == 1 && !(use_csc && ci in csc)
+            ac_pos, dc_pos = _exr_dwa_lossy!(out, (ci,), ac, ac_pos, dc, dc_pos, geom, chan_off, sizes)
+        elseif comp[ci] == 2
+            s = sizes[ci]
+            @inbounds for y in 0:(nlines - 1), x in 0:(width - 1)
+                o = y * row_bytes + chan_off[ci] + x * s
+                for byte in 0:(s - 1)
+                    out[o + byte + 1] = rle[rle_base + byte * width * nlines + y * width + x + 1]
+                end
+            end
+            rle_base += s * width * nlines
+        end
+    end
+    return out
+end
+
 function _exr_pxr24_inflated_size(nlines::Int, width::Int, channels)
     bytes_per_pixel = 0
     for (_, pt) in channels
@@ -2976,11 +3344,59 @@ function _exr_pxr24_inflated_size(nlines::Int, width::Int, channels)
     return _checked_mul_int(nlines, row_bytes, "EXR PXR24 block")
 end
 
+# Bytes of an uncompressed block with subsampled channels: a channel sampled
+# every (xs, ys) pixels stores cld(width, xs) samples on every ys-th line of
+# the block (the line and column counts the B44 path decodes).
+function _exr_subsampled_raw_size(nlines::Int, width::Int, channels, sampling)
+    total = 0
+    for (ci, (_, pt)) in enumerate(channels)
+        xs, ys = sampling[ci]
+        samples = _checked_mul_int(cld(nlines, ys), cld(width, xs), "EXR block")
+        total = _checked_add_int(total, _checked_mul_int(samples, _exr_chan_size(pt), "EXR block"),
+                                 "EXR block")
+    end
+    return total
+end
+
+# Expand an uncompressed subsampled block (per line, the samples of each
+# channel sampled on that line) to the full-resolution block layout,
+# replicating each HALF sample over its xs x ys footprint and skipping
+# subsampled non-HALF channels, as `_exr_b44_decode` does.
+function _exr_expand_subsampled(src::AbstractVector{UInt8}, nlines::Int, width::Int,
+                                channels, sampling, row_bytes::Int)
+    out = zeros(UInt8, nlines * row_bytes)
+    so = firstindex(src)
+    for y in 0:(nlines - 1)
+        cbyte = 0
+        for (ci, (_, pt)) in enumerate(channels)
+            psize = _exr_chan_size(pt)
+            xs, ys = sampling[ci]
+            if y % ys == 0
+                cw = cld(width, xs)
+                if xs == 1 && ys == 1
+                    copyto!(out, y * row_bytes + cbyte * width + 1, src, so, cw * psize)
+                elseif pt == 1
+                    @inbounds for cx in 0:(cw - 1), fy in y:min(y + ys - 1, nlines - 1),
+                                  fx in (cx * xs):min(cx * xs + xs - 1, width - 1)
+                        o = fy * row_bytes + cbyte * width + fx * 2
+                        out[o + 1] = src[so + 2cx]
+                        out[o + 2] = src[so + 2cx + 1]
+                    end
+                end
+                so += cw * psize
+            end
+            cbyte += psize
+        end
+    end
+    return out
+end
+
 # Decompress one EXR block (scanline group or tile) of `nlines` x `width` pixels.
 function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width::Int,
                           compression::Int, channels, plinear,
                           piz_workspace::Union{Nothing,_ExrPizWorkspace}=nothing,
-                          inflate_tables::Union{Nothing,_InflateTables}=nothing)
+                          inflate_tables::Union{Nothing,_InflateTables}=nothing;
+                          sampling=nothing)
     bytes_per_pixel = 0
     for (_, pt) in channels
         bytes_per_pixel = _checked_add_int(
@@ -2989,6 +3405,15 @@ function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width
     row_bytes = _checked_mul_int(width, bytes_per_pixel, "EXR block")
     uncompressed = _checked_mul_int(nlines, row_bytes, "EXR block")
     dsize = length(blockbytes)
+    # With subsampled channels OpenEXR's uncompressed size counts only the
+    # stored samples, so a block of exactly that size is raw (OpenEXR writes
+    # the trailing 2-line block of its own comp_b44.exr test image this way;
+    # three.js EXRLoader compares with the full-resolution size and B44-decodes
+    # those bytes, which misreads them).
+    if sampling !== nothing &&
+       dsize == _exr_subsampled_raw_size(nlines, width, channels, sampling)
+        return _exr_expand_subsampled(blockbytes, nlines, width, channels, sampling, row_bytes)
+    end
     # A block is stored uncompressed (per OpenEXR) whenever its compressed size
     # would be >= the uncompressed size — common for small/incompressible data
     # and trailing partial blocks. This must be checked BEFORE the codec
@@ -2999,7 +3424,11 @@ function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width
         workspace = piz_workspace === nothing ? _ExrPizWorkspace() : piz_workspace
         _exr_piz_decode(blockbytes, nlines, channels, width, workspace)
     elseif compression == 6 || compression == 7          # B44 / B44A
-        _exr_b44_decode(blockbytes, nlines, channels, plinear, width, compression == 7)
+        _exr_b44_decode(blockbytes, nlines, channels, plinear, width, compression == 7;
+                        sampling)
+    elseif compression == 8 || compression == 9          # DWAA / DWAB
+        workspace = piz_workspace === nothing ? _ExrPizWorkspace() : piz_workspace
+        _exr_dwa_decode(blockbytes, nlines, width, channels, workspace, inflate_tables)
     elseif compression == 1                               # RLE
         _exr_deinterleave(_exr_unpredict!(_exr_rle_decompress(blockbytes, uncompressed)))
     elseif compression == 5                               # PXR24
@@ -3024,13 +3453,26 @@ function _exr_decode_block(blockbytes::AbstractVector{UInt8}, nlines::Int, width
     return raw
 end
 
+# Output layout of the decoded channels, chosen as three.js EXRLoader
+# `setupDecoder` does: Y+RY+BY is luminance-chroma (converted to RGB after
+# decoding), else R+G+B, else Y alone (replicated into R, G and B).
+@inline function _exr_output_planes(mode::Symbol, cname::String)
+    if mode === :rgb
+        return cname == "R" ? (1, 1) : cname == "G" ? (2, 2) : cname == "B" ? (3, 3) : (1, 0)
+    elseif mode === :y
+        return cname == "Y" ? (1, 3) : (1, 0)
+    else                                         # :yc
+        return cname == "Y" ? (1, 1) : cname == "RY" ? (2, 2) : cname == "BY" ? (3, 3) : (1, 0)
+    end
+end
+
 # Place a decoded block's pixels into the output image at (startX, startY).
 # `raw` is laid out per line, then per channel, then `cols` samples; it holds
 # at least `lines` full lines (checked by `_exr_decode_block`). Each channel
 # is written column by column to follow the column-major image.
 function _exr_place_block!(img::Array{Float64,3}, raw::AbstractVector{UInt8},
                            startX::Int, startY::Int, cols::Int, lines::Int,
-                           channels, is_y::Bool)
+                           channels, mode::Symbol)
     line_bytes = 0
     for (_, pt) in channels
         line_bytes += cols * _exr_chan_size(pt)
@@ -3040,10 +3482,7 @@ function _exr_place_block!(img::Array{Float64,3}, raw::AbstractVector{UInt8},
     channel_offset = 0
     for (cname, pt) in channels
         csz = _exr_chan_size(pt)
-        # Output planes this channel fills: Y feeds R, G and B.
-        t1, t2 = is_y ? (cname == "Y" ? (1, 3) : (1, 0)) :
-                 cname == "R" ? (1, 1) : cname == "G" ? (2, 2) :
-                 cname == "B" ? (3, 3) : (1, 0)
+        t1, t2 = _exr_output_planes(mode, cname)
         if t1 <= t2
             @inbounds for x in 1:cols, ln in 0:(lines - 1)
                 base = 1 + ln * line_bytes + channel_offset + (x - 1) * csz
@@ -3060,27 +3499,54 @@ function _exr_place_block!(img::Array{Float64,3}, raw::AbstractVector{UInt8},
     return img
 end
 
-function _decode_exr(bytes::Vector{UInt8})
-    length(bytes) >= 8 || error("EXR file is truncated")
-    _rd_le32(bytes, 1) == _EXR_MAGIC || error("not an OpenEXR file (bad magic number)")
-    version = _rd_le32(bytes, 5)
-    (version & 0xff) == 2 || error("unsupported EXR version $(version & 0xff); only version 2 is supported")
-    tiled = (version & 0x200) != 0
-    (version & 0x800) == 0 || error("deep EXR files are not supported")
-    (version & 0x1000) == 0 || error("multi-part EXR files are not supported")
+# Luminance-chroma to RGB (three.js EXRLoader, FloatType output): with Y, RY
+# and BY held as Float32, R = (1 + RY) Y, B = (1 + BY) Y and
+# G = (Y - 0.2126 R - 0.0722 B) / 0.7152, each clamped below at 0 and stored
+# as Float32.
+function _exr_yc_to_rgb!(img::Array{Float64,3})
+    @inbounds for j in axes(img, 2), i in axes(img, 1)
+        Y = Float64(Float32(img[i, j, 1]))
+        RY = Float64(Float32(img[i, j, 2]))
+        BY = Float64(Float32(img[i, j, 3]))
+        R = (1 + RY) * Y
+        B = (1 + BY) * Y
+        G = (Y - R * 0.2126 - B * 0.0722) / 0.7152
+        img[i, j, 1] = Float64(Float32(max(0, R)))
+        img[i, j, 2] = Float64(Float32(max(0, G)))
+        img[i, j, 3] = Float64(Float32(max(0, B)))
+    end
+    return img
+end
 
-    n = length(bytes)
-    pos = 9
-    channels = Tuple{String,Int}[]               # (name, pixelType) in stored order
-    plinear = Int[]                              # per-channel pLinear flag (B44)
-    compression = -1
-    xmin = ymin = xmax = ymax = 0
-    have_dw = false
-    lineorder = 0
-    tile_x = tile_y = 0; tile_mode = 0           # tiledesc (tiled images)
+# Parsed header of one EXR part.
+mutable struct _ExrHeader
+    channels::Vector{Tuple{String,Int}}          # (name, pixelType) in stored order
+    plinear::Vector{Int}                         # per-channel pLinear flag (B44)
+    sampling::Vector{Tuple{Int,Int}}             # per-channel (xSampling, ySampling)
+    compression::Int
+    xmin::Int
+    ymin::Int
+    xmax::Int
+    ymax::Int
+    have_dw::Bool
+    lineorder::Int
+    tile_x::Int
+    tile_y::Int
+    tile_mode::Int
+    part_type::String                            # "" when the attribute is absent
+    chunk_count::Int                             # -1 when the attribute is absent
+end
 
-    while pos <= n
-        bytes[pos] == 0x00 && (pos += 1; break)  # empty name -> end of header
+_ExrHeader() = _ExrHeader(Tuple{String,Int}[], Int[], Tuple{Int,Int}[], -1, 0, 0, 0, 0,
+                          false, 0, 0, 0, 0, "", -1)
+
+# Read one header (attributes up to the empty name that ends it) at `pos`;
+# returns `(header, position after its terminating NUL)`.
+function _exr_read_header(bytes::Vector{UInt8}, pos::Int, n::Int)
+    h = _ExrHeader()
+    while true
+        pos <= n || error("EXR header is truncated")
+        bytes[pos] == 0x00 && return h, pos + 1     # empty name -> end of header
         name, pos = _exr_str(bytes, pos, n)
         _atype, pos = _exr_str(bytes, pos, n)
         pos + 3 <= n || error("EXR header attribute size field is truncated")
@@ -3097,35 +3563,237 @@ function _decode_exr(bytes::Vector{UInt8})
                 pl = Int(bytes[cp]); cp += 4       # pLinear (1) + reserved (3)
                 xs = _rd_i32(bytes, cp); cp += 4
                 ys = _rd_i32(bytes, cp); cp += 4
-                (xs == 1 && ys == 1) || error("EXR subsampled channels are not supported")
+                (xs >= 1 && ys >= 1) ||
+                    error("EXR channel '$cname' has invalid sampling $(xs)x$(ys)")
                 ptype in (0, 1, 2) || error("EXR channel '$cname' has unknown pixel type $ptype")
-                push!(channels, (cname, ptype))
-                push!(plinear, pl)
+                push!(h.channels, (cname, ptype))
+                push!(h.plinear, pl)
+                push!(h.sampling, (xs, ys))
             end
         elseif name == "compression"
             asize >= 1 || error("EXR compression attribute is too short")
-            compression = Int(bytes[vstart])
+            h.compression = Int(bytes[vstart])
         elseif name == "dataWindow"
             asize >= 16 || error("EXR dataWindow attribute is too short")
-            xmin = _rd_i32(bytes, vstart);     ymin = _rd_i32(bytes, vstart + 4)
-            xmax = _rd_i32(bytes, vstart + 8); ymax = _rd_i32(bytes, vstart + 12)
-            have_dw = true
+            h.xmin = _rd_i32(bytes, vstart);     h.ymin = _rd_i32(bytes, vstart + 4)
+            h.xmax = _rd_i32(bytes, vstart + 8); h.ymax = _rd_i32(bytes, vstart + 12)
+            h.have_dw = true
         elseif name == "lineOrder"
             asize >= 1 || error("EXR lineOrder attribute is too short")
-            lineorder = Int(bytes[vstart])
+            h.lineorder = Int(bytes[vstart])
         elseif name == "tiles"
             asize >= 9 || error("EXR tiles attribute is too short")
-            tile_x = _rd_le32(bytes, vstart)
-            tile_y = _rd_le32(bytes, vstart + 4)
-            tile_mode = Int(bytes[vstart + 8]) & 0xf      # levelMode
+            h.tile_x = _rd_le32(bytes, vstart)
+            h.tile_y = _rd_le32(bytes, vstart + 4)
+            h.tile_mode = Int(bytes[vstart + 8]) & 0xf      # levelMode
+        elseif name == "type"
+            h.part_type = String(bytes[vstart:vstop])
+        elseif name == "chunkCount"
+            asize >= 4 || error("EXR chunkCount attribute is too short")
+            h.chunk_count = _rd_i32(bytes, vstart)
+            h.chunk_count >= 0 || error("EXR chunkCount $(h.chunk_count) is negative")
         end
         pos = vstop + 1
     end
+end
 
-    have_dw || error("EXR dataWindow attribute is required")
+const _EXR_COMPRESSION_NAMES = ("NONE", "RLE", "ZIPS", "ZIP", "PIZ", "PXR24", "B44", "B44A",
+                                "DWAA", "DWAB")
+
+# Unpack one deep-data section (sample count table or sample data) of
+# `expected` bytes. OpenEXR stores a section raw when compression would not
+# shrink it, so a section exactly `expected` bytes long is raw (three.js
+# EXRLoader `decompressDeepData` always decompresses, and fails on such
+# files); any other length is decompressed, as three.js does.
+function _exr_deep_unpack(data::AbstractVector{UInt8}, compression::Int, expected::Int,
+                          tables::_InflateTables)
+    length(data) == expected && return data
+    compression == 0 &&
+        error("EXR deep data section of $(length(data)) bytes does not hold its $expected bytes")
+    if compression == 1
+        # An RLE pair (count, byte) expands to at most 128 bytes.
+        expected <= 64 * length(data) ||
+            error("EXR deep RLE section of $(length(data)) bytes cannot hold $expected bytes")
+        return _exr_deinterleave(_exr_unpredict!(_exr_rle_decompress(data, expected)))
+    end
+    length(data) >= 2 || error("EXR deep ZIPS section is truncated (too short for a zlib stream)")
+    inflated = _zlib_inflate(data, _inflate_limit_for_exact(expected), tables)
+    length(inflated) == expected ||
+        error("EXR deep ZIPS section inflated to $(length(inflated)) bytes, expected $expected")
+    return _exr_deinterleave(_exr_unpredict!(inflated))
+end
+
+@inline function _exr_deep_value(data::AbstractVector{UInt8}, base::Int, pt::Int)
+    pt == 1 && return Float64(_half_to_float(_rd_le16(data, base)))
+    pt == 2 && return Float64(_rd_f32(data, base))
+    return Float64(_rd_le32(data, base))                     # UINT
+end
+
+# Deep scanline data (one line per chunk for NONE/RLE/ZIPS), flattened as
+# three.js EXRLoader `parseDeepScanline` does: samples are composited front
+# to back, each output channel accumulating `value * (1 - alpha so far)` in
+# Float32 and the alpha in Float64, stopping once the alpha reaches 1.
+# Pixels without samples keep the fill value of `img`.
+function _exr_decode_deep!(img::Array{Float64,3}, bytes::Vector{UInt8}, h::_ExrHeader,
+                           table_pos::Int, multi::Bool, part::Int, mode::Symbol)
+    n = length(bytes)
+    width = h.xmax - h.xmin + 1
+    height = h.ymax - h.ymin + 1
+    h.chunk_count == height ||
+        error("EXR deep scanline chunkCount $(h.chunk_count) does not match the $height-line data window")
+    channels = h.channels
+    nch = length(channels)
+    bps = [pt == 1 ? 2 : 4 for (_, pt) in channels]
+    bytes_per_sample = sum(bps)
+    alpha = findfirst(c -> c[1] == "A", channels)
+    planes = [_exr_output_planes(mode, c[1]) for c in channels]
+    composited = zeros(Float32, 3)
+    channel_offsets = zeros(Int, nch)
+    counts = Vector{Int}(undef, width)
+    seen = falses(height)
+    tables = _InflateTables()
+    sct_bytes = _checked_mul_int(width, 4, "EXR deep sample count table")
+    for k in 0:(height - 1)
+        off = Int(_rd_le64(bytes, table_pos + 8k))
+        header_bytes = multi ? 32 : 28
+        (0 <= off && off <= n - header_bytes) ||
+            error("EXR deep scanline chunk offset is out of range")
+        bp = off + 1
+        if multi
+            _rd_i32(bytes, bp) == part ||
+                error("EXR deep chunk belongs to part $(_rd_i32(bytes, bp)), not part $part")
+            bp += 4
+        end
+        y = _rd_i32(bytes, bp); bp += 4
+        sct_size = Int(_rd_le64(bytes, bp))
+        data_size = Int(_rd_le64(bytes, bp + 8))
+        unpacked = Int(_rd_le64(bytes, bp + 16))
+        bp += 24
+        (h.ymin <= y <= h.ymax) || error("EXR deep scanline chunk has out-of-range y=$y")
+        line = y - h.ymin
+        !seen[line + 1] || error("EXR deep scanline y=$y appears more than once")
+        seen[line + 1] = true
+        (0 <= sct_size <= n - bp + 1 && 0 <= data_size <= n - bp + 1 - sct_size &&
+         unpacked >= 0) || error("EXR deep scanline y=$y data is truncated")
+        sct_size == 0 && continue                # no sample table: nothing stored
+        sct = _exr_deep_unpack(@view(bytes[bp:(bp + sct_size - 1)]), h.compression,
+                               sct_bytes, tables)
+        previous = 0
+        for x in 1:width
+            c = _rd_le32(sct, 4x - 3)
+            c >= previous ||
+                error("EXR deep scanline y=$y sample counts are not cumulative")
+            counts[x] = c
+            previous = c
+        end
+        total = counts[width]
+        total == 0 && continue
+        expected = _checked_mul_int(total, bytes_per_sample, "EXR deep scanline")
+        unpacked == expected ||
+            error("EXR deep scanline y=$y declares $unpacked unpacked bytes for $total samples ($expected bytes)")
+        data = _exr_deep_unpack(@view(bytes[(bp + sct_size):(bp + sct_size + data_size - 1)]),
+                                h.compression, expected, tables)
+        pos = 0
+        for c in 1:nch
+            channel_offsets[c] = pos
+            pos += total * bps[c]
+        end
+        @inbounds for x in 1:width
+            first_sample = x == 1 ? 0 : counts[x - 1]
+            nsamples = counts[x] - first_sample
+            nsamples == 0 && continue
+            fill!(composited, 0.0f0)
+            acc_alpha = 0.0
+            for s in 0:(nsamples - 1)
+                sample = first_sample + s
+                factor = 1 - acc_alpha
+                factor <= 0 && break
+                sample_alpha = alpha === nothing ? 1.0 :
+                    _exr_deep_value(data, channel_offsets[alpha] + sample * bps[alpha] + 1,
+                                    channels[alpha][2])
+                for c in 1:nch
+                    t1, t2 = planes[c]
+                    t1 <= t2 || continue
+                    value = _exr_deep_value(data, channel_offsets[c] + sample * bps[c] + 1,
+                                            channels[c][2])
+                    composited[t1] = Float32(Float64(composited[t1]) + value * factor)
+                end
+                acc_alpha += sample_alpha * factor
+            end
+            for c in 1:nch
+                t1, t2 = planes[c]
+                for t in t1:t2
+                    img[line + 1, x, t] = Float64(composited[t1])
+                end
+            end
+        end
+    end
+    return img
+end
+
+function _decode_exr(bytes::Vector{UInt8}; part::Integer=0)
+    length(bytes) >= 8 || error("EXR file is truncated")
+    _rd_le32(bytes, 1) == _EXR_MAGIC || error("not an OpenEXR file (bad magic number)")
+    version = _rd_le32(bytes, 5)
+    (version & 0xff) == 2 || error("unsupported EXR version $(version & 0xff); only version 2 is supported")
+    tiled_flag = (version & 0x200) != 0
+    deep_flag = (version & 0x800) != 0
+    multi = (version & 0x1000) != 0
+
+    n = length(bytes)
+    pos = 9
+    headers = _ExrHeader[]
+    if multi
+        while true
+            pos <= n || error("EXR multi-part header list is truncated")
+            if bytes[pos] == 0x00                  # empty header ends the list
+                pos += 1
+                break
+            end
+            h, pos = _exr_read_header(bytes, pos, n)
+            push!(headers, h)
+        end
+        isempty(headers) && error("EXR multi-part file has no part headers")
+    else
+        h, pos = _exr_read_header(bytes, pos, n)
+        push!(headers, h)
+    end
+    0 <= part < length(headers) || throw(ArgumentError(
+        "EXR part $part does not exist; the file has $(length(headers)) part(s) numbered from 0"))
+    part = Int(part)
+    h = headers[part + 1]
+    table_pos = pos
+    if multi || deep_flag
+        # Multi-part and deep files list each part's chunk offsets in part
+        # order; three.js reads the counts from the chunkCount attributes.
+        for (i, hp) in enumerate(headers)
+            hp.chunk_count >= 0 ||
+                error("EXR part $(i - 1) has no chunkCount attribute (required in multi-part and deep files)")
+            i == part + 1 && (table_pos = pos)
+            pos = _checked_add_int(pos, _checked_mul_int(hp.chunk_count, 8, "EXR offset table"),
+                                   "EXR offset table")
+            pos - 1 <= n || error("EXR chunk offset table is truncated")
+        end
+    end
+    kind = h.part_type
+    kind in ("", "scanlineimage", "tiledimage", "deepscanline", "deeptile") ||
+        error("EXR part type '$kind' is not supported")
+    deep = kind == "" ? deep_flag : startswith(kind, "deep")
+    tiled = kind == "" ? (tiled_flag && !multi) : endswith(kind, "tile") || kind == "tiledimage"
+    multi && tiled && !deep &&
+        error("EXR multi-part tiled parts are not supported; three.js EXRLoader reads multi-part scanline parts")
+    deep && tiled &&
+        error("EXR deep tiled images are not supported; three.js EXRLoader reads deep scanline images")
+
+    h.have_dw || error("EXR dataWindow attribute is required")
+    compression = h.compression
     compression >= 0 || error("EXR compression attribute is required")
+    channels = h.channels
+    plinear = h.plinear
     isempty(channels) && error("EXR channels attribute is required")
-    width = xmax - xmin + 1
+    ymin = h.ymin
+    ymax = h.ymax
+    width = h.xmax - h.xmin + 1
     height = ymax - ymin + 1
     (width > 0 && height > 0) || error("EXR data window is empty")
     # Reject an implausibly large data window from a corrupt/crafted file before
@@ -3135,10 +3803,12 @@ function _decode_exr(bytes::Vector{UInt8})
     maxpix = (length(bytes) * 100000) ÷ max(1, pixel_bytes)
     (width <= maxpix && height <= maxpix && width <= maxpix ÷ height) ||
         error("EXR data window $(width)x$(height) is implausibly large for a $(length(bytes))-byte file")
+    lineorder = h.lineorder
     lineorder in (0, 1, 2) || error("EXR lineOrder $lineorder is invalid")
-    !tiled && lineorder == 2 &&
+    !tiled && !deep && lineorder == 2 &&
         error("EXR random-order scanlines are not supported")
 
+    compression <= 9 || error("EXR compression mode $compression is not supported")
     lines_per_block = compression == 0 ? 1 :        # NONE
                       compression == 1 ? 1 :        # RLE
                       compression == 2 ? 1 :        # ZIPS
@@ -3147,21 +3817,37 @@ function _decode_exr(bytes::Vector{UInt8})
                       compression == 5 ? 16 :       # PXR24
                       compression == 6 ? 32 :       # B44
                       compression == 7 ? 32 :       # B44A
-                      error("EXR compression mode $compression is not supported; only NONE, RLE, ZIP, ZIPS, PIZ, PXR24, and B44/B44A are implemented")
+                      compression == 8 ? 32 :       # DWAA
+                      compression == 9 ? 256 :      # DWAB
+                      error("EXR compression $(_EXR_COMPRESSION_NAMES[compression + 1]) is not supported")
+    deep && compression > 2 &&
+        error("EXR deep data with $(_EXR_COMPRESSION_NAMES[compression + 1]) compression is not supported; three.js EXRLoader reads NONE, RLE and ZIPS deep data")
 
     cnames = first.(channels)
     found = join(cnames, ", ")
     has_rgb = ("R" in cnames) && ("G" in cnames) && ("B" in cnames)
     has_y = "Y" in cnames
+    has_yc = has_y && ("RY" in cnames) && ("BY" in cnames)
     (has_rgb || has_y) ||
         error("EXR image must contain R/G/B or a Y luminance channel; found $found")
-    is_y = !has_rgb && has_y          # Y (luminance) replicates across RGB output
+    mode = has_yc ? :yc : has_rgb ? :rgb : :y
+    subsampled = any(s -> s != (1, 1), h.sampling)
+    subsampled && (deep || tiled || !(compression in (6, 7))) &&
+        error("EXR subsampled channels are supported only in B44/B44A scanline images, as three.js EXRLoader decodes them")
+    sampling = subsampled ? h.sampling : nothing
 
-    img = zeros(Float64, height, width, 3)
-    piz_workspace = compression == 4 ? _ExrPizWorkspace() : nothing
-    # ZIP/ZIPS/PXR24 blocks are separate zlib streams that share one set of tables.
-    inflate_tables = compression in (2, 3, 5) ? _InflateTables() : nothing
-    if tiled
+    # three.js fills its output with 1 when the file has no alpha to write
+    # (an RGB image without A, or Y and luminance-chroma images); only deep
+    # pixels without samples keep that fill.
+    fill_value = deep && (mode !== :rgb || !("A" in cnames)) ? 1.0 : 0.0
+    img = fill(fill_value, height, width, 3)
+    piz_workspace = compression in (4, 8, 9) ? _ExrPizWorkspace() : nothing
+    # ZIP/ZIPS/PXR24/DWA blocks hold separate zlib streams that share one set of tables.
+    inflate_tables = compression in (2, 3, 5, 8, 9) ? _InflateTables() : nothing
+    if deep
+        _exr_decode_deep!(img, bytes, h, table_pos, multi, part, mode)
+    elseif tiled
+        tile_x = h.tile_x; tile_y = h.tile_y; tile_mode = h.tile_mode
         # ONE_LEVEL (0) and MIPMAP_LEVELS (1): the offset table is level-0-first,
         # so reading the level-0 tile count decodes the full-resolution image.
         # RIPMAP_LEVELS (2) has a different table order and is rejected.
@@ -3196,18 +3882,27 @@ function _decode_exr(bytes::Vector{UInt8})
             raw = _exr_decode_block(@view(bytes[bp:(bp + dsize - 1)]), lines, cols,
                                     compression, channels, plinear, piz_workspace,
                                     inflate_tables)
-            _exr_place_block!(img, raw, startX, startY, cols, lines, channels, is_y)
+            _exr_place_block!(img, raw, startX, startY, cols, lines, channels, mode)
         end
         all(seen_tiles) || error("EXR level-0 tile coverage is incomplete")
     else
         nblocks = cld(height, lines_per_block)
-        pos + nblocks * 8 - 1 <= n || error("EXR scanline offset table is truncated")
+        multi && h.chunk_count != nblocks &&
+            error("EXR part $part chunkCount $(h.chunk_count) does not match its $nblocks scanline blocks")
+        # A multi-part chunk starts with its part number.
+        prefix = multi ? 4 : 0
+        table_pos + nblocks * 8 - 1 <= n || error("EXR scanline offset table is truncated")
         seen_blocks = falses(nblocks)
         for i in 1:nblocks
-            off = Int(_rd_le64(bytes, pos + 8 * (i - 1)))
-            (0 <= off && off <= n - 8) ||    # 8-byte scanline header; overflow-safe
+            off = Int(_rd_le64(bytes, table_pos + 8 * (i - 1)))
+            (0 <= off && off <= n - 8 - prefix) ||    # scanline header; overflow-safe
                 error("EXR scanline block offset is out of range")
             bp = off + 1
+            if multi
+                _rd_i32(bytes, bp) == part ||
+                    error("EXR chunk belongs to part $(_rd_i32(bytes, bp)), not part $part")
+                bp += 4
+            end
             y0 = _rd_i32(bytes, bp); bp += 4
             dsize = _rd_i32(bytes, bp); bp += 4
             (dsize >= 0 && bp + dsize - 1 <= n) || error("EXR scanline block data is truncated")
@@ -3222,31 +3917,542 @@ function _decode_exr(bytes::Vector{UInt8})
             nlines = min(lines_per_block, height - row_offset)
             raw = _exr_decode_block(@view(bytes[bp:(bp + dsize - 1)]), nlines, width,
                                     compression, channels, plinear, piz_workspace,
-                                    inflate_tables)
-            _exr_place_block!(img, raw, 0, y0 - ymin, width, nlines, channels, is_y)
+                                    inflate_tables; sampling)
+            _exr_place_block!(img, raw, 0, y0 - ymin, width, nlines, channels, mode)
         end
         all(seen_blocks) || error("EXR scanline block coverage is incomplete")
     end
+    mode === :yc && _exr_yc_to_rgb!(img)
     return img
 end
 
 """
-    load_exr(path) -> Array{Float64,3}
+    load_exr(path; part=0) -> Array{Float64,3}
 
-Decode an OpenEXR scanline or tiled image into a linear, unclamped `H×W×3` RGB
-array. Tiled images may be `ONE_LEVEL` or `MIPMAP_LEVELS` (the full-resolution
-level 0 is returned). A single `Y` luminance channel is replicated across RGB
-(matching three.js). Supports `NONE`, `RLE`, `ZIP`, `ZIPS`, `PIZ`, `PXR24`, and
-`B44`/`B44A` compression and `HALF`/`FLOAT`/`UINT` channels (`PXR24`/`B44` cover
-HALF/FLOAT, matching three.js). Deep, multi-part, `RIPMAP` tiles, subsampled,
-`pLinear`-B44, and `DWA` payloads raise a clear error rather than being
+Decode an OpenEXR image into a linear, unclamped `H×W×3` RGB array, reading
+what three.js `EXRLoader` reads:
+
+- scanline and tiled images (tiled: `ONE_LEVEL` or `MIPMAP_LEVELS`, whose
+  full-resolution level 0 is returned) with `NONE`, `RLE`, `ZIP`, `ZIPS`,
+  `PIZ`, `PXR24`, `B44`/`B44A` and `DWAA`/`DWAB` compression and
+  `HALF`/`FLOAT`/`UINT` channels (`PXR24`/`B44` cover HALF/FLOAT and lossy
+  `DWA` channels HALF/FLOAT, matching three.js);
+- `R`/`G`/`B` channels; a `Y` luminance channel alone, replicated across RGB;
+  and luminance-chroma `Y`/`RY`/`BY` images, converted to RGB with the Rec.709
+  weights and clamped at 0 as three.js does (their 2×2-subsampled chroma is
+  read from `B44`/`B44A` files, the only compression whose subsampled channels
+  three.js decodes);
+- `pLinear` `B44` channels, mapped back through three.js's `8 log(x)` table;
+- multi-part files: `part` selects the scanline part to decode (three.js
+  `EXRLoader.setPart`); a part number outside the file is an `ArgumentError`
+  rather than three.js's clamp to the nearest part;
+- deep scanline images (`NONE`, `RLE` or `ZIPS`), flattened front to back with
+  premultiplied alpha as three.js does; pixels without samples are 0, or 1
+  when the image has no alpha channel (three.js's alpha fill).
+
+`DWA` blocks are decoded as three.js `uncompressDWA` does (inverse DCT,
+Rec.709 colour conversion and its `toLinear` curve, whatever the `pLinear`
+flag); where three.js misreads valid files (lossy channels outside the R/G/B
+set, several RLE channels, `DEFLATE` AC data, FLOAT lossy channels) the
+OpenEXR layout is read instead, and channels without a `DWA` rule are
+rejected, as in three.js. A `B44`/`B44A` block of subsampled channels whose
+size equals its stored samples is read raw, as OpenEXR writes it (three.js
+B44-decodes it and returns NaNs). Multi-part tiled parts, deep tiled images,
+`RIPMAP` tiles and subsampled channels outside `B44`/`B44A` (three.js returns
+an all-zero image for subsampled `PIZ`) raise a clear error rather than being
 approximated.
 """
-load_exr(path::String) = _decode_exr(read(path))
+load_exr(path::String; part::Integer=0) = _decode_exr(read(path); part)
 
-"""Load an OpenEXR scanline image into a linear [`Texture`]."""
-EXRLoader(path::String; colorspace::Symbol=:linear, kwargs...) =
-    Texture(load_exr(path); colorspace=colorspace, kwargs...)
+"""
+    EXRLoader(path; part=0, colorspace=:linear, kwargs...) -> Texture
+
+Load an OpenEXR image with [`load_exr`](@ref) (`part` selects the part of a
+multi-part file) into a linear [`Texture`]; other keywords go to `Texture`.
+"""
+EXRLoader(path::String; part::Integer=0, colorspace::Symbol=:linear, kwargs...) =
+    Texture(load_exr(path; part); colorspace=colorspace, kwargs...)
+
+# ========================== DEFLATE / zlib encoder ==========================
+# RFC 1951 encoder: greedy LZ77 over a 32 KiB window (hash chains), then per
+# block of at most 16384 tokens the cheapest of a stored, fixed-Huffman or
+# dynamic-Huffman block (code lengths from length-limited package-merge).
+
+mutable struct _DeflateWriter
+    out::Vector{UInt8}
+    acc::UInt64
+    n::Int
+end
+
+@inline function _dw_bits!(w::_DeflateWriter, v::Integer, nbits::Int)   # LSB first
+    w.acc |= UInt64(v) << w.n
+    w.n += nbits
+    while w.n >= 8
+        push!(w.out, UInt8(w.acc & 0xff))
+        w.acc >>= 8
+        w.n -= 8
+    end
+end
+
+function _dw_align!(w::_DeflateWriter)
+    if w.n > 0
+        push!(w.out, UInt8(w.acc & 0xff))
+        w.acc = 0
+        w.n = 0
+    end
+end
+
+const _DEFLATE_LEN_SYM = let                        # length 3..258 -> code index 1..29
+    t = zeros(Int, 258)
+    for len in 3:258
+        t[len] = findlast(<=(len), _LEN_BASE)
+    end
+    t
+end
+const _DEFLATE_DIST_SYM = let                       # distance 1..32768 -> code index 1..30
+    t = zeros(UInt8, 32768)
+    for d in 1:32768
+        t[d] = findlast(<=(d), _DIST_BASE)
+    end
+    t
+end
+@inline _deflate_dist_index(d::Int) = Int(@inbounds _DEFLATE_DIST_SYM[d])
+const _DEFLATE_CL_ORDER = (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
+const _DEFLATE_FIXED_LIT = [i <= 143 ? 8 : i <= 255 ? 9 : i <= 279 ? 7 : 8 for i in 0:287]
+const _DEFLATE_FIXED_DIST = fill(5, 30)
+
+# Scratch memory of the encoder, reused across the blocks of a stream and
+# across the streams of one save_exr call. `head` and `prev` hold match
+# positions offset by `base`; a slot at or below `base` belongs to an earlier
+# stream and reads as empty, so the 32768-entry tables never need clearing.
+mutable struct _DeflateWorkspace
+    head::Vector{Int}
+    prev::Vector{Int}
+    base::Int
+    tokens::Vector{UInt32}
+    leaves::Vector{Int}                               # package-merge items and levels
+    weight::Vector{Int}
+    child1::Vector{Int}
+    child2::Vector{Int}
+    cur::Vector{Int}
+    merged::Vector{Int}
+    stack::Vector{Int}
+end
+_DeflateWorkspace() = _DeflateWorkspace(zeros(Int, 1 << 15), zeros(Int, 1 << 15), 0, UInt32[],
+                                        Int[], Int[], Int[], Int[], Int[], Int[], Int[])
+
+# Huffman code lengths of at most `limit` bits by package-merge; a tree with
+# fewer than two used symbols gets two codes of length 1 so every code is
+# complete (zlib's inflate accepts no other incomplete codes).
+function _deflate_lengths(freq::Vector{Int}, limit::Int, ws::_DeflateWorkspace=_DeflateWorkspace())
+    n = length(freq)
+    lens = zeros(Int, n)
+    leaves = empty!(ws.leaves)
+    for i in 1:n
+        freq[i] > 0 && push!(leaves, i)
+    end
+    nsyms = length(leaves)
+    if nsyms <= 1
+        a = nsyms == 0 ? 1 : leaves[1]
+        lens[a] = 1
+        lens[a == 1 ? 2 : 1] = 1
+        return lens
+    end
+    # Items are leaves (child1 = -symbol) or packages of two earlier items;
+    # each level merges the sorted leaves with the packaged previous level,
+    # a leaf first on equal weight.
+    sort!(leaves; by=s -> (freq[s], s))
+    weight = empty!(ws.weight); child1 = empty!(ws.child1); child2 = empty!(ws.child2)
+    for s in leaves
+        push!(weight, freq[s]); push!(child1, -s); push!(child2, 0)
+    end
+    cur = empty!(ws.cur)
+    append!(cur, 1:nsyms)
+    merged = ws.merged
+    for _ in 2:limit
+        empty!(merged)
+        i = 1; j = 1; npk = length(cur) ÷ 2
+        while i <= nsyms || j <= npk
+            if j > npk || (i <= nsyms && weight[i] <= weight[cur[2j - 1]] + weight[cur[2j]])
+                push!(merged, i); i += 1
+            else
+                push!(weight, weight[cur[2j - 1]] + weight[cur[2j]])
+                push!(child1, cur[2j - 1]); push!(child2, cur[2j])
+                push!(merged, length(weight)); j += 1
+            end
+        end
+        cur, merged = merged, cur
+    end
+    ws.cur = cur; ws.merged = merged
+    # A symbol's code length is how often its leaf occurs under the first
+    # 2n - 2 items of the last level.
+    stack = empty!(ws.stack)
+    for k in 1:(2 * nsyms - 2)
+        push!(stack, cur[k])
+        while !isempty(stack)
+            it = pop!(stack)
+            if child1[it] < 0
+                lens[-child1[it]] += 1
+            else
+                push!(stack, child1[it], child2[it])
+            end
+        end
+    end
+    return lens
+end
+
+# Canonical codes (RFC 1951 §3.2.2), bit-reversed for LSB-first output.
+function _deflate_codes(lens::Vector{Int})
+    maxl = maximum(lens)
+    count = zeros(Int, maxl + 1)
+    for l in lens
+        l > 0 && (count[l + 1] += 1)
+    end
+    next = zeros(Int, maxl + 1)
+    code = 0
+    for bits in 1:maxl
+        code = (code + count[bits]) << 1
+        next[bits + 1] = code
+    end
+    codes = zeros(Int, length(lens))
+    for (i, l) in enumerate(lens)
+        l == 0 && continue
+        c = next[l + 1]; next[l + 1] += 1
+        r = 0
+        for _ in 1:l
+            r = (r << 1) | (c & 1); c >>= 1
+        end
+        codes[i] = r
+    end
+    return codes
+end
+
+# Greedy LZ77: tokens are literals (< 256) or (length << 16) | distance.
+# The tokens live in `ws.tokens` until the next call.
+function _deflate_lz77(data::Vector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
+    n = length(data)
+    tokens = empty!(ws.tokens)
+    # A reused workspace keeps its capacity (sizehint! may shrink it on 1.11+).
+    ws.base == 0 && sizehint!(tokens, n ÷ 2)
+    head = ws.head
+    prev = ws.prev
+    base = ws.base
+    # Slots store base + i; reading subtracts base, so a slot from an earlier
+    # stream gives a position <= 0, the same "empty" a zeroed table gives.
+    hash(i) = ((Int(data[i]) << 10) ⊻ (Int(data[i + 1]) << 5) ⊻ Int(data[i + 2])) & 0x7fff
+    link!(i) = (h = hash(i); prev[(i & 0x7fff) + 1] = head[h + 1]; head[h + 1] = base + i)
+    i = 1
+    @inbounds while i <= n
+        best_len = 0; best_dist = 0
+        if i + 2 <= n
+            cand = head[hash(i) + 1] - base
+            chain = 0
+            maxlen = min(258, n - i + 1)
+            while cand > 0 && i - cand <= 32768 && chain < 128
+                if data[cand + best_len] == data[i + best_len]
+                    len = 0
+                    while len < maxlen && data[cand + len] == data[i + len]
+                        len += 1
+                    end
+                    if len > best_len
+                        best_len = len; best_dist = i - cand
+                        # zlib's nice_length at level 6: a 128-byte match ends the search.
+                        len >= min(maxlen, 128) && break
+                    end
+                end
+                next = prev[(cand & 0x7fff) + 1] - base
+                next < cand || break                  # stale slot from an older window
+                cand = next
+                chain += 1
+            end
+            link!(i)
+        end
+        if best_len >= 3
+            push!(tokens, (UInt32(best_len) << 16) | UInt32(best_dist))
+            for k in (i + 1):min(i + best_len - 1, n - 2)
+                link!(k)
+            end
+            i += best_len
+        else
+            push!(tokens, UInt32(data[i]))
+            i += 1
+        end
+    end
+    ws.base = base + n                                # every slot now reads as empty
+    return tokens
+end
+
+function _deflate_block_cost(lit_freq, dist_freq, llens, dlens)
+    bits = 0
+    for s in eachindex(lit_freq)
+        # array index s is symbol s - 1; length symbols 257..285 use _LEN_EXTRA[s - 257]
+        bits += lit_freq[s] * (llens[s] + (s >= 258 ? _LEN_EXTRA[s - 257] : 0))
+    end
+    for s in eachindex(dist_freq)
+        bits += dist_freq[s] * (dlens[s] + _DIST_EXTRA[s])
+    end
+    return bits
+end
+
+# Run-length coded code-length sequence: (symbol, extra value) pairs.
+function _deflate_cl_runs(seq::Vector{Int})
+    runs = Tuple{Int,Int}[]
+    i = 1
+    while i <= length(seq)
+        l = seq[i]
+        run = 1
+        while i + run <= length(seq) && seq[i + run] == l
+            run += 1
+        end
+        i += run
+        if l == 0
+            while run >= 11
+                r = min(run, 138); push!(runs, (18, r - 11)); run -= r
+            end
+            if run >= 3
+                push!(runs, (17, run - 3)); run = 0
+            end
+        else
+            push!(runs, (l, 0)); run -= 1
+            while run >= 3
+                r = min(run, 6); push!(runs, (16, r - 3)); run -= r
+            end
+        end
+        for _ in 1:run
+            push!(runs, (l, 0))
+        end
+    end
+    return runs
+end
+
+function _deflate_emit_tokens!(w::_DeflateWriter, tokens, range, lcodes, llens, dcodes, dlens)
+    @inbounds for t in range
+        tok = tokens[t]
+        if tok < 256
+            _dw_bits!(w, lcodes[tok + 1], llens[tok + 1])
+        else
+            len = Int(tok >> 16); dist = Int(tok & 0xffff)
+            j = _DEFLATE_LEN_SYM[len]
+            _dw_bits!(w, lcodes[257 + j], llens[257 + j])
+            _LEN_EXTRA[j] > 0 && _dw_bits!(w, len - _LEN_BASE[j], _LEN_EXTRA[j])
+            k = _deflate_dist_index(dist)
+            _dw_bits!(w, dcodes[k], dlens[k])
+            _DIST_EXTRA[k] > 0 && _dw_bits!(w, dist - _DIST_BASE[k], _DIST_EXTRA[k])
+        end
+    end
+    _dw_bits!(w, lcodes[257], llens[257])             # end of block
+end
+
+# Raw DEFLATE stream of `data`.
+_deflate(data::AbstractVector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace()) =
+    _deflate(Vector{UInt8}(data), ws)
+function _deflate(data::Vector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
+    tokens = _deflate_lz77(data, ws)
+    w = _DeflateWriter(UInt8[], UInt64(0), 0)
+    sizehint!(w.out, length(data) ÷ 2 + 64)
+    fixed_lcodes = _deflate_codes(_DEFLATE_FIXED_LIT)
+    fixed_dcodes = _deflate_codes(_DEFLATE_FIXED_DIST)
+    nt = length(tokens)
+    pos = 1                                           # data index of the block start
+    t0 = 1
+    while true
+        t1 = min(nt, t0 + 16383)
+        last = t1 == nt
+        lit_freq = zeros(Int, 286); dist_freq = zeros(Int, 30)
+        nbytes = 0
+        for t in t0:t1
+            tok = tokens[t]
+            if tok < 256
+                lit_freq[tok + 1] += 1; nbytes += 1
+            else
+                len = Int(tok >> 16)
+                lit_freq[257 + _DEFLATE_LEN_SYM[len]] += 1
+                dist_freq[_deflate_dist_index(Int(tok & 0xffff))] += 1
+                nbytes += len
+            end
+        end
+        lit_freq[257] += 1
+        llens = _deflate_lengths(lit_freq, 15, ws)
+        dlens = _deflate_lengths(dist_freq, 15, ws)
+        hlit = max(257, findlast(>(0), llens))
+        hdist = max(1, findlast(>(0), dlens))
+        runs = _deflate_cl_runs(vcat(llens[1:hlit], dlens[1:hdist]))
+        cl_freq = zeros(Int, 19)
+        for (s, _) in runs
+            cl_freq[s + 1] += 1
+        end
+        cl_lens = _deflate_lengths(cl_freq, 7, ws)
+        hclen = max(4, findlast(k -> cl_lens[_DEFLATE_CL_ORDER[k] + 1] > 0, 1:19))
+        dyn_bits = 3 + 14 + 3 * hclen +
+                   sum(cl_lens[s + 1] + (s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0) for (s, _) in runs) +
+                   _deflate_block_cost(lit_freq, dist_freq, llens, dlens)
+        fixed_bits = 3 + _deflate_block_cost(lit_freq, dist_freq, _DEFLATE_FIXED_LIT[1:286], _DEFLATE_FIXED_DIST)
+        stored_bits = 8 * (nbytes + 5 * max(1, cld(nbytes, 65535))) + 7
+        if stored_bits < min(dyn_bits, fixed_bits)
+            k = 0
+            while true
+                chunk = min(65535, nbytes - k)
+                final = last && k + chunk == nbytes
+                _dw_bits!(w, final ? 1 : 0, 1); _dw_bits!(w, 0, 2)
+                _dw_align!(w)
+                append!(w.out, (UInt8(chunk & 0xff), UInt8(chunk >> 8),
+                                UInt8(~chunk & 0xff), UInt8((~chunk >> 8) & 0xff)))
+                append!(w.out, @view(data[(pos + k):(pos + k + chunk - 1)]))
+                k += chunk
+                k == nbytes && break
+            end
+        elseif fixed_bits <= dyn_bits
+            _dw_bits!(w, last ? 1 : 0, 1); _dw_bits!(w, 1, 2)
+            _deflate_emit_tokens!(w, tokens, t0:t1, fixed_lcodes, _DEFLATE_FIXED_LIT, fixed_dcodes,
+                                  _DEFLATE_FIXED_DIST)
+        else
+            _dw_bits!(w, last ? 1 : 0, 1); _dw_bits!(w, 2, 2)
+            _dw_bits!(w, hlit - 257, 5); _dw_bits!(w, hdist - 1, 5); _dw_bits!(w, hclen - 4, 4)
+            for k in 1:hclen
+                _dw_bits!(w, cl_lens[_DEFLATE_CL_ORDER[k] + 1], 3)
+            end
+            cl_codes = _deflate_codes(cl_lens)
+            for (s, extra) in runs
+                _dw_bits!(w, cl_codes[s + 1], cl_lens[s + 1])
+                s == 16 && _dw_bits!(w, extra, 2)
+                s == 17 && _dw_bits!(w, extra, 3)
+                s == 18 && _dw_bits!(w, extra, 7)
+            end
+            _deflate_emit_tokens!(w, tokens, t0:t1, _deflate_codes(llens), llens,
+                                  _deflate_codes(dlens), dlens)
+        end
+        pos += nbytes
+        t0 = t1 + 1
+        last && break
+    end
+    _dw_align!(w)
+    return w.out
+end
+
+# zlib stream (RFC 1950): CMF 0x78 (deflate, 32 KiB window), FLG 0x9c
+# (default level, check bits), DEFLATE data, Adler-32 big-endian.
+function _zlib_deflate(data::AbstractVector{UInt8}, ws::_DeflateWorkspace=_DeflateWorkspace())
+    out = UInt8[0x78, 0x9c]
+    append!(out, _deflate(data, ws))
+    a = _zlib_adler32(data)
+    append!(out, (UInt8(a >> 24), UInt8((a >> 16) & 0xff), UInt8((a >> 8) & 0xff), UInt8(a & 0xff)))
+    return out
+end
+
+# ========================== OpenEXR writer ==========================
+
+"""
+    save_exr(path, image; compression=:zip, type=:half) -> path
+
+Write an `H×W×3` (RGB) or `H×W×4` (RGBA) real array as a single-part
+scanline OpenEXR file, as three.js `EXRExporter` writes a `DataTexture`:
+channels `A`, `B`, `G`, `R` (alpha 1 for RGB input), all `HALF`
+(`type=:half`) or `FLOAT` (`type=:float`); `compression` `:none`
+(`NO_COMPRESSION`), `:zips` (`ZIPS`, one line per block) or `:zip` (`ZIP`,
+16 lines per block); `INCREASING_Y` line order with row 1 of `image` as the
+top line, and the exporter's header attributes in its order.
+
+Half values are converted with three.js `DataUtils.toHalfFloat`: clamped to
+±65504 and truncated, not rounded, so infinities become ±65504. Float values
+are rounded to `Float32`. [`load_exr`](@ref) of the file returns exactly
+these quantised values.
+
+ZIP data is compressed with Diff3D's own DEFLATE encoder (greedy LZ77 with
+fixed or dynamic Huffman blocks). Unlike `EXRExporter`, a block that
+compression would not shrink is stored raw, as OpenEXR does (readers,
+three.js `EXRLoader` included, treat such blocks as raw), and the last
+partial `ZIP` block holds only its own lines (EXRExporter compresses a full
+16-line buffer there, which no reader decodes correctly).
+"""
+function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
+                  compression::Symbol=:zip, type::Symbol=:half)
+    H, W, C = size(image)
+    C in (3, 4) || throw(ArgumentError("save_exr needs an H×W×3 or H×W×4 array, got $C channels"))
+    (H >= 1 && W >= 1) || throw(ArgumentError("save_exr needs a non-empty image, got $(H)×$(W)"))
+    (H <= typemax(Int32) && W <= typemax(Int32)) ||
+        throw(ArgumentError("save_exr image dimensions exceed the OpenEXR int32 data window"))
+    comp = compression === :none ? 0 : compression === :zips ? 2 : compression === :zip ? 3 :
+        throw(ArgumentError("save_exr compression must be :none, :zips or :zip, got :$compression"))
+    dtype = type === :half ? 1 : type === :float ? 2 :
+        throw(ArgumentError("save_exr type must be :half or :float, got :$type"))
+    u32!(b, v) = append!(b, reinterpret(UInt8, [htol(UInt32(v))]))
+    str!(b, s) = (append!(b, codeunits(s)); push!(b, 0x00))
+    hdr = UInt8[]
+    u32!(hdr, _EXR_MAGIC); u32!(hdr, 2)
+    str!(hdr, "compression"); str!(hdr, "compression"); u32!(hdr, 1); push!(hdr, UInt8(comp))
+    str!(hdr, "screenWindowCenter"); str!(hdr, "v2f"); u32!(hdr, 8); u32!(hdr, 0); u32!(hdr, 0)
+    for name in ("screenWindowWidth", "pixelAspectRatio")
+        str!(hdr, name); str!(hdr, "float"); u32!(hdr, 4); u32!(hdr, reinterpret(UInt32, 1.0f0))
+    end
+    str!(hdr, "lineOrder"); str!(hdr, "lineOrder"); u32!(hdr, 1); push!(hdr, 0x00)
+    for name in ("dataWindow", "displayWindow")
+        str!(hdr, name); str!(hdr, "box2i"); u32!(hdr, 16)
+        u32!(hdr, 0); u32!(hdr, 0); u32!(hdr, W - 1); u32!(hdr, H - 1)
+    end
+    str!(hdr, "channels"); str!(hdr, "chlist"); u32!(hdr, 4 * 18 + 1)
+    for name in ("A", "B", "G", "R")
+        str!(hdr, name); u32!(hdr, dtype); u32!(hdr, 0); u32!(hdr, 1); u32!(hdr, 1)
+    end
+    push!(hdr, 0x00)                                  # end of chlist
+    push!(hdr, 0x00)                                  # end of header
+    lines = comp == 3 ? 16 : 1
+    nblocks = cld(H, lines)
+    ssize = 2 * dtype
+    chunks = Vector{Vector{UInt8}}(undef, nblocks)
+    ws = comp == 0 ? nothing : _DeflateWorkspace()
+    t = UInt8[]                                       # ZIP pre-pass buffer, reused
+    for b in 1:nblocks
+        y0 = (b - 1) * lines
+        nl = min(lines, H - y0)
+        raw = Vector{UInt8}(undef, nl * 4 * W * ssize)
+        o = 0
+        for y in (y0 + 1):(y0 + nl), c in (4, 3, 2, 1), x in 1:W
+            v = c == 4 ? (C == 4 ? Float64(image[y, x, 4]) : 1.0) : Float64(image[y, x, c])
+            if dtype == 1
+                h = _three_to_half(v)
+                raw[o + 1] = UInt8(h & 0xff); raw[o + 2] = UInt8(h >> 8)
+            else
+                bits = reinterpret(UInt32, Float32(v))
+                for k in 0:3
+                    raw[o + k + 1] = UInt8((bits >> (8k)) & 0xff)
+                end
+            end
+            o += ssize
+        end
+        chunks[b] = if comp == 0
+            raw
+        else
+            # OpenEXR ZIP pre-pass (EXRExporter compressZIP): even bytes, then
+            # odd bytes, then byte deltas offset by 128.
+            n = length(raw)
+            resize!(t, n)
+            half = cld(n, 2)
+            @inbounds for i in 1:half
+                t[i] = raw[2i - 1]
+            end
+            @inbounds for i in 1:(n - half)
+                t[half + i] = raw[2i]
+            end
+            for i in n:-1:2
+                t[i] = UInt8((Int(t[i]) - Int(t[i - 1]) + 384) & 0xff)
+            end
+            z = _zlib_deflate(t, ws)
+            length(z) < n ? z : raw
+        end
+    end
+    out = copy(hdr)
+    pos = length(hdr) + 8 * nblocks
+    for b in 1:nblocks
+        append!(out, reinterpret(UInt8, [htol(UInt64(pos))]))
+        pos += 8 + length(chunks[b])
+    end
+    for b in 1:nblocks
+        u32!(out, (b - 1) * lines); u32!(out, length(chunks[b]))
+        append!(out, chunks[b])
+    end
+    write(path, out)
+    return path
+end
 
 # ========================== OBJ .mtl materials ==========================
 
@@ -5382,44 +6588,52 @@ function _ttf_build_glyph!(font::_TTFFont, index::Int, depth::Int=0)
     p += 10
     g.has_points = true
     if contours > 0
-        end_points = [_ttf_u16(data, t, p + 2k, "glyf end points") for k in 0:(contours - 1)]
+        ends_at = p
+        for k in 0:(contours - 1)                 # bounds of every end point
+            _ttf_u16(data, t, ends_at + 2k, "glyf end points")
+        end
+        ncoords = _ttf_u16(data, t, ends_at + 2 * (contours - 1), "glyf end points") + 1
         p += 2contours
         instruction_length = _ttf_u16(data, t, p, "glyf instructions")
         p += 2 + instruction_length
-        ncoords = end_points[end] + 1
-        flags = Int[]
-        sizehint!(flags, ncoords)
+        flags = Vector{UInt8}(undef, ncoords)
         i = 0
         while i < ncoords
             flag = _ttf_u8(data, t, p, "glyf flags")
             p += 1
-            push!(flags, flag)
+            flags[i + 1] = flag
             if flag & 8 != 0
                 repeat = _ttf_u8(data, t, p, "glyf flags")
                 p += 1
+                i + 1 + repeat <= ncoords || _ttf_error("bad glyf flags in glyph $index")
                 for _ in 1:repeat
-                    push!(flags, flag)
                     i += 1
+                    flags[i + 1] = flag
                 end
             end
             i += 1
         end
-        length(flags) == ncoords || _ttf_error("bad glyf flags in glyph $index")
-        ends = Set(end_points)
-        xs = Vector{Int}(undef, ncoords)
-        ys = Vector{Int}(undef, ncoords)
+        # The x pass stores x, the y pass completes each point; a point ends
+        # a contour when its index is one of the end points.
+        points = Vector{_TTFPoint}(undef, ncoords)
         px = 0
         for k in 1:ncoords
-            px, p = _ttf_coordinate(data, t, p, flags[k], px, 2, 16)
-            xs[k] = px
+            px, p = _ttf_coordinate(data, t, p, Int(flags[k]), px, 2, 16)
+            points[k] = _TTFPoint(px, 0.0, flags[k] & 1 != 0, false)
         end
         py = 0
         for k in 1:ncoords
-            py, p = _ttf_coordinate(data, t, p, flags[k], py, 4, 32)
-            ys[k] = py
+            py, p = _ttf_coordinate(data, t, p, Int(flags[k]), py, 4, 32)
+            points[k] = _TTFPoint(points[k].x, py, points[k].on_curve, false)
         end
-        g.simple_points = [_TTFPoint(xs[k], ys[k], flags[k] & 1 != 0, (k - 1) in ends)
-                           for k in 1:ncoords]
+        for k in 0:(contours - 1)
+            e = _ttf_u16(data, t, ends_at + 2k, "glyf end points")
+            if e < ncoords
+                q = points[e + 1]
+                points[e + 1] = _TTFPoint(q.x, q.y, q.on_curve, true)
+            end
+        end
+        g.simple_points = points
     elseif contours < 0
         more = true
         while more
@@ -5483,9 +6697,82 @@ function _ttf_build_glyph!(font::_TTFFont, index::Int, depth::Int=0)
     return g
 end
 
+# Outline pre-count (TrueType). Before any outline is built, the points and
+# contours of every glyph the build will reach are read from the glyf data
+# alone (end points and component records), so a font past
+# _TTF_MAX_FONT_ELEMENTS is rejected before allocating its outlines. A glyph
+# adds its points and its path commands (a move, one segment per point and a
+# close per contour): 2 points + 2 contours, what _ttf_charge! adds when the
+# glyph is built. Glyphs are visited in the build's order with its range,
+# cycle, depth and per-glyph point checks, so the same fonts are accepted.
+function _ttf_precount_outlines!(font::_TTFFont, gids)
+    counts = Dict{Int,NTuple{3,Int}}()           # gid => (points, contours, has_points)
+    active = Set{Int}()
+    total = Ref(0)
+    for gid in gids
+        _ttf_precount_glyph!(font, gid, 0, counts, active, total)
+    end
+    return total[]
+end
+
+function _ttf_precount_glyph!(font::_TTFFont, index::Int, depth::Int,
+                              counts::Dict{Int,NTuple{3,Int}}, active::Set{Int},
+                              total::Base.RefValue{Int})
+    0 <= index < font.num_glyphs || _ttf_error("glyph index $index is beyond numGlyphs")
+    haskey(counts, index) && return counts[index]
+    index in active && _ttf_error("composite glyph $index is part of a component cycle")
+    depth <= _TTF_MAX_COMPONENT_DEPTH || _ttf_error("composite glyphs are nested too deeply")
+    offset = font.loca[index + 1]
+    offset == font.loca[index + 2] && return (counts[index] = (0, 0, 0))
+    data = font.data
+    t = font.glyf
+    p = t.lo + offset
+    ncontours = _ttf_i16(data, t, p, "glyf header")
+    p += 10
+    points = 0
+    contours = 0
+    if ncontours > 0
+        e_last = -1
+        increasing = true
+        for k in 0:(ncontours - 1)
+            e = _ttf_u16(data, t, p + 2k, "glyf end points")
+            increasing &= e > e_last
+            e_last = e
+        end
+        points = e_last + 1
+        # A contour ends at each distinct end point inside the glyph.
+        contours = increasing ? ncontours :
+            length(unique(e for e in (_ttf_u16(data, t, p + 2k, "glyf end points")
+                                      for k in 0:(ncontours - 1)) if e < points))
+    elseif ncontours < 0
+        push!(active, index)
+        more = true
+        while more
+            flags = _ttf_u16(data, t, p, "glyf component")
+            component = _ttf_u16(data, t, p + 2, "glyf component")
+            p += 4 + (flags & 1 != 0 ? 4 : 2) +
+                 (flags & 8 != 0 ? 2 : flags & 64 != 0 ? 4 : flags & 128 != 0 ? 8 : 0)
+            more = flags & 32 != 0
+            cp, cc, has = _ttf_precount_glyph!(font, component, depth + 1, counts, active, total)
+            has == 1 || continue
+            points + cp <= _TTF_MAX_GLYPH_POINTS ||
+                _ttf_error("composite glyph $index has too many points")
+            points += cp
+            contours += cc
+        end
+        delete!(active, index)
+    end
+    total[] += 2 * points + 2 * contours
+    total[] <= _TTF_MAX_FONT_ELEMENTS ||
+        _ttf_error("font outlines exceed $(_TTF_MAX_FONT_ELEMENTS) points and commands")
+    return (counts[index] = (points, contours, 1))
+end
+
 # glyf getPath: quadratic contours with implied on-curve midpoints.
 function _ttf_contour_path(points::Vector{_TTFPoint}, index::Int)
     commands = _TTFCommand[]
+    # Each contour of n points gives a move, n segments and a close.
+    sizehint!(commands, length(points) + 2 * count(pt -> pt.last_of_contour, points))
     contour_start = 1
     for k in eachindex(points)
         points[k].last_of_contour || continue
@@ -5520,29 +6807,38 @@ function _ttf_contour_path(points::Vector{_TTFPoint}, index::Int)
 end
 
 # TTFLoader.js reverseCommands
+# A path is a move and the commands after it up to the next move, `z`
+# dropped; it is held as indices into `commands`.
 function _ttf_reverse_commands(commands::Vector{_TTFCommand})
-    paths = Vector{Vector{_TTFCommand}}()
-    for c in commands
-        if c.kind == 'm'
-            push!(paths, [c])
-        elseif c.kind != 'z'
-            isempty(paths) && _ttf_error("glyph outline does not start with a move")
-            push!(paths[end], c)
-        end
-    end
     reversed = _TTFCommand[]
-    for p in paths
-        push!(reversed, _ttf_cmd('m', p[end].x, p[end].y))
-        for i in length(p):-1:2
-            c = p[i]
-            x1, y1, x2, y2 = if !isnan(c.x2)
-                c.x2, c.y2, c.x1, c.y1
-            elseif !isnan(c.x1)
-                c.x1, c.y1, NaN, NaN
-            else
-                NaN, NaN, NaN, NaN
+    sizehint!(reversed, length(commands))
+    path = Int[]
+    started = false
+    for k in 1:(length(commands) + 1)
+        c = k <= length(commands) ? commands[k] : _ttf_cmd('m')     # sentinel ends the last path
+        if c.kind == 'm'
+            if !isempty(path)
+                last = commands[path[end]]
+                push!(reversed, _ttf_cmd('m', last.x, last.y))
+                for i in length(path):-1:2
+                    cc = commands[path[i]]
+                    before = commands[path[i - 1]]
+                    x1, y1, x2, y2 = if !isnan(cc.x2)
+                        cc.x2, cc.y2, cc.x1, cc.y1
+                    elseif !isnan(cc.x1)
+                        cc.x1, cc.y1, NaN, NaN
+                    else
+                        NaN, NaN, NaN, NaN
+                    end
+                    push!(reversed, _TTFCommand(cc.kind, before.x, before.y, x1, y1, x2, y2))
+                end
+                empty!(path)
             end
-            push!(reversed, _TTFCommand(c.kind, p[i - 1].x, p[i - 1].y, x1, y1, x2, y2))
+            started = true
+            k <= length(commands) && push!(path, k)
+        elseif c.kind != 'z'
+            started || _ttf_error("glyph outline does not start with a move")
+            push!(path, k)
         end
     end
     return reversed
@@ -5550,32 +6846,52 @@ end
 
 # TTFLoader.js token.o, with the FontCommands that _font_parse_outline reads
 # back from it (built from the same rounded values instead of re-parsing).
-function _ttf_outline(commands::Vector{_TTFCommand}, scale::Float64)
-    io = IOBuffer()
-    parsed = FontCommand[]
-    function emit(x, y)
-        point = Vec2(_js_round(x * scale), _js_round(y * scale))
-        # Exact integers print as JavaScript prints them; larger values
-        # (possible only through nested scaled components) are rejected.
-        (abs(point.x) < 2.0^53 && abs(point.y) < 2.0^53) ||
-            _ttf_error("glyph coordinate ($x, $y) is out of range")
-        print(io, Int(point.x), ' ', Int(point.y), ' ')
-        return point
+# Append the decimal digits of `v`, as print(io, v) writes them.
+@inline function _ttf_put_int!(buf::Vector{UInt8}, v::Int)
+    v < 0 && push!(buf, UInt8('-'))
+    u = abs(v)
+    nd = ndigits(u)
+    n0 = length(buf)
+    resize!(buf, n0 + nd)
+    @inbounds for i in (n0 + nd):-1:(n0 + 1)
+        buf[i] = UInt8('0') + UInt8(u % 10)
+        u = u ÷ 10
     end
+    return buf
+end
+
+# One coordinate pair: rounded as Math.round, appended as "x y ".
+@inline function _ttf_emit!(buf::Vector{UInt8}, x::Float64, y::Float64, scale::Float64)
+    point = Vec2(_js_round(x * scale), _js_round(y * scale))
+    # Exact integers print as JavaScript prints them; larger values
+    # (possible only through nested scaled components) are rejected.
+    (abs(point.x) < 2.0^53 && abs(point.y) < 2.0^53) ||
+        _ttf_error("glyph coordinate ($x, $y) is out of range")
+    _ttf_put_int!(buf, Int(point.x)); push!(buf, UInt8(' '))
+    _ttf_put_int!(buf, Int(point.y)); push!(buf, UInt8(' '))
+    return point
+end
+
+function _ttf_outline(commands::Vector{_TTFCommand}, scale::Float64)
+    buf = UInt8[]
+    sizehint!(buf, 12 * length(commands))
+    parsed = FontCommand[]
+    sizehint!(parsed, length(commands))
     for c in commands
-        print(io, c.kind == 'c' ? 'b' : c.kind, ' ')
-        p = isnan(c.x) ? nothing : emit(c.x, c.y)
-        c1 = isnan(c.x1) ? nothing : emit(c.x1, c.y1)
-        c2 = isnan(c.x2) ? nothing : emit(c.x2, c.y2)
+        push!(buf, UInt8(c.kind == 'c' ? 'b' : c.kind), UInt8(' '))
+        # Coordinates print in x, x1, x2 order, each when defined.
+        p = isnan(c.x) ? nothing : _ttf_emit!(buf, c.x, c.y, scale)
+        c1 = isnan(c.x1) ? nothing : _ttf_emit!(buf, c.x1, c.y1, scale)
+        c2 = isnan(c.x2) ? nothing : _ttf_emit!(buf, c.x2, c.y2, scale)
         if c.kind == 'm' || c.kind == 'l'
-            push!(parsed, FontCommand(c.kind == 'm' ? :move : :line, [p]))
+            push!(parsed, FontCommand(c.kind == 'm' ? :move : :line, Vec2{Float64}[p]))
         elseif c.kind == 'q'
-            push!(parsed, FontCommand(:quadratic, [c1, p]))
+            push!(parsed, FontCommand(:quadratic, Vec2{Float64}[c1, p]))
         elseif c.kind == 'c'
-            push!(parsed, FontCommand(:bezier, [c1, c2, p]))
+            push!(parsed, FontCommand(:bezier, Vec2{Float64}[c1, c2, p]))
         end
     end
-    return String(take!(io)), parsed
+    return String(buf), parsed
 end
 
 function _ttf_font(data::Vector{UInt8})
@@ -5632,7 +6948,9 @@ without the `head`, `hhea`, `maxp`, `hmtx`, `cmap`, `name` and `post` tables
 three.js reads. Truncated or corrupt data raises an `ArgumentError`, and so do
 fonts past the work limits: composite glyphs nested over 64 levels or holding
 over 65536 points, over 2^23 outline points and commands in all, and
-charstrings running over 10^6 operations per glyph or 2^26 in all.
+charstrings running over 10^6 operations per glyph or 2^26 in all. For
+TrueType outlines the 2^23 total is counted from the `glyf` end points and
+component records before any outline is built, so such a font fails at once.
 """
 load_ttf(path::AbstractString; reversed::Bool=false) = load_ttf(read(path); reversed=reversed)
 
@@ -5666,6 +6984,8 @@ function load_ttf(bytes::AbstractVector{UInt8}; reversed::Bool=false)
         0 <= gid < font.num_glyphs || _ttf_error("cmap maps U+$(string(c; base=16)) to missing glyph $gid")
         push!(get!(Vector{Int}, unicodes, gid), c)
     end
+    # TrueType outlines past the element limit are rejected before building.
+    font.cff === nothing && _ttf_precount_outlines!(font, keys(unicodes))
     glyphs = Dict{String,FontGlyph}()
     for (gid, list) in unicodes
         g = _ttf_glyph!(font, gid)
@@ -12015,6 +13335,7 @@ function _gltf_external_resource_path(dir::String, uri::String)
 end
 
 function _gltf_read_buffer(buf::Dict, dir::String)
+    _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     uri === nothing && error("glTF buffer without uri; use load_glb for binary .glb containers")
     uri = String(uri)
@@ -12592,6 +13913,8 @@ const _GLTF_SUPPORTED_EXTENSIONS = Set([
     "KHR_materials_anisotropy",
     "EXT_mesh_gpu_instancing",
     "KHR_mesh_quantization",
+    "EXT_meshopt_compression",
+    "KHR_meshopt_compression",
 ])
 
 # Accessor component types (unnormalized, normalized) accepted for vertex and
@@ -14510,7 +15833,7 @@ function load_gltf(path::String; custom_attributes::Bool=false)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)]
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
     return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
 end
 
@@ -14528,7 +15851,7 @@ function load_gltf_asset(path::String; custom_attributes::Bool=false)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)]
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
     return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
 end
 
@@ -14537,6 +15860,7 @@ end
 # ordinary `.gltf` loading path.
 function _glb_read_buffer(buf::Dict, dir::String, bin::AbstractVector{UInt8},
                           buffer_index::Int, have_bin::Bool)
+    _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     if uri !== nothing
         return _gltf_read_buffer(buf, dir)
@@ -14602,7 +15926,7 @@ function _parse_glb(path::String)
     dir = dirname(path)
     buffers = [_glb_read_buffer(buffer, dir, bin_bytes, index - 1, have_bin)
                for (index, buffer) in enumerate(_gltf_document_buffers(gltf))]
-    return gltf, buffers, dir
+    return gltf, _gltf_meshopt_buffers(gltf, buffers), dir
 end
 
 """
@@ -14969,6 +16293,15 @@ end
 
 _gltfx_material_name(mat) = String(nameof(typeof(mat)))
 
+# glTF normalTexture.scale is one factor for both tangent axes, so a per-axis
+# normal scale with different components has no glTF form.
+function _gltfx_normal_scale(scale, what::AbstractString)
+    scale isa Vec2 || return Float64(scale)
+    scale.x == scale.y ||
+        _gltfx_error("$what has different x and y components; glTF stores a single normal scale")
+    return Float64(scale.x)
+end
+
 # KHR_materials_* extensions of a MeshPhysicalMaterial, written under the same
 # conditions as GLTFExporter.js:2986-3453.
 function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any},
@@ -14985,7 +16318,9 @@ function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any}
                                                       "clearcoat_roughness_map"))
         if mat.clearcoat_normal_map !== nothing
             info = tinfo(mat.clearcoat_normal_map, "clearcoat_normal_map")
-            mat.clearcoat_normal_scale != 1.0 && (info["scale"] = mat.clearcoat_normal_scale)
+            scale = _gltfx_normal_scale(mat.clearcoat_normal_scale,
+                                        "$what.clearcoat_normal_scale")
+            scale != 1.0 && (info["scale"] = scale)
             ext["clearcoatNormalTexture"] = info
         end
         _gltfx_ext!(w, def, "KHR_materials_clearcoat", ext)
@@ -15128,7 +16463,8 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         # Diff3D samples normal maps with glTF's convention (load_gltf keeps
         # the image and scale as stored), so both are written unchanged.
         info = _gltfx_texture_info!(w, mat.normal_map, "$what.normal_map")
-        mat.normal_scale != 1.0 && (info["scale"] = Float64(mat.normal_scale))
+        scale = _gltfx_normal_scale(mat.normal_scale, "$what.normal_scale")
+        scale != 1.0 && (info["scale"] = scale)
         def["normalTexture"] = info
     end
     if hasfield(T, :ao_map) && mat.ao_map !== nothing

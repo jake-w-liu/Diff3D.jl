@@ -249,7 +249,9 @@ end
         logarithmic_depth in (false, true)
         expected = RenderTarget(36, 30)
         render!(expected, scene, camera; logarithmic_depth=logarithmic_depth)
-        @test maximum(expected.color) > 0.05
+        # A perspective MeshDepthMaterial writes three.js `1 - gl_FragCoord.z`
+        # (depth.glsl.js), about 0.03 at 4 units with near 0.1 and far 40.
+        @test maximum(expected.color) > (name == "depth material" ? 0.01 : 0.05)
         pooled = RenderTarget(36, 30)
         render_pooled!(pooled, scene, camera, RenderCache();
                        logarithmic_depth=logarithmic_depth)
