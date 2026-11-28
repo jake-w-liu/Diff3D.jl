@@ -568,3 +568,153 @@ end
     dir = normalize(Vec3(0.3, 0.5, -0.8))
     @test sample_cube(cc, dir) == sample_cube(cube, dir)
 end
+
+# Oracle: test/fixtures/core_data_animation_r186.json, written by three.js
+# r186 under Node: `from_diff3d.json` is AnimationClip.toJSON(AnimationClip.parse(
+# clip_to_json(clip))) for the clip below (every track also bound with
+# PropertyBinding.bind without a warning), `native` a clip built in three.js;
+# `samples` are each track's createInterpolant().evaluate(t) at `sample_times`
+# (Float32 storage, hence rtol 1e-6) and `value_sizes` its getValueSize().
+const _CORE_ANIM_FIXTURE =
+    Diff3D._json_parse(read(joinpath(@__DIR__, "fixtures", "core_data_animation_r186.json"), String))
+
+function _core_anim_scene()
+    root = Group(); root.name = "rig"
+    cube = Mesh(BoxGeometry(), MeshStandardMaterial(map=Texture(rand(2, 2, 3))); name="cube",
+                morph_target_influences=[0.0, 0.0], morph_target_names=["smile", "frown"])
+    add!(root, cube)
+    arm = Group(); arm.name = "arm.L"
+    add!(root, arm)
+    return root, cube, arm
+end
+
+function _core_anim_clip(root, cube, arm)
+    times = [0.0, 0.5, 1.25, 2.0]
+    v3 = [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.5, -0.25), Vec3(2.0, 1.5, 0.75), Vec3(0.5, 3.0, 1.0)]
+    tracks = AbstractKeyframeTrack[
+        KeyframeTrack(cube, "position", times, v3; interpolation=:step),
+        KeyframeTrack(arm, "scale", times, v3; interpolation=:cubic),
+        QuaternionKeyframeTrack(arm, "quaternion", times[1:3],
+                                [Quaternion(0.0, 0.0, 0.0, 1.0), Quaternion(0.5, 0.5, 0.5, 0.5),
+                                 Quaternion(0.0, 0.0, 1.0, 0.0)]),
+        NumberKeyframeTrack(cube, "material.opacity", times, [1.0, 0.5, 0.25, 0.75];
+                            interpolation=:cubic),
+        NumberKeyframeTrack(cube, "morphTargetInfluences[frown]", times, [0.0, 1.0, 0.5, 0.0]),
+        MorphWeightsKeyframeTrack(cube, "morphTargetInfluences", times[1:2],
+                                  [[0.0, 1.0], [0.5, 0.25]]; interpolation=:step),
+        KeyframeTrack(cube, "material.color", times[1:2], [Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.5, 1.0)]),
+        NumberKeyframeTrack(cube, "position[y]", times, [0.0, 2.0, -1.0, 0.5]),
+        KeyframeTrack(cube, "map.offset", times[1:2], [Vec3(0.0, 0.0, 0.0), Vec3(0.25, 0.5, 0.0)]),
+        KeyframeTrack(root, "rotation", times[1:2], [Vec3(0.0, 0.0, 0.0), Vec3(0.5, 0.25, 1.0)]),
+    ]
+    return AnimationClip("walk", 2.5, tracks; blend_mode=:additive)
+end
+
+_core_flat(v::Real) = [Float64(v)]
+_core_flat(v::Vec3) = [v.x, v.y, v.z]
+_core_flat(q::Quaternion) = [q.x, q.y, q.z, q.w]
+_core_flat(v::AbstractVector) = collect(Float64, v)
+
+function _core_samples_match(track, expected, times)
+    ok = true
+    for (t, want) in zip(times, expected)
+        got = _core_flat(sample_track(track, t))
+        n = length(want)
+        ok &= isapprox(got[1:n], Float64.(want); rtol=1e-6, atol=1e-7)
+        ok &= all(iszero, got[n+1:end])
+    end
+    return ok
+end
+
+@testset "Clip and track JSON round trips through three.js (AnimationClip.js, KeyframeTrack.js)" begin
+    fx = _CORE_ANIM_FIXTURE
+    sample_times = Float64.(fx["sample_times"])
+    root, cube, arm = _core_anim_scene()
+    clip = _core_anim_clip(root, cube, arm)
+    oracle = fx["from_diff3d"]
+    json = Diff3D.clip_to_json(clip; uuid=oracle["json"]["uuid"],
+                               user_data=Dict{String,Any}("tag" => "loop"))
+    # three.js parsed every track and wrote the identical object back
+    # (blendMode 2501, interpolation 2300 / 2302 only where not linear).
+    @test json == oracle["json"]
+    @test Diff3D._json_parse(sprint(Diff3D._gltfx_json, json)) == json
+    @test [Diff3D.track_value_size(t) for t in clip.tracks] == [3, 3, 4, 1, 1, 2, 3, 1, 3, 3]
+    for (tr, expected) in zip(clip.tracks, oracle["samples"])
+        @test _core_samples_match(tr, expected, sample_times)
+    end
+    # Read back onto a fresh scene: same JSON, bound to the matching nodes.
+    root2, cube2, arm2 = _core_anim_scene()
+    back = Diff3D.clip_from_json(oracle["json"], root2)
+    @test back.name == "walk" && back.duration == 2.5 && back.blend_mode === :additive
+    @test Diff3D.clip_to_json(back; uuid=oracle["json"]["uuid"],
+                              user_data=Dict{String,Any}("tag" => "loop")) == oracle["json"]
+    @test [t.target for t in back.tracks] ==
+          [cube2, arm2, arm2, cube2, cube2, cube2, cube2, cube2, cube2, root2]
+    @test back.tracks[5].morph_name == "frown" && back.tracks[5].component == 2
+    @test back.tracks[6] isa MorphWeightsKeyframeTrack && back.tracks[6].interpolation === :step
+    @test back.tracks[2].interpolation === :cubic && back.tracks[1].interpolation === :step
+
+    # A clip built in three.js, read into Diff3D.
+    native = fx["native"]
+    r3, c3, a3 = _core_anim_scene()
+    nclip = Diff3D.clip_from_json(native["json"], r3)
+    @test nclip.name == "idle" && nclip.duration == 2.0 && nclip.blend_mode === :normal
+    @test [t.target for t in nclip.tracks] == [a3, r3, c3, c3, c3, c3, c3, c3]
+    @test typeof.(nclip.tracks) == [KeyframeTrack, QuaternionKeyframeTrack, MorphWeightsKeyframeTrack,
+                                    KeyframeTrack, NumberKeyframeTrack, KeyframeTrack,
+                                    NumberKeyframeTrack, NumberKeyframeTrack]
+    @test [Diff3D.track_value_size(t) for t in nclip.tracks] == [3, 4, 2, 3, 1, 3, 1, 1]
+    @test Int.(native["value_sizes"]) == [3, 4, 2, 3, 1, 2, 1, 1]  # map.repeat is a Vector2
+    for (tr, expected) in zip(nclip.tracks, native["samples"])
+        @test _core_samples_match(tr, expected, sample_times)
+    end
+    # Written back: the same JSON, except that the root track (".quaternion",
+    # an empty node name) is named after the root, which three.js also binds.
+    expected = deepcopy(native["json"])
+    expected["tracks"][2]["name"] = "rig.quaternion"
+    @test Diff3D.clip_to_json(nclip; uuid=native["json"]["uuid"],
+                              user_data=Dict{String,Any}("k" => 1)) == expected
+    # AnimationClip.parse scales the times by 1 / fps and derives the duration.
+    fps_json = Dict{String,Any}("name" => "f", "fps" => 4.0, "tracks" => Any[
+        Dict{String,Any}("name" => "cube.position", "type" => "vector", "times" => Any[0.0, 2.0, 6.0],
+                         "values" => Any[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0])])
+    fclip = Diff3D.clip_from_json(fps_json, r3)
+    @test fclip.tracks[1].times == Float64.(fx["fps"]["times"]) == [0.0, 0.5, 1.5]
+    @test fclip.duration == fx["fps"]["duration"] && fclip.name == fx["fps"]["name"]
+    @test fclip.blend_mode === :normal
+end
+
+@testset "Track and clip clone, value size, JSON errors" begin
+    root, cube, arm = _core_anim_scene()
+    clip = _core_anim_clip(root, cube, arm)
+    c = clone(clip)
+    @test c.name == clip.name && c.duration == clip.duration && c.blend_mode === :additive
+    for (a, b) in zip(c.tracks, clip.tracks)
+        @test typeof(a) == typeof(b) && a.target === b.target && a.property === b.property
+        @test a.times == b.times && a.times !== b.times && a.values == b.values && a.values !== b.values
+    end
+    @test c.tracks[6].values[1] !== clip.tracks[6].values[1]
+    spline = CubicSplineKeyframeTrack(cube, :position, [0.0, 1.0], [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0)],
+                                      fill(Vec3(0.0, 0.0, 0.0), 2), fill(Vec3(0.0, 0.0, 0.0), 2))
+    # three.js GLTFLoader keeps in-tangent, value, out-tangent per key.
+    @test Diff3D.track_value_size(spline) == 9
+    @test clone(spline).in_tangents == spline.in_tangents
+    @test_throws ArgumentError Diff3D.track_to_json(spline)
+    bad = Group(); bad.name = "a[0]"
+    @test_throws ArgumentError Diff3D.track_to_json(KeyframeTrack(bad, :position, [0.0], [Vec3(0.0, 0.0, 0.0)]))
+    good = Dict{String,Any}("name" => "cube.position", "type" => "vector", "times" => Any[0.0],
+                            "values" => Any[1.0, 2.0, 3.0])
+    @test Diff3D.track_from_json(good, root).target === cube
+    for (key, value) in (("interpolation", 2303.0), ("interpolation", 9.0), ("type", "bool"),
+                         ("type", "string"), ("name", "nobody.position"), ("name", "cube.materials[0].opacity"),
+                         ("values", Any[1.0, 2.0]))
+        j = copy(good); j[key] = value
+        @test_throws ArgumentError Diff3D.track_from_json(j, root)
+    end
+    keys_form = copy(good); delete!(keys_form, "times")
+    @test_throws ArgumentError Diff3D.track_from_json(keys_form, root)
+    smooth_quat = Dict{String,Any}("name" => "arm.L.quaternion", "type" => "quaternion", "times" => Any[0.0],
+                                   "values" => Any[0.0, 0.0, 0.0, 1.0], "interpolation" => 2302.0)
+    @test_throws ArgumentError Diff3D.track_from_json(smooth_quat, root)
+    @test_throws ArgumentError Diff3D.clip_from_json(Dict{String,Any}("tracks" => Any[good], "blendMode" => 7.0), root)
+end

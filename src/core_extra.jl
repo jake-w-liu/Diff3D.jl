@@ -1198,3 +1198,404 @@ this.constructor().copy(this)`); see [`copy!`](@ref). `DataTexture`,
 """
 clone(t::Texture) = copy!(Texture(t.data), t)
 clone(t::CubeTexture) = copy!(CubeTexture(t.faces), t)
+
+# ===================== Animation clips and keyframe tracks =====================
+
+"""
+    track_value_size(track) -> Int
+
+Numbers per keyframe (three.js `KeyframeTrack.getValueSize`, the length of
+`values` over the length of `times` in three.js's flat storage): 3 for a
+`KeyframeTrack`, 1 for a `NumberKeyframeTrack`, 4 for a
+`QuaternionKeyframeTrack`, the morph-target count for a
+`MorphWeightsKeyframeTrack`, and three times those for the cubic-spline
+tracks, which three.js's GLTFLoader stores as in-tangent, value, out-tangent
+triplets.
+"""
+track_value_size(::KeyframeTrack) = 3
+track_value_size(::NumberKeyframeTrack) = 1
+track_value_size(::QuaternionKeyframeTrack) = 4
+track_value_size(tr::MorphWeightsKeyframeTrack) = length(tr.values[1])
+track_value_size(::CubicSplineKeyframeTrack) = 9
+track_value_size(::CubicSplineQuaternionKeyframeTrack) = 12
+track_value_size(tr::CubicSplineMorphWeightsKeyframeTrack) = 3 * length(tr.values[1])
+
+"""
+    clone(track::AbstractKeyframeTrack) -> track
+    clone(clip::AnimationClip) -> AnimationClip
+
+A track with new copies of its key vectors and the same target, property and
+interpolation (three.js `KeyframeTrack.clone`, which keeps the track name and
+so the binding), or a clip with clones of every track and the same settings
+(three.js `AnimationClip.clone`).
+"""
+clone(tr::AbstractKeyframeTrack) = _track_subset(tr, collect(eachindex(tr.times)))
+clone(clip::AnimationClip) =
+    AnimationClip(clip.name, clip.duration, AbstractKeyframeTrack[clone(t) for t in clip.tracks],
+                  clip.loop, clip.repetitions, clip.clamp_when_finished, clip.time_scale,
+                  clip.blend_mode)
+
+# three.js constants.js: InterpolateDiscrete, InterpolateLinear,
+# InterpolateSmooth, InterpolateBezier; NormalAnimationBlendMode,
+# AdditiveAnimationBlendMode.
+const _INTERPOLATE_DISCRETE = 2300
+const _INTERPOLATE_LINEAR = 2301
+const _INTERPOLATE_SMOOTH = 2302
+const _INTERPOLATE_BEZIER = 2303
+const _NORMAL_BLEND_MODE = 2500
+const _ADDITIVE_BLEND_MODE = 2501
+
+@noinline _throw_track_json(msg) = throw(ArgumentError("track JSON: $msg"))
+
+# PropertyBinding.js: the track-name grammar (directory, node, object and
+# accessor, property and accessor; `[].:/` are reserved) and parseTrackName's
+# allowlist of object names that may follow the node name after a dot.
+const _TRACK_NAME_RE =
+    r"^((?:[^\[\]\.:\/]+[\/:])*)([^\[\]:\/]+)?(?:\.([^\[\]\.:\/]+)(?:\[(.+)\])?)?\.([^\[\]\.:\/]+)(?:\[(.+)\])?$"
+const _TRACK_OBJECT_NAMES = ("material", "materials", "bones", "map")
+
+function _parse_three_track_name(name::AbstractString)
+    m = match(_TRACK_NAME_RE, name)
+    m === nothing && return nothing
+    node, object, object_index, property, property_index = m.captures[2:6]
+    if node !== nothing
+        dot = findlast('.', node)
+        if dot !== nothing && node[nextind(node, dot):end] in _TRACK_OBJECT_NAMES
+            object = node[nextind(node, dot):end]
+            node = node[1:prevind(node, dot)]
+        end
+    end
+    return (node=node === nothing ? "" : String(node),
+            object=object === nothing ? nothing : String(object),
+            object_index=object_index,
+            property=String(property),
+            property_index=property_index === nothing ? nothing : String(property_index))
+end
+
+# PropertyBinding.findNode: the root (empty name or its own name), then a
+# bone of the root's skeleton, then the first node of the subtree in
+# depth-first pre-order (Diff3D objects have no uuid to match).
+function _find_track_node(root::AbstractObject3D, name::String)
+    (isempty(name) || name == "." || name == root.name) && return root
+    if root isa SkinnedMesh
+        bone = get_bone_by_name(root.skeleton, name)
+        bone === nothing || return bone
+    end
+    return get_object_by_name(root, name)
+end
+
+function _track_json_camel(s::AbstractString)
+    parts = split(s, '_')
+    return parts[1] * join(uppercasefirst.(parts[2:end]))
+end
+
+# three.js names of the Diff3D property symbols whose camel-case form is not
+# the three.js (or Diff3D path) name.
+const _TRACK_JSON_PROPERTY_NAMES = Dict(
+    :iridescence_thickness_min => "iridescenceThicknessMinimum",
+)
+
+_track_json_property_name(property::Symbol) =
+    get(() -> _track_json_camel(String(property)), _TRACK_JSON_PROPERTY_NAMES, property)
+
+_quaternion_track(tr) = tr isa Union{QuaternionKeyframeTrack,CubicSplineQuaternionKeyframeTrack}
+
+# The property part of a three.js track name for `tr` (after the node name).
+function _track_json_property_path(tr::AbstractKeyframeTrack)
+    target, property = tr.target, tr.property
+    if _quaternion_track(tr) && (property === :rotation || property === :quaternion)
+        return "quaternion"
+    elseif property === :morph_target_influences
+        path = "morphTargetInfluences"
+    elseif (split = _split_texture_track_property(property)) !== nothing
+        # PropertyBinding binds the object name `map` to material.map only.
+        split[1] === :map || throw(ArgumentError(
+            "track_to_json: three.js track names reach only material.map, not $(split[1])"))
+        path = "map." * _track_json_camel(String(split[2]))
+    elseif property === :material_rotation
+        path = "material.rotation"
+    elseif hasproperty(target, property)
+        path = _track_json_property_name(property)
+    else
+        path = "material." * _track_json_property_name(property)
+    end
+    tr isa NumberKeyframeTrack || return path
+    if !isempty(tr.morph_name)
+        return path * "[" * tr.morph_name * "]"
+    elseif tr.component > 0
+        value = property === :morph_target_influences ? nothing :
+                _original_property_value(target, property)
+        index = if property === :morph_target_influences
+            string(tr.component - 1)
+        elseif value isa Color3
+            tr.component <= 3 ? string("rgb"[tr.component]) : nothing
+        elseif value isa Union{Vec2,Vec3,Vec4,Euler,Quaternion}
+            tr.component <= 4 ? string("xyzw"[tr.component]) : nothing
+        elseif value isa AbstractVector
+            string(tr.component - 1)
+        else
+            nothing
+        end
+        index === nothing && throw(ArgumentError(
+            "track_to_json: component $(tr.component) of $property has no three.js accessor"))
+        return path * "[" * index * "]"
+    end
+    return path
+end
+
+# The track name, checked to parse back (three.js grammar, then the Diff3D
+# property path) to the same node name and property.
+function _track_json_name(tr::AbstractKeyframeTrack)
+    node = tr.target.name
+    occursin(r"[\[\]:/]", node) && throw(ArgumentError(
+        "track_to_json: node name $(repr(node)) holds a character three.js reserves ([]:/)"))
+    path = _track_json_property_path(tr)
+    name = node * "." * path
+    parsed = _parse_three_track_name(name)
+    parsed !== nothing && parsed.node == node || throw(ArgumentError(
+        "track_to_json: three.js would not read the node name $(repr(node)) back from $(repr(name))"))
+    property, component, morph_name =
+        _parse_animation_property_path_named(tr.target, _track_json_diff3d_path(parsed))
+    same_property = property === tr.property ||
+        (_quaternion_track(tr) && _rotation_track_property(property) &&
+         _rotation_track_property(tr.property))
+    same_component = tr isa NumberKeyframeTrack ?
+        (component == tr.component && morph_name == tr.morph_name) : component == 0
+    same_property && same_component || throw(ArgumentError(
+        "track_to_json: the name $(repr(name)) does not address $(tr.property) of its target"))
+    return name
+end
+
+# The Diff3D property path of a parsed three.js track name.
+function _track_json_diff3d_path(parsed)
+    property = parsed.property_index === nothing ? parsed.property :
+               parsed.property * "[" * parsed.property_index * "]"
+    parsed.object === nothing && return property
+    parsed.object_index === nothing || _throw_track_json(
+        "indexed object $(parsed.object)[$(parsed.object_index)] is not supported")
+    parsed.object == "material" && return "material." * property
+    parsed.object == "map" && parsed.property_index === nothing && return "map." * property
+    _throw_track_json("the object name $(repr(parsed.object)) is not supported")
+end
+
+_track_json_numbers(values::Vector{Float64}) = Any[v for v in values]
+_track_json_numbers(values::Vector{Vec3{Float64}}) =
+    Any[c for v in values for c in (v.x, v.y, v.z)]
+_track_json_numbers(values::Vector{Quaternion{Float64}}) =
+    Any[c for q in values for c in (q.x, q.y, q.z, q.w)]
+_track_json_numbers(values::Vector{Vector{Float64}}) = Any[c for v in values for c in v]
+
+function _track_json_type(tr::AbstractKeyframeTrack)
+    tr isa QuaternionKeyframeTrack && return "quaternion"
+    tr isa Union{NumberKeyframeTrack,MorphWeightsKeyframeTrack} && return "number"
+    return _original_property_value(tr.target, tr.property) isa Color3 ? "color" : "vector"
+end
+
+# The interpolation code KeyframeTrack.toJSON writes (only when it differs
+# from the track type's DefaultInterpolation, InterpolateLinear for these).
+function _track_json_interpolation(tr::AbstractKeyframeTrack)
+    mode = tr.interpolation
+    mode === :step && return _INTERPOLATE_DISCRETE
+    mode === :cubic && return _INTERPOLATE_SMOOTH
+    return nothing
+end
+
+"""
+    track_to_json(track) -> Dict{String,Any}
+
+The three.js JSON object of `track` (three.js `KeyframeTrack.toJSON`):
+`name` (the target's name, a dot and the three.js property path, e.g.
+`"arm.quaternion"`, `"face.morphTargetInfluences[smile]"`,
+`"cube.material.opacity"`, `"cube.position[y]"`, `"cube.map.offset"`), the
+flat `times` and `values`, `type` (`"vector"`, `"color"` for a colour
+property, `"number"` for a `NumberKeyframeTrack` and for a
+`MorphWeightsKeyframeTrack`, whose keys hold one weight per morph target as in
+three.js's GLTFLoader, or `"quaternion"`), and `interpolation` only when it is
+not linear (`2300` InterpolateDiscrete for `:step`, `2302` InterpolateSmooth
+for `:cubic`). A target with an empty name gives a name that three.js binds
+to the mixer root. The cubic-spline tracks (three.js keeps their interpolant
+out of its JSON), a texture other than `map` and a node name that three.js
+cannot read back raise `ArgumentError`.
+"""
+function track_to_json(tr::AbstractKeyframeTrack)
+    tr isa _CubicSplineTrack && throw(ArgumentError(
+        "track_to_json: three.js JSON has no form for a glTF cubic-spline track ($(nameof(typeof(tr))))"))
+    # A two-component property (a texture offset, repeat or center) keeps
+    # two numbers per key, as a three.js Vector2 track does.
+    values = tr isa KeyframeTrack && _original_property_value(tr.target, tr.property) isa Vec2 ?
+             Any[c for v in tr.values for c in (v.x, v.y)] : _track_json_numbers(tr.values)
+    data = Dict{String,Any}(
+        "name" => _track_json_name(tr),
+        "times" => Any[t for t in tr.times],
+        "values" => values,
+        "type" => _track_json_type(tr))
+    interpolation = _track_json_interpolation(tr)
+    interpolation === nothing || (data["interpolation"] = interpolation)
+    return data
+end
+
+function _track_json_number_list(json::AbstractDict, key::String)
+    haskey(json, key) || _throw_track_json("missing \"$key\"")
+    list = json[key]
+    list isa AbstractVector || _throw_track_json("\"$key\" must be an array")
+    out = Vector{Float64}(undef, length(list))
+    for (i, v) in enumerate(list)
+        v isa Real && !(v isa Bool) || _throw_track_json("\"$key\" must hold numbers")
+        out[i] = Float64(v)
+    end
+    return out
+end
+
+function _track_json_mode(code, family::Symbol)
+    code === nothing && return family === :quaternion ? :slerp : :linear
+    code isa Real && !(code isa Bool) && isinteger(code) ||
+        _throw_track_json("\"interpolation\" must be an interpolation code")
+    code == _INTERPOLATE_DISCRETE && return :step
+    code == _INTERPOLATE_LINEAR && return family === :quaternion ? :slerp : :linear
+    code == _INTERPOLATE_SMOOTH && family in (:vector, :number) && return :cubic
+    code == _INTERPOLATE_SMOOTH &&
+        _throw_track_json("InterpolateSmooth is not supported for $family tracks")
+    code == _INTERPOLATE_BEZIER && _throw_track_json("InterpolateBezier is not supported")
+    _throw_track_json("unknown interpolation code $code")
+end
+
+function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale::Float64)
+    haskey(json, "type") && json["type"] isa AbstractString ||
+        _throw_track_json("\"type\" must be a string")
+    type = lowercase(json["type"])
+    haskey(json, "times") || _throw_track_json(
+        "the \"keys\" form is not supported; give \"times\" and \"values\"")
+    settings = get(json, "settings", nothing)
+    settings isa AbstractDict && (haskey(settings, "inTangents") || haskey(settings, "outTangents")) &&
+        _throw_track_json("Bezier tangents (\"settings\") are not supported")
+    name = get(json, "name", nothing)
+    name isa AbstractString || _throw_track_json("\"name\" must be a string")
+    parsed = _parse_three_track_name(name)
+    parsed === nothing && _throw_track_json("cannot parse the track name $(repr(name))")
+    node = _find_track_node(root, parsed.node)
+    node === nothing && _throw_track_json("no node named $(repr(parsed.node)) under the root")
+    path = _track_json_diff3d_path(parsed)
+    times = _track_json_number_list(json, "times")
+    time_scale == 1.0 || (times .*= time_scale)
+    values = _track_json_number_list(json, "values")
+    n = length(times)
+    n > 0 || _throw_track_json("a track needs at least one keyframe")
+    length(values) % n == 0 && length(values) > 0 ||
+        _throw_track_json("the value count must be a positive multiple of the key count")
+    size = length(values) ÷ n
+    code = get(json, "interpolation", nothing)
+    if type in ("scalar", "double", "float", "number", "integer")
+        property, component = _parse_animation_property_path(node, path)
+        if property === :morph_target_influences && component == 0
+            mode = _track_json_mode(code, :morph)
+            return MorphWeightsKeyframeTrack(node, :morph_target_influences, times,
+                                             [values[(i - 1) * size + 1:i * size] for i in 1:n];
+                                             interpolation=mode)
+        end
+        size == 1 || _throw_track_json("a number track on $(repr(path)) holds one value per key")
+        return NumberKeyframeTrack(node, path, times, values;
+                                   interpolation=_track_json_mode(code, :number))
+    elseif type in ("vector", "vector2", "vector3", "vector4", "color")
+        property = _parse_animation_whole_property_path(node, path, "KeyframeTrack")
+        if size == 2 && _original_property_value(node, property) isa Vec2
+            vecs = [Vec3{Float64}(values[2i - 1], values[2i], 0.0) for i in 1:n]
+        elseif size == 3
+            vecs = [Vec3{Float64}(values[3i - 2], values[3i - 1], values[3i]) for i in 1:n]
+        else
+            _throw_track_json("a $type track on $(repr(path)) with $size values per key is not supported")
+        end
+        return KeyframeTrack(node, property, times, vecs;
+                             interpolation=_track_json_mode(code, :vector))
+    elseif type == "quaternion"
+        size == 4 || _throw_track_json("a quaternion track holds 4 values per key")
+        quats = [Quaternion{Float64}(values[4i - 3], values[4i - 2], values[4i - 1], values[4i])
+                 for i in 1:n]
+        return QuaternionKeyframeTrack(node, path, times, quats;
+                                       interpolation=_track_json_mode(code, :quaternion))
+    elseif type in ("bool", "boolean", "string")
+        _throw_track_json("Diff3D has no $type keyframe tracks")
+    end
+    _throw_track_json("unsupported track type $(repr(json["type"]))")
+end
+
+"""
+    track_from_json(json::AbstractDict, root) -> AbstractKeyframeTrack
+
+The track described by a three.js track JSON object (three.js
+`AnimationClip.parseKeyframeTrack`, as written by `KeyframeTrack.toJSON` or
+[`track_to_json`](@ref)), bound to the node its name addresses under `root`
+(three.js `PropertyBinding.findNode`: an empty node name or the root's name
+is the root, then a bone of a skinned root's skeleton, then the first node of
+that name in depth-first order). `number` tracks become `NumberKeyframeTrack`s,
+or a `MorphWeightsKeyframeTrack` on a whole `morphTargetInfluences` array;
+`vector` and `color` tracks become `KeyframeTrack`s (two values per key, as
+`track_to_json` writes them, only for a two-component property such as a
+texture offset; the third component is zero); `quaternion` tracks become
+`QuaternionKeyframeTrack`s. Missing `interpolation` is linear (slerp for a
+quaternion), `2300` is `:step`, `2302` is `:cubic` (number and vector tracks).
+The `keys` form, Bezier `settings`, `bool` and `string` tracks, unknown nodes
+and property paths raise `ArgumentError`.
+"""
+track_from_json(json::AbstractDict, root::AbstractObject3D) = _track_from_json(json, root, 1.0)
+
+"""
+    clip_to_json(clip; uuid=generate_uuid(), user_data=Dict{String,Any}()) -> Dict{String,Any}
+
+The three.js JSON object of `clip` (three.js `AnimationClip.toJSON`): `name`,
+`duration`, `tracks` (each [`track_to_json`](@ref)), `uuid`, `blendMode`
+(`2500` NormalAnimationBlendMode or `2501` AdditiveAnimationBlendMode) and
+`userData` (a JSON string). A Diff3D `AnimationClip` stores no uuid or user
+data, so they come from the keywords. `loop`, `repetitions`,
+`clamp_when_finished` and `time_scale` are playback defaults that three.js
+clips do not have; they are not written.
+"""
+function clip_to_json(clip::AnimationClip; uuid::AbstractString=generate_uuid(),
+                      user_data::AbstractDict=Dict{String,Any}())
+    return Dict{String,Any}(
+        "name" => clip.name,
+        "duration" => clip.duration,
+        "tracks" => Any[track_to_json(t) for t in clip.tracks],
+        "uuid" => String(uuid),
+        "blendMode" => clip.blend_mode === :additive ? _ADDITIVE_BLEND_MODE : _NORMAL_BLEND_MODE,
+        "userData" => sprint(_gltfx_json, user_data))
+end
+
+"""
+    clip_from_json(json::AbstractDict, root) -> AnimationClip
+
+The clip described by a three.js clip JSON object (three.js
+`AnimationClip.parse`), its tracks read with [`track_from_json`](@ref) against
+`root`. Track times are multiplied by `1 / fps` when the JSON has `fps`; a
+missing or negative `duration` is the latest last key; a missing `name` is
+`""`; `blendMode` `2501` makes an additive clip and a missing one a normal
+clip. The JSON's `uuid` and `userData` are not kept (a Diff3D
+`AnimationClip` has no such fields); read them from the dictionary.
+"""
+function clip_from_json(json::AbstractDict, root::AbstractObject3D)
+    name = get(json, "name", "")
+    name isa AbstractString || _throw_track_json("clip \"name\" must be a string")
+    fps = get(json, "fps", nothing)
+    fps === nothing || (fps isa Real && !(fps isa Bool) && isfinite(fps) && fps != 0) ||
+        _throw_track_json("clip \"fps\" must be a nonzero number")
+    # AnimationClip.parse: frameTime = 1 / (json.fps || 1).
+    time_scale = fps === nothing ? 1.0 : 1.0 / Float64(fps)
+    list = get(json, "tracks", nothing)
+    list isa AbstractVector || _throw_track_json("clip \"tracks\" must be an array")
+    tracks = AbstractKeyframeTrack[]
+    for item in list
+        item isa AbstractDict || _throw_track_json("each track must be an object")
+        push!(tracks, _track_from_json(item, root, time_scale))
+    end
+    mode = get(json, "blendMode", nothing)
+    blend = if mode === nothing || mode == _NORMAL_BLEND_MODE
+        :normal
+    elseif mode == _ADDITIVE_BLEND_MODE
+        :additive
+    else
+        _throw_track_json("unknown blendMode $(repr(mode))")
+    end
+    duration = get(json, "duration", -1)
+    duration isa Real && !(duration isa Bool) || _throw_track_json("clip \"duration\" must be a number")
+    return duration < 0 ? AnimationClip(String(name), tracks; blend_mode=blend) :
+           AnimationClip(String(name), duration, tracks; blend_mode=blend)
+end
