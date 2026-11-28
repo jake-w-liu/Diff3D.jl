@@ -2593,23 +2593,81 @@ end
            bounded_distance_squared
 end
 
-# Intensity carried by one Gauss sample of a RectAreaLight: intensity times the
-# sample's solid-angle estimate A_i cos_e / d^2, where the sub-patch area is
-# A_i = hx * hy * w_x * w_y and d is floored at 1e-5 (d^2 at 1e-10) as in
-# _rect_area_sample_direction. The estimate is formed as (hx/d) * (hy/d) so a
-# finite width or height cannot overflow hx * hy or d^2 into Inf/Inf = NaN, and
-# it is capped at 2pi, the solid angle of a hemisphere, which bounds the true
-# solid angle of any sub-patch; above that the midpoint estimate only grows
-# without limit as the patch outgrows its distance. Below the cap the original
-# product is used, so ordinary lights keep their exact values.
-@inline function _rect_area_sample_intensity(intensity, hx, hy, wx, wy, emit,
-                                             area_scale, dist2,
+# Intensity carried by one Gauss sample of a RectAreaLight:
+# intensity * A_i * cos_e / d^2 with sub-patch area A_i = hx * hy * w_x * w_y and
+# d^2 floored at 1e-10 (_rect_area_sample_direction). Whenever the direct
+# product is finite it is returned as written, so every light that rendered
+# finitely before keeps its exact value. Otherwise an intermediate left
+# Float64's range (hx * hy or d^2 overflowing gives Inf or Inf/Inf = NaN, and
+# 0 * Inf = NaN for a zero intensity) and the same quadrature term is evaluated
+# in power-of-two scaled form instead.
+@inline function _rect_area_sample_intensity(intensity, area_scale, hx, hy,
+                                             wx, wy, emit, dist2,
                                              position::Vec3, sample_pos::Vec3)
-    distance = max(norm(sample_pos - position), 1e-5)
-    solid_angle = (hx / distance) * (hy / distance) * wx * wy * emit
-    solid_angle > 2pi && return intensity * 2pi
     li = intensity * area_scale * wx * wy * emit / dist2
-    return isfinite(li) ? li : intensity * solid_angle
+    isfinite(li) && return li
+    return _rect_area_scaled_sample_intensity(li, intensity, wx * wy, emit,
+                                              hx, hy, position, sample_pos)
+end
+
+# x * 2^e in exact power-of-two steps that all move the magnitude the same way,
+# so no step overflows or underflows unless the result itself does.
+@inline function _rect_area_pow2_scale(x, e::Int)
+    while e > 1000
+        x *= 0x1p1000
+        e -= 1000
+    end
+    while e < -1000
+        x *= 0x1p-1000
+        e += 1000
+    end
+    return x * exp2(Float64(e))
+end
+
+# Splits a positive finite value into (mantissa in [1, 2), binary exponent).
+@inline function _rect_area_pow2_split(x)
+    e = exponent(Float64(_primal_value(x)))
+    return _rect_area_pow2_scale(x, -e), e
+end
+
+# intensity * w * cos_e * hx * hy / d^2 (w = w_x * w_y), with d the sample
+# distance floored at 1e-5 (d^2 at 1e-10, as above), from mantissas and
+# exponents. The distance comes from the halved displacement, which is finite
+# for finite positions even when the difference itself overflows. A value
+# beyond Float64's range saturates at floatmax(Float64) instead of Inf.
+function _rect_area_scaled_sample_intensity(li, intensity, w, emit, hx, hy,
+                                            position::Vec3, sample_pos::Vec3)
+    # Non-finite positions or cosines keep propagating as before.
+    (isfinite(intensity) && isfinite(emit)) || return li
+    (iszero(intensity) || iszero(emit)) && return zero(li)
+    half = sample_pos * 0.5 - position * 0.5
+    _finite_light_vec3(half) || return li
+    s = Float64(max(abs(_primal_value(half.x)), abs(_primal_value(half.y)),
+                    abs(_primal_value(half.z))))
+    if s < 1e-150
+        # d <= 2sqrt3 * s is far below the 1e-5 floor.
+        dm, de = _rect_area_pow2_split(zero(half.x) + 1e-5)
+    else
+        ks = exponent(s)
+        scaled = Vec3(_rect_area_pow2_scale(half.x, -ks),
+                      _rect_area_pow2_scale(half.y, -ks),
+                      _rect_area_pow2_scale(half.z, -ks))
+        # d = 2 * |half| = n * 2^(ks + 1) with n = |scaled| in [1, 2sqrt3).
+        n = norm(scaled)
+        if ks < 0
+            # d is a normal number here (above 1e-150); apply the floor.
+            dm, de = _rect_area_pow2_split(max(_rect_area_pow2_scale(n, ks + 1), 1e-5))
+        else
+            dm, de = n >= 2 ? (n * 0.5, ks + 2) : (n, ks + 1)
+        end
+    end
+    im, ie = _rect_area_pow2_split(intensity)
+    em, ee = _rect_area_pow2_split(emit)
+    xm, xe = _rect_area_pow2_split(hx)
+    ym, ye = _rect_area_pow2_split(hy)
+    value = _rect_area_pow2_scale(im * w * em * xm * ym / (dm * dm),
+                                  ie + ee + xe + ye - 2de)
+    return isfinite(value) ? value : zero(value) + floatmax(Float64)
 end
 
 function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
@@ -2628,9 +2686,9 @@ function _rect_area_response(m, normal::Vec3, view_dir::Vec3, position::Vec3,
             _rect_area_sample_direction(position, sample_pos)
         emit = max(dot(-ldir, f), 0.0)
         emit <= 0.0 && continue
-        li = _rect_area_sample_intensity(light.intensity, hx, hy,
-                                         weights[ix], weights[iy], emit,
-                                         area_scale, dist2, position, sample_pos)
+        li = _rect_area_sample_intensity(light.intensity, area_scale, hx, hy,
+                                         weights[ix], weights[iy], emit, dist2,
+                                         position, sample_pos)
         result = result + _direct_response(m, normal, view_dir, light.color, li, ldir)
     end
     return result
