@@ -1149,10 +1149,36 @@ end
 function _classic_env_combine(color::Color3, env::CubeTexture, normal::Vec3,
                               view_dir::Vec3, material::_ClassicEnvMaterial,
                               specular_strength)
+    return _classic_env_combine_ray(color, env,
+                                    _classic_env_ray(normal, view_dir, material),
+                                    material, specular_strength)
+end
+
+@inline function _classic_env_ray(normal::Vec3, view_dir::Vec3,
+                                  material::_ClassicEnvMaterial)
     incident = -view_dir
-    ray = material.envmap_mode === :refraction ?
+    return material.envmap_mode === :refraction ?
         _glsl_refract(incident, normal, material.refraction_ratio) :
         incident - normal * (2 * dot(normal, incident))
+end
+
+# envmap_vertex.glsl.js without ENV_WORLDPOS, which is MeshBasicMaterial's
+# case (envmap_pars_fragment.glsl.js:6-10 defines it only for bump/normal
+# maps, Phong and Lambert): the vertex shader reflects or refracts the ray from
+# the camera to the vertex about the normalized world normal, negated for
+# BackSide (FLIP_SIDED in defaultnormal_vertex.glsl.js, not for DoubleSide),
+# and the fragment samples the interpolated, unnormalized vReflect.
+@inline function _classic_env_vertex_ray(position::Vec3, normal::Vec3,
+                                         camera_position::Vec3,
+                                         material::MeshBasicMaterial)
+    n = normalize(normal)
+    material.side === :back && (n = -n)
+    return _classic_env_ray(n, _direction_between(position, camera_position),
+                            material)
+end
+
+function _classic_env_combine_ray(color::Color3, env::CubeTexture, ray::Vec3,
+                                  material::_ClassicEnvMaterial, specular_strength)
     texel = sample_cube(env, Vec3(-ray.x, ray.y, ray.z))
     k = specular_strength * material.reflectivity
     combine = material.combine

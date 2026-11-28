@@ -361,6 +361,52 @@ end
         WebGLExportCase("e", "E", "", plain; camera=camera)))
 end
 
+@testset "MeshBasic env maps reflect per vertex like three.js envmap_vertex" begin
+    # MeshBasicMaterial has no ENV_WORLDPOS (envmap_pars_fragment.glsl.js:6-10):
+    # three.js reflects the camera-to-vertex ray at each vertex and samples the
+    # interpolated vReflect, so near the cube-face seams of a coarse sphere the
+    # face it picks differs from a per-pixel reflection. Expected bytes: three.js
+    # r186 of this scene (headless Chromium, SwiftShader, antialias false,
+    # linear output, 96×96); a per-pixel reflection gives [25, 235, 36] at the
+    # first two pixels.
+    camera = PerspectiveCamera(fov=deg2rad(50), aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.4, 0.6, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    scene = Scene(background=Color3(0.1, 0.1, 0.15))
+    mesh = Mesh(SphereGeometry(radius=1.0, width_segments=10, height_segments=7),
+                MeshBasicMaterial(color=Color3(0.5, 0.6, 0.7), envmap=_env_cube(),
+                                  combine=:mix, reflectivity=0.8))
+    mesh.rotation = Euler(0.3, 0.4, 0.0)
+    add!(scene, mesh)
+    target = RenderTarget(96, 96)
+    render!(target, scene, camera; shading=:smooth)
+    image = Int.(render_to_rgb8(target))
+    for (y, x, expected) in ((67, 74, [230, 235, 36]), (67, 68, [230, 235, 36]),
+                             (30, 48, [25, 31, 240]), (48, 48, [25, 235, 240]))
+        @test maximum(abs.(image[y, x, :] .- expected)) <= 2 ||
+              (println("basic env ($y, $x): ", image[y, x, :], " vs ", expected); false)
+    end
+    # BackSide negates the vertex normal (FLIP_SIDED); DoubleSide does not.
+    for (side, sign) in ((:front, 1.0), (:double, 1.0), (:back, -1.0))
+        material = MeshBasicMaterial(envmap=_env_cube(), side=side)
+        position = Vec3(0.3, -0.2, 0.5)
+        normal = Vec3(0.0, 0.0, 2.0)
+        incident = normalize(position - camera.position)
+        n = Vec3(0.0, 0.0, sign)
+        ray = Diff3D._classic_env_vertex_ray(position, normal, camera.position, material)
+        @test norm(ray - (incident - n * (2 * dot(n, incident)))) < 1e-12
+    end
+    # The viewer forms the same per-vertex ray for basic materials only.
+    html = mktempdir() do dir
+        path = joinpath(dir, "basic_env.html")
+        save_webgl_html(path, [WebGLExportCase("b", "B", "", scene; camera=camera)])
+        read(path, String)
+    end
+    @test occursin("bc=classicEnvRay(bc,vClassicReflect,1.0)", html)
+    @test occursin("vClassicReflect=uClassicEnvVertex.y>0.5?refract(ci,cn,uClassicEnvVertex.z):reflect(ci,cn)", html)
+    @test occursin("uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0", html)
+end
+
 function _blend_pixel_allocations(rt, state)
     col = Color3(0.2, 0.4, 0.6)
     Diff3D._blend_pixel!(rt, 1, 1, col, 0.5, state)

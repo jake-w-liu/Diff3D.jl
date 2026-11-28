@@ -636,6 +636,13 @@ end
     has_lightmap = light_map !== nothing
     env_map = _envmap_field(material)
     has_env = env_map !== nothing
+    # MeshBasicMaterial's env ray is a per-vertex varying (vReflect), so it is
+    # formed at the three vertices and interpolated per pixel.
+    basic_env = material isa MeshBasicMaterial && has_env
+    env_zero = (wp1 - cam_pos) * zero(wn1.x)
+    env_r1 = basic_env ? _classic_env_vertex_ray(wp1, wn1, cam_pos, material) : env_zero
+    env_r2 = basic_env ? _classic_env_vertex_ray(wp2, wn2, cam_pos, material) : env_zero
+    env_r3 = basic_env ? _classic_env_vertex_ray(wp3, wn3, cam_pos, material) : env_zero
     clearcoat_map = _clearcoat_normal_map(material)
     has_clearcoat_map = clearcoat_map !== nothing
     bump_map = _material_bump_map(material)
@@ -1022,15 +1029,21 @@ end
                             material, roughness_map, metalness_map,
                             u, v, u2, v2)
                     end
-                    col = _apply_environment_map(
-                        col, ao_factor, env_map, wn,
-                        _direction_between(wp, cam_pos),
-                        material, env_material, mapped_kind,
-                        use_surface_color, surface_color,
-                        standard_metalness, standard_roughness,
-                        physical_terms,
-                        _env_specular_strength(material, specular_map,
-                                               u, v, u2, v2))
+                    col = basic_env ?
+                        _classic_env_combine_ray(
+                            col, env_map::CubeTexture,
+                            env_r1 * a0 + env_r2 * a1 + env_r3 * a2, material,
+                            _env_specular_strength(material, specular_map,
+                                                   u, v, u2, v2)) :
+                        _apply_environment_map(
+                            col, ao_factor, env_map, wn,
+                            _direction_between(wp, cam_pos),
+                            material, env_material, mapped_kind,
+                            use_surface_color, surface_color,
+                            standard_metalness, standard_roughness,
+                            physical_terms,
+                            _env_specular_strength(material, specular_map,
+                                                   u, v, u2, v2))
                 end
             else
                 vd = _direction_between(wp, cam_pos)
