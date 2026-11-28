@@ -22,24 +22,44 @@
     return T(m)
 end
 
-@inline _attribute_store(::Type{T}, value) where {T<:Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}} =
+@inline _attribute_store(::Type{T}, value::Real) where {T<:Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}} =
     _js_wrap_integer(T, value)
-@inline _attribute_store(::Type{Float32}, value) = Float32(value)
-@inline _attribute_store(::Type{Float16}, value) = reinterpret(Float16, to_half_float(value))
-@inline _attribute_store(::Type{T}, value) where {T} = convert(T, value)
+@inline _attribute_store(::Type{Float32}, value::Real) = Float32(value)
+@inline _attribute_store(::Type{Float16}, value::Real) = reinterpret(Float16, to_half_float(value))
+# Integer element types without a typed-array counterpart (Int64, UInt64, ...)
+# hold only the integers in their range.
+@inline function _attribute_store(::Type{T}, value::Real) where {T<:Integer}
+    isinteger(value) && typemin(T) <= value <= typemax(T) || _throw_attribute_store(T, value)
+    return T(value)
+end
+@inline _attribute_store(::Type{T}, value::Real) where {T} = convert(T, value)
+@noinline _throw_attribute_store(::Type{T}, value) where {T} =
+    throw(ArgumentError("attribute value $value cannot be stored as $T"))
+@noinline _throw_attribute_value(value) =
+    throw(ArgumentError("attribute values must be real numbers, got $(typeof(value))"))
+@inline _attribute_real(value::Real) = value
+@inline _attribute_real(value) = _throw_attribute_value(value)
 
 # ECMAScript ToUint8Clamp (Uint8ClampedArray stores): NaN gives 0, values are
 # clamped to [0, 255] and rounded half to even.
 @inline function _js_uint8_clamp(value)
-    x = Float64(value)
+    x = Float64(_attribute_real(value))
     isnan(x) && return 0x00
     return UInt8(round(clamp(x, 0.0, 255.0), RoundNearest))
 end
 
-@inline _attribute_decode(a::BufferAttribute{T}, raw) where {T} =
+# Only integer codes are normalized: three.js MathUtils.denormalize/normalize
+# pass Float32 values through, and the constructor rejects other types.
+const _NormalizedInteger = Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}
+@inline _attribute_decode(a::BufferAttribute{T}, raw) where {T<:_NormalizedInteger} =
     a.normalized ? denormalize_component(raw, T) : raw
-@inline _attribute_encode(a::BufferAttribute{T}, value) where {T} =
-    _attribute_store(T, a.normalized ? normalize_component(value, T) : value)
+@inline _attribute_decode(::BufferAttribute, raw) = raw
+@inline function _attribute_encode(a::BufferAttribute{T}, value) where {T<:_NormalizedInteger}
+    x = _attribute_real(value)
+    return _attribute_store(T, a.normalized ? normalize_component(x, T) : x)
+end
+@inline _attribute_encode(::BufferAttribute{T}, value) where {T} =
+    _attribute_store(T, _attribute_real(value))
 
 @noinline _throw_attribute_index(index, count) =
     throw(ArgumentError("attribute item index $index is outside 1:$count"))
@@ -95,7 +115,9 @@ attribute first encodes each value with three.js `MathUtils.normalize` (see
 JavaScript typed array stores a number: integer element types truncate toward
 zero and wrap modulo 2^N (NaN and ±Inf store 0), `Float32` rounds to the
 nearest `Float32`, and `Float16` uses three.js `DataUtils.toHalfFloat` (see
-[`to_half_float`](@ref)). Other element types use `convert`.
+[`to_half_float`](@ref)). Other integer element types (`Int64`, ...) take only
+integers in their range, other element types use `convert`; a value that
+cannot be stored, or one that is not a real number, raises `ArgumentError`.
 """
 function attribute_set_component!(a::BufferAttribute, index::Integer, component::Integer, value)
     a.data[_attribute_offset(a, index, component)] = _attribute_encode(a, value)
@@ -157,7 +179,7 @@ function attribute_copy_at!(dest::BufferAttribute{T}, index1::Integer,
     o2 + dest.item_size <= length(source.data) ||
         throw(ArgumentError("attribute_copy_at!: the source item has fewer than $(dest.item_size) elements"))
     @inbounds for i in 1:dest.item_size
-        dest.data[o1 + i] = _attribute_store(T, source.data[o2 + i])
+        dest.data[o1 + i] = _attribute_store(T, _attribute_real(source.data[o2 + i]))
     end
     return dest
 end
@@ -175,7 +197,7 @@ function attribute_copy_array!(a::BufferAttribute{T}, array::AbstractVector) whe
     length(array) <= length(a.data) ||
         throw(ArgumentError("attribute_copy_array!: $(length(array)) elements do not fit an attribute of $(length(a.data))"))
     for (i, value) in enumerate(array)
-        a.data[i] = _attribute_store(T, value)
+        a.data[i] = _attribute_store(T, _attribute_real(value))
     end
     return a
 end
@@ -313,28 +335,26 @@ Attach `attribute` to `geometry` under `name` (three.js `setAttribute`); the
 geometry shares its data. A `normalized` attribute is decoded first: the
 geometry stores a new `Float64` attribute holding the values three.js `getX`
 returns (`normalized = false`), because the renderers, exporters and geometry
-operations read attribute values directly. The item size must be positive and
-divide the data length; otherwise `ArgumentError`.
+operations read attribute values directly. The `BufferGeometry` constructors
+that take an attribute dictionary decode its normalized attributes the same
+way; assigning a normalized attribute straight into `geometry.attributes`
+bypasses this, and every consumer would read its raw integer codes. The item
+size must be positive and divide the data length; otherwise `ArgumentError`.
 """
 function set_attribute!(g::BufferGeometry, name::Symbol, a::BufferAttribute{T}) where {T}
     attribute_count(a)  # validates item_size and the data length
-    if a.normalized
-        data = Vector{Float64}(undef, length(a.data))
-        @inbounds for i in eachindex(data)
-            data[i] = denormalize_component(a.data[i], T)
-        end
-        g.attributes[name] = BufferAttribute(data, a.item_size)
-    else
-        g.attributes[name] = a
-    end
+    g.attributes[name] = a.normalized ? _denormalized_attribute(a) : a
     return g
 end
 
-_typed_attribute_values(::Type{T}, count::Integer) where {T} = zeros(T, count)
+function _typed_attribute_values(::Type{T}, count::Integer) where {T}
+    count >= 0 || throw(ArgumentError("attribute element count must be non-negative, got $count"))
+    return zeros(T, count)
+end
 function _typed_attribute_values(::Type{T}, array::AbstractVector) where {T}
     out = Vector{T}(undef, length(array))
     for (i, value) in enumerate(array)
-        out[i] = _attribute_store(T, value)
+        out[i] = _attribute_store(T, _attribute_real(value))
     end
     return out
 end
@@ -346,7 +366,8 @@ function _typed_attribute_values(::Type{UInt8}, array::AbstractVector, ::Val{:cl
     end
     return out
 end
-_typed_attribute_values(::Type{UInt8}, count::Integer, ::Val{:clamped}) = zeros(UInt8, count)
+_typed_attribute_values(::Type{UInt8}, count::Integer, ::Val{:clamped}) =
+    _typed_attribute_values(UInt8, count)
 
 for (name, T, js) in ((:Float32BufferAttribute, Float32, "Float32Array"),
                       (:Float16BufferAttribute, Float16, "Uint16Array of half floats"),
@@ -436,8 +457,8 @@ rebuilds the geometry. Generators record them: `BoxGeometry`,
 `TorusGeometry`, `TorusKnotGeometry`, `LatheGeometry` (`points`, ...),
 `TubeGeometry` (`path`, ...), `ShapeGeometry` and `ExtrudeGeometry`
 (`shape`, ...), `ParametricGeometry` (`func`, `slices`, `stacks`),
-`RoundedBoxGeometry`, `wireframe_geometry` and `edges_geometry`
-(`geometry`, ...). As in three.js, in-place operations keep the parameters,
+`RoundedBoxGeometry`, `TextGeometry` (`font`, `text`, ...),
+`wireframe_geometry` and `edges_geometry` (`geometry`, ...). As in three.js, in-place operations keep the parameters,
 [`clone`](@ref) and [`copy!`](@ref) copy them, and operations that return a
 new geometry (`to_non_indexed`, `merge_geometries`, ...) have none.
 """
@@ -969,6 +990,11 @@ curve_to_json(c::Curve) =
 
 @noinline _throw_curve_json(msg) = throw(ArgumentError("curve_from_json: $msg"))
 
+# Nesting bound for curve paths inside curve paths, so hostile JSON raises
+# ArgumentError instead of overflowing the stack (three.js recurses without
+# a bound and throws a RangeError).
+const _CURVE_JSON_MAX_DEPTH = 256
+
 function _curve_json_field(json::AbstractDict, key::String)
     haskey(json, key) || _throw_curve_json("missing \"$key\"")
     return json[key]
@@ -1002,7 +1028,8 @@ _curve_json_vec(json::AbstractDict, key::String, n::Int) =
 function _curve_json_vecs(json::AbstractDict, key::String, n::Int)
     list = _curve_json_field(json, key)
     list isa AbstractVector || _throw_curve_json("\"$key\" must be an array")
-    return [_curve_json_vec(p, n, key) for p in list]
+    V = n == 2 ? Vec2{Float64} : n == 3 ? Vec3{Float64} : Vec4{Float64}
+    return V[_curve_json_vec(p, n, key) for p in list]
 end
 
 """
@@ -1018,9 +1045,14 @@ else 2D. A `Shape`
 keeps the stored `uuid`. Diff3D curves always use 200 arc-length divisions and
 a `NURBSCurve` evaluates over its whole knot vector, so another
 `arcLengthDivisions`, `startKnot` or `endKnot` raises `ArgumentError`, as do
-an unknown `type` and missing or malformed fields.
+an unknown `type`, missing or malformed fields and curve paths nested more
+than $(_CURVE_JSON_MAX_DEPTH) deep.
 """
-function curve_from_json(json::AbstractDict)
+curve_from_json(json::AbstractDict) = _curve_from_json(json, 0)
+
+function _curve_from_json(json::AbstractDict, depth::Int)
+    depth <= _CURVE_JSON_MAX_DEPTH ||
+        _throw_curve_json("curve paths are nested more than $_CURVE_JSON_MAX_DEPTH deep")
     type = _curve_json_field(json, "type")
     type isa AbstractString || _throw_curve_json("\"type\" must be a string")
     if haskey(json, "arcLengthDivisions")
@@ -1054,7 +1086,8 @@ function curve_from_json(json::AbstractDict)
     end
     if type == "NURBSCurve" || (type == "Curve" && haskey(json, "degree"))
         degree = _curve_json_number(json, "degree")
-        isinteger(degree) || _throw_curve_json("\"degree\" must be an integer")
+        isinteger(degree) && 0 <= degree <= typemax(Int32) ||
+            _throw_curve_json("\"degree\" must be a non-negative integer")
         knots_json = _curve_json_field(json, "knots")
         knots_json isa AbstractVector && all(k -> k isa Real && !(k isa Bool), knots_json) ||
             _throw_curve_json("\"knots\" must be an array of numbers")
@@ -1064,10 +1097,10 @@ function curve_from_json(json::AbstractDict)
             _throw_curve_json("a NURBSCurve must span its whole knot vector (startKnot 0, endKnot $(length(knots) - 1))")
         return NURBSCurve(Int(degree), knots, _curve_json_vecs(json, "controlPoints", 4))
     end
-    type == "CurvePath" && return _curve_path_from_json(json)
-    type == "Path" && return _pen_path_from_json!(Path(), json)
+    type == "CurvePath" && return _curve_path_from_json(json, depth)
+    type == "Path" && return _pen_path_from_json!(Path(), json, depth)
     if type == "Shape"
-        shape = _pen_path_from_json!(Shape(), json)
+        shape = _pen_path_from_json!(Shape(), json, depth)
         id = _curve_json_field(json, "uuid")
         id isa AbstractString || _throw_curve_json("\"uuid\" must be a string")
         @atomic shape.uuid = String(id)
@@ -1075,33 +1108,33 @@ function curve_from_json(json::AbstractDict)
         holes isa AbstractVector || _throw_curve_json("\"holes\" must be an array")
         for hole in holes
             hole isa AbstractDict || _throw_curve_json("each hole must be an object")
-            push!(shape.holes, _pen_path_from_json!(Path(), hole))
+            push!(shape.holes, _pen_path_from_json!(Path(), hole, depth))
         end
         return shape
     end
     _throw_curve_json("unknown curve type $(repr(type))")
 end
 
-function _curve_json_pieces(json::AbstractDict)
+function _curve_json_pieces(json::AbstractDict, depth::Int)
     list = _curve_json_field(json, "curves")
     list isa AbstractVector || _throw_curve_json("\"curves\" must be an array")
     pieces = Curve[]
     for piece in list
         piece isa AbstractDict || _throw_curve_json("each curve must be an object")
-        push!(pieces, curve_from_json(piece))
+        push!(pieces, _curve_from_json(piece, depth + 1))
     end
     return pieces
 end
 
-function _curve_path_from_json(json::AbstractDict)
-    pieces = _curve_json_pieces(json)
+function _curve_path_from_json(json::AbstractDict, depth::Int)
+    pieces = _curve_json_pieces(json, depth)
     P = any(c -> c isa Curve{Vec3{Float64}}, pieces) ? Vec3{Float64} : Vec2{Float64}
     all(c -> c isa Curve{P}, pieces) || _throw_curve_json("a CurvePath mixes 2D and 3D curves")
     return CurvePath{P}(Curve{P}[c for c in pieces]; auto_close=_curve_json_bool(json, "autoClose"))
 end
 
-function _pen_path_from_json!(path::_PenPath, json::AbstractDict)
-    pieces = _curve_json_pieces(json)
+function _pen_path_from_json!(path::_PenPath, json::AbstractDict, depth::Int)
+    pieces = _curve_json_pieces(json, depth)
     all(c -> c isa Curve{Vec2{Float64}}, pieces) ||
         _throw_curve_json("a $(nameof(typeof(path))) holds 2D curves only")
     path.curves = Curve{Vec2{Float64}}[c for c in pieces]
@@ -1112,17 +1145,17 @@ end
 
 # ============================ Texture metadata ============================
 
-const _AnyTexture = Union{Texture,CubeTexture}
-
 """
-    texture_uuid(texture::Union{Texture,CubeTexture}) -> String
+    texture_uuid(texture::Texture) -> String
 
 The texture's UUID (three.js `Texture.uuid`), generated with
 [`generate_uuid`](@ref) on first use and stable afterwards (concurrent first
 calls agree). [`clone`](@ref) gives a new one and [`copy!`](@ref) keeps the
-destination's. The texture's `name` field is three.js `Texture.name`.
+destination's. The texture's `name` field is three.js `Texture.name`. A
+`CubeTexture` has no UUID: it is an immutable value identified by its faces
+(two `CubeTexture(faces)` of the same faces are `===`, as in 2.0).
 """
-function texture_uuid(t::_AnyTexture)
+function texture_uuid(t::Texture)
     current = @atomic t.uuid
     current === nothing || return current
     fresh = generate_uuid()
@@ -1131,14 +1164,15 @@ function texture_uuid(t::_AnyTexture)
 end
 
 """
-    texture_user_data(texture::Union{Texture,CubeTexture}) -> Dict{String,Any}
+    texture_user_data(texture::Texture) -> Dict{String,Any}
 
 The texture's user data dictionary (three.js `Texture.userData`), created
 empty on first use. [`copy!`](@ref) and [`clone`](@ref) give the copy a deep
 copy, as three.js `Texture.copy` copies `userData` through JSON. Replace it
-with `@atomic texture.user_data = dict`.
+with `@atomic texture.user_data = dict`. A `CubeTexture` has no user data
+(see [`texture_uuid`](@ref)).
 """
-function texture_user_data(t::_AnyTexture)
+function texture_user_data(t::Texture)
     current = @atomic t.user_data
     current === nothing || return current
     fresh = Dict{String,Any}()
@@ -1146,31 +1180,24 @@ function texture_user_data(t::_AnyTexture)
     return ok ? fresh : old::Dict{String,Any}
 end
 
-# Texture.js:474-521 (copy): the image is shared (`this.source =
-# source.source`), the mipmap list is a new array of the same images, the
-# settings are copied, userData is deep-copied, and `needsUpdate = true`
-# asks the browser runtime to upload the copy. The destination keeps its uuid.
-function _copy_texture_metadata!(dest::_AnyTexture, source::_AnyTexture)
-    dest.name = source.name
-    user_data = @atomic source.user_data
-    @atomic dest.user_data = user_data === nothing ? nothing : deepcopy(user_data)
-    return dest
-end
-
 """
     copy!(dest::Texture, source::Texture) -> dest
-    copy!(dest::CubeTexture, source::CubeTexture) -> dest
 
 Make `dest` a copy of `source` (three.js `Texture.copy`): it shares the image
 `data` and the mipmap images (in a new `mipmaps` vector), takes every sampling
 setting, the UV transform, `name` and a deep copy of the user data, keeps its
-own UUID and sets `needs_update`. A `CubeTexture` takes clones of the six
-faces (sharing their images). three.js `DepthTexture.copy` gives the copy a
+own UUID and sets `needs_update`. three.js `DepthTexture.copy` gives the copy a
 new image object holding the same size (it has no pixels on the CPU); a
-Diff3D depth texture is a `Texture` and shares its depth values.
+Diff3D depth texture is a `Texture` and shares its depth values. A
+`CubeTexture` is immutable; use [`clone`](@ref).
 """
 function Base.copy!(dest::Texture, source::Texture)
     dest === source && return dest
+    # Texture.js:474-521 (copy): the image is shared (`this.source =
+    # source.source`), the mipmap list is a new array of the same images, the
+    # settings are copied, userData is deep-copied through JSON, and
+    # `needsUpdate = true` asks the browser runtime to upload the copy. The
+    # destination keeps its uuid.
     for name in (:data, :wrap_s, :wrap_t, :filter, :min_filter, :mag_filter,
                  :colorspace, :offset, :repeat, :rotation, :center, :matrix,
                  :matrix_auto_update, :matrix_cache_key, :tex_coord, :max_anisotropy)
@@ -1178,13 +1205,10 @@ function Base.copy!(dest::Texture, source::Texture)
     end
     setfield!(dest, :mipmaps, copy(source.mipmaps))
     setfield!(dest, :needs_update, true)
-    return _copy_texture_metadata!(dest, source)
-end
-
-function Base.copy!(dest::CubeTexture, source::CubeTexture)
-    dest === source && return dest
-    dest.faces = map(clone, source.faces)
-    return _copy_texture_metadata!(dest, source)
+    dest.name = source.name
+    user_data = @atomic source.user_data
+    @atomic dest.user_data = user_data === nothing ? nothing : deepcopy(user_data)
+    return dest
 end
 
 """
@@ -1194,10 +1218,12 @@ end
 A new texture with a new UUID that shares the image data of `texture` and
 copies everything else (three.js `Texture.clone`, `new
 this.constructor().copy(this)`); see [`copy!`](@ref). `DataTexture`,
-`CanvasTexture` and `DepthTexture` build `Texture`s, so this covers them.
+`CanvasTexture` and `DepthTexture` build `Texture`s, so this covers them. A
+`CubeTexture` clone holds a clone of each face, so it shares the six images
+(three.js shares `source`) but no face object.
 """
 clone(t::Texture) = copy!(Texture(t.data), t)
-clone(t::CubeTexture) = copy!(CubeTexture(t.faces), t)
+clone(t::CubeTexture) = CubeTexture(map(clone, t.faces))
 
 # ===================== Animation clips and keyframe tracks =====================
 
@@ -1344,9 +1370,10 @@ function _track_json_property_path(tr::AbstractKeyframeTrack)
 end
 
 # The track name, checked to parse back (three.js grammar, then the Diff3D
-# property path) to the same node name and property.
-function _track_json_name(tr::AbstractKeyframeTrack)
-    node = tr.target.name
+# property path) to the same node name and property. A track on `root` gets
+# the empty node name, which PropertyBinding.findNode binds to the mixer root.
+function _track_json_name(tr::AbstractKeyframeTrack, root)
+    node = tr.target === root ? "" : tr.target.name
     occursin(r"[\[\]:/]", node) && throw(ArgumentError(
         "track_to_json: node name $(repr(node)) holds a character three.js reserves ([]:/)"))
     path = _track_json_property_path(tr)
@@ -1401,7 +1428,7 @@ function _track_json_interpolation(tr::AbstractKeyframeTrack)
 end
 
 """
-    track_to_json(track) -> Dict{String,Any}
+    track_to_json(track; root=nothing) -> Dict{String,Any}
 
 The three.js JSON object of `track` (three.js `KeyframeTrack.toJSON`):
 `name` (the target's name, a dot and the three.js property path, e.g.
@@ -1412,12 +1439,13 @@ property, `"number"` for a `NumberKeyframeTrack` and for a
 `MorphWeightsKeyframeTrack`, whose keys hold one weight per morph target as in
 three.js's GLTFLoader, or `"quaternion"`), and `interpolation` only when it is
 not linear (`2300` InterpolateDiscrete for `:step`, `2302` InterpolateSmooth
-for `:cubic`). A target with an empty name gives a name that three.js binds
-to the mixer root. The cubic-spline tracks (three.js keeps their interpolant
+for `:cubic`). A target with an empty name, or the target `root` when that
+keyword is given, gets an empty node name (e.g. `".quaternion"`), which
+three.js binds to whatever root the mixer animates. The cubic-spline tracks (three.js keeps their interpolant
 out of its JSON), a texture other than `map` and a node name that three.js
 cannot read back raise `ArgumentError`.
 """
-function track_to_json(tr::AbstractKeyframeTrack)
+function track_to_json(tr::AbstractKeyframeTrack; root::Union{Nothing,AbstractObject3D}=nothing)
     tr isa _CubicSplineTrack && throw(ArgumentError(
         "track_to_json: three.js JSON has no form for a glTF cubic-spline track ($(nameof(typeof(tr))))"))
     # A two-component property (a texture offset, repeat or center) keeps
@@ -1425,7 +1453,7 @@ function track_to_json(tr::AbstractKeyframeTrack)
     values = tr isa KeyframeTrack && _original_property_value(tr.target, tr.property) isa Vec2 ?
              Any[c for v in tr.values for c in (v.x, v.y)] : _track_json_numbers(tr.values)
     data = Dict{String,Any}(
-        "name" => _track_json_name(tr),
+        "name" => _track_json_name(tr, root),
         "times" => Any[t for t in tr.times],
         "values" => values,
         "type" => _track_json_type(tr))
@@ -1539,22 +1567,26 @@ and property paths raise `ArgumentError`.
 track_from_json(json::AbstractDict, root::AbstractObject3D) = _track_from_json(json, root, 1.0)
 
 """
-    clip_to_json(clip; uuid=generate_uuid(), user_data=Dict{String,Any}()) -> Dict{String,Any}
+    clip_to_json(clip; uuid=generate_uuid(), user_data=Dict{String,Any}(), root=nothing) -> Dict{String,Any}
 
 The three.js JSON object of `clip` (three.js `AnimationClip.toJSON`): `name`,
 `duration`, `tracks` (each [`track_to_json`](@ref)), `uuid`, `blendMode`
 (`2500` NormalAnimationBlendMode or `2501` AdditiveAnimationBlendMode) and
 `userData` (a JSON string). A Diff3D `AnimationClip` stores no uuid or user
-data, so they come from the keywords. `loop`, `repetitions`,
+data, so they come from the keywords. A track on `root` is written with an
+empty node name (see [`track_to_json`](@ref)), so a clip read with
+[`clip_from_json`](@ref)`(json, root)` writes back the same track names.
+`loop`, `repetitions`,
 `clamp_when_finished` and `time_scale` are playback defaults that three.js
 clips do not have; they are not written.
 """
 function clip_to_json(clip::AnimationClip; uuid::AbstractString=generate_uuid(),
-                      user_data::AbstractDict=Dict{String,Any}())
+                      user_data::AbstractDict=Dict{String,Any}(),
+                      root::Union{Nothing,AbstractObject3D}=nothing)
     return Dict{String,Any}(
         "name" => clip.name,
         "duration" => clip.duration,
-        "tracks" => Any[track_to_json(t) for t in clip.tracks],
+        "tracks" => Any[track_to_json(t; root=root) for t in clip.tracks],
         "uuid" => String(uuid),
         "blendMode" => clip.blend_mode === :additive ? _ADDITIVE_BLEND_MODE : _NORMAL_BLEND_MODE,
         "userData" => sprint(_gltfx_json, user_data))
@@ -1565,7 +1597,9 @@ end
 
 The clip described by a three.js clip JSON object (three.js
 `AnimationClip.parse`), its tracks read with [`track_from_json`](@ref) against
-`root`. Track times are multiplied by `1 / fps` when the JSON has `fps`; a
+`root`. Track times are multiplied by `1 / fps` when the JSON has a nonzero
+`fps` (three.js `1 / (json.fps || 1)`, so `0` is ignored; a negative or
+non-finite `fps` raises `ArgumentError`); a
 missing or negative `duration` is the latest last key; a missing `name` is
 `""`; `blendMode` `2501` makes an additive clip and a missing one a normal
 clip. The JSON's `uuid` and `userData` are not kept (a Diff3D
@@ -1575,10 +1609,10 @@ function clip_from_json(json::AbstractDict, root::AbstractObject3D)
     name = get(json, "name", "")
     name isa AbstractString || _throw_track_json("clip \"name\" must be a string")
     fps = get(json, "fps", nothing)
-    fps === nothing || (fps isa Real && !(fps isa Bool) && isfinite(fps) && fps != 0) ||
-        _throw_track_json("clip \"fps\" must be a nonzero number")
+    fps === nothing || (fps isa Real && !(fps isa Bool) && isfinite(fps) && fps >= 0) ||
+        _throw_track_json("clip \"fps\" must be a non-negative number")
     # AnimationClip.parse: frameTime = 1 / (json.fps || 1).
-    time_scale = fps === nothing ? 1.0 : 1.0 / Float64(fps)
+    time_scale = fps === nothing || iszero(fps) ? 1.0 : 1.0 / Float64(fps)
     list = get(json, "tracks", nothing)
     list isa AbstractVector || _throw_track_json("clip \"tracks\" must be an array")
     tracks = AbstractKeyframeTrack[]

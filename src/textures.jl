@@ -1003,14 +1003,8 @@ end
 
 # ========================== CubeTexture ==========================
 
-mutable struct CubeTexture
+struct CubeTexture
     faces::NTuple{6, Texture}   # +x, -x, +y, -y, +z, -z
-    # Metadata (three.js Texture.name, .uuid, .userData); no sampling path
-    # reads them. `texture_uuid` / `texture_user_data` create the last two.
-    name::String
-    @atomic uuid::Union{Nothing,String}
-    @atomic user_data::Union{Nothing,Dict{String,Any}}
-    CubeTexture(faces) = new(faces, "", nothing, nothing)
 end
 
 function _cube_face_uv(dir::Vec3)

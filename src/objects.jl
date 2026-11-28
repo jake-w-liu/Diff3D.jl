@@ -1843,6 +1843,8 @@ Box of the first three components of every item of `attribute` (three.js
 `Box3.setFromBufferAttribute`). Items with fewer than three components take
 `0` for the missing ones; three.js instead reads the next item's values there
 (`BufferAttribute.getY`/`getZ` index past the item, BufferAttribute.js:487).
+A `normalized` integer attribute is bounded by its decoded values, as three.js
+reads it through `getX`.
 """
 function box3_from_buffer_attribute(attribute::BufferAttribute)
     size = attribute.item_size
@@ -1850,12 +1852,26 @@ function box3_from_buffer_attribute(attribute::BufferAttribute)
     data = attribute.data
     rem(length(data), size) == 0 ||
         throw(ArgumentError("box3_from_buffer_attribute data length is not a multiple of the item size"))
+    attribute.normalized && return _box3_from_normalized_attribute(attribute)
     box = Box3()
     for start in 1:size:length(data)
         z = zero(eltype(data))
         box = box3_expand_by_point(box, Vec3(data[start],
                                              size >= 2 ? data[start + 1] : z,
                                              size >= 3 ? data[start + 2] : z))
+    end
+    return box
+end
+
+# Box3.setFromBufferAttribute reads through Vector3.fromBufferAttribute, so a
+# normalized integer attribute is bounded by its decoded values.
+function _box3_from_normalized_attribute(attribute::BufferAttribute)
+    size = attribute.item_size
+    box = Box3()
+    for start in 1:size:length(attribute.data)
+        box = box3_expand_by_point(box, Vec3(_attribute_read(attribute, start),
+                                             size >= 2 ? _attribute_read(attribute, start + 1) : 0.0,
+                                             size >= 3 ? _attribute_read(attribute, start + 2) : 0.0))
     end
     return box
 end

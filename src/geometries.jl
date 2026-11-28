@@ -113,18 +113,48 @@ mutable struct BufferGeometry
             "", nothing, nothing, nothing)
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces, attributes) =
-        new(positions, normals, uvs, indices, n_vertices, n_faces,
-            attributes, NTuple{3,Int}[], nothing, "", nothing, nothing, nothing)
+        _decode_geometry_attributes!(new(positions, normals, uvs, indices, n_vertices, n_faces,
+            attributes, NTuple{3,Int}[], nothing, "", nothing, nothing, nothing))
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces, attributes, groups) =
-        new(positions, normals, uvs, indices, n_vertices, n_faces, attributes, groups, nothing,
-            "", nothing, nothing, nothing)
+        _decode_geometry_attributes!(new(positions, normals, uvs, indices, n_vertices, n_faces,
+            attributes, groups, nothing, "", nothing, nothing, nothing))
 
     BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces,
                    attributes, groups, draw_range) =
-        new(positions, normals, uvs, indices, n_vertices, n_faces,
-            attributes, groups, draw_range, "", nothing, nothing, nothing)
+        _decode_geometry_attributes!(new(positions, normals, uvs, indices, n_vertices, n_faces,
+            attributes, groups, draw_range, "", nothing, nothing, nothing))
 end
+
+# A normalized integer attribute as the Float64 values three.js `getX` returns
+# (BufferAttribute.js getX with MathUtils.denormalize).
+function _denormalized_attribute(a::BufferAttribute{T}) where {T}
+    data = Vector{Float64}(undef, length(a.data))
+    @inbounds for i in eachindex(data)
+        data[i] = denormalize_component(a.data[i], T)
+    end
+    return BufferAttribute{Float64}(data, a.item_size, false)
+end
+
+# Geometry attributes are never normalized: the renderers, exporters, loaders
+# and geometry operations read `data` directly. A normalized attribute handed
+# to a constructor is therefore stored decoded, as `set_attribute!` stores it.
+function _decode_geometry_attributes!(g)
+    attributes = g.attributes
+    any(a -> a.normalized, values(attributes)) || return g
+    for name in collect(keys(attributes))
+        a = attributes[name]
+        a.normalized && (attributes[name] = _denormalized_attribute(a))
+    end
+    return g
+end
+
+# Item `i` (1-based element offset) of an attribute as three.js `getX` and
+# `fromBufferAttribute` read it: a normalized integer code is decoded, any
+# other element is returned unchanged.
+@inline _attribute_read(a::BufferAttribute{T}, i::Integer) where {T<:Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}} =
+    a.normalized ? denormalize_component(a.data[i], T) : a.data[i]
+@inline _attribute_read(a::BufferAttribute, i::Integer) = a.data[i]
 
 function BufferGeometry()
     BufferGeometry(Float64[], Float64[], Float64[], Int[], 0, 0)

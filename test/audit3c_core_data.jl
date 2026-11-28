@@ -516,8 +516,8 @@ end
     @test ShapePath(color=Color3(1.0, 0.0, 0.0)).color == Color3(1.0, 0.0, 0.0)
 end
 
-# Oracle: three.js r186 under Node, `t.clone()` of a Texture, DataTexture,
-# DepthTexture and CubeTexture: same class, name copied, new uuid, shared
+# Oracle: three.js r186 under Node, `t.clone()` of a Texture, DataTexture
+# and DepthTexture: same class, name copied, new uuid, shared
 # source (DepthTexture.js:81-88 gives a new image object of the same size),
 # mipmaps a new array of the same images, userData deep-copied
 # (Texture.js:515 JSON round trip), version 0 -> 1 (needsUpdate = true,
@@ -565,18 +565,19 @@ end
                 Vec2(0.0, 0.0), Vec2(1.0, 1.0), 0.0, Vec2(0.0, 0.0), Mat3(), true,
                 Diff3D._TEXTURE_MATRIX_INVALID_KEY, 0, 1.0, false)
     @test p.name == "" && (@atomic p.uuid) === nothing
-    # CubeTexture.
+    # CubeTexture: clone gives new faces over the same images (three.js shares
+    # `source`). CubeTexture stays the 2.0 immutable value: two built from the
+    # same faces are `===`, so the web export's IdDict still de-duplicates them.
     faces = ntuple(_ -> Texture(rand(2, 2, 3); wrap_s=:clamp, wrap_t=:clamp), 6)
     cube = CubeTexture(faces)
-    cube.name = "sky"
-    Diff3D.texture_user_data(cube)["nested"] = Dict{String,Any}("s" => 1)
     cc = clone(cube)
-    @test cc isa CubeTexture && cc.name == "sky" && Diff3D.texture_uuid(cc) != Diff3D.texture_uuid(cube)
+    @test cc isa CubeTexture && cc !== cube
     @test all(cc.faces[i] !== faces[i] && cc.faces[i].data === faces[i].data for i in 1:6)
-    @test Diff3D.texture_user_data(cc) == Diff3D.texture_user_data(cube)
-    @test Diff3D.texture_user_data(cc)["nested"] !== Diff3D.texture_user_data(cube)["nested"]
     dir = normalize(Vec3(0.3, 0.5, -0.8))
     @test sample_cube(cc, dir) == sample_cube(cube, dir)
+    @test CubeTexture(faces) === cube && !ismutabletype(CubeTexture)
+    @test length(IdDict(cube => 1, CubeTexture(faces) => 2)) == 1
+    @test !hasmethod(Diff3D.texture_uuid, Tuple{CubeTexture})
 end
 
 # Oracle: test/fixtures/core_data_animation_r186.json, written by three.js
@@ -684,6 +685,19 @@ end
     expected["tracks"][2]["name"] = "rig.quaternion"
     @test Diff3D.clip_to_json(nclip; uuid=native["json"]["uuid"],
                               user_data=Dict{String,Any}("k" => 1)) == expected
+    # Given the root, its track keeps the empty node name: three.js's own JSON.
+    @test Diff3D.clip_to_json(nclip; uuid=native["json"]["uuid"],
+                              user_data=Dict{String,Any}("k" => 1), root=r3) == native["json"]
+    @test Diff3D.track_to_json(nclip.tracks[2]; root=r3)["name"] == ".quaternion"
+    @test Diff3D.track_to_json(nclip.tracks[1]; root=r3)["name"] == "arm.L.position"
+    # AnimationClip.parse: frameTime = 1 / (json.fps || 1), so fps 0 leaves the
+    # times as they are (AnimationClip.js parse).
+    zero_fps = Dict{String,Any}("fps" => 0, "tracks" => Any[
+        Dict{String,Any}("name" => "cube.position", "type" => "vector", "times" => Any[0.0, 3.0],
+                         "values" => Any[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])])
+    @test Diff3D.clip_from_json(zero_fps, r3).tracks[1].times == [0.0, 3.0]
+    zero_fps["fps"] = -2
+    @test_throws ArgumentError Diff3D.clip_from_json(zero_fps, r3)
     # AnimationClip.parse scales the times by 1 / fps and derives the duration.
     fps_json = Dict{String,Any}("name" => "f", "fps" => 4.0, "tracks" => Any[
         Dict{String,Any}("name" => "cube.position", "type" => "vector", "times" => Any[0.0, 2.0, 6.0],
@@ -727,4 +741,52 @@ end
                                    "values" => Any[0.0, 0.0, 0.0, 1.0], "interpolation" => 2302.0)
     @test_throws ArgumentError Diff3D.track_from_json(smooth_quat, root)
     @test_throws ArgumentError Diff3D.clip_from_json(Dict{String,Any}("tracks" => Any[good], "blendMode" => 7.0), root)
+end
+
+# Review additions. Oracles: three.js r186 under Node for the normalized
+# reads (`new Vector3().fromBufferAttribute(new BufferAttribute(new
+# Int16Array([16384, -32768, 32767]), 3, true), 0)` gives (16384 / 32767, -1, 1),
+# MathUtils.denormalize Int16 = max(v / 32767, -1); Box3.setFromBufferAttribute
+# and Color.fromBufferAttribute read through the same getX).
+@testset "Normalized attributes reach every reader decoded" begin
+    i16 = Diff3D.Int16BufferAttribute([16384, -32768, 32767, 0, 32767, -16384], 3, true)
+    @test vec3_from_buffer_attribute(i16, 1) == Vec3(16384 / 32767, -1.0, 1.0)
+    @test vec2_from_buffer_attribute(i16, 2) == Vec2(0.0, 1.0)
+    u8 = Diff3D.Uint8BufferAttribute([255, 51, 0], 3, true)
+    @test color_from_buffer_attribute(u8, 1) == Color3(1.0, 0.2, 0.0)
+    box = box3_from_buffer_attribute(i16)
+    @test box.min == Vec3(0.0, -1.0, -16384 / 32767) && box.max == Vec3(16384 / 32767, 1.0, 1.0)
+    # The positional BufferGeometry constructors decode as set_attribute! does,
+    # so no renderer, exporter or geometry operation sees raw integer codes.
+    g = BufferGeometry([0.0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[], Float64[], [1, 2, 3], 3, 1,
+                       Dict{Symbol,BufferAttribute}(:color => Diff3D.Uint8BufferAttribute(fill(255, 9), 3, true)))
+    @test g.attributes[:color] isa BufferAttribute{Float64} && !g.attributes[:color].normalized
+    @test all(==(1.0), g.attributes[:color].data)
+    # Raw (non-normalized) integer attributes keep their element type and values.
+    @test vec3_from_buffer_attribute(BufferAttribute(UInt8[1, 2, 3], 3), 1) === Vec3{UInt8}(1, 2, 3)
+    # Values a typed array cannot take, and non-numbers, raise ArgumentError.
+    @test_throws ArgumentError Diff3D.attribute_set_x!(BufferAttribute([1], 1), 1, 1.5)
+    @test_throws ArgumentError Diff3D.attribute_set_x!(BufferAttribute([1], 1), 1, NaN)
+    @test_throws ArgumentError Diff3D.attribute_set_x!(Diff3D.Uint8BufferAttribute(1, 1), 1, "x")
+    @test_throws ArgumentError Diff3D.Uint8BufferAttribute(Any["a"], 1)
+    @test_throws ArgumentError Diff3D.Float32BufferAttribute(-1, 3)
+end
+
+@testset "TextGeometry parameters and curve JSON nesting bound" begin
+    font_path = tempname() * ".typeface.json"
+    write(font_path, """{"familyName":"U","resolution":1000,"ascender":900,"descender":-100,
+      "glyphs":{"A":{"ha":1200,"x_min":0,"x_max":1000,"o":"m 0 0 l 1000 0 l 1000 1000 l 0 1000"}}}""")
+    font = load_font(font_path)
+    g = TextGeometry(font, "AA"; size=2.0, depth=0.5)
+    p = Diff3D.geometry_parameters(g)
+    @test p.font === font && p.text == "AA" && p.size == 2.0 && p.depth == 0.5
+    @test p.curve_segments == 8 && !p.bevel_enabled && p.triangulation === :ear_clip
+    @test Diff3D.geometry_parameters(TextGeometry("A", font; triangulation=:earcut)).triangulation === :earcut
+    @test Diff3D.geometry_parameters(TextGeometry(font, "")).text == ""
+    rm(font_path)
+    nested = Dict{String,Any}("type" => "LineCurve", "v1" => Any[0, 0], "v2" => Any[1, 0])
+    for _ in 1:100_000
+        nested = Dict{String,Any}("type" => "CurvePath", "autoClose" => false, "curves" => Any[nested])
+    end
+    @test_throws ArgumentError Diff3D.curve_from_json(nested)
 end
