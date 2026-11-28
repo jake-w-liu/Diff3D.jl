@@ -89,6 +89,7 @@ include("web_export.jl")
 # ========================== Loaders ==========================
 include("loaders.jl")
 include("jpeg.jl")
+include("zstd.jl")
 include("loaders_extra.jl")
 
 # ========================== API documentation ==========================

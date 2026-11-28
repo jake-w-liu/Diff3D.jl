@@ -1088,9 +1088,9 @@ end
 """Decode a JPEG/JPG file into an H×W×3 RGB array in [0,1]."""
 load_jpeg(path::String) = _decode_jpeg(read(path); label="JPEG image")
 
-# ===== KTX2 (Khronos texture container) — uncompressed and zlib-supercompressed decode =====
-# Basis Universal (vkFormat 0) and supercompressed payloads need a transcoder
-# and fail clearly rather than being silently approximated.
+# ===== KTX2 (Khronos texture container) — uncompressed, Zstandard- and zlib-supercompressed decode =====
+# Basis Universal (vkFormat 0) and BasisLZ payloads need a transcoder and fail
+# clearly rather than being silently approximated.
 const _KTX2_IDENTIFIER = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB,
                                0x0D, 0x0A, 0x1A, 0x0A]
 
@@ -1175,10 +1175,8 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     # KTX 2.0 supercompressionScheme values: 0 none, 1 BasisLZ, 2 Zstandard, 3 ZLIB.
     superScheme == 1 &&
         error("KTX2 supercompression scheme 1 (BasisLZ) is not supported; Basis Universal transcoding is not implemented")
-    superScheme == 2 &&
-        error("KTX2 supercompression scheme 2 (Zstandard) is not supported; Zstandard decoding is not implemented (three.js KTX2Loader decodes it with zstddec)")
-    superScheme in (0, 3) ||
-        error("KTX2 supercompression scheme $superScheme is not supported; only none (0) and ZLIB (3) are implemented")
+    superScheme in (0, 2, 3) ||
+        error("KTX2 supercompression scheme $superScheme is not supported; only none (0), Zstandard (2) and ZLIB (3) are implemented")
     vkFormat != 0 ||
         error("KTX2 vkFormat 0 (Basis Universal) is not supported; Basis transcoding is not implemented")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
@@ -1201,13 +1199,15 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     pixel_bytes = channels * cbytes
     length(bytes) >= 104 ||                         # 80-byte header + one level entry
         error("KTX2 level index is truncated")
-    # Level data must fit in the file, uncompressed or after DEFLATE's largest
-    # expansion (1032:1, zlib's deflateBound). Bound the dimensions
+    # Level data must fit in the file, uncompressed or after the largest
+    # expansion of its supercompression (DEFLATE 1032:1, zlib's deflateBound;
+    # Zstandard 32768:1, a 4-byte RLE block per 128 KiB). Bound the dimensions
     # (overflow-safe) before computing `expected`, so a crafted huge
     # width/height can neither overflow the Int64 product nor allocate more
     # than the file can describe.
     max_level_bytes = superScheme == 0 ? length(bytes) :
-        _checked_mul_int(length(bytes), _KTX2_MAX_DEFLATE_RATIO, "KTX2 file")
+        _checked_mul_int(length(bytes), superScheme == 2 ? _KTX2_MAX_ZSTD_RATIO :
+                                        _KTX2_MAX_DEFLATE_RATIO, "KTX2 file")
     maxpix = max_level_bytes ÷ max(1, pixel_bytes)
     (pixelWidth <= maxpix && pixelHeight <= maxpix && pixelWidth <= maxpix ÷ pixelHeight) ||
         error("KTX2 dimensions $(pixelWidth)x$(pixelHeight) exceed the $(length(bytes))-byte file")
@@ -1229,6 +1229,22 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
      byteLength <= length(bytes) - byteOffset) ||
         error("KTX2 level 0 data range exceeds the file length $(length(bytes))")
+    if superScheme == 2
+        # Zstandard (RFC 8878) level data, decoded to exactly
+        # `uncompressedByteLength` bytes as three.js KTX2Loader does through
+        # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
+        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+        level = try
+            _zstd_decompress(stream, expected)
+        catch err
+            err isa ArgumentError || rethrow()
+            throw(ArgumentError("KTX2 Zstandard level 0 data is invalid: $(err.msg)"))
+        end
+        length(level) == expected ||
+            throw(ArgumentError("KTX2 Zstandard level 0 decodes to $(length(level)) bytes, expected $expected"))
+        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
+                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+    end
     if superScheme == 3
         # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
         # stream's own header and Adler-32 checks.
@@ -1296,6 +1312,7 @@ end
 
 const _KTX2_BAND_ROWS = 16
 const _KTX2_MAX_DEFLATE_RATIO = 1032
+const _KTX2_MAX_ZSTD_RATIO = 32768
 
 """
     load_ktx2(path) -> Array{Float64,3}
@@ -1304,10 +1321,12 @@ Decode a KTX2 (Khronos texture) file into an `H×W×C` image, matching the
 layout produced by [`load_png`](@ref). Supports single-level 8-bit
 R/RG/RGB/RGBA `UNORM`/`SRGB` formats (decoded to `[0, 1]`) and 16/32-bit
 `SFLOAT` formats (decoded to linear unclamped HDR values), stored without
-supercompression or with ZLIB supercompression (scheme 3, which three.js
-`KTX2Loader` does not read), and honors the `KTXorientation` metadata. Basis
-Universal (`vkFormat` 0, BasisLZ) and Zstandard-supercompressed payloads need
-decoders Diff3D does not have and raise a clear error instead of guessing.
+supercompression, with Zstandard supercompression (scheme 2, decoded by
+[`zstd_decompress`](@ref) as three.js `KTX2Loader` decodes it), or with ZLIB
+supercompression (scheme 3, which three.js `KTX2Loader` does not read), and
+honors the `KTXorientation` metadata. Basis Universal (`vkFormat` 0, BasisLZ)
+payloads need a transcoder Diff3D does not have and raise a clear error
+instead of guessing. Corrupt Zstandard level data raises an `ArgumentError`.
 """
 load_ktx2(path::String) = _decode_ktx2(read(path))
 
