@@ -452,12 +452,15 @@ mutable struct AmbientLight <: AbstractLight
     intensity::Float64
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 AmbientLight(args::Vararg{Any,10}) = AmbientLight(args..., 0.0, _LightWorldCache())
 AmbientLight(args::Vararg{Any,11}) = AmbientLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+AmbientLight(args::Vararg{Any,12}) = AmbientLight(args..., Layers())
 
 function AmbientLight(; color=Color3(1.0, 1.0, 1.0), intensity=1.0, name="AmbientLight")
     AmbientLight(Vec3(), Euler(), Vec3(1.0,1.0,1.0),
@@ -556,12 +559,15 @@ mutable struct DirectionalLight <: AbstractLight
     rotation_driven::Bool
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 DirectionalLight(args::Vararg{Any,17}) = DirectionalLight(args..., 0.0, _LightWorldCache())
 DirectionalLight(args::Vararg{Any,18}) = DirectionalLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+DirectionalLight(args::Vararg{Any,19}) = DirectionalLight(args..., Layers())
 
 # Positional forms: 14 fields (before rotation_driven existed), 15 (with
 # rotation_driven, before the shadow settings), and 16 (all but rotation_driven).
@@ -624,12 +630,15 @@ mutable struct PointLight <: AbstractLight
     shadow_normal_bias::Float64   # three.js light.shadow.normalBias
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 PointLight(args::Vararg{Any,18}) = PointLight(args..., 0.0, _LightWorldCache())
 PointLight(args::Vararg{Any,19}) = PointLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+PointLight(args::Vararg{Any,20}) = PointLight(args..., Layers())
 
 PointLight(args::Vararg{Any,16}) = PointLight(args..., 1.0, 0.0)
 
@@ -694,12 +703,15 @@ mutable struct SpotLight <: AbstractLight
     rotation_driven::Bool
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 SpotLight(args::Vararg{Any,22}) = SpotLight(args..., 0.0, _LightWorldCache())
 SpotLight(args::Vararg{Any,23}) = SpotLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+SpotLight(args::Vararg{Any,24}) = SpotLight(args..., Layers())
 
 # Positional forms: 19 fields (before rotation_driven existed), 20 (with
 # rotation_driven, before the shadow settings), and 21 (all but rotation_driven).
@@ -762,12 +774,15 @@ mutable struct HemisphereLight <: AbstractLight
     intensity::Float64
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 HemisphereLight(args::Vararg{Any,11}) = HemisphereLight(args..., 0.0, _LightWorldCache())
 HemisphereLight(args::Vararg{Any,12}) = HemisphereLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+HemisphereLight(args::Vararg{Any,13}) = HemisphereLight(args..., Layers())
 
 # three.js HemisphereLight.js:50 builds `groundColor` with `new Color(groundColor)`,
 # which is white when the argument is omitted.
@@ -810,12 +825,15 @@ mutable struct RectAreaLight <: AbstractLight
     target::Vec3{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 RectAreaLight(args::Vararg{Any,13}) = RectAreaLight(args..., 0.0, _LightWorldCache())
 RectAreaLight(args::Vararg{Any,14}) = RectAreaLight(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+RectAreaLight(args::Vararg{Any,15}) = RectAreaLight(args..., Layers())
 
 # three.js RectAreaLight.js:38: `constructor( color, intensity, width = 10, height = 10 )`.
 function RectAreaLight(; color=Color3(1.0,1.0,1.0), intensity=1.0, width=10.0, height=10.0,
@@ -887,12 +905,15 @@ mutable struct LightProbe <: AbstractLight
     sh::NTuple{9, Color3{Float64}}   # three.js LightProbe.sh coefficients
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
 LightProbe(args::Vararg{Any,11}) = LightProbe(args..., 0.0, _LightWorldCache())
 LightProbe(args::Vararg{Any,12}) = LightProbe(args..., _LightWorldCache())
+# Field layout before `layers` was added (three.js default: channel 0 only).
+LightProbe(args::Vararg{Any,13}) = LightProbe(args..., Layers())
 
 LightProbe(position, rotation, scale, parent, children, visible, name, id, coeffs,
            intensity) =

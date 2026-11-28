@@ -918,6 +918,9 @@ function _every_node_type()
         LineLoop(line_geometry, LineBasicMaterial()),
         Sprite(SpriteMaterial()), LOD(), bone,
         SkinnedMesh(geometry, MeshBasicMaterial(), skeleton, skin, weights),
+        AmbientLight(), DirectionalLight(), PointLight(), SpotLight(),
+        HemisphereLight(), RectAreaLight(), LightProbe(),
+        PerspectiveCamera(), OrthographicCamera(),
     ]
 end
 
@@ -954,6 +957,15 @@ end
                     true, "old", 1, BoxGeometry(), MeshBasicMaterial(), nothing, false,
                     false, Float64[], String[])
     @test object_layers(old_mesh).mask == UInt32(1)
+    # Lights and cameras too: the field layouts from before `layers`.
+    old_light = AmbientLight(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing,
+                             AbstractObject3D[], true, "old", 1, Color3(1.0, 1.0, 1.0), 1.0)
+    @test object_layers(old_light).mask == UInt32(1)
+    old_camera = PerspectiveCamera(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing,
+                                   AbstractObject3D[], true, "old", 1, 0.9, 1.0, 0.1,
+                                   10.0, Vec3(0.0, 0.0, -1.0), Vec3(0.0, 1.0, 0.0))
+    @test object_layers(old_camera).mask == UInt32(1)
+    @test object_layers(old_camera) !== object_layers(PerspectiveCamera())
 
     # Types without the field keep the persistent store.
     user = _PlainUserNode()
@@ -961,8 +973,16 @@ end
     layers_set!(object_layers(user), 2)
     @test object_layers(user).mask == UInt32(1) << 2
     @test haskey(Diff3D._OBJECT_LAYER_STORE, user)
-    camera_layers = object_layers(PerspectiveCamera())
-    @test camera_layers.mask == UInt32(1)
+    # copy! between the two storage kinds carries the mask both ways.
+    stored_to_field = copy!(Group(), Group(); recursive=false)
+    @test object_layers(stored_to_field).mask == UInt32(1)
+    group = Group()
+    layers_set!(object_layers(group), 9)
+    other_user = _PlainUserNode()
+    Diff3D._copy_object_layers!(other_user, group)
+    @test object_layers(other_user).mask == UInt32(1) << 9
+    Diff3D._copy_object_layers!(group, user)
+    @test object_layers(group).mask == UInt32(1) << 2
 
     # Rendering and raycasting test the stored masks.
     scene = Scene()
@@ -984,4 +1004,34 @@ end
     @test !isempty(hits) && all(hit.object === far_mesh for hit in hits)
     layers_enable!(ray.layers, 1)
     @test first(raycast(ray, scene)).object === near_mesh
+
+    # Light layers filter lighting (three.js WebGLRenderer.projectObject tests
+    # every light's layers against the camera's) on every renderer.
+    lit_scene = Scene()
+    add!(lit_scene, Mesh(PlaneGeometry(width=4.0, height=4.0), MeshLambertMaterial()))
+    sun = DirectionalLight(position=Vec3(0.0, 0.0, 5.0))
+    add!(lit_scene, sun)
+    lit_camera = _pipeline_camera(z=4.0)
+    lit = RenderTarget(8, 8)
+    render!(lit, lit_scene, lit_camera)
+    @test lit.color[4, 4, 1] > 0.3      # Lambert: intensity / π
+    layers_set!(object_layers(sun), 4)
+    for draw! in ((t, s, c) -> render!(t, s, c), (t, s, c) -> render!(t, s, c; cache=RenderCache()),
+                  (t, s, c) -> render_pooled!(t, s, c, RenderCache()),
+                  (t, s, c) -> render_tiled!(t, s, c; tiles=2))
+        dark = RenderTarget(8, 8)
+        draw!(dark, lit_scene, lit_camera)
+        @test dark.color[4, 4, 1] == 0.0
+    end
+    layers_enable!(object_layers(lit_camera), 4)
+    relit = RenderTarget(8, 8)
+    render!(relit, lit_scene, lit_camera)
+    @test relit.color == lit.color
+
+    # Concurrent mask reads and writes on distinct nodes of both storage kinds.
+    nodes = AbstractObject3D[i % 2 == 0 ? PointLight() : _PlainUserNode() for i in 1:64]
+    Threads.@threads for i in eachindex(nodes)
+        layers_set!(object_layers(nodes[i]), i % 31)
+    end
+    @test all(object_layers(nodes[i]).mask == UInt32(1) << (i % 31) for i in eachindex(nodes))
 end

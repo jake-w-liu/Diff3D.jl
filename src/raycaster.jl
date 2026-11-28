@@ -265,9 +265,9 @@ const _DEFAULT_OBJECT_LAYER_MASK = UInt32(1)
 const _OBJECT_LAYER_STORE_USED = Threads.Atomic{Bool}(false)
 
 """
-Layers mask attached to `obj`. The built-in scene-graph nodes store it in a
-`layers` field; for other `AbstractObject3D` types without one (lights,
-cameras, user-defined nodes), `object_layers` initializes persistent
+Layers mask attached to `obj`. The built-in scene-graph nodes, lights and
+cameras store it in a `layers` field; for other `AbstractObject3D` types
+without one (user-defined nodes), `object_layers` initializes persistent
 channel-0 state.
 """
 function object_layers(obj::AbstractObject3D)
