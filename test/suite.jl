@@ -10504,7 +10504,9 @@ end
         seed_block = vcat(UInt8[0xBC, 0x00], zeros(UInt8, 12))   # s0 = 0xBC00 → 1.0
         sb = Diff3D._exr_b44_decode(seed_block, 4, [("Y", 1)], [0], 4, false)
         @test (UInt16(sb[1]) | (UInt16(sb[2]) << 8)) == 0x3C00   # pixel (0,0) == 1.0
-        # pLinear B44 channels are rejected. pLinear byte = name"B\0"(2) + ptype(4) + 1.
+        # pLinear B44 channels are decoded through three.js's 8·log(x) table
+        # (EXRLoader.js uncompressB44 `b44LogTable`; since 2.1 — they were
+        # rejected before). pLinear byte = name"B\0"(2) + ptype(4) + 1.
         plin_ch = chlist(chs44); plin_ch[length(cstr("B")) + 4 + 1] = 0x01
         plin_hdr = vcat(le32i(20000630), le32i(2), attr("channels", "chlist", plin_ch),
                         attr("compression", "compression", UInt8[7]),
@@ -10512,7 +10514,9 @@ end
                         attr("lineOrder", "lineOrder", UInt8[0]), UInt8[0x00])
         plin_bytes = vcat(plin_hdr, le64(length(plin_hdr) + 8),
                           vcat(le32i(0), le32i(9), flat44(0x3C00), flat44(0x3C00), flat44(0x3C00)))
-        @test_throws ErrorException Diff3D._decode_exr(plin_bytes)
+        plin_img = Diff3D._decode_exr(plin_bytes)
+        # B (pLinear) holds 8·log(1) = 0; G and R stay 1.
+        @test all(plin_img[:, :, 3] .== 0.0) && all(plin_img[:, :, 1:2] .== 1.0)
 
         # PIZ (wavelet + Huffman): exact, complete verification against the real
         # openexr-images AllHalfValues.exr, whose 256×256 RGB pixels enumerate
@@ -10787,7 +10791,9 @@ end
             nb = comp == 3 ? cld(H, 16) : H
             vcat(hdr, fill(0x00, nb * 8))   # header is enough to reach the comp check
         end
-        @test_throws ErrorException Diff3D._decode_exr(build_exr_comp(2, 2, chs, zero2, 8))  # DWA unsupported
+        # DWAA header whose offset table points at the magic number (DWA itself
+        # is decoded since 2.1; see test/audit3c_codecs.jl).
+        @test_throws ErrorException Diff3D._decode_exr(build_exr_comp(2, 2, chs, zero2, 8))
         @test_throws ErrorException Diff3D._decode_exr(build_exr_none(1, 1, [("Z", 2)], Dict("Z" => zeros(1, 1))))  # no R/G/B/Y
         @test_throws ErrorException Diff3D._decode_exr(build_exr_none(1, 1, chs, Dict("R" => zeros(1, 1), "G" => zeros(1, 1), "B" => zeros(1, 1)); version=(2 | 0x200)))
         @test_throws ErrorException Diff3D._decode_exr(UInt8[0, 1, 2, 3, 4, 5, 6, 7])

@@ -481,7 +481,10 @@ end
     # Dimensions beyond DEFLATE's 1032:1 expansion of the file are rejected
     # before any allocation.
     @test_throws "exceed the" Diff3D._decode_ktx2(_a3c_ktx2(60000, 60000, z, 0; scheme=3))
-    @test_throws "scheme 2 (Zstandard) is not supported" Diff3D._decode_ktx2(
+    # Scheme 2 (Zstandard) is decoded since 2.1, as three.js KTX2Loader.js
+    # decodes it through zstddec (test/audit3c_codecs.jl); a zlib stream
+    # under it is not a Zstandard frame.
+    @test_throws "KTX2 Zstandard level 0 data is invalid: Zstandard: unknown frame magic number" Diff3D._decode_ktx2(
         _a3c_ktx2(3, 2, z, 24; scheme=2))
     @test_throws "scheme 1 (BasisLZ) is not supported" Diff3D._decode_ktx2(
         _a3c_ktx2(3, 2, z, 24; scheme=1))
