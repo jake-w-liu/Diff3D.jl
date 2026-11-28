@@ -3165,6 +3165,84 @@ mutable struct _DAEVisualScene
     build::Union{Nothing,Group}
 end
 
+"""
+    ColladaJoint
+
+A joint of a COLLADA kinematics model: the `<revolute>` or `<prismatic>`
+element of a `<joint>`, as three.js r186
+`ColladaParser.parseKinematicsJointParameter` reads it. Fields:
+
+- `sid::Union{Nothing,String}`, `name::String`: that element's attributes
+  (`name` is `""` when absent);
+- `type::String`: `"revolute"` (values are angles in degrees) or
+  `"prismatic"` (values are distances along the axis);
+- `axis::Vec3{Float64}`: the `<axis>` as written, not normalised (a missing
+  component is `NaN`, as three.js's `undefined` is in arithmetic);
+- `limits::@NamedTuple{min::Float64, max::Float64}`: the `<limits>` `min` and
+  `max` (both 0 without `<limits>`);
+- `static::Bool`: `limits.min >= limits.max`, a joint that cannot move;
+- `zero_position::Float64`: 0, the value the joint starts at;
+- `middle_position::Float64`: `(limits.min + limits.max) / 2`.
+"""
+struct ColladaJoint
+    sid::Union{Nothing,String}
+    name::String
+    type::String
+    axis::Vec3{Float64}
+    limits::@NamedTuple{min::Float64, max::Float64}
+    static::Bool
+    zero_position::Float64
+    middle_position::Float64
+end
+
+# A transform child of a node as buildTransformList reads it: `values` are
+# parseFloats of its text, a missing number being NaN.
+struct _DAEKinTransform
+    sid::Union{Nothing,String}
+    type::String
+    values::Vector{Float64}
+end
+
+# jointMap[jointIndex] of setupKinematics without its position.
+struct _DAEJointBinding
+    object::AbstractObject3D
+    transforms::Vector{_DAEKinTransform}
+    joint::ColladaJoint
+end
+
+"""
+    ColladaKinematics
+
+The kinematics of a COLLADA asset (the `kinematics` field of a
+[`ColladaAsset`](@ref)), as three.js r186 `ColladaComposer.setupKinematics`
+builds it from the first `<kinematics_model>` and the first
+`<instance_kinematics_scene>`. Fields:
+
+- `joints::Dict{String,Union{Nothing,ColladaJoint}}`: the model's joints by
+  `sid` (`nothing` for an `<instance_joint>` of an undefined joint or a
+  `<joint>` without `<revolute>`/`<prismatic>`), three.js `kinematics.joints`;
+- `joint_names::Vector{String}`: their keys in JavaScript object key order.
+
+Read and drive the joints bound to the visual scene with
+[`collada_joint_value`](@ref) and [`collada_set_joint_value!`](@ref).
+"""
+struct ColladaKinematics
+    joints::Dict{String,Union{Nothing,ColladaJoint}}
+    joint_names::Vector{String}
+    bindings::Dict{String,_DAEJointBinding}
+    positions::Dict{String,Float64}
+end
+
+struct _DAEKinematicsModel
+    joints::_DAEObj{Union{Nothing,ColladaJoint}}
+end
+
+# A bind_joint_axis: the sid it targets and the joint index from its axis param.
+struct _DAEBindJointAxis
+    target::String
+    joint_index::String
+end
+
 mutable struct _DAEState
     doc::_XMLDoc
     base_path::String
@@ -3179,6 +3257,9 @@ mutable struct _DAEState
     geometries::_DAEObj{_DAEGeometry}
     nodes::_DAEObj{_DAENode}
     visual_scenes::_DAEObj{_DAEVisualScene}
+    library_joints::_DAEObj{Union{Nothing,ColladaJoint}}
+    kinematics_models::_DAEObj{_DAEKinematicsModel}
+    kinematics_scenes::_DAEObj{Vector{_DAEBindJointAxis}}
     generated_ids::Int
     anonymous_animations::Int
     clip_list::Vector{AnimationClip}
@@ -3760,6 +3841,128 @@ function _dae_parse_visual_scene!(st::_DAEState, node::Int)
         push!(scene.children, _dae_parse_node!(st, c))
     end
     _dae_set!(st.visual_scenes, _dae_key(_xml_attr(doc, node, "id")), scene)
+    return nothing
+end
+
+# parseKinematicsJointParameter (ColladaParser.js:1454-1508).
+function _dae_parse_joint_parameter(doc::_XMLDoc, node::Int)
+    axis = Vec3(0.0, 0.0, 0.0)
+    lo = 0.0
+    hi = 0.0
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "axis"
+            # Vector3.fromArray: a component past the array is undefined (NaN).
+            a = _dae_floats(doc, c)
+            at(i) = i <= length(a) ? a[i] : NaN
+            axis = Vec3(at(1), at(2), at(3))
+        elseif tag == "limits"
+            max_node = _xml_descendants(doc, c, "max"; first_only=true)
+            min_node = _xml_descendants(doc, c, "min"; first_only=true)
+            (isempty(max_node) || isempty(min_node)) &&
+                _dae_error("joint limits need both <min> and <max>")
+            hi = _js_parse_float(_dae_text(doc, max_node[1]))
+            lo = _js_parse_float(_dae_text(doc, min_node[1]))
+        end
+    end
+    name = _xml_attr(doc, node, "name")
+    return ColladaJoint(_xml_attr(doc, node, "sid"), name === nothing ? "" : name, _dae_tag(doc, node),
+                        axis, (min=lo, max=hi), lo >= hi, 0.0, (lo + hi) / 2.0)
+end
+
+# parseKinematicsJoint (ColladaParser.js:1429-1452): the last <prismatic> or
+# <revolute>, or nothing (undefined).
+function _dae_parse_kinematics_joint(doc::_XMLDoc, node::Int)
+    joint = nothing
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        (tag == "prismatic" || tag == "revolute") && (joint = _dae_parse_joint_parameter(doc, c))
+    end
+    return joint
+end
+
+# parseLibraryJoint (ColladaParser.js:1367-1371).
+function _dae_parse_library_joint!(st::_DAEState, node::Int)
+    _dae_set!(st.library_joints, _dae_key(_xml_attr(st.doc, node, "id")),
+              _dae_parse_kinematics_joint(st.doc, node))
+    return nothing
+end
+
+# parseKinematicsLink and parseKinematicsAttachment (ColladaParser.js:1510-1577):
+# their transforms are never used, so only what makes three.js throw is
+# checked (an attachment_full without a joint attribute).
+function _dae_check_kinematics_link(doc::_XMLDoc, node::Int)
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "attachment_full") || continue
+        _xml_attr(doc, c, "joint") === nothing && _dae_error("a kinematics attachment_full has no joint")
+        for l in _xml_children(doc, c)
+            (doc.kind[l] == _XML_ELEMENT && _dae_tag(doc, l) == "link") && _dae_check_kinematics_link(doc, l)
+        end
+    end
+    return nothing
+end
+
+# parseKinematicsModel and parseKinematicsTechniqueCommon (ColladaParser.js:1373-1427).
+function _dae_parse_kinematics_model!(st::_DAEState, node::Int)
+    doc = st.doc
+    joints = _DAEObj{Union{Nothing,ColladaJoint}}()
+    for t in _xml_children(doc, node)
+        (doc.kind[t] == _XML_ELEMENT && _dae_tag(doc, t) == "technique_common") || continue
+        for c in _xml_children(doc, t)
+            doc.kind[c] == _XML_ELEMENT || continue
+            tag = _dae_tag(doc, c)
+            if tag == "joint"
+                _dae_set!(joints, _dae_key(_xml_attr(doc, c, "sid")), _dae_parse_kinematics_joint(doc, c))
+            elseif tag == "instance_joint"
+                url = _dae_ref(_xml_attr(doc, c, "url"), "an instance_joint")
+                _dae_set!(joints, _dae_key(_xml_attr(doc, c, "sid")), _dae_get(st.library_joints, url))
+            elseif tag == "link"
+                _dae_check_kinematics_link(doc, c)
+            end
+        end
+    end
+    _dae_set!(st.kinematics_models, _dae_key(_xml_attr(doc, node, "id")), _DAEKinematicsModel(joints))
+    return nothing
+end
+
+# The joint index of a bind_joint_axis axis param (ColladaParser.js:1727-1732):
+# the text after the last "inst_", before the first "axis", without its last
+# UTF-16 code unit.
+function _dae_joint_index(text::String)
+    r = findlast("inst_", text)
+    s = r === nothing ? text : text[nextind(text, last(r)):end]
+    r = findfirst("axis", s)
+    r === nothing || (s = s[1:prevind(s, first(r))])
+    isempty(s) && return ""
+    c = s[end]
+    UInt32(c) > 0xffff &&
+        _dae_error("the joint index of axis \"$text\" would end in half a UTF-16 surrogate pair")
+    return s[1:prevind(s, lastindex(s))]
+end
+
+# parseKinematicsScene and parseKinematicsBindJointAxis (ColladaParser.js:1687-1742).
+function _dae_parse_kinematics_scene!(st::_DAEState, node::Int)
+    doc = st.doc
+    axes = _DAEBindJointAxis[]
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "bind_joint_axis") || continue
+        target = _xml_attr(doc, c, "target")
+        target === nothing && _dae_error("a bind_joint_axis has no target")
+        slash = findlast('/', target)
+        slash === nothing || (target = target[nextind(target, slash):end])
+        # jointIndex stays undefined without an <axis>: the key "undefined".
+        joint_index = "undefined"
+        for a in _xml_children(doc, c)
+            (doc.kind[a] == _XML_ELEMENT && _dae_tag(doc, a) == "axis") || continue
+            param = _xml_descendants(doc, a, "param"; first_only=true)
+            isempty(param) && _dae_error("the axis of bind_joint_axis \"$target\" has no <param>")
+            joint_index = _dae_joint_index(_dae_text(doc, param[1]))
+        end
+        push!(axes, _DAEBindJointAxis(target, joint_index))
+    end
+    _dae_set!(st.kinematics_scenes, _dae_ref(_xml_attr(doc, node, "url"), "instance_kinematics_scene"), axes)
     return nothing
 end
 
@@ -4835,10 +5038,13 @@ end
 
 const _DAE_AXES = ("X", "Y", "Z", "ANGLE", "default")
 
-# getInterpolationInfo (ColladaComposer.js:674-710) reduced to what
-# applyInterpolation uses: true when every keyframe is STEP. BEZIER tracks
-# (InterpolateBezier) have no Diff3D counterpart and stay linear.
-function _dae_step(channels::_DAEChannels)
+# getInterpolationInfo and applyInterpolation (ColladaComposer.js:674-734):
+# :step when every keyframe is STEP; :bezier for a whole-value track (`whole`,
+# where three.js passes channelData) whose keyframes are all BEZIER and whose
+# default component has both tangent arrays, which three.js gives to
+# InterpolateBezier as track.settings (the component's in_tangent and
+# out_tangent); otherwise :linear.
+function _dae_interpolation(channels::_DAEChannels, whole::Bool)
     type = nothing
     uniform = true
     for axis in _DAE_AXES
@@ -4852,8 +5058,17 @@ function _dae_step(channels::_DAEChannels)
             end
         end
     end
-    return type == "STEP" && uniform
+    uniform && type == "STEP" && return :step
+    if whole && uniform && type == "BEZIER"
+        d = _dae_get(channels, "default")
+        d !== nothing && d.in_tangent !== nothing && d.out_tangent !== nothing && return :bezier
+    end
+    return :linear
 end
+
+# The KeyframeTrack interpolation for a mode of _dae_interpolation: Diff3D has
+# no Bezier keyframe interpolant, so a :bezier track is linear.
+_dae_track_interpolation(mode::Symbol) = mode === :bezier ? :linear : mode
 
 # getTimesForAllAxes (ColladaComposer.js:540-554).
 function _dae_all_times(channels::_DAEChannels)
@@ -4880,13 +5095,14 @@ _dae_track(label, f) = _fmt_with_context(f, "$_DAE_CONTEXT: $label")
 function _dae_vector_track!(tracks, target::AbstractObject3D, property::Symbol,
                             channels::_DAEChannels, info::_DAETransform, label::String)
     d = _dae_get(channels, "default")
-    step = _dae_step(channels) ? :step : :linear
     if d !== nothing && d.stride == 3
         times = copy(d.times)
         values = _dae_vec3s(d.values, length(times), label)
-        push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, step)))
+        mode = _dae_track_interpolation(_dae_interpolation(channels, true))
+        push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, mode)))
         return tracks
     end
+    step = _dae_interpolation(channels, false)
     times = _dae_all_times(channels)
     isempty(times) && return tracks
     for axis in ("X", "Y", "Z")
@@ -4902,7 +5118,7 @@ function _dae_vector_track!(tracks, target::AbstractObject3D, property::Symbol,
 end
 
 function _dae_quaternion_track!(tracks, target, times, quaternions, channels, label)
-    interpolation = _dae_step(channels) ? :step : :slerp
+    interpolation = _dae_interpolation(channels, false) === :step ? :step : :slerp
     push!(tracks, _dae_track(label, () -> QuaternionKeyframeTrack(target, :rotation, times,
                                                                  quaternions, interpolation)))
     return tracks
@@ -5185,6 +5401,131 @@ function _dae_setup_animations!(st::_DAEState)
     return nothing
 end
 
+# ------------------------------ kinematics ------------------------------
+
+# The value querySelector('[attr="' + value + '"]') matches: the CSS string
+# token with its escapes decoded (CSS Syntax 3, "consume a string token" and
+# "consume an escaped code point"). A quote or line break that is not escaped
+# leaves the selector invalid (three.js throws a SyntaxError).
+function _dae_css_string(value::String, what::String)
+    occursin('\\', value) || any(c -> c == '"' || c == '\n' || c == '\r' || c == '\f', value) ||
+        return value
+    out = IOBuffer()
+    s = collect(value)
+    i = 1
+    n = length(s)
+    ishex(c) = ('0' <= c <= '9') || ('a' <= c <= 'f') || ('A' <= c <= 'F')
+    while i <= n
+        c = s[i]
+        if c == '"' || c == '\n' || c == '\r' || c == '\f'
+            _dae_error("$what \"$value\" makes an invalid CSS attribute selector")
+        elseif c != '\\'
+            write(out, c)
+            i += 1
+            continue
+        end
+        if i == n
+            # The final backslash escapes the closing quote: the string runs
+            # on to the end of the selector, which closes it.
+            write(out, "\"]")
+            break
+        end
+        d = s[i + 1]
+        if d == '\n' || d == '\f'
+            i += 2                                   # an escaped newline is dropped
+        elseif d == '\r'
+            i += (i + 2 <= n && s[i + 2] == '\n') ? 3 : 2
+        elseif ishex(d)
+            j = i + 1
+            code = UInt32(0)
+            while j <= n && j <= i + 6 && ishex(s[j])
+                code = code * UInt32(16) + UInt32(parse(Int, s[j]; base=16))
+                j += 1
+            end
+            # one whitespace after the digits belongs to the escape
+            if j <= n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\f')
+                j += 1
+            elseif j <= n && s[j] == '\r'
+                j += (j + 1 <= n && s[j + 1] == '\n') ? 2 : 1
+            end
+            write(out, (code == 0 || 0xd800 <= code <= 0xdfff || code > 0x10ffff) ? '�' : Char(code))
+            i = j
+        else
+            write(out, d)
+            i += 2
+        end
+    end
+    return String(take!(out))
+end
+
+# The first element under the root, in document order, for each value of
+# attribute `name` (collada.querySelector('[name="value"]')).
+function _dae_attr_index(doc::_XMLDoc, name::String)
+    index = Dict{String,Int}()
+    for node in eachindex(doc.kind)
+        (doc.kind[node] == _XML_ELEMENT && node != doc.root) || continue
+        value = _xml_attr(doc, node, name)
+        value === nothing || haskey(index, value) || (index[value] = node)
+    end
+    return index
+end
+
+# buildTransformList (ColladaComposer.js:2196-2251) of the element whose id
+# querySelector('[id="' + node.id + '"]') finds.
+function _dae_transform_list(st::_DAEState, ids::Dict{String,Int}, element::Int)
+    doc = st.doc
+    id = something(_xml_attr(doc, element, "id"), "")
+    xml = get(ids, _dae_css_string(id, "the id of an element bound to a joint"), 0)
+    xml == 0 && _dae_error("no element has the id \"$id\" of an element bound to a joint")
+    transforms = _DAEKinTransform[]
+    for c in _xml_children(doc, xml)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        tag in ("matrix", "translate", "scale", "rotate") || continue
+        push!(transforms, _DAEKinTransform(_xml_attr(doc, c, "sid"), tag, _dae_floats(doc, c)))
+    end
+    _dae_work!(st, length(transforms) + 1)
+    return transforms
+end
+
+# setupKinematics (ColladaComposer.js:2015-2076): the first kinematics model
+# and kinematics scene (JavaScript key order), joints connected to the objects
+# of the first visual scene named like the element that holds each
+# bind_joint_axis target (the last such object in traversal order).
+function _dae_setup_kinematics(st::_DAEState)
+    (isempty(st.kinematics_models) || isempty(st.kinematics_scenes)) && return nothing
+    model = st.kinematics_models.dict[first(_dae_keys(st.kinematics_models))]
+    axes = st.kinematics_scenes.dict[first(_dae_keys(st.kinematics_scenes))]
+    isempty(st.visual_scenes) && _dae_error("the document has kinematics but no visual scene")
+    visual = st.visual_scenes.dict[first(_dae_keys(st.visual_scenes))]
+    bindings = Dict{String,_DAEJointBinding}()
+    positions = Dict{String,Float64}()
+    if !isempty(axes)
+        doc = st.doc
+        sids = _dae_attr_index(doc, "sid")
+        ids = _dae_attr_index(doc, "id")
+        named = Dict{String,AbstractObject3D}()
+        traverse(visual.build, o -> (named[o.name] = o; _dae_work!(st, 1)))
+        for axis in axes
+            target = get(sids, _dae_css_string(axis.target, "bind_joint_axis target"), 0)
+            target == 0 && continue
+            element = doc.parent[target]
+            name = _xml_attr(doc, element, "name")
+            joint = _dae_get(model.joints, axis.joint_index)
+            transforms = _dae_transform_list(st, ids, element)
+            object = name === nothing ? nothing : get(named, name, nothing)
+            object === nothing && continue
+            joint === nothing &&
+                _dae_error("bind_joint_axis \"$(axis.target)\" binds joint \"$(axis.joint_index)\", " *
+                           "which the kinematics model does not define")
+            bindings[axis.joint_index] = _DAEJointBinding(object, transforms, joint)
+            positions[axis.joint_index] = joint.zero_position
+        end
+    end
+    joints = Dict{String,Union{Nothing,ColladaJoint}}(k => model.joints.dict[k] for k in model.joints.keys)
+    return ColladaKinematics(joints, _dae_keys(model.joints), bindings, positions)
+end
+
 """
     ColladaAsset
 
@@ -5196,11 +5537,109 @@ What [`parse_collada`](@ref) and [`load_collada`](@ref) return, as three.js
   the asset's `unit meter` (an empty [`Scene`](@ref) for empty text);
 - `animations`: a vector of [`AnimationClip`](@ref), one per
   `<animation_clip>`, or a single clip named `"default"` holding every
-  animation when the document has animations but no clips.
+  animation when the document has animations but no clips;
+- `kinematics`: a [`ColladaKinematics`](@ref) when the document has a
+  `<kinematics_model>` and an `<instance_kinematics_scene>` (three.js
+  `kinematics`), otherwise `nothing` (three.js returns an empty object).
+
+`ColladaAsset(scene, animations)` makes an asset without kinematics.
 """
 struct ColladaAsset
     scene::AbstractObject3D
     animations::Vector{AnimationClip}
+    kinematics::Union{Nothing,ColladaKinematics}
+end
+ColladaAsset(scene::AbstractObject3D, animations::Vector{AnimationClip}) =
+    ColladaAsset(scene, animations, nothing)
+
+function _dae_binding(asset::ColladaAsset, joint::Union{AbstractString,Integer})
+    kinematics = asset.kinematics
+    kinematics === nothing && _dae_error("the asset has no kinematics")
+    # A JavaScript object key: an integer is its decimal string.
+    key = String(string(joint))
+    binding = get(kinematics.bindings, key, nothing)
+    binding === nothing && _dae_error("joint \"$key\" is not bound to an object of the visual scene")
+    return kinematics, key, binding
+end
+
+"""
+    collada_joint_value(asset::ColladaAsset, joint) -> Float64
+
+The value of kinematics joint `joint` of a loaded COLLADA asset, three.js
+r186 `kinematics.getJointValue(jointIndex)`: the joint's `zero_position` (0)
+until [`collada_set_joint_value!`](@ref) sets it. `joint` is the joint's key
+in [`ColladaKinematics`](@ref)`.joints` (its `sid`, the joint index of a
+`bind_joint_axis`); an integer is converted to its decimal string, as a
+JavaScript object key is.
+
+Raises an `ArgumentError` when the asset has no kinematics or no
+`bind_joint_axis` connected that joint to an object of the visual scene
+(three.js warns and returns `undefined`).
+"""
+function collada_joint_value(asset::ColladaAsset, joint::Union{AbstractString,Integer})
+    kinematics, key, _ = _dae_binding(asset, joint)
+    return kinematics.positions[key]
+end
+
+"""
+    collada_set_joint_value!(asset::ColladaAsset, joint, value::Real) -> ColladaAsset
+
+Move kinematics joint `joint` of a loaded COLLADA asset to `value`, as
+three.js r186 `kinematics.setJointValue(jointIndex, value)` does: the object
+bound to the joint gets the product, in document order, of the transforms
+of its COLLADA node, where each transform whose `sid` contains `joint`
+becomes the joint's motion (a rotation by `value` degrees about the joint
+axis for a revolute joint, a translation by `value` times the axis for a
+prismatic one), decomposed into its position, rotation and scale. `joint`
+is a key as in [`collada_joint_value`](@ref), which returns `value`
+afterwards.
+
+Where three.js warns and changes nothing, an `ArgumentError` is raised: a
+joint that is not bound, a value outside the joint's limits, or a static
+joint. A value that is not finite, or transforms that give a matrix that is
+not finite, raise too; the object is not changed when an error is raised.
+"""
+function collada_set_joint_value!(asset::ColladaAsset, joint::Union{AbstractString,Integer}, value::Real)
+    kinematics, key, binding = _dae_binding(asset, joint)
+    j = binding.joint
+    v = Float64(value)
+    isfinite(v) || _dae_error("joint \"$key\" value $v is not finite")
+    (v > j.limits.max || v < j.limits.min) &&
+        _dae_error("joint \"$key\" value $v is outside of its limits " *
+                   "(min: $(_fmt_number(j.limits.min)), max: $(_fmt_number(j.limits.max)))")
+    j.static && _dae_error("joint \"$key\" is static")
+    m = Mat4{Float64}()
+    for t in binding.transforms
+        a = t.values
+        at(i) = i <= length(a) ? a[i] : NaN
+        if t.sid !== nothing && !isempty(t.sid) && occursin(key, t.sid)
+            axis = j.axis
+            m = m * (j.type == "revolute" ? _dae_rotation(axis.x, axis.y, axis.z, v * _DAE_DEG2RAD) :
+                     _dae_translation(axis.x * v, axis.y * v, axis.z * v))
+        elseif t.type == "matrix"
+            # Matrix4.fromArray(array).transpose(): the values row by row.
+            m = m * Mat4{Float64}(ntuple(k -> at(4 * ((k - 1) % 4) + (k - 1) ÷ 4 + 1), 16))
+        elseif t.type == "translate"
+            m = m * _dae_translation(at(1), at(2), at(3))
+        elseif t.type == "scale"
+            m = m * _dae_scaling(at(1), at(2), at(3))
+        else
+            m = m * _dae_rotation(at(1), at(2), at(3), at(4) * _DAE_DEG2RAD)
+        end
+    end
+    # object.matrix.decompose(position, quaternion, scale), checked before
+    # anything is changed.
+    position, quaternion, scale = mat4_decompose(m)
+    rotation = euler_from_quaternion(quaternion)
+    all(isfinite, (position.x, position.y, position.z, scale.x, scale.y, scale.z,
+                   rotation.x, rotation.y, rotation.z)) ||
+        _dae_error("joint \"$key\" value $v gives a transform that is not finite")
+    object = binding.object
+    object.position = position
+    object.rotation = rotation
+    object.scale = scale
+    kinematics.positions[key] = v
+    return asset
 end
 
 """
@@ -5268,8 +5707,29 @@ levels or more than 250000 objects. Other differences from three.js:
 - a skinned geometry under `instance_geometry` is a [`Mesh`](@ref); images
   that cannot be found or decoded raise instead of leaving an empty texture.
 
-Kinematics (`library_kinematics_models`, `instance_kinematics_scene`) and
-morph controllers are not read; `ColladaAsset` has no `kinematics` field.
+Kinematics are read as three.js reads them: `library_joints`,
+`library_kinematics_models` (`<joint>` and `<instance_joint>` with
+`<revolute>` or `<prismatic>`, `axis` and `limits`) and the
+`<instance_kinematics_scene>` of `<scene>`, whose `bind_joint_axis` elements
+connect joints to visual-scene objects; the result is the asset's
+`kinematics` (a [`ColladaKinematics`](@ref)), driven with
+[`collada_joint_value`](@ref) and [`collada_set_joint_value!`](@ref).
+Kinematics links and `library_physics_models`, which three.js parses but
+never uses, are not returned. Targets and ids are matched as three.js's
+`querySelector('[sid="…"]')` matches them, CSS escapes decoded; one that
+makes the selector invalid (an unescaped quote or line break), an element
+bound to a joint whose id no element has, and a joint bound to an object
+but not defined by the model raise an `ArgumentError`.
+
+Morph controllers are not built, as in three.js r186 (`ColladaParser` warns
+"Morph target animation not supported yet"): an `instance_controller` of a
+morph controller raises an `ArgumentError` where three.js throws a
+`TypeError`.
+
+Whole-value `BEZIER` translate and scale tracks keep their parsed
+`IN_TANGENT`/`OUT_TANGENT` data but are interpolated linearly, since
+Diff3D has no Bezier keyframe interpolant (three.js uses
+`InterpolateBezier`).
 """
 function parse_collada(text::AbstractString; base_path::AbstractString=".")
     if isempty(text)
@@ -5284,6 +5744,8 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
                    _DAEObj{_DAEController}(), _DAEObj{String}(), _DAEObj{_DAEEffect}(),
                    _DAEObj{_DAEMaterial}(), _DAEObj{_DAECamera}(), _DAEObj{_DAELight}(),
                    _DAEObj{_DAEGeometry}(), _DAEObj{_DAENode}(), _DAEObj{_DAEVisualScene}(),
+                   _DAEObj{Union{Nothing,ColladaJoint}}(), _DAEObj{_DAEKinematicsModel}(),
+                   _DAEObj{Vector{_DAEBindJointAxis}}(),
                    0, 0, AnimationClip[], _DAEObj{_DAEObj{_DAEChannels}}(),
                    Dict{String,Dict{String,Group}}(), nothing, Dict{String,Array{Float64,3}}(),
                    0, 0, 0)
@@ -5308,6 +5770,11 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
     _dae_parse_library!(_dae_parse_geometry!, st, root, "library_geometries", "geometry")
     _dae_parse_library!(_dae_parse_node!, st, root, "library_nodes", "node")
     _dae_parse_library!(_dae_parse_visual_scene!, st, root, "library_visual_scenes", "visual_scene")
+    _dae_parse_library!(_dae_parse_library_joint!, st, root, "library_joints", "joint")
+    _dae_parse_library!(_dae_parse_kinematics_model!, st, root, "library_kinematics_models", "kinematics_model")
+    # library_physics_models (parsePhysicsModel) is read without effect and
+    # cannot make three.js throw.
+    _dae_parse_library!(_dae_parse_kinematics_scene!, st, root, "scene", "instance_kinematics_scene")
     # ColladaComposer.compose (ColladaComposer.js:78-105): buildLibrary builds
     # every entry again, even one built on demand before.
     for id in _dae_keys(st.animations)
@@ -5335,6 +5802,7 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
         st.visual_scenes.dict[id].build = _dae_build_visual_scene(st, st.visual_scenes.dict[id])
     end
     _dae_setup_animations!(st)
+    kinematics = _dae_setup_kinematics(st)
     # parseScene (ColladaComposer.js:2792-2797).
     scene_node = _xml_first_child_element(doc, root, "scene")
     scene_node == 0 && _dae_error("the document has no <scene> element")
@@ -5347,7 +5815,7 @@ function parse_collada(text::AbstractString; base_path::AbstractString=".")
     scene = visual.build
     up_axis == "Z_UP" && (scene.rotation = Euler(-π / 2, 0.0, 0.0))
     scene.scale = scene.scale * unit
-    return ColladaAsset(scene, st.clip_list)
+    return ColladaAsset(scene, st.clip_list, kinematics)
 end
 
 """
