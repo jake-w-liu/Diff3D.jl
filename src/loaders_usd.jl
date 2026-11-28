@@ -1448,3 +1448,849 @@ function _usda_parse_data(text::String)
     _usda_infer_element_size!(specs)
     return specs
 end
+
+# ============================== USDC ==============================
+# USDCParser.js reads the binary crate. Diff3D builds the same data model
+# with every read bounds-checked; a corrupt crate raises an ArgumentError
+# where three.js reads zeros or stops short (its LZ4 decoder truncates
+# silently, out-of-range token and path indices become ""). Values three.js
+# reads wrongly or not at all follow the crate format (see `parse_usd`):
+# negative inlined ints (USDCParser.js:1139 returns the unsigned bits),
+# inlined halves and double/half vectors (USDCParser.js:1229 returns the raw
+# payload), non-inlined strings (USDCParser.js:1331 indexes the token table
+# with a string index), dictionaries (USDCParser.js:1424 reads a nonexistent
+# `reader.position`), list ops other than paths and the reference and payload
+# arcs (USDCParser.js:1476, 1557 return null), the array types
+# USDCParser.js:1721 skips, and compressed int64, double and half arrays
+# (USDCParser.js:1797).
+
+const _USDC_BOOL = 1
+const _USDC_UCHAR = 2
+const _USDC_INT = 3
+const _USDC_UINT = 4
+const _USDC_INT64 = 5
+const _USDC_UINT64 = 6
+const _USDC_HALF = 7
+const _USDC_FLOAT = 8
+const _USDC_DOUBLE = 9
+const _USDC_STRING = 10
+const _USDC_TOKEN = 11
+const _USDC_ASSET = 12
+const _USDC_MATRIX2D = 13
+const _USDC_MATRIX3D = 14
+const _USDC_MATRIX4D = 15
+const _USDC_QUATD = 16
+const _USDC_QUATF = 17
+const _USDC_QUATH = 18
+const _USDC_VEC2D = 19
+const _USDC_VEC4I = 30
+const _USDC_DICTIONARY = 31
+const _USDC_TOKEN_LISTOP = 32
+const _USDC_STRING_LISTOP = 33
+const _USDC_PATH_LISTOP = 34
+const _USDC_REFERENCE_LISTOP = 35
+const _USDC_INT_LISTOP = 36
+const _USDC_INT64_LISTOP = 37
+const _USDC_UINT_LISTOP = 38
+const _USDC_UINT64_LISTOP = 39
+const _USDC_PATH_VECTOR = 40
+const _USDC_TOKEN_VECTOR = 41
+const _USDC_SPECIFIER = 42
+const _USDC_PERMISSION = 43
+const _USDC_VARIABILITY = 44
+const _USDC_VARIANT_SELECTION = 45
+const _USDC_TIME_SAMPLES = 46
+const _USDC_PAYLOAD = 47
+const _USDC_DOUBLE_VECTOR = 48
+const _USDC_STRING_VECTOR = 50
+const _USDC_VALUE_BLOCK = 51
+const _USDC_PAYLOAD_LISTOP = 55
+const _USDC_TIMECODE = 56
+const _USDC_ANIMATION_BLOCK = 60
+
+# Vec2d (19) through Vec4i (30): (components, scalar kind) with kind
+# :d double, :f float, :h half, :i int.
+const _USDC_VEC_SHAPES = ((2, :d), (2, :f), (2, :h), (2, :i), (3, :d), (3, :f), (3, :h), (3, :i),
+                          (4, :d), (4, :f), (4, :h), (4, :i))
+
+# Value nesting (time samples and dictionaries hold values) is bounded.
+const _USDC_MAX_DEPTH = 64
+
+mutable struct _USDCReader
+    data::Vector{UInt8}
+    major::Int
+    minor::Int
+    patch::Int
+    tokens::Vector{String}
+    strings::Vector{UInt32}
+    field_tokens::Vector{Int32}
+    field_reps::Vector{UInt64}
+    field_sets::Vector{UInt32}
+    paths::Vector{String}
+    cache::Dict{Int,Any}
+end
+
+@noinline _usdc_error(msg::AbstractString) = _usd_error("USDC: $msg")
+
+@inline function _usdc_check(r::_USDCReader, offset::Integer, n::Integer, what::AbstractString)
+    (offset >= 0 && n >= 0 && Int128(offset) + Int128(n) <= length(r.data)) ||
+        _usdc_error("$what at offset $offset ($n bytes) is outside the $(length(r.data))-byte file")
+    return nothing
+end
+
+@inline function _usdc_load(::Type{T}, data::Vector{UInt8}, offset::Int) where {T}
+    # Little-endian load of a bits type at a 0-based offset already checked.
+    v = zero(T)
+    @inbounds for k in sizeof(T):-1:1
+        v = (v << 8) | T(data[offset + k])
+    end
+    return v
+end
+
+@inline _usdc_u8(r::_USDCReader, o::Integer, what) = (_usdc_check(r, o, 1, what); r.data[o + 1])
+@inline _usdc_u16(r::_USDCReader, o::Integer, what) = (_usdc_check(r, o, 2, what); _usdc_load(UInt16, r.data, Int(o)))
+@inline _usdc_u32(r::_USDCReader, o::Integer, what) = (_usdc_check(r, o, 4, what); _usdc_load(UInt32, r.data, Int(o)))
+@inline _usdc_u64(r::_USDCReader, o::Integer, what) = (_usdc_check(r, o, 8, what); _usdc_load(UInt64, r.data, Int(o)))
+@inline _usdc_i64(r::_USDCReader, o::Integer, what) = reinterpret(Int64, _usdc_u64(r, o, what))
+@inline _usdc_f32(r::_USDCReader, o::Integer, what) = Float64(reinterpret(Float32, _usdc_u32(r, o, what)))
+@inline _usdc_f64(r::_USDCReader, o::Integer, what) = reinterpret(Float64, _usdc_u64(r, o, what))
+@inline _usdc_half(bits::UInt16) = Float64(reinterpret(Float16, bits))
+
+# A count read as uint64 that must fit in what remains of the file at
+# `bytes_each` bytes per item.
+function _usdc_count(r::_USDCReader, o::Integer, bytes_each::Int, what::AbstractString)
+    n = _usdc_u64(r, o, what)
+    n <= UInt64(length(r.data)) ÷ UInt64(max(bytes_each, 1)) ||
+        _usdc_error("$what count $n does not fit in the file")
+    return Int(n)
+end
+
+# A count of items stored compressed: integer coding packs an item in two
+# bits at best and LZ4 expands at most 255 times, so a count above 1020
+# items per byte of the file is corrupt.
+function _usdc_packed_count(r::_USDCReader, o::Integer, what::AbstractString)
+    n = _usdc_u64(r, o, what)
+    n <= UInt64(1020) * UInt64(length(r.data)) || _usdc_error("$what count $n does not fit in the file")
+    return Int(n)
+end
+
+# ---- LZ4 (TfFastCompression) ----
+
+# One LZ4 block from src[ipos:iend] (1-based) into out starting at opos;
+# returns the next output position. Every literal and match must stay inside
+# both buffers.
+function _usdc_lz4_block!(out::Vector{UInt8}, opos::Int, src::Vector{UInt8}, ipos::Int, iend::Int)
+    oend = length(out)
+    ostart = opos
+    @inbounds while ipos <= iend
+        token = src[ipos]
+        ipos += 1
+        lit = Int(token >> 4)
+        if lit == 15
+            while true
+                ipos <= iend || _usdc_error("an LZ4 literal length runs past its block")
+                b = src[ipos]
+                ipos += 1
+                lit += b
+                b == 0xff || break
+            end
+        end
+        ipos + lit - 1 <= iend || _usdc_error("LZ4 literals run past their block")
+        opos + lit - 1 <= oend || _usdc_error("LZ4 literals overrun the declared size")
+        copyto!(out, opos, src, ipos, lit)
+        ipos += lit
+        opos += lit
+        ipos > iend && break                      # the last sequence has no match
+        ipos + 1 <= iend || _usdc_error("an LZ4 match offset runs past its block")
+        offset = Int(src[ipos]) | (Int(src[ipos + 1]) << 8)
+        ipos += 2
+        offset == 0 && _usdc_error("an LZ4 match has offset 0")
+        ml = Int(token & 0x0f) + 4
+        if ml == 19
+            while true
+                ipos <= iend || _usdc_error("an LZ4 match length runs past its block")
+                b = src[ipos]
+                ipos += 1
+                ml += b
+                b == 0xff || break
+            end
+        end
+        opos - offset >= ostart || _usdc_error("an LZ4 match reaches before the start of the output")
+        opos + ml - 1 <= oend || _usdc_error("an LZ4 match overruns the declared size")
+        m = opos - offset
+        for k in 0:(ml - 1)
+            out[opos + k] = out[m + k]
+        end
+        opos += ml
+    end
+    return opos
+end
+
+# TfFastCompression::DecompressFromBuffer on file bytes [offset, offset+size)
+# into at most `capacity` bytes; returns the decoded bytes. A chunked buffer
+# (byte 0 = chunk count) holds int32 chunk sizes, and each chunk continues the
+# output where the previous one ended (USDCParser.js:227 assumes 64 KiB
+# chunks; OpenUSD's chunks are LZ4_MAX_INPUT_SIZE).
+function _usdc_decompress(r::_USDCReader, offset::Integer, size::Integer, capacity::Integer, what::AbstractString)
+    _usdc_check(r, offset, size, what)
+    size >= 1 || _usdc_error("$what is an empty compressed buffer")
+    # LZ4 cannot expand its input by more than 255 times, which bounds the
+    # buffer whatever size the file declares.
+    out = Vector{UInt8}(undef, min(Int(capacity), 255 * Int(size) + 64))
+    src = r.data
+    first = Int(offset) + 1
+    last = Int(offset + size)
+    nchunks = Int(src[first])
+    if nchunks == 0
+        n = _usdc_lz4_block!(out, 1, src, first + 1, last) - 1
+    else
+        header = first + 1
+        body = header + 4 * nchunks
+        body - 1 <= last || _usdc_error("$what chunk table runs past its buffer")
+        opos = 1
+        for c in 0:(nchunks - 1)
+            csize = Int(reinterpret(Int32, _usdc_load(UInt32, src, header + 4c - 1)))
+            (csize >= 0 && body + csize - 1 <= last) || _usdc_error("$what chunk $c runs past its buffer")
+            opos = _usdc_lz4_block!(out, opos, src, body, body + csize - 1)
+            body += csize
+        end
+        n = opos - 1
+    end
+    resize!(out, n)
+    return out
+end
+
+# Usd_IntegerCompression: a common value, 2-bit codes, then the deltas
+# (int8/int16/int32 for 32-bit integers, int16/int32/int64 for 64-bit ones).
+function _usdc_decode_ints(::Type{T}, enc::Vector{UInt8}, n::Int, what::AbstractString) where {T}
+    W = sizeof(T)
+    S = W == 4 ? (Int8, Int16, Int32) : (Int16, Int32, Int64)
+    out = Vector{T}(undef, n)
+    n == 0 && return out
+    ncodes = (2n + 7) >> 3
+    length(enc) >= W + ncodes || _usdc_error("$what integer codes are truncated")
+    common = reinterpret(signed(T), _usdc_load(T, enc, 0))
+    codes = W
+    vints = W + ncodes
+    prev = zero(signed(T))
+    len = length(enc)
+    @inbounds for i in 1:n
+        code = (enc[codes + ((i - 1) >> 2) + 1] >> (2 * ((i - 1) & 3))) & 0x03
+        if code == 0
+            delta = common
+        else
+            D = S[code]
+            vints + sizeof(D) <= len || _usdc_error("$what integer deltas are truncated")
+            delta = signed(T)(reinterpret(D, _usdc_load(unsigned(D), enc, vints)))
+            vints += sizeof(D)
+        end
+        prev += delta
+        out[i] = reinterpret(T, prev)
+    end
+    return out
+end
+
+# A compressed integer array of n items stored as u64 size + buffer at `o`;
+# returns (values, offset after).
+function _usdc_compressed_ints(r::_USDCReader, ::Type{T}, o::Integer, n::Int, what::AbstractString) where {T}
+    size = _usdc_count(r, o, 1, what)
+    W = sizeof(T)
+    n <= 255 * size * 4 || _usdc_error("$what declares $n integers in $size bytes")
+    enc = n == 0 ? UInt8[] : _usdc_decompress(r, o + 8, size, n * W + ((2n + 7) >> 3) + W, what)
+    return _usdc_decode_ints(T, enc, n, what), Int(o) + 8 + size
+end
+
+# ---- structure ----
+
+function _usdc_token(r::_USDCReader, i::Integer, what::AbstractString)
+    (0 <= i < length(r.tokens)) || _usdc_error("$what token index $i is out of range")
+    return r.tokens[i + 1]
+end
+
+function _usdc_string(r::_USDCReader, i::Integer, what::AbstractString)
+    (0 <= i < length(r.strings)) || _usdc_error("$what string index $i is out of range")
+    return _usdc_token(r, r.strings[i + 1], what)
+end
+
+function _usdc_path(r::_USDCReader, i::Integer, what::AbstractString)
+    (0 <= i < length(r.paths) && !isempty(r.paths[i + 1])) || _usdc_error("$what path index $i is out of range")
+    return r.paths[i + 1]
+end
+
+function _usdc_split_tokens(bytes::AbstractVector{UInt8}, n::Int)
+    tokens = Vector{String}(undef, n)
+    s = 1
+    len = length(bytes)
+    for i in 1:n
+        e = s
+        while e <= len && bytes[e] != 0x00
+            e += 1
+        end
+        tokens[i] = s > len ? "" : _utf8_replace_invalid(String(bytes[s:(e - 1)]))
+        s = e + 1
+    end
+    return tokens
+end
+
+@inline _usdc_old(r::_USDCReader) = r.major == 0 && r.minor < 4
+
+function _usdc_read_tokens!(r::_USDCReader, sec)
+    sec === nothing && return
+    o = sec[1]
+    # Each token takes at least its NUL byte of the (decompressed) table.
+    n = _usdc_u64(r, o, "TOKENS")
+    if _usdc_old(r)
+        nbytes = _usdc_count(r, o + 8, 1, "TOKENS")
+        _usdc_check(r, o + 16, nbytes, "TOKENS")
+        n <= UInt64(nbytes) || _usdc_error("TOKENS declares $n tokens in $nbytes bytes")
+        r.tokens = _usdc_split_tokens(view(r.data, (o + 17):(o + 16 + nbytes)), Int(n))
+    else
+        usize = _usdc_u64(r, o + 8, "TOKENS")
+        csize = _usdc_count(r, o + 16, 1, "TOKENS")
+        usize <= UInt64(255 * csize + 64) || _usdc_error("TOKENS declare $usize bytes from $csize compressed bytes")
+        bytes = _usdc_decompress(r, o + 24, csize, Int(usize), "TOKENS")
+        length(bytes) == usize || _usdc_error("TOKENS decompress to $(length(bytes)) bytes, not $usize")
+        n <= usize || _usdc_error("TOKENS declares $n tokens in $usize bytes")
+        r.tokens = _usdc_split_tokens(bytes, Int(n))
+    end
+end
+
+function _usdc_read_strings!(r::_USDCReader, sec)
+    sec === nothing && return
+    o = sec[1]
+    n = _usdc_count(r, o, 4, "STRINGS")
+    _usdc_check(r, o + 8, 4n, "STRINGS")
+    r.strings = UInt32[_usdc_load(UInt32, r.data, o + 8 + 4i) for i in 0:(n - 1)]
+end
+
+function _usdc_read_fields!(r::_USDCReader, sec)
+    sec === nothing && return
+    o, size = sec
+    if _usdc_old(r)
+        n = size ÷ 12
+        _usdc_check(r, o, 12n, "FIELDS")
+        r.field_tokens = Int32[reinterpret(Int32, _usdc_load(UInt32, r.data, o + 12i)) for i in 0:(n - 1)]
+        r.field_reps = UInt64[_usdc_load(UInt64, r.data, o + 12i + 4) for i in 0:(n - 1)]
+    else
+        n = _usdc_packed_count(r, o, "FIELDS")
+        tokens, o2 = _usdc_compressed_ints(r, Int32, o + 8, n, "FIELDS token indices")
+        rsize = _usdc_count(r, o2, 1, "FIELDS")
+        reps = _usdc_decompress(r, o2 + 8, rsize, 8n, "FIELDS value reps")
+        length(reps) == 8n || _usdc_error("FIELDS value reps decompress to $(length(reps)) bytes, not $(8n)")
+        r.field_tokens = tokens
+        r.field_reps = UInt64[_usdc_load(UInt64, reps, 8i) for i in 0:(n - 1)]
+    end
+end
+
+function _usdc_read_field_sets!(r::_USDCReader, sec)
+    sec === nothing && return
+    o, size = sec
+    if _usdc_old(r)
+        n = size ÷ 4
+        _usdc_check(r, o, 4n, "FIELDSETS")
+        r.field_sets = UInt32[_usdc_load(UInt32, r.data, o + 4i) for i in 0:(n - 1)]
+    else
+        n = _usdc_packed_count(r, o, "FIELDSETS")
+        r.field_sets = _usdc_compressed_ints(r, UInt32, o + 8, n, "FIELDSETS")[1]
+    end
+end
+
+function _usdc_path_join(r::_USDCReader, parent::String, token_index::Integer, is_property::Bool)
+    elem = _usdc_token(r, token_index, "PATHS element")
+    is_property && return parent * "." * elem
+    return parent == "/" ? "/" * elem : parent * "/" * elem
+end
+
+function _usdc_set_path!(r::_USDCReader, index::Integer, path::String)
+    (0 <= index < length(r.paths)) || _usdc_error("PATHS index $index is out of range")
+    r.paths[index + 1] = path
+end
+
+function _usdc_read_paths!(r::_USDCReader, sec)
+    sec === nothing && return
+    o = sec[1]
+    n = _usdc_packed_count(r, o, "PATHS")
+    r.paths = fill("", n)
+    if _usdc_old(r)
+        # The pre-0.4 tree: (index, token, bits) items, children first, then
+        # siblings at a stored offset. An explicit stack replaces the recursion
+        # of USDCParser.js:841, and an item is read at most once.
+        stack = Tuple{Int,String}[(Int(o) + 8, "")]
+        seen = Set{Int}()
+        while !isempty(stack)
+            pos, parent = pop!(stack)
+            while true
+                pos in seen && _usdc_error("PATHS items form a cycle")
+                push!(seen, pos)
+                index = _usdc_u32(r, pos, "PATHS")
+                elem = _usdc_u32(r, pos + 4, "PATHS")
+                bits = _usdc_u8(r, pos + 8, "PATHS")
+                path = isempty(parent) ? "/" : _usdc_path_join(r, parent, elem, (bits & 0x04) != 0)
+                _usdc_set_path!(r, index, path)
+                has_child = (bits & 0x01) != 0
+                has_sibling = (bits & 0x02) != 0
+                pos += 9
+                if has_child && has_sibling
+                    sibling = _usdc_u64(r, pos, "PATHS")
+                    sibling <= UInt64(length(r.data)) || _usdc_error("PATHS sibling offset $sibling is outside the file")
+                    push!(stack, (Int(sibling), parent))
+                    pos += 8
+                    parent = path
+                elseif has_child
+                    parent = path
+                elseif !has_sibling
+                    break
+                end
+            end
+        end
+    else
+        # The encoded entries can be fewer than the table (the empty path is
+        # not encoded); USDCParser.js:806 decodes the table size instead.
+        encoded = _usdc_u64(r, o + 8, "PATHS")
+        encoded <= UInt64(n) || _usdc_error("PATHS encodes $encoded entries for a table of $n")
+        n = Int(encoded)
+        indices, o2 = _usdc_compressed_ints(r, Int32, o + 16, n, "PATHS indices")
+        elements, o3 = _usdc_compressed_ints(r, Int32, o2, n, "PATHS element tokens")
+        jumps, _ = _usdc_compressed_ints(r, Int32, o3, n, "PATHS jumps")
+        # USDCParser.js:905 with the recursion on siblings made a stack; each
+        # entry is visited once.
+        visited = falses(n)
+        stack = Tuple{Int,String}[(1, "")]
+        while !isempty(stack)
+            cur, parent = pop!(stack)
+            while cur <= n
+                visited[cur] && _usdc_error("PATHS jumps revisit entry $(cur - 1)")
+                visited[cur] = true
+                this = cur
+                cur += 1
+                elem = elements[this]
+                if isempty(parent)
+                    path = "/"
+                    parent = path
+                else
+                    elem == typemin(Int32) && _usdc_error("PATHS element token index is out of range")
+                    path = _usdc_path_join(r, parent, abs(elem), elem < 0)
+                end
+                _usdc_set_path!(r, indices[this], path)
+                jump = jumps[this]
+                if jump > 0 || jump == -1
+                    if jump > 0
+                        this + jump <= n || _usdc_error("PATHS jump $jump leaves the table")
+                        push!(stack, (this + jump, parent))
+                    end
+                    parent = path
+                elseif jump != 0
+                    break
+                end
+            end
+        end
+    end
+end
+
+function _usdc_read_specs(r::_USDCReader, sec)
+    sec === nothing && return Tuple{Int,Int,Int}[]
+    o, size = sec
+    if _usdc_old(r)
+        width = (r.minor == 0 && r.patch == 1) ? 16 : 12
+        n = size ÷ width
+        _usdc_check(r, o, width * n, "SPECS")
+        return [(Int(_usdc_load(UInt32, r.data, o + width * i)), Int(_usdc_load(UInt32, r.data, o + width * i + 4)),
+                 Int(_usdc_load(UInt32, r.data, o + width * i + 8))) for i in 0:(n - 1)]
+    end
+    n = _usdc_packed_count(r, o, "SPECS")
+    paths, o2 = _usdc_compressed_ints(r, UInt32, o + 8, n, "SPECS paths")
+    sets, o3 = _usdc_compressed_ints(r, UInt32, o2, n, "SPECS field sets")
+    types, _ = _usdc_compressed_ints(r, UInt32, o3, n, "SPECS types")
+    return [(Int(paths[i]), Int(sets[i]), Int(types[i])) for i in 1:n]
+end
+
+# ---- values ----
+
+@inline _usdc_rep_type(rep::UInt64) = Int((rep >> 48) & 0xff)
+@inline _usdc_rep_array(rep::UInt64) = (rep & 0x8000000000000000) != 0
+@inline _usdc_rep_inlined(rep::UInt64) = (rep & 0x4000000000000000) != 0
+@inline _usdc_rep_compressed(rep::UInt64) = (rep & 0x2000000000000000) != 0
+@inline _usdc_rep_payload(rep::UInt64) = Int(rep & 0x0000ffffffffffff)
+
+function _usdc_value(r::_USDCReader, rep::UInt64, depth::Int)
+    depth <= _USDC_MAX_DEPTH || _usdc_error("values nest deeper than $_USDC_MAX_DEPTH levels")
+    t = _usdc_rep_type(rep)
+    t == _USDC_TIME_SAMPLES && return _usdc_time_samples(r, _usdc_rep_payload(rep), depth)
+    _usdc_rep_inlined(rep) && return _usdc_inlined(r, t, UInt32(rep & 0xffffffff))
+    o = _usdc_rep_payload(rep)
+    _usdc_rep_array(rep) && o == 0 && return Any[]           # USDCParser.js:1092
+    o < length(r.data) || _usdc_error("payload offset $o of type $t is outside the file")
+    _usdc_rep_array(rep) && return _usdc_array(r, t, o, _usdc_rep_compressed(rep))
+    return _usdc_scalar(r, t, o, depth)
+end
+
+@inline _usdc_int8s(p::UInt32, k::Int) = Float64[Float64(reinterpret(Int8, UInt8((p >> (8i)) & 0xff))) for i in 0:(k - 1)]
+
+function _usdc_inlined(r::_USDCReader, t::Int, p::UInt32)
+    t == _USDC_BOOL && return p != 0
+    t == _USDC_UCHAR && return Float64(p & 0xff)
+    (t == _USDC_INT || t == _USDC_INT64) && return Float64(reinterpret(Int32, p))
+    (t == _USDC_UINT || t == _USDC_UINT64) && return Float64(p)
+    t == _USDC_HALF && return _usdc_half(UInt16(p & 0xffff))
+    (t == _USDC_FLOAT || t == _USDC_DOUBLE || t == _USDC_TIMECODE) && return Float64(reinterpret(Float32, p))
+    (t == _USDC_TOKEN || t == _USDC_ASSET) && return _usdc_token(r, p, "inlined value")
+    t == _USDC_STRING && return _usdc_string(r, p, "inlined value")
+    (t == _USDC_SPECIFIER || t == _USDC_PERMISSION || t == _USDC_VARIABILITY) && return Float64(p)
+    if _USDC_VEC2D <= t <= _USDC_VEC4I
+        k, kind = _USDC_VEC_SHAPES[t - _USDC_VEC2D + 1]
+        # A two-half vector fits in the payload; other vectors whose
+        # components are small integers are stored as int8s.
+        (k == 2 && kind === :h) && return _USDNums([_usdc_half(UInt16(p & 0xffff)), _usdc_half(UInt16(p >> 16))])
+        return _USDNums(_usdc_int8s(p, k))
+    end
+    if _USDC_MATRIX2D <= t <= _USDC_MATRIX4D
+        k = t - _USDC_MATRIX2D + 2
+        d = _usdc_int8s(p, k)
+        m = zeros(k * k)
+        for i in 1:k
+            m[(i - 1) * k + i] = d[i]
+        end
+        return _USDNums(m)
+    end
+    t == _USDC_DICTIONARY && return _USDObj()                 # an empty dictionary
+    t == _USDC_VALUE_BLOCK && return _USD_UNDEF
+    t == _USDC_ANIMATION_BLOCK && return _USD_UNDEF
+    return Float64(p)                                         # USDCParser.js:1229
+end
+
+# Time samples (USDCParser.js:1235): relative offsets to the times rep and to
+# the count and reps of the values.
+function _usdc_time_samples(r::_USDCReader, o::Int, depth::Int)
+    times_at = o + _usdc_i64(r, o, "time samples")
+    times = _usdc_value(r, _usdc_u64(r, times_at, "time samples"), depth + 1)
+    values_at = times_at + 8 + _usdc_i64(r, times_at + 8, "time samples")
+    n = _usdc_count(r, values_at, 8, "time sample values")
+    _usdc_check(r, values_at + 8, 8n, "time sample values")
+    values = Any[_usdc_value(r, _usdc_load(UInt64, r.data, values_at + 8 + 8i), depth + 1) for i in 0:(n - 1)]
+    tlist = times isa Vector{Float64} ? _USDNums(times) :
+            times isa Vector{Any} || times isa _USDNums ? times : Any[times]
+    length(tlist) == n || _usdc_error("time samples hold $(length(tlist)) times and $n values")
+    s = _USDObj()
+    s["times"] = tlist
+    s["values"] = _usd_compact_array(values)
+    return s
+end
+
+function _usdc_vec(r::_USDCReader, o::Int, k::Int, kind::Symbol)
+    if kind === :d
+        return _USDNums([_usdc_f64(r, o + 8i, "vector") for i in 0:(k - 1)])
+    elseif kind === :f
+        return _USDNums([_usdc_f32(r, o + 4i, "vector") for i in 0:(k - 1)])
+    elseif kind === :h
+        return _USDNums([_usdc_half(_usdc_u16(r, o + 2i, "vector")) for i in 0:(k - 1)])
+    end
+    return _USDNums([Float64(reinterpret(Int32, _usdc_u32(r, o + 4i, "vector"))) for i in 0:(k - 1)])
+end
+
+# A list op: a flag byte, then the explicit, added, prepended, appended,
+# deleted and reordered item lists. The first non-empty list of prepend,
+# explicit, append, add is the value (USDCParser.js:1527).
+function _usdc_listop(r::_USDCReader, o::Int, item)
+    flags = _usdc_u8(r, o, "list op")
+    pos = o + 1
+    lists = Dict{UInt8,Vector{Any}}()
+    for bit in (0x02, 0x04, 0x20, 0x40, 0x08, 0x10)
+        (flags & bit) == 0 && continue
+        n = _usdc_count(r, pos, 1, "list op")
+        pos += 8
+        items = Any[]
+        for _ in 1:n
+            v, pos = item(pos)
+            push!(items, v)
+        end
+        lists[bit] = items
+    end
+    for bit in (0x20, 0x02, 0x40, 0x04)
+        items = get(lists, bit, Any[])
+        isempty(items) || return items
+    end
+    return nothing
+end
+
+# SdfReference / SdfPayload: asset path (string index), prim path (path
+# index), layer offset (two doubles); a reference also has customData.
+function _usdc_arc(r::_USDCReader, pos::Int, is_reference::Bool, depth::Int)
+    asset = _usdc_string(r, _usdc_u32(r, pos, "reference"), "reference asset")
+    prim_index = _usdc_u32(r, pos + 4, "reference")
+    # An arc without a prim path stores the index of the empty path.
+    prim_index < length(r.paths) || _usdc_error("reference prim path index $prim_index is out of range")
+    prim = r.paths[prim_index + 1]
+    pos += 8
+    # Payloads carry a layer offset from crate version 0.8.0 on.
+    if is_reference || (r.major, r.minor) >= (0, 8)
+        _usdc_check(r, pos, 16, "reference layer offset")
+        pos += 16
+    end
+    if is_reference
+        _, pos = _usdc_dictionary(r, pos, depth + 1)
+    end
+    text = (isempty(asset) ? "" : "@" * asset * "@") * (isempty(prim) || prim == "/" ? "" : "<" * prim * ">")
+    return text, pos
+end
+
+_usdc_arc_text(items::Vector{Any}) = length(items) == 1 ? items[1] : "[" * join(items, ", ") * "]"
+
+# VtDictionary: a count, then per entry a key string index and an int64
+# offset, relative to itself, of the value's rep; the next entry follows the
+# rep (OpenUSD's _RecursiveRead, as for time samples).
+function _usdc_dictionary(r::_USDCReader, o::Int, depth::Int)
+    depth <= _USDC_MAX_DEPTH || _usdc_error("dictionaries nest deeper than $_USDC_MAX_DEPTH levels")
+    n = _usdc_count(r, o, 20, "dictionary")
+    pos = o + 8
+    d = _USDObj()
+    for _ in 1:n
+        key = _usdc_string(r, _usdc_u32(r, pos, "dictionary"), "dictionary key")
+        rel = _usdc_i64(r, pos + 4, "dictionary")
+        at = pos + 4 + rel
+        (0 <= at <= length(r.data) - 8) || _usdc_error("dictionary value offset is outside the file")
+        v = _usdc_value(r, _usdc_load(UInt64, r.data, Int(at)), depth + 1)
+        d[key] = v
+        pos = Int(at) + 8
+    end
+    return d, pos
+end
+
+function _usdc_scalar(r::_USDCReader, t::Int, o::Int, depth::Int)
+    t == 0 && return nothing
+    t == _USDC_BOOL && return _usdc_u8(r, o, "bool") != 0
+    t == _USDC_UCHAR && return Float64(_usdc_u8(r, o, "uchar"))
+    t == _USDC_INT && return Float64(reinterpret(Int32, _usdc_u32(r, o, "int")))
+    t == _USDC_UINT && return Float64(_usdc_u32(r, o, "uint"))
+    t == _USDC_INT64 && return Float64(_usdc_i64(r, o, "int64"))
+    t == _USDC_UINT64 && return Float64(_usdc_u64(r, o, "uint64"))
+    t == _USDC_HALF && return _usdc_half(_usdc_u16(r, o, "half"))
+    t == _USDC_FLOAT && return _usdc_f32(r, o, "float")
+    (t == _USDC_DOUBLE || t == _USDC_TIMECODE) && return _usdc_f64(r, o, "double")
+    t == _USDC_STRING && return _usdc_string(r, _usdc_u32(r, o, "string"), "string")
+    (t == _USDC_TOKEN || t == _USDC_ASSET) && return _usdc_token(r, _usdc_u32(r, o, "token"), "token")
+    if _USDC_VEC2D <= t <= _USDC_VEC4I
+        k, kind = _USDC_VEC_SHAPES[t - _USDC_VEC2D + 1]
+        return _usdc_vec(r, o, k, kind)
+    end
+    if _USDC_MATRIX2D <= t <= _USDC_MATRIX4D
+        k = t - _USDC_MATRIX2D + 2
+        return _usdc_vec(r, o, k * k, :d)
+    end
+    t == _USDC_QUATD && return _usdc_vec(r, o, 4, :d)
+    t == _USDC_QUATF && return _usdc_vec(r, o, 4, :f)
+    t == _USDC_QUATH && return _usdc_vec(r, o, 4, :h)
+    if t == _USDC_TOKEN_VECTOR || t == _USDC_PATH_VECTOR || t == _USDC_STRING_VECTOR
+        n = _usdc_count(r, o, 4, "vector")
+        _usdc_check(r, o + 8, 4n, "vector")
+        idx = (_usdc_load(UInt32, r.data, o + 8 + 4i) for i in 0:(n - 1))
+        t == _USDC_TOKEN_VECTOR && return Any[_usdc_token(r, i, "token vector") for i in idx]
+        t == _USDC_STRING_VECTOR && return Any[_usdc_string(r, i, "string vector") for i in idx]
+        return Any[_usdc_path(r, i, "path vector") for i in idx]
+    end
+    if t == _USDC_DOUBLE_VECTOR
+        n = _usdc_count(r, o, 8, "double vector")
+        _usdc_check(r, o + 8, 8n, "double vector")
+        return Float64[reinterpret(Float64, _usdc_load(UInt64, r.data, o + 8 + 8i)) for i in 0:(n - 1)]
+    end
+    t == _USDC_DICTIONARY && return _usdc_dictionary(r, o, depth)[1]
+    if t == _USDC_PATH_LISTOP
+        return _usdc_listop(r, o, p -> (_usdc_path(r, _usdc_u32(r, p, "path list op"), "path list op"), p + 4))
+    elseif t == _USDC_TOKEN_LISTOP
+        return _usdc_listop(r, o, p -> (_usdc_token(r, _usdc_u32(r, p, "token list op"), "token list op"), p + 4))
+    elseif t == _USDC_STRING_LISTOP
+        return _usdc_listop(r, o, p -> (_usdc_string(r, _usdc_u32(r, p, "string list op"), "string list op"), p + 4))
+    elseif t == _USDC_INT_LISTOP
+        return _usdc_listop(r, o, p -> (Float64(reinterpret(Int32, _usdc_u32(r, p, "list op"))), p + 4))
+    elseif t == _USDC_UINT_LISTOP
+        return _usdc_listop(r, o, p -> (Float64(_usdc_u32(r, p, "list op")), p + 4))
+    elseif t == _USDC_INT64_LISTOP
+        return _usdc_listop(r, o, p -> (Float64(_usdc_i64(r, p, "list op")), p + 8))
+    elseif t == _USDC_UINT64_LISTOP
+        return _usdc_listop(r, o, p -> (Float64(_usdc_u64(r, p, "list op")), p + 8))
+    elseif t == _USDC_REFERENCE_LISTOP || t == _USDC_PAYLOAD_LISTOP
+        items = _usdc_listop(r, o, p -> _usdc_arc(r, p, t == _USDC_REFERENCE_LISTOP, depth))
+        items === nothing && return nothing
+        # The text shape USDAParser gives a reference list
+        # ([ "@a@<p>" ]) or a payload ("@a@<p>").
+        return t == _USDC_REFERENCE_LISTOP ? Any[_usdc_arc_text(items)] : _usdc_arc_text(items)
+    elseif t == _USDC_PAYLOAD
+        return _usdc_arc(r, o, false, depth)[1]
+    end
+    if t == _USDC_VARIANT_SELECTION
+        n = _usdc_count(r, o, 8, "variant selection")
+        m = _USDObj()
+        for i in 0:(n - 1)
+            k = _usdc_string(r, _usdc_u32(r, o + 8 + 8i, "variant selection"), "variant selection")
+            v = _usdc_string(r, _usdc_u32(r, o + 12 + 8i, "variant selection"), "variant selection")
+            (isempty(k) || isempty(v)) || (m[k] = v)
+        end
+        return m
+    end
+    (t == _USDC_SPECIFIER || t == _USDC_PERMISSION || t == _USDC_VARIABILITY) &&
+        return Float64(_usdc_u32(r, o, "enum"))
+    t == _USDC_VALUE_BLOCK && return _USD_UNDEF
+    # Layer offsets, relocates, splines, path expressions and unregistered
+    # values carry nothing the composer reads (USDCParser.js:1557 returns
+    # null for them too).
+    return nothing
+end
+
+# Element layout of an array type: (bytes per item, components, kind).
+function _usdc_array_layout(t::Int)
+    t == _USDC_INT && return (4, 1, :i)
+    t == _USDC_UINT && return (4, 1, :u)
+    t == _USDC_INT64 && return (8, 1, :i64)
+    t == _USDC_UINT64 && return (8, 1, :u64)
+    t == _USDC_HALF && return (2, 1, :h)
+    t == _USDC_FLOAT && return (4, 1, :f)
+    (t == _USDC_DOUBLE || t == _USDC_TIMECODE) && return (8, 1, :d)
+    t == _USDC_BOOL && return (1, 1, :bool)
+    t == _USDC_UCHAR && return (1, 1, :uchar)
+    # Asset path arrays hold string indices, unlike inlined asset paths.
+    t == _USDC_TOKEN && return (4, 1, :token)
+    (t == _USDC_STRING || t == _USDC_ASSET) && return (4, 1, :string)
+    t == _USDC_QUATD && return (32, 4, :d)
+    t == _USDC_QUATF && return (16, 4, :f)
+    t == _USDC_QUATH && return (8, 4, :h)
+    if _USDC_MATRIX2D <= t <= _USDC_MATRIX4D
+        k = (t - _USDC_MATRIX2D + 2)^2
+        return (8k, k, :d)
+    end
+    if _USDC_VEC2D <= t <= _USDC_VEC4I
+        k, kind = _USDC_VEC_SHAPES[t - _USDC_VEC2D + 1]
+        w = kind === :d ? 8 : kind === :h ? 2 : 4
+        return (w * k, k, kind)
+    end
+    return nothing
+end
+
+function _usdc_array(r::_USDCReader, t::Int, o::Int, compressed::Bool)
+    if r.major == 0 && r.minor < 7
+        n = Int(_usdc_u32(r, o, "array size"))
+        o += 4
+    else
+        n64 = _usdc_u64(r, o, "array size")
+        n64 <= 0x7fffffff || _usdc_error("array size $n64 exceeds implementation limits")
+        n = Int(n64)
+        o += 8
+    end
+    n == 0 && return Any[]
+    layout = _usdc_array_layout(t)
+    layout === nothing && _usdc_error("arrays of value type $t are not a USD array type")
+    width, k, kind = layout
+    compressed && return _usdc_compressed_array(r, t, kind, o, n)
+    n <= (length(r.data) - o) ÷ width || _usdc_error("array of $n items of type $t runs past the end of the file")
+    m = n * k
+    d = r.data
+    if kind === :f
+        return Float32[reinterpret(Float32, _usdc_load(UInt32, d, o + 4i)) for i in 0:(m - 1)]
+    elseif kind === :d
+        return Float64[reinterpret(Float64, _usdc_load(UInt64, d, o + 8i)) for i in 0:(m - 1)]
+    elseif kind === :h
+        return Float32[Float32(reinterpret(Float16, _usdc_load(UInt16, d, o + 2i))) for i in 0:(m - 1)]
+    elseif kind === :i
+        return Int32[reinterpret(Int32, _usdc_load(UInt32, d, o + 4i)) for i in 0:(m - 1)]
+    elseif kind === :u
+        return UInt32[_usdc_load(UInt32, d, o + 4i) for i in 0:(m - 1)]
+    elseif kind === :i64
+        return _USDNums(Float64[Float64(reinterpret(Int64, _usdc_load(UInt64, d, o + 8i))) for i in 0:(m - 1)])
+    elseif kind === :u64
+        return _USDNums(Float64[Float64(_usdc_load(UInt64, d, o + 8i)) for i in 0:(m - 1)])
+    elseif kind === :bool
+        return Any[d[o + i + 1] != 0 for i in 0:(m - 1)]
+    elseif kind === :uchar
+        return _USDNums(Float64[d[o + i + 1] for i in 0:(m - 1)])
+    elseif kind === :token
+        return Any[_usdc_token(r, _usdc_load(UInt32, d, o + 4i), "token array") for i in 0:(m - 1)]
+    end
+    return Any[_usdc_string(r, _usdc_load(UInt32, d, o + 4i), "string array") for i in 0:(m - 1)]
+end
+
+# Compressed arrays: integers by Usd_IntegerCompression; floating-point
+# values as integers ('i') or as a lookup table of values plus compressed
+# indices ('t').
+function _usdc_compressed_array(r::_USDCReader, t::Int, kind::Symbol, o::Int, n::Int)
+    if kind === :i
+        return _usdc_compressed_ints(r, Int32, o, n, "int array")[1]
+    elseif kind === :u
+        return _usdc_compressed_ints(r, UInt32, o, n, "uint array")[1]
+    elseif kind === :i64 || kind === :u64
+        T = kind === :i64 ? Int64 : UInt64
+        return _USDNums(Float64.(_usdc_compressed_ints(r, T, o, n, "int64 array")[1]))
+    elseif (kind === :f || kind === :d || kind === :h) && t in (_USDC_FLOAT, _USDC_DOUBLE, _USDC_HALF, _USDC_TIMECODE)
+        V = kind === :d ? Float64 : Float32
+        code = _usdc_u8(r, o, "float array compression")
+        if code == 0x69
+            ints = _usdc_compressed_ints(r, Int32, o + 1, n, "float array")[1]
+            return V[V(x) for x in ints]
+        elseif code == 0x74
+            lsize = Int(_usdc_u32(r, o + 1, "float table"))
+            w = kind === :d ? 8 : kind === :h ? 2 : 4
+            _usdc_check(r, o + 5, w * lsize, "float table")
+            lut = V[kind === :d ? reinterpret(Float64, _usdc_load(UInt64, r.data, o + 5 + 8i)) :
+                    kind === :h ? Float32(reinterpret(Float16, _usdc_load(UInt16, r.data, o + 5 + 2i))) :
+                    reinterpret(Float32, _usdc_load(UInt32, r.data, o + 5 + 4i)) for i in 0:(lsize - 1)]
+            idx = _usdc_compressed_ints(r, UInt32, o + 5 + w * lsize, n, "float table indices")[1]
+            out = Vector{V}(undef, n)
+            for i in 1:n
+                idx[i] < lsize || _usdc_error("float table index $(idx[i]) is out of range")
+                out[i] = lut[idx[i] + 1]
+            end
+            return out
+        end
+        _usdc_error("unknown float array compression code $code")
+    end
+    _usdc_error("arrays of value type $t cannot be compressed")
+end
+
+# The specsByPath of a USDC crate (USDCParser.parseData, USDCParser.js:511).
+function _usdc_parse_data(bytes::AbstractVector{UInt8})
+    data = Vector{UInt8}(bytes)
+    length(data) >= 24 || _usdc_error("the file is too short for a crate header")
+    data[1:8] == codeunits("PXR-USDC") || _usdc_error("the file does not start with PXR-USDC")
+    r = _USDCReader(data, Int(data[9]), Int(data[10]), Int(data[11]), String[], UInt32[], Int32[], UInt64[],
+                    UInt32[], String[], Dict{Int,Any}())
+    toc = _usdc_u64(r, 16, "table of contents")
+    toc <= UInt64(length(data)) || _usdc_error("the table of contents offset $toc is outside the file")
+    toc = Int(toc)
+    nsec = _usdc_count(r, toc, 32, "table of contents")
+    sections = Dict{String,Tuple{Int,Int}}()
+    for i in 0:(nsec - 1)
+        at = Int(toc) + 8 + 32i
+        _usdc_check(r, at, 32, "table of contents")
+        name_bytes = data[(at + 1):(at + 16)]
+        z = findfirst(==(0x00), name_bytes)
+        name = _utf8_replace_invalid(String(name_bytes[1:(z === nothing ? 16 : z - 1)]))
+        start = _usdc_u64(r, at + 16, "section")
+        size = _usdc_u64(r, at + 24, "section")
+        (start <= UInt64(length(data)) && size <= UInt64(length(data)) - start) ||
+            _usdc_error("section $name lies outside the file")
+        sections[name] = (Int(start), Int(size))
+    end
+    _usdc_read_tokens!(r, get(sections, "TOKENS", nothing))
+    _usdc_read_strings!(r, get(sections, "STRINGS", nothing))
+    _usdc_read_fields!(r, get(sections, "FIELDS", nothing))
+    _usdc_read_field_sets!(r, get(sections, "FIELDSETS", nothing))
+    _usdc_read_paths!(r, get(sections, "PATHS", nothing))
+    specs = _usdc_read_specs(r, get(sections, "SPECS", nothing))
+    out = _USDObj()
+    for (path_index, set_index, spec_type) in specs
+        path = _usdc_path(r, path_index, "spec")
+        fields = _USDObj()
+        i = set_index
+        while true
+            (0 <= i < length(r.field_sets)) || _usdc_error("field set $set_index runs past the FIELDSETS table")
+            f = r.field_sets[i + 1]
+            f == 0xffffffff && break
+            f < length(r.field_reps) || _usdc_error("field index $f is out of range")
+            name = _usdc_token(r, r.field_tokens[f + 1], "field name")
+            # A field shared by many specs is decoded once, which keeps a
+            # crate's cost linear in its size.
+            value = get!(() -> _usdc_value(r, r.field_reps[f + 1], 0), r.cache, Int(f))
+            fields[name] = value
+            i += 1
+        end
+        out[path] = _usd_spec(Float64(spec_type), fields)
+    end
+    return out
+end
