@@ -555,3 +555,118 @@ end
     expected = Diff3D._fill_color(Vec3(0.0, 0.0, 1.0), probe) * 0.318309886
     @test _rows_match([rt.color[17, 17, :]], [[expected.r, expected.g, expected.b]]; atol=0.03)
 end
+
+# --- 6. OBB (examples/jsm/math/OBB.js) ----------------------------------------
+
+_pm_vec(g, s) = Vec3(_pm(g, -s, s), _pm(g, -s, s), _pm(g, -s, s))
+# Vector3.normalize: multiplyScalar(1 / length()).
+function _js_normalize(v::Vec3)
+    inv = 1 / sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    return Vec3(v.x * inv, v.y * inv, v.z * inv)
+end
+# Rotation matrix of a normalised random quaternion, written out as in the
+# oracle script (Matrix3.set takes rows; Mat3 stores columns).
+function _pm_rotation(g)
+    x = _pm(g, -1, 1); y = _pm(g, -1, 1); z = _pm(g, -1, 1); w = _pm(g, -1, 1)
+    n = sqrt(x * x + y * y + z * z + w * w)
+    x /= n; y /= n; z /= n; w /= n
+    return Mat3((1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+                 2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                 2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)))
+end
+
+@testset "audit3c leftovers: OBB matches three.js" begin
+    # Oracle: three.js r186 examples/jsm/math/OBB.js under Node on 60 random
+    # OBBs drawn from the same Park-Miller sequence (seed 12345). Each string
+    # holds one boolean per OBB, in order.
+    g = _ParkMiller(12345.0)
+    obbs = [begin
+                c = _pm_vec(g, 1)
+                h = Vec3(_pm(g, 0.1, 1.2), _pm(g, 0.1, 1.2), _pm(g, 0.1, 1.2))
+                Diff3D.OBB(c, h, _pm_rotation(g))
+            end for _ in 1:60]
+    oo = cp = sp = pl = ry = bx = ""
+    clamps = Vector{Vector{Float64}}()
+    rays = Any[]
+    for i in 1:60
+        a = obbs[i]
+        b = obbs[mod1(i + 1, 60)]
+        oo *= Diff3D.obb_intersects_obb(a, b) ? "1" : "0"
+        p = _pm_vec(g, 1.5)
+        cp *= Diff3D.obb_contains_point(a, p) ? "1" : "0"
+        q = Diff3D.obb_clamp_point(a, p)
+        push!(clamps, [q.x, q.y, q.z])
+        sc = _pm_vec(g, 2)
+        sphere = BoundingSphere(sc, _pm(g, 0.05, 1))
+        sp *= Diff3D.obb_intersects_sphere(a, sphere) ? "1" : "0"
+        pl *= Diff3D.obb_intersects_plane(a, Plane(_js_normalize(_pm_vec(g, 1)), 0.0)) ? "1" : "0"
+        org = _pm_vec(g, 4)
+        aim = a.center + _pm_vec(g, 1)
+        hit = Diff3D.obb_intersect_ray(a, Ray(org, _js_normalize(aim - org)))
+        ry *= hit === nothing ? "0" : "1"
+        push!(rays, hit === nothing ? nothing : [hit.x, hit.y, hit.z])
+        bc = _pm_vec(g, 2.5)
+        bs = Vec3(_pm(g, 0.1, 2), _pm(g, 0.1, 2), _pm(g, 0.1, 2))
+        box = Box3(bc - bs * 0.5, bc + bs * 0.5)   # Box3.setFromCenterAndSize
+        bx *= Diff3D.obb_intersects_box3(a, box) ? "1" : "0"
+    end
+    @test oo == "011011111101110000111001110011001110111111111010101110001111"
+    @test cp == "000000000100100000100001000100000000000000000001000000000000"
+    @test sp == "000000000100000000000000000000000111001000010100000100000000"
+    @test pl == "011111011111111001111111111111111111111001110100101101111011"
+    @test ry == "011110001011111001111001010001111110100111001100111111101101"
+    @test bx == "000000000000000010000000000000000000000000000000010100000001"
+    @test _rows_match(clamps[1:4],
+                      [[-0.6031372595774487, 0.5641341467992643, 0.8296638799426739],
+                       [-0.005239287166866086, -0.03896414529093441, 0.591490535102519],
+                       [0.7165982080035176, -1.071171930660224, -0.24660738824935602],
+                       [1.157405930967036, 0.07559150423443317, 0.10096441114628085]])
+    @test rays[1] === nothing && all(rays[6:8] .=== nothing)
+    @test _rows_match(rays[2:5],
+                      [[-0.21944156319103164, -0.07309778116608079, -0.5193938312772985],
+                       [0.8229118615976108, -0.48084238164518445, 0.0523759504820035],
+                       [0.8493459312130218, -0.8574117062678508, 0.638053736800107],
+                       [-0.059577251752477245, -0.6131784185110091, -0.8818161387936305]])
+    @test all(Diff3D.obb_intersects_ray(obbs[i], Ray(Vec3(0.0, 0.0, 9.0), Vec3(0.0, 0.0, -1.0))) ==
+              (Diff3D.obb_intersect_ray(obbs[i], Ray(Vec3(0.0, 0.0, 9.0), Vec3(0.0, 0.0, -1.0))) !==
+               nothing) for i in 1:60)
+
+    # applyMatrix4 of an origin-centred OBB by Matrix4.compose((0.5, -1, 2),
+    # normalised (0.1, 0.2, -0.3, 0.9), (2, 0.5, 1.5)); elements from three.js.
+    m = Mat4((1.4526315789473685, -1.0526315789473681, -0.8842105263157892, 0.0,
+              0.3052631578947368, 0.39473684210526316, 0.03157894736842104, 0.0,
+              0.4736842105263157, -0.4736842105263157, 1.3421052631578947, 0.0,
+              0.5, -1.0, 2.0, 1.0))
+    o = Diff3D.obb_apply_matrix4(Diff3D.OBB(Vec3(0.0, 0.0, 0.0), Vec3(0.5, 1.0, 0.25)), m)
+    @test _rows_match([[o.center.x, o.center.y, o.center.z],
+                       [o.half_size.x, o.half_size.y, o.half_size.z], collect(o.rotation.e)],
+                      [[0.5, -1.0, 2.0], [0.9999999999999999, 0.49999999999999994, 0.37499999999999994],
+                       [0.7263157894736844, -0.5263157894736842, -0.4421052631578947,
+                        0.6105263157894737, 0.7894736842105265, 0.0631578947368421,
+                        0.3157894736842105, -0.3157894736842105, 0.8947368421052633]])
+    # A mirroring matrix keeps the half sizes positive (three.js stores
+    # -halfSize.x, OBB.js:507) and the box: its corners still contain the
+    # image of the original corners.
+    mirror = Mat4((-2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                   0.0, 0.0, 0.0, 1.0))
+    om = Diff3D.obb_apply_matrix4(Diff3D.OBB(Vec3(0.0, 0.0, 0.0), Vec3(0.5, 1.0, 0.25)), mirror)
+    @test om.half_size == Vec3(1.0, 1.0, 0.25)
+    @test Diff3D.obb_contains_point(om, Vec3(-1.0, 1.0, 0.25)) &&
+          !Diff3D.obb_contains_point(om, Vec3(-1.01, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.obb_apply_matrix4(Diff3D.OBB(), Mat4(ntuple(_ -> 0.0, 16)))
+
+    # fromBox3, getSize, equals, clone semantics and the plane convention.
+    box = Box3(Vec3(-1.0, 0.0, 2.0), Vec3(3.0, 1.0, 2.5))
+    ob = Diff3D.obb_from_box3(box)
+    @test ob == Diff3D.OBB(Vec3(1.0, 0.5, 2.25), Vec3(2.0, 0.5, 0.25), Mat3())
+    @test Diff3D.obb_size(ob) == Vec3(4.0, 1.0, 0.5)
+    @test ob != Diff3D.OBB(Vec3(1.0, 0.5, 2.25), Vec3(2.0, 0.5, 0.25),
+                           Mat3((0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)))
+    # Plane z = 2.4 (normal +z, constant -2.4, Plane.distanceToPoint
+    # convention) cuts the box; z = -2.4 does not.
+    @test Diff3D.obb_intersects_plane(ob, Plane(Vec3(0.0, 0.0, 1.0), -2.4))
+    @test !Diff3D.obb_intersects_plane(ob, Plane(Vec3(0.0, 0.0, 1.0), 2.4))
+    @test Diff3D.obb_intersects_plane(ob, Plane(Vec3(0.0, 0.0, 1.0), -2.4)) ==
+          plane_intersects_box(Plane(Vec3(0.0, 0.0, 1.0), -2.4), box)
+    @test_throws ArgumentError Diff3D.obb_intersects_obb(ob, ob; epsilon=-1.0)
+end

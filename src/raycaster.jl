@@ -2108,3 +2108,250 @@ function octree_ray_intersect(tree::Octree, ray::Ray)
     end
     return distance < 1e100 ? (distance=distance, triangle=best, position=position) : nothing
 end
+
+# ------------------------------ OBB ------------------------------
+# three.js examples/jsm/math/OBB.js (r186). The geometric tests repeat the
+# three.js operations in the same order (Vector3.dot without the cancellation
+# fallback of Diff3D `dot`).
+
+"""
+    OBB(center=Vec3(0, 0, 0), half_size=Vec3(0, 0, 0), rotation=Mat3())
+
+Oriented bounding box (three.js `OBB`, examples/jsm/math/OBB.js): a box of
+half extents `half_size` along the columns of the rotation matrix
+`rotation`, centred at `center`. Immutable; the three.js methods are the
+functions [`obb_from_box3`](@ref), [`obb_size`](@ref),
+[`obb_clamp_point`](@ref), [`obb_contains_point`](@ref),
+[`obb_intersects_box3`](@ref), [`obb_intersects_sphere`](@ref),
+[`obb_intersects_obb`](@ref), [`obb_intersects_plane`](@ref),
+[`obb_intersect_ray`](@ref), [`obb_intersects_ray`](@ref) and
+[`obb_apply_matrix4`](@ref); `==` is three.js `equals`.
+"""
+struct OBB{T<:Real}
+    center::Vec3{T}
+    half_size::Vec3{T}
+    rotation::Mat3{T}
+end
+
+function OBB(center::Vec3=Vec3(0.0, 0.0, 0.0), half_size::Vec3=Vec3(0.0, 0.0, 0.0),
+             rotation::Mat3=Mat3())
+    T = promote_type(_vec3_eltype(center), _vec3_eltype(half_size), eltype(rotation.e))
+    return OBB{T}(convert(Vec3{T}, center), convert(Vec3{T}, half_size),
+                  convert(Mat3{T}, rotation))
+end
+
+Base.:(==)(a::OBB, b::OBB) =
+    a.center == b.center && a.half_size == b.half_size && a.rotation.e == b.rotation.e
+
+# Matrix3.extractBasis: the three columns.
+@inline _obb_basis(m::Mat3) = (Vec3(m.e[1], m.e[2], m.e[3]), Vec3(m.e[4], m.e[5], m.e[6]),
+                               Vec3(m.e[7], m.e[8], m.e[9]))
+
+"""
+    obb_from_box3(box::Box3) -> OBB
+
+OBB equal to the axis-aligned `box`: its centre, half its size and the
+identity rotation (three.js `OBB.fromBox3`; an empty box gives a zero-size
+OBB at the origin, as `Box3.getCenter`/`getSize` do).
+"""
+function obb_from_box3(box::Box3)
+    c = box3_center(box)
+    s = box3_size(box)
+    return OBB(c, s * 0.5, Mat3())
+end
+
+"""
+    obb_size(obb::OBB) -> Vec3
+
+Full extents `2 * half_size` (three.js `OBB.getSize`).
+"""
+obb_size(obb::OBB) = obb.half_size * 2
+
+"""
+    obb_clamp_point(obb::OBB, point::Vec3) -> Vec3
+
+Point of `obb` closest to `point` (three.js `OBB.clampPoint`).
+"""
+function obb_clamp_point(obb::OBB, point::Vec3)
+    h = obb.half_size
+    v = point - obb.center
+    xa, ya, za = _obb_basis(obb.rotation)
+    target = obb.center
+    x = clamp(_octree_dot(v, xa), -h.x, h.x)
+    target = target + xa * x
+    y = clamp(_octree_dot(v, ya), -h.y, h.y)
+    target = target + ya * y
+    z = clamp(_octree_dot(v, za), -h.z, h.z)
+    return target + za * z
+end
+
+"""
+    obb_contains_point(obb::OBB, point::Vec3) -> Bool
+
+Whether `point` lies in `obb`, boundary included (three.js
+`OBB.containsPoint`).
+"""
+function obb_contains_point(obb::OBB, point::Vec3)
+    v = point - obb.center
+    xa, ya, za = _obb_basis(obb.rotation)
+    return abs(_octree_dot(v, xa)) <= obb.half_size.x && abs(_octree_dot(v, ya)) <= obb.half_size.y &&
+           abs(_octree_dot(v, za)) <= obb.half_size.z
+end
+
+"""
+    obb_intersects_sphere(obb::OBB, sphere::BoundingSphere) -> Bool
+
+Whether `sphere` touches `obb` (three.js `OBB.intersectsSphere`).
+"""
+function obb_intersects_sphere(obb::OBB, sphere::BoundingSphere)
+    p = obb_clamp_point(obb, sphere.center)
+    d = p - sphere.center
+    return d.x * d.x + d.y * d.y + d.z * d.z <= sphere.radius * sphere.radius
+end
+
+"""
+    obb_intersects_obb(a::OBB, b::OBB; epsilon=eps(Float64)) -> Bool
+
+Separating-axis test of two OBBs over the 15 candidate axes (three.js
+`OBB.intersectsOBB`, after Ericson, Real-Time Collision Detection 4.4.1).
+`epsilon` is added to every `|R[i][j]|` so that near-parallel edge pairs do
+not produce a spurious separating axis; it must be finite and non-negative.
+"""
+function obb_intersects_obb(a::OBB, b::OBB; epsilon::Real=eps(Float64))
+    (isfinite(epsilon) && epsilon >= 0) ||
+        throw(ArgumentError("obb_intersects_obb epsilon must be finite and non-negative"))
+    ae = (a.half_size.x, a.half_size.y, a.half_size.z)
+    be = (b.half_size.x, b.half_size.y, b.half_size.z)
+    au = _obb_basis(a.rotation)
+    bu = _obb_basis(b.rotation)
+    R = ntuple(k -> _octree_dot(au[(k - 1) ÷ 3 + 1], bu[(k - 1) % 3 + 1]), 9)
+    r(i, j) = R[3i + j + 1]
+    v = b.center - a.center
+    t = (_octree_dot(v, au[1]), _octree_dot(v, au[2]), _octree_dot(v, au[3]))
+    A = ntuple(k -> abs(R[k]) + epsilon, 9)
+    ar(i, j) = A[3i + j + 1]
+    for i in 0:2
+        ra = ae[i + 1]
+        rb = be[1] * ar(i, 0) + be[2] * ar(i, 1) + be[3] * ar(i, 2)
+        abs(t[i + 1]) > ra + rb && return false
+    end
+    for i in 0:2
+        ra = ae[1] * ar(0, i) + ae[2] * ar(1, i) + ae[3] * ar(2, i)
+        rb = be[i + 1]
+        abs(t[1] * r(0, i) + t[2] * r(1, i) + t[3] * r(2, i)) > ra + rb && return false
+    end
+    # L = A0 x B0 .. A2 x B2, as written out in OBB.js
+    ra = ae[2] * ar(2, 0) + ae[3] * ar(1, 0); rb = be[2] * ar(0, 2) + be[3] * ar(0, 1)
+    abs(t[3] * r(1, 0) - t[2] * r(2, 0)) > ra + rb && return false
+    ra = ae[2] * ar(2, 1) + ae[3] * ar(1, 1); rb = be[1] * ar(0, 2) + be[3] * ar(0, 0)
+    abs(t[3] * r(1, 1) - t[2] * r(2, 1)) > ra + rb && return false
+    ra = ae[2] * ar(2, 2) + ae[3] * ar(1, 2); rb = be[1] * ar(0, 1) + be[2] * ar(0, 0)
+    abs(t[3] * r(1, 2) - t[2] * r(2, 2)) > ra + rb && return false
+    ra = ae[1] * ar(2, 0) + ae[3] * ar(0, 0); rb = be[2] * ar(1, 2) + be[3] * ar(1, 1)
+    abs(t[1] * r(2, 0) - t[3] * r(0, 0)) > ra + rb && return false
+    ra = ae[1] * ar(2, 1) + ae[3] * ar(0, 1); rb = be[1] * ar(1, 2) + be[3] * ar(1, 0)
+    abs(t[1] * r(2, 1) - t[3] * r(0, 1)) > ra + rb && return false
+    ra = ae[1] * ar(2, 2) + ae[3] * ar(0, 2); rb = be[1] * ar(1, 1) + be[2] * ar(1, 0)
+    abs(t[1] * r(2, 2) - t[3] * r(0, 2)) > ra + rb && return false
+    ra = ae[1] * ar(1, 0) + ae[2] * ar(0, 0); rb = be[2] * ar(2, 2) + be[3] * ar(2, 1)
+    abs(t[2] * r(0, 0) - t[1] * r(1, 0)) > ra + rb && return false
+    ra = ae[1] * ar(1, 1) + ae[2] * ar(0, 1); rb = be[1] * ar(2, 2) + be[3] * ar(2, 0)
+    abs(t[2] * r(0, 1) - t[1] * r(1, 1)) > ra + rb && return false
+    ra = ae[1] * ar(1, 2) + ae[2] * ar(0, 2); rb = be[1] * ar(2, 1) + be[2] * ar(2, 0)
+    abs(t[2] * r(0, 2) - t[1] * r(1, 2)) > ra + rb && return false
+    return true
+end
+
+"""
+    obb_intersects_box3(obb::OBB, box::Box3) -> Bool
+
+[`obb_intersects_obb`](@ref) with [`obb_from_box3`](@ref)`(box)` (three.js
+`OBB.intersectsBox3`).
+"""
+obb_intersects_box3(obb::OBB, box::Box3) = obb_intersects_obb(obb, obb_from_box3(box))
+
+"""
+    obb_intersects_plane(obb::OBB, plane::Plane) -> Bool
+
+Whether `plane` meets `obb`: the signed distance of the centre,
+`_octree_dot(normal, center) + constant`, lies within the box's projected radius
+(Ericson 5.2.3). three.js r186 `OBB.intersectsPlane` (OBB.js:319) subtracts
+`plane.constant` instead, which contradicts its own `Plane` convention
+(`Plane.distanceToPoint` adds it); Diff3D uses the `Plane` convention, so the
+two agree for planes through the origin and otherwise differ.
+"""
+function obb_intersects_plane(obb::OBB, plane::Plane)
+    xa, ya, za = _obb_basis(obb.rotation)
+    n = plane.normal
+    r = obb.half_size.x * abs(_octree_dot(n, xa)) + obb.half_size.y * abs(_octree_dot(n, ya)) +
+        obb.half_size.z * abs(_octree_dot(n, za))
+    d = _octree_dot(n, obb.center) + plane.constant
+    return abs(d) <= r
+end
+
+# Matrix4.setFromMatrix3 followed by setPosition(center).
+@inline function _obb_matrix4(obb::OBB)
+    m = obb.rotation.e
+    z = zero(m[1])
+    c = obb.center
+    return Mat4((m[1], m[2], m[3], z, m[4], m[5], m[6], z, m[7], m[8], m[9], z,
+                 c.x, c.y, c.z, one(z)))
+end
+
+"""
+    obb_intersect_ray(obb::OBB, ray::Ray) -> Union{Vec3, Nothing}
+
+Point where `ray` enters `obb` (its origin when it starts inside), or
+`nothing` (three.js `OBB.intersectRay`): the ray is moved into the box's
+frame, intersected with the axis-aligned box there and the point moved back.
+"""
+function obb_intersect_ray(obb::OBB, ray::Ray)
+    s = obb_size(obb)
+    h = s * 0.5
+    box = Box3(Vec3(0.0, 0.0, 0.0) - h, Vec3(0.0, 0.0, 0.0) + h)  # setFromCenterAndSize
+    matrix = _obb_matrix4(obb)
+    local_ray = ray_apply_matrix4(ray, mat4_inverse(matrix))
+    p = ray_intersect_box(local_ray, box)
+    p === nothing && return nothing
+    return mat4_transform_point(matrix, p)
+end
+
+"""
+    obb_intersects_ray(obb::OBB, ray::Ray) -> Bool
+
+Whether `ray` hits `obb` (three.js `OBB.intersectsRay`).
+"""
+obb_intersects_ray(obb::OBB, ray::Ray) = obb_intersect_ray(obb, ray) !== nothing
+
+"""
+    obb_apply_matrix4(obb::OBB, m::Mat4) -> OBB
+
+three.js `OBB.applyMatrix4`, meant for keeping an object's local OBB in step
+with its world matrix: with `sx, sy, sz` the lengths of the first three
+columns of `m` and `Rm` those columns divided by them (the first negated when
+`det(m) < 0`), the result has rotation `obb.rotation * Rm`, half sizes scaled
+by `(sx, sy, sz)` and the translation of `m` added to the centre. Like three.js
+it does not rotate or scale the centre, so it is the exact image of the box
+only when `obb.center` is the origin (and, under non-uniform scale,
+`obb.rotation` is the identity). For `det(m) < 0` three.js stores a negative
+`half_size.x` (OBB.js:507), which makes `containsPoint` fail everywhere;
+Diff3D keeps it positive, the same box. Throws `ArgumentError` when a column
+of `m` has zero length.
+"""
+function obb_apply_matrix4(obb::OBB, m::Mat4)
+    e = m.e
+    sx = sqrt(e[1] * e[1] + e[2] * e[2] + e[3] * e[3])
+    sy = sqrt(e[5] * e[5] + e[6] * e[6] + e[7] * e[7])
+    sz = sqrt(e[9] * e[9] + e[10] * e[10] + e[11] * e[11])
+    (iszero(sx) || iszero(sy) || iszero(sz)) &&
+        throw(ArgumentError("obb_apply_matrix4 needs a matrix whose 3x3 columns are non-zero"))
+    signed_sx = mat4_determinant(m) < 0 ? -sx : sx
+    ix = 1 / signed_sx
+    iy = 1 / sy
+    iz = 1 / sz
+    rm = Mat3((e[1] * ix, e[2] * ix, e[3] * ix, e[5] * iy, e[6] * iy, e[7] * iy,
+               e[9] * iz, e[10] * iz, e[11] * iz))
+    h = obb.half_size
+    return OBB(obb.center + Vec3(e[13], e[14], e[15]), Vec3(h.x * sx, h.y * sy, h.z * sz),
+               obb.rotation * rm)
+end
