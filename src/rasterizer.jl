@@ -564,7 +564,8 @@ end
         xlo::Int=1, xhi::Int=typemax(Int), ylo::Int=1, yhi::Int=typemax(Int),
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
-        blend::Bool=false, normal_sign::Float64=1.0) where {M<:AbstractMaterial}
+        blend::Bool=false, normal_sign::Float64=1.0,
+        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -577,7 +578,7 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign)
+            normal_sign=normal_sign, inv_world=inv_world)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -590,7 +591,7 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign)
+        normal_sign=normal_sign, inv_world=inv_world)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -605,7 +606,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
-        normal_sign::Float64=1.0) where {M<:AbstractMaterial, UseVertexColors}
+        normal_sign::Float64=1.0,
+        inv_world::Mat4=Mat4()) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -634,15 +636,46 @@ end
     has_lightmap = light_map !== nothing
     env_map = _envmap_field(material)
     has_env = env_map !== nothing
+    # MeshBasicMaterial's env ray is a per-vertex varying (vReflect), so it is
+    # formed at the three vertices and interpolated per pixel.
+    basic_env = material isa MeshBasicMaterial && has_env
+    env_zero = (wp1 - cam_pos) * zero(wn1.x)
+    env_r1 = basic_env ? _classic_env_vertex_ray(wp1, wn1, cam_pos, material) : env_zero
+    env_r2 = basic_env ? _classic_env_vertex_ray(wp2, wn2, cam_pos, material) : env_zero
+    env_r3 = basic_env ? _classic_env_vertex_ray(wp3, wn3, cam_pos, material) : env_zero
     clearcoat_map = _clearcoat_normal_map(material)
     has_clearcoat_map = clearcoat_map !== nothing
+    bump_map = _material_bump_map(material)
+    has_bump = bump_map isa Texture && !has_normalmap
+    has_alpha_hash = _material_alpha_hash(material)
     has_uv_maps = has_albedo || has_alpha_map || has_normalmap || has_roughness ||
                   has_metalness || has_specular || has_glossiness ||
                   has_physical_pbr || has_ao || has_emissive || has_lightmap ||
-                  has_env || has_clearcoat_map
+                  has_env || has_clearcoat_map || has_bump || has_alpha_hash
+    # alphahash_fragment.glsl.js hashes the object-space position (vPosition).
+    op1 = has_alpha_hash ? mat4_transform_point(inv_world, wp1) : wp1
+    op2 = has_alpha_hash ? mat4_transform_point(inv_world, wp2) : wp2
+    op3 = has_alpha_hash ? mat4_transform_point(inv_world, wp3) : wp3
+    # Barycentric change for one pixel step right (x) and down (screen y);
+    # the bump map's dFdx/dFdy are formed from these (see _perturb_normal_bump).
+    db0_dx = (_canonical_edge_value(edge0, 1.0, 0.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dx = (_canonical_edge_value(edge1, 1.0, 0.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dx = (_canonical_edge_value(edge2, 1.0, 0.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    db0_dy = (_canonical_edge_value(edge0, 0.0, 1.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dy = (_canonical_edge_value(edge1, 0.0, 1.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    bump_uvs = has_bump && _texture_uv_set(bump_map) == 1 ?
+        (uv2_1, uv2_2, uv2_3) : (uv1, uv2, uv3)
     has_clip = !isempty(clipping_planes)
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
+    blending = _blend_state(material)
     normal_seed_valid = false
     normal_tangent = Vec3(0.0, 0.0, 0.0)
     normal_handedness = 0.0
@@ -709,10 +742,20 @@ end
                 v = a0*uv1.y + a1*uv2.y + a2*uv3.y
                 u2 = a0*uv2_1.x + a1*uv2_2.x + a2*uv2_3.x
                 v2 = a0*uv2_1.y + a1*uv2_2.y + a2*uv2_3.y
-                if blend || alpha_test > 0.0
+                if blend || alpha_test > 0.0 || has_alpha_hash
                     frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                  u, v, u2, v2)
                     frag_alpha >= alpha_test || continue
+                end
+                if has_alpha_hash
+                    # dFdx/dFdy of vPosition from the one-pixel barycentric
+                    # steps, as for the bump map below.
+                    hx0 = db0_dx * iw1 / iw; hx1 = db1_dx * iw2 / iw; hx2 = db2_dx * iw3 / iw
+                    hy0 = -db0_dy * iw1 / iw; hy1 = -db1_dy * iw2 / iw; hy2 = -db2_dy * iw3 / iw
+                    op = op1 * a0 + op2 * a1 + op3 * a2
+                    dop_dx = (op1 - op) * hx0 + (op2 - op) * hx1 + (op3 - op) * hx2
+                    dop_dy = (op1 - op) * hy0 + (op2 - op) * hy1 + (op3 - op) * hy2
+                    frag_alpha >= _alpha_hash_threshold(op, dop_dx, dop_dy) || continue
                 end
                 base_albedo_map = has_albedo &&
                                   _albedo_map_before_lighting(material)
@@ -743,6 +786,26 @@ end
                                                         normal_tangent,
                                                         normal_handedness,
                                                         normal_scale)
+                end
+                if has_bump
+                    # Screen derivatives of the perspective-correct bump UV and
+                    # world position: dA = sum(db_k * iw_k * (A_k - A)) / iw for
+                    # one pixel step; GL's dFdy runs up the window, against the
+                    # rasterizer's downward screen y.
+                    bu, bv = _map_uv(bump_map, u, v, u2, v2)
+                    gx0 = db0_dx * iw1 / iw; gx1 = db1_dx * iw2 / iw; gx2 = db2_dx * iw3 / iw
+                    gy0 = -db0_dy * iw1 / iw; gy1 = -db1_dy * iw2 / iw; gy2 = -db2_dy * iw3 / iw
+                    b1uv, b2uv, b3uv = bump_uvs
+                    du_dx = gx0 * (b1uv.x - bu) + gx1 * (b2uv.x - bu) + gx2 * (b3uv.x - bu)
+                    dv_dx = gx0 * (b1uv.y - bv) + gx1 * (b2uv.y - bv) + gx2 * (b3uv.y - bv)
+                    du_dy = gy0 * (b1uv.x - bu) + gy1 * (b2uv.x - bu) + gy2 * (b3uv.x - bu)
+                    dv_dy = gy0 * (b1uv.y - bv) + gy1 * (b2uv.y - bv) + gy2 * (b3uv.y - bv)
+                    dp_dx = (wp1 - wp) * gx0 + (wp2 - wp) * gx1 + (wp3 - wp) * gx2
+                    dp_dy = (wp1 - wp) * gy0 + (wp2 - wp) * gy1 + (wp3 - wp) * gy2
+                    wn = _perturb_normal_bump(wn, bump_map::Texture,
+                                              material.bump_scale, bu, bv,
+                                              du_dx, dv_dx, du_dy, dv_dy,
+                                              dp_dx, dp_dy, normal_sign)
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
                 if material isa MeshDepthMaterial
@@ -966,12 +1029,21 @@ end
                             material, roughness_map, metalness_map,
                             u, v, u2, v2)
                     end
-                    col = col + _mapped_environment_contribution(
-                        env_map, wn, _direction_between(wp, cam_pos),
-                        material, env_material, mapped_kind,
-                        use_surface_color, surface_color,
-                        standard_metalness, standard_roughness,
-                        physical_terms) * ao_factor
+                    col = basic_env ?
+                        _classic_env_combine_ray(
+                            col, env_map::CubeTexture,
+                            env_r1 * a0 + env_r2 * a1 + env_r3 * a2, material,
+                            _env_specular_strength(material, specular_map,
+                                                   u, v, u2, v2)) :
+                        _apply_environment_map(
+                            col, ao_factor, env_map, wn,
+                            _direction_between(wp, cam_pos),
+                            material, env_material, mapped_kind,
+                            use_surface_color, surface_color,
+                            standard_metalness, standard_roughness,
+                            physical_terms,
+                            _env_specular_strength(material, specular_map,
+                                                   u, v, u2, v2))
                 end
             else
                 vd = _direction_between(wp, cam_pos)
@@ -983,12 +1055,10 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             if blend
-                # Transparent smooth pass: source-over after half-open fill
-                # ownership has assigned this sample to exactly one shared edge.
-                ia = 1.0 - frag_alpha
-                rt.color[py, px, 1] = col.r * frag_alpha + rt.color[py, px, 1] * ia
-                rt.color[py, px, 2] = col.g * frag_alpha + rt.color[py, px, 2] * ia
-                rt.color[py, px, 3] = col.b * frag_alpha + rt.color[py, px, 3] * ia
+                # Transparent smooth pass: the material's blend equation after
+                # half-open fill ownership has assigned this sample to exactly
+                # one shared edge.
+                _blend_pixel!(rt, py, px, col, frag_alpha, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1062,6 +1132,7 @@ end
     has_clip = !isempty(clipping_planes)
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
+    blending = _blend_state(material)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1113,10 +1184,7 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             if blend
-                ia = 1.0 - alpha_base
-                rt.color[py, px, 1] = col.r * alpha_base + rt.color[py, px, 1] * ia
-                rt.color[py, px, 2] = col.g * alpha_base + rt.color[py, px, 2] * ia
-                rt.color[py, px, 3] = col.b * alpha_base + rt.color[py, px, 3] * ia
+                _blend_pixel!(rt, py, px, col, alpha_base, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1174,12 +1242,16 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     emissive_map = has_uvs ? _material_field(mat, :emissive_map) : nothing
     light_map = has_uvs ? _material_field(mat, :light_map) : nothing
     clearcoat_normal_map = has_uvs ? _clearcoat_normal_map(mat) : nothing
+    has_bump = has_uvs && _material_bump_active(mat)
+    # alpha_hash needs no UVs but the per-pixel derivative path.
+    has_bump = has_bump || _material_alpha_hash(mat)
     has_uv_maps = albedo_map !== nothing || alpha_map !== nothing ||
                   normal_map !== nothing || roughness_map !== nothing ||
                   metalness_map !== nothing || specular_map !== nothing ||
                   glossiness_map !== nothing || physical_pbr_map !== nothing ||
                   ao_map !== nothing || emissive_map !== nothing ||
-                  light_map !== nothing || clearcoat_normal_map !== nothing
+                  light_map !== nothing || clearcoat_normal_map !== nothing ||
+                  has_bump
     has_env = _envmap_field(mat) !== nothing
     has_mapped_inputs = has_uv_maps || has_env
     uv2_attr = _uv2_attribute(geo)
@@ -1308,11 +1380,13 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    normal_scale::Float64, has_uv_maps::Bool,
                                    uv2_attr, color_attr,
                                    use_vertex_colors::Bool) where {M<:AbstractMaterial}
-    blend = material_transparent(mat)
+    blend = material_transparent(mat) || _material_forces_blending(mat)
+    # Object-from-world transform for alpha_hash's object-space position.
+    inv_world = _material_alpha_hash(mat) ? mat4_inverse(world_mat) : Mat4()
     # three.js draws a transparent double-sided material in two passes, back
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
-    passes = blend && side === :double ? (1:2) : (0:0)
+    passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
     for pass in passes, fi in _draw_face_range(geo)
         pass_side = pass == 1 ? :back : pass == 2 ? :front : side
         i1, i2, i3 = get_face(geo, fi)
@@ -1383,7 +1457,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     depth_test=depth_test, depth_write=depth_write,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign)
+                    normal_sign=normal_sign, inv_world=inv_world)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
@@ -1782,6 +1856,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                               cache.skinned_matrices,
                                               cache.morph_positions; layer_mask=layer_mask)
     end
+    _prepare_displaced_render_meshes!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -1789,6 +1864,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     end
     for im in instanced
         _validate_instanced_mesh(im, "render!")
+        _check_instanced_bump(_instanced_material(im), "render!")
         _instanced_triangle_drawable(im) || continue
         _validate_triangle_geometry_indices(_instanced_geometry(im), "render!")
     end
@@ -1957,38 +2033,13 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         end
 
         # InstancedMesh: same geometry/material drawn at each instance transform.
-        for (instanced_slot, im) in pairs(instanced)
-            _instanced_triangle_drawable(im) || continue
-            _in_render_order_bucket(im, order_keys, order_bucket, order_count) ||
-                continue
-            base = instanced_worlds[instanced_slot]
-            geo = _instanced_geometry(im)
-            mat = _instanced_material(im)
-            (material_wireframe(mat) ? _primitive_transparent(mat) :
-             is_transparent_material(mat)) && continue
-            mesh_shadow_fn = object_receives_shadow(im) ? shadow_fn : nothing
-            instance_materials = cache === nothing ? nothing :
-                                 _instanced_materials!(cache.instanced_materials,
-                                                       instanced_slot, im, mat,
-                                                       im.instance_colors)
-            if shading === :smooth && !material_wireframe(mat)
-                _render_instanced_mesh_smooth!(
-                    rt, geo, mat, im.instance_colors, im.instance_matrices, base,
-                    instanced_slot, lights, proj, view, near, camera_position,
-                    mesh_shadow_fn, smooth_instance_tri::Vector{ShadeVtx},
-                    smooth_instance_clipped::Vector{ShadeVtx}, sx, sy, sz,
-                    smooth_instance_iw::Vector{Float64}, clipping_planes,
-                    xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
-                    cache, frustum, bounds_cache)
-                continue
-            end
-            _render_instanced_mesh_flat!(rt, geo, mat, instance_materials, im.instance_colors,
-                                         im.instance_matrices, base, lights, proj, view, near,
-                                         camera_position, tri, clipped, sx, sy, sz,
-                                         mesh_shadow_fn, clipping_planes, colorbuf,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, cache, frustum, bounds_cache)
-        end
+        isempty(instanced) ||
+            _render_opaque_instanced_all!(
+                rt, instanced, instanced_worlds, shading, lights, proj, view, near,
+                camera_position, shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+                smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
+                bounds_cache, order_keys, order_bucket, order_count)
 
         # Smooth (per-pixel) opaque meshes share the same depth buffer.
         if order_count == 1
@@ -2400,8 +2451,259 @@ end
 end
 
 # Effective shading for a mesh: its override if set, else the renderer default.
-_mesh_is_flat(mesh::Mesh, default_shading::Symbol) =
-    mesh.flat_shading === nothing ? (default_shading === :flat) : mesh.flat_shading
+# A bump map and alpha_hash are evaluated per pixel with screen derivatives, so
+# such a mesh takes the per-pixel path; an explicit `flat_shading = true`
+# cannot honour them and is rejected.
+function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    if _material_needs_pixel_derivatives(_mesh_material(mesh))
+        mesh.flat_shading === true && _throw_flat_bump()
+        return false
+    end
+    return mesh.flat_shading === nothing ? (default_shading === :flat) : mesh.flat_shading
+end
+
+@noinline _throw_flat_bump() = throw(ArgumentError(
+    "bump_map and alpha_hash are evaluated per pixel; a mesh with flat_shading = true cannot use them"))
+
+# InstancedMesh draws are shaded per face, which cannot evaluate a bump map,
+# and share one undisplaced geometry across their instances.
+@inline function _check_instanced_bump(material, context::String)
+    _material_bump_active(material) && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot apply bump_map"))
+    _material_displacement_active(material) && throw(ArgumentError(
+        "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
+    _material_alpha_hash(material) && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot apply alpha_hash"))
+    return nothing
+end
+
+# displacementmap_vertex.glsl.js: `transformed += normalize(objectNormal) *
+# (texture2D(displacementMap, vDisplacementMapUv).x * displacementScale +
+# displacementBias)`, after morphing and skinning and before projection. A
+# vertex-shader texture2D reads the base level with the magnification filter;
+# the height is data, read raw like bump and normal maps. A vertex without a
+# normal (zero vector) stays in place where GLSL normalize would give NaN.
+# Normals and tangents are left unchanged, as in three.js.
+function _displaced_geometry(geo::BufferGeometry, material)
+    map = getfield(material, :displacement_map)::Texture
+    scale = getfield(material, :displacement_scale)::Float64
+    bias = getfield(material, :displacement_bias)::Float64
+    n = geo.n_vertices
+    positions = copy(geo.positions)
+    has_normals = length(geo.normals) >= 3n
+    uv2_attr = _uv2_attribute(geo)
+    use_uv2 = _texture_uv_set(map) == 1 && uv2_attr !== nothing
+    has_uvs = length(geo.uvs) >= 2n
+    @inbounds for i in 1:n
+        has_normals || break
+        nx = geo.normals[3i-2]; ny = geo.normals[3i-1]; nz = geo.normals[3i]
+        len2 = nx * nx + ny * ny + nz * nz
+        len2 > 0 || continue
+        u, v = use_uv2 ? _vertex_uv_attr(uv2_attr, i) :
+               has_uvs ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
+        height = _sample_texture_auto(map, u, v, 0.0, false).r
+        d = (height * scale + bias) / sqrt(len2)
+        positions[3i-2] += nx * d
+        positions[3i-1] += ny * d
+        positions[3i] += nz * d
+    end
+    return BufferGeometry(positions, geo.normals, geo.uvs, geo.indices, n, geo.n_faces,
+                          geo.attributes, geo.groups, geo.draw_range)
+end
+
+# Replace each displacement-mapped mesh (after morph and skin posing) by a
+# proxy with displaced positions. Every CPU path that rasterizes or shadows the
+# mesh list therefore sees the displaced surface, as three.js's colour and
+# shadow-depth shaders both run displacementmap_vertex; raycasts keep the scene
+# geometry, as Mesh.raycast does.
+function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
+    for i in eachindex(meshes)
+        mesh = meshes[i]
+        material = mesh.material
+        (material isa AbstractMaterial && _material_displacement_active(material)) || continue
+        _validate_material_parameters(material)
+        meshes[i] = Mesh(mesh.position, mesh.rotation, mesh.scale, mesh.parent,
+                         AbstractObject3D[], mesh.visible, mesh.name, mesh.id,
+                         _displaced_geometry(_mesh_geometry(mesh), material), material,
+                         mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
+                         Float64[], String[], mesh.render_order,
+                         mesh._render_group_order)
+    end
+    return meshes
+end
+
+# alphahash_fragment.glsl.js hashes vPosition, the undeformed `position`
+# attribute (begin_vertex.glsl.js), while the CPU renderers shade posed proxy
+# geometry; alpha-hashed meshes that are skinned, morphed or displaced are
+# therefore rejected rather than hashed at the wrong positions.
+function _check_alpha_hash_undeformed(obj::AbstractObject3D)
+    is_visible(obj) || return nothing
+    if hasproperty(obj, :material)
+        material = getproperty(obj, :material)
+        if material isa AbstractMaterial && _material_alpha_hash(material) &&
+           (obj isa SkinnedMesh || _material_displacement_active(material) ||
+            (hasproperty(obj, :morph_target_influences) &&
+             _has_active_morph_influences(getproperty(obj, :morph_target_influences))))
+            throw(ArgumentError("alpha_hash is supported only on unskinned, unmorphed, undisplaced meshes"))
+        end
+    end
+    for child in get_children(obj)
+        _check_alpha_hash_undeformed(child)
+    end
+    return nothing
+end
+
+function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
+    _check_alpha_hash_undeformed(scene)
+    return _prepare_displaced_render_meshes!(meshes)
+end
+
+# The InstancedMesh material is untyped. A dynamic call with this many
+# arguments boxes the matrices and scalars (784 B per InstancedMesh per frame),
+# so the opaque instanced pass runs behind one function barrier per frame (its
+# union-typed scratch and cache arguments exceed union splitting at the render!
+# call site), and inside it the common material types are split into static
+# calls, as `_rasterize_flat_mesh_from_mesh!` does for meshes. `@nospecialize`
+# keeps the call into the splitter static.
+function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading, lights,
+                                       proj, view, near, camera_position, shadow_fn, tri,
+                                       clipped, sx, sy, sz, smooth_instance_tri,
+                                       smooth_instance_clipped, smooth_instance_iw,
+                                       clipping_planes, colorbuf, xlo, xhi, ylo, yhi,
+                                       log_depth, inv_log_far, ortho_dir, cache, frustum,
+                                       bounds_cache, order_keys, order_bucket::Int,
+                                       order_count::Int)
+    for (instanced_slot, im) in pairs(instanced)
+        _instanced_triangle_drawable(im) || continue
+        _in_render_order_bucket(im, order_keys, order_bucket, order_count) || continue
+        _render_opaque_instanced_split!(
+            _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+            instanced_slot, shading, lights, proj, view, near, camera_position,
+            shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+            smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
+            bounds_cache)
+    end
+    return nothing
+end
+
+function _render_opaque_instanced_split!(@nospecialize(mat), rt, im, base, instanced_slot, shading, lights,
+                                        proj, view, near, camera_position, shadow_fn, tri,
+                                        clipped, sx, sy, sz, smooth_instance_tri,
+                                        smooth_instance_clipped, smooth_instance_iw,
+                                        clipping_planes, colorbuf, xlo, xhi, ylo, yhi,
+                                        log_depth, inv_log_far, ortho_dir, cache, frustum,
+                                        bounds_cache)
+    if mat isa MeshBasicMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshLambertMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshPhongMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshStandardMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshPhysicalMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshNormalMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshToonMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshMatcapMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    elseif mat isa MeshDepthMaterial
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    else
+        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
+                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
+                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
+                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                                  frustum, bounds_cache)
+    end
+    return nothing
+end
+
+function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
+                                   instanced_slot::Int, shading::Symbol, lights,
+                                   proj::Mat4, view::Mat4, near, camera_position::Vec3,
+                                   shadow_fn, tri, clipped, sx, sy, sz,
+                                   smooth_instance_tri, smooth_instance_clipped,
+                                   smooth_instance_iw, clipping_planes, colorbuf,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                   log_depth::Bool, inv_log_far::Float64, ortho_dir,
+                                   cache, frustum, bounds_cache)
+    geo = _instanced_geometry(im)
+    (material_wireframe(mat) ? _primitive_transparent(mat) :
+     is_transparent_material(mat)) && return nothing
+    mesh_shadow_fn = object_receives_shadow(im) ? shadow_fn : nothing
+    instance_materials = cache === nothing ? nothing :
+                         _instanced_materials!(cache.instanced_materials,
+                                               instanced_slot, im, mat,
+                                               im.instance_colors)
+    if shading === :smooth && !material_wireframe(mat)
+        _render_instanced_mesh_smooth!(
+            rt, geo, mat, im.instance_colors, im.instance_matrices, base,
+            instanced_slot, lights, proj, view, near, camera_position,
+            mesh_shadow_fn, smooth_instance_tri::Vector{ShadeVtx},
+            smooth_instance_clipped::Vector{ShadeVtx}, sx, sy, sz,
+            smooth_instance_iw::Vector{Float64}, clipping_planes,
+            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
+            cache, frustum, bounds_cache)
+        return nothing
+    end
+    _render_instanced_mesh_flat!(rt, geo, mat, instance_materials, im.instance_colors,
+                                 im.instance_matrices, base, lights, proj, view, near,
+                                 camera_position, tri, clipped, sx, sy, sz,
+                                 mesh_shadow_fn, clipping_planes, colorbuf,
+                                 xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                 ortho_dir, cache, frustum, bounds_cache)
+    return nothing
+end
 
 # Material face side (defaults to front-facing/back-culled, matching three.js).
 material_side(m::AbstractMaterial) =
@@ -2618,14 +2920,143 @@ material_transparent(m::AbstractMaterial) = hasfield(typeof(m), :transparent) ? 
 function is_transparent_material(m::AbstractMaterial)
     _validate_material_parameters(m)
     material_opacity(m)
-    return material_transparent(m)
+    return material_transparent(m) || _material_forces_blending(m)
 end
-# three.js blends only `transparent` materials. Line materials have no such
-# flag, so their opacity alone selects blending.
+# three.js blends `transparent` materials and every material whose blending
+# mode is not NormalBlending (WebGLState.setMaterial:765-767). Line materials
+# have no `transparent` flag, so their opacity selects normal blending.
 function _primitive_transparent(m::AbstractMaterial)
     _validate_material_parameters(m)
     opacity = material_opacity(m)
+    _material_forces_blending(m) && return true
     return hasfield(typeof(m), :transparent) ? getfield(m, :transparent) : opacity < 1.0
+end
+
+# Fixed-point framebuffer value: GL clamps source, destination, constants and
+# the blend result of a UNORM colour buffer to [0, 1].
+@inline _blend_unorm(x) = clamp(x, zero(x), one(x))
+
+# Blend factor of one colour channel (WebGLState factorToGL). The destination
+# alpha is one: render targets carry no alpha channel, like three.js's default
+# `alpha: false` canvas.
+@inline function _blend_factor(factor::Symbol, s, d, a, constant, constant_alpha)
+    T = typeof(s)
+    factor === :zero && return zero(T)
+    factor === :one && return one(T)
+    factor === :src_color && return s
+    factor === :one_minus_src_color && return one(T) - s
+    factor === :src_alpha && return a
+    factor === :one_minus_src_alpha && return one(T) - a
+    factor === :dst_alpha && return one(T)
+    factor === :one_minus_dst_alpha && return zero(T)
+    factor === :dst_color && return d
+    factor === :one_minus_dst_color && return one(T) - d
+    # min(As, 1 - Ad) with Ad = 1.
+    factor === :src_alpha_saturate && return zero(T)
+    factor === :constant_color && return constant
+    factor === :one_minus_constant_color && return one(T) - constant
+    factor === :constant_alpha && return constant_alpha
+    return one(T) - constant_alpha # :one_minus_constant_alpha
+end
+
+@inline function _blend_equation_apply(equation::Symbol, s, fs, d, fd)
+    equation === :add && return s * fs + d * fd
+    equation === :subtract && return s * fs - d * fd
+    equation === :reverse_subtract && return d * fd - s * fs
+    equation === :min && return min(s, d)
+    return max(s, d) # :max
+end
+
+# Blend state of one draw: the material's `MaterialBlending` and whether its
+# shader premultiplies the colour (premultiplied_alpha_fragment.glsl.js is part
+# of the basic, line, points, Lambert, Phong, Standard/Physical, Toon and Matcap
+# shaders, but not of sprite.glsl.js, meshnormal.glsl.js or depth.glsl.js).
+struct _BlendState
+    blending::MaterialBlending
+    premultiply_color::Bool
+end
+
+const _DEFAULT_BLEND_STATE = _BlendState(_DEFAULT_MATERIAL_BLENDING, false)
+
+@inline _shader_premultiplies(::AbstractMaterial) = true
+@inline _shader_premultiplies(::SpriteMaterial) = false
+@inline _shader_premultiplies(::MeshNormalMaterial) = false
+@inline _shader_premultiplies(::MeshDepthMaterial) = false
+
+@inline function _blend_state(material::AbstractMaterial)
+    blending = material_blending(material)
+    return _BlendState(blending,
+                       blending.premultiplied_alpha && _shader_premultiplies(material))
+end
+
+@noinline function _blend_pixel_general!(rt::RenderTarget, py::Int, px::Int,
+                                         r, g, b, alpha, state::_BlendState)
+    blending = state.blending
+    T = eltype(rt.color)
+    a = _blend_unorm(T(alpha))
+    sr = _blend_unorm(T(r)); sg = _blend_unorm(T(g)); sb = _blend_unorm(T(b))
+    # premultiplied_alpha_fragment.glsl.js: gl_FragColor.rgb *= gl_FragColor.a.
+    if state.premultiply_color
+        sr *= a; sg *= a; sb *= a
+    end
+    mode = blending.mode
+    @inbounds if mode === :none
+        rt.color[py, px, 1] = sr; rt.color[py, px, 2] = sg; rt.color[py, px, 3] = sb
+        return nothing
+    end
+    @inbounds begin
+        dr = _blend_unorm(rt.color[py, px, 1])
+        dg = _blend_unorm(rt.color[py, px, 2])
+        db = _blend_unorm(rt.color[py, px, 3])
+    end
+    premultiplied = blending.premultiplied_alpha
+    # Fixed modes: the factors WebGLState.setBlending installs (:644-694).
+    src, dst, equation = if mode === :normal
+        (premultiplied ? :one : :src_alpha), :one_minus_src_alpha, :add
+    elseif mode === :additive
+        (premultiplied ? :one : :src_alpha), :one, :add
+    elseif mode === :subtractive
+        :zero, :one_minus_src_color, :add
+    elseif mode === :multiply
+        :dst_color, :one_minus_src_alpha, :add
+    else
+        blending.src, blending.dst, blending.equation
+    end
+    c = blending.color
+    cr = _blend_unorm(T(c.r)); cg = _blend_unorm(T(c.g)); cb = _blend_unorm(T(c.b))
+    ca = _blend_unorm(T(blending.alpha))
+    out_r = _blend_equation_apply(equation, sr, _blend_factor(src, sr, dr, a, cr, ca),
+                                  dr, _blend_factor(dst, sr, dr, a, cr, ca))
+    out_g = _blend_equation_apply(equation, sg, _blend_factor(src, sg, dg, a, cg, ca),
+                                  dg, _blend_factor(dst, sg, dg, a, cg, ca))
+    out_b = _blend_equation_apply(equation, sb, _blend_factor(src, sb, db, a, cb, ca),
+                                  db, _blend_factor(dst, sb, db, a, cb, ca))
+    @inbounds begin
+        rt.color[py, px, 1] = _blend_unorm(out_r)
+        rt.color[py, px, 2] = _blend_unorm(out_g)
+        rt.color[py, px, 3] = _blend_unorm(out_b)
+    end
+    return nothing
+end
+
+@inline _default_blending(state::_BlendState) =
+    state.blending.mode === :normal && !state.blending.premultiplied_alpha
+
+# Composite one blended fragment. Default normal blending keeps the
+# source-over expression the renderers have always used, bit for bit.
+@inline function _blend_pixel!(rt::RenderTarget, py::Int, px::Int, col::Color3,
+                               alpha, blending::_BlendState)
+    if _default_blending(blending)
+        ia = 1.0 - alpha
+        @inbounds begin
+            rt.color[py, px, 1] = col.r * alpha + rt.color[py, px, 1] * ia
+            rt.color[py, px, 2] = col.g * alpha + rt.color[py, px, 2] * ia
+            rt.color[py, px, 3] = col.b * alpha + rt.color[py, px, 3] * ia
+        end
+        return nothing
+    end
+    _blend_pixel_general!(rt, py, px, col.r, col.g, col.b, alpha, blending)
+    return nothing
 end
 @inline _render_primitive_blends(object::AbstractObject3D) =
     _primitive_transparent(_render_primitive_material(object))
@@ -2727,7 +3158,8 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               flat_iw=nothing)
     W, H = rt.width, rt.height
     modelview = view * world_mat
-    blend = material_transparent(mat) || alpha < 1.0
+    blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)
+    blending = _blend_state(mat)
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     side = material_side(mat)
@@ -2878,7 +3310,8 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                           uv3=clipped_attr[k+1].uv,
                                           uv2_1=clipped_attr[1].uv2,
                                           uv2_2=clipped_attr[k].uv2,
-                                          uv2_3=clipped_attr[k+1].uv2)
+                                          uv2_3=clipped_attr[k+1].uv2,
+                                          blending=blending)
                 else
                     _rasterize_tri_alpha!(rt, sx[1], sy[1], sz[1],
                                            sx[k], sy[k], sz[k],
@@ -2947,7 +3380,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                       clipping_planes=clipping_planes, wp1=wp1, wp2=wp2, wp3=wp3,
                                       iw1=iw1, iw2=iw2, iw3=iw3,
                                       depth_test=depth_test, depth_write=depth_write,
-                                      alpha_test=alpha_test)
+                                      alpha_test=alpha_test, blending=blending)
             elseif needs_world
                 _rasterize_tri!(rt, sx[1], sy[1], sz[1],
                                 sx[k], sy[k], sz[k],
@@ -2984,7 +3417,8 @@ end
                                        alpha_test::Float64=0.0,
                                        albedo_map=nothing, alpha_map=nothing,
                                        uv1::Vec2=_ZERO_V2, uv2::Vec2=_ZERO_V2, uv3::Vec2=_ZERO_V2,
-                                       uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2)
+                                       uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2,
+                                       blending::_BlendState=_DEFAULT_BLEND_STATE)
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -3037,10 +3471,7 @@ end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 if !depth_test || _depth_passes(rt.depth, z, py, px)
-                    ia_frag = 1.0 - frag_alpha
-                    rt.color[py, px, 1] = fragment_color.r * frag_alpha + rt.color[py, px, 1] * ia_frag
-                    rt.color[py, px, 2] = fragment_color.g * frag_alpha + rt.color[py, px, 2] * ia_frag
-                    rt.color[py, px, 3] = fragment_color.b * frag_alpha + rt.color[py, px, 3] * ia_frag
+                    _blend_pixel!(rt, py, px, fragment_color, frag_alpha, blending)
                     depth_write && (rt.depth[py, px] = z)
                 end
             end

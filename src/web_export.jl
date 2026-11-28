@@ -821,6 +821,12 @@ _web_material_roughness(mat) =
 _web_material_metalness(mat) =
     hasproperty(mat, :metalness) ?
     _validated_material_metalness(getproperty(mat, :metalness)) : 0.0
+# MeshBasic/Lambert/Phong envmap combine (envmap_fragment.glsl.js): 0 without a
+# classic environment map, else 1 multiply, 2 mix, 3 add.
+_web_material_env_combine(mat) = 0
+_web_material_env_combine(mat::_ClassicEnvMaterial) =
+    mat.envmap isa CubeTexture ?
+        (mat.combine === :multiply ? 1 : mat.combine === :mix ? 2 : 3) : 0
 _web_material_env_intensity(mat) =
     hasproperty(mat, :env_map_intensity) ?
     _validated_material_env_map_intensity(
@@ -1127,8 +1133,77 @@ end
 # Line materials have no `transparent` field; there the CPU renderer blends when
 # opacity is below one (`_primitive_transparent`), and the export follows it.
 _web_material_transparent(mat) =
-    hasproperty(mat, :transparent) ? Bool(getproperty(mat, :transparent)) :
-    _web_material_opacity(mat) < 1.0
+    _material_forces_blending(mat) ||
+    (hasproperty(mat, :transparent) ? Bool(getproperty(mat, :transparent)) :
+     _web_material_opacity(mat) < 1.0)
+
+# WebGL enums for MaterialBlending (WebGLState.js equationToGL/factorToGL).
+const _WEB_BLEND_EQUATIONS = Dict(:add => 0x8006, :subtract => 0x800A,
+                                  :reverse_subtract => 0x800B,
+                                  :min => 0x8007, :max => 0x8008)
+const _WEB_BLEND_FACTORS = Dict(:zero => 0, :one => 1, :src_color => 0x0300,
+                                :one_minus_src_color => 0x0301, :src_alpha => 0x0302,
+                                :one_minus_src_alpha => 0x0303, :dst_alpha => 0x0304,
+                                :one_minus_dst_alpha => 0x0305, :dst_color => 0x0306,
+                                :one_minus_dst_color => 0x0307,
+                                :src_alpha_saturate => 0x0308,
+                                :constant_color => 0x8001,
+                                :one_minus_constant_color => 0x8002,
+                                :constant_alpha => 0x8003,
+                                :one_minus_constant_alpha => 0x8004)
+
+# The colour equation and factors a blended draw installs, resolved the way
+# WebGLState.setBlending does (:644-694, :716-731). The viewer keeps the
+# destination alpha at one (alpha factors ZERO/ONE), matching the CPU targets,
+# which have no alpha channel.
+function _web_blend_function(blending::MaterialBlending)
+    mode = blending.mode
+    premultiplied = blending.premultiplied_alpha
+    mode === :normal && return (:add, premultiplied ? :one : :src_alpha, :one_minus_src_alpha)
+    mode === :additive && return (:add, premultiplied ? :one : :src_alpha, :one)
+    mode === :subtractive && return (:add, :zero, :one_minus_src_color)
+    mode === :multiply && return (:add, :dst_color, :one_minus_src_alpha)
+    mode === :custom && return (blending.equation, blending.src, blending.dst)
+    throw(ArgumentError("blending :$mode has no blend function"))
+end
+
+@inline _web_blending_is_default(blending::MaterialBlending) =
+    blending.mode === :normal && !blending.premultiplied_alpha
+
+# Written only for a non-default blend; the viewer reads a missing
+# `premultiplyColor` as false and a missing `blend` as NormalBlending, so
+# exports without blend settings keep the 2.1 data byte for byte.
+function _web_write_blending(io::IO, mat, premultiply_shader::Bool, num_buf)
+    blending = material_blending(mat)
+    _web_blending_is_default(blending) && return nothing
+    if blending.premultiplied_alpha && premultiply_shader
+        write(io, ",\"premultiplyColor\":true")
+    end
+    write(io, ",\"blend\":")
+    if blending.mode === :none
+        write(io, "{\"off\":true}")
+        return nothing
+    end
+    equation, src, dst = _web_blend_function(blending)
+    # WebGL 1 accepts SRC_ALPHA_SATURATE only as a source factor (WebGL 1.0
+    # section 6.13, OpenGL ES 2.0 section 4.1.6); three.js renders with WebGL 2.
+    dst === :src_alpha_saturate && throw(ArgumentError(
+        "WebGL export cannot use :src_alpha_saturate as blend_dst; WebGL 1 accepts it only as blend_src"))
+    write(io, "{\"equation\":")
+    _web_print_int(io, Int(_WEB_BLEND_EQUATIONS[equation]))
+    write(io, ",\"src\":")
+    _web_print_int(io, Int(_WEB_BLEND_FACTORS[src]))
+    write(io, ",\"dst\":")
+    _web_print_int(io, Int(_WEB_BLEND_FACTORS[dst]))
+    write(io, ",\"color\":[")
+    c = blending.color
+    for (i, value) in enumerate((c.r, c.g, c.b, blending.alpha))
+        i == 1 || write(io, ',')
+        _js_write_num(io, clamp(value, 0.0, 1.0), num_buf)
+    end
+    write(io, "]}")
+    return nothing
+end
 _web_material_side(mat) = hasproperty(mat, :side) ?
     String(_validated_material_side(getproperty(mat, :side))) : "front"
 _web_material_depth_test(mat) =
@@ -2840,6 +2915,8 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     # A wireframe keeps its mesh material's blending (three.js draws the same
     # material as lines; the CPU wireframe pass also tests the mesh material).
     transparent = _web_material_transparent(mat)
+    premultiply_shader = mode != "sprite" && _shader_premultiplies(mat)
+    blend_material = mat
     wireframe && (mat = _web_wireframe_material(mat))
     if mode == "triangles" || mode == "sprite"
         _validate_web_triangle_geometry(geo)
@@ -2863,6 +2940,28 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         Mat4()
     end
     positions = positions_override === nothing ? _web_positions(obj, geo) : positions_override
+    if _material_displacement_active(blend_material)
+        # The displacement is baked into the exported positions, which the
+        # viewer's colour and shadow passes both draw, as three.js's colour and
+        # shadow-depth vertex shaders both displace. Posing in the viewer would
+        # have to run before the displacement, so skins, morph targets and
+        # instances are rejected.
+        (obj isa SkinnedMesh || !isempty(instance_matrices) || instance_matrix !== nothing ||
+         (hasproperty(obj, :morph_target_influences) &&
+          !isempty(getproperty(obj, :morph_target_influences)))) &&
+            throw(ArgumentError("WebGL export applies displacement_map only to unskinned, unmorphed, non-instanced meshes"))
+        positions = _displaced_geometry(geo, blend_material).positions
+    end
+    # alphahash_fragment.glsl.js hashes vPosition, the undeformed `position`
+    # attribute (begin_vertex.glsl.js); the CPU renderers only see posed
+    # positions, so both reject posed alpha-hashed meshes alike.
+    if _material_alpha_hash(blend_material)
+        (obj isa SkinnedMesh || !isempty(instance_matrices) || instance_matrix !== nothing ||
+         _material_displacement_active(blend_material) ||
+         (hasproperty(obj, :morph_target_influences) &&
+          _has_active_morph_influences(getproperty(obj, :morph_target_influences)))) &&
+            throw(ArgumentError("alpha_hash is supported only on unskinned, unmorphed, undisplaced, non-instanced meshes"))
+    end
     use_vertex_colors = !wireframe && (mode != "triangles" || _web_material_vertex_colors(mat))
     write(io, "{\"id\":")
     _web_print_int(io, transform_obj.id)
@@ -2956,8 +3055,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_opacity(mat), num_buf)
     write(io, ",\"alphaTest\":")
     _js_write_num(io, _web_material_alpha_test(mat), num_buf)
+    _material_alpha_hash(mat) && write(io, ",\"alphaHash\":true")
     write(io, ",\"transparent\":")
     write(io, transparent ? "true" : "false")
+    _web_write_blending(io, blend_material, premultiply_shader, num_buf)
     write(io, ",\"side\":")
     _js_write_str(io, _web_material_side(mat))
     write(io, ",\"depthTest\":")
@@ -3077,6 +3178,20 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
+    _material_bump_active(mat) && throw(ArgumentError(
+        "WebGL export does not support bump_map; render bump-mapped materials with render!"))
+    env_combine = _web_material_env_combine(mat)
+    if env_combine != 0
+        _validate_classic_env_fields(mat)
+        write(io, ",\"envCombine\":")
+        _web_print_int(io, env_combine)
+        write(io, ",\"reflectivity\":")
+        _js_write_num(io, mat.reflectivity, num_buf)
+        write(io, ",\"refractionRatio\":")
+        _js_write_num(io, mat.refraction_ratio, num_buf)
+        write(io, ",\"envRefraction\":")
+        write(io, mat.envmap_mode === :refraction ? "true" : "false")
+    end
     write(io, ",\"clearcoat\":")
     _js_write_num(io, _web_material_clearcoat(mat), num_buf)
     write(io, ",\"clearcoatRoughness\":")
@@ -3338,7 +3453,8 @@ function _web_wireframe_material(mat)
     return LineBasicMaterial(color=_web_material_color(mat),
                                   opacity=_web_material_opacity(mat),
                                   depth_test=_web_material_depth_test(mat),
-                                  depth_write=_web_material_depth_write(mat))
+                                  depth_write=_web_material_depth_write(mat),
+                                  blending=material_blending(mat))
 end
 
 function _web_wireframe_geometry(geo::BufferGeometry)
@@ -3539,6 +3655,7 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
                                                             _web_material_texture(mat) isa Texture ||
                                                             _web_material_alpha_texture(mat) isa Texture,
                                                 side=:double,
+                                                blending=material_blending(mat),
                                                 map=_web_material_texture(mat),
                                                 alpha_map=_web_material_alpha_texture(mat),
                                                 alpha_test=_web_material_alpha_test(mat),
@@ -4364,7 +4481,8 @@ end
 function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4),
                                extra_rewrites=(), chrome::Bool=true,
-                               render_order::Bool=false)
+                               render_order::Bool=false,
+                               material_features::Bool=false)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
@@ -6050,6 +6168,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     )
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
+    material_features &&
+        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6066,6 +6186,91 @@ const _WEB_RENDER_ORDER_REWRITES = (
     "  function reversePainterSortStable(a,b){ if(" =>
         "  function reversePainterSortStable(a,b){ const order=renderOrderCompare(a,b); if(order!==0) return order; if(",
 )
+
+# Viewer code for the round-3 material features (MaterialBlending and
+# premultiplied_alpha, classic environment maps, alpha_hash), spliced in only
+# when an exported drawable uses one (`_web_cases_have_material_features`), so
+# every other export keeps the 2.1 page byte for byte.
+const _WEB_MATERIAL_FEATURE_REWRITES = (
+    "uFrontFaceCW; varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
+        "uFrontFaceCW; uniform vec3 uClassicEnvCamera; uniform vec4 uClassicEnvVertex; varying vec3 vNormal,vWorld,vColor,vObjectPosition,vClassicReflect; varying vec4 vTangent; varying vec2",
+    "skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vViewZ=(uView*w).z; vUv=aUv" =>
+        "skinnedTangent=tangentTransform*aTangent.xyz; vWorld=w.xyz; vObjectPosition=aPosition; vViewZ=(uView*w).z; vUv=aUv",
+    "vNormal=safeNormal(uNormalMat*skinnedNormal);" =>
+        "vNormal=safeNormal(uNormalMat*skinnedNormal); vClassicReflect=vec3(0.0); if(uClassicEnvVertex.x>0.5){ vec3 ci=normalize(w.xyz-uClassicEnvCamera); vec3 cn=vNormal*uClassicEnvVertex.w; vClassicReflect=uClassicEnvVertex.y>0.5?refract(ci,cn,uClassicEnvVertex.z):reflect(ci,cn); }",
+    "  varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
+        "  varying vec3 vNormal,vWorld,vColor,vObjectPosition,vClassicReflect; varying vec4 vTangent; varying vec2",
+    "uEnvColor[6];\n  uniform vec3" =>
+        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash;\n  uniform vec3",
+    "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  float rectNode(int" =>
+        "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  // envmap_fragment.glsl.js for MeshBasic/Lambert/Phong: the cube texel along the reflected or\n  // refracted view ray (x mirrored for a CubeTexture, WebGLMaterials.js:248-252) combined with\n  // the outgoing light by uEnvCombine (1 multiply, 2 mix, 3 add) and specularStrength*reflectivity.\n  // MeshBasic has no ENV_WORLDPOS (envmap_pars_fragment.glsl.js:6-10): its ray is the per-vertex\n  // vClassicReflect (envmap_vertex.glsl.js), interpolated and used unnormalized.\n  // alphahash_pars_fragment.glsl.js, verbatim: a hashed alpha threshold of the object-space position.\n  float hash2D(vec2 value){ return fract(1.0e4*sin(17.0*value.x+0.1*value.y)*(0.1+abs(sin(13.0*value.y+value.x)))); }\n  float hash3D(vec3 value){ return hash2D(vec2(hash2D(value.xy),value.z)); }\n  float getAlphaHashThreshold(vec3 position){ float maxDeriv=max(length(dFdx(position.xyz)),length(dFdy(position.xyz))); float pixScale=1.0/(0.05*maxDeriv); vec2 pixScales=vec2(exp2(floor(log2(pixScale))),exp2(ceil(log2(pixScale)))); vec2 alpha=vec2(hash3D(floor(pixScales.x*position.xyz)),hash3D(floor(pixScales.y*position.xyz))); float lerpFactor=fract(log2(pixScale)); float x=(1.0-lerpFactor)*alpha.x+lerpFactor*alpha.y; float a=min(lerpFactor,1.0-lerpFactor); vec3 cases=vec3(x*x/(2.0*a*(1.0-a)),(x-0.5*a)/(1.0-a),1.0-((1.0-x)*(1.0-x)/(2.0*a*(1.0-a)))); float threshold=(x<(1.0-a))?((x<a)?cases.x:cases.y):cases.z; return clamp(threshold,1.0e-6,1.0); }\n  vec3 classicEnvRay(vec3 c,vec3 d,float strength){ if(uEnvCombine<0.5) return c; vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0); float k=strength*uReflectivity; if(uEnvCombine<1.5) return mix(c,c*e,k); if(uEnvCombine<2.5) return mix(c,e,k); return c+e*k; }\n  vec3 classicEnv(vec3 c,vec3 n,vec3 v,float strength){ if(uEnvCombine<0.5) return c; vec3 i=-v; return classicEnvRay(c,uEnvRefraction>0.5?refract(i,n,uRefractionRatio):reflect(i,n),strength); }\n  float rectNode(int",
+    "if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb" =>
+        "if(outAlpha<uAlphaTest) discard; if(uAlphaHash>0.5&&outAlpha<getAlphaHashThreshold(vObjectPosition)) discard; vec3 base=uColor*vColor*tex.rgb",
+    "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=mix(bc,uFogColor,fogFactor(viewDistance))" =>
+        "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=classicEnvRay(bc,vClassicReflect,1.0); bc=mix(bc,uFogColor,fogFactor(viewDistance))",
+    "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))" =>
+        "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=classicEnv(c,n,v,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0); c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))",
+    "(opaque_fragment.glsl.js:2-4).\n  function opaqueOutput(source)" =>
+        "(opaque_fragment.glsl.js:2-4).\n  // A premultipliedAlpha material then scales its colour by alpha\n  // (premultiplied_alpha_fragment.glsl.js), except sprites, normals and depth, whose three.js\n  // shaders have no such step; the exporter clears the flag for those.\n  function opaqueOutput(source)",
+    "float uOpaque; void shadeFragment()" =>
+        "float uOpaque,uPremultipliedAlpha; void shadeFragment()",
+    "gl_FragColor.a=1.0; }\"; }\n  const" =>
+        "gl_FragColor.a=1.0; if(uPremultipliedAlpha>0.5) gl_FragColor.rgb*=gl_FragColor.a; }\"; }\n  const",
+    ",[\"uModel\",\"uView\",\"uProj\",\"uColor\",\"uOpacity\",\"uOpaque\"]);\n    requireUniforms(" =>
+        ",[\"uModel\",\"uView\",\"uProj\",\"uColor\",\"uOpacity\",\"uOpaque\",\"uPremultipliedAlpha\"]);\n    requireUniforms(",
+    "geometry\");\n    o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT" =>
+        "geometry\");\n    if(o.blend&&(o.blend.equation===0x8007||o.blend.equation===0x8008)&&!gl.getExtension(\"EXT_blend_minmax\")) throw new Error(\"EXT_blend_minmax is required for the min and max blend equations\");\n    o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT",
+    "setCapability(gl.BLEND,\"blend\",on); }\n  function setDepthTest(on)" =>
+        "setCapability(gl.BLEND,\"blend\",on); }\n  // A material's blend function (WebGLState.setBlending): o.blend is null for NormalBlending,\n  // {off:true} for NoBlending, else the colour equation and factors the exporter resolved. The\n  // alpha channel keeps ZERO/ONE so the destination alpha stays one, as on the CPU targets;\n  // NoBlending is therefore drawn as the replace function (ONE, ZERO) rather than with BLEND\n  // disabled, which would store the fragment alpha in the page-composited canvas.\n  function applyBlendFunction(o){\n    const b=o.blend;\n    setBlending(true);\n    const key=o.blendKey||(o.blendKey=b?(b.off?\"off\":[b.equation,b.src,b.dst].concat(b.color).join(\",\")):\"normal\");\n    if(glCache.blendKey===key) return;\n    if(b&&b.off){ gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.ONE,gl.ZERO,gl.ZERO,gl.ONE); }\n    else if(b){ gl.blendEquationSeparate(b.equation,gl.FUNC_ADD); gl.blendFuncSeparate(b.src,b.dst,gl.ZERO,gl.ONE); gl.blendColor(b.color[0],b.color[1],b.color[2],b.color[3]); }\n    else { gl.blendEquation(gl.FUNC_ADD); gl.blendColor(0,0,0,0); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA); }\n    glCache.blendKey=key;\n  }\n  function setDepthTest(on)",
+    "glCache.blend=false; glCache.cull=false" =>
+        "glCache.blend=false; glCache.blendKey=\"\"; glCache.cull=false",
+    "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
+        "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
+    "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+    "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
+        "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
+    "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>
+        "no UV sets, a depth\n    // material or a basic material without an environment map no normals, and only skinned\n    // objects their",
+    "if(o.mode===\"triangles\"){ if(o.materialType!==\"basic\"&&o.materialType!==\"depth\")" =>
+        "if(o.mode===\"triangles\"){ if((o.materialType!==\"basic\"||o.envCombine)&&o.materialType!==\"depth\")",
+    "uniform3v(p,\"uCamera\",state.eye);" =>
+        "uniform3v(p,\"uCamera\",state.eye); uniform3v(p,\"uClassicEnvCamera\",state.eye);",
+)
+
+# Whether a material needs `_WEB_MATERIAL_FEATURE_REWRITES`: exactly the
+# materials for which `_web_write_drawable_json` writes a blend, premultiply,
+# classic environment-map or alpha-hash field.
+_web_material_uses_features(mat) =
+    mat isa AbstractMaterial &&
+    (!_web_blending_is_default(material_blending(mat)) ||
+     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat))
+
+# Whether any node of an export case's scene, visible or not (including LOD
+# levels), carries a material that uses one of those features. Derived
+# drawables (wireframes, sprite proxies) keep their source material's blending,
+# so the source material decides. The walk creates no objects, so object ids,
+# and with them the exported data, stay as they were.
+function _web_cases_have_material_features(cases::AbstractVector{WebGLExportCase})
+    for case in cases
+        _web_node_has_material_features(case.scene) && return true
+    end
+    return false
+end
+
+function _web_node_has_material_features(node::AbstractObject3D)
+    hasproperty(node, :material) &&
+        _web_material_uses_features(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_has_material_features(level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_has_material_features(child) && return true
+    end
+    return false
+end
 
 # Whether any node of an exported scene has a non-zero (or NaN) render order.
 function _web_cases_have_render_order(cases::AbstractVector{WebGLExportCase})
@@ -6141,7 +6346,8 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
     mktemp(dirname(destination)) do temporary, io
         _web_write_webgl_html(io, data_marker, title; light_caps, chrome,
                               extra_rewrites=(data_rewrite,),
-                              render_order=_web_cases_have_render_order(cases))
+                              render_order=_web_cases_have_render_order(cases),
+                              material_features=_web_cases_have_material_features(cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)
