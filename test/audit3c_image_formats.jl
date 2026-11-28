@@ -5,7 +5,7 @@ using Test, Diff3D, Base64, SHA
 # (CubeTextureLoader.js, HDRCubeTextureLoader.js), Ultra HDR
 # (UltraHDRLoader.js) and the meshopt decoders
 # (examples/jsm/libs/meshopt_decoder.module.js, GLTFLoader.js
-# GLTFMeshoptCompression).
+# GLTFMeshoptCompression) and KTX 1 (KTXLoader.js).
 #
 # ============================== TIFF ==============================
 # Oracle: three.js r186 examples/jsm/loaders/TIFFLoader.js run under Node 26
@@ -2029,4 +2029,238 @@ end
     @test isempty(others)
     @test count(!=("error"), statuses) == 666
     @test bytes2hex(sha256(join(statuses, "\n"))) == "31b62ae80399881450211336753dde95aba0a092c1f3ce4cb974eb5912e4f388"
+end
+
+# ============================== KTX 1 ==============================
+# Oracle: three.js r186 examples/jsm/loaders/KTXLoader.js `parse` under Node 26
+# on the files the generator below writes (KTX 1.1 layout: 64-byte header,
+# key/value data, imageSize + rows padded to 4 bytes per level).
+
+# KTX 1.1 files: header, key/value data, then per level imageSize and rows
+# padded to 4 bytes, with mip padding. `levels` holds each level's rows
+# (unpadded bytes per row) in file byte order.
+function _kx_file(; little::Bool=true, gl_type, type_size, gl_format, internal, base, w, h,
+                  levels::Vector, nlevels=length(levels), kv=UInt8[], faces=1, depth=0, arrays=0)
+    u32(x) = little ? [(UInt32(x) >> (8j)) % UInt8 for j in 0:3] : [(UInt32(x) >> (8j)) % UInt8 for j in 3:-1:0]
+    out = UInt8[0xab, 0x4b, 0x54, 0x58, 0x20, 0x31, 0x31, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]
+    append!(out, u32(0x04030201))
+    for v in (gl_type, type_size, gl_format, internal, base, w, h, depth, arrays, faces, nlevels, length(kv))
+        append!(out, u32(v))
+    end
+    append!(out, kv)
+    for rows in levels
+        padded = [vcat(r, zeros(UInt8, 3 - (length(r) + 3) % 4)) for r in rows]
+        data = reduce(vcat, padded; init=UInt8[])
+        append!(out, u32(length(data)))
+        append!(out, data)
+        append!(out, zeros(UInt8, 3 - (length(data) + 3) % 4))
+    end
+    return out
+end
+
+# A key/value pair: UInt32 byteSize, key NUL value, padding to 4 bytes.
+function _kx_kv(key::String, value::String; little::Bool=true)
+    body = vcat(Vector{UInt8}(codeunits(key)), 0x00, Vector{UInt8}(codeunits(value)), 0x00)
+    n = length(body)
+    sz = little ? [(UInt32(n) >> (8j)) % UInt8 for j in 0:3] : [(UInt32(n) >> (8j)) % UInt8 for j in 3:-1:0]
+    return vcat(sz, body, zeros(UInt8, 3 - (n + 3) % 4))
+end
+
+# Component values (integers or Float32) of an image, h x w x c, deterministic.
+_kx_vals(h, w, c, f) = [f(y, x, k) for y in 1:h, x in 1:w, k in 1:c]
+
+# Rows of h x w x c components of `bytes(v)` bytes each.
+_kx_rows(vals, enc) = [reduce(vcat, [enc(vals[y, x, k]) for x in 1:size(vals, 2) for k in 1:size(vals, 3)])
+                       for y in 1:size(vals, 1)]
+_kx_le(T) = v -> collect(reinterpret(UInt8, [T(v)]))
+_kx_be(T) = v -> reverse(collect(reinterpret(UInt8, [T(v)])))
+
+# The cases: (name, bytes, expected H x W x C array or nothing).
+function _kx_cases()
+    cases = Any[]
+    add(name, bytes, img) = push!(cases, (name, bytes, img))
+    # RGBA8, key/value data, two levels
+    v = _kx_vals(3, 5, 4, (y, x, k) -> (37y + 61x + 89k) % 256)
+    add("rgba8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x1908, internal=0x8058, base=0x1908, w=5, h=3,
+                          levels=[_kx_rows(v, _kx_le(UInt8)), _kx_rows(v[1:1, 1:2, :], _kx_le(UInt8))],
+                          kv=vcat(_kx_kv("KTXorientation", "S=r,T=u"), _kx_kv("note", "hi"))), v ./ 255)
+    # RGB8: 9-byte rows padded to 12
+    v = _kx_vals(2, 3, 3, (y, x, k) -> (53y + 17x * k) % 256)
+    add("rgb8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x1907, internal=0x8051, base=0x1907, w=3, h=2,
+                         levels=[_kx_rows(v, _kx_le(UInt8))]), v ./ 255)
+    v = _kx_vals(2, 7, 1, (y, x, k) -> 30y + 20x)
+    add("red8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x1903, internal=0x8229, base=0x1903, w=7, h=2,
+                         levels=[_kx_rows(v, _kx_le(UInt8))]), v ./ 255)
+    # RG16 big-endian
+    v = _kx_vals(3, 3, 2, (y, x, k) -> (9001y + 3203x + 17k * k) % 65536)
+    add("rg16_be", _kx_file(; little=false, gl_type=0x1403, type_size=2, gl_format=0x8227, internal=0x822c,
+                            base=0x8227, w=3, h=3, levels=[_kx_rows(v, _kx_be(UInt16))]), v ./ 65535)
+    # half RGBA, both byte orders
+    hv = _kx_vals(2, 3, 4, (y, x, k) -> Float32((y - 1.5) * 3.25 + x * 0.125 - k * 100))
+    hb = map(f -> Diff3D._three_to_half(Float64(f)), hv)
+    for (name, little, enc) in (("rgba16f", true, _kx_le(UInt16)), ("rgba16f_be", false, _kx_be(UInt16)))
+        add(name, _kx_file(; little=little, gl_type=0x140b, type_size=2, gl_format=0x1908, internal=0x881a,
+                           base=0x1908, w=3, h=2, levels=[_kx_rows(hb, enc)]), Float64.(Diff3D._half_to_float.(hb)))
+    end
+    add("rgba16f_oes", _kx_file(; gl_type=0x8d61, type_size=2, gl_format=0x1908, internal=0x1908, base=0x1908,
+                                w=3, h=2, levels=[_kx_rows(hb, _kx_le(UInt16))]), Float64.(Diff3D._half_to_float.(hb)))
+    fv = _kx_vals(2, 3, 3, (y, x, k) -> Float32(1e-3 * y - 7.5 * x + 1e6 * (k == 3)))
+    add("rgb32f_be", _kx_file(; little=false, gl_type=0x1406, type_size=4, gl_format=0x1907, internal=0x8815,
+                              base=0x1907, w=3, h=2, levels=[_kx_rows(fv, _kx_be(Float32))]), Float64.(fv))
+    # luminance, luminance-alpha, alpha, BGR(A)
+    v = _kx_vals(1, 5, 1, (y, x, k) -> 50x + 3)
+    add("lum8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x1909, internal=0x1909, base=0x1909, w=5, h=1,
+                         levels=[_kx_rows(v, _kx_le(UInt8))]), repeat(v ./ 255, 1, 1, 3))
+    v = _kx_vals(2, 3, 2, (y, x, k) -> (40y + 70x + 5k) % 256)
+    add("lumalpha8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x190a, internal=0x190a, base=0x190a,
+                              w=3, h=2, levels=[_kx_rows(v, _kx_le(UInt8))]),
+        cat(repeat(v[:, :, 1:1] ./ 255, 1, 1, 3), v[:, :, 2:2] ./ 255; dims=3))
+    v = _kx_vals(2, 2, 1, (y, x, k) -> 100y + 25x)
+    add("alpha8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x1906, internal=0x1906, base=0x1906,
+                           w=2, h=2, levels=[_kx_rows(v, _kx_le(UInt8))]), cat(zeros(2, 2, 3), v ./ 255; dims=3))
+    v = _kx_vals(2, 2, 4, (y, x, k) -> (60k + 7y + x) % 256)
+    add("bgra8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x80e1, internal=0x8058, base=0x80e1,
+                          w=2, h=2, levels=[_kx_rows(v, _kx_le(UInt8))]), v[:, :, [3, 2, 1, 4]] ./ 255)
+    v = _kx_vals(1, 3, 3, (y, x, k) -> 80k + x)
+    add("bgr8", _kx_file(; gl_type=0x1401, type_size=1, gl_format=0x80e0, internal=0x8051, base=0x80e0,
+                         w=3, h=1, levels=[_kx_rows(v, _kx_le(UInt8))]), v[:, :, [3, 2, 1]] ./ 255)
+    # packed 16-bit pixels: red in the most significant bits (OpenGL packed types)
+    p565 = _kx_vals(2, 3, 3, (y, x, k) -> k == 2 ? (11y + 13x) % 64 : (7y + 5x * k) % 32)
+    w565 = [UInt16(p565[y, x, 1] << 11 | p565[y, x, 2] << 5 | p565[y, x, 3]) for y in 1:2, x in 1:3]
+    add("rgb565", _kx_file(; gl_type=0x8363, type_size=2, gl_format=0x1907, internal=0x8d62, base=0x1907, w=3, h=2,
+                           levels=[_kx_rows(reshape(w565, 2, 3, 1), _kx_le(UInt16))]),
+        cat(p565[:, :, 1:1] ./ 31, p565[:, :, 2:2] ./ 63, p565[:, :, 3:3] ./ 31; dims=3))
+    p4 = _kx_vals(2, 2, 4, (y, x, k) -> (3y + 5x + 7k) % 16)
+    w4 = [UInt16(p4[y, x, 1] << 12 | p4[y, x, 2] << 8 | p4[y, x, 3] << 4 | p4[y, x, 4]) for y in 1:2, x in 1:2]
+    add("rgba4444_be", _kx_file(; little=false, gl_type=0x8033, type_size=2, gl_format=0x1908, internal=0x8056,
+                                base=0x1908, w=2, h=2, levels=[_kx_rows(reshape(w4, 2, 2, 1), _kx_be(UInt16))]),
+        p4 ./ 15)
+    p5 = _kx_vals(1, 3, 4, (y, x, k) -> k == 4 ? x % 2 : (9x + 4k) % 32)
+    w5 = [UInt16(p5[1, x, 1] << 11 | p5[1, x, 2] << 6 | p5[1, x, 3] << 1 | p5[1, x, 4]) for _ in 1:1, x in 1:3]
+    add("rgba5551", _kx_file(; gl_type=0x8034, type_size=2, gl_format=0x1908, internal=0x8057, base=0x1908,
+                             w=3, h=1, levels=[_kx_rows(reshape(w5, 1, 3, 1), _kx_le(UInt16))]),
+        cat(p5[:, :, 1:3] ./ 31, Float64.(p5[:, :, 4:4]); dims=3))
+    # GPU-compressed payloads (data bytes are opaque)
+    for (name, internal, w, h, nbytes) in (("astc8x8", 0x93b7, 16, 8, 32), ("dxt5", 0x83f3, 8, 4, 32),
+                                           ("etc1", 0x8d64, 4, 4, 8), ("srgb_astc12x12", 0x93dd, 12, 12, 16))
+        add(name, _kx_file(; gl_type=0, type_size=1, gl_format=0, internal=internal, base=0x1908, w=w, h=h,
+                           levels=[[UInt8[(i * 37) % 256 for i in 1:nbytes]]]), nothing)
+    end
+    return cases
+end
+
+# three.js r186 KTXLoader.parse(buffer, true) under Node 26: width, height,
+# format (glInternalFormat), mipmapCount and the SHA-256 of mipmaps[0].data.
+# It warns "only compressed formats currently supported" for every
+# uncompressed file but still returns the level bytes; for big-endian files it
+# throws RangeError (KTXLoader.js:170 reads imageSize as a native Int32).
+const _KX_THREE = Dict(
+    "rgba8" => (5, 3, 0x8058, 2, "a255d7f1623bb5d6c798b3c3f3fa68eff3939fb8f1d287c8db33c0851abc96f7"),
+    "rgb8" => (3, 2, 0x8051, 1, "11e524548d26a0e9863ca1aa0a629217d2a2b181a08859d803b318a4588db994"),
+    "red8" => (7, 2, 0x8229, 1, "35ecc4f6adabb971ed43c04fe990ceb105321022a1b89efdd09dffda99ba13a6"),
+    "rgba16f" => (3, 2, 0x881a, 1, "8f18cc8926365f61fd5975cc6091514e388b91cb5741f4f453857a3a2b2bcb2d"),
+    "rgba16f_oes" => (3, 2, 0x1908, 1, "8f18cc8926365f61fd5975cc6091514e388b91cb5741f4f453857a3a2b2bcb2d"),
+    "lum8" => (5, 1, 0x1909, 1, "3be01eee076c376c3544708e4312d323e5bfb3709a63c332d47976835ac4dac1"),
+    "lumalpha8" => (3, 2, 0x190a, 1, "a5f9b09ea2dba4d0ece81f2206dcfd382251b4bb4170dd2dc920cad156a7387d"),
+    "alpha8" => (2, 2, 0x1906, 1, "4c47b75c7bebc607eed6c081c02fd0e55d5f251fca1bf5ddcb5771865da8b75f"),
+    "bgra8" => (2, 2, 0x8058, 1, "8647e883caea8dff3827ae1ad0cee803a4d9a6ad927d833d1b2e64296e22e608"),
+    "bgr8" => (3, 1, 0x8051, 1, "8cdcaf4d58e54e58630ccd1dd2b6ca93cbaff8134639e9443bf3d052b49032ea"),
+    "rgb565" => (3, 2, 0x8d62, 1, "c102a7ca381c9a1ea3d63bf5d26c625c234263bde25681166c5269c5633c6566"),
+    "rgba5551" => (3, 1, 0x8057, 1, "4425f3ebab7f4cc6797b7e848c2bc50e010c6d5384ed25af392a642325a4f4ff"),
+    "astc8x8" => (16, 8, 0x93b7, 1, "307eda21d8dc76ca907587ee2ec8e717862ef8cf9aa365265ec5830a4bcb5486"),
+    "dxt5" => (8, 4, 0x83f3, 1, "307eda21d8dc76ca907587ee2ec8e717862ef8cf9aa365265ec5830a4bcb5486"),
+    "etc1" => (4, 4, 0x8d64, 1, "a20e1ccfaa3b587867bdccbcfcd1c9171b93d23e561d61f72c8aef8e12561244"),
+    "srgb_astc12x12" => (12, 12, 0x93dd, 1, "a1fa5b5ff46ffec6d3482f1d37dd686d4ec06898b0d5b665bee8f5572c8e3ed9"))
+
+_kx_write(bytes) = (path = joinpath(mktempdir(), "t.ktx"); write(path, bytes); path)
+
+@testset "load_ktx reads the KTX container as three.js KTXLoader and decodes uncompressed data" begin
+    cases = _kx_cases()
+    @test length(cases) == 20
+    for (name, bytes, want) in cases
+        if want === nothing
+            # GPU-compressed: the error names three.js's `format` (glInternalFormat)
+            w, h, format, _, _ = _KX_THREE[name]
+            label = Diff3D._ktx1_compressed_name(UInt32(format))
+            @test_throws "$label (glInternalFormat 0x$(string(format; base=16, pad=4))) is a GPU-compressed format" Diff3D.load_ktx(_kx_write(bytes))
+            continue
+        end
+        img = Diff3D.load_ktx(_kx_write(bytes))
+        # values from the generator's components by the OpenGL format rules
+        # (unsigned normalized c / (2^b - 1), half and float as stored)
+        @test (name, img) == (name, want)
+        info, p, n = Diff3D._ktx1_level0(bytes)
+        if haskey(_KX_THREE, name)
+            w, h, format, count, sha = _KX_THREE[name]
+            @test (name, info.width, info.height, info.internal_format, info.levels) == (name, w, h, format, count)
+            @test (name, bytes2hex(sha256(bytes[p:(p + n - 1)]))) == (name, sha)
+        end
+    end
+    @test Diff3D._ktx1_compressed_name(0x000093b7) == "GL_COMPRESSED_RGBA_ASTC_8x8_KHR"
+    @test Diff3D._ktx1_compressed_name(0x00001234) == "glInternalFormat 0x1234"
+    # big-endian files are byte-swapped (KTX 1.1 "endianness"), where three.js fails
+    by = Dict(c[1] => c for c in cases)
+    @test Diff3D.load_ktx(_kx_write(by["rgba16f_be"][2])) == Diff3D.load_ktx(_kx_write(by["rgba16f"][2]))
+    # KTXLoader: the CompressedTexture three.js builds (no flipY, so rows are
+    # reversed here; LinearFilter minification for one level,
+    # CompressedTextureLoader.js:133-137; clamp-to-edge; NoColorSpace)
+    one = Diff3D.KTXLoader(_kx_write(by["rgb8"][2]))
+    @test one.data == reverse(by["rgb8"][3]; dims=1)
+    @test one.min_filter == :linear && one.mag_filter == :linear && one.wrap_s == :clamp && one.wrap_t == :clamp
+    @test one.colorspace == :linear
+    two = Diff3D.KTXLoader(_kx_write(by["rgba8"][2]); colorspace=:srgb, wrap_s=:repeat)
+    @test two.min_filter == :linear_mipmap_linear && two.colorspace == :srgb && two.wrap_s == :repeat
+end
+
+function _kx_allocations(bytes)
+    try Diff3D._decode_ktx1(bytes) catch end
+    return @allocated try Diff3D._decode_ktx1(bytes) catch end
+end
+
+@testset "KTX hostile input raises ArgumentError" begin
+    by = Dict(c[1] => c for c in _kx_cases())
+    good = by["rgba8"][2]
+    bad(b) = @test_throws ArgumentError Diff3D._decode_ktx1(b)
+    u32(x) = [(UInt32(x) >> (8j)) % UInt8 for j in 0:3]
+    bad(UInt8[])
+    bad(good[1:63])                                            # header cut
+    bad(_tf_patch(good, 2, [0x4c]))                            # identifier
+    bad(_tf_patch(good, 13, u32(0x01020305)))                  # endianness
+    bad(good[1:(64 + 40 + 2)])                                 # imageSize cut
+    bad(good[1:(end - 30)])                                    # level 0 data cut
+    bad(_tf_patch(good, 13 + 4 * 12, u32(10^6)))           # key/value data past the end
+    bad(_tf_patch(good, 13 + 4 * 12, u32(6)))              # key/value size not a multiple of 4
+    bad(_tf_patch(good, 13 + 4 * 6, u32(60000)))           # width larger than imageSize allows
+    bad(_tf_patch(good, 13 + 4 * 7, u32(0)))               # 1D
+    bad(_tf_patch(good, 13 + 4 * 8, u32(2)))               # 3D
+    bad(_tf_patch(good, 13 + 4 * 9, u32(4)))               # array
+    bad(_tf_patch(good, 13 + 4 * 10, u32(6)))              # cube map
+    bad(_tf_patch(good, 13 + 4 * 2, u32(2)))               # glTypeSize mismatch
+    bad(_tf_patch(good, 13 + 4 * 1, u32(0x1405)))          # GL_UNSIGNED_INT
+    bad(_tf_patch(good, 13 + 4 * 3, u32(0x8d99)))          # GL_RGBA_INTEGER
+    bad(_tf_patch(by["rgb565"][2], 13 + 4 * 3, u32(0x1908))) # 5_6_5 with GL_RGBA
+    # an absurd size is refused before any allocation of that size
+    huge = _tf_patch(_tf_patch(good, 13 + 4 * 6, u32(0xffffffff)), 13 + 4 * 7, u32(0xffffffff))
+    bad(huge)
+    @test _kx_allocations(huge) < 65536
+    # fixed-seed mutation fuzz
+    state = UInt32(0x27d4eb2f)
+    nextr() = (state ⊻= state << 13; state ⊻= state >> 17; state ⊻= state << 5; Int(state))
+    seeds = [c[2] for c in values(by)]
+    failures = String[]
+    for k in 1:1500
+        b = copy(seeds[nextr() % length(seeds) + 1])
+        for _ in 1:(1 + nextr() % 3)
+            p = nextr() % length(b) + 1
+            r = nextr() % 4
+            r == 0 ? (b[p] = UInt8(nextr() & 0xff)) : r == 1 ? (b[p] ⊻= UInt8(1 << (nextr() % 8))) :
+            r == 2 ? (b[p] = 0xff) : (b = b[1:max(1, p - 1)])
+        end
+        try
+            Diff3D._decode_ktx1(b)
+        catch err
+            err isa ArgumentError || push!(failures, "case $k: $(typeof(err))")
+        end
+    end
+    @test isempty(failures)
 end

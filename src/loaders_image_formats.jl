@@ -2,8 +2,9 @@
 # Image and texture loaders ported from three.js r186 examples/jsm: TIFF
 # (TIFFLoader.js over UTIF, examples/jsm/libs/utif.module.js), cube textures
 # (CubeTextureLoader, HDRCubeTextureLoader.js), Ultra HDR (UltraHDRLoader.js),
-# and the meshopt decoders (examples/jsm/libs/meshopt_decoder.module.js) with
-# the glTF EXT_/KHR_meshopt_compression buffer view hook.
+# the meshopt decoders (examples/jsm/libs/meshopt_decoder.module.js) with
+# the glTF EXT_/KHR_meshopt_compression buffer view hook, and KTX 1
+# (KTXLoader.js).
 # Malformed and unsupported files raise an ArgumentError.
 # --------------------------------------------------------------------------
 
@@ -2621,4 +2622,234 @@ function _gltf_meshopt_buffers(gltf, buffers::AbstractVector)
         views[i] = bv
     end
     return out === nothing ? buffers : out
+end
+
+# ============================== KTX v1 ==============================
+# three.js r186 examples/jsm/loaders/KTXLoader.js (KhronosTextureContainer)
+# reads the 64-byte header and returns each level's bytes for
+# gl.compressedTexImage2D. The port parses the same container (KTX 1.1
+# specification: header, key/value data, then per level a UInt32 imageSize and
+# the image data with 4-byte mip padding) and decodes the base level of the
+# uncompressed GL formats; GPU-compressed payloads raise an ArgumentError
+# naming their glInternalFormat. Big-endian files (endianness 0x01020304) are
+# byte-swapped as the specification requires; KTXLoader.js reads imageSize in
+# little-endian order whatever the file's endianness.
+
+const _KTX1_IDENTIFIER = (0xab, 0x4b, 0x54, 0x58, 0x20, 0x31, 0x31, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a)
+
+# glFormat -> (channels read, output channels, component order); LUMINANCE,
+# LUMINANCE_ALPHA and ALPHA expand to RGB / RGBA as three.js formats do.
+const _KTX1_FORMATS = Dict{UInt32,Tuple{String,Int}}(
+    0x1903 => ("GL_RED", 1), 0x8227 => ("GL_RG", 2), 0x1907 => ("GL_RGB", 3), 0x1908 => ("GL_RGBA", 4),
+    0x80e0 => ("GL_BGR", 3), 0x80e1 => ("GL_BGRA", 4), 0x1909 => ("GL_LUMINANCE", 1),
+    0x190a => ("GL_LUMINANCE_ALPHA", 2), 0x1906 => ("GL_ALPHA", 1))
+
+# glType -> (name, bytes per component; 0 for packed 16-bit pixels)
+const _KTX1_TYPES = Dict{UInt32,Tuple{String,Int}}(
+    0x1401 => ("GL_UNSIGNED_BYTE", 1), 0x1403 => ("GL_UNSIGNED_SHORT", 2), 0x140b => ("GL_HALF_FLOAT", 2),
+    0x8d61 => ("GL_HALF_FLOAT_OES", 2), 0x1406 => ("GL_FLOAT", 4), 0x8363 => ("GL_UNSIGNED_SHORT_5_6_5", 0),
+    0x8033 => ("GL_UNSIGNED_SHORT_4_4_4_4", 0), 0x8034 => ("GL_UNSIGNED_SHORT_5_5_5_1", 0))
+
+const _KTX1_COMPRESSED_NAMES = Dict{UInt32,String}(
+    0x83f0 => "GL_COMPRESSED_RGB_S3TC_DXT1_EXT", 0x83f1 => "GL_COMPRESSED_RGBA_S3TC_DXT1_EXT",
+    0x83f2 => "GL_COMPRESSED_RGBA_S3TC_DXT3_EXT", 0x83f3 => "GL_COMPRESSED_RGBA_S3TC_DXT5_EXT",
+    0x8c4c => "GL_COMPRESSED_SRGB_S3TC_DXT1_EXT", 0x8c4d => "GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT",
+    0x8c4e => "GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT", 0x8c4f => "GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT",
+    0x8d64 => "GL_ETC1_RGB8_OES", 0x9274 => "GL_COMPRESSED_RGB8_ETC2", 0x9275 => "GL_COMPRESSED_SRGB8_ETC2",
+    0x9276 => "GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2",
+    0x9277 => "GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2", 0x9278 => "GL_COMPRESSED_RGBA8_ETC2_EAC",
+    0x9279 => "GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC", 0x9270 => "GL_COMPRESSED_R11_EAC",
+    0x9271 => "GL_COMPRESSED_SIGNED_R11_EAC", 0x9272 => "GL_COMPRESSED_RG11_EAC",
+    0x9273 => "GL_COMPRESSED_SIGNED_RG11_EAC", 0x8c00 => "GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG",
+    0x8c01 => "GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG", 0x8c02 => "GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG",
+    0x8c03 => "GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG", 0x8e8c => "GL_COMPRESSED_RGBA_BPTC_UNORM",
+    0x8e8d => "GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM", 0x8e8e => "GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT",
+    0x8e8f => "GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT", 0x8dbb => "GL_COMPRESSED_RED_RGTC1",
+    0x8dbc => "GL_COMPRESSED_SIGNED_RED_RGTC1", 0x8dbd => "GL_COMPRESSED_RED_GREEN_RGTC2",
+    0x8dbe => "GL_COMPRESSED_SIGNED_RED_GREEN_RGTC2", 0x8c92 => "GL_ATC_RGB_AMD", 0x8c93 => "GL_ATC_RGBA_EXPLICIT_ALPHA_AMD",
+    0x87ee => "GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD")
+
+function _ktx1_compressed_name(f::UInt32)
+    name = get(_KTX1_COMPRESSED_NAMES, f, nothing)
+    name !== nothing && return name
+    0x93b0 <= f <= 0x93bd && return "GL_COMPRESSED_RGBA_ASTC_$(("4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6",
+        "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12")[f - 0x93b0 + 1])_KHR"
+    0x93d0 <= f <= 0x93dd && return "GL_COMPRESSED_SRGB8_ALPHA8_ASTC_$(("4x4", "5x4", "5x5", "6x5", "6x6", "8x5",
+        "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12")[f - 0x93d0 + 1])_KHR"
+    return "glInternalFormat 0x$(string(f; base=16, pad=4))"
+end
+
+struct _Ktx1Info
+    little::Bool
+    gl_type::UInt32
+    type_size::Int
+    gl_format::UInt32
+    internal_format::UInt32
+    width::Int
+    height::Int
+    levels::Int        # numberOfMipmapLevels as stored (0 = generate at runtime)
+    data_pos::Int      # 1-based index of level 0's imageSize field
+end
+
+function _ktx1_header(bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    n >= 64 || _image_format_error("KTX: file is shorter than the 64-byte header")
+    all(bytes[i] == _KTX1_IDENTIFIER[i] for i in 1:12) ||
+        _image_format_error("KTX: missing the KTX 11 identifier")
+    endian = UInt32(bytes[13]) | UInt32(bytes[14]) << 8 | UInt32(bytes[15]) << 16 | UInt32(bytes[16]) << 24
+    endian == 0x04030201 || endian == 0x01020304 ||
+        _image_format_error("KTX: invalid endianness field 0x$(string(endian; base=16, pad=8))")
+    little = endian == 0x04030201
+    rd(i) = little ? UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8 | UInt32(bytes[i + 2]) << 16 | UInt32(bytes[i + 3]) << 24 :
+                     UInt32(bytes[i + 3]) | UInt32(bytes[i + 2]) << 8 | UInt32(bytes[i + 1]) << 16 | UInt32(bytes[i]) << 24
+    h = [rd(13 + 4k) for k in 1:12]           # glType ... bytesOfKeyValueData
+    gl_type, type_size, gl_format, internal = h[1], Int(h[2]), h[3], h[4]
+    width, height, depth, arrays, faces, levels, kv = Int.(h[6:12])
+    if gl_type == 0 || gl_format == 0
+        name = _ktx1_compressed_name(internal)
+        startswith(name, "GL") && (name *= " (glInternalFormat 0x$(string(internal; base=16, pad=4)))")
+        _image_format_error("KTX: $name is a GPU-compressed format; " *
+                            "Diff3D samples textures on the CPU and decodes only uncompressed KTX data")
+    end
+    height == 0 && _image_format_error("KTX: 1D textures (pixelHeight 0) are not supported")
+    depth == 0 || _image_format_error("KTX: 3D textures (pixelDepth $depth) are not supported")
+    arrays == 0 || _image_format_error("KTX: texture arrays ($arrays elements) are not supported")
+    faces == 1 || _image_format_error("KTX: $faces faces; only 2D textures (1 face) are supported")
+    width > 0 || _image_format_error("KTX: pixelWidth is 0")
+    kv <= n - 64 || _image_format_error("KTX: key/value data of $kv bytes runs past the end of the file")
+    kv % 4 == 0 || _image_format_error("KTX: bytesOfKeyValueData $kv is not a multiple of 4")
+    return _Ktx1Info(little, gl_type, type_size, gl_format, internal, width, height, levels, 65 + kv)
+end
+
+# Header and the bytes of level 0 (face 0): (info, first index, imageSize).
+function _ktx1_level0(bytes::AbstractVector{UInt8})
+    Base.require_one_based_indexing(bytes)
+    info = _ktx1_header(bytes)
+    p = info.data_pos
+    length(bytes) - p + 1 >= 4 || _image_format_error("KTX: level 0 imageSize runs past the end of the file")
+    b = bytes
+    image_size = info.little ? Int(b[p]) | Int(b[p + 1]) << 8 | Int(b[p + 2]) << 16 | Int(b[p + 3]) << 24 :
+                               Int(b[p + 3]) | Int(b[p + 2]) << 8 | Int(b[p + 1]) << 16 | Int(b[p]) << 24
+    image_size <= length(bytes) - p - 3 ||
+        _image_format_error("KTX: level 0 data ($image_size bytes) runs past the end of the file")
+    return info, p + 4, image_size
+end
+
+function _decode_ktx1(bytes::AbstractVector{UInt8})
+    info, p, image_size = _ktx1_level0(bytes)
+    tname, csize = get(_KTX1_TYPES, info.gl_type, ("", -1))
+    csize < 0 && _image_format_error("KTX: unsupported glType 0x$(string(info.gl_type; base=16, pad=4))")
+    fname, nread = get(_KTX1_FORMATS, info.gl_format, ("", 0))
+    nread == 0 && _image_format_error("KTX: unsupported glFormat 0x$(string(info.gl_format; base=16, pad=4))")
+    packed = csize == 0
+    if packed
+        expected = info.gl_type == 0x8363 ? 0x1907 : 0x1908
+        info.gl_format == expected ||
+            _image_format_error("KTX: $tname needs glFormat $(expected == 0x1907 ? "GL_RGB" : "GL_RGBA"), got $fname")
+        info.type_size == 2 || _image_format_error("KTX: glTypeSize $(info.type_size) for $tname must be 2")
+    else
+        info.type_size == csize ||
+            _image_format_error("KTX: glTypeSize $(info.type_size) does not match $tname ($csize bytes)")
+    end
+    w, h = info.width, info.height
+    pixel = packed ? 2 : nread * csize
+    row = _image_checked_mul(w, pixel, "KTX row size")
+    row_padded = row + (3 - (row + 3) % 4)                       # GL_UNPACK_ALIGNMENT 4
+    need = _image_checked_mul(row_padded, h, "KTX image size")
+    image_size >= need ||
+        _image_format_error("KTX: level 0 imageSize $image_size is smaller than $w x $h $fname/$tname ($need bytes)")
+    b = bytes
+    nout = info.gl_format in (0x1909, 0x1906) ? (info.gl_format == 0x1909 ? 3 : 4) :
+           info.gl_format == 0x190a ? 4 : nread
+    img = Array{Float64,3}(undef, h, w, nout)
+    swap = !info.little
+    @inline u16(i) = swap ? UInt16(b[i]) << 8 | UInt16(b[i + 1]) : UInt16(b[i]) | UInt16(b[i + 1]) << 8
+    @inline u32(i) = swap ? UInt32(b[i]) << 24 | UInt32(b[i + 1]) << 16 | UInt32(b[i + 2]) << 8 | UInt32(b[i + 3]) :
+                            UInt32(b[i]) | UInt32(b[i + 1]) << 8 | UInt32(b[i + 2]) << 16 | UInt32(b[i + 3]) << 24
+    comp = zeros(Float64, 4)
+    for x in 1:w, y in 1:h                                       # column-major output
+        o = p + (y - 1) * row_padded + (x - 1) * pixel
+        if packed
+            v = u16(o)
+            if info.gl_type == 0x8363                             # R5 G6 B5, red in the top bits
+                comp[1] = (v >> 11) / 31; comp[2] = ((v >> 5) & 0x3f) / 63; comp[3] = (v & 0x1f) / 31
+            elseif info.gl_type == 0x8033                         # R4 G4 B4 A4
+                comp[1] = (v >> 12) / 15; comp[2] = ((v >> 8) & 0xf) / 15
+                comp[3] = ((v >> 4) & 0xf) / 15; comp[4] = (v & 0xf) / 15
+            else                                                  # R5 G5 B5 A1
+                comp[1] = (v >> 11) / 31; comp[2] = ((v >> 6) & 0x1f) / 31
+                comp[3] = ((v >> 1) & 0x1f) / 31; comp[4] = Float64(v & 0x1)
+            end
+        else
+            for c in 1:nread
+                i = o + (c - 1) * csize
+                comp[c] = csize == 1 ? b[i] / 255 :
+                          info.gl_type == 0x1403 ? u16(i) / 65535 :
+                          csize == 2 ? Float64(_half_to_float(u16(i))) : Float64(reinterpret(Float32, u32(i)))
+            end
+        end
+        f = info.gl_format
+        if f == 0x80e0 || f == 0x80e1                             # BGR(A)
+            img[y, x, 1] = comp[3]; img[y, x, 2] = comp[2]; img[y, x, 3] = comp[1]
+            f == 0x80e1 && (img[y, x, 4] = comp[4])
+        elseif f == 0x1909                                        # luminance
+            img[y, x, 1] = img[y, x, 2] = img[y, x, 3] = comp[1]
+        elseif f == 0x190a                                        # luminance, alpha
+            img[y, x, 1] = img[y, x, 2] = img[y, x, 3] = comp[1]; img[y, x, 4] = comp[2]
+        elseif f == 0x1906                                        # alpha
+            img[y, x, 1] = img[y, x, 2] = img[y, x, 3] = 0.0; img[y, x, 4] = comp[1]
+        else
+            for c in 1:nout
+                img[y, x, c] = comp[c]
+            end
+        end
+    end
+    return img, info.levels
+end
+
+"""
+    load_ktx(path) -> Array{Float64,3}
+
+Decode the base level of a KTX 1 (`.ktx`) texture into an `H×W×C` array, row
+1 being the first row stored in the file. three.js r186 `KTXLoader` parses the
+same container and hands each level to the GPU as compressed data; Diff3D
+samples textures on the CPU, so it decodes the uncompressed GL formats
+instead:
+
+- `glType` `GL_UNSIGNED_BYTE` and `GL_UNSIGNED_SHORT` (normalized to `[0, 1]`),
+  `GL_HALF_FLOAT` / `GL_HALF_FLOAT_OES` and `GL_FLOAT` (values as stored), with
+  `glFormat` `GL_RED` (1 channel), `GL_RG` (2), `GL_RGB` / `GL_BGR` (3) and
+  `GL_RGBA` / `GL_BGRA` (4); `GL_LUMINANCE` gives RGB `(L, L, L)`,
+  `GL_LUMINANCE_ALPHA` RGBA `(L, L, L, A)` and `GL_ALPHA` RGBA `(0, 0, 0, A)`;
+- the packed `GL_UNSIGNED_SHORT_5_6_5` (`GL_RGB`), `GL_UNSIGNED_SHORT_4_4_4_4`
+  and `GL_UNSIGNED_SHORT_5_5_5_1` (`GL_RGBA`) types.
+
+Rows are read with the 4-byte alignment the KTX 1.1 specification requires,
+and big-endian files are byte-swapped. Mipmap levels after the first are
+ignored and the `KTXorientation` key is not applied (three.js applies neither).
+
+GPU-compressed payloads (`glType` 0: S3TC, ETC, ASTC, PVRTC, BPTC, RGTC, ...)
+raise an `ArgumentError` naming the `glInternalFormat`, as do cube maps,
+arrays, 1D and 3D textures, other formats, and malformed or truncated files.
+"""
+load_ktx(path::AbstractString) = _decode_ktx1(read(path))[1]
+
+"""
+    KTXLoader(path; kwargs...) -> Texture
+
+Load an uncompressed KTX 1 file (see [`load_ktx`](@ref)) as a
+[`Texture`](@ref) with the settings of the `CompressedTexture` three.js r186
+`KTXLoader` returns: rows reversed (three.js uploads the data without
+`flipY`, so UV `v = 0` samples the first stored row), clamp-to-edge wrapping,
+`LinearFilter` magnification, minification `LinearFilter` when the header's
+numberOfMipmapLevels is 1 and `LinearMipmapLinearFilter` otherwise
+(src/loaders/CompressedTextureLoader.js:133-137), and colour values used as
+stored (`colorspace=:linear`; three.js leaves `NoColorSpace`). Keywords are
+passed to `Texture` and override these.
+"""
+function KTXLoader(path::AbstractString; kwargs...)
+    img, levels = _decode_ktx1(read(path))
+    defaults = (wrap_s=:clamp, wrap_t=:clamp, mag_filter=:linear,
+                min_filter=levels == 1 ? :linear : :linear_mipmap_linear, colorspace=:linear)
+    return Texture(reverse(img; dims=1); merge(defaults, values(kwargs))...)
 end
