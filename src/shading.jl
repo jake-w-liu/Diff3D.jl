@@ -2926,6 +2926,10 @@ end
 # there, and it is used in place of the square root (whose derivative at 0 is
 # infinite), giving the symmetric subgradient 0 that a central finite
 # difference measures.
+# Plain floating-point inputs carry no derivative, so they keep the 2.0
+# expression `acosd(clamp(a . b, -1, 1))` and IES-lit images stay bit-identical.
+@inline _ies_vertical_angle(a::Vec3{T}, b::Vec3{T}) where {T<:AbstractFloat} =
+    acosd(clamp(dot(a, b), -1.0, 1.0))
 @inline function _ies_vertical_angle(a::Vec3, b::Vec3)
     c = cross(a, b)
     s2 = dot(c, c)
