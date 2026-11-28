@@ -48,8 +48,15 @@ same types, at the same points and in the same order; each event is a
   `:change` then `:objectChange` from `transform_apply!` and
   [`transform_reset!`](@ref).
 - `ArcballControls`: `:start`, `:change` and `:end` from its gesture
-  handlers, wheel, animations and state setters.
+  handlers, wheel, animations and state setters, dispatched when the call
+  completes; a call that raises `ArgumentError` and restores the controls
+  dispatches none.
 - `FirstPersonControls` dispatches nothing, like three.js.
+
+Pass the controls themselves to `add_event_listener!`, not their `events`
+field: Orbit, Trackball and Fly controls test for `:change` only while they
+have listeners, and adding the first one takes the camera's current pose as
+the pose of the last `:change`.
 """
 mutable struct EventDispatcher
     # three.js `_listeners`: `nothing` until the first addEventListener.
@@ -4629,9 +4636,13 @@ mutable struct ArcballControls <: AbstractControls
     backup::_ArcballBackup
     # three.js EventDispatcher listeners (see add_event_listener!).
     events::EventDispatcher
+    # Events of the public call in progress, dispatched when it completes and
+    # dropped when it rolls back (see _arcball_transaction); `nothing` outside
+    # a call made with listeners.
+    event_queue::Union{Nothing, Vector{Any}}
     # The field layout without the event state, which starts empty.
     ArcballControls(args::Vararg{Any, 92}) =
-        new(args..., EventDispatcher())
+        new(args..., EventDispatcher(), nothing)
 end
 
 
@@ -4780,9 +4791,11 @@ const _ARCBALL_VECTOR_FIELDS = (:mouse_actions, :touch_start, :touch_current,
 # Fields saved one by one (references); the plain-data rest is saved as one
 # isbits tuple, which stays off the heap across the try block.
 const _ARCBALL_REFERENCE_FIELDS = (:camera, :scene, :state, :input, :mouse_op)
+# The event queue is owned by the transaction itself.
 const _ARCBALL_PLAIN_FIELDS =
     Tuple(f for f in fieldnames(ArcballControls)
-          if !(f in _ARCBALL_VECTOR_FIELDS) && !(f in _ARCBALL_REFERENCE_FIELDS))
+          if !(f in _ARCBALL_VECTOR_FIELDS) && !(f in _ARCBALL_REFERENCE_FIELDS) &&
+             f !== :event_queue)
 
 @eval _arcball_capture(ac::ArcballControls) =
     ($((:(getfield(ac, $(QuoteNode(f)))) for f in _ARCBALL_PLAIN_FIELDS)...),)
@@ -4844,7 +4857,48 @@ function _arcball_transaction(f::F, ac::ArcballControls) where {F}
     return _arcball_transaction(f, ac, ac.camera)
 end
 
+# While a call made with listeners runs, its events wait in `event_queue`: a
+# call that rolls back dispatches none of them (three.js would have dispatched
+# them and gone on with NaN), and one that completes dispatches them in order
+# once it has, so listeners see the camera the call left. A nested call adds
+# to the outer call's queue and removes its own events if it rolls back. The
+# queue starts as the shared empty `_ARCBALL_NO_EVENTS`, never written to, and
+# is allocated by the first event that has a listener, so controls whose
+# listeners were all removed stay free of allocation.
+const _ARCBALL_NO_EVENTS = Any[]
+
+@noinline function _emit_event!(ac::ArcballControls, event::NamedTuple)
+    queue = ac.event_queue
+    queue === nothing && return dispatch_event!(ac, event)
+    if queue === _ARCBALL_NO_EVENTS
+        list = get(ac.events.listeners, event.type, nothing)
+        (list === nothing || isempty(list)) && return nothing
+        queue = ac.event_queue = Any[]
+    end
+    push!(queue, event)
+    return nothing
+end
+
 function _arcball_transaction(f::F, ac::ArcballControls, cam::C) where {F, C <: _OrbitCamera}
+    owns_queue = ac.event_queue === nothing && ac.events.listeners !== nothing
+    owns_queue && (ac.event_queue = _ARCBALL_NO_EVENTS)
+    queue0 = ac.event_queue
+    queued0 = queue0 === nothing ? 0 : length(queue0)
+    _arcball_transaction_body(f, ac, cam, queued0, owns_queue)
+    if owns_queue
+        queue = ac.event_queue
+        ac.event_queue = nothing
+        if queue !== nothing
+            for event in queue
+                dispatch_event!(ac, event)
+            end
+        end
+    end
+    return ac
+end
+
+function _arcball_transaction_body(f::F, ac::ArcballControls, cam::C, queued0::Int,
+                                   owns_queue::Bool) where {F, C <: _OrbitCamera}
     saved = _arcball_capture(ac)
     camera0, scene0, state0, input0, mouse_op0 = ac.camera, ac.scene, ac.state,
                                                  ac.input, ac.mouse_op
@@ -4870,6 +4924,12 @@ function _arcball_transaction(f::F, ac::ArcballControls, cam::C) where {F, C <: 
         copy!(ac.active_touches, b.active_touches)
         copy!(ac.frames, b.frames)
         empty!(ac.running)
+        if owns_queue
+            ac.event_queue = nothing
+        else
+            queue = ac.event_queue
+            queue === nothing || queue === _ARCBALL_NO_EVENTS || resize!(queue, queued0)
+        end
         # sin/cos of an infinite angle: three.js would continue with NaN.
         err isa DomainError && _throw_arcball(
             "ArcballControls input would leave a non-finite camera or trackball state")

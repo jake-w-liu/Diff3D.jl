@@ -3031,9 +3031,8 @@ materials are transparent (Diff3D's `LineBasicMaterial` has no such flag). As in
 positions in the mesh's frame, so add it to the scene root.
 [`helper_update!`](@ref)`(helper, solver)` moves the spheres and the lines to
 the bones' current positions after [`ccd_ik_update!`](@ref) (three.js
-`updateMatrixWorld`) and gives the group the mesh's current world transform;
-three.js keeps the transform it copied at construction, which leaves its
-spheres off the bones once the mesh has moved.
+`updateMatrixWorld`, which also copies the mesh's current world matrix into
+the helper, CCDIKSolver.js:477).
 """
 function CCDIKHelper(solver::CCDIKSolver; sphere_size::Real=0.25)
     radius = _geometry_finite_float(sphere_size, "CCDIKHelper sphere_size")

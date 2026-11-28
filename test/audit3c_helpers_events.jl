@@ -1121,3 +1121,158 @@ end
     end
     @test all(i -> _he_bounds(helpers[i].geometry.positions)[1] ≈ i - 0.25, 1:64)
 end
+
+@testset "Change tracking starts with the first listener" begin
+    # three.js r186 under Node (the DOM of the event scenarios): the controls
+    # move the camera with no listener, a listener is added, an update that
+    # moves nothing dispatches nothing and the next move dispatches change;
+    # the logs are "| change" for all three.
+    log = String[]
+    listen!(c) = Diff3D.add_event_listener!(c, :change, e -> push!(log, "change"))
+    oc = OrbitControls(_he_camera(:persp); element_width=400, element_height=300,
+                       auto_rotate=true)
+    orbit_update!(oc, 1 / 60); orbit_update!(oc, 1 / 60)
+    listen!(oc)
+    oc.auto_rotate = false
+    orbit_update!(oc); orbit_update!(oc)
+    push!(log, "|")
+    oc.auto_rotate = true
+    orbit_update!(oc, 1 / 60)
+    @test join(log, " ") == "| change"
+    empty!(log)
+    tb = TrackballControls(_he_camera(:persp); element_width=400, element_height=300)
+    tb.camera.position += Vec3(0.5, 0.0, 0.0)
+    trackball_update!(tb); trackball_update!(tb)
+    listen!(tb)
+    trackball_update!(tb)
+    push!(log, "|")
+    tb.camera.position += Vec3(0.5, 0.0, 0.0)
+    trackball_update!(tb)
+    @test join(log, " ") == "| change"
+    empty!(log)
+    fc = FlyControls(_he_camera(:persp); movement_speed=2.0)
+    fly_update!(fc, 0.1)
+    fly_key_down!(fc, "KeyW"); fly_update!(fc, 0.1)
+    listen!(fc)
+    fly_key_up!(fc, "KeyW"); fly_update!(fc, 0.1)
+    push!(log, "|")
+    fly_key_down!(fc, "KeyW"); fly_update!(fc, 0.1)
+    @test join(log, " ") == "| change"
+end
+
+@testset "PointerLock dispatches lock and unlock only when the lock changes" begin
+    # A browser fires pointerlockchange only when the lock state changes, so
+    # three.js's lock()/unlock() repeated dispatch nothing the second time.
+    pc = PointerLockControls(_he_camera(:persp))
+    log = String[]
+    for t in (:lock, :unlock)
+        Diff3D.add_event_listener!(pc, t, e -> push!(log, String(e.type)))
+    end
+    pointerlock_unlock!(pc)
+    pointerlock_lock!(pc); pointerlock_lock!(pc)
+    @test pc.is_locked
+    pointerlock_unlock!(pc); pointerlock_unlock!(pc)
+    @test !pc.is_locked
+    @test log == ["lock", "unlock"]
+end
+
+@testset "ArcballControls calls that roll back dispatch no events" begin
+    cam = _he_camera(:persp)
+    ac = Diff3D.ArcballControls(cam; element_width=400, element_height=300)
+    log = Any[]
+    for t in (:change, :start, :end)
+        Diff3D.add_event_listener!(ac, t, e -> push!(log, (e.type, ac.camera.position)))
+    end
+    before = cam.position
+    # A wheel step that overflows the zoom raises after the wheel handler's
+    # start: the call is undone and so are its events.
+    @test_throws ArgumentError Diff3D.arcball_wheel!(ac, 1e308; x=200, y=150)
+    @test isempty(log) && cam.position == before && ac.event_queue === nothing
+    @test_throws ArgumentError Diff3D.arcball_set_tb_radius!(ac, NaN)
+    @test isempty(log)
+    # A call that completes dispatches its events in order, after the camera
+    # has taken the pose the call leaves.
+    Diff3D.arcball_wheel!(ac, -125.0; x=200, y=150)
+    @test first.(log) == [:start, :change, :end]
+    @test all(e -> e[2] == cam.position, log) && cam.position != before
+    # A listener that throws ends the dispatch with its exception; the call
+    # itself has completed.
+    empty!(log)
+    Diff3D.add_event_listener!(ac, :start, e -> error("listener"))
+    moved = cam.position
+    @test_throws ErrorException Diff3D.arcball_wheel!(ac, -125.0; x=200, y=150)
+    @test first.(log) == [:start] && cam.position != moved && ac.event_queue === nothing
+end
+
+@testset "CCDIKHelper follows its solver" begin
+    bones = [Bone(; name="b$i") for i in 0:3]
+    for i in 2:4
+        bones[i].position = Vec3(0.1 * i, 1.0, -0.05 * i)
+        add!(bones[i - 1], bones[i])
+    end
+    target = Bone(; name="target")
+    target.position = Vec3(1.2, 1.5, 0.4)
+    add!(bones[1], target)
+    push!(bones, target)
+    geometry = BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[], 1, 0)
+    mesh = SkinnedMesh(geometry, MeshBasicMaterial(), Skeleton(bones), [(1, 1, 1, 1)],
+                       [(1.0, 0.0, 0.0, 0.0)])
+    mesh.position = Vec3(0.3, -0.2, 0.5)
+    mesh.rotation = Euler(0.2, -0.4, 0.1)
+    add!(mesh, bones[1])
+    iks = [(; target=5, effector=4, links=[(; index=3), (; index=2), (; index=1)], iteration=6)]
+    solver = Diff3D.CCDIKSolver(mesh, iks)
+    helper = Diff3D.CCDIKHelper(solver; sphere_size=0.1)
+    parts = copy(helper.children)
+    line_positions = helper.children[end].geometry.positions
+    before = [[c.position.x, c.position.y, c.position.z] for c in parts[1:4]]
+    Diff3D.ccd_ik_update!(solver)
+    mesh.position = Vec3(-0.4, 0.6, 0.0)
+    @test Diff3D.helper_update!(helper, solver) === helper
+    # CCDIKHelper.updateMatrixWorld (CCDIKSolver.js:420-479) computes what the
+    # constructor does for the current pose, the helper matrix included.
+    fresh = Diff3D.CCDIKHelper(solver; sphere_size=0.1)
+    @test helper.children == parts && helper.children[end].geometry.positions === line_positions
+    xyz(o) = [o.position.x, o.position.y, o.position.z]
+    @test all(i -> xyz(helper.children[i]) ≈ xyz(fresh.children[i]), 1:4)
+    @test any(i -> !(xyz(helper.children[i]) ≈ before[i]), 1:4)
+    @test helper.children[end].geometry.positions == fresh.children[end].geometry.positions
+    @test collect(compute_world_matrix(helper).e) ≈ collect(compute_world_matrix(fresh).e)
+    other = Diff3D.CCDIKSolver(mesh, [(; target=5, effector=4, links=[(; index=3)])])
+    @test_throws ArgumentError Diff3D.helper_update!(helper, other)
+    @test_throws ArgumentError Diff3D.helper_update!(Group(; name="CCDIKHelper"), solver)
+end
+
+@testset "Updating a helper allocates no more than building it" begin
+    mesh = Mesh(BoxGeometry(width=1.0, height=2.0, depth=0.5), MeshBasicMaterial())
+    cam = PerspectiveCamera(fov=0.8, aspect=1.3, near=0.2, far=30.0)
+    dl, pl, sl = DirectionalLight(), PointLight(), SpotLight()
+    hl = HemisphereLight(color=Color3(0.6, 0.7, 1.0), ground_color=Color3(0.4, 0.3, 0.1))
+    rl = RectAreaLight(width=2.0, height=1.0)
+    plane = Plane(Vec3(0.3, 0.9, 0.2), -1.5)
+    box = Box3(Vec3(-1.0, -0.5, 0.0), Vec3(2.0, 1.0, 3.0))
+    bones = [Bone(), Bone(), Bone()]
+    add!(bones[1], bones[2]); add!(bones[2], bones[3])
+    skel = Skeleton(bones)
+    cases = (
+        (() -> BoxHelper(mesh), h -> Diff3D.helper_update!(h, mesh)),
+        (() -> CameraHelper(cam), h -> Diff3D.helper_update!(h, cam)),
+        (() -> CameraHelper(cam; style=:threejs), h -> Diff3D.helper_update!(h, cam)),
+        (() -> DirectionalLightHelper(dl, 0.5), h -> Diff3D.helper_update!(h, dl, 0.5)),
+        (() -> PointLightHelper(pl, 0.5), h -> Diff3D.helper_update!(h, pl, 0.5)),
+        (() -> SpotLightHelper(sl), h -> Diff3D.helper_update!(h, sl)),
+        (() -> HemisphereLightHelper(hl, 1.0), h -> Diff3D.helper_update!(h, hl, 1.0)),
+        (() -> RectAreaLightHelper(rl), h -> Diff3D.helper_update!(h, rl)),
+        (() -> PlaneHelper(plane, 2.0), h -> Diff3D.helper_update!(h, plane, 2.0)),
+        (() -> PlaneHelper(plane, 2.0; style=:threejs), h -> Diff3D.helper_update!(h, plane, 2.0)),
+        (() -> Box3Helper(box), h -> Diff3D.helper_update!(h, box)),
+        (() -> SkeletonHelper(skel), h -> Diff3D.helper_update!(h, skel)),
+        (() -> VertexNormalsHelper(mesh, 0.3), h -> Diff3D.helper_update!(h, mesh, 0.3)),
+    )
+    for (build, update) in cases
+        helper = build()
+        built = _he_allocations(build)
+        updated = _he_allocations(() -> update(helper))
+        @test (helper.name, updated <= built) == (helper.name, true)
+    end
+end
