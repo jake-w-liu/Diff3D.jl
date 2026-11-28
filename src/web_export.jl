@@ -751,6 +751,10 @@ _web_material_metalness_texture(mat) =
     hasproperty(mat, :metalness_map) && getproperty(mat, :metalness_map) isa Texture ? getproperty(mat, :metalness_map) : nothing
 _web_material_normal_texture(mat) =
     hasproperty(mat, :normal_map) && getproperty(mat, :normal_map) isa Texture ? getproperty(mat, :normal_map) : nothing
+# A bump map is only active without a normal map (`_material_bump_active`), so the viewer
+# samples it through the normal-map slot; `bumpScale` in the JSON selects bump shading.
+_web_material_normal_slot_texture(mat) =
+    _material_bump_active(mat) ? _material_bump_map(mat) : _web_material_normal_texture(mat)
 _web_material_normal_scale(mat) =
     hasproperty(mat, :normal_scale) ?
     _validated_material_normal_scale(getproperty(mat, :normal_scale)) : 1.0
@@ -1553,7 +1557,7 @@ function _web_register_material_textures!(registry::_WebTextureRegistry, mat)
     _web_register_texture!(registry, _web_material_light_texture(mat))
     _web_register_texture!(registry, _web_material_roughness_texture(mat))
     _web_register_texture!(registry, _web_material_metalness_texture(mat))
-    _web_register_texture!(registry, _web_material_normal_texture(mat))
+    _web_register_texture!(registry, _web_material_normal_slot_texture(mat))
     _web_register_texture!(registry, _web_material_matcap_texture(mat))
     _web_register_texture!(registry, _web_material_gradient_texture(mat))
     _web_register_texture!(registry, _web_material_clearcoat_texture(mat))
@@ -3192,7 +3196,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _web_write_texture_or_ref_json(io, _web_material_metalness_texture(mat), num_buf,
                                    texture_registry)
     write(io, ",\"normalTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_normal_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_material_normal_slot_texture(mat), num_buf,
                                    texture_registry)
     write(io, ",\"normalScale\":")
     _js_write_num(io, _web_material_normal_scale(mat), num_buf)
@@ -3257,8 +3261,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
-    _material_bump_active(mat) && throw(ArgumentError(
-        "WebGL export does not support bump_map; render bump-mapped materials with render!"))
+    if _material_bump_active(mat)
+        write(io, ",\"bumpScale\":")
+        _js_write_num(io, mat.bump_scale, num_buf)
+    end
     env_combine = _web_material_env_combine(mat)
     if env_combine != 0
         _validate_classic_env_fields(mat)
@@ -6322,7 +6328,7 @@ const _WEB_RENDER_ORDER_REWRITES = (
 )
 
 # Viewer code for the round-3 material features (MaterialBlending and
-# premultiplied_alpha, classic environment maps, alpha_hash), spliced in only
+# premultiplied_alpha, classic environment maps, alpha_hash, bump maps), spliced in only
 # when an exported drawable uses one (`_web_cases_have_material_features`), so
 # every other export keeps the 2.1 page byte for byte.
 const _WEB_MATERIAL_FEATURE_REWRITES = (
@@ -6335,9 +6341,11 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "  varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
         "  varying vec3 vNormal,vWorld,vColor,vObjectPosition,vClassicReflect; varying vec4 vTangent; varying vec2",
     "uEnvColor[6];\n  uniform vec3" =>
-        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash;\n  uniform vec3",
+        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash,uUseBumpMap,uBumpScale;\n  uniform vec3",
     "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  float rectNode(int" =>
         "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  // envmap_fragment.glsl.js for MeshBasic/Lambert/Phong: the cube texel along the reflected or\n  // refracted view ray (x mirrored for a CubeTexture, WebGLMaterials.js:248-252) combined with\n  // the outgoing light by uEnvCombine (1 multiply, 2 mix, 3 add) and specularStrength*reflectivity.\n  // MeshBasic has no ENV_WORLDPOS (envmap_pars_fragment.glsl.js:6-10): its ray is the per-vertex\n  // vClassicReflect (envmap_vertex.glsl.js), interpolated and used unnormalized.\n  // alphahash_pars_fragment.glsl.js, verbatim: a hashed alpha threshold of the object-space position.\n  float hash2D(vec2 value){ return fract(1.0e4*sin(17.0*value.x+0.1*value.y)*(0.1+abs(sin(13.0*value.y+value.x)))); }\n  float hash3D(vec3 value){ return hash2D(vec2(hash2D(value.xy),value.z)); }\n  float getAlphaHashThreshold(vec3 position){ float maxDeriv=max(length(dFdx(position.xyz)),length(dFdy(position.xyz))); float pixScale=1.0/(0.05*maxDeriv); vec2 pixScales=vec2(exp2(floor(log2(pixScale))),exp2(ceil(log2(pixScale)))); vec2 alpha=vec2(hash3D(floor(pixScales.x*position.xyz)),hash3D(floor(pixScales.y*position.xyz))); float lerpFactor=fract(log2(pixScale)); float x=(1.0-lerpFactor)*alpha.x+lerpFactor*alpha.y; float a=min(lerpFactor,1.0-lerpFactor); vec3 cases=vec3(x*x/(2.0*a*(1.0-a)),(x-0.5*a)/(1.0-a),1.0-((1.0-x)*(1.0-x)/(2.0*a*(1.0-a)))); float threshold=(x<(1.0-a))?((x<a)?cases.x:cases.y):cases.z; return clamp(threshold,1.0e-6,1.0); }\n  vec3 classicEnvRay(vec3 c,vec3 d,float strength){ if(uEnvCombine<0.5) return c; vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0); float k=strength*uReflectivity; if(uEnvCombine<1.5) return mix(c,c*e,k); if(uEnvCombine<2.5) return mix(c,e,k); return c+e*k; }\n  vec3 classicEnv(vec3 c,vec3 n,vec3 v,float strength){ if(uEnvCombine<0.5) return c; vec3 i=-v; return classicEnvRay(c,uEnvRefraction>0.5?refract(i,n,uRefractionRatio):reflect(i,n),strength); }\n  float rectNode(int",
+    "vec3 mappedNormal(vec3 n, vec2 uv){ if(uUseNormalMap<0.5) return n;" =>
+        "// bumpmap_pars_fragment.glsl.js dHdxy_fwd and perturbNormalArb on the world position, which\n  // the view rotation carries to three.js's view-space form; the bump map is in the normal-map\n  // slot and its red channel is read raw. A zero position or normal footprint stays zero.\n  vec3 bumpNormal(vec3 n, vec2 uv){ vec2 dSTdx=dFdx(uv), dSTdy=dFdy(uv); float hll=uBumpScale*texture2D(uNormalMap,uv).x; float dBx=uBumpScale*texture2D(uNormalMap,uv+dSTdx).x-hll; float dBy=uBumpScale*texture2D(uNormalMap,uv+dSTdy).x-hll; vec3 sx=safeNormal(dFdx(vWorld)), sy=safeNormal(dFdy(vWorld)); vec3 r1=cross(sy,n), r2=cross(n,sx); float fDet=dot(sx,r1)*(gl_FrontFacing?1.0:-1.0); vec3 grad=sign(fDet)*(dBx*r1+dBy*r2); return safeNormal(abs(fDet)*n-grad); }\n  vec3 mappedNormal(vec3 n, vec2 uv){ if(uUseNormalMap<0.5) return n; if(uUseBumpMap>0.5) return bumpNormal(n,uv);",
     "if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb" =>
         "if(outAlpha<uAlphaTest) discard; if(uAlphaHash>0.5&&outAlpha<getAlphaHashThreshold(vObjectPosition)) discard; vec3 base=uColor*vColor*tex.rgb",
     "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; gl_FragColor=vec4(fogOutput(bc,viewDistance)" =>
@@ -6361,7 +6369,7 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
         "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
     "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
-        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
     "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
         "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
     "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>
@@ -6378,7 +6386,8 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
 _web_material_uses_features(mat) =
     mat isa AbstractMaterial &&
     (!_web_blending_is_default(material_blending(mat)) ||
-     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat))
+     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat) ||
+     _material_bump_active(mat))
 
 # Whether any node of an export case's scene, visible or not (including LOD
 # levels), carries a material that uses one of those features. Derived

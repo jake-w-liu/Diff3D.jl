@@ -328,3 +328,28 @@ end
     # setViewOffset, a filmOffset with zoom, both together, an orthographic setViewOffset
     # and both StereoCamera eyes; the export refused all of them before.
 end
+
+@testset "exported bump maps perturb the shading normal" begin
+    bump = Texture(fill(0.5, 4, 4, 4); colorspace=:linear)
+    scene = Scene()
+    add!(scene, Mesh(PlaneGeometry(), MeshStandardMaterial(bump_map=bump, bump_scale=0.75)))
+    page = _ddv_page([WebGLExportCase("bump", "Bump", "", scene)])
+    # The export refused bump_map before; the bump map now fills the normal-map slot (it is
+    # active only without a normal map, normal_fragment_maps.glsl.js:30-34) with its scale.
+    @test occursin("\"bumpScale\":0.75", page)
+    # bumpmap_pars_fragment.glsl.js dHdxy_fwd and perturbNormalArb (:16-59).
+    @test occursin("float dBx=uBumpScale*texture2D(uNormalMap,uv+dSTdx).x-hll;", page)
+    @test occursin("float fDet=dot(sx,r1)*(gl_FrontFacing?1.0:-1.0); vec3 grad=sign(fDet)*(dBx*r1+dBy*r2); return safeNormal(abs(fDet)*n-grad);", page)
+    @test occursin("if(uUseBumpMap>0.5) return bumpNormal(n,uv);", page)
+    # A material without a bump map keeps the plain page, which has none of it.
+    plain = _ddv_page([WebGLExportCase("plain", "Plain", "", Scene())])
+    @test !occursin("bumpNormal", plain)
+    # A normal map wins over the bump map, as in three.js.
+    normal = Texture(fill(0.5, 4, 4, 4); colorspace=:linear)
+    both = Scene()
+    add!(both, Mesh(PlaneGeometry(), MeshStandardMaterial(bump_map=bump, normal_map=normal)))
+    @test !occursin("\"bumpScale\"", _ddv_page([WebGLExportCase("both", "Both", "", both)]))
+    # Headless Chromium against three.js r186 (a 64x64 sine height field on a lit plane, bump
+    # scale 12 or 20, 187 sampled pixels; the bumps swing the Lambert shade over 150-184/255):
+    # MeshLambert and MeshPhong match exactly, MeshStandard within 1/255.
+end
