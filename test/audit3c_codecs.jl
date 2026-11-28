@@ -1028,3 +1028,164 @@ end
     @test_throws "block data is truncated" Diff3D._decode_exr(blockfile(good[1:(end - 3)]))
 end
 
+
+# ============================== DEFLATE encoder / save_exr ==============================
+
+function _sv_inputs()
+    g = _ZsLCG(0x5eed)
+    rnd(n) = UInt8[UInt8(_zs_next!(g) & 0xff) for _ in 1:n]
+    block = rnd(32768)
+    return Vector{UInt8}[
+        UInt8[], UInt8[7], fill(0x41, 300), fill(0x41, 70000), rnd(100), rnd(70000),
+        Vector{UInt8}(codeunits(repeat("the quick brown fox jumps over the lazy dog. ", 2000))),
+        UInt8[UInt8(i % 7) for i in 1:100_000],
+        UInt8[UInt8((i * i) >> 9 & 0xff) for i in 1:150_000],
+        vcat(rnd(40000), fill(0x00, 40000), rnd(1000)),
+        vcat(block, block, block[1:5000]),            # distance 32768, length 258
+        UInt8[UInt8(_zs_next!(g) % 3) for _ in 1:90_000],
+    ]
+end
+
+@testset "DEFLATE encoder round-trips through inflate" begin
+    for d in _sv_inputs()
+        z = Diff3D._zlib_deflate(d)
+        @test zlib_inflate(z) == d
+        @test inflate(Diff3D._deflate(d)) == d
+        # zlib header 0x78 0x9c (check bits valid) and the Adler-32 trailer.
+        @test z[1:2] == UInt8[0x78, 0x9c] && (0x78 * 256 + 0x9c) % 31 == 0
+        @test z[(end - 3):end] == reverse(collect(reinterpret(UInt8, [htol(Diff3D._zlib_adler32(d))])))
+    end
+    # Block types: stored for incompressible data, fixed for an empty
+    # stream, dynamic for text (BTYPE = bits 1-2 of the first DEFLATE byte).
+    ins = _sv_inputs()
+    btype(d) = (Diff3D._deflate(d)[1] >> 1) & 0x03
+    @test btype(ins[6]) == 0x00
+    @test Diff3D._deflate(UInt8[]) == UInt8[0x03, 0x00]
+    @test btype(ins[7]) == 0x02
+    # It really compresses: repetitive data shrinks by orders of magnitude.
+    @test length(Diff3D._deflate(ins[4])) < 200
+    # 32768 incompressible bytes stored, then 37768 bytes of distance-32768 matches.
+    @test length(Diff3D._deflate(ins[11])) < 33500
+    # Package-merge respects the length limit and yields complete codes.
+    freq = [2^min(k, 40) for k in 1:286]
+    lens = Diff3D._deflate_lengths(freq, 15)
+    @test maximum(lens) == 15 && sum(2.0^-l for l in lens) == 1.0
+    @test Diff3D._deflate_lengths([0, 5, 0], 15) == [1, 1, 0]
+    @test Diff3D._deflate_lengths([0, 0, 0], 7) == [1, 1, 0]
+end
+
+# Test images: deterministic values plus NaN, ±Inf, a subnormal-range value,
+# -0.0 and a value just above the half range.
+function _sv_image(W, H, C, seed)
+    s = UInt32(seed)
+    r() = (s = s * 0x0019660d + 0x3c6ef35f; Float64(s >> 8) / 2^24)
+    img = Array{Float64}(undef, H, W, C)
+    for y in 1:H, x in 1:W
+        img[y, x, 1] = x / 7 + 0.01 * r()
+        img[y, x, 2] = sin(y / 3) * 4 + 0.001 * r()
+        img[y, x, 3] = r() < 0.05 ? 1e6 * (r() - 0.5) : (x * y) / 50
+        C == 4 && (img[y, x, 4] = r())
+    end
+    img[1, 1, 1] = NaN; img[1, 1, 2] = Inf; img[1, 1, 3] = -Inf
+    H > 1 && W > 1 && (img[2, 2, 1] = 1e-9; img[2, 2, 2] = -0.0; img[2, 2, 3] = 65520.0)
+    return img
+end
+
+# SHA-256 of three.js r186 EXRExporter's NO_COMPRESSION files for the same
+# images (DataTexture rows bottom-up, i.e. `_sv_image` rows reversed).
+const _SV_THREE_NONE = Dict(
+    ("a", :half) => "8f50fc083546c92d227425e9f4e1687ecd395b4f188487badb473af34a154992",
+    ("a", :float) => "aac7fa64fe3937986ae1ac126e7a2e7225a9e14908278d9eb0cf8204fc773760",
+    ("b", :half) => "b04d8a6d265e11f7737b236cd0fd9747642968ac41a2eaefdb9a16bc568a988a",
+    ("b", :float) => "c11fc6ac525323fc56fef6095a3b883781018bbf84203fd7ca8b6254e5700b76",
+    ("c", :half) => "530387e6f34427a0bec4a22e12e139e7378b626aa34204e77fe62c9bc09658b7",
+    ("c", :float) => "efc2f2edcd18c833aa0f68fb2aef2fd88a095b6f8f9aaa58872c6f33afc52a6d",
+    ("d", :half) => "0c11bd3307504b0b65e043d400fd1a04fdf086aeb88f311146c177858b80f29f",
+    ("d", :float) => "b8a5fc900a8d22dddd5baf3ce5f7be00b3b6912c2bd7459fa7a6d4af20a1c610",
+    ("e", :half) => "6e9c6fadb216f45e289880985add667a47064f7420286d52d6825c248a215271",
+    ("e", :float) => "c2f5c2b8718e0483e62b0c2f4fa7226a7d9e7f44e8fbb6c486c62d4fff0f1b43")
+const _SV_CASES = [("a", 64, 20, 4, 11), ("b", 37, 33, 3, 12), ("c", 1, 1, 4, 13), ("d", 300, 17, 4, 14),
+                   ("e", 5, 40, 3, 15)]
+
+_sv_le32(b, i) = Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24
+
+# The scanline chunks of a single-part file as (y, data) pairs.
+function _sv_chunks(f, nblocks)
+    hdr_end = 259 + 72                             # EXRExporter header length (4 channels)
+    map(1:nblocks) do k
+        o = _sv_le32(f, hdr_end + 8k - 7) + 1      # low 32 bits of the uint64 offset
+        (_sv_le32(f, o), f[(o + 8):(o + 7 + _sv_le32(f, o + 4))])
+    end
+end
+
+@testset "save_exr writes what EXRExporter writes and load_exr reads it back exactly" begin
+    quant(v, t) = t === :half ? Diff3D._half_to_float(Diff3D._three_to_half(v)) : Float64(Float32(v))
+    mktempdir() do dir
+        for (name, W, H, C, seed) in _SV_CASES, t in (:half, :float)
+            img = _sv_image(W, H, C, seed)
+            none = joinpath(dir, "$(name)_$(t)_none.exr")
+            @test Diff3D.save_exr(none, img; compression=:none, type=t) == none
+            # NO_COMPRESSION output is byte for byte EXRExporter's.
+            @test bytes2hex(sha256(read(none))) == _SV_THREE_NONE[(name, t)]
+            for comp in (:none, :zips, :zip)
+                path = joinpath(dir, "$(name)_$(t)_$(comp).exr")
+                Diff3D.save_exr(path, img; compression=comp, type=t)
+                back = load_exr(path)
+                # Exact round trip of the quantised values (NaN stays NaN).
+                @test isequal(back, quant.(img[:, :, 1:3], t))
+                # Quantising once more changes nothing.
+                Diff3D.save_exr(path * "2", back; compression=comp, type=t)
+                @test isequal(load_exr(path * "2"), back)
+                # Same header as EXRExporter (only the compression byte
+                # differs from the NONE file); chunks unpack to the NONE
+                # file's lines, so they hold EXRExporter's pixel bytes.
+                f = read(path); fn = read(none)
+                cb = 4 + 4 + length("compression\0compression\0") + 4 + 1
+                @test f[cb] == (comp === :none ? 0 : comp === :zips ? 2 : 3)
+                @test f[[1:(cb - 1); (cb + 1):331]] == fn[[1:(cb - 1); (cb + 1):331]]
+                lines = comp === :zip ? 16 : 1
+                nb = cld(H, lines)
+                rows = [d for (_, d) in _sv_chunks(fn, H)]
+                for (k, (y, d)) in enumerate(_sv_chunks(f, nb))
+                    @test y == (k - 1) * lines
+                    nl = min(lines, H - y)
+                    want = vcat(rows[(y + 1):(y + nl)]...)
+                    got = comp === :none || length(d) >= length(want) ? d :
+                          Diff3D._exr_deinterleave(Diff3D._exr_unpredict!(zlib_inflate(d)))
+                    @test got == want
+                end
+            end
+            # Alpha: written as given, or 1 for RGB input.
+            first_line = _sv_chunks(read(none), H)[1][2]
+            a1 = t === :half ? Diff3D._half_to_float(UInt16(first_line[1]) | UInt16(first_line[2]) << 8) :
+                 Float64(reinterpret(Float32, first_line[1:4])[1])
+            @test a1 == (C == 4 ? quant(img[1, 1, 4], t) : 1.0)
+        end
+        # Half conversion as three.js toHalfFloat: clamp to ±65504, truncate.
+        p = joinpath(dir, "special.exr")
+        Diff3D.save_exr(p, reshape([Inf, -Inf, 70000.0, 1.0 + 2.0^-11 + 2.0^-12, 1e-8, -0.0], 1, 2, 3); compression=:none)
+        v = load_exr(p)
+        @test v[1, 1, 1] == 65504.0 && v[1, 2, 1] == -65504.0 && v[1, 1, 2] == 65504.0
+        @test v[1, 2, 2] == 1.0                         # 1 + 0.75 ulp truncates to 1
+        @test v[1, 1, 3] == 0.0 && v[1, 2, 3] === -0.0  # below the smallest subnormal
+        # A block compression cannot shrink is stored raw (OpenEXR's rule):
+        # one 1x1 ZIPS line is 8 bytes; its zlib stream would be longer.
+        Diff3D.save_exr(p, ones(1, 1, 3); compression=:zips)
+        @test _sv_chunks(read(p), 1)[1][2] == repeat(UInt8[0x00, 0x3c], 4)   # A, B, G, R = half 1.0
+        # The last partial ZIP block holds only its own 4 lines (EXRExporter
+        # packs a full 16-line buffer there, which readers cannot decode).
+        img = _sv_image(64, 20, 4, 11)
+        Diff3D.save_exr(p, img; compression=:zip)
+        y, d = _sv_chunks(read(p), 2)[2]
+        @test y == 16 && length(zlib_inflate(d)) == 4 * 64 * 4 * 2
+        # Any real array is accepted, integers included.
+        Diff3D.save_exr(p, fill(2, 3, 2, 3); compression=:zip, type=:float)
+        @test load_exr(p) == fill(2.0, 3, 2, 3)
+        # Argument errors.
+        @test_throws ArgumentError("save_exr needs an H×W×3 or H×W×4 array, got 2 channels") Diff3D.save_exr(p, zeros(2, 2, 2))
+        @test_throws ArgumentError("save_exr needs a non-empty image, got 0×2") Diff3D.save_exr(p, zeros(0, 2, 3))
+        @test_throws ArgumentError Diff3D.save_exr(p, zeros(2, 2, 3); compression=:piz)
+        @test_throws ArgumentError Diff3D.save_exr(p, zeros(2, 2, 3); type=:uint)
+    end
+end
+

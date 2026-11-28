@@ -3916,6 +3916,444 @@ multi-part file) into a linear [`Texture`]; other keywords go to `Texture`.
 EXRLoader(path::String; part::Integer=0, colorspace::Symbol=:linear, kwargs...) =
     Texture(load_exr(path; part); colorspace=colorspace, kwargs...)
 
+# ========================== DEFLATE / zlib encoder ==========================
+# RFC 1951 encoder: greedy LZ77 over a 32 KiB window (hash chains), then per
+# block of at most 16384 tokens the cheapest of a stored, fixed-Huffman or
+# dynamic-Huffman block (code lengths from length-limited package-merge).
+
+mutable struct _DeflateWriter
+    out::Vector{UInt8}
+    acc::UInt64
+    n::Int
+end
+
+@inline function _dw_bits!(w::_DeflateWriter, v::Integer, nbits::Int)   # LSB first
+    w.acc |= UInt64(v) << w.n
+    w.n += nbits
+    while w.n >= 8
+        push!(w.out, UInt8(w.acc & 0xff))
+        w.acc >>= 8
+        w.n -= 8
+    end
+end
+
+function _dw_align!(w::_DeflateWriter)
+    if w.n > 0
+        push!(w.out, UInt8(w.acc & 0xff))
+        w.acc = 0
+        w.n = 0
+    end
+end
+
+const _DEFLATE_LEN_SYM = let                        # length 3..258 -> code index 1..29
+    t = zeros(Int, 258)
+    for len in 3:258
+        t[len] = findlast(<=(len), _LEN_BASE)
+    end
+    t
+end
+const _DEFLATE_DIST_SYM = let                       # distance 1..32768 -> code index 1..30
+    t = zeros(UInt8, 32768)
+    for d in 1:32768
+        t[d] = findlast(<=(d), _DIST_BASE)
+    end
+    t
+end
+@inline _deflate_dist_index(d::Int) = Int(@inbounds _DEFLATE_DIST_SYM[d])
+const _DEFLATE_CL_ORDER = (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
+const _DEFLATE_FIXED_LIT = [i <= 143 ? 8 : i <= 255 ? 9 : i <= 279 ? 7 : 8 for i in 0:287]
+const _DEFLATE_FIXED_DIST = fill(5, 30)
+
+# Huffman code lengths of at most `limit` bits by package-merge; a tree with
+# fewer than two used symbols gets two codes of length 1 so every code is
+# complete (zlib's inflate accepts no other incomplete codes).
+function _deflate_lengths(freq::Vector{Int}, limit::Int)
+    n = length(freq)
+    lens = zeros(Int, n)
+    syms = [i for i in 1:n if freq[i] > 0]
+    if length(syms) <= 1
+        a = isempty(syms) ? 1 : syms[1]
+        lens[a] = 1
+        lens[a == 1 ? 2 : 1] = 1
+        return lens
+    end
+    # Items are leaves (child1 = -symbol) or packages of two earlier items;
+    # each level merges the sorted leaves with the packaged previous level,
+    # a leaf first on equal weight.
+    leaves = sort(syms; by=s -> (freq[s], s))
+    weight = [freq[s] for s in leaves]
+    child1 = [-s for s in leaves]
+    child2 = zeros(Int, length(leaves))
+    cur = collect(1:length(leaves))
+    for _ in 2:limit
+        merged = Int[]
+        sizehint!(merged, length(leaves) + length(cur) ÷ 2)
+        i = 1; j = 1; npk = length(cur) ÷ 2
+        while i <= length(leaves) || j <= npk
+            if j > npk || (i <= length(leaves) && weight[i] <= weight[cur[2j - 1]] + weight[cur[2j]])
+                push!(merged, i); i += 1
+            else
+                push!(weight, weight[cur[2j - 1]] + weight[cur[2j]])
+                push!(child1, cur[2j - 1]); push!(child2, cur[2j])
+                push!(merged, length(weight)); j += 1
+            end
+        end
+        cur = merged
+    end
+    # A symbol's code length is how often its leaf occurs under the first
+    # 2n - 2 items of the last level.
+    stack = Int[]
+    for k in 1:(2 * length(syms) - 2)
+        push!(stack, cur[k])
+        while !isempty(stack)
+            it = pop!(stack)
+            if child1[it] < 0
+                lens[-child1[it]] += 1
+            else
+                push!(stack, child1[it], child2[it])
+            end
+        end
+    end
+    return lens
+end
+
+# Canonical codes (RFC 1951 §3.2.2), bit-reversed for LSB-first output.
+function _deflate_codes(lens::Vector{Int})
+    maxl = maximum(lens)
+    count = zeros(Int, maxl + 1)
+    for l in lens
+        l > 0 && (count[l + 1] += 1)
+    end
+    next = zeros(Int, maxl + 1)
+    code = 0
+    for bits in 1:maxl
+        code = (code + count[bits]) << 1
+        next[bits + 1] = code
+    end
+    codes = zeros(Int, length(lens))
+    for (i, l) in enumerate(lens)
+        l == 0 && continue
+        c = next[l + 1]; next[l + 1] += 1
+        r = 0
+        for _ in 1:l
+            r = (r << 1) | (c & 1); c >>= 1
+        end
+        codes[i] = r
+    end
+    return codes
+end
+
+# Greedy LZ77: tokens are literals (< 256) or (length << 16) | distance.
+function _deflate_lz77(data::Vector{UInt8})
+    n = length(data)
+    tokens = UInt32[]
+    sizehint!(tokens, n ÷ 2)
+    head = zeros(Int, 1 << 15)
+    prev = zeros(Int, 1 << 15)
+    hash(i) = ((Int(data[i]) << 10) ⊻ (Int(data[i + 1]) << 5) ⊻ Int(data[i + 2])) & 0x7fff
+    link!(i) = (h = hash(i); prev[(i & 0x7fff) + 1] = head[h + 1]; head[h + 1] = i)
+    i = 1
+    @inbounds while i <= n
+        best_len = 0; best_dist = 0
+        if i + 2 <= n
+            cand = head[hash(i) + 1]
+            chain = 0
+            maxlen = min(258, n - i + 1)
+            while cand > 0 && i - cand <= 32768 && chain < 128
+                if data[cand + best_len] == data[i + best_len]
+                    len = 0
+                    while len < maxlen && data[cand + len] == data[i + len]
+                        len += 1
+                    end
+                    if len > best_len
+                        best_len = len; best_dist = i - cand
+                        # zlib's nice_length at level 6: a 128-byte match ends the search.
+                        len >= min(maxlen, 128) && break
+                    end
+                end
+                next = prev[(cand & 0x7fff) + 1]
+                next < cand || break                  # stale slot from an older window
+                cand = next
+                chain += 1
+            end
+            link!(i)
+        end
+        if best_len >= 3
+            push!(tokens, (UInt32(best_len) << 16) | UInt32(best_dist))
+            for k in (i + 1):min(i + best_len - 1, n - 2)
+                link!(k)
+            end
+            i += best_len
+        else
+            push!(tokens, UInt32(data[i]))
+            i += 1
+        end
+    end
+    return tokens
+end
+
+function _deflate_block_cost(lit_freq, dist_freq, llens, dlens)
+    bits = 0
+    for s in eachindex(lit_freq)
+        # array index s is symbol s - 1; length symbols 257..285 use _LEN_EXTRA[s - 257]
+        bits += lit_freq[s] * (llens[s] + (s >= 258 ? _LEN_EXTRA[s - 257] : 0))
+    end
+    for s in eachindex(dist_freq)
+        bits += dist_freq[s] * (dlens[s] + _DIST_EXTRA[s])
+    end
+    return bits
+end
+
+# Run-length coded code-length sequence: (symbol, extra value) pairs.
+function _deflate_cl_runs(seq::Vector{Int})
+    runs = Tuple{Int,Int}[]
+    i = 1
+    while i <= length(seq)
+        l = seq[i]
+        run = 1
+        while i + run <= length(seq) && seq[i + run] == l
+            run += 1
+        end
+        i += run
+        if l == 0
+            while run >= 11
+                r = min(run, 138); push!(runs, (18, r - 11)); run -= r
+            end
+            if run >= 3
+                push!(runs, (17, run - 3)); run = 0
+            end
+        else
+            push!(runs, (l, 0)); run -= 1
+            while run >= 3
+                r = min(run, 6); push!(runs, (16, r - 3)); run -= r
+            end
+        end
+        for _ in 1:run
+            push!(runs, (l, 0))
+        end
+    end
+    return runs
+end
+
+function _deflate_emit_tokens!(w::_DeflateWriter, tokens, range, lcodes, llens, dcodes, dlens)
+    @inbounds for t in range
+        tok = tokens[t]
+        if tok < 256
+            _dw_bits!(w, lcodes[tok + 1], llens[tok + 1])
+        else
+            len = Int(tok >> 16); dist = Int(tok & 0xffff)
+            j = _DEFLATE_LEN_SYM[len]
+            _dw_bits!(w, lcodes[257 + j], llens[257 + j])
+            _LEN_EXTRA[j] > 0 && _dw_bits!(w, len - _LEN_BASE[j], _LEN_EXTRA[j])
+            k = _deflate_dist_index(dist)
+            _dw_bits!(w, dcodes[k], dlens[k])
+            _DIST_EXTRA[k] > 0 && _dw_bits!(w, dist - _DIST_BASE[k], _DIST_EXTRA[k])
+        end
+    end
+    _dw_bits!(w, lcodes[257], llens[257])             # end of block
+end
+
+# Raw DEFLATE stream of `data`.
+_deflate(data::AbstractVector{UInt8}) = _deflate(Vector{UInt8}(data))
+function _deflate(data::Vector{UInt8})
+    tokens = _deflate_lz77(data)
+    w = _DeflateWriter(UInt8[], UInt64(0), 0)
+    sizehint!(w.out, length(data) ÷ 2 + 64)
+    fixed_lcodes = _deflate_codes(_DEFLATE_FIXED_LIT)
+    fixed_dcodes = _deflate_codes(_DEFLATE_FIXED_DIST)
+    nt = length(tokens)
+    pos = 1                                           # data index of the block start
+    t0 = 1
+    while true
+        t1 = min(nt, t0 + 16383)
+        last = t1 == nt
+        lit_freq = zeros(Int, 286); dist_freq = zeros(Int, 30)
+        nbytes = 0
+        for t in t0:t1
+            tok = tokens[t]
+            if tok < 256
+                lit_freq[tok + 1] += 1; nbytes += 1
+            else
+                len = Int(tok >> 16)
+                lit_freq[257 + _DEFLATE_LEN_SYM[len]] += 1
+                dist_freq[_deflate_dist_index(Int(tok & 0xffff))] += 1
+                nbytes += len
+            end
+        end
+        lit_freq[257] += 1
+        llens = _deflate_lengths(lit_freq, 15)
+        dlens = _deflate_lengths(dist_freq, 15)
+        hlit = max(257, findlast(>(0), llens))
+        hdist = max(1, findlast(>(0), dlens))
+        runs = _deflate_cl_runs(vcat(llens[1:hlit], dlens[1:hdist]))
+        cl_freq = zeros(Int, 19)
+        for (s, _) in runs
+            cl_freq[s + 1] += 1
+        end
+        cl_lens = _deflate_lengths(cl_freq, 7)
+        hclen = max(4, findlast(k -> cl_lens[_DEFLATE_CL_ORDER[k] + 1] > 0, 1:19))
+        dyn_bits = 3 + 14 + 3 * hclen +
+                   sum(cl_lens[s + 1] + (s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0) for (s, _) in runs) +
+                   _deflate_block_cost(lit_freq, dist_freq, llens, dlens)
+        fixed_bits = 3 + _deflate_block_cost(lit_freq, dist_freq, _DEFLATE_FIXED_LIT[1:286], _DEFLATE_FIXED_DIST)
+        stored_bits = 8 * (nbytes + 5 * max(1, cld(nbytes, 65535))) + 7
+        if stored_bits < min(dyn_bits, fixed_bits)
+            k = 0
+            while true
+                chunk = min(65535, nbytes - k)
+                final = last && k + chunk == nbytes
+                _dw_bits!(w, final ? 1 : 0, 1); _dw_bits!(w, 0, 2)
+                _dw_align!(w)
+                append!(w.out, (UInt8(chunk & 0xff), UInt8(chunk >> 8),
+                                UInt8(~chunk & 0xff), UInt8((~chunk >> 8) & 0xff)))
+                append!(w.out, @view(data[(pos + k):(pos + k + chunk - 1)]))
+                k += chunk
+                k == nbytes && break
+            end
+        elseif fixed_bits <= dyn_bits
+            _dw_bits!(w, last ? 1 : 0, 1); _dw_bits!(w, 1, 2)
+            _deflate_emit_tokens!(w, tokens, t0:t1, fixed_lcodes, _DEFLATE_FIXED_LIT, fixed_dcodes,
+                                  _DEFLATE_FIXED_DIST)
+        else
+            _dw_bits!(w, last ? 1 : 0, 1); _dw_bits!(w, 2, 2)
+            _dw_bits!(w, hlit - 257, 5); _dw_bits!(w, hdist - 1, 5); _dw_bits!(w, hclen - 4, 4)
+            for k in 1:hclen
+                _dw_bits!(w, cl_lens[_DEFLATE_CL_ORDER[k] + 1], 3)
+            end
+            cl_codes = _deflate_codes(cl_lens)
+            for (s, extra) in runs
+                _dw_bits!(w, cl_codes[s + 1], cl_lens[s + 1])
+                s == 16 && _dw_bits!(w, extra, 2)
+                s == 17 && _dw_bits!(w, extra, 3)
+                s == 18 && _dw_bits!(w, extra, 7)
+            end
+            _deflate_emit_tokens!(w, tokens, t0:t1, _deflate_codes(llens), llens,
+                                  _deflate_codes(dlens), dlens)
+        end
+        pos += nbytes
+        t0 = t1 + 1
+        last && break
+    end
+    _dw_align!(w)
+    return w.out
+end
+
+# zlib stream (RFC 1950): CMF 0x78 (deflate, 32 KiB window), FLG 0x9c
+# (default level, check bits), DEFLATE data, Adler-32 big-endian.
+function _zlib_deflate(data::AbstractVector{UInt8})
+    out = UInt8[0x78, 0x9c]
+    append!(out, _deflate(data))
+    a = _zlib_adler32(data)
+    append!(out, (UInt8(a >> 24), UInt8((a >> 16) & 0xff), UInt8((a >> 8) & 0xff), UInt8(a & 0xff)))
+    return out
+end
+
+# ========================== OpenEXR writer ==========================
+
+"""
+    save_exr(path, image; compression=:zip, type=:half) -> path
+
+Write an `H×W×3` (RGB) or `H×W×4` (RGBA) real array as a single-part
+scanline OpenEXR file, as three.js `EXRExporter` writes a `DataTexture`:
+channels `A`, `B`, `G`, `R` (alpha 1 for RGB input), all `HALF`
+(`type=:half`) or `FLOAT` (`type=:float`); `compression` `:none`
+(`NO_COMPRESSION`), `:zips` (`ZIPS`, one line per block) or `:zip` (`ZIP`,
+16 lines per block); `INCREASING_Y` line order with row 1 of `image` as the
+top line, and the exporter's header attributes in its order.
+
+Half values are converted with three.js `DataUtils.toHalfFloat`: clamped to
+±65504 and truncated, not rounded, so infinities become ±65504. Float values
+are rounded to `Float32`. [`load_exr`](@ref) of the file returns exactly
+these quantised values.
+
+ZIP data is compressed with Diff3D's own DEFLATE encoder (greedy LZ77 with
+fixed or dynamic Huffman blocks). Unlike `EXRExporter`, a block that
+compression would not shrink is stored raw, as OpenEXR does (readers,
+three.js `EXRLoader` included, treat such blocks as raw), and the last
+partial `ZIP` block holds only its own lines (EXRExporter compresses a full
+16-line buffer there, which no reader decodes correctly).
+"""
+function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
+                  compression::Symbol=:zip, type::Symbol=:half)
+    H, W, C = size(image)
+    C in (3, 4) || throw(ArgumentError("save_exr needs an H×W×3 or H×W×4 array, got $C channels"))
+    (H >= 1 && W >= 1) || throw(ArgumentError("save_exr needs a non-empty image, got $(H)×$(W)"))
+    (H <= typemax(Int32) && W <= typemax(Int32)) ||
+        throw(ArgumentError("save_exr image dimensions exceed the OpenEXR int32 data window"))
+    comp = compression === :none ? 0 : compression === :zips ? 2 : compression === :zip ? 3 :
+        throw(ArgumentError("save_exr compression must be :none, :zips or :zip, got :$compression"))
+    dtype = type === :half ? 1 : type === :float ? 2 :
+        throw(ArgumentError("save_exr type must be :half or :float, got :$type"))
+    u32!(b, v) = append!(b, reinterpret(UInt8, [htol(UInt32(v))]))
+    str!(b, s) = (append!(b, codeunits(s)); push!(b, 0x00))
+    hdr = UInt8[]
+    u32!(hdr, _EXR_MAGIC); u32!(hdr, 2)
+    str!(hdr, "compression"); str!(hdr, "compression"); u32!(hdr, 1); push!(hdr, UInt8(comp))
+    str!(hdr, "screenWindowCenter"); str!(hdr, "v2f"); u32!(hdr, 8); u32!(hdr, 0); u32!(hdr, 0)
+    for name in ("screenWindowWidth", "pixelAspectRatio")
+        str!(hdr, name); str!(hdr, "float"); u32!(hdr, 4); u32!(hdr, reinterpret(UInt32, 1.0f0))
+    end
+    str!(hdr, "lineOrder"); str!(hdr, "lineOrder"); u32!(hdr, 1); push!(hdr, 0x00)
+    for name in ("dataWindow", "displayWindow")
+        str!(hdr, name); str!(hdr, "box2i"); u32!(hdr, 16)
+        u32!(hdr, 0); u32!(hdr, 0); u32!(hdr, W - 1); u32!(hdr, H - 1)
+    end
+    str!(hdr, "channels"); str!(hdr, "chlist"); u32!(hdr, 4 * 18 + 1)
+    for name in ("A", "B", "G", "R")
+        str!(hdr, name); u32!(hdr, dtype); u32!(hdr, 0); u32!(hdr, 1); u32!(hdr, 1)
+    end
+    push!(hdr, 0x00)                                  # end of chlist
+    push!(hdr, 0x00)                                  # end of header
+    lines = comp == 3 ? 16 : 1
+    nblocks = cld(H, lines)
+    ssize = 2 * dtype
+    chunks = Vector{Vector{UInt8}}(undef, nblocks)
+    for b in 1:nblocks
+        y0 = (b - 1) * lines
+        nl = min(lines, H - y0)
+        raw = Vector{UInt8}(undef, nl * 4 * W * ssize)
+        o = 0
+        for y in (y0 + 1):(y0 + nl), c in (4, 3, 2, 1), x in 1:W
+            v = c == 4 ? (C == 4 ? Float64(image[y, x, 4]) : 1.0) : Float64(image[y, x, c])
+            if dtype == 1
+                h = _three_to_half(v)
+                raw[o + 1] = UInt8(h & 0xff); raw[o + 2] = UInt8(h >> 8)
+            else
+                bits = reinterpret(UInt32, Float32(v))
+                for k in 0:3
+                    raw[o + k + 1] = UInt8((bits >> (8k)) & 0xff)
+                end
+            end
+            o += ssize
+        end
+        chunks[b] = if comp == 0
+            raw
+        else
+            # OpenEXR ZIP pre-pass (EXRExporter compressZIP): even bytes, then
+            # odd bytes, then byte deltas offset by 128.
+            n = length(raw)
+            t = vcat(raw[1:2:n], raw[2:2:n])
+            for i in n:-1:2
+                t[i] = UInt8((Int(t[i]) - Int(t[i - 1]) + 384) & 0xff)
+            end
+            z = _zlib_deflate(t)
+            length(z) < n ? z : raw
+        end
+    end
+    out = copy(hdr)
+    pos = length(hdr) + 8 * nblocks
+    for b in 1:nblocks
+        append!(out, reinterpret(UInt8, [htol(UInt64(pos))]))
+        pos += 8 + length(chunks[b])
+    end
+    for b in 1:nblocks
+        u32!(out, (b - 1) * lines); u32!(out, length(chunks[b]))
+        append!(out, chunks[b])
+    end
+    write(path, out)
+    return path
+end
+
 # ========================== OBJ .mtl materials ==========================
 
 function _mtl_texture_path(tokens::Vector{SubString{String}})
