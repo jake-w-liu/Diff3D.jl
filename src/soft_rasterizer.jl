@@ -1360,7 +1360,11 @@ end
     # frontFaceCW; an InstancedMesh passes the flip of its object matrix).
     side = material_side(material)
     mirrored = face_flip === nothing ? _world_mirrors_faces(world) : face_flip
-    planes = material_clipping_planes(material)
+    # `material` is not specialized on; a concretely typed plane list keeps the
+    # per-face clipping call statically dispatched (no per-face boxing).
+    material_planes = material_clipping_planes(material)
+    planes = (material_planes isa Vector{Plane{Float64}} ? material_planes :
+              _material_clipping_planes(material_planes))::Vector{Plane{Float64}}
     extra_offset = vertex_offset + geo.n_vertices
     # Polygon buffers for clipped faces, shared by the faces of this mesh.
     poly = isempty(planes) ? _SOFT_NO_POLYGON : Vector{Vec3{Float64}}(undef, length(planes) + 3)
@@ -1403,9 +1407,11 @@ end
 # per face. `poly` and `next` hold k + 3 vertices each.
 const _SOFT_NO_POLYGON = Vec3{Float64}[]
 
-# (extra vertices, faces) reserved for the `n_faces` drawn faces of a mesh.
-@inline function _soft_clip_bounds(material::AbstractMaterial, n_faces::Int)
-    k = length(material_clipping_planes(material))
+# (extra vertices, faces) reserved for the `n_faces` drawn faces of a mesh
+# whose material has `k` clipping planes. The caller passes the plane count
+# rather than the material: the scene loop sees an abstract material, and a
+# dynamically dispatched tuple result would be heap-allocated per mesh.
+@inline function _soft_clip_bounds(k::Int, n_faces::Int)
     iszero(k) && return 0, n_faces
     return _geometry_checked_mul(n_faces, k + 3, "soft_render_scene clipped vertex count"),
            _geometry_checked_mul(n_faces, k + 1, "soft_render_scene clipped face count")
@@ -1559,7 +1565,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         selected = _draw_face_range(geo)
         isempty(selected) && continue
         _soft_material_draws_opaque(mesh.material, geo) || continue
-        extra_vertices, mesh_faces = _soft_clip_bounds(mesh.material, length(selected))
+        extra_vertices, mesh_faces = _soft_clip_bounds(
+            length(material_clipping_planes(mesh.material))::Int, length(selected))
         total_vertices = _geometry_checked_add(
             total_vertices, _geometry_checked_add(geo.n_vertices, extra_vertices,
                                                   "soft_render_scene vertex count"),
@@ -1577,7 +1584,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue
         _soft_material_draws_opaque(_instanced_material(object), geo) || continue
-        extra_vertices, instance_faces = _soft_clip_bounds(_instanced_material(object), length(selected))
+        extra_vertices, instance_faces = _soft_clip_bounds(
+            length(material_clipping_planes(_instanced_material(object)))::Int, length(selected))
         vertices = _geometry_checked_mul(
             _geometry_checked_add(geo.n_vertices, extra_vertices, "soft_render_scene instance vertex count"),
             count,"soft_render_scene instance vertex count")
