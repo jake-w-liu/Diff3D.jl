@@ -3154,10 +3154,14 @@ end
 _drag_world_position(obj::AbstractObject3D) =
     mat4_get_position(compute_world_matrix(obj)::Mat4{Float64})
 
-# Plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(), point).
+# Plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(), point)
+# (DragControls.js:288, :359). An unparented camera's world direction is its
+# local view direction; a parented one's comes from its world pose.
 function _drag_set_plane!(dc::DragControls, point::Vec3)
-    q = _camera_local_quaternion(dc.camera)
-    normal = quat_rotate_vector(q, Vec3(0.0, 0.0, -1.0))
+    cam = dc.camera
+    normal = get_parent(cam) === nothing ?
+        quat_rotate_vector(_camera_local_quaternion(cam), Vec3(0.0, 0.0, -1.0)) :
+        get_world_direction(cam)
     dc.plane_normal = normal
     dc.plane_constant = -dot(point, normal)
     return dc

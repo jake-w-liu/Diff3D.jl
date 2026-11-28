@@ -247,3 +247,66 @@ end
     @test_throws ArgumentError mixer_clip_action(AnimationActionMixer(), "rep")
     @test mixer_clip_action(AnimationActionMixer(), "rep"; root=Group()) === nothing
 end
+
+# --- 3. Controls with a camera under a rotated parent -----------------------
+
+function _parented_drag_scene()
+    scene = Scene()
+    g = Group()
+    g.position = Vec3(0.0, 0.5, 0.0)
+    g.rotation = Euler(0.0, 0.4, 0.1, :XYZ)
+    add!(scene, g)
+    a = Mesh(BoxGeometry(width=1.0, height=1.0, depth=1.0), MeshBasicMaterial())
+    a.position = Vec3(1.0, 0.0, 0.0)
+    a.rotation = Euler(0.2, 0.0, 0.0, :XYZ)
+    add!(g, a)
+    b = Mesh(BoxGeometry(width=1.0, height=1.0, depth=1.0), MeshBasicMaterial())
+    b.position = Vec3(-1.5, 0.0, 0.5)
+    add!(scene, b)
+    rig = Group()
+    rig.position = Vec3(0.5, 1.0, 0.0)
+    rig.rotation = Euler(0.2, -0.5, 0.1, :XYZ)
+    add!(scene, rig)
+    cam = PerspectiveCamera(fov=50 * π / 180, aspect=800 / 600, near=0.1, far=100.0,
+                            rotation_driven=true)
+    cam.position = Vec3(0.0, 1.0, 6.0)
+    cam.rotation = Euler(-0.15, 0.1, 0.0, :XYZ)
+    add!(rig, cam)
+    return g, a, b, cam
+end
+
+_vec_close(v::Vec3, e; atol=1e-12) = all(abs.((v.x, v.y, v.z) .- e) .<= atol)
+_quat_close(q, e; atol=1e-12) =
+    all(abs.((q.x, q.y, q.z, q.w) .- e) .<= atol) ||
+    all(abs.((-q.x, -q.y, -q.z, -q.w) .- e) .<= atol)
+
+@testset "audit3c leftovers: DragControls drags on the camera's world-facing plane" begin
+    # three.js DragControls.js:288/:359 sets the drag plane from
+    # camera.getWorldDirection(); with a rotated camera parent that is not the
+    # camera's local view direction. Oracle: three.js r186 DragControls in
+    # Node (fake DOM element 800x600 at (10, 20)), same scene and events;
+    # client pixels of box a and b are their projected centres, rounded.
+    g, a, b, cam = _parented_drag_scene()
+    @test _vec_close(get_world_direction(cam),
+                     (0.39752667550974347, 0.024809571483195986, -0.9172551593864116))
+    dc = DragControls([g, b], cam; element_left=10, element_top=20,
+                      element_width=800, element_height=600)
+    sa, sb = (492, 370), (271, 462)
+    Diff3D.drag_pointer_down!(dc, sa...)
+    Diff3D.drag_pointer_move!(dc, sa[1] + 40, sa[2] - 25)
+    @test _vec_close(a.position, (1.3003414377235498, 0.22837025794364058, 0.2986103470534614))
+    Diff3D.drag_pointer_move!(dc, sa[1] + 90, sa[2] + 10)
+    @test _vec_close(a.position, (1.6229822487345071, -0.15984832548698968, 0.6630281547401246))
+    Diff3D.drag_pointer_up!(dc)
+    # Rotation keeps three.js's camera.quaternion (local) axes (:375-376).
+    Diff3D.drag_pointer_down!(dc, sb...; button=2)
+    Diff3D.drag_pointer_move!(dc, sb[1] + 30, sb[2] + 20)
+    @test _quat_close(Diff3D._object_quaternion(b),
+                      (0.033262089911823785, 0.0367385638189161, -0.007657722062575999,
+                       0.9987418438195296))
+    Diff3D.drag_pointer_up!(dc)
+    Diff3D.drag_pointer_down!(dc, sb...; pointer_type=:touch)
+    Diff3D.drag_pointer_move!(dc, sb[1] - 50, sb[2] - 30; pointer_type=:touch)
+    @test _vec_close(b.position, (-1.8436813280024824, 0.22043671942332155, 0.3570151894318254))
+    Diff3D.drag_pointer_up!(dc)
+end
