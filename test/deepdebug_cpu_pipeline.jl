@@ -694,3 +694,109 @@ end
         @test _bytes_per_object(_shadow_frame!, build, _pipeline_camera(z=4.0)) <= 8
     end
 end
+
+# A user-defined node without a `layers` field.
+mutable struct _PlainUserNode <: AbstractObject3D
+    position::Vec3{Float64}
+    rotation::Euler{Float64}
+    scale::Vec3{Float64}
+    parent::Union{Nothing,AbstractObject3D}
+    children::Vector{AbstractObject3D}
+    visible::Bool
+end
+_PlainUserNode() = _PlainUserNode(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing,
+                                  AbstractObject3D[], true)
+Diff3D.get_position(node::_PlainUserNode) = node.position
+Diff3D.get_rotation(node::_PlainUserNode) = node.rotation
+Diff3D.get_scale(node::_PlainUserNode) = node.scale
+Diff3D.get_children(node::_PlainUserNode) = node.children
+Diff3D.get_parent(node::_PlainUserNode) = node.parent
+Diff3D.is_visible(node::_PlainUserNode) = node.visible
+Diff3D.set_parent!(node::_PlainUserNode, parent) = (node.parent = parent)
+
+function _every_node_type()
+    geometry = BoxGeometry()
+    line_geometry = BufferGeometry(Float64[0, 0, 0, 1, 0, 0], Float64[], Float64[],
+                                   Int[], 2, 0)
+    bone = Bone()
+    skeleton = Skeleton([bone])
+    skin = fill((1, 1, 1, 1), geometry.n_vertices)
+    weights = fill((1.0, 0.0, 0.0, 0.0), geometry.n_vertices)
+    return AbstractObject3D[
+        Object3D(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing, AbstractObject3D[],
+                 true, "object", 1),
+        Scene(), Group(), Mesh(geometry, MeshBasicMaterial()),
+        LineObject(line_geometry, LineBasicMaterial()),
+        PointsObject(line_geometry, PointsMaterial()),
+        InstancedMesh(geometry, MeshBasicMaterial(), 2),
+        LineSegments(line_geometry, LineBasicMaterial()),
+        LineLoop(line_geometry, LineBasicMaterial()),
+        Sprite(SpriteMaterial()), LOD(), bone,
+        SkinnedMesh(geometry, MeshBasicMaterial(), skeleton, skin, weights),
+    ]
+end
+
+@testset "built-in nodes store their layer mask (layer lookups)" begin
+    # three.js Object3D owns `this.layers = new Layers()` (Object3D.js
+    # constructor); Diff3D's built-in nodes keep the mask in a `layers` field,
+    # so per-object lookups never take the global store's lock.
+    for node in _every_node_type()
+        @test hasfield(typeof(node), :layers)
+        layers = object_layers(node)
+        @test layers === getfield(node, :layers)
+        @test layers.mask == UInt32(1)
+        layers_set!(layers, 3)
+        @test object_layers(node).mask == UInt32(1) << 3
+        @test !haskey(Diff3D._OBJECT_LAYER_STORE, node)
+        # three.js copy() copies layers.mask into the copy's own Layers.
+        copied = clone(node; recursive=false)
+        @test object_layers(copied) !== layers
+        @test object_layers(copied).mask == layers.mask
+        layers_enable!(object_layers(copied), 5)
+        @test layers.mask == UInt32(1) << 3
+        target = clone(node; recursive=false)
+        target_layers = object_layers(target)
+        layers_set!(layers, 7)
+        copy!(target, node; recursive=false)
+        @test object_layers(target) === target_layers
+        @test target_layers.mask == UInt32(1) << 7
+    end
+    # Each node gets its own default mask, including the old positional layouts.
+    first_group = Group()
+    second_group = Group()
+    @test object_layers(first_group) !== object_layers(second_group)
+    old_mesh = Mesh(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing, AbstractObject3D[],
+                    true, "old", 1, BoxGeometry(), MeshBasicMaterial(), nothing, false,
+                    false, Float64[], String[])
+    @test object_layers(old_mesh).mask == UInt32(1)
+
+    # Types without the field keep the persistent store.
+    user = _PlainUserNode()
+    @test !hasfield(typeof(user), :layers)
+    layers_set!(object_layers(user), 2)
+    @test object_layers(user).mask == UInt32(1) << 2
+    @test haskey(Diff3D._OBJECT_LAYER_STORE, user)
+    camera_layers = object_layers(PerspectiveCamera())
+    @test camera_layers.mask == UInt32(1)
+
+    # Rendering and raycasting test the stored masks.
+    scene = Scene()
+    near_mesh = Mesh(PlaneGeometry(width=4.0, height=4.0), MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0)))
+    near_mesh.position = Vec3(0.0, 0.0, 1.0)
+    layers_set!(object_layers(near_mesh), 1)
+    far_mesh = Mesh(PlaneGeometry(width=4.0, height=4.0), MeshBasicMaterial(color=Color3(0.0, 0.0, 1.0)))
+    add!(scene, near_mesh)
+    add!(scene, far_mesh)
+    camera = _pipeline_camera(z=4.0)
+    target = RenderTarget(8, 8)
+    render!(target, scene, camera)
+    @test target.color[4, 4, :] == [0.0, 0.0, 1.0]
+    layers_enable!(object_layers(camera), 1)
+    render!(target, scene, camera; cache=RenderCache())
+    @test target.color[4, 4, :] == [1.0, 0.0, 0.0]
+    ray = Raycaster(Vec3(0.0, 0.0, 4.0), Vec3(0.0, 0.0, -1.0))
+    hits = raycast(ray, scene)
+    @test !isempty(hits) && all(hit.object === far_mesh for hit in hits)
+    layers_enable!(ray.layers, 1)
+    @test first(raycast(ray, scene)).object === near_mesh
+end

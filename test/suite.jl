@@ -14401,6 +14401,7 @@ end
             @test !isempty(raycast(rcL, box))                # object channel 2 is now pickable
 
             empty!(Diff3D._OBJECT_LAYER_STORE)
+            layers_set!(obj_layers, 0)                       # built-in nodes keep their mask in a field
             default_scene = Scene()
             default_box = Mesh(BoxGeometry(width=1.0,height=1.0,depth=1.0), MeshBasicMaterial())
             default_box.position = Vec3(3.0,0.0,0.0)
@@ -14409,7 +14410,8 @@ end
             @test !isempty(raycast(rayx(), default_scene))
             @test length(Diff3D._OBJECT_LAYER_STORE) == 0
             default_layers = object_layers(default_box)
-            @test length(Diff3D._OBJECT_LAYER_STORE) == 1
+            @test length(Diff3D._OBJECT_LAYER_STORE) == 0    # stored on the mesh, not in the store
+            @test default_layers === default_box.layers
             layers_set!(default_layers, 2)
             rc_default_layer0 = rayx()
             layers_set!(rc_default_layer0.layers, 0)

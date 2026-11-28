@@ -5,6 +5,14 @@
 
 abstract type AbstractObject3D end
 
+# ========================== Layers ==========================
+# three.js channel bitmask. Default: channel 0 enabled (mask = 1).
+
+mutable struct Layers
+    mask::UInt32
+end
+Layers() = Layers(UInt32(1))
+
 mutable struct Object3D <: AbstractObject3D
     position::Vec3{Float64}
     rotation::Euler{Float64}
@@ -15,10 +23,13 @@ mutable struct Object3D <: AbstractObject3D
     name::String
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Object3D(args::Vararg{Any,8}) = Object3D(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Object3D(args::Vararg{Any,8}) = Object3D(args..., 0.0, Layers())
+Object3D(args::Vararg{Any,9}) = Object3D(args..., Layers())
 
 # Global ID counter
 const _OBJECT_ID_COUNTER = Threads.Atomic{Int}(0)
@@ -271,10 +282,13 @@ mutable struct Scene <: AbstractObject3D
     background::Color3{Float64}
     fog::Union{Nothing, AbstractFog}
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Scene(args::Vararg{Any,10}) = Scene(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Scene(args::Vararg{Any,10}) = Scene(args..., 0.0, Layers())
+Scene(args::Vararg{Any,11}) = Scene(args..., Layers())
 
 function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene")
     fog === nothing || fog isa AbstractFog ||
@@ -305,10 +319,13 @@ mutable struct Group <: AbstractObject3D
     name::String
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Group(args::Vararg{Any,8}) = Group(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Group(args::Vararg{Any,8}) = Group(args..., 0.0, Layers())
+Group(args::Vararg{Any,9}) = Group(args..., Layers())
 
 function Group(; name="Group")
     Group(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
@@ -343,10 +360,13 @@ mutable struct Mesh <: AbstractObject3D
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
     _render_group_order::Union{Nothing, Float64}  # group order of a render proxy's source
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Mesh(args::Vararg{Any,15}) = Mesh(args..., 0.0, nothing)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Mesh(args::Vararg{Any,15}) = Mesh(args..., 0.0, nothing, Layers())
+Mesh(args::Vararg{Any,17}) = Mesh(args..., Layers())
 
 function Mesh(geometry, material; name="Mesh", flat_shading=nothing,
               cast_shadow::Bool=false, receive_shadow::Bool=false,
@@ -394,12 +414,14 @@ mutable struct LineObject <: AbstractObject3D
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layouts before `render_order` and `cast_shadow` were added (three.js
-# defaults 0 and false).
-LineObject(args::Vararg{Any,12}) = LineObject(args..., 0.0, false)
-LineObject(args::Vararg{Any,13}) = LineObject(args..., false)
+# Field layouts before `render_order`, `cast_shadow` and `layers` were added
+# (three.js defaults 0, false and channel 0 only).
+LineObject(args::Vararg{Any,12}) = LineObject(args..., 0.0, false, Layers())
+LineObject(args::Vararg{Any,13}) = LineObject(args..., false, Layers())
+LineObject(args::Vararg{Any,14}) = LineObject(args..., Layers())
 
 function LineObject(geometry, material; name="Line",
                     morph_target_influences=Float64[], morph_target_names=String[],
@@ -446,12 +468,14 @@ mutable struct PointsObject <: AbstractObject3D
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layouts before `render_order` and `cast_shadow` were added (three.js
-# defaults 0 and false).
-PointsObject(args::Vararg{Any,12}) = PointsObject(args..., 0.0, false)
-PointsObject(args::Vararg{Any,13}) = PointsObject(args..., false)
+# Field layouts before `render_order`, `cast_shadow` and `layers` were added
+# (three.js defaults 0, false and channel 0 only).
+PointsObject(args::Vararg{Any,12}) = PointsObject(args..., 0.0, false, Layers())
+PointsObject(args::Vararg{Any,13}) = PointsObject(args..., false, Layers())
+PointsObject(args::Vararg{Any,14}) = PointsObject(args..., Layers())
 
 function PointsObject(geometry, material; name="Points",
                       morph_target_influences=Float64[], morph_target_names=String[],
