@@ -205,6 +205,25 @@ end
 
 # ========================== Camera controls ==========================
 
+"""
+    AbstractControls
+
+Supertype of the camera controls (three.js `Controls`, src/extras/Controls.js):
+`OrbitControls` (and `MapControls`), `TrackballControls`, `FlyControls`,
+`FirstPersonControls`, `PointerLockControls`, `DragControls`,
+`TransformControls` and `ArcballControls`. Each has the `Controls`
+properties `camera` (three.js `object`) and `enabled` (while `false` the
+input functions and updates leave the camera alone; every constructor takes
+an `enabled` keyword) and carries the [`EventDispatcher`](@ref) state that
+[`add_event_listener!`](@ref) and the other event functions use. three.js
+`Controls.connect`, `disconnect` and `dispose` attach and detach DOM
+listeners; Diff3D controls receive their input through function calls, so
+there is nothing to connect.
+"""
+abstract type AbstractControls end
+
+_event_dispatcher(controls::AbstractControls) = controls.events
+
 @noinline function _throw_control_finite(label::String)
     throw(ArgumentError("$label must be finite"))
 end
@@ -253,7 +272,7 @@ const _CONTROL_IDENTITY_VIEW = _ControlView(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 
 _orbit_camera_kind(::PerspectiveCamera) = :PerspectiveCamera
 _orbit_camera_kind(::OrthographicCamera) = :OrthographicCamera
 
-mutable struct OrbitControls
+mutable struct OrbitControls <: AbstractControls
     camera::_OrbitCamera
     target::Vec3{Float64}
     enabled::Bool
@@ -345,7 +364,6 @@ mutable struct OrbitControls
             EventDispatcher())
 end
 
-_event_dispatcher(controls::OrbitControls) = controls.events
 
 const _ORBIT_DEFAULT_KEYS = (left="ArrowLeft", up="ArrowUp", right="ArrowRight",
                              bottom="ArrowDown")
@@ -1724,7 +1742,7 @@ function orbit_key_up!(oc::OrbitControls, code::AbstractString)
 end
 
 # TrackballControls: free rotation about the target via screen-space deltas.
-mutable struct TrackballControls
+mutable struct TrackballControls <: AbstractControls
     camera::_OrbitCamera
     target::Vec3{Float64}
     enabled::Bool
@@ -1790,7 +1808,6 @@ mutable struct TrackballControls
         new(args..., args[1].position, args[1].up, Float64(args[1].zoom), EventDispatcher())
 end
 
-_event_dispatcher(controls::TrackballControls) = controls.events
 
 const _TRACKBALL_DEFAULT_KEYS = ("KeyA", "KeyS", "KeyD")
 const _TRACKBALL_DEFAULT_MOUSE_BUTTONS = (left=:rotate, middle=:dolly, right=:pan)
@@ -2588,7 +2605,7 @@ derived, and each update translates the camera along its own axes by
 three.js, `move_vector` and `rotation_vector` are recomputed only by input
 events, so `auto_forward` takes effect at the next key or pointer event.
 """
-mutable struct FlyControls
+mutable struct FlyControls <: AbstractControls
     camera::PerspectiveCamera
     enabled::Bool
     movement_speed::Float64
@@ -2612,7 +2629,6 @@ mutable struct FlyControls
         new(args..., _CONTROL_IDENTITY_VIEW, _CONTROL_IDENTITY_VIEW, EventDispatcher())
 end
 
-_event_dispatcher(controls::FlyControls) = controls.events
 
 function FlyControls(camera::PerspectiveCamera; enabled::Bool=true,
                      movement_speed::Real=1.0, roll_speed::Real=0.005,
@@ -2885,7 +2901,7 @@ function fly_rotate!(fc::FlyControls, yaw, pitch)
 end
 
 # PointerLockControls: first-person look driven by pointer movement deltas.
-mutable struct PointerLockControls
+mutable struct PointerLockControls <: AbstractControls
     camera::PerspectiveCamera
     is_locked::Bool
     pointer_speed::Float64
@@ -2900,14 +2916,26 @@ mutable struct PointerLockControls
         new(args..., true, EventDispatcher())
 end
 
-_event_dispatcher(controls::PointerLockControls) = controls.events
-function PointerLockControls(cam::PerspectiveCamera; pointer_speed::Real=1.0,
+"""
+    PointerLockControls(camera::PerspectiveCamera; enabled=true, pointer_speed=1.0,
+                        min_polar_angle=0.0, max_polar_angle=π)
+
+three.js `PointerLockControls`: [`pointerlock_lock!`](@ref) and
+[`pointerlock_unlock!`](@ref) stand in for the pointer-lock changes and
+[`pointerlock_move!`](@ref) for the mouse moves, which turn the camera by
+`pointer_speed` while it is locked and `enabled`, keeping its polar angle in
+`[min_polar_angle, max_polar_angle]`.
+"""
+function PointerLockControls(cam::PerspectiveCamera; enabled::Bool=true,
+                             pointer_speed::Real=1.0,
                              min_polar_angle::Real=0.0, max_polar_angle::Real=π)
     _validated_camera_view_vectors(cam, :PerspectiveCamera)
     minimum_polar, maximum_polar = _checked_polar_limits(
         min_polar_angle, max_polar_angle, "PointerLockControls")
     speed = _checked_pointer_speed(pointer_speed, "pointer_speed")
-    PointerLockControls(cam, false, speed, minimum_polar, maximum_polar)
+    controls = PointerLockControls(cam, false, speed, minimum_polar, maximum_polar)
+    controls.enabled = enabled
+    return controls
 end
 
 """
@@ -3105,7 +3133,7 @@ The heading and pitch are read from the camera at construction and by
 [`first_person_look_at!`](@ref). Fields carry the three.js property names in
 snake case and may be changed between updates.
 """
-mutable struct FirstPersonControls
+mutable struct FirstPersonControls <: AbstractControls
     camera::_OrbitCamera
     enabled::Bool
     movement_speed::Float64
@@ -3147,7 +3175,6 @@ mutable struct FirstPersonControls
         new(args..., EventDispatcher())
 end
 
-_event_dispatcher(controls::FirstPersonControls) = controls.events
 
 function FirstPersonControls(camera::_OrbitCamera; enabled::Bool=true,
                              movement_speed::Real=1.0, look_speed::Real=0.005,
@@ -3420,7 +3447,7 @@ end
 
 # DragControls: programmatic object selection and world-space drag movement,
 # with a perspective or orthographic camera like three.js.
-mutable struct DragControls
+mutable struct DragControls <: AbstractControls
     objects::Vector{AbstractObject3D}
     camera::_OrbitCamera
     selected::Union{Nothing, AbstractObject3D}
@@ -3452,7 +3479,6 @@ mutable struct DragControls
         new(args..., EventDispatcher())
 end
 
-_event_dispatcher(controls::DragControls) = controls.events
 
 const _DRAG_DEFAULT_MOUSE_BUTTONS = (left=:pan, middle=:pan, right=:rotate)
 const _DRAG_DEFAULT_TOUCHES = (one=:pan,)
@@ -3809,7 +3835,7 @@ end
 
 # TransformControls: attach one object and apply translate/rotate/scale deltas;
 # like three.js it accepts a perspective or orthographic camera.
-mutable struct TransformControls
+mutable struct TransformControls <: AbstractControls
     camera::_OrbitCamera
     object::Union{Nothing, AbstractObject3D}
     mode::Symbol
@@ -3832,7 +3858,6 @@ mutable struct TransformControls
         new(args..., false, Vec3(0.0, 0.0, 0.0), Euler(), Vec3(1.0, 1.0, 1.0), EventDispatcher())
 end
 
-_event_dispatcher(controls::TransformControls) = controls.events
 
 function _transform_validate_mode(mode::Symbol)
     mode in (:translate, :rotate, :scale) ||
@@ -4433,7 +4458,7 @@ would show the grid (`grid_active`) are kept as state. `enable_gizmos` is
 stored like three.js, which never reads it. `scene` (any object tree) is only
 ray-cast for the double-tap focus, which needs it.
 """
-mutable struct ArcballControls
+mutable struct ArcballControls <: AbstractControls
     camera::_OrbitCamera
     scene::Union{Nothing, AbstractObject3D}
     target::Vec3{Float64}
@@ -4546,7 +4571,6 @@ mutable struct ArcballControls
         new(args..., EventDispatcher())
 end
 
-_event_dispatcher(controls::ArcballControls) = controls.events
 
 """
     ArcballState

@@ -514,3 +514,31 @@ end
     end
     @test all(c -> !Diff3D.has_event_listener(c, :change, identity), (oc, tb, pl, ac))
 end
+
+@testset "Camera controls share the AbstractControls supertype" begin
+    # three.js Controls (src/extras/Controls.js:9 `class Controls extends
+    # EventDispatcher`, :26 `object`, :42 `enabled = true`).
+    cam = _he_camera(:persp)
+    controls = (OrbitControls(cam), MapControls(cam), TrackballControls(cam),
+                FlyControls(cam), FirstPersonControls(cam), PointerLockControls(cam),
+                DragControls(AbstractObject3D[], cam), TransformControls(cam),
+                Diff3D.ArcballControls(cam))
+    for c in controls
+        @test c isa Diff3D.AbstractControls
+        @test c.camera === cam && c.enabled
+        f = e -> nothing
+        Diff3D.add_event_listener!(c, :change, f)
+        @test Diff3D.has_event_listener(c, :change, f)
+    end
+    # PointerLockControls takes `enabled` like the other constructors;
+    # disabled, mouse moves do not turn the camera (PointerLockControls.js:224).
+    pc = PointerLockControls(_he_camera(:persp); enabled=false)
+    @test !pc.enabled
+    pointerlock_lock!(pc)
+    before = pc.camera.target
+    pointerlock_move!(pc, 25.0, 10.0)
+    @test pc.camera.target == before
+    pc.enabled = true
+    pointerlock_move!(pc, 25.0, 10.0)
+    @test pc.camera.target != before
+end
