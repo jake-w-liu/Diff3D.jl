@@ -93,13 +93,13 @@ include("jpeg.jl")
 include("zstd.jl")
 include("loaders_extra.jl")
 include("loaders_formats.jl")
+include("loaders_mesh_formats.jl")
 
 # ========================== Utilities and modifiers ==========================
 include("utils_extra.jl")
 include("modifiers.jl")
 
 # ========================== API documentation ==========================
-include("loaders_mesh_formats.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
@@ -389,7 +389,11 @@ export
     # Loaders and exporters
     save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
     load_vtk, VTKLoader, parse_3mf, load_3mf, ThreeMFLoader, parse_collada,
-    load_collada, ColladaAsset, ColladaLoader,
+    load_collada, ColladaAsset, ColladaLoader, parse_bvh, load_bvh, BVHLoader,
+    parse_3ds, load_3ds, TDSLoader, parse_md2, load_md2, MD2Loader, parse_mdd,
+    load_mdd, MDDLoader, parse_pdb, load_pdb, PDBLoader, parse_vox, load_vox,
+    VOXLoader, VOXMesh, vox_volume, parse_amf, load_amf, AMFLoader, parse_gcode,
+    load_gcode, GCodeLoader,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,

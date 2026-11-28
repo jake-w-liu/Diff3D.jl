@@ -1,6 +1,7 @@
 # Public names frozen for the 1.0 compatibility contract.
 # Intentional additions require an explicit contract review and docs.
 ADVar
+AMFLoader
 AbstractCamera
 AbstractFog
 AbstractKeyframeTrack
@@ -20,6 +21,7 @@ ArrowHelper
 AudioBufferData
 AudioLoader
 AxesHelper
+BVHLoader
 BenchResult
 Bone
 BoundingSphere
@@ -92,6 +94,7 @@ FontLoader
 FrameTimer
 Frustum
 FrustumArray
+GCodeLoader
 GLTFAsset
 GrannyKnot
 GridHelper
@@ -121,6 +124,8 @@ LineObject
 LineSegments
 LoftGeometry
 Lut
+MD2Loader
+MDDLoader
 MapControls
 MarchingCubes
 Mat2
@@ -152,6 +157,7 @@ Octree
 OctreeHelper
 OrbitControls
 OrthographicCamera
+PDBLoader
 PMREM
 PackedNormals
 PackedPositions
@@ -212,6 +218,7 @@ SpotLightHelper
 Sprite
 SpriteMaterial
 StereoCamera
+TDSLoader
 TGALoader
 TTFLoader
 TeapotGeometry
@@ -229,6 +236,8 @@ TrefoilKnot
 TrefoilPolynomialKnot
 Triangle
 TubeGeometry
+VOXLoader
+VOXMesh
 VTKLoader
 Vec2
 Vec3
@@ -596,12 +605,16 @@ line3_length
 line3_length_squared
 line_to!
 linear_to_srgb
+load_3ds
 load_3mf
+load_amf
 load_audio
+load_bvh
 load_collada
 load_dds
 load_exr
 load_font
+load_gcode
 load_glb
 load_glb_asset
 load_gltf
@@ -610,11 +623,14 @@ load_hdr
 load_image
 load_jpeg
 load_ktx2
+load_md2
+load_mdd
 load_mtl
 load_obj
 load_obj_groups
 load_obj_scene
 load_pcd
+load_pdb
 load_ply
 load_png
 load_rgbe
@@ -622,6 +638,7 @@ load_stl
 load_svg
 load_tga
 load_ttf
+load_vox
 load_vtk
 load_wav
 load_xyz
@@ -802,9 +819,17 @@ orbit_wheel!
 orbit_zoom!
 outline_pass
 output_pass
+parse_3ds
 parse_3mf
+parse_amf
+parse_bvh
 parse_collada
+parse_gcode
 parse_ies
+parse_md2
+parse_mdd
+parse_pdb
+parse_vox
 parse_vtk
 parse_xyz
 pingpong
@@ -1170,6 +1195,7 @@ vec4_to_array!
 vertex_render_fn
 view_matrix
 view_matrix_from_params
+vox_volume
 wireframe_geometry
 world_to_local
 zlib_inflate
