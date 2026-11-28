@@ -95,6 +95,7 @@ include("loaders_extra.jl")
 include("loaders_formats.jl")
 
 # ========================== API documentation ==========================
+include("modifiers.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
