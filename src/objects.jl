@@ -1775,7 +1775,8 @@ end
 # the index and every attribute array, the groups and the draw range.
 _cloned_geometry_attributes(attributes::Dict{Symbol, BufferAttribute}) =
     Dict{Symbol, BufferAttribute}(name => BufferAttribute(copy(attribute.data),
-                                                          attribute.item_size)
+                                                          attribute.item_size,
+                                                          attribute.normalized)
                                   for (name, attribute) in attributes)
 
 """

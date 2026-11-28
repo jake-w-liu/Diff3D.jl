@@ -6,7 +6,21 @@
 struct BufferAttribute{T}
     data::Vector{T}
     item_size::Int  # components per vertex (3 for position, 2 for uv, etc.)
+    # three.js BufferAttribute.normalized: integer codes read back as floats
+    # through MathUtils.denormalize. Only the element types three.js
+    # normalizes are accepted (Float32 passes through; see _normalized_scale).
+    normalized::Bool
+
+    function BufferAttribute{T}(data, item_size, normalized::Bool) where {T}
+        normalized && T !== Float32 && _normalized_scale(T)
+        return new{T}(data, item_size, normalized)
+    end
 end
+
+# Field layout before `normalized` was added (three.js default false).
+BufferAttribute{T}(data, item_size) where {T} = BufferAttribute{T}(data, item_size, false)
+BufferAttribute(data::Vector{T}, item_size, normalized::Bool=false) where {T} =
+    BufferAttribute{T}(data, item_size, normalized)
 
 # Generator keywords are user-controlled and several constructors multiply two
 # subdivision axes. Keep the existing one-million-subdivision policy, then cap

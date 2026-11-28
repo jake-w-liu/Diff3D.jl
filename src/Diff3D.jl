@@ -95,6 +95,7 @@ include("loaders_extra.jl")
 include("loaders_formats.jl")
 
 # ========================== Utilities and modifiers ==========================
+include("core_extra.jl")
 include("utils_extra.jl")
 include("modifiers.jl")
 

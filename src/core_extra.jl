@@ -1,0 +1,388 @@
+# --------------------------------------------------------------------------
+# three.js core data members: the BufferAttribute accessor API and typed
+# attribute constructors, BufferGeometry metadata, morph-target dictionaries,
+# skinning/skeleton/LOD members, curve JSON, texture metadata and animation
+# JSON. Struct fields live with their types; this file holds the functions.
+# --------------------------------------------------------------------------
+
+# ============================ BufferAttribute ============================
+
+# Storing a number into a JavaScript typed array converts it with the
+# ECMAScript ToInt8/ToUint8/.../ToUint32 rules (truncate toward zero, wrap
+# modulo 2^N, NaN and ±Infinity give 0) or rounds it to Float32 / to three.js's
+# half float. Element types without a typed-array counterpart use Julia's
+# `convert`, which raises for a value the type cannot hold.
+@inline function _js_wrap_integer(::Type{T}, value) where {T<:Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}}
+    x = Float64(value)
+    isfinite(x) || return zero(T)
+    bits = 8 * sizeof(T)
+    modulus = 2.0^bits
+    m = mod(trunc(x), modulus)  # exact: both operands are integers below 2^53
+    T <: Signed && m >= modulus / 2 && (m -= modulus)
+    return T(m)
+end
+
+@inline _attribute_store(::Type{T}, value) where {T<:Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}} =
+    _js_wrap_integer(T, value)
+@inline _attribute_store(::Type{Float32}, value) = Float32(value)
+@inline _attribute_store(::Type{Float16}, value) = reinterpret(Float16, to_half_float(value))
+@inline _attribute_store(::Type{T}, value) where {T} = convert(T, value)
+
+# ECMAScript ToUint8Clamp (Uint8ClampedArray stores): NaN gives 0, values are
+# clamped to [0, 255] and rounded half to even.
+@inline function _js_uint8_clamp(value)
+    x = Float64(value)
+    isnan(x) && return 0x00
+    return UInt8(round(clamp(x, 0.0, 255.0), RoundNearest))
+end
+
+@inline _attribute_decode(a::BufferAttribute{T}, raw) where {T} =
+    a.normalized ? denormalize_component(raw, T) : raw
+@inline _attribute_encode(a::BufferAttribute{T}, value) where {T} =
+    _attribute_store(T, a.normalized ? normalize_component(value, T) : value)
+
+@noinline _throw_attribute_index(index, count) =
+    throw(ArgumentError("attribute item index $index is outside 1:$count"))
+@noinline _throw_attribute_component(component, item_size) =
+    throw(ArgumentError("attribute component $component is outside 1:$item_size"))
+
+function _attribute_offset(a::BufferAttribute, index::Integer, component::Integer)
+    a.item_size >= 1 || throw(ArgumentError("attribute item_size must be positive"))
+    count = attribute_count(a)
+    1 <= index <= count || _throw_attribute_index(index, count)
+    1 <= component <= a.item_size || _throw_attribute_component(component, a.item_size)
+    return (Int(index) - 1) * a.item_size + Int(component)
+end
+
+"""
+    attribute_count(attribute::BufferAttribute) -> Int
+
+Number of items in `attribute` (three.js `BufferAttribute.count`,
+`array.length / itemSize`). The data length must be a multiple of `item_size`
+and `item_size` must be positive; otherwise `ArgumentError`.
+"""
+function attribute_count(a::BufferAttribute)
+    a.item_size >= 1 || throw(ArgumentError("attribute item_size must be positive"))
+    rem(length(a.data), a.item_size) == 0 ||
+        throw(ArgumentError("attribute data length is not a multiple of its item_size"))
+    return length(a.data) ÷ a.item_size
+end
+
+"""
+    attribute_get_component(attribute, index, component)
+    attribute_get_x(attribute, index), attribute_get_y(…), attribute_get_z(…), attribute_get_w(…)
+
+Component `component` (1-based; x, y, z, w are 1-4) of item `index`
+(1-based) of `attribute` (three.js `getComponent(index - 1, component - 1)`
+and `getX`..`getW`). A `normalized` attribute decodes its integer code with
+three.js `MathUtils.denormalize` (see [`denormalize_component`](@ref)) and
+returns a `Float64`; otherwise the stored element is returned unchanged. An
+index or component outside the attribute raises `ArgumentError` (three.js
+reads past the item or returns `undefined` there).
+"""
+attribute_get_component(a::BufferAttribute, index::Integer, component::Integer) =
+    _attribute_decode(a, a.data[_attribute_offset(a, index, component)])
+
+"""
+    attribute_set_component!(attribute, index, component, value) -> attribute
+    attribute_set_x!(attribute, index, x), attribute_set_y!(…), attribute_set_z!(…), attribute_set_w!(…)
+    attribute_set_xy!(attribute, index, x, y), attribute_set_xyz!(…), attribute_set_xyzw!(…)
+
+Store components of item `index` (1-based) of `attribute` (three.js
+`setComponent`, `setX`..`setW`, `setXY`, `setXYZ`, `setXYZW`). A `normalized`
+attribute first encodes each value with three.js `MathUtils.normalize` (see
+[`normalize_component`](@ref)). The value is then stored the way the matching
+JavaScript typed array stores a number: integer element types truncate toward
+zero and wrap modulo 2^N (NaN and ±Inf store 0), `Float32` rounds to the
+nearest `Float32`, and `Float16` uses three.js `DataUtils.toHalfFloat` (see
+[`to_half_float`](@ref)). Other element types use `convert`.
+"""
+function attribute_set_component!(a::BufferAttribute, index::Integer, component::Integer, value)
+    a.data[_attribute_offset(a, index, component)] = _attribute_encode(a, value)
+    return a
+end
+
+for (k, getter, setter) in ((1, :attribute_get_x, :attribute_set_x!),
+                            (2, :attribute_get_y, :attribute_set_y!),
+                            (3, :attribute_get_z, :attribute_set_z!),
+                            (4, :attribute_get_w, :attribute_set_w!))
+    @eval $getter(a::BufferAttribute, index::Integer) = attribute_get_component(a, index, $k)
+    @eval $setter(a::BufferAttribute, index::Integer, value) =
+        attribute_set_component!(a, index, $k, value)
+    @eval @doc (@doc attribute_get_component) $getter
+    @eval @doc (@doc attribute_set_component!) $setter
+end
+
+function attribute_set_xy!(a::BufferAttribute, index::Integer, x, y)
+    o = _attribute_offset(a, index, 2) - 2
+    a.data[o + 1] = _attribute_encode(a, x)
+    a.data[o + 2] = _attribute_encode(a, y)
+    return a
+end
+
+function attribute_set_xyz!(a::BufferAttribute, index::Integer, x, y, z)
+    o = _attribute_offset(a, index, 3) - 3
+    a.data[o + 1] = _attribute_encode(a, x)
+    a.data[o + 2] = _attribute_encode(a, y)
+    a.data[o + 3] = _attribute_encode(a, z)
+    return a
+end
+
+function attribute_set_xyzw!(a::BufferAttribute, index::Integer, x, y, z, w)
+    o = _attribute_offset(a, index, 4) - 4
+    a.data[o + 1] = _attribute_encode(a, x)
+    a.data[o + 2] = _attribute_encode(a, y)
+    a.data[o + 3] = _attribute_encode(a, z)
+    a.data[o + 4] = _attribute_encode(a, w)
+    return a
+end
+@doc (@doc attribute_set_component!) attribute_set_xy!
+@doc (@doc attribute_set_component!) attribute_set_xyz!
+@doc (@doc attribute_set_component!) attribute_set_xyzw!
+
+"""
+    attribute_copy_at!(dest, index1, source, index2) -> dest
+
+Copy the stored elements of item `index2` of `source` into item `index1` of
+`dest` (both 1-based; three.js `copyAt(index1 - 1, source, index2 - 1)`).
+`dest.item_size` elements are copied raw, without normalizing or decoding,
+and converted as the destination typed array would convert them. The source
+item must hold at least `dest.item_size` elements; otherwise `ArgumentError`
+(three.js reads the following item, or `undefined`, there).
+"""
+function attribute_copy_at!(dest::BufferAttribute{T}, index1::Integer,
+                            source::BufferAttribute, index2::Integer) where {T}
+    o1 = _attribute_offset(dest, index1, 1) - 1
+    o2 = _attribute_offset(source, index2, 1) - 1
+    o2 + dest.item_size <= length(source.data) ||
+        throw(ArgumentError("attribute_copy_at!: the source item has fewer than $(dest.item_size) elements"))
+    @inbounds for i in 1:dest.item_size
+        dest.data[o1 + i] = _attribute_store(T, source.data[o2 + i])
+    end
+    return dest
+end
+
+"""
+    attribute_copy_array!(attribute, array) -> attribute
+
+Store the elements of `array` into the first `length(array)` elements of
+`attribute.data`, raw (three.js `copyArray`, `TypedArray.set`): no
+normalization, and the typed-array conversion described in
+[`attribute_set_component!`](@ref). An array longer than the attribute's data
+raises `ArgumentError` (a `RangeError` in JavaScript).
+"""
+function attribute_copy_array!(a::BufferAttribute{T}, array::AbstractVector) where {T}
+    length(array) <= length(a.data) ||
+        throw(ArgumentError("attribute_copy_array!: $(length(array)) elements do not fit an attribute of $(length(a.data))"))
+    for (i, value) in enumerate(array)
+        a.data[i] = _attribute_store(T, value)
+    end
+    return a
+end
+
+function _attribute_require_item_size(a::BufferAttribute, n::Int, name::String)
+    a.item_size >= n ||
+        throw(ArgumentError("$name needs an attribute with at least $n components, got $(a.item_size)"))
+    return attribute_count(a)
+end
+
+# Vector3.normalize divides by `length() || 1`.
+@inline function _attribute_normalize3(x, y, z)
+    len = sqrt(x * x + y * y + z * z)
+    len = iszero(len) ? one(len) : len
+    return x / len, y / len, z / len
+end
+
+"""
+    attribute_apply_matrix3!(attribute, m::Mat3) -> attribute
+
+Transform every item by `m` (three.js `applyMatrix3`): a 2-component item as
+the point `(x, y, 1)` (Vector2.applyMatrix3), a 3-component item as a vector
+(Vector3.applyMatrix3). Other item sizes are left unchanged, as in three.js.
+Values are read and stored through the normalized accessors.
+"""
+function attribute_apply_matrix3!(a::BufferAttribute, m::Mat3)
+    e = m.e
+    if a.item_size == 2
+        for i in 1:attribute_count(a)
+            x, y = attribute_get_x(a, i), attribute_get_y(a, i)
+            attribute_set_xy!(a, i, e[1] * x + e[4] * y + e[7], e[2] * x + e[5] * y + e[8])
+        end
+    elseif a.item_size == 3
+        for i in 1:attribute_count(a)
+            x, y, z = attribute_get_x(a, i), attribute_get_y(a, i), attribute_get_z(a, i)
+            attribute_set_xyz!(a, i, e[1] * x + e[4] * y + e[7] * z,
+                               e[2] * x + e[5] * y + e[8] * z,
+                               e[3] * x + e[6] * y + e[9] * z)
+        end
+    end
+    return a
+end
+
+"""
+    attribute_apply_matrix4!(attribute, m::Mat4) -> attribute
+
+Transform the first three components of every item as a point by `m`,
+including the perspective divide (three.js `applyMatrix4`, Vector3.applyMatrix4).
+A fourth component is left unchanged. The attribute needs at least three
+components per item; otherwise `ArgumentError` (three.js reads the next
+item's values for the missing ones).
+"""
+function attribute_apply_matrix4!(a::BufferAttribute, m::Mat4)
+    e = m.e
+    for i in 1:_attribute_require_item_size(a, 3, "attribute_apply_matrix4!")
+        x, y, z = attribute_get_x(a, i), attribute_get_y(a, i), attribute_get_z(a, i)
+        w = 1 / (e[4] * x + e[8] * y + e[12] * z + e[16])
+        attribute_set_xyz!(a, i, (e[1] * x + e[5] * y + e[9] * z + e[13]) * w,
+                           (e[2] * x + e[6] * y + e[10] * z + e[14]) * w,
+                           (e[3] * x + e[7] * y + e[11] * z + e[15]) * w)
+    end
+    return a
+end
+
+"""
+    attribute_apply_normal_matrix!(attribute, m::Mat3) -> attribute
+
+Transform the first three components of every item by the normal matrix `m`
+and normalize them (three.js `applyNormalMatrix`, Vector3.applyNormalMatrix;
+a zero vector stays zero). Needs at least three components per item.
+"""
+function attribute_apply_normal_matrix!(a::BufferAttribute, m::Mat3)
+    e = m.e
+    for i in 1:_attribute_require_item_size(a, 3, "attribute_apply_normal_matrix!")
+        x, y, z = attribute_get_x(a, i), attribute_get_y(a, i), attribute_get_z(a, i)
+        attribute_set_xyz!(a, i, _attribute_normalize3(e[1] * x + e[4] * y + e[7] * z,
+                                                       e[2] * x + e[5] * y + e[8] * z,
+                                                       e[3] * x + e[6] * y + e[9] * z)...)
+    end
+    return a
+end
+
+"""
+    attribute_transform_direction!(attribute, m::Mat4) -> attribute
+
+Transform the first three components of every item as a direction by the
+upper 3×3 block of `m` and normalize them (three.js `transformDirection`,
+Vector3.transformDirection). Needs at least three components per item.
+"""
+function attribute_transform_direction!(a::BufferAttribute, m::Mat4)
+    e = m.e
+    for i in 1:_attribute_require_item_size(a, 3, "attribute_transform_direction!")
+        x, y, z = attribute_get_x(a, i), attribute_get_y(a, i), attribute_get_z(a, i)
+        attribute_set_xyz!(a, i, _attribute_normalize3(e[1] * x + e[5] * y + e[9] * z,
+                                                       e[2] * x + e[6] * y + e[10] * z,
+                                                       e[3] * x + e[7] * y + e[11] * z)...)
+    end
+    return a
+end
+
+"""
+    clone(attribute::BufferAttribute) -> BufferAttribute
+
+A new attribute with a copy of the data array, the same element type,
+`item_size` and `normalized` flag (three.js `BufferAttribute.clone`).
+"""
+clone(a::BufferAttribute) = BufferAttribute(copy(a.data), a.item_size, a.normalized)
+
+"""
+    copy!(dest::BufferAttribute, source::BufferAttribute) -> dest
+
+Replace the data of `dest` with a copy of the data of `source` (three.js
+`BufferAttribute.copy`). `BufferAttribute` is immutable, so `dest` must
+already have the element type, `item_size` and `normalized` flag of
+`source`; otherwise `ArgumentError` (use [`clone`](@ref) for a new
+attribute).
+"""
+function Base.copy!(dest::BufferAttribute{T}, source::BufferAttribute{S}) where {T,S}
+    dest === source && return dest
+    T === S ||
+        throw(ArgumentError("copy!: attribute element types differ ($T and $S); use clone"))
+    dest.item_size == source.item_size ||
+        throw(ArgumentError("copy!: attribute item sizes differ ($(dest.item_size) and $(source.item_size)); use clone"))
+    dest.normalized == source.normalized ||
+        throw(ArgumentError("copy!: attribute normalized flags differ; use clone"))
+    resize!(dest.data, length(source.data))
+    copyto!(dest.data, source.data)
+    return dest
+end
+
+"""
+    set_attribute!(geometry, name::Symbol, attribute::BufferAttribute) -> geometry
+
+Attach `attribute` to `geometry` under `name` (three.js `setAttribute`); the
+geometry shares its data. A `normalized` attribute is decoded first: the
+geometry stores a new `Float64` attribute holding the values three.js `getX`
+returns (`normalized = false`), because the renderers, exporters and geometry
+operations read attribute values directly. The item size must be positive and
+divide the data length; otherwise `ArgumentError`.
+"""
+function set_attribute!(g::BufferGeometry, name::Symbol, a::BufferAttribute{T}) where {T}
+    attribute_count(a)  # validates item_size and the data length
+    if a.normalized
+        data = Vector{Float64}(undef, length(a.data))
+        @inbounds for i in eachindex(data)
+            data[i] = denormalize_component(a.data[i], T)
+        end
+        g.attributes[name] = BufferAttribute(data, a.item_size)
+    else
+        g.attributes[name] = a
+    end
+    return g
+end
+
+_typed_attribute_values(::Type{T}, count::Integer) where {T} = zeros(T, count)
+function _typed_attribute_values(::Type{T}, array::AbstractVector) where {T}
+    out = Vector{T}(undef, length(array))
+    for (i, value) in enumerate(array)
+        out[i] = _attribute_store(T, value)
+    end
+    return out
+end
+
+function _typed_attribute_values(::Type{UInt8}, array::AbstractVector, ::Val{:clamped})
+    out = Vector{UInt8}(undef, length(array))
+    for (i, value) in enumerate(array)
+        out[i] = _js_uint8_clamp(value)
+    end
+    return out
+end
+_typed_attribute_values(::Type{UInt8}, count::Integer, ::Val{:clamped}) = zeros(UInt8, count)
+
+for (name, T, js) in ((:Float32BufferAttribute, Float32, "Float32Array"),
+                      (:Float16BufferAttribute, Float16, "Uint16Array of half floats"),
+                      (:Uint32BufferAttribute, UInt32, "Uint32Array"),
+                      (:Int32BufferAttribute, Int32, "Int32Array"),
+                      (:Uint16BufferAttribute, UInt16, "Uint16Array"),
+                      (:Int16BufferAttribute, Int16, "Int16Array"),
+                      (:Uint8BufferAttribute, UInt8, "Uint8Array"),
+                      (:Int8BufferAttribute, Int8, "Int8Array"))
+    doc = """
+        $name(array, item_size, normalized=false) -> BufferAttribute{$T}
+        $name(count::Integer, item_size, normalized=false) -> BufferAttribute{$T}
+
+    Attribute with `$T` elements (three.js `$name`, which stores a
+    `$js`). Each value of `array` is converted as that typed array converts
+    a number (see [`attribute_set_component!`](@ref)); an integer `count`
+    gives `count` zeros.$(T === Float16 ? " `array` holds the numeric values, not half-float bit patterns as in three.js; a normalized `Float16` attribute raises `ArgumentError` (three.js decodes it with the `Uint16Array` scale)." : "")
+    """
+    @eval begin
+        @doc $doc function $name(array::Union{Integer,AbstractVector}, item_size::Integer,
+                                 normalized::Bool=false)
+            return BufferAttribute(_typed_attribute_values($T, array), item_size, normalized)
+        end
+    end
+end
+
+"""
+    Uint8ClampedBufferAttribute(array, item_size, normalized=false) -> BufferAttribute{UInt8}
+
+Attribute with `UInt8` elements built as three.js `Uint8ClampedBufferAttribute`
+builds its `Uint8ClampedArray`: each value is clamped to `[0, 255]` and
+rounded half to even (NaN gives 0). Julia has no clamped element type, so
+later setters store into the `UInt8` data with `Uint8Array` wrapping.
+"""
+function Uint8ClampedBufferAttribute(array::Union{Integer,AbstractVector}, item_size::Integer,
+                                     normalized::Bool=false)
+    return BufferAttribute(_typed_attribute_values(UInt8, array, Val(:clamped)), item_size, normalized)
+end
+
