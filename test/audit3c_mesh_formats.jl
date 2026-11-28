@@ -205,7 +205,6 @@ _bvh_file(body, motion) = "HIERARCHY\nROOT r\n{\nOFFSET 0 0 0\nCHANNELS 1 Xrotat
         replace(_BVH_T1, "-2.25" => "-2.25 7"),                   # four OFFSET values
         replace(_BVH_T1, "-2.25" => "nan"),
         replace(_BVH_T1, "-2.25" => "Infinity"),
-        replace(_BVH_T1, "-2.25" => "1.0x"),                      # parseFloat would read 1.0
         replace(_BVH_T1, "CHANNELS 6" => "CHANNELS 5"),           # count disagrees
         replace(_BVH_T1, "CHANNELS 6" => "CHANNELS -6"),
         replace(_BVH_T1, "CHANNELS 6" => "CHANNELS 99999999999999999999999"),
@@ -217,7 +216,6 @@ _bvh_file(body, motion) = "HIERARCHY\nROOT r\n{\nOFFSET 0 0 0\nCHANNELS 1 Xrotat
         replace(_BVH_T1, "MOTION" => "ROOT b\n{\nOFFSET 0 0 0\nCHANNELS 0\n}\nMOTION"),
         replace(_BVH_T1, "Frames: 3" => "Frames: 4"),             # a frame line missing
         replace(_BVH_T1, "Frames: 3" => "Frames: -3"),
-        replace(_BVH_T1, "Frames: 3" => "Frames: 3.5"),
         replace(_BVH_T1, "Frames: 3" => "Frames: 999999999999999999"),
         replace(_BVH_T1, "Frames: 3" => "Frames: 99999999999999999999999999"),
         replace(_BVH_T1, "Frames: 3" => "Frames:3"),
@@ -234,6 +232,15 @@ _bvh_file(body, motion) = "HIERARCHY\nROOT r\n{\nOFFSET 0 0 0\nCHANNELS 1 Xrotat
     ]
     for (i, text) in enumerate(bad)
         @test_throws ArgumentError parse(text)
+    end
+    # JavaScript parseFloat and parseInt read the longest numeric prefix:
+    # three.js gives the root offset (0, 1.5, 1) for "1.0x" and 3 frames for
+    # "Frames: 3.5" or "Frames: 0x3" (BVHLoader.js:145, :306).
+    prefix = parse(replace(_BVH_T1, "-2.25" => "1.0x"))
+    @test prefix.skeleton.bones[1].position == Vec3(0.0, 1.5, 1.0)
+    for frames in ("3.5", "0x3")
+        @test Float32.(parse(replace(_BVH_T1, "Frames: 3" => "Frames: $frames")).clip.tracks[1].times) ==
+              _BVH_T1_TIMES
     end
     # three.js KeyframeTrack.js throws on a track without keys; with no tracks
     # a frameless file is a skeleton.
@@ -1232,10 +1239,9 @@ end
         _vox_check_geometry(mesh.geometry, oracle)
         @test mesh.material isa MeshStandardMaterial
         @test mesh.material.vertex_colors == (oracle.colors !== nothing)
-        t = Diff3D.VOXData3DTexture(chunk)
-        @test t.data isa Array{UInt8,3} && size(t.data) == chunk.size
-        @test findall(!=(0), vec(t.data)) == oracle.texture && all(t.data[oracle.texture] .== 255)
-        @test t.palette === chunk.palette
+        t = Diff3D.vox_volume(chunk)
+        @test t isa Array{UInt8,3} && size(t) == chunk.size
+        @test findall(!=(0), vec(t)) == oracle.texture && all(t[oracle.texture] .== 255)
     end
     # The scene shares one geometry per model.
     geometries = BufferGeometry[]
@@ -1251,7 +1257,7 @@ end
     @test b.scene === nothing
     @test b.chunks[1].palette[2] == 0xffffffff && b.chunks[1].palette[256] == 0xff111111
     _vox_check_geometry(Diff3D.VOXMesh(b.chunks[1]).geometry, _VOX_ORACLE_B[1])
-    @test findall(!=(0), vec(Diff3D.VOXData3DTexture(b.chunks[1]).data)) == _VOX_ORACLE_B[1].texture
+    @test findall(!=(0), vec(Diff3D.vox_volume(b.chunks[1]))) == _VOX_ORACLE_B[1].texture
     mktempdir() do dir
         path = joinpath(dir, "m.vox")
         write(path, _vox_fixture())
@@ -1285,7 +1291,7 @@ end
         _vox_file(m, _vox_chunk("nSHP", [_le32(0); _le32(0); _le32(1 << 30)])),      # models
         trn("_r" => "3"), trn("_r" => "5"), trn("_r" => "abc"), trn("_r" => "256"),
         trn("_r" => "-1"), trn("_r" => "99999999999999999999"),
-        trn("_t" => "1 2"), trn("_t" => "1  2 3"), trn("_t" => "a b c"), trn("_t" => "1 2 inf"),
+        trn("_t" => "1 2"), trn("_t" => "a b c"), trn("_t" => "1 2 inf"),
         _vox_file(m, _vox_trn(1, 2), shp),                                  # no node 0
         _vox_file(m, _vox_trn(0, 5), shp),                                  # missing child
         _vox_file(m, _vox_trn(0, 1), _vox_shp(1, [1])),                     # missing model
@@ -1300,6 +1306,11 @@ end
     # JavaScript parseInt reads "33abc" as 33; extra translation parts are ignored.
     ok = Diff3D.parse_vox(trn("_r" => " 33abc", "_t" => "1 2 3 junk")).scene
     @test ok isa Mesh && (ok.position.x, ok.position.y, ok.position.z) == (1, 3, -2)
+    # _t.split(' ').map(Number) (VOXLoader.js:436): a doubled space is an
+    # empty part, Number("") is 0, so "1  2 3" is (1, 0, 2) in MagicaVoxel's
+    # z-up frame, as in three.js.
+    gap = Diff3D.parse_vox(trn("_t" => "1  2 3")).scene
+    @test (gap.position.x, gap.position.y, gap.position.z) == (1, 2, 0)
     # Deep pass-through chains are walked without recursion; deep nesting of
     # objects stops at 1024 levels.
     chain = _vox_file([[m]; [_vox_trn(k, k + 1) for k in 0:99_999]; [_vox_shp(100_000, [0])]])
@@ -1315,10 +1326,10 @@ end
                   (size=(-1, 2, 2), data=UInt8[], palette=c.palette),
                   (size=c.size, data=c.data, palette=c.palette[1:255])]
         @test_throws ArgumentError Diff3D.VOXMesh(chunk)
-        @test_throws ArgumentError Diff3D.VOXData3DTexture(chunk)
+        @test_throws ArgumentError Diff3D.vox_volume(chunk)
     end
-    @test_throws ArgumentError Diff3D.VOXData3DTexture((size=(4096, 4096, 4096), data=UInt8[],
-                                                        palette=c.palette))
+    @test_throws ArgumentError Diff3D.vox_volume((size=(4096, 4096, 4096), data=UInt8[],
+                                                  palette=c.palette))
     @test Diff3D.VOXMesh((size=(4096, 4096, 4096), data=UInt8[0, 0, 0, 1], palette=c.palette)).geometry.n_faces == 12
     good = _vox_fixture()
     @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_vox(good[1:k])), 0:length(good))
@@ -1552,10 +1563,19 @@ _amf_zip_fixture(method) =
     @test unit_positions(" unit=\"micron\"") ≈ [0.001, 0.002, 0.003]
     @test unit_positions(" unit=\"feet\"") ≈ [304.8, 609.6, 914.4]
     # An x nested deeper in <coordinates> is still found
-    # (getElementsByTagName), and nesting is walked without recursion.
-    deep = "<amf><object id=\"0\"><mesh><vertices><vertex><coordinates>" * "<q>"^100_000 *
-           "<x>7</x>" * "</q>"^100_000 * "<y>1</y><z>2</z></coordinates></vertex></vertices></mesh></object></amf>"
-    @test isempty(Diff3D.parse_amf(deep).group.children[1].children)
+    # (getElementsByTagName). The shared XML reader stops at 512 levels of
+    # elements; Chromium's DOMParser fails between 4000 and 5000, where
+    # AMFLoader throws a TypeError.
+    deep(n) = "<amf><object id=\"0\"><mesh><vertices><vertex><coordinates>" * "<q>"^n * "<x>7</x>" *
+              "</q>"^n * "<y>1</y><z>2</z></coordinates></vertex></vertices><volume/></mesh></object></amf>"
+    @test Diff3D.parse_amf(deep(400)).group.children[1].children[1].geometry.positions == [7, 1, 2]
+    @test_throws ArgumentError Diff3D.parse_amf(deep(100_000))
+    # Coordinates are read with Number (Float32Array of the texts): "" is 0
+    # and "0x10" is 16, as three.js gives them.
+    @test unit_positions("") == [1, 2, 3]
+    number_positions(x) = Diff3D.parse_amf("<amf><object id=\"0\"><mesh><vertices>$(_amf_vertex(x, " 2 ", "\n3"))" *
+                              "</vertices><volume/></mesh></object></amf>").group.children[1].children[1].geometry.positions
+    @test number_positions("") == [0, 2, 3] && number_positions("0x10") == [16, 2, 3]
     # The root element name is compared case-insensitively (AMFLoader.js:139).
     @test Diff3D.parse_amf("<AMF/>").group.name == ""
     @test Diff3D.parse_amf("<amf " * join(["a$i=\"1\"" for i in 1:20], " ") * "/>").group.name == ""
@@ -1585,8 +1605,8 @@ end
                obj("<vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates>" *
                    "<coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex>"),
                obj("<vertex><coordinates><x>0</x><y>0</y></coordinates></vertex>"),
-               obj(_amf_vertex("abc", 0, 0)), obj(_amf_vertex("", 0, 0)), obj(_amf_vertex("inf", 0, 0)),
-               obj(_amf_vertex("1e999", 0, 0)), obj(_amf_vertex("0x10", 0, 0)),
+               obj(_amf_vertex("abc", 0, 0)), obj(_amf_vertex("inf", 0, 0)),
+               obj(_amf_vertex("1e999", 0, 0)), obj(_amf_vertex("1.5abc", 0, 0)),
                obj(_amf_vertex(0, 0, 0, 0, 0, 1) * _amf_vertex(1, 0, 0)),
                obj("<vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates>" *
                    "<normal><nx>0</nx><ny>0</ny><nz>1</nz></normal><normal><nx>0</nx><ny>0</ny><nz>1</nz></normal></vertex>"),
@@ -1606,15 +1626,19 @@ end
                _zip_bytes([("a.txt", UInt8[1, 2, 3], 0)]),                  # no .amf entry
                _zip_patch(single, 8, UInt8[1, 0]),                          # encrypted
                _zip_patch(single, 10, UInt8[12, 0]),                        # bzip2
-               _zip_patch(single, 16, UInt8[0, 0, 0, 0]),                   # CRC mismatch
                _zip_patch(single, 24, UInt8[1, 0, 0, 0]),                   # declared size
                _zip_patch(single, 24, UInt8[0xff, 0xff, 0xff, 0x7f]),       # 2 GB from a few bytes
                _zip_patch(single, 20, UInt8[0xff, 0xff, 0xff, 0xff]),       # zip64 marker
-               _zip_patch(single, 42, UInt8[0xff, 0xff, 0, 0]),             # local header offset
-               _zip_patch(single, 0, UInt8[0, 0, 0, 0]),                    # central signature
-               [single[1:end - 12]; UInt8[0xff, 0xff]; single[end - 9:end]]]   # zip64 entry count
+               _zip_patch(single, 42, UInt8[0xff, 0xff, 0, 0])]             # local header offset
     for bytes in bad_zip
         @test_throws ArgumentError Diff3D.parse_amf(bytes)
+    end
+    # fflate unzipSync, which AMFLoader uses, checks neither the CRC nor the
+    # central directory signature and reads an entry count of 0xffff as it
+    # stands; the shared zip reader does the same.
+    for bytes in (_zip_patch(single, 16, UInt8[0, 0, 0, 0]), _zip_patch(single, 0, UInt8[0, 0, 0, 0]),
+                  [single[1:end - 12]; UInt8[0xff, 0xff]; single[end - 9:end]])
+        @test isempty(Diff3D.parse_amf(bytes).group.children)
     end
     # An inflate bomb: 16 MB of spaces declared as 4 kB stops at 4 kB.
     bomb = _zip_bytes([("a.amf", Vector{UInt8}(codeunits(doc(" "^(1 << 24)))), 8)])

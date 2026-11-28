@@ -6,25 +6,13 @@
 # --------------------------------------------------------------------------
 
 # ========================== Shared text scanning ==========================
+# The text loaders split and trim as JavaScript does (`split(/\s+/)`,
+# `trim()`), with the whitespace classes, `parseFloat`, `parseInt` and
+# `Number` scanners of loaders_formats.jl (`_js_space_len`, `_js_trim_range`,
+# `_js_next_token`, `_js_parse_float`, `_js_parse_int`, `_js_number`).
 
-# Whitespace inside a line (JavaScript `\s` restricted to ASCII); `\r` and `\n`
-# end lines.
-@inline _mf_is_space(c::UInt8) = c == 0x20 || c == 0x09 || c == 0x0b || c == 0x0c
+# `\r` and `\n` end lines (BVHLoader.js:465 splits at /[\r\n]+/).
 @inline _mf_is_eol(c::UInt8) = c == 0x0a || c == 0x0d
-
-# Byte range of the first whitespace-separated token in bytes[p:last], or
-# (0, -1) when there is none.
-@inline function _mf_token(bytes::AbstractVector{UInt8}, p::Int, last::Int)
-    @inbounds while p <= last && (_mf_is_space(bytes[p]) || _mf_is_eol(bytes[p]))
-        p += 1
-    end
-    p > last && return 0, -1
-    q = p
-    @inbounds while q < last && !(_mf_is_space(bytes[q + 1]) || _mf_is_eol(bytes[q + 1]))
-        q += 1
-    end
-    return p, q
-end
 
 # Whether bytes[first:last] equals `word`, optionally ignoring ASCII case.
 @inline function _mf_token_is(bytes::AbstractVector{UInt8}, first::Int, last::Int,
@@ -36,19 +24,6 @@ end
         c == codeunit(word, k + 1) || return false
     end
     return true
-end
-
-# A non-negative decimal integer token (digits only), or -1.
-function _mf_parse_count(bytes::AbstractVector{UInt8}, first::Int, last::Int)
-    first <= last || return -1
-    value = 0
-    @inbounds for p in first:last
-        c = bytes[p]
-        UInt8('0') <= c <= UInt8('9') || return -1
-        value > (typemax(Int) - 9) ÷ 10 && return -1
-        value = 10 * value + Int(c - UInt8('0'))
-    end
-    return value
 end
 
 _mf_token_string(bytes::AbstractVector{UInt8}, first::Int, last::Int) =
@@ -71,13 +46,15 @@ const _BVH_CHANNEL_NAMES = ("Xposition", "Yposition", "Zposition",
                             "Xrotation", "Yrotation", "Zrotation")
 
 mutable struct _BVHReader
+    text::String
     bytes::Base.CodeUnits{UInt8,String}
     pos::Int
     line::Int    # number of the line last returned, for messages
 end
 
 # Next non-empty line with surrounding whitespace removed (BVHLoader.js:454
-# nextLine: lines are split at runs of \r and \n and trimmed).
+# nextLine: lines are split at runs of \r and \n and trimmed as
+# String.prototype.trim does).
 function _bvh_next_line!(r::_BVHReader, what::String)
     b = r.bytes
     n = length(b)
@@ -93,12 +70,7 @@ function _bvh_next_line!(r::_BVHReader, what::String)
         end
         r.line += 1
         p = q
-        while first <= last && _mf_is_space(b[first])
-            first += 1
-        end
-        while last >= first && _mf_is_space(b[last])
-            last -= 1
-        end
+        first, last = _js_trim_range(b, first, last)
         if first <= last
             r.pos = p
             return first, last
@@ -108,12 +80,20 @@ function _bvh_next_line!(r::_BVHReader, what::String)
     _bvh_error("the file ends before $what")
 end
 
+# parseFloat of a token (BVHLoader.js:305, :240): its longest numeric prefix,
+# so "1.5abc" is 1.5; NaN and the infinities would corrupt the skeleton or
+# the clip.
 function _bvh_float(r::_BVHReader, first::Int, last::Int, what::String)
-    value, status = _try_parse_ascii_float(r.bytes, first, last)
-    status == 0x00 && return value
+    value = _js_parse_float(r.text, first, last)
+    isfinite(value) && return value
     _bvh_error("line $(r.line): $what $(repr(_mf_token_string(r.bytes, first, last))) " *
-               (status == 0x02 ? "is not finite" : "is not a number"))
+               (isnan(value) ? "is not a number" : "is not finite"))
 end
+
+# parseInt of a token without a radix (BVHLoader.js:145, :331): a sign and the
+# leading decimal digits (hexadecimal after 0x), NaN without digits.
+_bvh_int(r::_BVHReader, first::Int, last::Int) =
+    _js_parse_int(r.text, first, last; auto_hex=true)
 
 # Quaternion product a * b with the operation order of three.js
 # Quaternion.multiplyQuaternions, so keyframes match it bit for bit.
@@ -153,8 +133,8 @@ function _bvh_read_hierarchy(r::_BVHReader)
     f, l = _bvh_next_line!(r, "the ROOT joint")
     while true
         # A node header: "ROOT name", "JOINT name" or "End Site".
-        t1f, t1l = _mf_token(b, f, l)
-        t2f, t2l = _mf_token(b, t1l + 1, l)
+        t1f, t1l = _js_next_token(b, f, l)
+        t2f, t2l = _js_next_token(b, t1l + 1, l)
         is_end = t2f != 0 && _mf_token_is(b, t1f, t1l, "END"; fold=true) &&
                  _mf_token_is(b, t2f, t2l, "SITE"; fold=true)
         if !is_end
@@ -181,16 +161,16 @@ function _bvh_read_hierarchy(r::_BVHReader)
         _mf_token_is(b, f, l, "{") ||
             _bvh_error("line $(r.line): expected { after the joint header")
         f, l = _bvh_next_line!(r, "OFFSET")
-        tf, tl = _mf_token(b, f, l)
+        tf, tl = _js_next_token(b, f, l)
         _mf_token_is(b, tf, tl, "OFFSET") ||
             _bvh_error("line $(r.line): expected OFFSET, got $(repr(_mf_token_string(b, tf, tl)))")
         xyz = zeros(3)
         for k in 1:3
-            tf, tl = _mf_token(b, tl + 1, l)
+            tf, tl = _js_next_token(b, tl + 1, l)
             tf != 0 || _bvh_error("line $(r.line): OFFSET needs three values")
             xyz[k] = _bvh_float(r, tf, tl, "OFFSET value")
         end
-        _mf_token(b, tl + 1, l)[1] == 0 ||
+        _js_next_token(b, tl + 1, l)[1] == 0 ||
             _bvh_error("line $(r.line): OFFSET needs three values")
         push!(h.offsets, Vec3(xyz[1], xyz[2], xyz[3]))
         push!(h.channel_first, length(h.channels) + 1)
@@ -198,15 +178,18 @@ function _bvh_read_hierarchy(r::_BVHReader)
             push!(h.channel_count, 0)
         else
             f, l = _bvh_next_line!(r, "CHANNELS")
-            tf, tl = _mf_token(b, f, l)
+            tf, tl = _js_next_token(b, f, l)
             _mf_token_is(b, tf, tl, "CHANNELS") ||
                 _bvh_error("line $(r.line): expected CHANNELS, got $(repr(_mf_token_string(b, tf, tl)))")
-            tf, tl = _mf_token(b, tl + 1, l)
-            count = tf == 0 ? -1 : _mf_parse_count(b, tf, tl)
-            count >= 0 || _bvh_error("line $(r.line): CHANNELS needs a channel count")
+            tf, tl = _js_next_token(b, tl + 1, l)
+            value = tf == 0 ? NaN : _bvh_int(r, tf, tl)
+            isnan(value) && _bvh_error("line $(r.line): CHANNELS needs a channel count")
+            # tokens.splice(2, n) takes at most n names; a list of another
+            # length is corrupt (three.js drops or misreads values).
+            count = value <= 0 ? 0 : value > length(b) ? length(b) + 1 : Int(value)
             listed = 0
             while true
-                tf, tl = _mf_token(b, tl + 1, l)
+                tf, tl = _js_next_token(b, tl + 1, l)
                 tf == 0 && break
                 code = findfirst(name -> _mf_token_is(b, tf, tl, name), _BVH_CHANNEL_NAMES)
                 code === nothing &&
@@ -235,22 +218,26 @@ function _bvh_read_motion(r::_BVHReader, h::_BVHHierarchy, positions::Bool,
     b = r.bytes
     f, l = _bvh_next_line!(r, "MOTION")
     _mf_token_is(b, f, l, "MOTION") || _bvh_error("line $(r.line): MOTION expected")
-    # "Frames: n" (BVHLoader.js:144 reads the second token).
+    # "Frames: n" (BVHLoader.js:144 reads parseInt of the second token and
+    # ignores the rest of the line). The labels are checked, ignoring case, so
+    # that a missing line cannot shift every frame by one.
     f, l = _bvh_next_line!(r, "the frame count")
-    t1f, t1l = _mf_token(b, f, l)
-    t2f, t2l = _mf_token(b, t1l + 1, l)
-    (_mf_token_is(b, t1f, t1l, "Frames:") && t2f != 0 &&
-     _mf_token(b, t2l + 1, l)[1] == 0) ||
+    t1f, t1l = _js_next_token(b, f, l)
+    t2f, t2l = _js_next_token(b, t1l + 1, l)
+    (_mf_token_is(b, t1f, t1l, "FRAMES:"; fold=true) && t2f != 0) ||
         _bvh_error("line $(r.line): expected \"Frames: <count>\"")
-    nframes = _mf_parse_count(b, t2f, t2l)
-    nframes >= 0 || _bvh_error("line $(r.line): failed to read the number of frames")
-    # "Frame Time: t" (BVHLoader.js:155 reads the third token).
+    value = _bvh_int(r, t2f, t2l)
+    isnan(value) && _bvh_error("line $(r.line): failed to read the number of frames")
+    # A negative count reads no frames (the frame loop does not run); a count
+    # beyond the file size is rejected below.
+    nframes = value <= 0 ? 0 : value > length(b) ? length(b) + 1 : Int(value)
+    # "Frame Time: t" (BVHLoader.js:155 reads parseFloat of the third token).
     f, l = _bvh_next_line!(r, "the frame time")
-    t1f, t1l = _mf_token(b, f, l)
-    t2f, t2l = _mf_token(b, t1l + 1, l)
-    t3f, t3l = t2f == 0 ? (0, -1) : _mf_token(b, t2l + 1, l)
-    (_mf_token_is(b, t1f, t1l, "Frame") && t2f != 0 && _mf_token_is(b, t2f, t2l, "Time:") &&
-     t3f != 0 && _mf_token(b, t3l + 1, l)[1] == 0) ||
+    t1f, t1l = _js_next_token(b, f, l)
+    t2f, t2l = _js_next_token(b, t1l + 1, l)
+    t3f, t3l = t2f == 0 ? (0, -1) : _js_next_token(b, t2l + 1, l)
+    (_mf_token_is(b, t1f, t1l, "FRAME"; fold=true) && t2f != 0 &&
+     _mf_token_is(b, t2f, t2l, "TIME:"; fold=true) && t3f != 0) ||
         _bvh_error("line $(r.line): expected \"Frame Time: <seconds>\"")
     frame_time = _bvh_float(r, t3f, t3l, "frame time")
     nframes >= 2 && !(frame_time > 0.0) &&
@@ -288,7 +275,7 @@ function _bvh_read_motion(r::_BVHReader, h::_BVHHierarchy, positions::Bool,
             q = Quaternion(0.0, 0.0, 0.0, 1.0)
             first = h.channel_first[node]
             @inbounds for c in first:(first + h.channel_count[node] - 1)
-                tf, tl = _mf_token(b, p, l)
+                tf, tl = _js_next_token(b, p, l)
                 tf != 0 || _bvh_error("line $(r.line): frame $i has fewer values than the joints have channels")
                 p = tl + 1
                 v = _bvh_float(r, tf, tl, "frame value")
@@ -310,7 +297,7 @@ function _bvh_read_motion(r::_BVHReader, h::_BVHHierarchy, positions::Bool,
         end
         # With no channels at all a frame line carries no values, and three.js
         # skips whatever it holds.
-        (isempty(channels) || _mf_token(b, p, l)[1] == 0) ||
+        (isempty(channels) || _js_next_token(b, p, l)[1] == 0) ||
             _bvh_error("line $(r.line): frame $i has more values than the joints have channels")
     end
     return joints, times, pos_values, rot_values
@@ -336,21 +323,23 @@ Differences from three.js: keyframe times and values keep full precision
 (three.js stores 32-bit floats); the skeleton's bind inverses are those of the
 bones' offset hierarchy (three.js computes them before any world matrix is
 updated, so they are identities until `SkinnedMesh.bind`); a track drives the
-joint it was read for also when joint names repeat. Malformed text — missing
-keywords or braces, an OFFSET without three numbers, unknown channel names, a
-channel count that disagrees with the list, frame lines with too few or too
-many values, more than one root, joints nested over 1024 levels deep, a frame
-count larger than the data, and non-finite numbers — raises `ArgumentError`
-where three.js logs a message and reads on.
+joint it was read for also when joint names repeat. Numbers are read as
+three.js reads them: tokens split at JavaScript whitespace (Unicode spaces
+included), values with `parseFloat` (the longest numeric prefix, so `1.5abc`
+is 1.5) and counts with `parseInt` (`3.5` is 3, `0x3` is 3). Malformed text —
+missing keywords or braces, a `Frames:` or `Frame Time:` line without its
+label (compared ignoring case; three.js does not look at the labels), an
+OFFSET without three numbers, unknown channel names, a channel count that
+disagrees with the list, frame lines with too few or too many values, more
+than one root, joints nested over 1024 levels deep, a frame count larger than
+the data, a frame time that is not positive for two or more frames (three.js
+gives every key time 0, which `KeyframeTrack` rejects) and non-finite numbers —
+raises `ArgumentError` where three.js logs a message and reads on.
 """
 function parse_bvh(text::AbstractString; animate_bone_positions::Bool=true,
                    animate_bone_rotations::Bool=true)
     s = String(text)
-    r = _BVHReader(codeunits(s), 1, 0)
-    # JavaScript String.prototype.trim removes a byte-order mark.
-    if length(r.bytes) >= 3 && r.bytes[1] == 0xef && r.bytes[2] == 0xbb && r.bytes[3] == 0xbf
-        r.pos = 4
-    end
+    r = _BVHReader(s, codeunits(s), 1, 0)
     h = _bvh_read_hierarchy(r)
     joints, times, pos_values, rot_values =
         _bvh_read_motion(r, h, animate_bone_positions, animate_bone_rotations)
@@ -1282,77 +1271,30 @@ MDDLoader(path::AbstractString, mesh::Mesh) = load_mdd(path, mesh)
 
 # ========================== JavaScript number parsing ==========================
 
-# JavaScript whitespace restricted to ASCII: space, \t, \n, \v, \f, \r.
-@inline _mf_js_space(c::UInt8) = c == 0x20 || 0x09 <= c <= 0x0d
-
-# JavaScript parseInt(s) of bytes[first:last]: leading whitespace, a sign, then
-# decimal digits (hexadecimal after "0x") up to the first other character.
-# Returns (value, ok); ok is false where parseInt gives NaN. Magnitudes above
-# 2^40 saturate there, far beyond any value a caller accepts.
-function _mf_js_parse_int(bytes::AbstractVector{UInt8}, first::Int, last::Int)
-    p = first
-    @inbounds while p <= last && _mf_js_space(bytes[p])
-        p += 1
-    end
-    negative = false
-    if p <= last && (bytes[p] == UInt8('+') || bytes[p] == UInt8('-'))
-        negative = bytes[p] == UInt8('-')
-        p += 1
-    end
-    base = 10
-    if p < last && bytes[p] == UInt8('0') && (bytes[p + 1] | 0x20) == UInt8('x')
-        base = 16
-        p += 2
-    end
-    value = 0
-    digits = 0
-    @inbounds while p <= last
-        c = bytes[p]
-        d = UInt8('0') <= c <= UInt8('9') ? Int(c - UInt8('0')) :
-            base == 16 && UInt8('a') <= (c | 0x20) <= UInt8('f') ? Int((c | 0x20) - UInt8('a')) + 10 : -1
-        d < 0 && break
-        value = min(base * value + d, 1 << 40)
-        digits += 1
-        p += 1
-    end
-    digits == 0 && return 0, false
-    return negative ? -value : value, true
-end
-
-# JavaScript parseFloat(s) of bytes[first:last] when that is a finite number:
-# leading whitespace, then the longest prefix that is a decimal literal.
-# Returns (value, ok).
-function _mf_js_parse_float(bytes::AbstractVector{UInt8}, first::Int, last::Int)
-    p = first
-    @inbounds while p <= last && _mf_js_space(bytes[p])
-        p += 1
-    end
-    q = p
-    q <= last && (bytes[q] == UInt8('+') || bytes[q] == UInt8('-')) && (q += 1)
-    digit(c) = UInt8('0') <= c <= UInt8('9')
-    digits = 0
-    @inbounds while q <= last && digit(bytes[q])
-        q += 1; digits += 1
-    end
-    if q <= last && bytes[q] == UInt8('.')
-        q += 1
-        @inbounds while q <= last && digit(bytes[q])
-            q += 1; digits += 1
-        end
-    end
-    digits == 0 && return 0.0, false
-    if q <= last && (bytes[q] | 0x20) == UInt8('e')
-        r = q + 1
-        r <= last && (bytes[r] == UInt8('+') || bytes[r] == UInt8('-')) && (r += 1)
-        if r <= last && digit(bytes[r])
-            @inbounds while r <= last && digit(bytes[r])
-                r += 1
+# JavaScript Number(s[first:last]) (ECMA-262 StringToNumber), as a typed
+# array or Color applies it to AMFLoader's textContent strings: surrounding
+# whitespace is ignored, an empty string is 0, and 0x / 0o / 0b integer
+# literals are read; anything else that is not a decimal literal is NaN.
+function _mf_js_to_number(s::String, first::Int, last::Int)
+    b = codeunits(s)
+    f, l = _js_trim_range(b, first, last)
+    f > l && return 0.0
+    if l - f >= 2 && b[f] == UInt8('0')
+        x = b[f + 1] | 0x20
+        base = x == UInt8('x') ? 16 : x == UInt8('o') ? 8 : x == UInt8('b') ? 2 : 0
+        if base != 0
+            value = 0.0
+            @inbounds for p in (f + 2):l
+                c = b[p]
+                d = UInt8('0') <= c <= UInt8('9') ? Int(c - UInt8('0')) :
+                    UInt8('a') <= (c | 0x20) <= UInt8('f') ? Int((c | 0x20) - UInt8('a')) + 10 : 99
+                d < base || return NaN
+                value = value * base + d
             end
-            q = r
+            return value
         end
     end
-    value, status = _try_parse_ascii_float(bytes, p, q - 1)
-    return value, status == 0 && isfinite(value)
+    return _js_number(s, f, l)
 end
 
 # ========================== PDB (Protein Data Bank) ==========================
@@ -1404,18 +1346,27 @@ const _PDB_ELEMENTS = Dict{Int,Tuple{NTuple{3,Int},String}}(
     _pdb_key(codeunits(e)...) => ((r, g, b), uppercasefirst(e)) for (e, r, g, b) in _PDB_CPK)
 
 # Byte range of JavaScript line.slice(a, b) for the line bytes[first:last].
-@inline _pdb_slice(first::Int, last::Int, a::Int, b::Int) = first + a, min(first + b - 1, last)
+# Byte range of JavaScript line.slice(a, b) for the line text[first:last]:
+# a and b count UTF-16 code units, which are bytes on an ASCII line.
+function _pdb_slice(text::String, first::Int, last::Int, ascii::Bool, a::Int, b::Int)
+    ascii && return first + a, min(first + b - 1, last)
+    p, units = first, 0
+    f = last + 1
+    while p <= last
+        units >= a && f > last && (f = p)
+        units >= b && return f, p - 1
+        c = text[p]          # valid UTF-8: TextDecoder replaced malformed bytes
+        units += UInt32(c) >= 0x10000 ? 2 : 1
+        p = nextind(text, p)
+    end
+    return (units >= a && f > last ? p : f), last
+end
 
 # Trimmed, lowercased element symbol of columns [a + 1, a + 2] as a key; -1
 # when the columns are blank.
-function _pdb_element_key(bytes::AbstractVector{UInt8}, first::Int, last::Int, a::Int)
-    f, l = _pdb_slice(first, last, a, a + 2)
-    @inbounds while f <= l && _mf_js_space(bytes[f])
-        f += 1
-    end
-    @inbounds while l >= f && _mf_js_space(bytes[l])
-        l -= 1
-    end
+function _pdb_element_key(text::String, first::Int, last::Int, ascii::Bool, a::Int)
+    bytes = codeunits(text)
+    f, l = _js_trim_range(bytes, _pdb_slice(text, first, last, ascii, a, a + 2)...)
     f > l && return -1
     lower(c) = UInt8('A') <= c <= UInt8('Z') ? c | 0x20 : c
     return f == l ? _pdb_key(lower(bytes[f])) : _pdb_key(lower(bytes[f]), lower(bytes[l]))
@@ -1432,11 +1383,23 @@ end
 
 const _PDBAtom = NamedTuple{(:position, :color, :label),Tuple{Vec3{Float64},NTuple{3,Int},String}}
 
-function _pdb_parse(bytes::AbstractVector{UInt8})
+@inline function _pdb_ascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+    @inbounds for p in first:last
+        bytes[p] < 0x80 || return false
+    end
+    return true
+end
+
+function _pdb_parse(text::String)
+    # FileLoader decodes the file with TextDecoder, which replaces malformed UTF-8.
+    isvalid(text) || (text = _utf8_replace_invalid(text))
+    bytes = codeunits(text)
     atoms = _PDBAtom[]
-    serial_atom = Dict{Int,Int}()           # serial -> its last ATOM/HETATM record
-    bonds = Tuple{Int,Int}[]                # bonded serials, in first-listed order
-    listed = Set{Tuple{Int,Int}}()
+    # _atomMap: parseInt(serial) - 1 -> its last ATOM/HETATM record. Keys are
+    # JavaScript numbers, NaN included (a record without a serial).
+    serial_atom = Dict{Float64,Int}()
+    bonds = Tuple{Float64,Float64}[]        # bonded serials - 1, in first-listed order
+    listed = Set{Tuple{Float64,Float64}}()
     n = length(bytes)
     first = 1
     line = 0
@@ -1446,30 +1409,33 @@ function _pdb_parse(bytes::AbstractVector{UInt8})
         line += 1
         if _pdb_starts_with(bytes, first, last, "ATOM") ||
            _pdb_starts_with(bytes, first, last, "HETATM")
-            # Coordinates are the 8-column fields 31-38, 39-46 and 47-54.
-            x, okx = _mf_js_parse_float(bytes, _pdb_slice(first, last, 30, 38)...)
-            y, oky = _mf_js_parse_float(bytes, _pdb_slice(first, last, 38, 46)...)
-            z, okz = _mf_js_parse_float(bytes, _pdb_slice(first, last, 46, 54)...)
-            okx && oky && okz ||
+            # Coordinates are the 8-column fields 31-38, 39-46 and 47-54, read
+            # with parseFloat (its longest numeric prefix).
+            ascii = _pdb_ascii(bytes, first, last)
+            x = _js_parse_float(text, _pdb_slice(text, first, last, ascii, 30, 38)...)
+            y = _js_parse_float(text, _pdb_slice(text, first, last, ascii, 38, 46)...)
+            z = _js_parse_float(text, _pdb_slice(text, first, last, ascii, 46, 54)...)
+            isfinite(x) && isfinite(y) && isfinite(z) ||
                 _pdb_error("line $line: the coordinates in columns 31-54 are not finite numbers")
-            key = _pdb_element_key(bytes, first, last, 76)
-            key == -1 && (key = _pdb_element_key(bytes, first, last, 12))
+            key = _pdb_element_key(text, first, last, ascii, 76)
+            key == -1 && (key = _pdb_element_key(text, first, last, ascii, 12))
             element = get(_PDB_ELEMENTS, key, nothing)
             element === nothing &&
                 _pdb_error("line $line: no known element symbol in columns 77-78 or 13-14")
             push!(atoms, (position=Vec3(x, y, z), color=element[1], label=element[2]))
-            serial, ok = _mf_js_parse_int(bytes, _pdb_slice(first, last, 6, 11)...)
-            ok && (serial_atom[serial] = length(atoms))
+            serial = _js_parse_int(text, _pdb_slice(text, first, last, ascii, 6, 11)...; auto_hex=true)
+            serial_atom[serial - 1] = length(atoms)
         elseif _pdb_starts_with(bytes, first, last, "CONECT")
-            s, oks = _mf_js_parse_int(bytes, _pdb_slice(first, last, 6, 11)...)
+            ascii = _pdb_ascii(bytes, first, last)
+            s = _js_parse_int(text, _pdb_slice(text, first, last, ascii, 6, 11)...; auto_hex=true)
             for a in (11, 16, 21, 26)
-                e, oke = _mf_js_parse_int(bytes, _pdb_slice(first, last, a, a + 5)...)
-                (oke && e != 0) || continue     # a blank or zero field lists no bond
-                oks || _pdb_error("line $line: CONECT record without an atom serial in columns 7-11")
-                key = (min(s, e), max(s, e))
+                e = _js_parse_int(text, _pdb_slice(text, first, last, ascii, a, a + 5)...; auto_hex=true)
+                (isnan(e) || e == 0) && continue    # if ( eatom ): blank or zero lists no bond
+                # hash(s, e) = 's' + Math.min(s, e) + 'e' + Math.max(s, e)
+                key = isnan(s) ? (NaN, NaN) : (min(s, e), max(s, e))
                 key in listed && continue
                 push!(listed, key)
-                push!(bonds, (s, e))
+                push!(bonds, (s - 1, e - 1))
             end
         end
         nl === nothing && break
@@ -1491,9 +1457,10 @@ function _pdb_parse(bytes::AbstractVector{UInt8})
     set_attribute!(geometry_atoms, :color, colors, 3)
     ends = Vector{Float64}(undef, 6 * length(bonds))
     @inbounds for (k, (s, e)) in enumerate(bonds)
-        for (j, serial) in ((0, s), (3, e))
-            i = get(serial_atom, serial, 0)
-            i == 0 && _pdb_error("CONECT bond $s-$e names atom serial $serial, which no ATOM or HETATM record has")
+        for (j, index) in ((0, s), (3, e))
+            i = get(serial_atom, index, 0)
+            i == 0 && _pdb_error("CONECT bond $(_fmt_number(s + 1))-$(_fmt_number(e + 1)) names atom serial " *
+                                 "$(_fmt_number(index + 1)), which no ATOM or HETATM record has")
             p = atoms[i].position
             ends[6k - 5 + j], ends[6k - 4 + j], ends[6k - 3 + j] = p.x, p.y, p.z
         end
@@ -1519,15 +1486,17 @@ last record of a serial, as three.js does. Neither geometry has faces.
 Differences from `PDBLoader`: coordinates are read from their full 8-column
 fields (31-38, 39-46, 47-54); three.js reads only the first seven columns of
 each (PDBLoader.js:233-235) and so drops the third decimal. Values keep full
-precision (three.js stores 32-bit floats). Columns count bytes, which is the
-same for the ASCII text of PDB files (three.js counts UTF-16 units). Instead of
+precision (three.js stores 32-bit floats). Columns count UTF-16 code units, as
+JavaScript's `slice` does. Fields are read as JavaScript reads them:
+`parseFloat` takes the longest numeric prefix and `parseInt` (no radix) also
+reads `0x` hexadecimal serials. Instead of
 NaN coordinates or a later TypeError, an `ArgumentError` is raised for a
 coordinate that is not a finite number, an element symbol PDBLoader has no
 colour for (PDBLoader.js:170), a bond to a serial no record has
 (PDBLoader.js:189) and a `CONECT` record that lists bonds but has no atom
 serial.
 """
-parse_pdb(text::AbstractString) = _pdb_parse(codeunits(String(text)))
+parse_pdb(text::AbstractString) = _pdb_parse(String(text))
 
 """
     load_pdb(path) -> (; geometry_atoms, geometry_bonds, json)
@@ -1632,8 +1601,11 @@ end
 # decodeRotation (VOXLoader.js:63): a signed permutation matrix in Z-up axes,
 # conjugated to Y-up. Row r has its non-zero entry in column index_r.
 function _vox_rotation(value::String, node::Int)
-    v, ok = _mf_js_parse_int(codeunits(value), 1, ncodeunits(value))
-    ok && 0 <= v <= 255 || _vox_error("node $node: rotation $(repr(value)) is not a byte")
+    # parseInt(value), then the bit operations of decodeRotation, which work
+    # on the number's 32-bit integer (ToInt32).
+    w = _js_parse_int(value; auto_hex=true)
+    isfinite(w) || _vox_error("node $node: rotation $(repr(value)) is not an integer")
+    v = Int(UInt32(mod(w, 4294967296.0)))
     i1, i2 = v & 0x3, (v >> 2) & 0x3
     i1 <= 2 && i2 <= 2 && i1 != i2 ||
         _vox_error("node $node: rotation $v does not encode a rotation matrix")
@@ -1650,19 +1622,19 @@ function _vox_rotation(value::String, node::Int)
                  0.0, 0.0, 0.0, 1.0))
 end
 
-# frame._t (VOXLoader.js:436): the first three space-separated numbers.
+# frame._t (VOXLoader.js:436): split(' ').map(Number), of which the first
+# three parts are x, y and z (an empty part is 0; a missing one, NaN or an
+# infinity would corrupt the transform).
 function _vox_translation(value::String, node::Int)
     b = codeunits(value)
     out = zeros(3)
     p = 1
     for k in 1:3
-        q = something(findnext(==(0x20), b, p), length(b) + 1)
-        f, l = p, q - 1
-        while f <= l && _mf_js_space(b[f]); f += 1; end
-        while l >= f && _mf_js_space(b[l]); l -= 1; end
-        v, status = f <= l ? _try_parse_ascii_float(b, f, l) : (0.0, UInt8(1))
-        status == 0 && isfinite(v) && (k == 3 || q <= length(b)) ||
+        p <= length(b) + 1 ||
             _vox_error("node $node: translation $(repr(value)) is not three numbers")
+        q = something(findnext(==(0x20), b, p), length(b) + 1)
+        v = _mf_js_to_number(value, p, q - 1)
+        isfinite(v) || _vox_error("node $node: translation $(repr(value)) is not three numbers")
         out[k] = v
         p = q + 1
     end
@@ -2043,7 +2015,7 @@ Parse a MagicaVoxel `.vox` file (version 150 or 200) as three.js
 the file) and the file's `palette`, 256 ABGR colours where entry `i + 1` is
 the colour of index `i` (the RGBA chunk, or MagicaVoxel's default palette).
 Build a mesh of a chunk with [`VOXMesh`](@ref) and its occupancy volume with
-[`VOXData3DTexture`](@ref). When the file has a scene graph (nTRN, nGRP and
+[`vox_volume`](@ref). When the file has a scene graph (nTRN, nGRP and
 nSHP chunks), `scene` is the object built from node 0 as three.js
 `buildObject` builds it: transform nodes give their name, rotation and
 translation (converted from Z-up to Y-up) to the mesh of a single-model shape
@@ -2058,8 +2030,9 @@ differ). Instead of a `console.error` and an `undefined` result, a TypeError, a
 RangeError, endless recursion or misplaced voxels, an `ArgumentError` is raised
 for a bad magic or version, a truncated chunk, an XYZI chunk that does not
 follow a SIZE chunk or a SIZE chunk without one, a voxel outside its model's
-size, a rotation that is not a signed permutation, a translation that is not
-three numbers separated by single spaces, a scene graph that names a missing
+size, a rotation that is not a signed permutation, a `_t` translation whose first
+three space-separated parts are not finite numbers (JavaScript `Number`, so an
+empty part between two spaces is 0, VOXLoader.js:436), a scene graph that names a missing
 node or model, a node reached twice (a cycle, VOXLoader.js:152, or a shared
 subtree) and objects nested more than 1024 deep. Frames after the first are read but not decoded, as only
 frame 0 is used.
@@ -2099,22 +2072,22 @@ function VOXMesh(chunk)
     return _vox_mesh(_vox_geometry(chunk, _vox_work((chunk,)))...)
 end
 
-# Largest occupancy volume VOXData3DTexture allocates: 128 MiB, eight times a
-# full 256^3 MagicaVoxel model.
+# Largest occupancy volume vox_volume allocates: 128 MiB, eight times a full
+# 256^3 MagicaVoxel model.
 const _VOX_MAX_TEXTURE_CELLS = 1 << 27
 
 """
-    VOXData3DTexture(chunk) -> (; data, palette)
+    vox_volume(chunk) -> Array{UInt8,3}
 
-The volume three.js `buildData3DTexture` (r186; `VOXData3DTexture` is its
-deprecated wrapper) makes of one chunk of [`parse_vox`](@ref), as a plain
-array: `data` is an `Array{UInt8,3}` of the chunk's size, 255 at every listed
-voxel and 0 elsewhere (three.js uploads the same bytes, x fastest, as a
-single-channel `Data3DTexture`), and `palette` is the chunk's palette. A
-volume of more than 2^27 cells, or a chunk [`VOXMesh`](@ref) rejects, raises
-an `ArgumentError`.
+The occupancy volume of one chunk of [`parse_vox`](@ref): an array of the
+chunk's size, 255 at every listed voxel and 0 elsewhere. These are the bytes,
+x fastest, that three.js `buildData3DTexture` (r186; the deprecated
+`VOXData3DTexture` wraps it) uploads as a single-channel `Data3DTexture`;
+Diff3D has no 3D texture type, so the volume is returned as a plain array (the
+palette is `chunk.palette`). A volume of more than 2^27 cells, or a chunk
+[`VOXMesh`](@ref) rejects, raises an `ArgumentError`.
 """
-function VOXData3DTexture(chunk)
+function vox_volume(chunk)
     _vox_check_chunk(chunk)
     sx, sy, sz = chunk.size
     cells = widemul(widemul(sx, sy), sz)
@@ -2125,507 +2098,118 @@ function VOXData3DTexture(chunk)
     @inbounds for j in 1:4:length(d)
         data[d[j] + 1, d[j + 1] + 1, d[j + 2] + 1] = 0xff
     end
-    return (data=data, palette=chunk.palette)
-end
-
-# ========================== ZIP archives ==========================
-# The part of PKWARE's APPNOTE that zipped AMF files use: the end-of-central-
-# directory record, central directory entries and local headers, with stored
-# or DEFLATE entries. Only the entry the caller picks is decompressed.
-
-struct _ZipEntry
-    name::String
-    flags::Int
-    method::Int
-    crc::UInt32
-    csize::Int
-    usize::Int
-    header::Int                  # 1-based index of the local header
-end
-
-# DEFLATE cannot expand data more than 1032-fold (a 258-byte match costs at
-# least two bits), so a larger declared size is corrupt or a bomb.
-const _ZIP_MAX_RATIO = 1032
-
-@noinline _zip_error(label::String, msg::AbstractString) =
-    throw(ArgumentError("$label: zip archive: " * msg))
-
-function _zip_entries(bytes::Vector{UInt8}, label::String)
-    n = length(bytes)
-    # The end record is 22 bytes plus a comment of at most 65535 bytes.
-    e = n - 21
-    lo = max(1, n - 21 - 65535)
-    while e >= lo && _rd_le32(bytes, e) != 0x06054b50
-        e -= 1
-    end
-    e >= lo || _zip_error(label, "no end of central directory record")
-    count = Int(_rd_le16(bytes, e + 10))
-    offset = _rd_le32(bytes, e + 16)
-    (count == 0xffff || offset == 0xffffffff) && _zip_error(label, "zip64 archives are not supported")
-    entries = _ZipEntry[]
-    q = offset + 1
-    for k in 1:count
-        q + 45 <= n && _rd_le32(bytes, q) == 0x02014b50 ||
-            _zip_error(label, "central directory entry $k is truncated or corrupt")
-        fnl, efl, fcl = Int(_rd_le16(bytes, q + 28)), Int(_rd_le16(bytes, q + 30)), Int(_rd_le16(bytes, q + 32))
-        q + 45 + fnl <= n || _zip_error(label, "central directory entry $k is truncated")
-        csize, usize = _rd_le32(bytes, q + 20), _rd_le32(bytes, q + 24)
-        (csize == 0xffffffff || usize == 0xffffffff) && _zip_error(label, "zip64 entries are not supported")
-        name = String(bytes[(q + 46):(q + 45 + fnl)])
-        push!(entries, _ZipEntry(name, Int(_rd_le16(bytes, q + 8)), Int(_rd_le16(bytes, q + 10)),
-                                 UInt32(_rd_le32(bytes, q + 16)), csize, usize, _rd_le32(bytes, q + 42) + 1))
-        q += 46 + fnl + efl + fcl
-    end
-    return entries
-end
-
-function _zip_read(bytes::Vector{UInt8}, entry::_ZipEntry, label::String)
-    n = length(bytes)
-    h = entry.header
-    what = "entry $(repr(entry.name))"
-    h + 29 <= n && _rd_le32(bytes, h) == 0x04034b50 ||
-        _zip_error(label, "the local header of $what is truncated or corrupt")
-    entry.flags & 0x1 == 0 || _zip_error(label, "$what is encrypted")
-    first = h + 30 + Int(_rd_le16(bytes, h + 26)) + Int(_rd_le16(bytes, h + 28))
-    first + entry.csize - 1 <= n || _zip_error(label, "the data of $what is truncated")
-    data = view(bytes, first:(first + entry.csize - 1))
-    if entry.method == 0
-        entry.csize == entry.usize || _zip_error(label, "stored $what changes size")
-        out = Vector{UInt8}(data)
-    elseif entry.method == 8
-        entry.usize <= _ZIP_MAX_RATIO * entry.csize + 1024 ||
-            _zip_error(label, "$what declares $(entry.usize) bytes from $(entry.csize) compressed bytes")
-        out = try
-            inflate(data; max_output=entry.usize)
-        catch err
-            err isa ErrorException || err isa ArgumentError || rethrow()
-            _zip_error(label, "$what does not inflate: " * sprint(showerror, err))
-        end
-        length(out) == entry.usize ||
-            _zip_error(label, "$what inflates to $(length(out)) bytes, not $(entry.usize)")
-    else
-        _zip_error(label, "$what uses unsupported compression method $(entry.method)")
-    end
-    _crc32(out) == entry.crc || _zip_error(label, "$what fails its CRC-32 check")
-    return out
-end
-
-# ========================== XML documents ==========================
-# A well-formedness-checking XML 1.0 reader for the documents loaders read
-# with DOMParser. Elements are stored in document order in flat arrays: the
-# descendants of element e are e + 1 : stop[e], and its text content (all
-# character data below it, as Node.textContent) is the contiguous range
-# text_first[e] : text_last[e] of the decoded text buffer. Parsing is
-# iterative and allocates per growth step, not per element. A DOCTYPE with an
-# internal subset is refused (entity definitions are how XML bombs work).
-
-# The decoded text ends up in String storage (T = CodeUnits) so that numbers
-# in it parse without copying.
-struct _XMLDoc{T<:AbstractVector{UInt8}}
-    src::Vector{UInt8}
-    text::T                       # decoded character data, document order
-    values::T                     # decoded attribute values
-    name_first::Vector{Int}
-    name_last::Vector{Int}
-    stop::Vector{Int}
-    text_first::Vector{Int}
-    text_last::Vector{Int}
-    attr_first::Vector{Int}       # attributes attr_first[e] : attr_last[e]
-    attr_last::Vector{Int}
-    aname_first::Vector{Int}
-    aname_last::Vector{Int}
-    avalue_first::Vector{Int}
-    avalue_last::Vector{Int}
-end
-
-@noinline _xml_error(label::String, msg::AbstractString) =
-    throw(ArgumentError("$label: malformed XML: " * msg))
-
-@inline _xml_space(c::UInt8) = c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
-@inline _xml_name_start(c::UInt8) =
-    (UInt8('a') <= (c | 0x20) <= UInt8('z')) || c == UInt8('_') || c == UInt8(':') || c >= 0x80
-@inline _xml_name_char(c::UInt8) =
-    _xml_name_start(c) || UInt8('0') <= c <= UInt8('9') || c == UInt8('-') || c == UInt8('.')
-
-@inline function _xml_at(src::Vector{UInt8}, p::Int, word::String)
-    p + ncodeunits(word) - 1 <= length(src) || return false
-    @inbounds for k in 1:ncodeunits(word)
-        src[p + k - 1] == codeunit(word, k) || return false
-    end
-    return true
-end
-
-function _xml_find_word(src::Vector{UInt8}, p::Int, word::String, label::String, what::String)
-    n = length(src)
-    w1 = codeunit(word, 1)
-    @inbounds while p <= n
-        src[p] == w1 && _xml_at(src, p, word) && return p
-        p += 1
-    end
-    _xml_error(label, "unterminated $what")
-end
-
-function _xml_name_end(src::Vector{UInt8}, p::Int, label::String)
-    p <= length(src) && _xml_name_start(src[p]) || _xml_error(label, "expected a name at byte $p")
-    @inbounds while p < length(src) && _xml_name_char(src[p + 1])
-        p += 1
-    end
-    return p
-end
-
-function _xml_utf8!(out::Vector{UInt8}, cp::UInt32)
-    if cp < 0x80
-        push!(out, UInt8(cp))
-    elseif cp < 0x800
-        push!(out, UInt8(0xc0 | (cp >> 6)), UInt8(0x80 | (cp & 0x3f)))
-    elseif cp < 0x10000
-        push!(out, UInt8(0xe0 | (cp >> 12)), UInt8(0x80 | ((cp >> 6) & 0x3f)), UInt8(0x80 | (cp & 0x3f)))
-    else
-        push!(out, UInt8(0xf0 | (cp >> 18)), UInt8(0x80 | ((cp >> 12) & 0x3f)),
-              UInt8(0x80 | ((cp >> 6) & 0x3f)), UInt8(0x80 | (cp & 0x3f)))
-    end
-    return out
-end
-
-# Decode the reference at src[p] == '&' into out; returns the index after it.
-function _xml_reference!(out::Vector{UInt8}, src::Vector{UInt8}, p::Int, label::String)
-    n = length(src)
-    q = p + 1
-    while q <= n && q - p <= 32 && src[q] != UInt8(';')
-        q += 1
-    end
-    q <= n && src[q] == UInt8(';') || _xml_error(label, "unterminated reference at byte $p")
-    f, l = p + 1, q - 1
-    if f <= l && src[f] == UInt8('#')
-        hex = f + 1 <= l && src[f + 1] == UInt8('x')
-        d = hex ? f + 2 : f + 1
-        d <= l || _xml_error(label, "empty character reference at byte $p")
-        cp = UInt32(0)
-        for k in d:l
-            c = src[k]
-            v = UInt8('0') <= c <= UInt8('9') ? c - UInt8('0') :
-                hex && UInt8('a') <= (c | 0x20) <= UInt8('f') ? (c | 0x20) - UInt8('a') + 0x0a : 0xff
-            v == 0xff && _xml_error(label, "bad character reference at byte $p")
-            cp = cp * (hex ? 0x10 : 0x0a) + v
-            cp > 0x10ffff && _xml_error(label, "character reference at byte $p is out of range")
-        end
-        cp == 0x9 || cp == 0xa || cp == 0xd || 0x20 <= cp <= 0xd7ff || 0xe000 <= cp <= 0xfffd ||
-            0x10000 <= cp <= 0x10ffff || _xml_error(label, "character reference at byte $p is not an XML character")
-        _xml_utf8!(out, cp)
-    elseif _xml_at(src, f, "lt;") && l == f + 1
-        push!(out, UInt8('<'))
-    elseif _xml_at(src, f, "gt;") && l == f + 1
-        push!(out, UInt8('>'))
-    elseif _xml_at(src, f, "amp;") && l == f + 2
-        push!(out, UInt8('&'))
-    elseif _xml_at(src, f, "apos;") && l == f + 3
-        push!(out, UInt8('\''))
-    elseif _xml_at(src, f, "quot;") && l == f + 3
-        push!(out, UInt8('"'))
-    else
-        _xml_error(label, "undefined entity at byte $p")
-    end
-    return q + 1
-end
-
-@inline _xml_char_ok(c::UInt8) = c >= 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
-
-# Character data up to the next '<': references decoded, line ends (CR LF and
-# lone CR) normalized to LF.
-function _xml_text!(out::Vector{UInt8}, src::Vector{UInt8}, p::Int, label::String)
-    n = length(src)
-    @inbounds while p <= n
-        c = src[p]
-        c == UInt8('<') && break
-        _xml_char_ok(c) || _xml_error(label, "control character at byte $p")
-        if c == UInt8('&')
-            p = _xml_reference!(out, src, p, label)
-            continue
-        elseif c == 0x0d
-            push!(out, 0x0a)
-            p += (p < n && src[p + 1] == 0x0a) ? 2 : 1
-            continue
-        end
-        push!(out, c)
-        p += 1
-    end
-    return p
-end
-
-function _xml_skip_space(src::Vector{UInt8}, p::Int)
-    @inbounds while p <= length(src) && _xml_space(src[p])
-        p += 1
-    end
-    return p
-end
-
-# Comments, processing instructions and (outside the root) a DOCTYPE without
-# an internal subset; returns the index after the construct, or 0 when src[p]
-# does not start one.
-function _xml_misc(src::Vector{UInt8}, p::Int, label::String, prolog::Bool)
-    if _xml_at(src, p, "<!--")
-        return _xml_find_word(src, p + 4, "-->", label, "comment") + 3
-    elseif _xml_at(src, p, "<?")
-        return _xml_find_word(src, p + 2, "?>", label, "processing instruction") + 2
-    elseif prolog && _xml_at(src, p, "<!DOCTYPE")
-        q = p + 9
-        quote_char = 0x00
-        while q <= length(src)
-            c = src[q]
-            if quote_char != 0x00
-                c == quote_char && (quote_char = 0x00)
-            elseif c == UInt8('"') || c == UInt8('\'')
-                quote_char = c
-            elseif c == UInt8('[')
-                _xml_error(label, "DOCTYPE internal subsets are not supported")
-            elseif c == UInt8('>')
-                return q + 1
-            end
-            q += 1
-        end
-        _xml_error(label, "unterminated DOCTYPE")
-    end
-    return 0
-end
-
-# Attribute names of element e must differ: pairwise for a few, by a set
-# for many (one element's cost stays linear in its attributes).
-function _xml_check_unique(doc::_XMLDoc, e::Int, label::String)
-    f, l = doc.attr_first[e], doc.attr_last[e]
-    src = doc.src
-    if l - f < 16
-        for a in f:l, b in (a + 1):l
-            view(src, doc.aname_first[a]:doc.aname_last[a]) == view(src, doc.aname_first[b]:doc.aname_last[b]) &&
-                _xml_error(label, "duplicate attribute $(repr(String(src[doc.aname_first[a]:doc.aname_last[a]])))")
-        end
-    else
-        seen = Set{String}()
-        for a in f:l
-            key = String(src[doc.aname_first[a]:doc.aname_last[a]])
-            key in seen && _xml_error(label, "duplicate attribute $(repr(key))")
-            push!(seen, key)
-        end
-    end
-    return nothing
-end
-
-function _xml_parse(src::Vector{UInt8}, label::String)
-    doc = _XMLDoc(src, UInt8[], UInt8[], Int[], Int[], Int[], Int[], Int[], Int[], Int[],
-                  Int[], Int[], Int[], Int[])
-    n = length(src)
-    p = n >= 3 && src[1] == 0xef && src[2] == 0xbb && src[3] == 0xbf ? 4 : 1
-    open = Int[]
-    root_done = false
-    while true
-        if isempty(open)
-            # Prolog or epilog: whitespace, comments, PIs (and a DOCTYPE first).
-            p = _xml_skip_space(src, p)
-            p > n && break
-            q = _xml_misc(src, p, label, !root_done && isempty(doc.stop))
-            if q != 0
-                p = q
-                continue
-            end
-            !root_done && src[p] == UInt8('<') && p < n && _xml_name_start(src[p + 1]) ||
-                _xml_error(label, root_done ? "content after the root element at byte $p" :
-                                              "no root element at byte $p")
-        end
-        if p > n
-            _xml_error(label, "unclosed element $(repr(String(src[doc.name_first[open[end]]:doc.name_last[open[end]]])))")
-        end
-        c = src[p]
-        if c != UInt8('<')
-            p = _xml_text!(doc.text, src, p, label)
-            continue
-        end
-        if _xml_at(src, p, "</")
-            f = p + 2
-            l = _xml_name_end(src, f, label)
-            e = open[end]
-            nf, nl = doc.name_first[e], doc.name_last[e]
-            l - f == nl - nf && view(src, f:l) == view(src, nf:nl) ||
-                _xml_error(label, "end tag at byte $p does not match its start tag")
-            p = _xml_skip_space(src, l + 1)
-            p <= n && src[p] == UInt8('>') || _xml_error(label, "bad end tag at byte $p")
-            p += 1
-            doc.stop[e] = length(doc.stop)
-            doc.text_last[e] = length(doc.text)
-            pop!(open)
-            isempty(open) && (root_done = true)
-        elseif _xml_at(src, p, "<![CDATA[")
-            q = _xml_find_word(src, p + 9, "]]>", label, "CDATA section")
-            for k in (p + 9):(q - 1)
-                b = src[k]
-                _xml_char_ok(b) || _xml_error(label, "control character at byte $k")
-                if b == 0x0d
-                    push!(doc.text, 0x0a)
-                elseif !(b == 0x0a && k > p + 9 && src[k - 1] == 0x0d)
-                    push!(doc.text, b)
-                end
-            end
-            p = q + 3
-        elseif (q = _xml_misc(src, p, label, false)) != 0
-            p = q
-        else
-            # Start tag.
-            f = p + 1
-            l = _xml_name_end(src, f, label)
-            e = length(doc.stop) + 1
-            push!(doc.name_first, f); push!(doc.name_last, l)
-            push!(doc.stop, e)
-            push!(doc.text_first, length(doc.text) + 1); push!(doc.text_last, length(doc.text))
-            push!(doc.attr_first, length(doc.aname_first) + 1)
-            p = l + 1
-            while true
-                q = _xml_skip_space(src, p)
-                q <= n || _xml_error(label, "unterminated start tag")
-                if src[q] == UInt8('>')
-                    p = q + 1
-                    push!(open, e)
-                    break
-                elseif src[q] == UInt8('/')
-                    q < n && src[q + 1] == UInt8('>') || _xml_error(label, "bad empty-element tag at byte $q")
-                    p = q + 2
-                    isempty(open) && (root_done = true)
-                    break
-                end
-                q > p || _xml_error(label, "attributes must be separated by whitespace (byte $q)")
-                af = q
-                al = _xml_name_end(src, af, label)
-                q = _xml_skip_space(src, al + 1)
-                q <= n && src[q] == UInt8('=') || _xml_error(label, "attribute without a value at byte $q")
-                q = _xml_skip_space(src, q + 1)
-                q <= n && (src[q] == UInt8('"') || src[q] == UInt8('\'')) ||
-                    _xml_error(label, "unquoted attribute value at byte $q")
-                delim = src[q]
-                q += 1
-                vf = length(doc.values) + 1
-                while true
-                    q <= n || _xml_error(label, "unterminated attribute value")
-                    b = src[q]
-                    b == delim && break
-                    b == UInt8('<') && _xml_error(label, "'<' in an attribute value at byte $q")
-                    _xml_char_ok(b) || _xml_error(label, "control character at byte $q")
-                    if b == UInt8('&')
-                        q = _xml_reference!(doc.values, src, q, label)
-                        continue
-                    end
-                    # Attribute-value normalization: each whitespace character
-                    # (a CR LF pair counting as one) becomes a space.
-                    if b == 0x0d && q < n && src[q + 1] == 0x0a
-                        q += 1
-                    end
-                    push!(doc.values, _xml_space(b) ? 0x20 : b)
-                    q += 1
-                end
-                push!(doc.aname_first, af); push!(doc.aname_last, al)
-                push!(doc.avalue_first, vf); push!(doc.avalue_last, length(doc.values))
-                p = q + 1
-            end
-            push!(doc.attr_last, length(doc.aname_first))
-            _xml_check_unique(doc, e, label)
-        end
-    end
-    root_done || _xml_error(label, "no root element")
-    return _XMLDoc(src, codeunits(String(doc.text)), codeunits(String(doc.values)), doc.name_first,
-                   doc.name_last, doc.stop, doc.text_first, doc.text_last, doc.attr_first, doc.attr_last,
-                   doc.aname_first, doc.aname_last, doc.avalue_first, doc.avalue_last)
-end
-
-@inline function _xml_bytes_is(src::AbstractVector{UInt8}, f::Int, l::Int, word::String)
-    l - f + 1 == ncodeunits(word) || return false
-    @inbounds for k in 1:ncodeunits(word)
-        src[f + k - 1] == codeunit(word, k) || return false
-    end
-    return true
-end
-
-@inline _xml_is(doc::_XMLDoc, e::Int, word::String) =
-    _xml_bytes_is(doc.src, doc.name_first[e], doc.name_last[e], word)
-
-# Value range of attribute `word` of element e, or (0, -1) without one.
-function _xml_attr(doc::_XMLDoc, e::Int, word::String)
-    for a in doc.attr_first[e]:doc.attr_last[e]
-        _xml_bytes_is(doc.src, doc.aname_first[a], doc.aname_last[a], word) &&
-            return doc.avalue_first[a], doc.avalue_last[a]
-    end
-    return 0, -1
-end
-
-_xml_attr_string(doc::_XMLDoc, e::Int, word::String) =
-    ((f, l) = _xml_attr(doc, e, word); f == 0 ? nothing : String(doc.values[f:l]))
-
-_xml_text_string(doc::_XMLDoc, e::Int) = String(doc.text[doc.text_first[e]:doc.text_last[e]])
-
-# getElementsByTagName(word)[0]: the first descendant of e named `word`, or 0.
-function _xml_descendant(doc::_XMLDoc, e::Int, word::String)
-    for d in (e + 1):doc.stop[e]
-        _xml_is(doc, d, word) && return d
-    end
-    return 0
+    return data
 end
 
 # ========================== AMF (Additive Manufacturing File) ==========================
 # three.js AMFLoader (examples/jsm/loaders/AMFLoader.js): an <amf> document,
 # plain or as the .amf entry of a zip archive, of materials and objects; each
-# object's meshes share vertices among their volumes of triangles.
+# object's meshes share vertices among their volumes of triangles. The zip
+# archive is read by the fflate unzipSync port and the document by the
+# DOMParser port of loaders_formats.jl, which the 3MF and Collada loaders use.
 
 @noinline _amf_error(msg::AbstractString) = throw(ArgumentError("AMF: " * msg))
 
-# String.toLowerCase for the comparisons loaders make: no other character
-# lowercases to the ASCII letters of "amf" or the unit names. Bytes that are
-# not ASCII are kept, so text that is not UTF-8 cannot raise.
+# The shared zip reader labels its errors "3MF: "; an AMF archive reports
+# them as its own.
+function _amf_relabel(f)
+    try
+        return f()
+    catch err
+        err isa ArgumentError && startswith(err.msg, "$_TMF_CONTEXT: ") &&
+            _amf_error(err.msg[(ncodeunits(_TMF_CONTEXT) + 3):end])
+        rethrow()
+    end
+end
+
+# Keys an empty JavaScript object already has through Object.prototype: as an
+# AMF id or unit they make AMFLoader read a function or the prototype instead
+# of undefined (AMFLoader.js:169, :518), and an id "__proto__" replaces the
+# prototype of the object it is stored in (:442, :448).
+const _JS_OBJECT_PROTOTYPE_KEYS = ("__proto__", "constructor", "hasOwnProperty", "isPrototypeOf",
+    "propertyIsEnumerable", "toLocaleString", "toString", "valueOf", "__defineGetter__",
+    "__defineSetter__", "__lookupGetter__", "__lookupSetter__")
+
+# String.toLowerCase for the comparisons AMFLoader makes: no character outside
+# ASCII lowercases to the letters of "amf", ".amf" or the unit names, so
+# other bytes are kept as they are.
 _mf_ascii_lowercase(s::String) =
     String(map(b -> UInt8('A') <= b <= UInt8('Z') ? b | 0x20 : b, codeunits(s)))
 
-# AMFLoader.js:161 unit scales to millimetres (the unit is lowercased, :157).
+# AMFLoader.js:150-161: unit scales to millimetres (the unit is lowercased).
 const _AMF_UNITS = Dict("millimeter" => 1.0, "inch" => 25.4, "feet" => 304.8,
                         "meter" => 1000.0, "micron" => 0.001)
 
-# A finite decimal number filling the text content of element e (surrounding
-# whitespace allowed); `what` and `word` name it in the error.
-function _amf_number(doc::_XMLDoc, e::Int, what::String, word::String)
-    t = doc.text
-    f, l = doc.text_first[e], doc.text_last[e]
-    @inbounds while f <= l && _mf_js_space(t[f])
-        f += 1
-    end
-    @inbounds while l >= f && _mf_js_space(t[l])
-        l -= 1
-    end
-    v, status = f <= l ? _try_parse_ascii_float(t, f, l) : (0.0, UInt8(1))
-    status == 0 && isfinite(v) ||
-        _amf_error("$what <$word> $(repr(_xml_text_string(doc, e))) is not a finite number")
+# The number in the text content of element `e`; `what` and `name` describe
+# it in the error raised for NaN or an infinity.
+function _amf_number(doc::_XMLDoc, e::Int, what::String, name::String)
+    s, f, l = _xml_text_span(doc, e, "AMF")
+    v = _mf_js_to_number(s, f, l)
+    isfinite(v) ||
+        _amf_error("$what <$name> $(repr(_xml_text(doc, e, "AMF"))) is not a finite number")
     return v
 end
 
-function _amf_child_number(doc::_XMLDoc, e::Int, word::String, what::String)
-    d = _xml_descendant(doc, e, word)
-    d == 0 && _amf_error("<$(String(doc.src[doc.name_first[e]:doc.name_last[e]]))> has no <$word>")
-    return _amf_number(doc, d, what, word)
-end
-
-_amf_metadata_type(doc::_XMLDoc, e::Int) = _xml_attr_string(doc, e, "type")
-
-# loadColor (AMFLoader.js:225): r, g, b, a children, 1 when absent.
-function _amf_color(doc::_XMLDoc, e::Int)
-    rgba = [1.0, 1.0, 1.0, 1.0]
-    c = e + 1
-    while c <= doc.stop[e]
-        for (k, word) in enumerate(("r", "g", "b", "a"))
-            _xml_is(doc, c, word) && (rgba[k] = _amf_number(doc, c, "colour component", word))
+# getElementsByTagName(name)[0] of element e, or 0: the first descendant in
+# document order with that qualified name. Iterative and allocation-free.
+function _amf_first_descendant(doc::_XMLDoc, e::Int, id::Int)
+    id == 0 && return 0
+    c = doc.first_child[e]
+    while c != 0
+        if doc.kind[c] == _XML_ELEMENT
+            doc.name[c] == id && return c
+            if doc.first_child[c] != 0
+                c = doc.first_child[c]
+                continue
+            end
         end
-        c = doc.stop[c] + 1
+        while c != 0 && doc.next_sibling[c] == 0
+            c = doc.parent[c]
+            c == e && return 0
+        end
+        c == 0 && return 0
+        c = doc.next_sibling[c]
     end
-    return (rgba[1], rgba[2], rgba[3], rgba[4])
+    return 0
 end
 
-function _amf_phong(rgb, a)
+# The element's interned qualified name is `id` (0 when the document never
+# uses the name).
+@inline _amf_is(doc::_XMLDoc, node::Int, id::Int) =
+    id != 0 && doc.kind[node] == _XML_ELEMENT && doc.name[node] == id
+
+function _amf_child_number(doc::_XMLDoc, e::Int, name::String, what::String)
+    d = _amf_first_descendant(doc, e, _xml_id(doc, name))
+    d == 0 && _amf_error("<$(_xml_node_name(doc, e))> has no <$name>")
+    return _amf_number(doc, d, what, name)
+end
+
+# metadata elements: attributes.type.value (AMFLoader.js:191).
+_amf_metadata_is(doc::_XMLDoc, e::Int, type::String) = _xml_attr(doc, e, "type") == type
+
+# loadColor (AMFLoader.js:225): the r, g, b and a child elements, 1 when absent.
+# three.js keeps the text; Color and the opacity uniform read it as Number does.
+function _amf_color(doc::_XMLDoc, e::Int)
+    rgba = (1.0, 1.0, 1.0, 1.0)
+    ids = (_xml_id(doc, "r"), _xml_id(doc, "g"), _xml_id(doc, "b"), _xml_id(doc, "a"))
+    for c in _xml_children(doc, e)
+        for k in 1:4
+            if _amf_is(doc, c, ids[k])
+                rgba = Base.setindex(rgba, _amf_number(doc, c, "colour component", "rgba"[k:k]), k)
+            end
+        end
+    end
+    return rgba
+end
+
+# A MeshPhongMaterial of an AMF colour; alpha below 1 makes it transparent.
+function _amf_phong(rgba::NTuple{4,Float64})
     try
-        return MeshPhongMaterial(; color=Color3(rgb...), transparent=a != 1.0, opacity=a)
+        return MeshPhongMaterial(; color=Color3(rgba[1], rgba[2], rgba[3]),
+                                 transparent=rgba[4] != 1.0, opacity=rgba[4])
     catch err
         err isa ArgumentError || rethrow()
-        _amf_error("colour $((rgb..., a)): " * err.msg)
+        _amf_error("colour $rgba: " * err.msg)
     end
 end
 
@@ -2641,152 +2225,175 @@ mutable struct _AMFMesh
     color::Union{Nothing,NTuple{4,Float64}}
 end
 
+# Interned ids of the element names AMFLoader compares (0 when unused).
+struct _AMFNames
+    metadata::Int
+    material::Int
+    object::Int
+    color::Int
+    mesh::Int
+    vertices::Int
+    vertex::Int
+    coordinates::Int
+    normal::Int
+    volume::Int
+    triangle::Int
+    xyz::NTuple{3,Int}
+    nxyz::NTuple{3,Int}
+    v123::NTuple{3,Int}
+end
+
+_AMFNames(doc::_XMLDoc) = _AMFNames(
+    _xml_id(doc, "metadata"), _xml_id(doc, "material"), _xml_id(doc, "object"),
+    _xml_id(doc, "color"), _xml_id(doc, "mesh"), _xml_id(doc, "vertices"), _xml_id(doc, "vertex"),
+    _xml_id(doc, "coordinates"), _xml_id(doc, "normal"), _xml_id(doc, "volume"),
+    _xml_id(doc, "triangle"), (_xml_id(doc, "x"), _xml_id(doc, "y"), _xml_id(doc, "z")),
+    (_xml_id(doc, "nx"), _xml_id(doc, "ny"), _xml_id(doc, "nz")),
+    (_xml_id(doc, "v1"), _xml_id(doc, "v2"), _xml_id(doc, "v3")))
+
+function _amf_xyz!(out::Vector{Float64}, doc::_XMLDoc, e::Int, ids::NTuple{3,Int},
+                   names::NTuple{3,String}, what::String)
+    for k in 1:3
+        d = _amf_first_descendant(doc, e, ids[k])
+        d == 0 && _amf_error("<$(_xml_node_name(doc, e))> has no <$(names[k])>")
+        push!(out, _amf_number(doc, d, what, names[k]))
+    end
+    return out
+end
+
 # loadMeshVertices (AMFLoader.js:301): each <vertex> has one <coordinates>
-# and at most one <normal>.
-function _amf_vertices!(mesh::_AMFMesh, doc::_XMLDoc, e::Int)
-    v = e + 1
-    while v <= doc.stop[e]
-        if _xml_is(doc, v, "vertex")
-            ncoord = nnormal = 0
-            c = v + 1
-            while c <= doc.stop[v]
-                if _xml_is(doc, c, "coordinates")
-                    ncoord += 1
-                    for word in ("x", "y", "z")
-                        push!(mesh.positions, _amf_child_number(doc, c, word, "coordinate"))
-                    end
-                elseif _xml_is(doc, c, "normal")
-                    nnormal += 1
-                    for word in ("nx", "ny", "nz")
-                        push!(mesh.normals, _amf_child_number(doc, c, word, "normal"))
-                    end
-                end
-                c = doc.stop[c] + 1
+# and at most one <normal> (three.js pushes whatever it finds, so another
+# count shifts every later vertex).
+function _amf_vertices!(mesh::_AMFMesh, doc::_XMLDoc, e::Int, n::_AMFNames)
+    for v in _xml_children(doc, e)
+        _amf_is(doc, v, n.vertex) || continue
+        ncoord = nnormal = 0
+        for c in _xml_children(doc, v)
+            if _amf_is(doc, c, n.coordinates)
+                ncoord += 1
+                _amf_xyz!(mesh.positions, doc, c, n.xyz, ("x", "y", "z"), "coordinate")
+            elseif _amf_is(doc, c, n.normal)
+                nnormal += 1
+                _amf_xyz!(mesh.normals, doc, c, n.nxyz, ("nx", "ny", "nz"), "normal")
             end
-            ncoord == 1 && nnormal <= 1 ||
-                _amf_error("a <vertex> needs one <coordinates> and at most one <normal>")
         end
-        v = doc.stop[v] + 1
+        ncoord == 1 && nnormal <= 1 ||
+            _amf_error("a <vertex> needs one <coordinates> and at most one <normal>")
     end
     return mesh
 end
 
-function _amf_index(doc::_XMLDoc, t::Int, word::String)
-    d = _xml_descendant(doc, t, word)
-    d == 0 && _amf_error("a <triangle> has no <$word>")
-    v = _amf_number(doc, d, "vertex index", word)
-    isinteger(v) && 0 <= v < 2.0^53 || _amf_error("vertex index <$word> $v is not a non-negative integer")
-    return Int(v)
-end
-
-# loadMeshVolume (AMFLoader.js:257).
-function _amf_volume(doc::_XMLDoc, e::Int)
+# loadMeshVolume (AMFLoader.js:257). setIndex converts the index texts with
+# Number and then to integers; one that is not a whole number below 2^32 is
+# corrupt (three.js truncates or wraps it).
+function _amf_volume(doc::_XMLDoc, e::Int, n::_AMFNames)
     triangles = Int[]
-    t = e + 1
-    while t <= doc.stop[e]
-        if _xml_is(doc, t, "triangle")
-            for word in ("v1", "v2", "v3")
-                push!(triangles, _amf_index(doc, t, word))
-            end
+    for t in _xml_children(doc, e)
+        _amf_is(doc, t, n.triangle) || continue
+        for k in 1:3
+            d = _amf_first_descendant(doc, t, n.v123[k])
+            d == 0 && _amf_error("a <triangle> has no <v$k>")
+            v = _amf_number(doc, d, "vertex index", ("v1", "v2", "v3")[k])
+            isinteger(v) && 0 <= v < 2.0^32 ||
+                _amf_error("vertex index <v$k> $v is not a non-negative integer")
+            push!(triangles, Int(v))
         end
-        t = doc.stop[t] + 1
     end
-    return _AMFVolume(_xml_attr_string(doc, e, "materialid"), triangles)
+    return _AMFVolume(_xml_attr(doc, e, "materialid"), triangles)
 end
 
-# JavaScript object keys that are array indices ("0", "17", not "017")
-# enumerate first, in ascending order; -1 for other keys.
-function _amf_array_index(id::String)
-    b = codeunits(id)
-    (isempty(b) || length(b) > 10) && return -1
-    (b[1] == UInt8('0') && length(b) > 1) && return -1
-    v = _mf_parse_count(b, 1, length(b))
-    return 0 <= v <= 4294967294 ? v : -1
-end
-
+# loadDocument (AMFLoader.js:96): a zip archive (magic "PK") holds the
+# document as its first entry, in JavaScript key order of unzipSync's result,
+# whose lowercased name ends in ".amf", or else its last entry. TextDecoder
+# reads the bytes as UTF-8 and DOMParser parses them.
 function _amf_document(bytes::Vector{UInt8})
-    length(bytes) >= 2 && bytes[1] == UInt8('P') && bytes[2] == UInt8('K') || return bytes
-    entries = _zip_entries(bytes, "AMF")
-    # The first entry named *.amf (AMFLoader.js:123); a later entry with the
-    # same name replaces its data, as unzipSync's result object does.
-    k = findfirst(x -> endswith(_mf_ascii_lowercase(x.name), ".amf"), entries)
-    k === nothing && _amf_error("the zip archive holds no .amf file")
-    j = findlast(x -> x.name == entries[k].name, entries)
-    return _zip_read(bytes, entries[j], "AMF")
+    if length(bytes) >= 2 && bytes[1] == UInt8('P') && bytes[2] == UInt8('K')
+        text = _amf_relabel() do
+            zip = _zip_archive(bytes)
+            keys = _js_key_order(zip.names)
+            isempty(keys) && _amf_error("the zip archive has no entries")
+            k = findfirst(name -> endswith(_mf_ascii_lowercase(name), ".amf"), keys)
+            name = keys[k === nothing ? length(keys) : k]
+            String(_zip_read(zip, name, Ref(_TMF_MAX_INFLATED)))
+        end
+    else
+        text = String(copy(bytes))
+    end
+    doc = _xml_parse(text, "AMF")
+    _mf_ascii_lowercase(_xml_node_name(doc, doc.root)) == "amf" ||
+        _amf_error("the root element is <$(_xml_node_name(doc, doc.root))>, not <amf>")
+    return doc
 end
+
+_amf_check_key(id::String, what::String) =
+    id in _JS_OBJECT_PROTOTYPE_KEYS &&
+        _amf_error("$what id $(repr(id)) is a JavaScript Object.prototype key, which AMFLoader cannot store")
 
 function _amf_parse(bytes::Vector{UInt8})
-    doc = _xml_parse(_amf_document(bytes), "AMF")
-    root = 1
-    _mf_ascii_lowercase(String(doc.src[doc.name_first[root]:doc.name_last[root]])) == "amf" ||
-        _amf_error("the root element is not <amf>")
-    unit = _xml_attr_string(doc, root, "unit")
-    scale = get(_AMF_UNITS, unit === nothing ? "millimeter" : _mf_ascii_lowercase(unit), 1.0)
+    doc = _amf_document(bytes)
+    n = _AMFNames(doc)
+    root = doc.root
+    unit_attr = _xml_attr(doc, root, "unit")
+    unit = unit_attr === nothing ? "millimeter" : _mf_ascii_lowercase(unit_attr)
+    unit in _JS_OBJECT_PROTOTYPE_KEYS &&
+        _amf_error("unit $(repr(unit_attr)) is a JavaScript Object.prototype key, which AMFLoader reads as a scale")
+    scale = get(_AMF_UNITS, unit, 1.0)
     name, author = "", ""
     materials = Dict{String,@NamedTuple{name::String, material::MeshPhongMaterial}}()
     objects = Dict{String,Tuple{String,Vector{_AMFMesh}}}()
     order = String[]
-    child = root + 1
-    while child <= doc.stop[root]
-        if _xml_is(doc, child, "metadata")
-            type = _amf_metadata_type(doc, child)
-            type == "name" && (name = _xml_text_string(doc, child))
-            type == "author" && (author = _xml_text_string(doc, child))
-        elseif _xml_is(doc, child, "material")
+    for child in _xml_children(doc, root)
+        if _amf_is(doc, child, n.metadata)
+            _amf_metadata_is(doc, child, "name") && (name = _xml_text(doc, child, "AMF"))
+            _amf_metadata_is(doc, child, "author") && (author = _xml_text(doc, child, "AMF"))
+        elseif _amf_is(doc, child, n.material)
             # loadMaterials (AMFLoader.js:180)
-            id = _xml_attr_string(doc, child, "id")
+            id = _xml_attr(doc, child, "id")
             id === nothing && _amf_error("a <material> has no id")
+            _amf_check_key(id, "material")
             mname = "AMF Material"
             color = (1.0, 1.0, 1.0, 1.0)
-            c = child + 1
-            while c <= doc.stop[child]
-                if _xml_is(doc, c, "metadata")
-                    _amf_metadata_type(doc, c) == "name" && (mname = _xml_text_string(doc, c))
-                elseif _xml_is(doc, c, "color")
+            for c in _xml_children(doc, child)
+                if _amf_is(doc, c, n.metadata)
+                    _amf_metadata_is(doc, c, "name") && (mname = _xml_text(doc, c, "AMF"))
+                elseif _amf_is(doc, c, n.color)
                     color = _amf_color(doc, c)
                 end
-                c = doc.stop[c] + 1
             end
-            materials[id] = (name=mname, material=_amf_phong(color[1:3], color[4]))
-        elseif _xml_is(doc, child, "object")
+            materials[id] = (name=mname, material=_amf_phong(color))
+        elseif _amf_is(doc, child, n.object)
             # loadObject (AMFLoader.js:347)
-            id = _xml_attr_string(doc, child, "id")
+            id = _xml_attr(doc, child, "id")
             id === nothing && _amf_error("an <object> has no id")
+            _amf_check_key(id, "object")
             oname = "amfobject"
             meshes = _AMFMesh[]
             color = nothing
-            c = child + 1
-            while c <= doc.stop[child]
-                if _xml_is(doc, c, "metadata")
-                    _amf_metadata_type(doc, c) == "name" && (oname = _xml_text_string(doc, c))
-                elseif _xml_is(doc, c, "color")
+            for c in _xml_children(doc, child)
+                if _amf_is(doc, c, n.metadata)
+                    _amf_metadata_is(doc, c, "name") && (oname = _xml_text(doc, c, "AMF"))
+                elseif _amf_is(doc, c, n.color)
                     color = _amf_color(doc, c)
-                elseif _xml_is(doc, c, "mesh")
+                elseif _amf_is(doc, c, n.mesh)
                     mesh = _AMFMesh(Float64[], Float64[], _AMFVolume[], color)
-                    m = c + 1
-                    while m <= doc.stop[c]
-                        if _xml_is(doc, m, "vertices")
-                            _amf_vertices!(mesh, doc, m)
-                        elseif _xml_is(doc, m, "volume")
-                            push!(mesh.volumes, _amf_volume(doc, m))
+                    for m in _xml_children(doc, c)
+                        if _amf_is(doc, m, n.vertices)
+                            _amf_vertices!(mesh, doc, m, n)
+                        elseif _amf_is(doc, m, n.volume)
+                            push!(mesh.volumes, _amf_volume(doc, m, n))
                         end
-                        m = doc.stop[m] + 1
                     end
                     push!(meshes, mesh)
                 end
-                c = doc.stop[c] + 1
             end
             haskey(objects, id) || push!(order, id)
             objects[id] = (oname, meshes)
         end
-        child = doc.stop[child] + 1
     end
-    numeric = sort!([id for id in order if _amf_array_index(id) >= 0]; by=_amf_array_index)
-    order = [numeric; [id for id in order if _amf_array_index(id) < 0]]
     # The default material, 0xaaaaff (sRGB) in the linear working space.
-    default_rgb = (_srgb_texel_to_linear(0xaa / 255), _srgb_texel_to_linear(0xaa / 255), 1.0)
+    default_rgba = (_srgb_texel_to_linear(0xaa / 255), _srgb_texel_to_linear(0xaa / 255), 1.0, 1.0)
     scene = Group(; name=name)
-    for id in order
+    for id in _js_key_order(order)          # for ( const id in amfObjects )
         oname, meshes = objects[id]
         group = Group(; name=oname)
         for mesh in meshes
@@ -2801,8 +2408,7 @@ function _amf_parse(bytes::Vector{UInt8})
                 len = sqrt(x * x + y * y + z * z)
                 len > 0 && (normals[3i - 2] = x / len; normals[3i - 1] = y / len; normals[3i] = z / len)
             end
-            fallback = mesh.color === nothing ? _amf_phong(default_rgb, 1.0) :
-                       _amf_phong(mesh.color[1:3], mesh.color[4])
+            fallback = _amf_phong(mesh.color === nothing ? default_rgba : mesh.color)
             for volume in mesh.volumes
                 tri = volume.triangles
                 indices = Vector{Int}(undef, length(tri))
@@ -2811,7 +2417,10 @@ function _amf_parse(bytes::Vector{UInt8})
                     indices[k] = tri[k] + 1
                 end
                 geo = BufferGeometry(copy(positions), copy(normals), Float64[], indices, nv, length(tri) ÷ 3)
-                entry = volume.material_id === nothing ? nothing : get(materials, volume.material_id, nothing)
+                mid = volume.material_id
+                mid === nothing || !(mid in _JS_OBJECT_PROTOTYPE_KEYS) ||
+                    _amf_error("object $(repr(id)): materialid $(repr(mid)) is a JavaScript Object.prototype key")
+                entry = mid === nothing ? nothing : get(materials, mid, nothing)
                 material = entry === nothing ? fallback : entry.material
                 add!(group, Mesh(geo, material; name="", flat_shading=true))
             end
@@ -2823,18 +2432,24 @@ end
 
 """
     parse_amf(bytes) -> (; group, author, materials)
+    parse_amf(text) -> (; group, author, materials)
 
 Parse an Additive Manufacturing File as three.js `AMFLoader.parse` does: a
 plain `<amf>` XML document, or a zip archive (stored or DEFLATE entries) whose
-first `.amf` entry is that document. `group` is named by the document's
-`name` metadata and holds one `Group` per `<object>` (named by its `name`
-metadata, else "amfobject"; objects with array-index ids come first in
-ascending order, then the others in document order, as a JavaScript object
-enumerates them), and in it one `Mesh` per `<volume>` with `flat_shading=true`:
-the mesh's vertices scaled from the document `unit` to millimetres, its
-normals (normalized), and the volume's triangles. A volume takes the material
-its `materialid` names, else the object's colour (the last `<color>` before
-the mesh) on a `MeshPhongMaterial`, else three.js's default 0xaaaaff. A
+first `.amf` entry (or, without one, its last entry) is that document. The
+bytes are decoded as UTF-8 with malformed sequences replaced, as `TextDecoder`
+does, and the document is parsed as `DOMParser` parses XML. `group` is named
+by the document's `name` metadata and holds one `Group` per `<object>` (named
+by its `name` metadata, else "amfobject"; objects with array-index ids come
+first in ascending order, then the others in document order, as a JavaScript
+object enumerates them), and in it one `Mesh` per `<volume>` with
+`flat_shading=true`: the mesh's vertices scaled from the document `unit`
+(millimeter, inch, feet, meter or micron; any other unit is millimetres) to
+millimetres, its normals (normalized), and the volume's triangles. A volume
+takes the material its `materialid` names, else the object's colour (the last
+`<color>` before the mesh) on a `MeshPhongMaterial`, else three.js's default
+0xaaaaff. Numbers are read as JavaScript `Number` reads the element text
+(surrounding whitespace ignored, empty text is 0, `0x` literals allowed). A
 colour with alpha other than 1 is transparent with that opacity. `author` is
 the `author` metadata (three.js `userData.author`) and `materials` maps each
 material id to its `name` metadata ("AMF Material" without one) and material.
@@ -2842,21 +2457,22 @@ Each volume's geometry has its own copy of the mesh's positions and normals
 (three.js clones them, AMFLoader.js:510).
 
 Differences from `AMFLoader`: an alpha written as 1 is opaque (three.js
-compares the text "1" with the number 1, AMFLoader.js:247 and :214, and so makes every
-material with an alpha transparent); a volume without `materialid` takes the
-object's material (three.js looks up the id "null", AMFLoader.js:518); only
-the chosen zip entry is decompressed, and its size and CRC-32 are checked.
-Values keep full precision (three.js stores 32-bit floats). Instead of a
-null document, NaN values or a TypeError, an `ArgumentError` is raised for XML
-that is not well formed (a DOCTYPE internal subset is refused), a root other
-than `<amf>`, a material or object without an id, a vertex without exactly one
-`<coordinates>` or with several normals, normals on only some vertices, a
-coordinate, normal or colour that is not a finite number, a triangle without
-`v1`, `v2` and `v3`, an index that is not a non-negative integer below the
-vertex count, an opacity outside [0, 1], a zip archive without an `.amf`
-entry, zip64 or encrypted entries, and an entry that is truncated, does not
-inflate to its declared size (more than 1032 times its compressed size is
-refused before inflating) or fails its CRC.
+compares the text "1" with the number 1, AMFLoader.js:214 and :492, and so
+makes every material with an `<a>` transparent; the AMF format, ISO/ASTM 52915,
+defines alpha 1 as opaque); a volume without `materialid` takes the object's
+material (three.js looks up the id "null", AMFLoader.js:518). Values keep full
+precision (three.js stores 32-bit floats). Instead of a null document, NaN
+values or a TypeError, an `ArgumentError` is raised for XML that `DOMParser`
+rejects (and a DOCTYPE, or nesting deeper than 512 elements), a root other
+than `<amf>`, a material or object without an id, an id, `materialid` or unit
+that is an `Object.prototype` key such as "constructor", a vertex without
+exactly one `<coordinates>` or with several normals, normals on only some
+vertices, a coordinate, normal or colour that is not a finite number, a
+triangle without `v1`, `v2` and `v3`, an index that is not a non-negative
+integer below the vertex count, an opacity outside [0, 1], an empty zip
+archive, zip entries that are encrypted, use another compression method, are
+truncated or do not inflate to their declared size, and more than 2^30 bytes
+inflated.
 """
 parse_amf(bytes::AbstractVector{UInt8}) =
     _amf_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))
@@ -2917,17 +2533,16 @@ end
     return p
 end
 
-# One line, bytes[f:l] of String storage (so numbers parse without copying),
-# with its comments already removed.
-function _gcode_line!(state::_GCodeState, layers::Vector{_GCodeLayer}, line::AbstractVector{UInt8},
+# One line, text[f:l], with its comments already removed.
+function _gcode_line!(state::_GCodeState, layers::Vector{_GCodeLayer}, text::String,
                       f::Int, l::Int, lineno::Int)
+    line = codeunits(text)
     # A CR LF line end leaves a CR, which would hide a bare command.
     l >= f && line[l] == 0x0d && (l -= 1)
     # Tokens split at single spaces; the first is the command.
     q = _gcode_space(line, f, l)
     cf, cl = f, q - 1
     value = (0.0, 0.0, 0.0, 0.0)
-    ok = (false, false, false, false)
     present = (false, false, false, false)
     while q <= l
         tf = q + 1
@@ -2938,15 +2553,14 @@ function _gcode_line!(state::_GCodeState, layers::Vector{_GCodeLayer}, line::Abs
         k = key == UInt8('x') ? 1 : key == UInt8('y') ? 2 : key == UInt8('z') ? 3 :
             key == UInt8('e') ? 4 : 0
         k == 0 && continue
-        v, good = _mf_js_parse_float(line, tf + 1, tl)
-        value = Base.setindex(value, v, k)
-        ok = Base.setindex(ok, good, k)
+        # args[key] = parseFloat(token.substring(1)); a repeated key keeps the last.
+        value = Base.setindex(value, _js_parse_float(text, tf + 1, tl), k)
         present = Base.setindex(present, true, k)
     end
     moving = _gcode_cmd_is(line, cf, cl, "G0") || _gcode_cmd_is(line, cf, cl, "G1")
     if moving || _gcode_cmd_is(line, cf, cl, "G92")
         for k in 1:4
-            present[k] && !ok[k] &&
+            present[k] && !isfinite(value[k]) &&
                 _gcode_error("line $lineno: argument $("XYZE"[k]) is not a finite number")
         end
     end
@@ -2992,7 +2606,18 @@ function _gcode_line!(state::_GCodeState, layers::Vector{_GCodeLayer}, line::Abs
     return nothing
 end
 
-function _gcode_parse(bytes::Base.CodeUnits{UInt8,String}, split_layer::Bool)
+# Byte length of the line terminator other than LF that starts at b[p]: CR,
+# U+2028 or U+2029 (what the regular expression `.` does not match), or 0.
+@inline function _gcode_terminator(b::AbstractVector{UInt8}, p::Int, last::Int)
+    @inbounds c = b[p]
+    c == 0x0d && return 1
+    c == 0xe2 && p + 2 <= last && @inbounds(b[p + 1]) == 0x80 &&
+        (@inbounds(b[p + 2]) == 0xa8 || @inbounds(b[p + 2]) == 0xa9) && return 3
+    return 0
+end
+
+function _gcode_parse(text::String, split_layer::Bool)
+    bytes = codeunits(text)
     n = length(bytes)
     state = _GCodeState(0.0, 0.0, 0.0, 0.0, false, false, false)
     layers = _GCodeLayer[]
@@ -3002,44 +2627,45 @@ function _gcode_parse(bytes::Base.CodeUnits{UInt8,String}, split_layer::Bool)
         nl = first <= n ? something(findnext(==(0x0a), bytes, first), n + 1) : n + 1
         last = nl - 1
         lineno += 1
-        # data.replace(/;.+/g, ''): a ';' and the characters after it up to a
-        # line terminator (CR here), when there is at least one. Usually the
-        # comment ends the line and the line is cut there; text after a CR
-        # inside the line survives, and then the line is rebuilt.
+        # data.replace(/;.+/g, ''): a ';' followed by at least one character
+        # that is not a line terminator is removed with the characters after
+        # it up to the next terminator. Usually the comment ends the line and
+        # the line is cut there; text after a terminator inside the line
+        # survives, and then the line is rebuilt.
         cut = 0
         @inbounds for p in first:(last - 1)
-            if bytes[p] == UInt8(';') && bytes[p + 1] != 0x0d
+            if bytes[p] == UInt8(';') && _gcode_terminator(bytes, p + 1, last) == 0
                 cut = p
                 break
             end
         end
-        cr = false
+        inner = false
         if cut != 0
             @inbounds for p in (cut + 1):last
-                bytes[p] == 0x0d && (cr = true; break)
+                _gcode_terminator(bytes, p, last) != 0 && (inner = true; break)
             end
         end
         if cut == 0
-            _gcode_line!(state, layers, bytes, first, last, lineno)
-        elseif !cr
-            _gcode_line!(state, layers, bytes, first, cut - 1, lineno)
+            _gcode_line!(state, layers, text, first, last, lineno)
+        elseif !inner
+            _gcode_line!(state, layers, text, first, cut - 1, lineno)
         else
-            kept = UInt8[]
+            kept = IOBuffer()
             p = first
             while p <= last
                 c = bytes[p]
-                if c == UInt8(';') && p < last && bytes[p + 1] != 0x0d
+                if c == UInt8(';') && p < last && _gcode_terminator(bytes, p + 1, last) == 0
                     p += 1
-                    while p <= last && bytes[p] != 0x0d
+                    while p <= last && _gcode_terminator(bytes, p, last) == 0
                         p += 1
                     end
                     continue
                 end
-                push!(kept, c)
+                write(kept, c)
                 p += 1
             end
-            rebuilt = codeunits(String(kept))
-            _gcode_line!(state, layers, rebuilt, 1, length(rebuilt), lineno)
+            rebuilt = String(take!(kept))
+            _gcode_line!(state, layers, rebuilt, 1, ncodeunits(rebuilt), lineno)
         end
         first = nl + 1
     end
@@ -3100,7 +2726,7 @@ positions three.js produces for an `X`, `Y`, `Z` or `E` argument of a move or
 `G92` that is not a finite number, and for positions that overflow.
 """
 parse_gcode(text::AbstractString; split_layer::Bool=false) =
-    _gcode_parse(codeunits(String(text)), split_layer)
+    _gcode_parse(String(text), split_layer)
 
 """
     load_gcode(path; split_layer=false) -> Group
