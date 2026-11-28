@@ -4,7 +4,252 @@
 # animation, and line-based scene helpers.
 # --------------------------------------------------------------------------
 
+# ========================== Event dispatcher ==========================
+
+"""
+    EventDispatcher()
+
+A listener registry reproducing three.js `EventDispatcher`
+(src/core/EventDispatcher.js): [`add_event_listener!`](@ref),
+[`has_event_listener`](@ref), [`remove_event_listener!`](@ref) and
+[`dispatch_event!`](@ref) accept an `EventDispatcher` or an object that
+carries one: every camera control (`OrbitControls`, `MapControls`,
+`TrackballControls`, `FlyControls`, `FirstPersonControls`,
+`PointerLockControls`, `DragControls`, `TransformControls`,
+`ArcballControls`) and `AnimationActionMixer`. Listeners are kept per event
+type (a `Symbol`) in the order they were added; the registry is created on
+the first `add_event_listener!`, so a dispatcher nobody listens to costs one
+`nothing` check per event.
+
+The controls dispatch the events of their three.js counterparts, with the
+same types, at the same points and in the same order; each event is a
+`NamedTuple` with `type` and `target` (the controls):
+
+- `OrbitControls`/`MapControls`: `:start` when a pointer, touch or wheel
+  gesture begins, `:end` when it ends, `:change` from `orbit_update!` (and the
+  gesture handlers, keys, `orbit_set!`, `orbit_rotate!`, `orbit_zoom!`,
+  `orbit_pan!`) when the camera moved or turned by more than three.js `_EPS`,
+  the target moved or the zoom changed, and from `orbit_reset!`.
+- `TrackballControls`: `:start`/`:end` around pointer, touch and wheel
+  gestures, `:change` when an update (or `trackball_rotate!`, `_zoom!`,
+  `_pan!`) moves the camera, and from `trackball_reset!`.
+- `FlyControls`: `:change` when `fly_update!`, `fly_translate!` or
+  `fly_rotate!` moves or turns the camera.
+- `PointerLockControls`: `:lock`, `:unlock` from `pointerlock_lock!` and
+  `pointerlock_unlock!`, `:change` from `pointerlock_move!`.
+- `DragControls`: `:dragstart`, `:drag`, `:dragend`, `:hoveron` and
+  `:hoveroff`, each with `object`, from the pointer handlers and
+  `drag_start!`, `drag_pick_start!`, `drag_move!` and `drag_end!`.
+- `TransformControls`: `Symbol("<property>-changed")` with `value` (for
+  `object`, `mode`, `space`, `axis`, `enabled`, `dragging`,
+  `translationSnap`, `rotationSnap`, `scaleSnap`) followed by `:change`;
+  `:mouseDown` and `:mouseUp` with `mode` from
+  [`transform_pointer_down!`](@ref) and [`transform_pointer_up!`](@ref);
+  `:change` then `:objectChange` from `transform_apply!` and
+  [`transform_reset!`](@ref).
+- `ArcballControls`: `:start`, `:change` and `:end` from its gesture
+  handlers, wheel, animations and state setters, dispatched when the call
+  completes; a call that raises `ArgumentError` and restores the controls
+  dispatches none.
+- `FirstPersonControls` dispatches nothing, like three.js.
+
+Pass the controls themselves to `add_event_listener!`, not their `events`
+field: Orbit, Trackball and Fly controls test for `:change` only while they
+have listeners, and adding the first one takes the camera's current pose as
+the pose of the last `:change`.
+"""
+mutable struct EventDispatcher
+    # three.js `_listeners`: `nothing` until the first addEventListener.
+    listeners::Union{Nothing, Dict{Symbol, Vector{Any}}}
+    EventDispatcher() = new(nothing)
+    EventDispatcher(listeners::Dict{Symbol, Vector{Any}}) = new(listeners)
+end
+
+_event_dispatcher(dispatcher::EventDispatcher) = dispatcher
+_event_dispatcher(target) = throw(ArgumentError(
+    "a $(typeof(target)) is not an event dispatcher; use an EventDispatcher, a camera control or an AnimationActionMixer"))
+
+@noinline function _throw_uncallable_listener(listener)
+    throw(ArgumentError("an event listener must be callable, got a $(typeof(listener))"))
+end
+
+# EventDispatcher.js addEventListener: `indexOf(listener) === -1` before the
+# push, so a listener added twice is stored once (`===` is the identity test).
+function _add_listener!(list::Vector{Any}, listener)
+    any(l -> l === listener, list) || push!(list, listener)
+    return list
+end
+
+# EventDispatcher.js removeEventListener: `splice(indexOf(listener), 1)`.
+function _remove_listener!(list::Vector{Any}, listener)
+    k = findfirst(l -> l === listener, list)
+    k === nothing || deleteat!(list, k)
+    return list
+end
+
+"""
+    add_event_listener!(target, type::Symbol, listener) -> target
+
+Register `listener` for events of `type` on `target` (an
+[`EventDispatcher`](@ref) or an object carrying one; three.js
+`EventDispatcher.addEventListener`). `listener(event)` is called by every
+later [`dispatch_event!`](@ref) of that type, in the order the listeners were
+added. A listener already registered for `type` (by `===`) is not added a
+second time. Throws `ArgumentError` when `listener` has no methods (is not
+callable) or `target` carries no dispatcher.
+"""
+function add_event_listener!(target, type::Symbol, listener)
+    dispatcher = _event_dispatcher(target)
+    isempty(methods(listener)) && _throw_uncallable_listener(listener)
+    listeners = dispatcher.listeners
+    if listeners === nothing
+        listeners = Dict{Symbol, Vector{Any}}()
+        dispatcher.listeners = listeners
+        _start_event_tracking!(target)
+    end
+    _add_listener!(get!(() -> Any[], listeners, type), listener)
+    return target
+end
+
+"""
+    has_event_listener(target, type::Symbol, listener) -> Bool
+
+Whether `listener` is registered for `type` events of `target` (three.js
+`EventDispatcher.hasEventListener`).
+"""
+function has_event_listener(target, type::Symbol, listener)
+    listeners = _event_dispatcher(target).listeners
+    listeners === nothing && return false
+    list = get(listeners, type, nothing)
+    return list !== nothing && any(l -> l === listener, list)
+end
+
+"""
+    remove_event_listener!(target, type::Symbol, listener) -> target
+
+Unregister `listener` from `type` events of `target` (three.js
+`EventDispatcher.removeEventListener`); a listener that is not registered is
+ignored.
+"""
+function remove_event_listener!(target, type::Symbol, listener)
+    listeners = _event_dispatcher(target).listeners
+    listeners === nothing && return target
+    list = get(listeners, type, nothing)
+    list === nothing || _remove_listener!(list, listener)
+    return target
+end
+
+_event_type(event::NamedTuple) = _checked_event_type(get(event, :type, nothing))
+_event_type(event::AbstractDict{Symbol}) = _checked_event_type(get(event, :type, nothing))
+_event_type(event) = throw(ArgumentError(
+    "an event must be a NamedTuple or an AbstractDict{Symbol} with a :type entry, got a $(typeof(event))"))
+_checked_event_type(type::Symbol) = type
+_checked_event_type(type) = throw(ArgumentError(
+    "an event's :type must be a Symbol, got $(repr(type))"))
+
+# EventDispatcher.js dispatchEvent: `event.target = this`, the listeners of a
+# copy of the list (`slice(0)`: one added during the dispatch is not called,
+# one removed during it still is), then `event.target = null`. A NamedTuple
+# cannot be changed, so each listener receives it with `target` merged in; a
+# mutable dictionary gets `:target` set for the dispatch and `nothing` after.
+@noinline function _call_listeners(target, list::Vector{Any}, event::NamedTuple)
+    # Nobody to call and nothing to reset: skipping the copy keeps a type
+    # whose listeners were all removed free of allocation.
+    isempty(list) && return nothing
+    delivered = merge(event, (target=target,))
+    for listener in copy(list)
+        listener(delivered)
+    end
+    return nothing
+end
+
+@noinline function _call_listeners(target, list::Vector{Any}, event::AbstractDict{Symbol})
+    event[:target] = target
+    for listener in copy(list)
+        listener(event)
+    end
+    event[:target] = nothing
+    return nothing
+end
+
+"""
+    dispatch_event!(target, event) -> nothing
+
+Call the listeners registered for `event`'s type on `target` (three.js
+`EventDispatcher.dispatchEvent`). `event` is a `NamedTuple` or an
+`AbstractDict{Symbol}` whose `:type` is a `Symbol`. The listeners run in the
+order they were added, on a copy of the list taken when the dispatch starts:
+a listener added during the dispatch is first called by the next one, and a
+listener removed during it is still called by this one. Each listener
+receives the event with `target` set to `target`: a `NamedTuple` is passed as
+`merge(event, (target=target,))`; a dictionary has `event[:target] = target`
+during the dispatch and `nothing` after it (three.js sets `event.target` to
+`null`), unless a listener throws, which, as in three.js, ends the dispatch
+with the exception and leaves `:target` set.
+"""
+function dispatch_event!(target, event)
+    dispatcher = _event_dispatcher(target)
+    type = _event_type(event)
+    listeners = dispatcher.listeners
+    listeners === nothing && return nothing
+    list = get(listeners, type, nothing)
+    list === nothing && return nothing
+    return _call_listeners(target, list, event)
+end
+
+# Events of the controls: free when nothing listens (one field load and a
+# `nothing` test), otherwise dispatched with the event built off the hot path.
+@inline function _emit!(target, type::Symbol)
+    _event_dispatcher(target).listeners === nothing && return nothing
+    return _emit_event!(target, (type=type,))
+end
+
+@inline function _emit!(target, event::NamedTuple)
+    _event_dispatcher(target).listeners === nothing && return nothing
+    return _emit_event!(target, event)
+end
+
+@noinline _emit_event!(target, event::NamedTuple) = dispatch_event!(target, event)
+
+# Called by add_event_listener! when `target` gets its first listener.
+_start_event_tracking!(target) = nothing
+
+# OrbitControls, TrackballControls and FlyControls dispatch :change when the
+# camera moved or turned since the pose of their last :change (three.js
+# _lastPosition and its siblings). That test only runs while the controls have
+# listeners: without them nobody can observe it, so a call costs what it cost
+# before controls had events. A call made without listeners marks the
+# remembered pose stale instead; three.js would have kept it within _EPS of
+# the camera, so adding the first listener takes the camera's current pose
+# (see _start_event_tracking!). A camera moved by assignment between the last
+# such call and that first listener is therefore not reported, where three.js
+# would report it at the next update.
+@inline function _change_tracking(controls)
+    controls.events.listeners === nothing || return true
+    controls.last_pose_stale || (controls.last_pose_stale = true)
+    return false
+end
+
 # ========================== Camera controls ==========================
+
+"""
+    AbstractControls
+
+Supertype of the camera controls (three.js `Controls`, src/extras/Controls.js):
+`OrbitControls` (and `MapControls`), `TrackballControls`, `FlyControls`,
+`FirstPersonControls`, `PointerLockControls`, `DragControls`,
+`TransformControls` and `ArcballControls`. Each has the `Controls`
+properties `camera` (three.js `object`) and `enabled` (while `false` the
+input functions and updates leave the camera alone; every constructor takes
+an `enabled` keyword) and carries the [`EventDispatcher`](@ref) state that
+[`add_event_listener!`](@ref) and the other event functions use. three.js
+`Controls.connect`, `disconnect` and `dispose` attach and detach DOM
+listeners; Diff3D controls receive their input through function calls, so
+there is nothing to connect.
+"""
+abstract type AbstractControls end
+
+_event_dispatcher(controls::AbstractControls) = controls.events
 
 @noinline function _throw_control_finite(label::String)
     throw(ArgumentError("$label must be finite"))
@@ -32,10 +277,29 @@ const _CONTROL_RAD2DEG = 180.0 / Float64(π)
 
 const _OrbitCamera = Union{PerspectiveCamera, OrthographicCamera}
 
+# The camera fields `object.position` and `object.quaternion` of three.js
+# derive from: the :change tests of the controls keep views instead of
+# quaternions, and turn a view into a quaternion only when a camera that has
+# not moved may have turned.
+struct _ControlView
+    position::Vec3{Float64}
+    target::Vec3{Float64}
+    up::Vec3{Float64}
+    rotation::Euler{Float64}
+    rotation_driven::Bool
+end
+
+_control_view(cam::AbstractCamera) =
+    _ControlView(cam.position, cam.target, cam.up, cam.rotation, cam.rotation_driven)
+
+# The origin with the identity orientation (a rotation-driven view at rest).
+const _CONTROL_IDENTITY_VIEW = _ControlView(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0),
+                                            Vec3(0.0, 1.0, 0.0), Euler(), true)
+
 _orbit_camera_kind(::PerspectiveCamera) = :PerspectiveCamera
 _orbit_camera_kind(::OrthographicCamera) = :OrthographicCamera
 
-mutable struct OrbitControls
+mutable struct OrbitControls <: AbstractControls
     camera::_OrbitCamera
     target::Vec3{Float64}
     enabled::Bool
@@ -113,7 +377,28 @@ mutable struct OrbitControls
     perform_cursor_zoom::Bool
     mouse::NTuple{2, Float64}
     dolly_direction::Vec3{Float64}
+    # three.js _lastPosition, _lastQuaternion (kept as the camera view they
+    # come from) and _lastTargetPosition of the last :change, and the latest
+    # camera view whose orientation was compared with it.
+    last_view::_ControlView
+    last_target::Vec3{Float64}
+    checked_view::_ControlView
+    # Set by a call made without listeners, which skips the :change test and
+    # so leaves the three fields above behind the camera (see _change_tracking).
+    last_pose_stale::Bool
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
 end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:55]
+    @eval OrbitControls($(a...)) =
+        OrbitControls($(a...), _control_view($(a[1])), $(a[2]), _control_view($(a[1])),
+                      false, EventDispatcher())
+end
+
 
 const _ORBIT_DEFAULT_KEYS = (left="ArrowLeft", up="ArrowUp", right="ArrowRight",
                              bottom="ArrowDown")
@@ -534,6 +819,37 @@ end
     (isfinite(oc.min_azimuth_angle) && isfinite(oc.max_azimuth_angle)) ||
     !iszero(oc.min_target_radius) || oc.max_target_radius != Inf
 
+_remember_control_pose!(oc::OrbitControls) =
+    (view = _control_view(oc.camera); oc.last_view = view; oc.checked_view = view;
+     oc.last_target = oc.target; oc)
+
+# The end of three.js OrbitControls.update (OrbitControls.js:910-926): dispatch
+# :change when the zoom changed or the camera or target moved since the last
+# :change, and remember the pose of that event. Callers run it only when
+# _change_tracking(oc) holds.
+function _orbit_dispatch_change!(oc::OrbitControls, zoom_changed::Bool)
+    cam = oc.camera
+    view = _control_view(cam)
+    if zoom_changed ||
+       _control_distance_squared(oc.last_view.position, cam.position) > _CONTROL_EPS ||
+       _control_turned!(oc, view, false) ||
+       _control_distance_squared(oc.last_target, oc.target) > _CONTROL_EPS
+        _emit!(oc, :change)
+        view = _control_view(cam)
+        oc.last_view = view
+        oc.checked_view = view
+        oc.last_target = oc.target
+        return true
+    end
+    return false
+end
+
+# three.js update() sets zoomChanged for a perspective camera when the dolly
+# changes the clamped radius (OrbitControls.js:842-848); an orthographic
+# camera's zoomChanged is a changed zoom (:893-898), tested by the callers.
+@inline _orbit_radius_changed(oc::OrbitControls, radius::Float64, scale::Float64) =
+    oc.camera isa PerspectiveCamera && radius != _orbit_clamp_distance(oc, radius * scale)
+
 """Place the camera at an absolute orbit (azimuth, polar, radius) about the target."""
 function orbit_set!(oc::OrbitControls; azimuth, polar, radius)
     _validate_orbit_runtime(oc)
@@ -543,6 +859,8 @@ function orbit_set!(oc::OrbitControls; azimuth, polar, radius)
     checked_polar = _checked_control_scalar(polar, "OrbitControls polar angle")
     checked_azimuth = _checked_control_scalar(azimuth, "OrbitControls azimuth angle")
     _orbit_apply!(oc, Spherical(checked_radius, checked_polar, checked_azimuth))
+    _change_tracking(oc) && _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """Save the current camera position, zoom, and target as the reset state."""
@@ -575,11 +893,20 @@ function orbit_reset!(oc::OrbitControls)
     oc.v_polar = 0.0
     oc.v_zoom = 0.0
     oc.v_pan = Vec3(0.0, 0.0, 0.0)
-    # three.js reset() ends with update() (OrbitControls.js:621-633), which
-    # applies the limits and, with auto-rotation, turns the camera one frame;
-    # that update still sees the old state, and reset() then sets it to NONE.
+    # three.js reset() dispatches :change and ends with update()
+    # (OrbitControls.js:621-633), which applies the limits, with
+    # auto-rotation turns the camera one frame, and dispatches :change again
+    # when the camera moved since the last one; that update still sees the
+    # old state, and reset() then sets it to NONE.
+    _emit!(oc, :change)
     if oc.enabled && oc.auto_rotate
         orbit_update!(oc)
+    elseif _change_tracking(oc)
+        radius = norm(oc.camera.position - oc.target)
+        zoom = oc.camera.zoom
+        _orbit_enforce_limits!(oc)
+        _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, 1.0) ||
+                                    oc.camera.zoom != zoom)
     else
         _orbit_enforce_limits!(oc)
     end
@@ -694,7 +1021,9 @@ function orbit_rotate!(oc::OrbitControls, d_azimuth, d_polar)
         oc.v_polar = new_polar_velocity
         return oc
     end
-    return _orbit_rotate_now!(oc, azimuth_delta, polar_delta)
+    _orbit_rotate_now!(oc, azimuth_delta, polar_delta)
+    _change_tracking(oc) && _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """
@@ -714,7 +1043,7 @@ function orbit_zoom!(oc::OrbitControls, factor)
         # immediately via the non-damped path, which clamps the resulting radius
         # into [min_distance, max_distance] — the same graceful handling the rest
         # of the controller uses.
-        f > 0 || return _orbit_zoom_now!(oc, f)
+        f > 0 || return _orbit_zoom_now_dispatch!(oc, f)
         # The residual saturates at the largest representable factor, so
         # exp() of it, or of any damped share of it, stays finite and nonzero.
         zoom_velocity = clamp(oc.v_zoom + log(f),
@@ -727,7 +1056,17 @@ function orbit_zoom!(oc::OrbitControls, factor)
         oc.v_zoom = zoom_velocity
         return oc
     end
-    return _orbit_zoom_now!(oc, f)
+    return _orbit_zoom_now_dispatch!(oc, f)
+end
+
+function _orbit_zoom_now_dispatch!(oc::OrbitControls, factor::Float64)
+    _change_tracking(oc) || (_orbit_zoom_now!(oc, factor); return oc)
+    radius = norm(oc.camera.position - oc.target)
+    zoom = oc.camera.zoom
+    _orbit_zoom_now!(oc, factor)
+    _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, factor) ||
+                                oc.camera.zoom != zoom)
+    return oc
 end
 
 """
@@ -748,7 +1087,9 @@ function orbit_pan!(oc::OrbitControls, dx, dy)
             pan, "OrbitControls pan velocity")
         return oc
     end
-    return _orbit_pan_now!(oc, checked_dx, checked_dy)
+    _orbit_pan_now!(oc, checked_dx, checked_dy)
+    _change_tracking(oc) && _orbit_dispatch_change!(oc, false)
+    return oc
 end
 
 """
@@ -775,6 +1116,19 @@ is no auto-rotation while a pointer gesture started by
 """
 function orbit_update!(oc::OrbitControls, delta_time=nothing)
     oc.enabled || return oc
+    tracking = _change_tracking(oc)
+    radius = tracking ? norm(oc.camera.position - oc.target) : 0.0
+    zoom = oc.camera.zoom
+    scale = _orbit_update_step!(oc, delta_time)
+    tracking && _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, scale) ||
+                                            oc.camera.zoom != zoom)
+    return oc
+end
+
+# The motion of orbit_update!; returns the dolly factor it applied. Inlined
+# into its one caller, so an update without listeners costs what it did
+# before the :change test existed.
+@inline function _orbit_update_step!(oc::OrbitControls, delta_time)
     _validate_orbit_runtime(oc)
     # A frame delta must be a finite real even when auto-rotation is off.
     delta_time === nothing ||
@@ -785,14 +1139,16 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
         angle = _orbit_auto_rotation_angle(oc, delta_time)
         if !oc.enable_damping
             s = _orbit_spherical(oc)
-            return _orbit_apply!(oc, Spherical(s.radius, s.phi, s.theta - angle))
+            _orbit_apply!(oc, Spherical(s.radius, s.phi, s.theta - angle))
+            return 1.0
         end
         oc.v_azimuth = _checked_control_scalar(
             oc.v_azimuth - angle, "OrbitControls azimuth velocity")
     end
-    oc.enable_damping || return _orbit_enforce_limits!(oc)
+    oc.enable_damping || (_orbit_enforce_limits!(oc); return 1.0)
     f = oc.damping_factor
     decay = 1.0 - f
+    applied_scale = 1.0
     if oc.v_azimuth != 0.0 || oc.v_polar != 0.0 || oc.v_zoom != 0.0
         # Apply `damping_factor` of the residual velocities in one pass, like
         # three.js update() (OrbitControls.js:706-797): the spherical offset
@@ -801,6 +1157,7 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
         # camera is placed at the limited offset from the moved target.
         s = _orbit_spherical(oc)
         scale = exp(oc.v_zoom * f)
+        applied_scale = scale
         camera = oc.camera
         ortho = camera isa OrthographicCamera
         zoom = ortho ? _orbit_ortho_zoom(oc, scale) : camera.zoom
@@ -826,7 +1183,7 @@ function orbit_update!(oc::OrbitControls, delta_time=nothing)
     pan = oc.v_pan * decay
     oc.v_pan = (abs(pan.x) < thresh && abs(pan.y) < thresh && abs(pan.z) < thresh) ?
         Vec3(0.0, 0.0, 0.0) : pan
-    return oc
+    return applied_scale
 end
 
 # OrbitControls.js _getAutoRotationAngle.
@@ -1058,6 +1415,20 @@ function _orbit_event_update!(oc::OrbitControls)
     elseif ortho
         zoom = _validated_camera_zoom(max(oc.min_zoom, min(oc.max_zoom, cam.zoom / scale)))
     end
+    # zoomChanged of three.js update() (OrbitControls.js:840-898): the clamped
+    # radius of a dolly, the cursor zoom's move along the pointer ray
+    # (`!!radiusDelta`), or a changed orthographic zoom.
+    tracking = _change_tracking(oc)
+    zoom_changed = if !tracking
+        false
+    elseif ortho
+        zoom != cam.zoom
+    elseif cursor_zoom
+        radius_delta = norm(offset) - _orbit_clamp_distance(oc, norm(offset) * scale)
+        !(radius_delta == 0 || isnan(radius_delta))
+    else
+        s.radius != radius
+    end
     decay = 1.0 - f
     oc.v_azimuth = damping ? v_azimuth * decay : 0.0
     oc.v_polar = damping ? oc.v_polar * decay : 0.0
@@ -1069,6 +1440,7 @@ function _orbit_event_update!(oc::OrbitControls)
     cam.target = camera_target
     cam.zoom = zoom
     _sync_camera_rotation_from_view!(cam)
+    tracking && _orbit_dispatch_change!(oc, zoom_changed)
     return oc
 end
 
@@ -1139,6 +1511,8 @@ function _orbit_touch_start!(oc::OrbitControls, pointer_id::Int, x, y)
     else
         oc.state = :none
     end
+    # OrbitControls.js onTouchStart.
+    oc.state === :none || _emit!(oc, :start)
     return oc
 end
 
@@ -1164,6 +1538,8 @@ function _orbit_mouse_down!(oc::OrbitControls, x, y, button::Integer, modifier::
     else
         oc.state = :none
     end
+    # OrbitControls.js onMouseDown.
+    oc.state === :none || _emit!(oc, :start)
     return oc
 end
 
@@ -1313,10 +1689,14 @@ restarts the one-finger gesture.
 """
 function orbit_pointer_up!(oc::OrbitControls; pointer_id::Integer=1)
     id = Int(pointer_id)
+    # three.js listens for pointerup only while a pointer is down.
+    tracking = !isempty(oc.pointers)
     delete!(oc.pointer_positions, id)
     index = findfirst(==(id), oc.pointers)
     index === nothing || deleteat!(oc.pointers, index)
     if isempty(oc.pointers)
+        # OrbitControls.js onPointerUp: :end, then the state becomes NONE.
+        tracking && _emit!(oc, :end)
         oc.state = :none
     elseif length(oc.pointers) == 1
         remaining = oc.pointers[1]
@@ -1351,13 +1731,17 @@ function orbit_wheel!(oc::OrbitControls, delta_y; x=0.0, y=0.0,
     delta_mode == 1 && (dy *= 16)
     delta_mode == 2 && (dy *= 100)
     (ctrl_key && !oc.control_active) && (dy *= 10)
+    # OrbitControls.js onMouseWheel: :start, the dolly and its update, :end.
+    _emit!(oc, :start)
     _orbit_update_zoom_parameters!(oc, px, py)
     if dy < 0
         _orbit_dolly_in!(oc, _orbit_zoom_scale(oc, dy))
     elseif dy > 0
         _orbit_dolly_out!(oc, _orbit_zoom_scale(oc, dy))
     end
-    return _orbit_event_update!(oc)
+    _orbit_event_update!(oc)
+    _emit!(oc, :end)
+    return oc
 end
 
 """
@@ -1407,7 +1791,7 @@ function orbit_key_up!(oc::OrbitControls, code::AbstractString)
 end
 
 # TrackballControls: free rotation about the target via screen-space deltas.
-mutable struct TrackballControls
+mutable struct TrackballControls <: AbstractControls
     camera::_OrbitCamera
     target::Vec3{Float64}
     enabled::Bool
@@ -1461,7 +1845,26 @@ mutable struct TrackballControls
     # three.js _zoom0: the camera zoom saved with the reset state; restored
     # by trackball_reset! for an orthographic camera.
     zoom0::Float64
+    # three.js _lastPosition, _lastUp, _lastZoom: the camera state of the
+    # last :change event.
+    last_position::Vec3{Float64}
+    last_up::Vec3{Float64}
+    last_zoom::Float64
+    # Set by a call made without listeners (see _change_tracking).
+    last_pose_stale::Bool
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
 end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:47]
+    @eval TrackballControls($(a...)) =
+        TrackballControls($(a...), $(a[1]).position, $(a[1]).up, Float64($(a[1]).zoom), false,
+                          EventDispatcher())
+end
+
 
 const _TRACKBALL_DEFAULT_KEYS = ("KeyA", "KeyS", "KeyD")
 const _TRACKBALL_DEFAULT_MOUSE_BUTTONS = (left=:rotate, middle=:dolly, right=:pan)
@@ -1614,9 +2017,37 @@ function trackball_reset!(tc::TrackballControls)
     tc.target = target
     tc.camera.target = target
     _sync_camera_rotation_from_view!(tc.camera)
-    # reset() also sets state and keyState to NONE.
+    # reset() also sets state and keyState to NONE, then dispatches :change
+    # and takes the restored camera as the last one (TrackballControls.js
+    # reset).
     tc.state = :none
     tc.key_state = :none
+    _emit!(tc, :change)
+    _trackball_remember_camera!(tc)
+    return tc
+end
+
+function _trackball_remember_camera!(tc::TrackballControls)
+    tc.last_position = tc.camera.position
+    tc.last_up = tc.camera.up
+    tc.last_zoom = tc.camera.zoom
+    tc.last_pose_stale = false
+    return tc
+end
+
+_remember_control_pose!(tc::TrackballControls) = _trackball_remember_camera!(tc)
+
+# The end of three.js TrackballControls.update: :change when the camera moved
+# or rolled since the last one, or (orthographic) its zoom changed.
+function _trackball_dispatch_change!(tc::TrackballControls)
+    _change_tracking(tc) || return tc
+    cam = tc.camera
+    if _control_distance_squared(tc.last_position, cam.position) > _CONTROL_EPS ||
+       _control_distance_squared(tc.last_up, cam.up) > _CONTROL_EPS ||
+       (cam isa OrthographicCamera && tc.last_zoom != cam.zoom)
+        _emit!(tc, :change)
+        _trackball_remember_camera!(tc)
+    end
     return tc
 end
 
@@ -1681,7 +2112,8 @@ function trackball_rotate!(tc::TrackballControls, dx, dy)
     new_eye = _trackball_limited_eye(tc, _rotate_about_unit_axis(eye, axis, c, s))
     _checked_control_vec3(target + new_eye, "TrackballControls camera position")
     cam.up = new_up
-    return _trackball_set_eye!(tc, new_eye)
+    _trackball_set_eye!(tc, new_eye)
+    return _trackball_dispatch_change!(tc)
 end
 
 """
@@ -1699,12 +2131,13 @@ function trackball_zoom!(tc::TrackballControls, factor)
         factor, "TrackballControls zoom factor")
     if tc.camera isa OrthographicCamera
         checked_factor > 0.0 && _trackball_set_zoom!(tc, tc.camera.zoom / checked_factor)
-        return tc
+        return _trackball_dispatch_change!(tc)
     end
     eye = tc.camera.position - tc.target
     # TrackballControls.js:632 only scales the eye when `factor > 0`.
     scaled = checked_factor > 0.0 ? eye * checked_factor : eye
-    return _trackball_set_eye!(tc, _trackball_limited_eye(tc, scaled))
+    _trackball_set_eye!(tc, _trackball_limited_eye(tc, scaled))
+    return _trackball_dispatch_change!(tc)
 end
 
 """Pan the trackball target and camera in the view plane."""
@@ -1727,7 +2160,7 @@ function trackball_pan!(tc::TrackballControls, dx, dy)
     tc.camera.position = position
     tc.camera.target = target
     _sync_camera_rotation_from_view!(tc.camera)
-    return tc
+    return _trackball_dispatch_change!(tc)
 end
 
 # ---- TrackballControls pointer, wheel and key input (three.js r186) --------
@@ -1804,6 +2237,8 @@ function trackball_pointer_down!(tc::TrackballControls, x, y; button::Integer=0,
             tc.pan_start = _trackball_on_screen(tc, (x0 + x1) / 2, (y0 + y1) / 2)
             tc.pan_end = tc.pan_start
         end
+        # TrackballControls.js onTouchStart.
+        _emit!(tc, :start)
         return tc
     end
     action = button == 0 ? tc.mouse_buttons.left :
@@ -1822,6 +2257,8 @@ function trackball_pointer_down!(tc::TrackballControls, x, y; button::Integer=0,
         tc.pan_start = _trackball_on_screen(tc, px, py)
         tc.pan_end = tc.pan_start
     end
+    # TrackballControls.js onMouseDown.
+    _emit!(tc, :start)
     return tc
 end
 
@@ -1917,6 +2354,8 @@ function trackball_pointer_up!(tc::TrackballControls, x, y;
     else
         tc.state = :none
     end
+    # onTouchEnd and onMouseUp end with :end, before the pointer is removed.
+    _emit!(tc, :end)
     return _trackball_remove_pointer!(tc, id)
 end
 
@@ -1942,6 +2381,9 @@ function trackball_wheel!(tc::TrackballControls, delta_y; delta_mode::Integer=0)
     dy = _checked_control_scalar(delta_y, "TrackballControls wheel delta_y")
     scale = delta_mode == 2 ? 0.025 : delta_mode == 1 ? 0.01 : 0.00025
     tc.zoom_start = (tc.zoom_start[1], tc.zoom_start[2] - dy * scale)
+    # TrackballControls.js onMouseWheel.
+    _emit!(tc, :start)
+    _emit!(tc, :end)
     return tc
 end
 
@@ -2177,7 +2619,7 @@ function trackball_update!(tc::TrackballControls)
     cam.position = position
     cam.target = target
     _sync_camera_rotation_from_view!(cam)
-    return tc
+    return _trackball_dispatch_change!(tc)
 end
 
 """
@@ -2224,7 +2666,7 @@ derived, and each update translates the camera along its own axes by
 three.js, `move_vector` and `rotation_vector` are recomputed only by input
 events, so `auto_forward` takes effect at the next key or pointer event.
 """
-mutable struct FlyControls
+mutable struct FlyControls <: AbstractControls
     camera::PerspectiveCamera
     enabled::Bool
     movement_speed::Float64
@@ -2236,6 +2678,29 @@ mutable struct FlyControls
     rotation_vector::Vec3{Float64}
     # Number of pointers down while `drag_to_look` (three.js `_status`).
     status::Int
+    # three.js _lastPosition and _lastQuaternion (FlyControls.js:75-76), as a
+    # camera view: the origin and the identity until the first update that
+    # dispatches :change; and the latest view compared with them.
+    last_view::_ControlView
+    checked_view::_ControlView
+    # Set by a call made without listeners (see _change_tracking).
+    last_pose_stale::Bool
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    FlyControls(args::Vararg{Any, 10}) =
+        new(args..., _CONTROL_IDENTITY_VIEW, _CONTROL_IDENTITY_VIEW, false,
+            EventDispatcher())
+end
+
+
+# The first listener of a camera control that tests for :change: a pose left
+# stale by calls made without listeners becomes the camera's current pose.
+function _start_event_tracking!(controls::Union{OrbitControls, TrackballControls,
+                                                FlyControls})
+    controls.last_pose_stale && _remember_control_pose!(controls)
+    controls.last_pose_stale = false
+    return nothing
 end
 
 function FlyControls(camera::PerspectiveCamera; enabled::Bool=true,
@@ -2440,6 +2905,26 @@ function fly_update!(fc::FlyControls, delta)
                                      rv.z * rot_mult, 1.0))
     _set_camera_pose!(cam, position, quat_multiply(q, turn), distance,
                       "FlyControls")
+    return _fly_dispatch_change!(fc)
+end
+
+# The end of three.js FlyControls.update (FlyControls.js:153-162): :change when
+# the camera moved or turned since the last one. three.js carries one
+# quaternion from update to update while Diff3D derives it from the camera
+# each time, so the two can differ in sign; the turn is measured by `|q·q_last|`.
+_remember_control_pose!(fc::FlyControls) =
+    (view = _control_view(fc.camera); fc.last_view = view; fc.checked_view = view; fc)
+
+function _fly_dispatch_change!(fc::FlyControls)
+    _change_tracking(fc) || return fc
+    cam = fc.camera
+    if _control_distance_squared(fc.last_view.position, cam.position) > _CONTROL_EPS ||
+       _control_turned!(fc, _control_view(cam), true)
+        _emit!(fc, :change)
+        view = _control_view(cam)
+        fc.last_view = view
+        fc.checked_view = view
+    end
     return fc
 end
 
@@ -2470,7 +2955,7 @@ function fly_translate!(fc::FlyControls, forward, right, up)
         cam.target + shift, "FlyControls camera target")
     cam.position = position
     cam.target = target
-    return fc
+    return _fly_dispatch_change!(fc)
 end
 
 """Yaw/pitch the camera in place (target orbits around the camera position)."""
@@ -2489,28 +2974,77 @@ function fly_rotate!(fc::FlyControls, yaw, pitch)
     cam.target = _checked_control_vec3(
         target, "FlyControls camera target")
     _sync_camera_rotation_from_view!(cam)
-    return fc
+    return _fly_dispatch_change!(fc)
 end
 
 # PointerLockControls: first-person look driven by pointer movement deltas.
-mutable struct PointerLockControls
+mutable struct PointerLockControls <: AbstractControls
     camera::PerspectiveCamera
     is_locked::Bool
     pointer_speed::Float64
     min_polar_angle::Float64
     max_polar_angle::Float64
+    # three.js Controls.enabled: pointerlock_move! does nothing while false.
+    enabled::Bool
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    PointerLockControls(args::Vararg{Any, 5}) =
+        new(args..., true, EventDispatcher())
 end
-function PointerLockControls(cam::PerspectiveCamera; pointer_speed::Real=1.0,
+
+"""
+    PointerLockControls(camera::PerspectiveCamera; enabled=true, pointer_speed=1.0,
+                        min_polar_angle=0.0, max_polar_angle=π)
+
+three.js `PointerLockControls`: [`pointerlock_lock!`](@ref) and
+[`pointerlock_unlock!`](@ref) stand in for the pointer-lock changes and
+[`pointerlock_move!`](@ref) for the mouse moves, which turn the camera by
+`pointer_speed` while it is locked and `enabled`, keeping its polar angle in
+`[min_polar_angle, max_polar_angle]`.
+"""
+function PointerLockControls(cam::PerspectiveCamera; enabled::Bool=true,
+                             pointer_speed::Real=1.0,
                              min_polar_angle::Real=0.0, max_polar_angle::Real=π)
     _validated_camera_view_vectors(cam, :PerspectiveCamera)
     minimum_polar, maximum_polar = _checked_polar_limits(
         min_polar_angle, max_polar_angle, "PointerLockControls")
     speed = _checked_pointer_speed(pointer_speed, "pointer_speed")
-    PointerLockControls(cam, false, speed, minimum_polar, maximum_polar)
+    controls = PointerLockControls(cam, false, speed, minimum_polar, maximum_polar)
+    controls.enabled = enabled
+    return controls
 end
 
-pointerlock_lock!(pc::PointerLockControls) = (pc.is_locked = true; pc)
-pointerlock_unlock!(pc::PointerLockControls) = (pc.is_locked = false; pc)
+"""
+    pointerlock_lock!(controls::PointerLockControls) -> controls
+
+The pointer is locked to the element (three.js `pointerlockchange` with the
+element as `pointerLockElement`, after `lock()`): dispatches `:lock`, then
+sets `is_locked`, in that order (PointerLockControls.js onPointerlockChange).
+Controls that are already locked are left alone and dispatch nothing: the
+lock does not change, so no `pointerlockchange` reaches three.js.
+"""
+function pointerlock_lock!(pc::PointerLockControls)
+    pc.is_locked && return pc
+    _emit!(pc, :lock)
+    pc.is_locked = true
+    return pc
+end
+
+"""
+    pointerlock_unlock!(controls::PointerLockControls) -> controls
+
+The pointer lock ends (three.js `pointerlockchange` without a
+`pointerLockElement`, after `unlock()`): dispatches `:unlock`, then clears
+`is_locked`. Unlocked controls are left alone and dispatch nothing
+(`document.exitPointerLock()` without a lock changes nothing).
+"""
+function pointerlock_unlock!(pc::PointerLockControls)
+    pc.is_locked || return pc
+    _emit!(pc, :unlock)
+    pc.is_locked = false
+    return pc
+end
 
 function _pointerlock_direction_distance(cam::PerspectiveCamera)
     _validate_object_transform(cam)
@@ -2528,7 +3062,8 @@ function _pointerlock_direction_distance(cam::PerspectiveCamera)
 end
 
 function pointerlock_move!(pc::PointerLockControls, movement_x, movement_y)
-    pc.is_locked || return pc
+    # PointerLockControls.js onMouseMove: ignored while disabled or unlocked.
+    (pc.enabled && pc.is_locked) || return pc
     speed = _checked_pointer_speed(pc.pointer_speed, "pointer_speed")
     min_polar, max_polar = _checked_polar_limits(
         pc.min_polar_angle, pc.max_polar_angle, "PointerLockControls")
@@ -2549,6 +3084,8 @@ function pointerlock_move!(pc::PointerLockControls, movement_x, movement_y)
     cam.target = _checked_control_vec3(
         target, "PointerLockControls camera target")
     _sync_camera_rotation_from_view!(cam)
+    # Every handled mouse move dispatches :change.
+    _emit!(pc, :change)
     return pc
 end
 
@@ -2568,6 +3105,45 @@ function _camera_local_quaternion(cam::AbstractCamera)
         cam, nameof(typeof(cam)))
     return quat_from_rotation_matrix(
         mat4_transpose(mat4_look_at(position, target, up)))
+end
+
+# The orientation three.js keeps in `object.quaternion` for a camera view, as
+# _camera_local_quaternion computes it but without validation: the :change
+# tests run after the controls have checked the camera.
+function _control_view_quaternion(v::_ControlView)
+    if v.rotation_driven
+        r = v.rotation
+        return quat_normalize(quat_from_euler(r.x, r.y, r.z; order=r.order))
+    end
+    return quat_from_rotation_matrix(
+        mat4_transpose(mat4_look_at(v.position, v.target, v.up)))
+end
+
+# Whether a camera that moved less than _EPS has turned since the view of the
+# last :change: `8 (1 - q_last·q) > _EPS`, or with `absolute` the same for
+# `|q_last·q|`. A view equal to the last one compared gives that comparison's
+# answer, which is `false` (a turn dispatches :change and resets both views).
+function _control_turned!(controls, view::_ControlView, absolute::Bool)
+    view == controls.checked_view && return false
+    controls.checked_view = view
+    view == controls.last_view && return false
+    last = _control_view_quaternion(controls.last_view)
+    q = _control_view_quaternion(view)
+    d = last.x * q.x + last.y * q.y + last.z * q.z + last.w * q.w
+    return 8 * (1 - (absolute ? abs(d) : d)) > _CONTROL_EPS
+end
+
+# three.js _EPS of OrbitControls, TrackballControls and FlyControls: a camera
+# whose squared displacement, or `8 (1 - q·q_last)`, exceeds it since the last
+# :change dispatches a new one.
+const _CONTROL_EPS = 0.000001
+
+# Vector3.distanceToSquared.
+@inline function _control_distance_squared(a::Vec3, b::Vec3)
+    dx = a.x - b.x
+    dy = a.y - b.y
+    dz = a.z - b.z
+    return dx * dx + dy * dy + dz * dz
 end
 
 # Writes a position and local orientation to a camera, validating everything
@@ -2639,7 +3215,7 @@ The heading and pitch are read from the camera at construction and by
 [`first_person_look_at!`](@ref). Fields carry the three.js property names in
 snake case and may be changed between updates.
 """
-mutable struct FirstPersonControls
+mutable struct FirstPersonControls <: AbstractControls
     camera::_OrbitCamera
     enabled::Bool
     movement_speed::Float64
@@ -2674,7 +3250,17 @@ mutable struct FirstPersonControls
     lon::Float64
     lon_velocity::Float64
     lat_velocity::Float64
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
 end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:33]
+    @eval FirstPersonControls($(a...)) = FirstPersonControls($(a...), EventDispatcher())
+end
+
 
 function FirstPersonControls(camera::_OrbitCamera; enabled::Bool=true,
                              movement_speed::Real=1.0, look_speed::Real=0.005,
@@ -2947,7 +3533,7 @@ end
 
 # DragControls: programmatic object selection and world-space drag movement,
 # with a perspective or orthographic camera like three.js.
-mutable struct DragControls
+mutable struct DragControls <: AbstractControls
     objects::Vector{AbstractObject3D}
     camera::_OrbitCamera
     selected::Union{Nothing, AbstractObject3D}
@@ -2972,7 +3558,13 @@ mutable struct DragControls
     parent_inverse::Mat4{Float64}
     rotate_up::Vec3{Float64}
     rotate_right::Vec3{Float64}
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    DragControls(args::Vararg{Any, 23}) =
+        new(args..., EventDispatcher())
 end
+
 
 const _DRAG_DEFAULT_MOUSE_BUTTONS = (left=:pan, middle=:pan, right=:rotate)
 const _DRAG_DEFAULT_TOUCHES = (one=:pan,)
@@ -3073,6 +3665,7 @@ end
 
 function drag_start!(dc::DragControls, obj::AbstractObject3D)
     dc.selected = _drag_select_target(dc, obj)
+    _emit!(dc, (type=:dragstart, object=dc.selected))
     return dc
 end
 
@@ -3087,6 +3680,7 @@ function drag_pick_start!(dc::DragControls, ndc_x, ndc_y)
         dc.selected = nothing
     else
         dc.selected = _drag_select_target(dc, first(hits).object)
+        _emit!(dc, (type=:dragstart, object=dc.selected))
     end
     return dc
 end
@@ -3100,10 +3694,16 @@ function drag_move!(dc::DragControls, delta::Vec3)
     position = _checked_control_vec3(
         obj.position + parent_delta, "DragControls object position")
     obj.position = position
+    _emit!(dc, (type=:drag, object=obj))
     return dc
 end
 
-drag_end!(dc::DragControls) = (dc.selected = nothing; dc)
+function drag_end!(dc::DragControls)
+    selected = dc.selected
+    selected === nothing || _emit!(dc, (type=:dragend, object=selected))
+    dc.selected = nothing
+    return dc
+end
 
 # ---- DragControls pointer input (three.js DragControls.js r186) ------------
 
@@ -3212,6 +3812,10 @@ function drag_pointer_down!(dc::DragControls, x, y; button::Integer=0,
             world_position = _drag_world_position(selected)
             _drag_set_plane!(dc, world_position)
             intersection = _drag_ray_plane(dc)
+            # three.js dispatches 'dragstart' when the ray meets the plane in
+            # the pan or rotate state (DragControls.js:368, :376).
+            started = intersection !== nothing &&
+                      (dc.state === :pan || dc.state === :rotate)
             if intersection !== nothing
                 if dc.state === :pan
                     parent = get_parent(selected)
@@ -3229,6 +3833,7 @@ function drag_pointer_down!(dc::DragControls, x, y; button::Integer=0,
                 end
             end
             dc.selected = selected
+            started && _emit!(dc, (type=:dragstart, object=selected))
         end
     end
     dc.previous_pointer = ndc
@@ -3259,6 +3864,7 @@ function drag_pointer_move!(dc::DragControls, x, y; pointer_type::Symbol=:mouse)
                 _validate_object_transform(selected)
                 selected.position = _checked_control_vec3(
                     position, "DragControls object position")
+                _emit!(dc, (type=:drag, object=selected))
             end
         elseif dc.state === :rotate
             dx = (ndc[1] - dc.previous_pointer[1]) * dc.rotate_speed
@@ -3266,15 +3872,29 @@ function drag_pointer_move!(dc::DragControls, x, y; pointer_type::Symbol=:mouse)
             rotate_on_world_axis!(selected, dc.rotate_up, dx)
             dc.rotate_right = normalize(dc.rotate_right)
             rotate_on_world_axis!(selected, dc.rotate_right, -dy)
+            _emit!(dc, (type=:drag, object=selected))
         end
     elseif pointer_type === :mouse || pointer_type === :pen
         hits = _drag_intersections(dc, ndc)
+        # Hover support (DragControls.js:276-317): 'hoveroff' for the object
+        # left, then 'hoveron' for the one entered.
+        previous = dc.hovered
         if isempty(hits)
-            dc.hovered = nothing
+            if previous !== nothing
+                _emit!(dc, (type=:hoveroff, object=previous))
+                dc.hovered = nothing
+            end
         else
             hovered = first(hits).object
             _drag_set_plane!(dc, _drag_world_position(hovered))
-            dc.hovered = hovered
+            if previous !== hovered && previous !== nothing
+                _emit!(dc, (type=:hoveroff, object=previous))
+                dc.hovered = nothing
+            end
+            if dc.hovered !== hovered
+                _emit!(dc, (type=:hoveron, object=hovered))
+                dc.hovered = hovered
+            end
         end
     end
     dc.previous_pointer = ndc
@@ -3289,14 +3909,19 @@ release the selection and return to the idle state.
 """
 function drag_pointer_up!(dc::DragControls)
     dc.enabled || return dc
-    dc.selected = nothing
+    # DragControls.js onPointerCancel.
+    selected = dc.selected
+    if selected !== nothing
+        _emit!(dc, (type=:dragend, object=selected))
+        dc.selected = nothing
+    end
     dc.state = :none
     return dc
 end
 
 # TransformControls: attach one object and apply translate/rotate/scale deltas;
 # like three.js it accepts a perspective or orthographic camera.
-mutable struct TransformControls
+mutable struct TransformControls <: AbstractControls
     camera::_OrbitCamera
     object::Union{Nothing, AbstractObject3D}
     mode::Symbol
@@ -3306,7 +3931,19 @@ mutable struct TransformControls
     translation_snap::Union{Nothing, Float64}
     rotation_snap::Union{Nothing, Float64}
     scale_snap::Union{Nothing, Float64}
+    # three.js `dragging` and the object's transform when it began
+    # (_positionStart, _quaternionStart, _scaleStart), used by transform_reset!.
+    dragging::Bool
+    position_start::Vec3{Float64}
+    rotation_start::Euler{Float64}
+    scale_start::Vec3{Float64}
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # The field layout without the event state, which starts empty.
+    TransformControls(args::Vararg{Any, 9}) =
+        new(args..., false, Vec3(0.0, 0.0, 0.0), Euler(), Vec3(1.0, 1.0, 1.0), EventDispatcher())
 end
+
 
 function _transform_validate_mode(mode::Symbol)
     mode in (:translate, :rotate, :scale) ||
@@ -3374,34 +4011,128 @@ TransformControls(camera::_OrbitCamera,
                       _transform_validate_space(space),
                       true, :XYZ, nothing, nothing, nothing)
 
-transform_attach!(tc::TransformControls, obj::AbstractObject3D) = (tc.object = obj; tc)
-transform_detach!(tc::TransformControls) = (tc.object = nothing; tc)
-function transform_set_mode!(tc::TransformControls, mode::Symbol)
-    tc.mode = _transform_validate_mode(mode)
+# The property setters of TransformControls.js defineProperty (:101-146): a
+# new value (`!==` the old one) is stored, then `{type: '<name>-changed',
+# value}` and 'change' are dispatched; an unchanged value dispatches nothing.
+@inline function _transform_set_property!(tc::TransformControls, field::Symbol,
+                                          event::Symbol, value)
+    getfield(tc, field) === value && return tc
+    setfield!(tc, field, value)
+    _emit!(tc, (type=event, value=value))
+    _emit!(tc, :change)
     return tc
+end
+
+"""
+    transform_attach!(controls::TransformControls, object) -> controls
+
+Attach `object` (three.js `TransformControls.attach`). A different object
+dispatches `Symbol("object-changed")` with `value=object`, then `:change`.
+"""
+transform_attach!(tc::TransformControls, obj::AbstractObject3D) =
+    _transform_set_property!(tc, :object, Symbol("object-changed"), obj)
+
+"""
+    transform_detach!(controls::TransformControls) -> controls
+
+Detach the object (three.js `TransformControls.detach`), dispatching
+`Symbol("object-changed")` with `value=nothing` and `:change` when one was
+attached. Unlike three.js, which also clears `axis` (its gizmo picks the axis
+again on hover), the axis is kept: Diff3D's axis is set by
+[`transform_set_axis!`](@ref) and applies to the next attached object.
+"""
+transform_detach!(tc::TransformControls) =
+    _transform_set_property!(tc, :object, Symbol("object-changed"), nothing)
+
+function transform_set_mode!(tc::TransformControls, mode::Symbol)
+    return _transform_set_property!(tc, :mode, Symbol("mode-changed"),
+                                    _transform_validate_mode(mode))
 end
 function transform_set_space!(tc::TransformControls, space::Symbol)
-    tc.space = _transform_validate_space(space)
-    return tc
+    return _transform_set_property!(tc, :space, Symbol("space-changed"),
+                                    _transform_validate_space(space))
 end
 function transform_set_enabled!(tc::TransformControls, enabled::Bool)
-    tc.enabled = enabled
-    return tc
+    return _transform_set_property!(tc, :enabled, Symbol("enabled-changed"), enabled)
 end
 function transform_set_axis!(tc::TransformControls, axis::Union{Nothing,Symbol})
-    tc.axis = _transform_validate_axis(axis)
-    return tc
+    return _transform_set_property!(tc, :axis, Symbol("axis-changed"),
+                                    _transform_validate_axis(axis))
 end
 function transform_set_translation_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.translation_snap = _transform_validate_snap(snap, "translation")
-    return tc
+    return _transform_set_property!(tc, :translation_snap,
+                                    Symbol("translationSnap-changed"),
+                                    _transform_validate_snap(snap, "translation"))
 end
 function transform_set_rotation_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.rotation_snap = _transform_validate_snap(snap, "rotation")
-    return tc
+    return _transform_set_property!(tc, :rotation_snap, Symbol("rotationSnap-changed"),
+                                    _transform_validate_snap(snap, "rotation"))
 end
 function transform_set_scale_snap!(tc::TransformControls, snap::Union{Nothing,Real})
-    tc.scale_snap = _transform_validate_snap(snap, "scale")
+    return _transform_set_property!(tc, :scale_snap, Symbol("scaleSnap-changed"),
+                                    _transform_validate_snap(snap, "scale"))
+end
+
+"""
+    transform_pointer_down!(controls::TransformControls; button=0) -> controls
+
+A pointer goes down on the gizmo's current `axis` (three.js
+`TransformControls` `pointerdown`, i.e. `pointerDown` after the hover has
+chosen the axis): ignored while disabled, without an object, while dragging,
+for a button other than 0, or with `axis === nothing`. Otherwise the object's
+position, rotation and scale are saved for [`transform_reset!`](@ref),
+`dragging` becomes `true` (dispatching `Symbol("dragging-changed")` and
+`:change`) and `(type=:mouseDown, mode)` is dispatched.
+"""
+function transform_pointer_down!(tc::TransformControls; button::Integer=0)
+    tc.enabled || return tc
+    obj = tc.object
+    (obj === nothing || tc.dragging || button != 0) && return tc
+    tc.axis === nothing && return tc
+    tc.position_start = get_position(obj)
+    tc.rotation_start = get_rotation(obj)
+    tc.scale_start = get_scale(obj)
+    _transform_set_property!(tc, :dragging, Symbol("dragging-changed"), true)
+    _emit!(tc, (type=:mouseDown, mode=tc.mode))
+    return tc
+end
+
+"""
+    transform_pointer_up!(controls::TransformControls; button=0) -> controls
+
+The pointer is released (three.js `TransformControls` `pointerup`): ignored
+while disabled or for a button other than 0. A drag on an axis dispatches
+`(type=:mouseUp, mode)`; then `dragging` becomes `false` and `axis` becomes
+`nothing` (each dispatching its `*-changed` event and `:change` when it
+changes), as three.js `pointerUp` does, so the next drag sets its axis with
+[`transform_set_axis!`](@ref).
+"""
+function transform_pointer_up!(tc::TransformControls; button::Integer=0)
+    tc.enabled || return tc
+    button == 0 || return tc
+    (tc.dragging && tc.axis !== nothing) && _emit!(tc, (type=:mouseUp, mode=tc.mode))
+    _transform_set_property!(tc, :dragging, Symbol("dragging-changed"), false)
+    _transform_set_property!(tc, :axis, Symbol("axis-changed"), nothing)
+    return tc
+end
+
+"""
+    transform_reset!(controls::TransformControls) -> controls
+
+During a drag, put the object back to its position, rotation and scale at
+[`transform_pointer_down!`](@ref) and dispatch `:change` and `:objectChange`
+(three.js `TransformControls.reset`); does nothing while disabled or not
+dragging.
+"""
+function transform_reset!(tc::TransformControls)
+    tc.enabled || return tc
+    obj = tc.object
+    (tc.dragging && obj !== nothing) || return tc
+    obj.position = tc.position_start
+    obj.rotation = tc.rotation_start
+    obj.scale = tc.scale_start
+    _emit!(tc, :change)
+    _emit!(tc, :objectChange)
     return tc
 end
 
@@ -3671,6 +4402,9 @@ function transform_apply!(tc::TransformControls, delta::Vec3)
             "TransformControls object rotation")
         obj.rotation = Euler(rotation.x, rotation.y, rotation.z, order)
     end
+    # TransformControls.js pointerMove ends with 'change' and 'objectChange'.
+    _emit!(tc, :change)
+    _emit!(tc, :objectChange)
     return tc
 end
 
@@ -3810,7 +4544,7 @@ would show the grid (`grid_active`) are kept as state. `enable_gizmos` is
 stored like three.js, which never reads it. `scene` (any object tree) is only
 ray-cast for the double-tap focus, which needs it.
 """
-mutable struct ArcballControls
+mutable struct ArcballControls <: AbstractControls
     camera::_OrbitCamera
     scene::Union{Nothing, AbstractObject3D}
     target::Vec3{Float64}
@@ -3916,7 +4650,21 @@ mutable struct ArcballControls
     w_prev::Float64
     w_curr::Float64
     backup::_ArcballBackup
+    # three.js EventDispatcher listeners (see add_event_listener!).
+    events::EventDispatcher
+    # Events of the public call in progress, dispatched when it completes and
+    # dropped when it rolls back (see _arcball_transaction); `nothing` outside
+    # a call made with listeners.
+    event_queue::Union{Nothing, Vector{Any}}
 end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:92]
+    @eval ArcballControls($(a...)) = ArcballControls($(a...), EventDispatcher(), nothing)
+end
+
 
 """
     ArcballState
@@ -4063,9 +4811,11 @@ const _ARCBALL_VECTOR_FIELDS = (:mouse_actions, :touch_start, :touch_current,
 # Fields saved one by one (references); the plain-data rest is saved as one
 # isbits tuple, which stays off the heap across the try block.
 const _ARCBALL_REFERENCE_FIELDS = (:camera, :scene, :state, :input, :mouse_op)
+# The event queue is owned by the transaction itself.
 const _ARCBALL_PLAIN_FIELDS =
     Tuple(f for f in fieldnames(ArcballControls)
-          if !(f in _ARCBALL_VECTOR_FIELDS) && !(f in _ARCBALL_REFERENCE_FIELDS))
+          if !(f in _ARCBALL_VECTOR_FIELDS) && !(f in _ARCBALL_REFERENCE_FIELDS) &&
+             f !== :event_queue)
 
 @eval _arcball_capture(ac::ArcballControls) =
     ($((:(getfield(ac, $(QuoteNode(f)))) for f in _ARCBALL_PLAIN_FIELDS)...),)
@@ -4127,7 +4877,48 @@ function _arcball_transaction(f::F, ac::ArcballControls) where {F}
     return _arcball_transaction(f, ac, ac.camera)
 end
 
+# While a call made with listeners runs, its events wait in `event_queue`: a
+# call that rolls back dispatches none of them (three.js would have dispatched
+# them and gone on with NaN), and one that completes dispatches them in order
+# once it has, so listeners see the camera the call left. A nested call adds
+# to the outer call's queue and removes its own events if it rolls back. The
+# queue starts as the shared empty `_ARCBALL_NO_EVENTS`, never written to, and
+# is allocated by the first event that has a listener, so controls whose
+# listeners were all removed stay free of allocation.
+const _ARCBALL_NO_EVENTS = Any[]
+
+@noinline function _emit_event!(ac::ArcballControls, event::NamedTuple)
+    queue = ac.event_queue
+    queue === nothing && return dispatch_event!(ac, event)
+    if queue === _ARCBALL_NO_EVENTS
+        list = get(ac.events.listeners, event.type, nothing)
+        (list === nothing || isempty(list)) && return nothing
+        queue = ac.event_queue = Any[]
+    end
+    push!(queue, event)
+    return nothing
+end
+
 function _arcball_transaction(f::F, ac::ArcballControls, cam::C) where {F, C <: _OrbitCamera}
+    owns_queue = ac.event_queue === nothing && ac.events.listeners !== nothing
+    owns_queue && (ac.event_queue = _ARCBALL_NO_EVENTS)
+    queue0 = ac.event_queue
+    queued0 = queue0 === nothing ? 0 : length(queue0)
+    _arcball_transaction_body(f, ac, cam, queued0, owns_queue)
+    if owns_queue
+        queue = ac.event_queue
+        ac.event_queue = nothing
+        if queue !== nothing
+            for event in queue
+                dispatch_event!(ac, event)
+            end
+        end
+    end
+    return ac
+end
+
+function _arcball_transaction_body(f::F, ac::ArcballControls, cam::C, queued0::Int,
+                                   owns_queue::Bool) where {F, C <: _OrbitCamera}
     saved = _arcball_capture(ac)
     camera0, scene0, state0, input0, mouse_op0 = ac.camera, ac.scene, ac.state,
                                                  ac.input, ac.mouse_op
@@ -4153,6 +4944,12 @@ function _arcball_transaction(f::F, ac::ArcballControls, cam::C) where {F, C <: 
         copy!(ac.active_touches, b.active_touches)
         copy!(ac.frames, b.frames)
         empty!(ac.running)
+        if owns_queue
+            ac.event_queue = nothing
+        else
+            queue = ac.event_queue
+            queue === nothing || queue === _ARCBALL_NO_EVENTS || resize!(queue, queued0)
+        end
         # sin/cos of an infinite angle: three.js would continue with NaN.
         err isa DomainError && _throw_arcball(
             "ArcballControls input would leave a non-finite camera or trackball state")
@@ -4788,16 +5585,21 @@ end
 function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
                                     operation::Symbol)
     ac.enabled || return ac
+    # ArcballControls.js onSinglePanStart dispatches 'start' before checking
+    # the operation, and 'change' after stopping an animation, drawing the
+    # grid or starting a rotation.
+    _emit!(ac, :start)
     cx, cy = event.x, event.y
     if operation === :pan
         ac.enable_pan || return ac
         if ac.animation_id != -1
             _arcball_cancel_animation!(ac)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
         _arcball_update_tb_state!(ac, :pan, true)
         ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy)
-        ac.enable_grid && _arcball_draw_grid!(ac)
+        ac.enable_grid && (_arcball_draw_grid!(ac); _emit!(ac, :change))
     elseif operation === :rotate
         ac.enable_rotate || return ac
         ac.animation_id != -1 && _arcball_cancel_animation!(ac)
@@ -4813,6 +5615,7 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
             ac.w_curr = 0.0
             ac.w_prev = ac.w_curr
         end
+        _emit!(ac, :change)
     elseif operation === :fov || operation === :zoom
         if operation === :fov
             (_arcball_is_perspective(ac) && ac.enable_zoom) || return ac
@@ -4822,6 +5625,7 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
         if ac.animation_id != -1
             _arcball_cancel_animation!(ac)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
         _arcball_update_tb_state!(ac, operation === :fov ? :fov : :scale, true)
         _, ny = _arcball_cursor_ndc(ac, cx, cy)
@@ -4832,14 +5636,31 @@ function _arcball_single_pan_start!(ac::ArcballControls, event::_ArcballPointer,
     return ac
 end
 
+# ArcballControls.js onSinglePanMove ends with 'change' whenever the controls
+# are enabled, also when the operation is disabled.
 function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
                                    op_state::Symbol)
     ac.enabled || return ac
+    _arcball_single_pan_step!(ac, event, op_state)
+    _emit!(ac, :change)
+    return ac
+end
+
+# A restarted gesture ends the old one and starts the new one.
+@inline function _arcball_restart_events!(ac::ArcballControls)
+    _emit!(ac, :end)
+    _emit!(ac, :start)
+    return ac
+end
+
+function _arcball_single_pan_step!(ac::ArcballControls, event::_ArcballPointer,
+                                   op_state::Symbol)
     restart = op_state !== ac.state
     cx, cy = event.x, event.y
     if op_state === :pan
         ac.enable_pan || return ac
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, :pan, true)
             ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy)
             ac.enable_grid && _arcball_draw_grid!(ac)
@@ -4852,6 +5673,7 @@ function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
     elseif op_state === :rotate
         ac.enable_rotate || return ac
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, :rotate, true)
             ac.start_cursor_position =
                 _arcball_unproject_on_tb_surface(ac, cx, cy, ac.tb_radius)
@@ -4886,6 +5708,7 @@ function _arcball_single_pan_move!(ac::ArcballControls, event::_ArcballPointer,
         end
         _, ny = _arcball_cursor_ndc(ac, cx, cy)
         if restart
+            _arcball_restart_events!(ac)
             _arcball_update_tb_state!(ac, op_state, true)
             s = ac.start_cursor_position
             ac.start_cursor_position = Vec3(s.x, ny * 0.5, s.z)
@@ -4924,12 +5747,17 @@ function _arcball_single_pan_end!(ac::ArcballControls, time::Float64)
         else
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
     elseif ac.state === :pan || ac.state === :idle
         _arcball_update_tb_state!(ac, :idle, false)
         ac.enable_grid && _arcball_dispose_grid!(ac)
         ac.gizmos_active = false
+        _emit!(ac, :change)
     end
+    # ArcballControls.js onSinglePanEnd ends with 'end' (not reached when
+    # rotation is disabled during a rotation).
+    _emit!(ac, :end)
     return ac
 end
 
@@ -4950,21 +5778,25 @@ function _arcball_unproject_on_obj(ac::ArcballControls, nx::Float64, ny::Float64
     return nothing
 end
 
+# ArcballControls.js onDoubleTap: 'start' when focusing is possible, 'change'
+# after a focus without animation, and 'end' in every case.
 function _arcball_double_tap!(ac::ArcballControls, event::_ArcballPointer)
-    (ac.enabled && ac.enable_pan && ac.enable_focus && ac.scene !== nothing) ||
-        return ac
-    nx, ny = _arcball_cursor_ndc(ac, event.x, event.y)
-    hit = _arcball_unproject_on_obj(ac, nx, ny)
-    hit === nothing && return ac
-    if ac.enable_animations
-        ac.animation_id != -1 && _arcball_cancel_frame!(ac, ac.animation_id)
-        ac.time_start = -1.0
-        ac.animation_id = _arcball_request_frame!(ac, :focus_start; point=hit)
-    else
-        _arcball_update_tb_state!(ac, :focus, true)
-        _arcball_focus!(ac, hit, ac.scale_factor)
-        _arcball_update_tb_state!(ac, :idle, false)
+    if ac.enabled && ac.enable_pan && ac.enable_focus && ac.scene !== nothing
+        _emit!(ac, :start)
+        nx, ny = _arcball_cursor_ndc(ac, event.x, event.y)
+        hit = _arcball_unproject_on_obj(ac, nx, ny)
+        if hit !== nothing && ac.enable_animations
+            ac.animation_id != -1 && _arcball_cancel_frame!(ac, ac.animation_id)
+            ac.time_start = -1.0
+            ac.animation_id = _arcball_request_frame!(ac, :focus_start; point=hit)
+        elseif hit !== nothing
+            _arcball_update_tb_state!(ac, :focus, true)
+            _arcball_focus!(ac, hit, ac.scale_factor)
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :change)
+        end
     end
+    _emit!(ac, :end)
     return ac
 end
 
@@ -4974,6 +5806,7 @@ _arcball_two_finger_center(ac::ArcballControls) =
 
 function _arcball_double_pan_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_pan) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :pan, true)
     cx, cy = _arcball_two_finger_center(ac)
     ac.start_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy, true)
@@ -4992,6 +5825,7 @@ function _arcball_double_pan_move!(ac::ArcballControls)
     ac.current_cursor_position = _arcball_unproject_on_tb_plane(ac, cx, cy, true)
     _arcball_apply_transform!(ac, _arcball_pan(
         ac, ac.start_cursor_position, ac.current_cursor_position, true))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5007,6 +5841,7 @@ _arcball_pointer_distance(p0, p1) = sqrt((p1.x - p0.x)^2 + (p1.y - p0.y)^2)
 
 function _arcball_rotate_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_rotate) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :zrotate, true)
     ac.start_finger_rotation = _arcball_finger_rotation(ac)
     ac.current_finger_rotation = ac.start_finger_rotation
@@ -5030,11 +5865,13 @@ function _arcball_rotate_move!(ac::ArcballControls)
         _arcball_plane_point_world(ac, cx, cy, gizmo, true) : gizmo
     amount = _CONTROL_DEG2RAD * (ac.start_finger_rotation - ac.current_finger_rotation)
     _arcball_apply_transform!(ac, _arcball_z_rotate(ac, point, amount))
+    _emit!(ac, :change)
     return ac
 end
 
 function _arcball_pinch_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_zoom) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :scale, true)
     ac.start_finger_distance =
         _arcball_pointer_distance(ac.touch_current[1], ac.touch_current[2])
@@ -5058,6 +5895,7 @@ function _arcball_pinch_move!(ac::ArcballControls)
         _arcball_plane_point_world(ac, cx, cy, ac.gizmo_position,
                                    ac.camera isa OrthographicCamera)
     _arcball_apply_transform!(ac, _arcball_scale(ac, amount, point))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5074,6 +5912,7 @@ end
 
 function _arcball_triple_pan_start!(ac::ArcballControls)
     (ac.enabled && ac.enable_zoom) || return ac
+    _emit!(ac, :start)
     _arcball_update_tb_state!(ac, :scale, true)
     cx, cy = _arcball_touch_center(ac)
     _, ny = _arcball_cursor_ndc(ac, cx, cy)
@@ -5091,6 +5930,7 @@ function _arcball_triple_pan_move!(ac::ArcballControls)
     ac.current_cursor_position = Vec3(c.x, ny * 0.5, c.z)
     movement = ac.current_cursor_position.y - ac.start_cursor_position.y
     _arcball_vertigo!(ac, _arcball_drag_size(ac, movement))
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5108,10 +5948,12 @@ function _arcball_focus_anim!(ac::ArcballControls, time::Float64, point::Vec3,
             ac.time_start = -1.0
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         else
             amount = 1 - (1 - anim_time)^3
             size = (1 - amount) + (ac.scale_factor * amount)
             _arcball_focus!(ac, point, size, amount)
+            _emit!(ac, :change)
             ac.animation_id = _arcball_request_frame!(
                 ac, :focus; point=point, gizmo_matrix=gizmo_matrix)
         end
@@ -5136,17 +5978,19 @@ function _arcball_rotation_anim!(ac::ArcballControls, time::Float64, axis::Vec3,
             ac.angle_current = 0.5 * (-ac.damping_factor) * delta_time^2 +
                                w0 * delta_time + 0
             _arcball_apply_transform!(ac, _arcball_rotate(ac, axis, ac.angle_current))
+            _emit!(ac, :change)
             ac.animation_id = _arcball_request_frame!(ac, :rotate; axis=axis, w=w0)
         else
             ac.animation_id = -1
             ac.time_start = -1.0
             _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :change)
         end
     else
         ac.animation_id = -1
         ac.time_start = -1.0
-        ac.state !== :rotate && (ac.gizmos_active = false)
+        ac.state !== :rotate && (ac.gizmos_active = false; _emit!(ac, :change))
     end
     return ac
 end
@@ -5497,15 +6341,20 @@ function _arcball_pointer_up!(ac::ArcballControls, event::_ArcballPointer, touch
             ac.input = :none
             _arcball_single_pan_end!(ac, event.time)
         elseif ac.input === :two_finger
-            _arcball_update_tb_state!(ac, :idle, false)   # onDoublePanEnd
-            _arcball_update_tb_state!(ac, :idle, false)   # onPinchEnd
-            _arcball_update_tb_state!(ac, :idle, false)   # onRotateEnd
+            # onDoublePanEnd, onPinchEnd and onRotateEnd each end with 'end'.
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :end)
+            _arcball_update_tb_state!(ac, :idle, false)
+            _emit!(ac, :end)
+            _arcball_update_tb_state!(ac, :idle, false)
             ac.gizmos_active = false
+            _emit!(ac, :end)
             ac.input = :one_finger_switched
         elseif ac.input === :mult_finger && isempty(ac.touch_current)
             ac.listening = false
             ac.input = :none
             _arcball_update_tb_state!(ac, :idle, false)   # onTriplePanEnd
+            _emit!(ac, :end)
         end
     elseif !touch && ac.input === :cursor
         ac.listening = false
@@ -5601,6 +6450,9 @@ end
 
 function _arcball_wheel!(ac::ArcballControls, operation::Symbol, dy::Float64,
                          dx::Float64, px::Float64, py::Float64)
+    # ArcballControls.js onWheel: 'start', the zoom or FOV step, 'change' and
+    # 'end'.
+    _emit!(ac, :start)
     sf = ac.scale_factor
     notch_size(s) = s > 0 ? 1 / (sf^s) : s < 0 ? sf^(-s) : 1.0
     if operation === :zoom
@@ -5637,6 +6489,8 @@ function _arcball_wheel!(ac::ArcballControls, operation::Symbol, dy::Float64,
         _arcball_draw_grid!(ac)
     end
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
+    _emit!(ac, :end)
     return ac
 end
 
@@ -5777,6 +6631,7 @@ function _arcball_reset!(ac::ArcballControls, zoom::Float64)
     _arcball_make_gizmos!(ac, ac.gizmo_position, ac.tb_radius)
     _arcball_look_at!(ac, ac.gizmo_position)
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5848,6 +6703,7 @@ function _arcball_paste_state!(ac::ArcballControls, st::ArcballState, target::Ve
     ac.gizmo_matrix_state0 = gizmo_state0
     _arcball_look_at!(ac, ac.gizmo_position)
     _arcball_update_tb_state!(ac, :idle, false)
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5871,6 +6727,7 @@ function arcball_set_tb_radius!(ac::ArcballControls, value)
     end
     ac.tb_radius = _arcball_tb_radius(ac)
     ac.gizmo_radius = ac.tb_radius
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5881,6 +6738,7 @@ three.js `setGizmosVisible`: set `gizmos_visible`.
 """
 function arcball_set_gizmos_visible!(ac::ArcballControls, visible::Bool)
     ac.gizmos_visible = visible
+    _emit!(ac, :change)
     return ac
 end
 
@@ -5916,6 +6774,7 @@ function arcball_resize!(ac::ArcballControls)
     scale = (s.x + s.y + s.z) / 3
     ac.tb_radius = _arcball_tb_radius(ac)
     ac.gizmo_radius = ac.tb_radius / scale
+    _emit!(ac, :change)
     return ac
 end
 
@@ -7939,7 +8798,26 @@ mutable struct AnimationActionMixer
     # EventDispatcher._listeners of the two event types the mixer dispatches.
     finished_listeners::Vector{Any}
     loop_listeners::Vector{Any}
+    # The mixer's EventDispatcher: its :finished and :loop lists are the two
+    # vectors above, so both views always agree.
+    events::EventDispatcher
+    function AnimationActionMixer(time, time_scale, accu_index, actions, n_active_actions,
+                                  bindings, n_active_bindings, control_interpolants,
+                                  n_active_control_interpolants, clips, clip_known_actions,
+                                  clip_roots, clip_root_actions, root,
+                                  finished_listeners, loop_listeners)
+        finished = convert(Vector{Any}, finished_listeners)
+        loop = convert(Vector{Any}, loop_listeners)
+        return new(time, time_scale, accu_index, actions, n_active_actions, bindings,
+                   n_active_bindings, control_interpolants, n_active_control_interpolants,
+                   clips, clip_known_actions, clip_roots, clip_root_actions, root,
+                   finished, loop,
+                   EventDispatcher(Dict{Symbol, Vector{Any}}(:finished => finished,
+                                                              :loop => loop)))
+    end
 end
+
+_event_dispatcher(mixer::AnimationActionMixer) = mixer.events
 
 AnimationActionMixer(root=nothing) =
     AnimationActionMixer(0.0, 1.0, 0, AnimationAction{AnimationActionMixer}[], 0,
@@ -8002,23 +8880,16 @@ end
 
 @inline function _dispatch_action_finished!(action::_MixerAction, direction::Int)
     isempty(action.mixer.finished_listeners) && return nothing
-    return _call_mixer_listeners(action.mixer.finished_listeners,
-                                 (type=:finished, action=action, direction=direction,
-                                  target=action.mixer))
+    return _call_listeners(action.mixer, action.mixer.finished_listeners,
+                           (type=:finished, action=action, direction=direction,
+                            target=action.mixer))
 end
 
 @inline function _dispatch_action_loop!(action::_MixerAction, loop_delta::Float64)
     isempty(action.mixer.loop_listeners) && return nothing
-    return _call_mixer_listeners(action.mixer.loop_listeners,
-                                 (type=:loop, action=action, loop_delta=loop_delta,
-                                  target=action.mixer))
-end
-
-@noinline function _call_mixer_listeners(listeners::Vector{Any}, event)
-    for listener in copy(listeners)
-        listener(event)
-    end
-    return nothing
+    return _call_listeners(action.mixer, action.mixer.loop_listeners,
+                           (type=:loop, action=action, loop_delta=loop_delta,
+                            target=action.mixer))
 end
 
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
@@ -10288,12 +11159,11 @@ removes actions the update has still to step makes the update throw
 after the update instead.
 """
 function mixer_add_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
-    list = _mixer_listener_list(mixer, type)
+    _mixer_listener_list(mixer, type)
     # Checked here rather than failing inside a later mixer_update!.
     isempty(methods(listener)) && throw(ArgumentError(
         "an AnimationActionMixer event listener must be callable, got a $(typeof(listener))"))
-    any(l -> l === listener, list) || push!(list, listener)
-    return mixer
+    return add_event_listener!(mixer, type, listener)
 end
 
 """
@@ -10302,8 +11172,10 @@ end
 Whether `listener` is registered for `type` events of `mixer` (three.js
 `EventDispatcher.hasEventListener`).
 """
-mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener) =
-    any(l -> l === listener, _mixer_listener_list(mixer, type))
+function mixer_has_event_listener(mixer::AnimationActionMixer, type::Symbol, listener)
+    _mixer_listener_list(mixer, type)
+    return has_event_listener(mixer, type, listener)
+end
 
 """
     mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener) -> mixer
@@ -10312,10 +11184,8 @@ Unregister `listener` from `type` events of `mixer` (three.js
 `EventDispatcher.removeEventListener`); an unregistered listener is ignored.
 """
 function mixer_remove_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
-    list = _mixer_listener_list(mixer, type)
-    k = findfirst(l -> l === listener, list)
-    k === nothing || deleteat!(list, k)
-    return mixer
+    _mixer_listener_list(mixer, type)
+    return remove_event_listener!(mixer, type, listener)
 end
 
 """
@@ -10670,6 +11540,12 @@ end
 
 # ========================== Helpers ==========================
 function _line_geo(positions::Vector{Float64})
+    _check_line_positions(positions)
+    return BufferGeometry(
+        positions, Float64[], Float64[], Int[], length(positions) ÷ 3, 0)
+end
+
+function _check_line_positions(positions::Vector{Float64})
     length(positions) % 3 == 0 ||
         throw(ArgumentError("helper line position length must be divisible by 3"))
     length(positions) <= _GEOMETRY_MAX_BUFFER_ELEMENTS ||
@@ -10680,8 +11556,7 @@ function _line_geo(positions::Vector{Float64})
         isfinite(value) ||
             throw(ArgumentError("helper line positions must be finite"))
     end
-    return BufferGeometry(
-        positions, Float64[], Float64[], Int[], length(positions) ÷ 3, 0)
+    return positions
 end
 
 function _helper_line_position_length(n_segments::Int, label::String)
@@ -10720,7 +11595,8 @@ end
 """
 Diff3D line segments along +x (red), +y (green), +z (blue). As in three.js
 `AxesHelper`, each axis fades from its pure colour at the origin to a lighter
-tint at its tip (`:color` attribute).
+tint at its tip (`:color` attribute); [`helper_set_colors!`](@ref) recolours
+the axes (three.js `setColors`).
 """
 function AxesHelper(size=1.0)
     size = _geometry_finite_float(size, "AxesHelper size")
@@ -10864,12 +11740,18 @@ end
 """
 Wireframe of the world-space axis-aligned bounding box of `obj` and its
 descendants (three.js `BoxHelper`); the helper itself needs no transform.
+[`helper_update!`](@ref)`(helper, obj)` re-bounds the object (three.js
+`update`, or `setFromObject` for another object).
 """
 function BoxHelper(obj::AbstractObject3D; color=Color3(1.0,1.0,0.0))
+    LineSegments(_line_geo(_box_helper_positions(obj)), LineBasicMaterial(color=color); name="BoxHelper")
+end
+
+function _box_helper_positions(obj::AbstractObject3D)
     box = _box_expand_by_object(Box3(), obj)
     box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z ||
         throw(ArgumentError("BoxHelper object has no geometry to bound"))
-    LineSegments(_line_geo(_box_edges(box.min, box.max)), LineBasicMaterial(color=color); name="BoxHelper")
+    return _box_edges(box.min, box.max)
 end
 
 # CameraHelper.js setColors defaults: frustum, cone, up, target and cross.
@@ -10928,7 +11810,9 @@ edges in `color`. `style=:threejs` draws the 25 segments of three.js
 cone from the camera to the near corners, the up triangle, the centre line
 and the near/far crosses, with three.js's per-vertex `:color`s (the `*_color`
 keywords, three.js `setColors`, in the linear working space) multiplied by the
-material `color`.
+material `color`. [`helper_update!`](@ref)`(helper, camera)` re-reads the
+camera (three.js `update`); [`helper_set_colors!`](@ref) recolours a
+`:threejs` helper (three.js `setColors`).
 """
 function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
                       style::Symbol=:box,
@@ -10942,6 +11826,12 @@ function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
     style === :threejs && return _camera_helper_threejs(
         camera, color, frustum_color, cone_color, up_color, target_color,
         cross_color)
+    LineSegments(_line_geo(_camera_helper_box_positions(camera)),
+                 LineBasicMaterial(color=color); name="CameraHelper")
+end
+
+# The 12 frustum edges of `style=:box`.
+function _camera_helper_box_positions(camera::AbstractCamera)
     inv = mat4_inverse(projection_matrix(camera) * view_matrix(camera))
     corner(x,y,z) = mat4_transform_point(inv, Vec3(x,y,z))
     pos = _box_edge_positions(
@@ -10952,7 +11842,7 @@ function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
     )
     all(isfinite, pos) || throw(ArgumentError(
         "CameraHelper requires a camera with a finite, invertible frustum"))
-    LineSegments(_line_geo(pos), LineBasicMaterial(color=color); name="CameraHelper")
+    return pos
 end
 
 function _camera_helper_threejs(camera::AbstractCamera, color, frustum_color,
@@ -10962,6 +11852,30 @@ function _camera_helper_threejs(camera::AbstractCamera, color, frustum_color,
                up=_validated_material_color(up_color, :up_color),
                target=_validated_material_color(target_color, :target_color),
                cross=_validated_material_color(cross_color, :cross_color))
+    n = 2 * length(_CAMERA_HELPER_LINES)
+    colors = Vector{Float64}(undef, 3n)
+    _camera_helper_colors!(colors, palette)
+    geo = _line_geo(_camera_helper_threejs_positions(camera))
+    set_attribute!(geo, :color, colors, 3)
+    return LineSegments(geo, LineBasicMaterial(color=color); name="CameraHelper")
+end
+
+# CameraHelper.js setColors: segments 1-12 frustum, 13-16 cone, 17-19 up, 20
+# target, 21-25 cross (the `p`-`c` line included), both vertices of each.
+function _camera_helper_colors!(colors::Vector{Float64}, palette)
+    vi = 1
+    for k in 1:length(_CAMERA_HELPER_LINES)
+        c = k <= 12 ? palette.frustum : k <= 16 ? palette.cone :
+            k <= 19 ? palette.up : k == 20 ? palette.target : palette.cross
+        _write_line_color!(colors, vi, c)
+        _write_line_color!(colors, vi + 1, c)
+        vi += 2
+    end
+    return colors
+end
+
+# CameraHelper.js update(): the 25 segments of `style=:threejs`.
+function _camera_helper_threejs_positions(camera::AbstractCamera)
     # Vector3.unproject: projection inverse, then the camera's world matrix.
     inverse_projection = mat4_inverse(projection_matrix(camera))
     inverse_view = mat4_inverse(view_matrix(camera))
@@ -10970,22 +11884,13 @@ function _camera_helper_threejs(camera::AbstractCamera, color, frustum_color,
             inverse_projection, Vec3(_camera_helper_ndc(id)...)))
     n = 2 * length(_CAMERA_HELPER_LINES)
     pos = Vector{Float64}(undef, 3n)
-    colors = Vector{Float64}(undef, 3n)
     vi = 1
-    for (k, (a, b)) in enumerate(_CAMERA_HELPER_LINES)
-        # CameraHelper.js setColors: segments 1-12 frustum, 13-16 cone,
-        # 17-19 up, 20 target, 21-25 cross (the `p`-`c` line included).
-        c = k <= 12 ? palette.frustum : k <= 16 ? palette.cone :
-            k <= 19 ? palette.up : k == 20 ? palette.target : palette.cross
-        _write_line_color!(colors, vi, c)
-        _write_line_color!(colors, vi + 1, c)
+    for (a, b) in _CAMERA_HELPER_LINES
         vi = _write_line_segment!(pos, vi, point(a), point(b))
     end
     all(isfinite, pos) || throw(ArgumentError(
         "CameraHelper requires a camera with a finite, invertible frustum"))
-    geo = _line_geo(pos)
-    set_attribute!(geo, :color, colors, 3)
-    return LineSegments(geo, LineBasicMaterial(color=color); name="CameraHelper")
+    return pos
 end
 
 # Translation (column 4) of a 4×4 transform.
@@ -11024,8 +11929,15 @@ Wireframe of three.js `DirectionalLightHelper`: a square of half-width
 `size` at the light, facing its target, and a line from the light to the
 target. Both follow the light's world matrix (so a scaled light scales them)
 and are turned toward the target like `Object3D.lookAt`.
+[`helper_update!`](@ref)`(helper, light, size; color=light.color)` re-reads
+the light and its target (three.js `update`).
 """
 function DirectionalLightHelper(light::DirectionalLight, size=1.0; color=light.color)
+    LineSegments(_line_geo(_directional_light_helper_positions(light, size)),
+                 LineBasicMaterial(color=color); name="DirectionalLightHelper")
+end
+
+function _directional_light_helper_positions(light::DirectionalLight, size)
     size = _geometry_finite_float(size, "DirectionalLightHelper size")
     parent = compute_world_matrix(light)::Mat4{Float64}
     target = _light_world_target(light)
@@ -11044,8 +11956,7 @@ function DirectionalLightHelper(light::DirectionalLight, size=1.0; color=light.c
     distance = norm(target - _mat4_translation_vec(parent))
     _write_line_segment!(pos, vi, mat4_transform_point(world, Vec3(0.0, 0.0, 0.0)),
                          mat4_transform_point(world, Vec3(0.0, 0.0, distance)))
-    LineSegments(_line_geo(pos), LineBasicMaterial(color=color);
-                 name="DirectionalLightHelper")
+    return pos
 end
 
 @inline function _write_triangle_edges!(pos::Vector{Float64}, vi::Int, a::Vec3, b::Vec3, c::Vec3)
@@ -11060,8 +11971,15 @@ end
 three.js `PointLightHelper`: the wireframe of `SphereGeometry(size, 4, 2)`
 (an octahedron) placed by the light's world matrix, drawn as the three edges
 of each of its eight triangles like a `wireframe` mesh.
+[`helper_update!`](@ref)`(helper, light, size; color=light.color)` re-reads
+the light (three.js `update`).
 """
 function PointLightHelper(light::PointLight, size=1.0; color=light.color)
+    LineSegments(_line_geo(_point_light_helper_positions(light, size)),
+                 LineBasicMaterial(color=color); name="PointLightHelper")
+end
+
+function _point_light_helper_positions(light::PointLight, size)
     size = _geometry_finite_float(size, "PointLightHelper size")
     world = compute_world_matrix(light)::Mat4{Float64}
     # SphereGeometry.js vertex grid for widthSegments 4, heightSegments 2.
@@ -11084,7 +12002,7 @@ function PointLightHelper(light::PointLight, size=1.0; color=light.color)
         iy != 1 && (vi = _write_triangle_edges!(pos, vi, a, b, d))
         iy != 2 && (vi = _write_triangle_edges!(pos, vi, b, c, d))
     end
-    LineSegments(_line_geo(pos), LineBasicMaterial(color=color); name="PointLightHelper")
+    return pos
 end
 
 """
@@ -11095,9 +12013,15 @@ three.js `SpotLightHelper`: five lines from the light to `(0,0,1)`,
 `z = 1` (three.js uses 32), scaled to the cone width
 `length * tan(light.angle)` and length `light.distance` (1000 when the
 distance is 0), turned toward the target and placed by the light's world
-matrix.
+matrix. [`helper_update!`](@ref)`(helper, light; color=light.color)` re-reads
+the light, its target, angle and distance (three.js `update`).
 """
 function SpotLightHelper(light::SpotLight; color=light.color, segments::Int=32)
+    LineSegments(_line_geo(_spot_light_helper_positions(light, segments)),
+                 LineBasicMaterial(color=color); name="SpotLightHelper")
+end
+
+function _spot_light_helper_positions(light::SpotLight, segments)
     segments = _geometry_nonnegative_int(segments, "SpotLightHelper segments")
     total_segments = _geometry_checked_add(
         segments, 5, "SpotLightHelper segment count")
@@ -11121,7 +12045,7 @@ function SpotLightHelper(light::SpotLight; color=light.color, segments::Int=32)
         vi = _write_line_segment!(pos, vi, cone(cos(p1), sin(p1), 1.0),
                                   cone(cos(p2), sin(p2), 1.0))
     end
-    LineSegments(_line_geo(pos), LineBasicMaterial(color=color); name="SpotLightHelper")
+    return pos
 end
 
 # OctahedronGeometry (PolyhedronGeometry with detail 0) emits each face
@@ -11140,8 +12064,17 @@ look at the negated light position, drawn as the three edges of each of its
 eight triangles. Without `color`, the first four faces take the sky colour
 and the last four the ground colour as a per-vertex `:color` attribute;
 `color` draws every line in that one colour instead.
+[`helper_update!`](@ref)`(helper, light, size; color=nothing)` re-reads the
+light's position and colours (three.js `update`).
 """
 function HemisphereLightHelper(light::HemisphereLight, size=1.0; color=nothing)
+    pos, colors = _hemisphere_light_helper_data(light, size, color === nothing)
+    _helper_line_object(LineSegments, pos, colors, color, "HemisphereLightHelper")
+end
+
+# The positions, and with `vertex_colors` the sky and ground colour of each
+# vertex (otherwise an empty vector).
+function _hemisphere_light_helper_data(light::HemisphereLight, size, vertex_colors::Bool)
     size = _geometry_finite_float(size, "HemisphereLightHelper size")
     parent = compute_world_matrix(light)::Mat4{Float64}
     world = _helper_look_at_world(parent, -_mat4_translation_vec(parent))
@@ -11152,19 +12085,19 @@ function HemisphereLightHelper(light::HemisphereLight, size=1.0; color=nothing)
                                          (-s * x + c * z) * size))
     end
     pos = Vector{Float64}(undef, 144)
-    colors = Vector{Float64}(undef, color === nothing ? 144 : 0)
+    colors = Vector{Float64}(undef, vertex_colors ? 144 : 0)
     vi = 1
     for (f, (a, b, cc)) in enumerate(_OCTAHEDRON_FACES)
         first_vertex = vi
         vi = _write_triangle_edges!(pos, vi, vertex(b), vertex(cc), vertex(a))
-        if color === nothing
+        if vertex_colors
             face_color = f <= 4 ? light.color : light.ground_color
             for j in first_vertex:vi-1
                 _write_line_color!(colors, j, face_color)
             end
         end
     end
-    _helper_line_object(LineSegments, pos, colors, color, "HemisphereLightHelper")
+    return pos, colors
 end
 
 function _skeleton_world_matrix!(worlds::Vector{Mat4{Float64}}, computed::Vector{Bool},
@@ -11197,12 +12130,30 @@ skeleton are skipped, matching three.js which only links bone-to-bone. As in
 three.js each segment runs from the bone (`color1`, blue) to its parent
 (`color2`, green) with per-vertex `:color`s, and the material neither tests
 nor writes depth, so the skeleton draws over the mesh. Passing `color` draws
-every segment in that one colour instead.
+every segment in that one colour instead. [`helper_update!`](@ref)`(helper,
+skeleton)` re-reads the bones' world positions (three.js
+`updateMatrixWorld`); [`helper_set_colors!`](@ref) recolours the segments
+(three.js `setColors`).
 """
 function SkeletonHelper(skeleton::Skeleton; color=nothing,
                         color1=Color3(0.0, 0.0, 1.0), color2=Color3(0.0, 1.0, 0.0))
     color1 = _validated_material_color(color1, :color1)
     color2 = _validated_material_color(color2, :color2)
+    pos = _skeleton_helper_positions(skeleton)
+    vi = length(pos) ÷ 3 + 1
+    colors = Vector{Float64}(undef, color === nothing ? length(pos) : 0)
+    if color === nothing
+        for j in 1:2:vi-1
+            _write_line_color!(colors, j, color1)
+            _write_line_color!(colors, j + 1, color2)
+        end
+    end
+    _helper_line_object(LineSegments, pos, colors, color, "SkeletonHelper"; depth_test=false)
+end
+
+# A segment from each bone whose parent is a bone of the skeleton to that
+# parent, in world space.
+function _skeleton_helper_positions(skeleton::Skeleton)
     bones = skeleton.bones
     n_bones = length(bones)
     pos = Vector{Float64}(
@@ -11240,14 +12191,7 @@ function SkeletonHelper(skeleton::Skeleton; color=nothing,
         end
     end
     resize!(pos, 3 * (vi - 1))
-    colors = Vector{Float64}(undef, color === nothing ? length(pos) : 0)
-    if color === nothing
-        for j in 1:2:vi-1
-            _write_line_color!(colors, j, color1)
-            _write_line_color!(colors, j + 1, color2)
-        end
-    end
-    _helper_line_object(LineSegments, pos, colors, color, "SkeletonHelper"; depth_test=false)
+    return pos
 end
 
 """Build a `SkeletonHelper` from the skeleton owned by a `SkinnedMesh`."""
@@ -11265,13 +12209,19 @@ the normal. `style=:threejs` returns three.js `PlaneHelper`: a `LineObject`
 (line strip) through its eight points, turned like `Object3D.lookAt(normal)`
 (including three.js's perturbation for a normal along ±y), and a child `Mesh` of the
 two filled triangles in `color` with opacity 0.2, transparent and without
-depth writes.
+depth writes. [`helper_update!`](@ref)`(helper, plane, size)` shows another
+plane or size (three.js `helper.plane`, `helper.size`).
 """
 function PlaneHelper(plane::Plane, size=1.0; color=Color3(1.0, 1.0, 0.0),
                      style::Symbol=:box)
     style === :box || style === :threejs ||
         throw(ArgumentError("PlaneHelper style must be :box or :threejs"))
     style === :threejs && return _plane_helper_threejs(plane, size, color)
+    LineSegments(_line_geo(_plane_helper_box_positions(plane, size)),
+                 LineBasicMaterial(color=color); name="PlaneHelper")
+end
+
+function _plane_helper_box_positions(plane::Plane, size)
     size = _geometry_finite_float(size, "PlaneHelper size")
     normal = plane.normal
     isfinite(normal.x) && isfinite(normal.y) && isfinite(normal.z) &&
@@ -11301,7 +12251,7 @@ function PlaneHelper(plane::Plane, size=1.0; color=Color3(1.0, 1.0, 0.0),
     vi = _write_line_segment!(pos, vi, c3, c4)
     vi = _write_line_segment!(pos, vi, c4, c1)
     _write_line_segment!(pos, vi, center, center + n * h)
-    LineSegments(_line_geo(pos), LineBasicMaterial(color=color); name="PlaneHelper")
+    return pos
 end
 
 # Unit normal and signed distance of `plane` from the origin (the plane is
@@ -11342,6 +12292,18 @@ const _PLANE_HELPER_FILL = ((1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0),
 function _plane_helper_threejs(plane::Plane, size, color)
     size = _geometry_finite_float(size, "PlaneHelper size")
     color = _validated_material_color(color, :color)
+    line_pos, fill_pos, z_axis = _plane_helper_threejs_positions(plane, size)
+    helper = LineObject(_line_geo(line_pos), LineBasicMaterial(color=color);
+                        name="PlaneHelper")
+    add!(helper, Mesh(_helper_mesh_geo(fill_pos, z_axis),
+                      MeshBasicMaterial(color=color, opacity=0.2, transparent=true,
+                                        depth_write=false);
+                      name="PlaneHelperMesh"))
+    return helper
+end
+
+# The line strip, the two triangles and their normal of `style=:threejs`.
+function _plane_helper_threejs_positions(plane::Plane, size::Float64)
     n, distance = _plane_helper_frame(plane, "PlaneHelper")
     # PlaneHelper.updateMatrixWorld: scale (size/2, size/2, 1), lookAt(normal)
     # from the origin (Matrix4.lookAt(normal, origin, +y); its rows are the
@@ -11365,13 +12327,7 @@ function _plane_helper_threejs(plane::Plane, size, color)
     end
     all(isfinite, line_pos) ||
         throw(ArgumentError("PlaneHelper size and plane must give finite points"))
-    helper = LineObject(_line_geo(line_pos), LineBasicMaterial(color=color);
-                        name="PlaneHelper")
-    add!(helper, Mesh(_helper_mesh_geo(fill_pos, z_axis),
-                      MeshBasicMaterial(color=color, opacity=0.2, transparent=true,
-                                        depth_write=false);
-                      name="PlaneHelperMesh"))
-    return helper
+    return line_pos, fill_pos, z_axis
 end
 
 """
@@ -11440,15 +12396,21 @@ end
     Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
 
 Wireframe (12 edges) of an axis-aligned `Box3` in world space (three.js
-`Box3Helper`). An empty box raises an `ArgumentError`.
+`Box3Helper`). An empty box raises an `ArgumentError`. A `Box3` is a value:
+[`helper_update!`](@ref)`(helper, box)` shows another box (three.js
+`helper.box`).
 """
 function Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
+    LineSegments(_line_geo(_box3_helper_positions(box)), LineBasicMaterial(color=color);
+                 name="Box3Helper")
+end
+
+function _box3_helper_positions(box::Box3)
     mn = box.min
     mx = box.max
     mn.x <= mx.x && mn.y <= mx.y && mn.z <= mx.z ||
         throw(ArgumentError("Box3Helper box must not be empty"))
-    LineSegments(_line_geo(_box_edges(mn, mx)), LineBasicMaterial(color=color);
-                 name="Box3Helper")
+    return _box_edges(mn, mx)
 end
 
 # OctreeHelper.js update(): the 12 edges of one cell box, in its vertex order.
@@ -11487,9 +12449,10 @@ Wireframe of every cell of a built [`Octree`](@ref) (three.js
 `OctreeHelper`, examples/jsm/helpers/OctreeHelper.js): the 12 edges of each
 sub-tree box, depth first in `sub_trees` order, with the vertex order of
 three.js. The root box itself is not drawn, as in three.js, so an octree
-without sub-trees gives an empty geometry. Like the other Diff3D helpers it
-is built once; build a new helper after changing the octree. Positions keep
-`Float64` (three.js stores them as `Float32`).
+without sub-trees gives an empty geometry.
+[`helper_update!`](@ref)`(helper, octree)` re-reads the octree after it
+changes (three.js `update`). Positions keep `Float64` (three.js stores them as
+`Float32`).
 """
 function OctreeHelper(octree::Octree; color=Color3(1.0, 1.0, 0.0))
     positions = _octree_helper_traverse!(Float64[], octree.sub_trees)
@@ -11526,9 +12489,10 @@ deviation, measured on a 24-step barycentric grid of every triangle); with
 with the segment counts. Scene fog and tone mapping apply to the helper as to any
 `MeshBasicMaterial`; three.js's `ShaderMaterial` takes neither.
 
-Like the other helpers it is built once: call
-[`light_probe_helper_update!`](@ref) after the probe or the helper's parent
-changes (three.js recomputes the uniforms in `onBeforeRender`).
+The colours are baked when the helper is built: call
+[`light_probe_helper_update!`](@ref) (or [`helper_update!`](@ref) with the
+same arguments) after the probe or the helper's parent changes (three.js
+recomputes the uniforms in `onBeforeRender`).
 """
 function LightProbeHelper(probe::LightProbe, size::Real=1.0; width_segments::Integer=32,
                           height_segments::Integer=16)
@@ -11585,29 +12549,20 @@ end
 Arrow from `origin` along `dir` (three.js `ArrowHelper`): a `Group` placed at
 `origin` and rotated so its +y axis follows `dir`, holding a shaft `LineObject`
 and a five-sided cone `Mesh` whose tip sits at distance `length`.
+[`helper_set_direction!`](@ref), [`helper_set_length!`](@ref) and
+[`helper_set_color!`](@ref) change it like three.js `setDirection`,
+`setLength` and `setColor`.
 """
 function ArrowHelper(dir::Vec3=Vec3(0.0, 0.0, 1.0),
                      origin::Vec3=Vec3(0.0, 0.0, 0.0), length::Real=1.0;
                      color=Color3(1.0, 1.0, 0.0),
                      head_length::Real=0.2 * length,
                      head_width::Real=0.2 * head_length)
-    d = _checked_control_vec3(dir, "ArrowHelper dir")
-    scale = max(abs(d.x), abs(d.y), abs(d.z))
-    scale > 0.0 || throw(ArgumentError("ArrowHelper dir must be non-zero"))
-    d = normalize(d / scale)
+    q = _arrow_helper_quaternion(dir)
     o = _checked_control_vec3(origin, "ArrowHelper origin")
     len = _geometry_finite_float(length, "ArrowHelper length")
     head = _geometry_finite_float(head_length, "ArrowHelper head_length")
     width = _geometry_finite_float(head_width, "ArrowHelper head_width")
-    q = if d.y > 0.99999
-        Quaternion(0.0, 0.0, 0.0, 1.0)
-    elseif d.y < -0.99999
-        Quaternion(1.0, 0.0, 0.0, 0.0)
-    else
-        axis = normalize(Vec3(d.z, 0.0, -d.x))
-        half = acos(d.y) / 2
-        Quaternion(axis.x * sin(half), axis.y * sin(half), axis.z * sin(half), cos(half))
-    end
     arrow = Group(name="ArrowHelper")
     arrow.position = o
     arrow.rotation = _transform_quaternion_to_euler(q, :XYZ)
@@ -11619,6 +12574,19 @@ function ArrowHelper(dir::Vec3=Vec3(0.0, 0.0, 1.0),
     cone.position = Vec3(0.0, len - head / 2, 0.0)
     add!(arrow, cone)
     return arrow
+end
+
+# ArrowHelper.js setDirection: the turn taking +y to the normalized `dir`.
+function _arrow_helper_quaternion(dir)
+    d = _checked_control_vec3(dir, "ArrowHelper dir")
+    scale = max(abs(d.x), abs(d.y), abs(d.z))
+    scale > 0.0 || throw(ArgumentError("ArrowHelper dir must be non-zero"))
+    d = normalize(d / scale)
+    d.y > 0.99999 && return Quaternion(0.0, 0.0, 0.0, 1.0)
+    d.y < -0.99999 && return Quaternion(1.0, 0.0, 0.0, 0.0)
+    axis = normalize(Vec3(d.z, 0.0, -d.x))
+    half = acos(d.y) / 2
+    return Quaternion(axis.x * sin(half), axis.y * sin(half), axis.z * sin(half), cos(half))
 end
 
 # World matrix and vertex count of a mesh whose per-vertex `label` vectors a
@@ -11636,13 +12604,19 @@ end
 
 three.js `VertexNormalsHelper`: one segment per vertex of `object`'s geometry,
 from the world-space vertex along its normal transformed by the normal matrix
-(inverse transpose of the world matrix), normalized and scaled to `size`.
-Built once from the object's current state, in world space.
+(inverse transpose of the world matrix), normalized and scaled to `size`, in
+world space. [`helper_update!`](@ref)`(helper, object, size)` re-reads the
+object (three.js `update`).
 """
 function VertexNormalsHelper(object::AbstractObject3D, size=1.0;
                              color=_helper_hex_color(0xff0000))
     size = _geometry_finite_float(size, "VertexNormalsHelper size")
     color = _validated_material_color(color, :color)
+    return LineSegments(_line_geo(_vertex_normals_helper_positions(object, size)),
+                        LineBasicMaterial(color=color); name="VertexNormalsHelper")
+end
+
+function _vertex_normals_helper_positions(object::AbstractObject3D, size::Float64)
     geometry, world = _vertex_helper_source(object, "VertexNormalsHelper")
     n = geometry.n_vertices
     length(geometry.normals) == 3n ||
@@ -11662,8 +12636,7 @@ function VertexNormalsHelper(object::AbstractObject3D, size=1.0;
                       mat4_get(inverse, 1, 3) * nx + mat4_get(inverse, 2, 3) * ny + mat4_get(inverse, 3, 3) * nz)
         vi = _write_line_segment!(pos, vi, p, normalize(normal) * size + p)
     end
-    return LineSegments(_line_geo(pos), LineBasicMaterial(color=color);
-                        name="VertexNormalsHelper")
+    return pos
 end
 
 """
@@ -11672,12 +12645,19 @@ end
 three.js `VertexTangentsHelper`: one segment per vertex of `object`'s
 geometry, from the world-space vertex along its `:tangent` attribute (see
 [`compute_tangents!`](@ref)) transformed as a direction by the world matrix,
-normalized and scaled to `size`. Built once, in world space.
+normalized and scaled to `size`, in world space.
+[`helper_update!`](@ref)`(helper, object, size)` re-reads the object (three.js
+`update`).
 """
 function VertexTangentsHelper(object::AbstractObject3D, size=1.0;
                               color=_helper_hex_color(0x00ffff))
     size = _geometry_finite_float(size, "VertexTangentsHelper size")
     color = _validated_material_color(color, :color)
+    return LineSegments(_line_geo(_vertex_tangents_helper_positions(object, size)),
+                        LineBasicMaterial(color=color); name="VertexTangentsHelper")
+end
+
+function _vertex_tangents_helper_positions(object::AbstractObject3D, size::Float64)
     geometry, world = _vertex_helper_source(object, "VertexTangentsHelper")
     has_attribute(geometry, :tangent) ||
         throw(ArgumentError("VertexTangentsHelper needs a geometry with a :tangent attribute"))
@@ -11699,8 +12679,7 @@ function VertexTangentsHelper(object::AbstractObject3D, size=1.0;
         # Vector3.transformDirection normalizes.
         vi = _write_line_segment!(pos, vi, p, normalize(direction) * size + p)
     end
-    return LineSegments(_line_geo(pos), LineBasicMaterial(color=color);
-                        name="VertexTangentsHelper")
+    return pos
 end
 
 # RectAreaLightHelper.js positions (line strip) and positions2 (mesh).
@@ -11716,17 +12695,35 @@ drawn from the back side (the side the light shines toward). Without `color`
 both take `light.color * light.intensity`, scaled down so its largest
 component is at most 1, as three.js does. The rectangle lies in the frame
 Diff3D shades the light with (centred on it, facing its target); for a light
-not aimed straight up or down that is three.js's `lookAt` frame. Built once,
-in world space.
+not aimed straight up or down that is three.js's `lookAt` frame. It is built
+in world space; [`helper_update!`](@ref)`(helper, light; color=nothing)`
+re-reads the light's frame, size and colour (three.js `updateMatrixWorld`).
 """
 function RectAreaLightHelper(light::RectAreaLight; color=nothing)
+    color = _rect_area_light_helper_color(light, color)
+    line_pos, fill_pos, normal = _rect_area_light_helper_positions(light)
+    helper = LineObject(_line_geo(line_pos), LineBasicMaterial(color=color);
+                        name="RectAreaLightHelper")
+    add!(helper, Mesh(_helper_mesh_geo(fill_pos, normal),
+                      MeshBasicMaterial(color=color, side=:back);
+                      name="RectAreaLightHelperMesh"))
+    return helper
+end
+
+# RectAreaLightHelper.js updateMatrixWorld: `color`, or the light's colour
+# times its intensity scaled down to a largest component of at most 1.
+function _rect_area_light_helper_color(light::RectAreaLight, color)
     if color === nothing
         c = light.color * light.intensity
         largest = max(c.r, c.g, c.b)
         largest > 1 && (c = c * (1 / largest))
         color = c
     end
-    color = _validated_material_color(color, :color)
+    return _validated_material_color(color, :color)
+end
+
+# The closed outline, the two triangles and their normal.
+function _rect_area_light_helper_positions(light::RectAreaLight)
     forward, right, up, position = _rect_area_frame(light)
     # three.js light.lookAt(target): x axis = -right, y axis = up, z = -forward.
     x_axis = -right
@@ -11743,10 +12740,426 @@ function RectAreaLightHelper(light::RectAreaLight; color=nothing)
         p = corner(uv)
         _write_line_vertex!(fill_pos, i, p.x, p.y, p.z)
     end
-    helper = LineObject(_line_geo(line_pos), LineBasicMaterial(color=color);
-                        name="RectAreaLightHelper")
-    add!(helper, Mesh(_helper_mesh_geo(fill_pos, -forward),
-                      MeshBasicMaterial(color=color, side=:back);
-                      name="RectAreaLightHelperMesh"))
+    return line_pos, fill_pos, -forward
+end
+
+# ========================== Helper updates ==========================
+
+# Diff3D helpers are plain scene objects that keep no reference to what they
+# show, so building one costs what it did before helpers could be updated:
+# helper_update! is handed the subject and, where three.js update() reads
+# them, the constructor's other arguments. A helper is recognised by the
+# `name` its constructor gave it together with its type.
+
+_helper_name(helper) = hasproperty(helper, :name) ? string(getproperty(helper, :name)) : ""
+
+@noinline function _throw_not_a_helper(helper, what::String)
+    throw(ArgumentError(
+        "$what needs a helper built by a Diff3D helper constructor (recognised by " *
+        "its name and type), got a $(typeof(helper)) named $(repr(_helper_name(helper)))"))
+end
+
+function _helper_geometry(object, kind::String)
+    geometry = hasproperty(object, :geometry) ? getproperty(object, :geometry) : nothing
+    geometry isa BufferGeometry ||
+        throw(ArgumentError("this $kind no longer has a BufferGeometry to update"))
+    return geometry
+end
+
+function _helper_part(helper::AbstractObject3D, ::Type{T}, name::String, kind::String) where {T}
+    for child in get_children(helper)
+        child isa T && _helper_name(child) == name && return child
+    end
+    throw(ArgumentError("this $kind no longer holds its $name"))
+end
+
+# The checks shared by every helper_update! method: the helper's type, the
+# subject's type, the number of further arguments and the keyword names.
+function _helper_update_args(helper, ::Type{H}, subject, ::Type{S}, args::Tuple,
+                             max_args::Int, kwargs, allowed::Tuple,
+                             kind::String) where {H, S}
+    helper isa H || _throw_not_a_helper(helper, "helper_update!")
+    subject isa S || throw(ArgumentError(
+        "helper_update! of a $kind takes a $S, got a $(typeof(subject))"))
+    length(args) <= max_args || throw(ArgumentError(
+        "helper_update! of a $kind takes at most $max_args argument(s) after the " *
+        "$S, got $(length(args))"))
+    for key in keys(kwargs)
+        key in allowed ||
+            throw(ArgumentError("helper_update! of a $kind takes no keyword `$key`"))
+    end
+    return nothing
+end
+
+_helper_size(args::Tuple) = isempty(args) ? 1.0 : args[1]
+
+# A per-vertex `:color` attribute belongs to the vertex count it was built
+# for; an update that changes the count would leave it describing other
+# vertices.
+function _helper_check_color_count(geometry::BufferGeometry, n_vertices::Int, kind::String)
+    has_attribute(geometry, :color) || return nothing
+    length(get_attribute(geometry, :color).data) == 3n_vertices || throw(ArgumentError(
+        "this $kind's vertex colours were built for $(geometry.n_vertices) vertices and " *
+        "the update gives $n_vertices; build a new $kind"))
+    return nothing
+end
+
+# three.js writes the position attribute and sets needsUpdate; the positions
+# were validated like _line_geo's.
+function _helper_write_positions!(geometry::BufferGeometry, positions::Vector{Float64})
+    resize!(geometry.positions, length(positions))
+    copyto!(geometry.positions, positions)
+    geometry.n_vertices = length(positions) ÷ 3
+    return geometry
+end
+
+# Every vertex buffer, count and attribute of `src`, written into `dst`.
+function _helper_copy_geometry!(dst::BufferGeometry, src::BufferGeometry)
+    for field in (:positions, :normals, :uvs, :indices)
+        a = getfield(dst, field)
+        b = getfield(src, field)
+        resize!(a, length(b))
+        copyto!(a, b)
+    end
+    dst.n_vertices = src.n_vertices
+    dst.n_faces = src.n_faces
+    empty!(dst.attributes)
+    merge!(dst.attributes, src.attributes)
+    empty!(dst.groups)
+    append!(dst.groups, src.groups)
+    dst.draw_range = src.draw_range
+    return dst
+end
+
+# The mesh part of PlaneHelper (:threejs) and RectAreaLightHelper: its two
+# triangles and their normal, as _helper_mesh_geo builds them.
+function _helper_write_mesh!(geometry::BufferGeometry, positions::Vector{Float64},
+                             normal::Vec3)
+    n = length(positions) ÷ 3
+    _helper_write_positions!(geometry, positions)
+    resize!(geometry.normals, 3n)
+    for i in 1:n
+        _write_line_vertex!(geometry.normals, i, normal.x, normal.y, normal.z)
+    end
+    return geometry
+end
+
+# three.js `material.color.set(color)`: only the colour of the helper's
+# material changes (Diff3D materials are values, so the material is replaced
+# by a copy with the new colour).
+function _helper_set_material_color!(object::AbstractObject3D, color::Color3)
+    material = getproperty(object, :material)
+    material.color == color ||
+        setproperty!(object, :material, _replace_field_value(material, :color, color))
+    return object
+end
+
+"""
+    helper_update!(helper, subject, args...; kwargs...) -> helper
+
+Re-read `subject` and rewrite `helper` in place, as three.js `update()` does
+(or, for helpers that update themselves each frame, `updateMatrixWorld`):
+the helper, its parts, their geometries and the rest of their materials stay
+the same objects, and only what three.js `update()` rewrites changes, the
+vertex positions and, for light helpers, the line colour. A new `subject` is
+three.js `BoxHelper.setFromObject(object)`, `Box3Helper.box = box` or
+`PlaneHelper.plane = plane`.
+
+Diff3D helpers keep no reference to their subject or to the arguments they
+were built with, so building one costs what it always did: pass the subject
+and the size (and, for light helpers, the `color`) the helper should show;
+they default like the constructor's. Colours and styles that three.js
+`update()` leaves alone (a `BoxHelper`'s `color`, a `CameraHelper`'s or
+`SkeletonHelper`'s vertex colours, the `style` of a `CameraHelper` or
+`PlaneHelper`, the `segments` of a `SpotLightHelper`) are kept from the helper.
+
+| helper | call |
+|:-------|:-----|
+| `BoxHelper` | `helper_update!(h, object)` |
+| `Box3Helper` | `helper_update!(h, box)` |
+| `CameraHelper` | `helper_update!(h, camera)` |
+| `DirectionalLightHelper` | `helper_update!(h, light, size=1.0; color=light.color)` |
+| `PointLightHelper` | `helper_update!(h, light, size=1.0; color=light.color)` |
+| `SpotLightHelper` | `helper_update!(h, light; color=light.color)` |
+| `HemisphereLightHelper` | `helper_update!(h, light, size=1.0; color=nothing)` |
+| `RectAreaLightHelper` | `helper_update!(h, light; color=nothing)` |
+| `SkeletonHelper` | `helper_update!(h, skeleton_or_skinned_mesh)` |
+| `PlaneHelper` | `helper_update!(h, plane, size=1.0)` |
+| `OctreeHelper` | `helper_update!(h, octree)` |
+| `VertexNormalsHelper` | `helper_update!(h, object, size=1.0)` |
+| `VertexTangentsHelper` | `helper_update!(h, object, size=1.0)` |
+| `LightProbeHelper` | `helper_update!(h, probe, size=1.0)` ([`light_probe_helper_update!`](@ref)) |
+| `CCDIKHelper` | `helper_update!(h, solver)` |
+
+As in three.js, a light helper without `color` takes the light's colour (a
+`HemisphereLightHelper` its sky and ground colours, a `RectAreaLightHelper`
+its colour times its intensity). A helper is recognised by the `name` its
+constructor gives it and its type. Throws `ArgumentError` for an object no
+helper constructor built (or one renamed), for a helper that shows no subject
+(`AxesHelper`, `GridHelper`, `PolarGridHelper`, `ArrowHelper`), for a subject
+or argument of the wrong type, for anything the helper's constructor would
+reject, and for a `SkeletonHelper` with vertex colours whose skeleton now
+links a different number of bones; the helper is then left unchanged.
+"""
+function helper_update!(helper::AbstractObject3D, subject, args...; kwargs...)
+    name = _helper_name(helper)
+    if name == "BoxHelper"
+        _helper_update_args(helper, LineSegments, subject, AbstractObject3D, args, 0,
+                            kwargs, (), name)
+        positions = _check_line_positions(_box_helper_positions(subject))
+        _helper_write_positions!(_helper_geometry(helper, name), positions)
+    elseif name == "Box3Helper"
+        _helper_update_args(helper, LineSegments, subject, Box3, args, 0, kwargs, (), name)
+        positions = _check_line_positions(_box3_helper_positions(subject))
+        _helper_write_positions!(_helper_geometry(helper, name), positions)
+    elseif name == "CameraHelper"
+        _helper_update_args(helper, LineSegments, subject, AbstractCamera, args, 0,
+                            kwargs, (), name)
+        geometry = _helper_geometry(helper, name)
+        # The style is the helper's vertex count: 25 segments for :threejs,
+        # 12 for :box.
+        positions = if geometry.n_vertices == 2 * length(_CAMERA_HELPER_LINES)
+            _camera_helper_threejs_positions(subject)
+        elseif geometry.n_vertices == 24
+            _camera_helper_box_positions(subject)
+        else
+            throw(ArgumentError("this CameraHelper no longer has the vertices of either style"))
+        end
+        _helper_write_positions!(geometry, _check_line_positions(positions))
+    elseif name == "DirectionalLightHelper" || name == "PointLightHelper"
+        L = name == "PointLightHelper" ? PointLight : DirectionalLight
+        _helper_update_args(helper, LineSegments, subject, L, args, 1, kwargs, (:color,),
+                            name)
+        color = _validated_material_color(get(kwargs, :color, subject.color), :color)
+        positions = subject isa PointLight ?
+            _point_light_helper_positions(subject, _helper_size(args)) :
+            _directional_light_helper_positions(subject, _helper_size(args))
+        _helper_write_positions!(_helper_geometry(helper, name),
+                                 _check_line_positions(positions))
+        _helper_set_material_color!(helper, color)
+    elseif name == "SpotLightHelper"
+        _helper_update_args(helper, LineSegments, subject, SpotLight, args, 0, kwargs,
+                            (:color,), name)
+        color = _validated_material_color(get(kwargs, :color, subject.color), :color)
+        geometry = _helper_geometry(helper, name)
+        # Five lines to the cone's base and `segments` chords of its circle.
+        n = geometry.n_vertices
+        (iseven(n) && n >= 10) ||
+            throw(ArgumentError("this SpotLightHelper no longer has its cone's vertices"))
+        positions = _check_line_positions(_spot_light_helper_positions(subject, n ÷ 2 - 5))
+        _helper_write_positions!(geometry, positions)
+        _helper_set_material_color!(helper, color)
+    elseif name == "HemisphereLightHelper"
+        _helper_update_args(helper, LineSegments, subject, HemisphereLight, args, 1,
+                            kwargs, (:color,), name)
+        explicit = get(kwargs, :color, nothing)
+        color = explicit === nothing ? Color3(1.0, 1.0, 1.0) :
+            _validated_material_color(explicit, :color)
+        positions, colors = _hemisphere_light_helper_data(subject, _helper_size(args),
+                                                          explicit === nothing)
+        geometry = _helper_geometry(helper, name)
+        _helper_write_positions!(geometry, _check_line_positions(positions))
+        # HemisphereLightHelper.js update: the sky and ground colours per
+        # vertex, or the one `color` on the material.
+        if explicit === nothing
+            set_attribute!(geometry, :color, colors, 3)
+        else
+            delete!(geometry.attributes, :color)
+        end
+        _helper_set_material_color!(helper, color)
+    elseif name == "SkeletonHelper"
+        _helper_update_args(helper, LineSegments, subject, Union{Skeleton, SkinnedMesh},
+                            args, 0, kwargs, (), name)
+        skeleton = subject isa SkinnedMesh ? subject.skeleton : subject
+        positions = _check_line_positions(_skeleton_helper_positions(skeleton))
+        geometry = _helper_geometry(helper, name)
+        _helper_check_color_count(geometry, length(positions) ÷ 3, name)
+        _helper_write_positions!(geometry, positions)
+    elseif name == "PlaneHelper"
+        _helper_update_args(helper, Union{LineSegments, LineObject}, subject, Plane, args,
+                            1, kwargs, (), name)
+        if helper isa LineObject                                  # style=:threejs
+            mesh = _helper_part(helper, Mesh, "PlaneHelperMesh", name)
+            size = _geometry_finite_float(_helper_size(args), "PlaneHelper size")
+            line_pos, fill_pos, normal = _plane_helper_threejs_positions(subject, size)
+            line_geometry = _helper_geometry(helper, name)
+            mesh_geometry = _helper_geometry(mesh, name)
+            _helper_write_positions!(line_geometry, _check_line_positions(line_pos))
+            _helper_write_mesh!(mesh_geometry, fill_pos, normal)
+        else
+            positions = _plane_helper_box_positions(subject, _helper_size(args))
+            _helper_write_positions!(_helper_geometry(helper, name),
+                                     _check_line_positions(positions))
+        end
+    elseif name == "OctreeHelper"
+        _helper_update_args(helper, LineSegments, subject, Octree, args, 0, kwargs, (), name)
+        positions = _octree_helper_traverse!(Float64[], subject.sub_trees)
+        _helper_write_positions!(_helper_geometry(helper, name),
+                                 _check_line_positions(positions))
+    elseif name == "VertexNormalsHelper" || name == "VertexTangentsHelper"
+        _helper_update_args(helper, LineSegments, subject, AbstractObject3D, args, 1,
+                            kwargs, (), name)
+        size = _geometry_finite_float(_helper_size(args), "$name size")
+        positions = name == "VertexNormalsHelper" ?
+            _vertex_normals_helper_positions(subject, size) :
+            _vertex_tangents_helper_positions(subject, size)
+        _helper_write_positions!(_helper_geometry(helper, name),
+                                 _check_line_positions(positions))
+    elseif name == "RectAreaLightHelper"
+        _helper_update_args(helper, LineObject, subject, RectAreaLight, args, 0, kwargs,
+                            (:color,), name)
+        mesh = _helper_part(helper, Mesh, "RectAreaLightHelperMesh", name)
+        color = _rect_area_light_helper_color(subject, get(kwargs, :color, nothing))
+        line_pos, fill_pos, normal = _rect_area_light_helper_positions(subject)
+        line_geometry = _helper_geometry(helper, name)
+        mesh_geometry = _helper_geometry(mesh, name)
+        _helper_write_positions!(line_geometry, _check_line_positions(line_pos))
+        _helper_write_mesh!(mesh_geometry, fill_pos, normal)
+        # RectAreaLightHelper.js: the mesh takes the line's colour.
+        _helper_set_material_color!(helper, color)
+        _helper_set_material_color!(mesh, color)
+    elseif name == "LightProbeHelper"
+        _helper_update_args(helper, Mesh, subject, LightProbe, args, 1, kwargs, (), name)
+        light_probe_helper_update!(helper, subject, _helper_size(args))
+    elseif name == "CCDIKHelper"
+        _helper_update_args(helper, Group, subject, CCDIKSolver, args, 0, kwargs, (), name)
+        _ccd_ik_helper_update!(helper, subject)
+    elseif name in ("AxesHelper", "GridHelper", "PolarGridHelper", "ArrowHelper")
+        throw(ArgumentError("a $name shows no subject, so there is nothing to update"))
+    else
+        _throw_not_a_helper(helper, "helper_update!")
+    end
     return helper
+end
+
+function _helper_color_data(helper::AbstractObject3D, n::Int, kind::String)
+    geometry = _helper_geometry(helper, kind)
+    has_attribute(geometry, :color) || throw(ArgumentError(
+        "this $kind was built with one `color` and has no vertex colours to set"))
+    attribute = get_attribute(geometry, :color)
+    (geometry.n_vertices == n && attribute.item_size == 3 &&
+     length(attribute.data) == 3n) || throw(ArgumentError(
+        "this $kind's :color attribute no longer has three components per vertex"))
+    return geometry, Vector{Float64}(undef, 3n)
+end
+
+"""
+    helper_set_colors!(axes::AxesHelper, x_color, y_color, z_color) -> axes
+    helper_set_colors!(camera_helper, frustum, cone, up, target, cross) -> camera_helper
+    helper_set_colors!(skeleton_helper, color1, color2) -> skeleton_helper
+
+Rewrite the per-vertex `:color` attribute of a helper (three.js `setColors`):
+an `AxesHelper` draws each axis in one colour (both of its vertices, as
+AxesHelper.js `setColors` writes them); a `CameraHelper(...; style=:threejs)`
+takes the colours of its five line groups (CameraHelper.js `setColors`); a
+`SkeletonHelper` colours each bone's end `color1` and its parent's end
+`color2`. Colours are in the linear working space; [`helper_update!`](@ref)
+keeps them. Throws `ArgumentError` for other objects, for a helper drawn in
+one `color` (`CameraHelper` with `style=:box`, or one built with an explicit
+`color`), for the wrong number of colours and for an invalid colour; the
+helper is then left unchanged.
+"""
+function helper_set_colors!(helper::AbstractObject3D, colors...)
+    kind = _helper_name(helper)
+    (helper isa LineSegments && kind in ("AxesHelper", "CameraHelper", "SkeletonHelper")) ||
+        _throw_not_a_helper(helper, "helper_set_colors! (an AxesHelper, CameraHelper or SkeletonHelper)")
+    if kind == "AxesHelper"
+        length(colors) == 3 ||
+            throw(ArgumentError("an AxesHelper takes three colours, got $(length(colors))"))
+        checked = (_validated_material_color(colors[1], :x_color),
+                   _validated_material_color(colors[2], :y_color),
+                   _validated_material_color(colors[3], :z_color))
+        geometry, data = _helper_color_data(helper, 6, kind)
+        for vertex in 1:6
+            _write_line_color!(data, vertex, checked[(vertex + 1) ÷ 2])
+        end
+    elseif kind == "CameraHelper"
+        length(colors) == 5 ||
+            throw(ArgumentError("a CameraHelper takes five colours, got $(length(colors))"))
+        palette = (frustum=_validated_material_color(colors[1], :frustum_color),
+                   cone=_validated_material_color(colors[2], :cone_color),
+                   up=_validated_material_color(colors[3], :up_color),
+                   target=_validated_material_color(colors[4], :target_color),
+                   cross=_validated_material_color(colors[5], :cross_color))
+        geometry, data = _helper_color_data(helper, 2 * length(_CAMERA_HELPER_LINES), kind)
+        _camera_helper_colors!(data, palette)
+    else
+        length(colors) == 2 ||
+            throw(ArgumentError("a SkeletonHelper takes two colours, got $(length(colors))"))
+        color1 = _validated_material_color(colors[1], :color1)
+        color2 = _validated_material_color(colors[2], :color2)
+        n = _helper_geometry(helper, kind).n_vertices
+        geometry, data = _helper_color_data(helper, n, kind)
+        for vertex in 1:2:n
+            _write_line_color!(data, vertex, color1)
+            _write_line_color!(data, vertex + 1, color2)
+        end
+    end
+    set_attribute!(geometry, :color, data, 3)
+    return helper
+end
+
+function _arrow_helper_checked(arrow, what::String)
+    (arrow isa Group && _helper_name(arrow) == "ArrowHelper") ||
+        _throw_not_a_helper(arrow, "$what (an ArrowHelper)")
+    return (_helper_part(arrow, LineObject, "ArrowHelperLine", "ArrowHelper"),
+            _helper_part(arrow, Mesh, "ArrowHelperCone", "ArrowHelper"))
+end
+
+"""
+    helper_set_direction!(arrow::ArrowHelper, dir) -> arrow
+
+Turn an [`ArrowHelper`](@ref) so it points along `dir` (three.js
+`ArrowHelper.setDirection`): its rotation becomes the turn taking +y to
+`dir`, normalized first as the constructor does. Throws `ArgumentError` for
+an object that is not an `ArrowHelper` and for a zero or non-finite `dir`.
+"""
+function helper_set_direction!(arrow::AbstractObject3D, dir)
+    _arrow_helper_checked(arrow, "helper_set_direction!")
+    arrow.rotation = _transform_quaternion_to_euler(_arrow_helper_quaternion(dir), :XYZ)
+    return arrow
+end
+
+"""
+    helper_set_length!(arrow::ArrowHelper, length; head_length=0.2length,
+                       head_width=0.2head_length) -> arrow
+
+Resize an [`ArrowHelper`](@ref) (three.js `ArrowHelper.setLength`): the shaft
+runs to `max(0.0001, length - head_length)` and the cone of height
+`head_length` and diameter `head_width` ends at `length`. Throws
+`ArgumentError` for an object that is not an `ArrowHelper` and for
+non-finite sizes.
+"""
+function helper_set_length!(arrow::AbstractObject3D, length::Real;
+                            head_length::Real=0.2 * length,
+                            head_width::Real=0.2 * head_length)
+    line, cone = _arrow_helper_checked(arrow, "helper_set_length!")
+    len = _geometry_finite_float(length, "ArrowHelper length")
+    head = _geometry_finite_float(head_length, "ArrowHelper head_length")
+    width = _geometry_finite_float(head_width, "ArrowHelper head_width")
+    shaft = _check_line_positions(Float64[0.0, 0.0, 0.0, 0.0, max(0.0001, len - head), 0.0])
+    cone_geometry = ConeGeometry(radius=width / 2, height=head, radial_segments=5,
+                                 height_segments=1)
+    line_geometry = _helper_geometry(line, "ArrowHelper")
+    cone_target = _helper_geometry(cone, "ArrowHelper")
+    _helper_write_positions!(line_geometry, shaft)
+    _helper_copy_geometry!(cone_target, cone_geometry)
+    cone.position = Vec3(0.0, len - head / 2, 0.0)
+    return arrow
+end
+
+"""
+    helper_set_color!(arrow::ArrowHelper, color) -> arrow
+
+Colour the shaft and the cone of an [`ArrowHelper`](@ref) (three.js
+`ArrowHelper.setColor`), replacing only the `color` of their materials.
+Throws `ArgumentError` for an object that is not an `ArrowHelper` and for an
+invalid colour.
+"""
+function helper_set_color!(arrow::AbstractObject3D, color)
+    line, cone = _arrow_helper_checked(arrow, "helper_set_color!")
+    checked = _validated_material_color(color, :color)
+    _helper_set_material_color!(line, checked)
+    _helper_set_material_color!(cone, checked)
+    return arrow
 end
