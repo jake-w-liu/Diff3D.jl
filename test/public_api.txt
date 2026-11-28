@@ -40,6 +40,7 @@ Capsule
 CapsuleGeometry
 CatmullRomCurve
 CatmullRomCurveGeometry
+CinquefoilKnot
 CircleGeometry
 Clock
 ColladaAsset
@@ -64,6 +65,10 @@ DDSLoader
 DEG2RAD
 DataTexture
 DecalGeometry
+DecoratedTorusKnot4a
+DecoratedTorusKnot4b
+DecoratedTorusKnot5a
+DecoratedTorusKnot5c
 DepthTexture
 DirectionalLight
 DirectionalLightHelper
@@ -74,6 +79,7 @@ EffectComposer
 EllipseCurve
 Euler
 ExtrudeGeometry
+FigureEightPolynomialKnot
 FirstPersonControls
 FlyControls
 FlyMoveState
@@ -87,8 +93,11 @@ FrameTimer
 Frustum
 FrustumArray
 GLTFAsset
+GrannyKnot
 GridHelper
 Group
+HeartCurve
+HelixCurve
 HemisphereLight
 HemisphereLightHelper
 IESProfile
@@ -96,6 +105,7 @@ IcosahedronGeometry
 InstancedMesh
 Intersection
 KeyframeTrack
+KnotCurve
 LOD
 LatheGeometry
 Layers
@@ -110,6 +120,7 @@ LineLoop
 LineObject
 LineSegments
 LoftGeometry
+Lut
 MapControls
 MarchingCubes
 Mat2
@@ -125,6 +136,7 @@ MeshNormalMaterial
 MeshPhongMaterial
 MeshPhysicalMaterial
 MeshStandardMaterial
+MeshSurfaceSampler
 MeshToonMaterial
 MorphWeightsKeyframeTrack
 NURBSCurve
@@ -141,6 +153,9 @@ OctreeHelper
 OrbitControls
 OrthographicCamera
 PMREM
+PackedNormals
+PackedPositions
+PackedUvs
 ParametricFunctions
 ParametricGeometry
 Path
@@ -181,6 +196,7 @@ ShadowMap
 Shape
 ShapeGeometry
 ShapePath
+SimplexNoise
 Skeleton
 SkeletonHelper
 SkinnedMesh
@@ -205,9 +221,12 @@ Texture
 TextureLoader
 ThreeMFLoader
 TorusGeometry
+TorusKnotCurve
 TorusKnotGeometry
 TrackballControls
 TransformControls
+TrefoilKnot
+TrefoilPolynomialKnot
 Triangle
 TubeGeometry
 VTKLoader
@@ -216,6 +235,7 @@ Vec3
 Vec4
 VertexNormalsHelper
 VertexTangentsHelper
+VivianiCurve
 WebGLExportCase
 absarc!
 absellipse!
@@ -360,6 +380,7 @@ clock_elapsed
 clock_start!
 clock_stop!
 clone
+clone_skinned
 close_path!
 collect_instanced
 collect_lights
@@ -374,6 +395,7 @@ color_from_array
 color_from_buffer_attribute
 color_from_hex
 color_from_hsl
+color_from_kelvin
 color_from_name
 color_from_style
 color_hex
@@ -394,6 +416,9 @@ color_sub
 color_to_array
 color_to_array!
 compose
+compress_normals
+compress_positions
+compress_uvs
 compute_bounding_box
 compute_bounding_sphere
 compute_face_normal
@@ -413,6 +438,9 @@ convex_hull_intersect_ray
 convex_hull_intersects_ray
 convex_hull_vertices
 count_triangles
+create_meshes_from_instanced_mesh
+create_meshes_from_multi_material_mesh
+create_multi_material_object
 cross
 csg_evaluate
 csg_intersect
@@ -420,7 +448,12 @@ csg_subtract
 csg_union
 cylindrical_to_cartesian
 damp
+decode_normals
+decode_positions
+decode_uvs
 deg_to_rad
+deinterleave_attribute
+deinterleave_geometry!
 delete_attribute!
 denormalize_component
 differentiable_render
@@ -469,6 +502,7 @@ fly_update!
 font_glyph_shapes
 font_kerning
 font_text_shapes
+frame_corners!
 from_half_float
 frustum_contains_point
 frustum_from_matrix
@@ -516,9 +550,12 @@ get_world_direction
 get_world_position
 get_world_quaternion
 get_world_scale
+gosper
 grayscale_pass
 grid_texture
 has_attribute
+hilbert2d
+hilbert3d
 ies_candela
 ies_intensity
 image_srgb_to_linear
@@ -526,6 +563,7 @@ image_to_uint8
 improved_noise
 inflate
 instanced_count
+interleave_attributes
 interpolate_catmull_rom
 interpolate_linear
 inverse_lerp
@@ -596,6 +634,12 @@ loss_l1
 loss_mse
 loss_silhouette_iou
 loss_ssim
+lut_add_colormap!
+lut_get_color
+lut_image
+lut_set_colormap!
+lut_set_max!
+lut_set_min!
 map_linear
 marching_cubes
 marching_cubes_add_ball!
@@ -679,6 +723,7 @@ material_opacity
 material_side
 material_transparent
 material_wireframe
+merge_attributes
 merge_geometries
 merge_groups!
 merge_vertices
@@ -837,6 +882,7 @@ ray_look_at
 ray_recast
 ray_triangle_intersect
 raycast
+reduce_vertices
 reinhard_pass
 remove!
 remove_from_parent!
@@ -850,6 +896,8 @@ render_sprites!
 render_target_to_image
 render_tiled!
 render_to_rgb8
+retarget!
+retarget_clip
 reverse_gradient
 reverse_value_gradient
 rotate_geometry_x!
@@ -869,6 +917,9 @@ sample_texture_auto
 sample_texture_linear
 sample_texture_lod
 sample_track
+sampler_build!
+sampler_sample
+sampler_set_weight_attribute!
 save_exr
 save_glb
 save_gltf
@@ -917,12 +968,14 @@ shape_utils_is_clockwise
 shape_utils_triangulate_shape
 sigmoid_approx
 signed_distance_to_triangle
+simplex_noise
 simplify_geometry
 skeleton_matrices
 smootherstep
 smoothstep
 soft_render
 soft_render_scene
+sort_instanced_mesh!
 sphere_apply_matrix4
 sphere_bounding_box
 sphere_clamp_point
@@ -1010,7 +1063,10 @@ translate_y!
 translate_z!
 traverse
 traverse_ancestors
+traverse_ancestors_generator
+traverse_generator
 traverse_visible
+traverse_visible_generator
 triangle_area
 triangle_barycentric
 triangle_centroid
