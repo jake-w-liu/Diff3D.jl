@@ -8023,9 +8023,10 @@ end
 
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
 # the clip-local time by the scaled `delta` and return the clip time to
-# sample, dispatching the 'finished' (:771-779, :819-829) and 'loop'
-# (:847-853) events. A zero-length repeating clip samples time 0 and
-# dispatches nothing (three.js divides by the zero duration there).
+# sample, dispatching the 'finished' (:776, :829) and 'loop' (:855)
+# events. A zero-length repeating clip samples time 0 and
+# dispatches nothing (three.js divides by the zero duration there; see
+# mixer_add_event_listener!).
 function _update_action_time!(mixer::_ActionStepper, delta::Float64)
     duration = mixer.clip.duration
     loop = _animation_loop_mode(mixer.loop)
@@ -9956,6 +9957,10 @@ function _validate_action_settings(action::_MixerAction)
     return nothing
 end
 
+@noinline _throw_uncached_during_update() = throw(ArgumentError(
+    "an event listener uncached actions that this AnimationActionMixer update had " *
+    "still to step; uncache them after the update instead"))
+
 function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     for i in 1:mixer.n_active_actions
         _validate_action_settings(mixer.actions[i])
@@ -9965,7 +9970,11 @@ function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     direction = sign(delta)
     accu_index = mixer.accu_index = xor(mixer.accu_index, 1)
     actions = mixer.actions
+    # As in three.js, the actions active when the step starts are stepped by
+    # slot; a listener's mixer_uncache_* call can shrink the list below the
+    # slots still to step (three.js then fails reading the missing action).
     for i in 1:mixer.n_active_actions
+        i > length(actions) && _throw_uncached_during_update()
         _action_update!(actions[i], time, delta, direction, accu_index)
     end
     bindings = mixer.bindings
@@ -10137,8 +10146,12 @@ action_root(action::_MixerAction) = _action_root_key(action)
 
 Forget every action of `clip` on `mixer`, for every root, and the property
 bindings no other cached action uses (three.js `AnimationMixer.uncacheClip`).
-A playing action is stopped first, which restores the properties it alone
-animated. A forgotten action can still be played: it is cached again then.
+A playing action is unscheduled first, which restores the properties it alone
+animated (its time and fades are kept, as three.js `_deactivateAction` keeps
+them). A forgotten action can still be played: it is cached again then. (In
+three.js r186 replaying an action that was last in the mixer's action list
+when its clip was uncached throws a `TypeError`, because `uncacheClip` clears
+its cache index before the swap that rewrites it.)
 """
 function mixer_uncache_clip!(mixer::AnimationActionMixer, clip::AnimationClip)
     k = _mixer_clip_index(mixer, clip)
@@ -10148,11 +10161,14 @@ function mixer_uncache_clip!(mixer::AnimationActionMixer, clip::AnimationClip)
         _deactivate_action!(mixer, action)
         index = action.cache_index
         last_inactive = actions[end]
-        action.cache_index = 0
-        action.by_clip_cache_index = 0
         last_inactive.cache_index = index
         actions[index] = last_inactive
         pop!(actions)
+        # Cleared after the swap: three.js r186 clears it before, so an
+        # action that was last in the list keeps its stale index and
+        # replaying it fails (AnimationMixer.uncacheClip).
+        action.cache_index = 0
+        action.by_clip_cache_index = 0
         _remove_inactive_bindings_for_action!(mixer, action)
     end
     _delete_mixer_clip!(mixer, k)
@@ -10226,7 +10242,8 @@ end
 
 Call `listener(event)` whenever `mixer` dispatches an event of `type`
 (three.js `EventDispatcher.addEventListener`); adding a listener twice keeps
-one registration. The events are those of three.js `AnimationAction`
+one registration. Throws `ArgumentError` for an unknown `type` or a
+`listener` that has no methods (is not callable). The events are those of three.js `AnimationAction`
 (AnimationAction.js `_updateTime`), dispatched during
 [`mixer_update!`](@ref) and [`mixer_set_time!`](@ref) at the moment an
 action's time steps, before any property of that update is written:
@@ -10238,14 +10255,24 @@ action's time steps, before any property of that update is written:
   action wraps and keeps running; `loop_delta` is the signed number of
   wraps of that step, `floor(time / duration)`, as a `Float64`.
 
-A zero-length looping clip dispatches no events. Listeners run in the order
-they were added, on a copy of the list taken when the event is dispatched.
-A listener may play, stop or change actions; the changes take effect as in
-three.js (an action stopped by its own `:finished` listener writes nothing in
-that update).
+A zero-length `:repeat` or `:pingpong` clip dispatches no events: Diff3D
+keeps such an action running at clip time 0, where three.js divides by the
+zero duration (with finite `repetitions` it dispatches `:finished` and
+disables the action on its first step; with unlimited ones it dispatches
+one `:loop` with an infinite `loop_delta` and a `NaN` time). Listeners run in
+the order they were added, on a copy of the list taken when the event is
+dispatched. A listener may play, stop or change actions; the changes take
+effect as in three.js (an action stopped by its own `:finished` listener
+writes nothing in that update). A listener whose `mixer_uncache_*` call
+removes actions the update has still to step makes the update throw
+`ArgumentError` (three.js fails reading the missing action there); uncache
+after the update instead.
 """
 function mixer_add_event_listener!(mixer::AnimationActionMixer, type::Symbol, listener)
     list = _mixer_listener_list(mixer, type)
+    # Checked here rather than failing inside a later mixer_update!.
+    isempty(methods(listener)) && throw(ArgumentError(
+        "an AnimationActionMixer event listener must be callable, got a $(typeof(listener))"))
     any(l -> l === listener, list) || push!(list, listener)
     return mixer
 end

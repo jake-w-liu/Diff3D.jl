@@ -1662,8 +1662,9 @@ share a channel with `octree.layers`, placed by the node's world matrix, then
 invisible nodes are included, skinned meshes use their rest positions,
 instanced meshes their geometry once, without instance matrices, and morph
 targets, groups and draw ranges are ignored. A geometry whose position (or
-index) count is not a multiple of three throws `ArgumentError`, as does a
-triangle corner that is not finite.
+index) count is not a multiple of three, whose position vector does not hold
+`n_vertices` points, or whose indices name no vertex throws `ArgumentError`,
+as does a triangle corner that is not finite.
 """
 function octree_from_graph_node(tree::Octree, root::AbstractObject3D)
     traverse(root, obj -> _octree_add_mesh!(tree, obj))
@@ -1680,9 +1681,11 @@ function _octree_add_mesh!(tree::Octree, obj::Union{Mesh,SkinnedMesh,InstancedMe
         _throw_octree("octree_from_graph_node needs a BufferGeometry on $(nameof(typeof(obj)))")
     e = (compute_world_matrix(obj)::Mat4{Float64}).e
     p = geometry.positions
+    n = geometry.n_vertices
+    length(p) == 3n || _throw_octree(
+        "octree_from_graph_node: the geometry has $(length(p)) position values for $n vertices")
     vertex(i) = _octree_apply_matrix4(e, p[3i - 2], p[3i - 1], p[3i])
     if isempty(geometry.indices)
-        n = geometry.n_vertices
         n % 3 == 0 || _throw_octree(
             "octree_from_graph_node: a non-indexed mesh needs a multiple of three positions, got $n")
         for i in 1:3:n
@@ -1692,6 +1695,8 @@ function _octree_add_mesh!(tree::Octree, obj::Union{Mesh,SkinnedMesh,InstancedMe
         idx = geometry.indices
         length(idx) % 3 == 0 || _throw_octree(
             "octree_from_graph_node: the index count must be a multiple of three")
+        all(i -> 1 <= i <= n, idx) || _throw_octree(
+            "octree_from_graph_node: every index must name one of the $n vertices (1-based)")
         for k in 1:3:length(idx)
             octree_add_triangle!(tree, Triangle(vertex(idx[k]), vertex(idx[k + 1]),
                                                 vertex(idx[k + 2])))
@@ -2274,11 +2279,13 @@ obb_intersects_box3(obb::OBB, box::Box3) = obb_intersects_obb(obb, obb_from_box3
     obb_intersects_plane(obb::OBB, plane::Plane) -> Bool
 
 Whether `plane` meets `obb`: the signed distance of the centre,
-`_octree_dot(normal, center) + constant`, lies within the box's projected radius
-(Ericson 5.2.3). three.js r186 `OBB.intersectsPlane` (OBB.js:319) subtracts
+`dot(normal, center) + constant`, lies within the box's projected radius
+(Ericson 5.2.3). three.js r186 `OBB.intersectsPlane` (OBB.js:387) subtracts
 `plane.constant` instead, which contradicts its own `Plane` convention
-(`Plane.distanceToPoint` adds it); Diff3D uses the `Plane` convention, so the
-two agree for planes through the origin and otherwise differ.
+(`Plane.distanceToPoint` adds it, and `Box3.intersectsPlane` disagrees with
+`OBB.intersectsPlane` on the same axis-aligned box); Diff3D uses the `Plane`
+convention, so the two agree for planes through the origin and otherwise
+differ.
 """
 function obb_intersects_plane(obb::OBB, plane::Plane)
     xa, ya, za = _obb_basis(obb.rotation)
@@ -2334,7 +2341,7 @@ by `(sx, sy, sz)` and the translation of `m` added to the centre. Like three.js
 it does not rotate or scale the centre, so it is the exact image of the box
 only when `obb.center` is the origin (and, under non-uniform scale,
 `obb.rotation` is the identity). For `det(m) < 0` three.js stores a negative
-`half_size.x` (OBB.js:507), which makes `containsPoint` fail everywhere;
+`half_size.x` (OBB.js:520), which makes `containsPoint` fail everywhere;
 Diff3D keeps it positive, the same box. Throws `ArgumentError` when a column
 of `m` has zero length.
 """

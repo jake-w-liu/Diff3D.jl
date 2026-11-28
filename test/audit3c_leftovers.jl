@@ -52,9 +52,9 @@ _event_pose(s) = Any[s.A.position.x, s.A.position.y, s.A.position.z,
 
 @testset "audit3c leftovers: mixer 'finished' and 'loop' events match three.js" begin
     # three.js: AnimationAction._updateTime dispatches 'finished'
-    # (AnimationAction.js:771-779 LoopOnce, :819-829 repetitions exhausted)
-    # and 'loop' (:847-853) through EventDispatcher.dispatchEvent
-    # (core/EventDispatcher.js:83-107). Oracle: three.js r186 under Node,
+    # (AnimationAction.js:776 LoopOnce, :829 repetitions exhausted)
+    # and 'loop' (:855) through EventDispatcher.dispatchEvent
+    # (core/EventDispatcher.js:101-126). Oracle: three.js r186 under Node,
     # same clips and steps; row = type, clip, direction|loopDelta, mixer.time,
     # action.time, enabled, paused, event.target === mixer.
     s = _event_scene()
@@ -104,7 +104,7 @@ end
     # Same oracle run: a reverse repeat, a 'finished' listener that stops its
     # action and plays another (the stopped action writes nothing that
     # update), a 'loop' listener removing itself (the dispatch copy still
-    # calls the next listener, EventDispatcher.js:93-100), and setTime.
+    # calls the next listener, EventDispatcher.js:113-120), and setTime.
     s = _event_scene()
     mixer = AnimationActionMixer(s.root)
     log = Any[]
@@ -169,7 +169,7 @@ end
     # Only the two dispatched event types exist.
     @test_throws ArgumentError Diff3D.mixer_add_event_listener!(mixer, :finish, on_loop2)
     @test_throws ArgumentError Diff3D.mixer_has_event_listener(mixer, :changed, on_loop2)
-    # Removing an unregistered listener is ignored (EventDispatcher.js:58-76).
+    # Removing an unregistered listener is ignored (EventDispatcher.js:74-94).
     @test Diff3D.mixer_remove_event_listener!(mixer, :finished, on_loop2) === mixer
     # Without listeners, updates still do not allocate.
     quiet = _event_scene()
@@ -180,6 +180,54 @@ end
         _mixer_frames!(m2, 3)
         @test (@allocated _mixer_frames!(m2, 50)) == 0
     end
+    # Nor with listeners attached while no event fires (a 100 s clip).
+    long = AnimationClip("long", 100.0, AbstractKeyframeTrack[
+        KeyframeTrack(quiet.A, :position, [0.0, 100.0], [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 2.0, 3.0)])])
+    m3 = AnimationActionMixer()
+    action_play!(mixer_clip_action(m3, long))
+    fired = Ref(0)
+    Diff3D.mixer_add_event_listener!(m3, :finished, e -> (fired[] += 1))
+    Diff3D.mixer_add_event_listener!(m3, :loop, e -> (fired[] += 1))
+    if Base.JLOptions().opt_level > 0
+        _mixer_frames!(m3, 3)
+        @test (@allocated _mixer_frames!(m3, 50)) == 0
+    end
+    @test fired[] == 0
+end
+
+@testset "audit3c leftovers: a listener that uncaches during the update" begin
+    # three.js r186 under Node (reviewer's oracle, Float64 keyframe buffers):
+    # clips once (A, 0.3 s, LoopOnce), r (B, 0.25 s) and p (C, 0.5 s) played
+    # in that order; a 'finished' listener calls mixer.uncacheClip(once).
+    # The first 0.2 s update gives the pose below; in the second, uncacheClip
+    # pops the action list below the slots AnimationMixer.update still steps
+    # (AnimationMixer.js update: actions[i]._update for i < nActions) and
+    # three.js throws "TypeError: Cannot read properties of undefined
+    # (reading '_update')", leaving stats actions 2/2, bindings 2/2.
+    root = Group()
+    A = Object3D(name="A"); B = Object3D(name="B"); C = Object3D(name="C")
+    add!(root, A); add!(root, B); add!(root, C)
+    lin(t, d, v) = AnimationClip(String(nameof(typeof(t))) * string(d), d, AbstractKeyframeTrack[
+        KeyframeTrack(t, :position, [0.0, d], [Vec3(0.0, 0.0, 0.0), v])])
+    once = lin(A, 0.3, Vec3(1.0, 2.0, 3.0))
+    r = lin(B, 0.25, Vec3(4.0, 0.0, 1.0))
+    p = lin(C, 0.5, Vec3(-1.0, 2.0, 2.0))
+    mixer = AnimationActionMixer(root)
+    a1 = mixer_clip_action(mixer, once); action_set_loop!(a1, :once, 1)
+    a2 = mixer_clip_action(mixer, r); a3 = mixer_clip_action(mixer, p)
+    finished = Any[]
+    Diff3D.mixer_add_event_listener!(mixer, :finished,
+        e -> (push!(finished, e.action); Diff3D.mixer_uncache_clip!(mixer, once)))
+    action_play!(a1); action_play!(a2); action_play!(a3)
+    mixer_update!(mixer, 0.2)
+    pose = [A.position.x, A.position.y, A.position.z, B.position.x, B.position.y, B.position.z,
+            C.position.x, C.position.y, C.position.z]
+    @test isapprox(pose, [0.6666666666666667, 1.3333333333333335, 2.0, 3.2, 0.0, 0.8,
+                          -0.4, 0.8, 0.8]; atol=1e-12)
+    @test_throws ArgumentError mixer_update!(mixer, 0.2)
+    @test length(finished) == 1 && finished[1] === a1
+    st = Diff3D.mixer_stats(mixer)
+    @test (st.actions.total, st.actions.in_use, st.bindings.total, st.bindings.in_use) == (2, 2, 2, 2)
 end
 
 @testset "audit3c leftovers: clip actions by name and root, uncache and stats" begin
@@ -246,6 +294,40 @@ end
     # A name needs a root to search (three.js reads root.uuid and throws).
     @test_throws ArgumentError mixer_clip_action(AnimationActionMixer(), "rep")
     @test mixer_clip_action(AnimationActionMixer(), "rep"; root=Group()) === nothing
+end
+
+@testset "audit3c leftovers: replaying the last action of an uncached clip" begin
+    # three.js r186 under Node (reviewer's oracle): clipAction(a).play(),
+    # update(0.3), uncacheClip(a) gives stats actions 0/0, bindings 0/0, and
+    # a.play() then throws "TypeError: Cannot set properties of undefined
+    # (setting '_cacheIndex')": uncacheClip (AnimationMixer.js) clears the
+    # action's _cacheIndex before `lastInactiveAction._cacheIndex =
+    # cacheIndex`, and the action was that last entry. Diff3D documents that
+    # a forgotten action is cached again when played (mixer_uncache_clip!),
+    # so it replays from its kept time: 0.3 + 0.3 on a 0 -> (1,1,1) track
+    # over 1 s, and stopping restores the original position.
+    root = Group(); A = Object3D(name="A"); add!(root, A)
+    clip = AnimationClip("a", 1.0, AbstractKeyframeTrack[
+        KeyframeTrack(A, :position, [0.0, 1.0], [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0)])])
+    st(m) = (x = Diff3D.mixer_stats(m);
+             (x.actions.total, x.actions.in_use, x.bindings.total, x.bindings.in_use))
+    for uncache! in (m -> Diff3D.mixer_uncache_clip!(m, clip),
+                     m -> Diff3D.mixer_uncache_root!(m, root),
+                     m -> Diff3D.mixer_uncache_action!(m, clip))
+        mixer = AnimationActionMixer(root)
+        a = mixer_clip_action(mixer, clip)
+        action_play!(a); mixer_update!(mixer, 0.3)
+        uncache!(mixer)
+        @test st(mixer) == (0, 0, 0, 0)
+        action_play!(a)
+        @test st(mixer) == (1, 1, 1, 1) && mixer_existing_action(mixer, clip) === a
+        mixer_update!(mixer, 0.3)
+        @test isapprox([A.position.x, A.position.y, A.position.z], [0.6, 0.6, 0.6]; atol=1e-12)
+        action_stop!(a)
+        @test A.position == Vec3(0.0, 0.0, 0.0) && st(mixer) == (1, 0, 1, 0)
+    end
+    # A listener must be callable (checked when it is added).
+    @test_throws ArgumentError Diff3D.mixer_add_event_listener!(AnimationActionMixer(), :loop, 42)
 end
 
 # --- 3. Controls with a camera under a rotated parent -----------------------
@@ -492,6 +574,14 @@ end
     @test_throws ArgumentError Diff3D.octree_add_triangle!(Diff3D.Octree(),
         Triangle(Vec3(NaN, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)))
     @test_throws ArgumentError Diff3D.octree_split!(Diff3D.Octree(), 0)
+    # Indices that name no vertex, and a position vector shorter than
+    # n_vertices, are rejected instead of reading out of bounds.
+    for bad in (7, 0, -1)
+        g = BufferGeometry([0.0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[], Float64[], [1, 2, bad], 3, 1)
+        @test_throws ArgumentError Diff3D.octree_from_graph_node(Mesh(g, MeshBasicMaterial()))
+    end
+    short = BufferGeometry([0.0, 0, 0, 1, 0, 0], Float64[], Float64[], Int[], 3, 1)
+    @test_throws ArgumentError Diff3D.octree_from_graph_node(Mesh(short, MeshBasicMaterial()))
     Diff3D.octree_clear!(tree)
     @test tree.box === nothing && isempty(tree.sub_trees) && box3_is_empty(tree.bounds)
     @test Diff3D.octree_ray_intersect(tree, Ray(Vec3(0.0, 0.0, 5.0), Vec3(0.0, 0.0, -1.0))) === nothing
@@ -645,7 +735,7 @@ end
                         0.6105263157894737, 0.7894736842105265, 0.0631578947368421,
                         0.3157894736842105, -0.3157894736842105, 0.8947368421052633]])
     # A mirroring matrix keeps the half sizes positive (three.js stores
-    # -halfSize.x, OBB.js:507) and the box: its corners still contain the
+    # -halfSize.x, OBB.js:520) and the box: its corners still contain the
     # image of the original corners.
     mirror = Mat4((-2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
                    0.0, 0.0, 0.0, 1.0))
@@ -784,7 +874,7 @@ end
 # --- 7b. CurvePath.getPoints repeats that differ in the sign of zero ----------
 
 @testset "audit3c leftovers: CurvePath get_points treats 0 and -0 as one point" begin
-    # three.js r186 CurvePath.getPoints (CurvePath.js:217, :226) compares with
+    # three.js r186 CurvePath.getPoints (CurvePath.js:218, :227) compares with
     # Vector2/Vector3.equals (component ===, so -0 === 0). Oracle under Node:
     # p1 -> [[1,1],[-0,0],[2,0]], p2 -> [[0,0],[1,0],[-0,0]], p3 -> 3 points.
     p1 = CurvePath([LineCurve(Vec2(1.0, 1.0), Vec2(-0.0, 0.0)),

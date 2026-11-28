@@ -2102,12 +2102,12 @@ function get_points(c::_CompositeCurve, divisions::Integer=12)
     points = P[]
     for curve in c.curves
         for point in get_points(curve, _curve_resolution(curve, n))
-            # CurvePath.js:217 skips consecutive duplicates.
+            # CurvePath.js:218 skips consecutive duplicates.
             !isempty(points) && _curve_point_equals(points[end], point) && continue
             push!(points, point)
         end
     end
-    # CurvePath.js:226 closes the path unless it already ends at its start.
+    # CurvePath.js:227 closes the path unless it already ends at its start.
     if c.auto_close && length(points) > 1 && !_curve_point_equals(points[end], points[1])
         push!(points, points[1])
     end
