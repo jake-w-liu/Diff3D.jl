@@ -99,6 +99,7 @@ include("utils_extra.jl")
 include("modifiers.jl")
 
 # ========================== API documentation ==========================
+include("loaders_mesh_formats.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
