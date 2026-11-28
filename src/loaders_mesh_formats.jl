@@ -1,6 +1,8 @@
 # --------------------------------------------------------------------------
 # Mesh and motion loaders ported from three.js r186 examples/jsm/loaders:
-# BVHLoader.js (motion capture).
+# BVHLoader.js (motion capture), TDSLoader.js (3D Studio), MD2Loader.js and
+# MDDLoader.js (morph animation), PDBLoader.js (molecules), VOXLoader.js
+# (MagicaVoxel).
 # --------------------------------------------------------------------------
 
 # ========================== Shared text scanning ==========================
@@ -1277,3 +1279,851 @@ Alias for [`load_mdd`](@ref), matching three.js `MDDLoader` naming.
 """
 MDDLoader(path::AbstractString) = load_mdd(path)
 MDDLoader(path::AbstractString, mesh::Mesh) = load_mdd(path, mesh)
+
+# ========================== JavaScript number parsing ==========================
+
+# JavaScript whitespace restricted to ASCII: space, \t, \n, \v, \f, \r.
+@inline _mf_js_space(c::UInt8) = c == 0x20 || 0x09 <= c <= 0x0d
+
+# JavaScript parseInt(s) of bytes[first:last]: leading whitespace, a sign, then
+# decimal digits (hexadecimal after "0x") up to the first other character.
+# Returns (value, ok); ok is false where parseInt gives NaN. Magnitudes above
+# 2^40 saturate there, far beyond any value a caller accepts.
+function _mf_js_parse_int(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+    p = first
+    @inbounds while p <= last && _mf_js_space(bytes[p])
+        p += 1
+    end
+    negative = false
+    if p <= last && (bytes[p] == UInt8('+') || bytes[p] == UInt8('-'))
+        negative = bytes[p] == UInt8('-')
+        p += 1
+    end
+    base = 10
+    if p < last && bytes[p] == UInt8('0') && (bytes[p + 1] | 0x20) == UInt8('x')
+        base = 16
+        p += 2
+    end
+    value = 0
+    digits = 0
+    @inbounds while p <= last
+        c = bytes[p]
+        d = UInt8('0') <= c <= UInt8('9') ? Int(c - UInt8('0')) :
+            base == 16 && UInt8('a') <= (c | 0x20) <= UInt8('f') ? Int((c | 0x20) - UInt8('a')) + 10 : -1
+        d < 0 && break
+        value = min(base * value + d, 1 << 40)
+        digits += 1
+        p += 1
+    end
+    digits == 0 && return 0, false
+    return negative ? -value : value, true
+end
+
+# JavaScript parseFloat(s) of bytes[first:last] when that is a finite number:
+# leading whitespace, then the longest prefix that is a decimal literal.
+# Returns (value, ok).
+function _mf_js_parse_float(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+    p = first
+    @inbounds while p <= last && _mf_js_space(bytes[p])
+        p += 1
+    end
+    q = p
+    q <= last && (bytes[q] == UInt8('+') || bytes[q] == UInt8('-')) && (q += 1)
+    digit(c) = UInt8('0') <= c <= UInt8('9')
+    digits = 0
+    @inbounds while q <= last && digit(bytes[q])
+        q += 1; digits += 1
+    end
+    if q <= last && bytes[q] == UInt8('.')
+        q += 1
+        @inbounds while q <= last && digit(bytes[q])
+            q += 1; digits += 1
+        end
+    end
+    digits == 0 && return 0.0, false
+    if q <= last && (bytes[q] | 0x20) == UInt8('e')
+        r = q + 1
+        r <= last && (bytes[r] == UInt8('+') || bytes[r] == UInt8('-')) && (r += 1)
+        if r <= last && digit(bytes[r])
+            @inbounds while r <= last && digit(bytes[r])
+                r += 1
+            end
+            q = r
+        end
+    end
+    value, status = _try_parse_ascii_float(bytes, p, q - 1)
+    return value, status == 0 && isfinite(value)
+end
+
+# ========================== PDB (Protein Data Bank) ==========================
+# three.js PDBLoader (examples/jsm/loaders/PDBLoader.js): the fixed-column
+# ATOM, HETATM and CONECT records of a text split at "\n".
+
+@noinline _pdb_error(msg::AbstractString) = throw(ArgumentError("PDB: " * msg))
+
+# CPK colours of PDBLoader.js:217 for the symbols a two-column element field
+# can hold (its three-letter entries "uut" ... "uuo" can never match).
+const _PDB_CPK = (
+    ("h", 255, 255, 255), ("he", 217, 255, 255), ("li", 204, 128, 255),
+    ("be", 194, 255, 0), ("b", 255, 181, 181), ("c", 144, 144, 144), ("n", 48, 80, 248),
+    ("o", 255, 13, 13), ("f", 144, 224, 80), ("ne", 179, 227, 245), ("na", 171, 92, 242),
+    ("mg", 138, 255, 0), ("al", 191, 166, 166), ("si", 240, 200, 160), ("p", 255, 128, 0),
+    ("s", 255, 255, 48), ("cl", 31, 240, 31), ("ar", 128, 209, 227), ("k", 143, 64, 212),
+    ("ca", 61, 255, 0), ("sc", 230, 230, 230), ("ti", 191, 194, 199), ("v", 166, 166, 171),
+    ("cr", 138, 153, 199), ("mn", 156, 122, 199), ("fe", 224, 102, 51),
+    ("co", 240, 144, 160), ("ni", 80, 208, 80), ("cu", 200, 128, 51),
+    ("zn", 125, 128, 176), ("ga", 194, 143, 143), ("ge", 102, 143, 143),
+    ("as", 189, 128, 227), ("se", 255, 161, 0), ("br", 166, 41, 41), ("kr", 92, 184, 209),
+    ("rb", 112, 46, 176), ("sr", 0, 255, 0), ("y", 148, 255, 255), ("zr", 148, 224, 224),
+    ("nb", 115, 194, 201), ("mo", 84, 181, 181), ("tc", 59, 158, 158),
+    ("ru", 36, 143, 143), ("rh", 10, 125, 140), ("pd", 0, 105, 133), ("ag", 192, 192, 192),
+    ("cd", 255, 217, 143), ("in", 166, 117, 115), ("sn", 102, 128, 128),
+    ("sb", 158, 99, 181), ("te", 212, 122, 0), ("i", 148, 0, 148), ("xe", 66, 158, 176),
+    ("cs", 87, 23, 143), ("ba", 0, 201, 0), ("la", 112, 212, 255), ("ce", 255, 255, 199),
+    ("pr", 217, 255, 199), ("nd", 199, 255, 199), ("pm", 163, 255, 199),
+    ("sm", 143, 255, 199), ("eu", 97, 255, 199), ("gd", 69, 255, 199),
+    ("tb", 48, 255, 199), ("dy", 31, 255, 199), ("ho", 0, 255, 156), ("er", 0, 230, 117),
+    ("tm", 0, 212, 82), ("yb", 0, 191, 56), ("lu", 0, 171, 36), ("hf", 77, 194, 255),
+    ("ta", 77, 166, 255), ("w", 33, 148, 214), ("re", 38, 125, 171), ("os", 38, 102, 150),
+    ("ir", 23, 84, 135), ("pt", 208, 208, 224), ("au", 255, 209, 35),
+    ("hg", 184, 184, 208), ("tl", 166, 84, 77), ("pb", 87, 89, 97), ("bi", 158, 79, 181),
+    ("po", 171, 92, 0), ("at", 117, 79, 69), ("rn", 66, 130, 150), ("fr", 66, 0, 102),
+    ("ra", 0, 125, 0), ("ac", 112, 171, 250), ("th", 0, 186, 255), ("pa", 0, 161, 255),
+    ("u", 0, 143, 255), ("np", 0, 128, 255), ("pu", 0, 107, 255), ("am", 84, 92, 242),
+    ("cm", 120, 92, 227), ("bk", 138, 79, 227), ("cf", 161, 54, 212), ("es", 179, 31, 212),
+    ("fm", 179, 31, 186), ("md", 179, 13, 166), ("no", 189, 13, 135), ("lr", 199, 0, 102),
+    ("rf", 204, 0, 89), ("db", 209, 0, 79), ("sg", 217, 0, 69), ("bh", 224, 0, 56),
+    ("hs", 230, 0, 46), ("mt", 235, 0, 38), ("ds", 235, 0, 38), ("rg", 235, 0, 38),
+    ("cn", 235, 0, 38))
+
+@inline _pdb_key(a::UInt8) = Int(a)
+@inline _pdb_key(a::UInt8, b::UInt8) = (Int(a) << 8) | Int(b) | (1 << 16)
+
+# Lowercase symbol bytes -> (CPK colour, label capitalized as PDBLoader.js:206).
+const _PDB_ELEMENTS = Dict{Int,Tuple{NTuple{3,Int},String}}(
+    _pdb_key(codeunits(e)...) => ((r, g, b), uppercasefirst(e)) for (e, r, g, b) in _PDB_CPK)
+
+# Byte range of JavaScript line.slice(a, b) for the line bytes[first:last].
+@inline _pdb_slice(first::Int, last::Int, a::Int, b::Int) = first + a, min(first + b - 1, last)
+
+# Trimmed, lowercased element symbol of columns [a + 1, a + 2] as a key; -1
+# when the columns are blank.
+function _pdb_element_key(bytes::AbstractVector{UInt8}, first::Int, last::Int, a::Int)
+    f, l = _pdb_slice(first, last, a, a + 2)
+    @inbounds while f <= l && _mf_js_space(bytes[f])
+        f += 1
+    end
+    @inbounds while l >= f && _mf_js_space(bytes[l])
+        l -= 1
+    end
+    f > l && return -1
+    lower(c) = UInt8('A') <= c <= UInt8('Z') ? c | 0x20 : c
+    return f == l ? _pdb_key(lower(bytes[f])) : _pdb_key(lower(bytes[f]), lower(bytes[l]))
+end
+
+@inline function _pdb_starts_with(bytes::AbstractVector{UInt8}, first::Int, last::Int,
+                                  word::String)
+    last - first + 1 >= ncodeunits(word) || return false
+    @inbounds for k in 1:ncodeunits(word)
+        bytes[first + k - 1] == codeunit(word, k) || return false
+    end
+    return true
+end
+
+const _PDBAtom = NamedTuple{(:position, :color, :label),Tuple{Vec3{Float64},NTuple{3,Int},String}}
+
+function _pdb_parse(bytes::AbstractVector{UInt8})
+    atoms = _PDBAtom[]
+    serial_atom = Dict{Int,Int}()           # serial -> its last ATOM/HETATM record
+    bonds = Tuple{Int,Int}[]                # bonded serials, in first-listed order
+    listed = Set{Tuple{Int,Int}}()
+    n = length(bytes)
+    first = 1
+    line = 0
+    while true
+        nl = first <= n ? findnext(==(0x0a), bytes, first) : nothing
+        last = nl === nothing ? n : nl - 1
+        line += 1
+        if _pdb_starts_with(bytes, first, last, "ATOM") ||
+           _pdb_starts_with(bytes, first, last, "HETATM")
+            # Coordinates are the 8-column fields 31-38, 39-46 and 47-54.
+            x, okx = _mf_js_parse_float(bytes, _pdb_slice(first, last, 30, 38)...)
+            y, oky = _mf_js_parse_float(bytes, _pdb_slice(first, last, 38, 46)...)
+            z, okz = _mf_js_parse_float(bytes, _pdb_slice(first, last, 46, 54)...)
+            okx && oky && okz ||
+                _pdb_error("line $line: the coordinates in columns 31-54 are not finite numbers")
+            key = _pdb_element_key(bytes, first, last, 76)
+            key == -1 && (key = _pdb_element_key(bytes, first, last, 12))
+            element = get(_PDB_ELEMENTS, key, nothing)
+            element === nothing &&
+                _pdb_error("line $line: no known element symbol in columns 77-78 or 13-14")
+            push!(atoms, (position=Vec3(x, y, z), color=element[1], label=element[2]))
+            serial, ok = _mf_js_parse_int(bytes, _pdb_slice(first, last, 6, 11)...)
+            ok && (serial_atom[serial] = length(atoms))
+        elseif _pdb_starts_with(bytes, first, last, "CONECT")
+            s, oks = _mf_js_parse_int(bytes, _pdb_slice(first, last, 6, 11)...)
+            for a in (11, 16, 21, 26)
+                e, oke = _mf_js_parse_int(bytes, _pdb_slice(first, last, a, a + 5)...)
+                (oke && e != 0) || continue     # a blank or zero field lists no bond
+                oks || _pdb_error("line $line: CONECT record without an atom serial in columns 7-11")
+                key = (min(s, e), max(s, e))
+                key in listed && continue
+                push!(listed, key)
+                push!(bonds, (s, e))
+            end
+        end
+        nl === nothing && break
+        first = nl + 1
+    end
+    natoms = length(atoms)
+    positions = Vector{Float64}(undef, 3natoms)
+    colors = Vector{Float64}(undef, 3natoms)
+    @inbounds for (i, atom) in enumerate(atoms)
+        p = atom.position
+        positions[3i - 2], positions[3i - 1], positions[3i] = p.x, p.y, p.z
+        r, g, b = atom.color
+        # Color.setRGB(r, g, b, SRGBColorSpace) stores linear values.
+        colors[3i - 2] = _srgb_texel_to_linear(r / 255)
+        colors[3i - 1] = _srgb_texel_to_linear(g / 255)
+        colors[3i] = _srgb_texel_to_linear(b / 255)
+    end
+    geometry_atoms = BufferGeometry(positions, Float64[], Float64[], Int[], natoms, 0)
+    set_attribute!(geometry_atoms, :color, colors, 3)
+    ends = Vector{Float64}(undef, 6 * length(bonds))
+    @inbounds for (k, (s, e)) in enumerate(bonds)
+        for (j, serial) in ((0, s), (3, e))
+            i = get(serial_atom, serial, 0)
+            i == 0 && _pdb_error("CONECT bond $s-$e names atom serial $serial, which no ATOM or HETATM record has")
+            p = atoms[i].position
+            ends[6k - 5 + j], ends[6k - 4 + j], ends[6k - 3 + j] = p.x, p.y, p.z
+        end
+    end
+    geometry_bonds = BufferGeometry(ends, Float64[], Float64[], Int[], 2 * length(bonds), 0)
+    return (geometry_atoms=geometry_atoms, geometry_bonds=geometry_bonds, json=(atoms=atoms,))
+end
+
+"""
+    parse_pdb(text) -> (; geometry_atoms, geometry_bonds, json)
+
+Parse Protein Data Bank text as three.js `PDBLoader.parse` does. Every `ATOM`
+and `HETATM` record becomes a vertex of `geometry_atoms`, whose `:color`
+attribute holds the CPK colour of its element (decoded from sRGB to linear, as
+`Color.setRGB(..., SRGBColorSpace)` stores it). The element symbol comes from
+columns 77-78, or columns 13-14 when those are blank. `CONECT` records list
+bonds: each distinct pair of atom serials adds its two end points, in the
+order first listed, to `geometry_bonds` (two vertices per bond, to draw as
+line segments). `json.atoms` holds, per atom, its `position`, its CPK
+`color` as bytes and its element `label` ("C", "Fe", ...). A bond names the
+last record of a serial, as three.js does. Neither geometry has faces.
+
+Differences from `PDBLoader`: coordinates are read from their full 8-column
+fields (31-38, 39-46, 47-54); three.js reads only the first seven columns of
+each (PDBLoader.js:233-235) and so drops the third decimal. Values keep full
+precision (three.js stores 32-bit floats). Columns count bytes, which is the
+same for the ASCII text of PDB files (three.js counts UTF-16 units). Instead of
+NaN coordinates or a later TypeError, an `ArgumentError` is raised for a
+coordinate that is not a finite number, an element symbol PDBLoader has no
+colour for (PDBLoader.js:170), a bond to a serial no record has
+(PDBLoader.js:189) and a `CONECT` record that lists bonds but has no atom
+serial.
+"""
+parse_pdb(text::AbstractString) = _pdb_parse(codeunits(String(text)))
+
+"""
+    load_pdb(path) -> (; geometry_atoms, geometry_bonds, json)
+
+Read and parse a `.pdb` file; see [`parse_pdb`](@ref).
+"""
+load_pdb(path::AbstractString) = parse_pdb(read(path, String))
+
+"""
+    PDBLoader(path) -> (; geometry_atoms, geometry_bonds, json)
+
+three.js-style name for [`load_pdb`](@ref).
+"""
+PDBLoader(path::AbstractString) = load_pdb(path)
+
+# ========================== VOX (MagicaVoxel) ==========================
+# three.js VOXLoader (examples/jsm/loaders/VOXLoader.js): after the "VOX "
+# magic and version, a flat run of chunks (4-byte id, u32 content size, u32
+# children size); MAIN's children follow it directly. SIZE + XYZI pairs are
+# the models, RGBA the palette, nTRN/nGRP/nSHP the scene graph.
+
+@noinline _vox_error(msg::AbstractString) = throw(ArgumentError("VOX: " * msg))
+
+# VOXLoader.js:316: ABGR colours; entry i + 1 is voxel colour index i.
+const _VOX_DEFAULT_PALETTE = UInt32[
+    0x00000000, 0xffffffff, 0xffccffff, 0xff99ffff, 0xff66ffff, 0xff33ffff, 0xff00ffff, 0xffffccff,
+    0xffccccff, 0xff99ccff, 0xff66ccff, 0xff33ccff, 0xff00ccff, 0xffff99ff, 0xffcc99ff, 0xff9999ff,
+    0xff6699ff, 0xff3399ff, 0xff0099ff, 0xffff66ff, 0xffcc66ff, 0xff9966ff, 0xff6666ff, 0xff3366ff,
+    0xff0066ff, 0xffff33ff, 0xffcc33ff, 0xff9933ff, 0xff6633ff, 0xff3333ff, 0xff0033ff, 0xffff00ff,
+    0xffcc00ff, 0xff9900ff, 0xff6600ff, 0xff3300ff, 0xff0000ff, 0xffffffcc, 0xffccffcc, 0xff99ffcc,
+    0xff66ffcc, 0xff33ffcc, 0xff00ffcc, 0xffffcccc, 0xffcccccc, 0xff99cccc, 0xff66cccc, 0xff33cccc,
+    0xff00cccc, 0xffff99cc, 0xffcc99cc, 0xff9999cc, 0xff6699cc, 0xff3399cc, 0xff0099cc, 0xffff66cc,
+    0xffcc66cc, 0xff9966cc, 0xff6666cc, 0xff3366cc, 0xff0066cc, 0xffff33cc, 0xffcc33cc, 0xff9933cc,
+    0xff6633cc, 0xff3333cc, 0xff0033cc, 0xffff00cc, 0xffcc00cc, 0xff9900cc, 0xff6600cc, 0xff3300cc,
+    0xff0000cc, 0xffffff99, 0xffccff99, 0xff99ff99, 0xff66ff99, 0xff33ff99, 0xff00ff99, 0xffffcc99,
+    0xffcccc99, 0xff99cc99, 0xff66cc99, 0xff33cc99, 0xff00cc99, 0xffff9999, 0xffcc9999, 0xff999999,
+    0xff669999, 0xff339999, 0xff009999, 0xffff6699, 0xffcc6699, 0xff996699, 0xff666699, 0xff336699,
+    0xff006699, 0xffff3399, 0xffcc3399, 0xff993399, 0xff663399, 0xff333399, 0xff003399, 0xffff0099,
+    0xffcc0099, 0xff990099, 0xff660099, 0xff330099, 0xff000099, 0xffffff66, 0xffccff66, 0xff99ff66,
+    0xff66ff66, 0xff33ff66, 0xff00ff66, 0xffffcc66, 0xffcccc66, 0xff99cc66, 0xff66cc66, 0xff33cc66,
+    0xff00cc66, 0xffff9966, 0xffcc9966, 0xff999966, 0xff669966, 0xff339966, 0xff009966, 0xffff6666,
+    0xffcc6666, 0xff996666, 0xff666666, 0xff336666, 0xff006666, 0xffff3366, 0xffcc3366, 0xff993366,
+    0xff663366, 0xff333366, 0xff003366, 0xffff0066, 0xffcc0066, 0xff990066, 0xff660066, 0xff330066,
+    0xff000066, 0xffffff33, 0xffccff33, 0xff99ff33, 0xff66ff33, 0xff33ff33, 0xff00ff33, 0xffffcc33,
+    0xffcccc33, 0xff99cc33, 0xff66cc33, 0xff33cc33, 0xff00cc33, 0xffff9933, 0xffcc9933, 0xff999933,
+    0xff669933, 0xff339933, 0xff009933, 0xffff6633, 0xffcc6633, 0xff996633, 0xff666633, 0xff336633,
+    0xff006633, 0xffff3333, 0xffcc3333, 0xff993333, 0xff663333, 0xff333333, 0xff003333, 0xffff0033,
+    0xffcc0033, 0xff990033, 0xff660033, 0xff330033, 0xff000033, 0xffffff00, 0xffccff00, 0xff99ff00,
+    0xff66ff00, 0xff33ff00, 0xff00ff00, 0xffffcc00, 0xffcccc00, 0xff99cc00, 0xff66cc00, 0xff33cc00,
+    0xff00cc00, 0xffff9900, 0xffcc9900, 0xff999900, 0xff669900, 0xff339900, 0xff009900, 0xffff6600,
+    0xffcc6600, 0xff996600, 0xff666600, 0xff336600, 0xff006600, 0xffff3300, 0xffcc3300, 0xff993300,
+    0xff663300, 0xff333300, 0xff003300, 0xffff0000, 0xffcc0000, 0xff990000, 0xff660000, 0xff330000,
+    0xff0000ee, 0xff0000dd, 0xff0000bb, 0xff0000aa, 0xff000088, 0xff000077, 0xff000055, 0xff000044,
+    0xff000022, 0xff000011, 0xff00ee00, 0xff00dd00, 0xff00bb00, 0xff00aa00, 0xff008800, 0xff007700,
+    0xff005500, 0xff004400, 0xff002200, 0xff001100, 0xffee0000, 0xffdd0000, 0xffbb0000, 0xffaa0000,
+    0xff880000, 0xff770000, 0xff550000, 0xff440000, 0xff220000, 0xff110000, 0xffeeeeee, 0xffdddddd,
+    0xffbbbbbb, 0xffaaaaaa, 0xff888888, 0xff777777, 0xff555555, 0xff444444, 0xff222222, 0xff111111]
+
+const _VOXChunk = NamedTuple{(:size, :data, :palette),
+                            Tuple{NTuple{3,Int},Vector{UInt8},Vector{UInt32}}}
+
+# Read cursor over the content bytes[pos:stop] of one chunk.
+mutable struct _VOXCursor
+    pos::Int
+    stop::Int
+    id::String
+end
+
+@inline function _vox_need(c::_VOXCursor, k::Int, what::String)
+    k <= c.stop - c.pos + 1 ||
+        _vox_error("$(c.id) chunk: the $what runs past the end of the chunk")
+    return nothing
+end
+
+function _vox_u32!(bytes::Vector{UInt8}, c::_VOXCursor, what::String)
+    _vox_need(c, 4, what)
+    v = _rd_le32(bytes, c.pos)
+    c.pos += 4
+    return v
+end
+
+# readString (VOXLoader.js:20): a u32 length and Latin-1 bytes.
+function _vox_string!(bytes::Vector{UInt8}, c::_VOXCursor)
+    k = _vox_u32!(bytes, c, "string length")
+    _vox_need(c, k, "string")
+    s = String(map(Char, view(bytes, c.pos:(c.pos + k - 1))))
+    c.pos += k
+    return s
+end
+
+# readDict (VOXLoader.js:40): a u32 count of key/value string pairs.
+function _vox_dict!(bytes::Vector{UInt8}, c::_VOXCursor)
+    d = Dict{String,String}()
+    count = _vox_u32!(bytes, c, "dictionary size")
+    for _ in 1:count
+        key = _vox_string!(bytes, c)
+        d[key] = _vox_string!(bytes, c)
+    end
+    return d
+end
+
+# decodeRotation (VOXLoader.js:63): a signed permutation matrix in Z-up axes,
+# conjugated to Y-up. Row r has its non-zero entry in column index_r.
+function _vox_rotation(value::String, node::Int)
+    v, ok = _mf_js_parse_int(codeunits(value), 1, ncodeunits(value))
+    ok && 0 <= v <= 255 || _vox_error("node $node: rotation $(repr(value)) is not a byte")
+    i1, i2 = v & 0x3, (v >> 2) & 0x3
+    i1 <= 2 && i2 <= 2 && i1 != i2 ||
+        _vox_error("node $node: rotation $v does not encode a rotation matrix")
+    i3 = 3 - i1 - i2
+    r = zeros(3, 3)
+    r[1, i1 + 1] = (v >> 4) & 0x1 == 1 ? -1.0 : 1.0
+    r[2, i2 + 1] = (v >> 5) & 0x1 == 1 ? -1.0 : 1.0
+    r[3, i3 + 1] = (v >> 6) & 0x1 == 1 ? -1.0 : 1.0
+    # Matrix4.set(r00, r02, -r01, 0, r20, r22, -r21, 0, -r10, -r12, r11, 0, ...)
+    # as column-major elements.
+    return Mat4((r[1, 1], r[3, 1], -r[2, 1], 0.0,
+                 r[1, 3], r[3, 3], -r[2, 3], 0.0,
+                 -r[1, 2], -r[3, 2], r[2, 2], 0.0,
+                 0.0, 0.0, 0.0, 1.0))
+end
+
+# frame._t (VOXLoader.js:436): the first three space-separated numbers.
+function _vox_translation(value::String, node::Int)
+    b = codeunits(value)
+    out = zeros(3)
+    p = 1
+    for k in 1:3
+        q = something(findnext(==(0x20), b, p), length(b) + 1)
+        f, l = p, q - 1
+        while f <= l && _mf_js_space(b[f]); f += 1; end
+        while l >= f && _mf_js_space(b[l]); l -= 1; end
+        v, status = f <= l ? _try_parse_ascii_float(b, f, l) : (0.0, UInt8(1))
+        status == 0 && isfinite(v) && (k == 3 || q <= length(b)) ||
+            _vox_error("node $node: translation $(repr(value)) is not three numbers")
+        out[k] = v
+        p = q + 1
+    end
+    return Vec3(out[1], out[2], out[3])
+end
+
+struct _VOXNode
+    kind::Symbol                  # :transform, :group or :shape
+    name::String                  # attribute _name
+    child::Int                    # transform: child node id
+    has_frame::Bool
+    rotation::Union{Nothing,Mat4{Float64}}       # frame 0
+    translation::Union{Nothing,Vec3{Float64}}    # frame 0
+    ids::Vector{Int}              # group: child node ids; shape: model ids
+end
+
+function _vox_transform!(bytes::Vector{UInt8}, c::_VOXCursor)
+    id = _vox_u32!(bytes, c, "node id")
+    name = get(_vox_dict!(bytes, c), "_name", "")
+    child = _vox_u32!(bytes, c, "child node id")
+    _vox_u32!(bytes, c, "reserved id")
+    _vox_u32!(bytes, c, "layer id")
+    nframes = _vox_u32!(bytes, c, "frame count")
+    rotation, translation = nothing, nothing
+    for f in 1:nframes
+        frame = _vox_dict!(bytes, c)
+        f == 1 || continue        # only frame 0 is used (VOXLoader.js:125)
+        haskey(frame, "_r") && (rotation = _vox_rotation(frame["_r"], id))
+        haskey(frame, "_t") && (translation = _vox_translation(frame["_t"], id))
+    end
+    return id, _VOXNode(:transform, name, child, nframes > 0, rotation, translation, Int[])
+end
+
+function _vox_group!(bytes::Vector{UInt8}, c::_VOXCursor)
+    id = _vox_u32!(bytes, c, "node id")
+    name = get(_vox_dict!(bytes, c), "_name", "")
+    n = _vox_u32!(bytes, c, "child count")
+    _vox_need(c, 4n, "child list")
+    ids = [_vox_u32!(bytes, c, "child node id") for _ in 1:n]
+    return id, _VOXNode(:group, name, -1, false, nothing, nothing, ids)
+end
+
+function _vox_shape!(bytes::Vector{UInt8}, c::_VOXCursor)
+    id = _vox_u32!(bytes, c, "node id")
+    name = get(_vox_dict!(bytes, c), "_name", "")
+    n = _vox_u32!(bytes, c, "model count")
+    _vox_need(c, 8n, "model list")
+    ids = Int[]
+    for _ in 1:n
+        push!(ids, _vox_u32!(bytes, c, "model id"))
+        _vox_dict!(bytes, c)
+    end
+    return id, _VOXNode(:shape, name, -1, false, nothing, nothing, ids)
+end
+
+@inline _vox_id(bytes::Vector{UInt8}, p::Int) = String(bytes[p:(p + 3)])
+
+function _vox_check_voxels(size::NTuple{3,Int}, data::AbstractVector{UInt8})
+    @inbounds for j in 1:4:length(data)
+        x, y, z = Int(data[j]), Int(data[j + 1]), Int(data[j + 2])
+        x < size[1] && y < size[2] && z < size[3] ||
+            _vox_error("voxel $((j + 3) ÷ 4) at ($x, $y, $z) lies outside the model size $size")
+    end
+    return nothing
+end
+
+function _vox_parse(bytes::Vector{UInt8})
+    n = length(bytes)
+    n >= 8 || _vox_error("file is truncated: the header needs 8 bytes, got $n")
+    _rd_le32(bytes, 1) == 542658390 || _vox_error("not a VOX file (bad magic)")
+    version = _rd_le32(bytes, 5)
+    version in (150, 200) || _vox_error("unsupported version $version")
+    sizes = NTuple{3,Int}[]
+    datas = Union{Nothing,Vector{UInt8}}[]
+    palette = _VOX_DEFAULT_PALETTE
+    nodes = Dict{Int,_VOXNode}()
+    p = 9
+    while p <= n
+        p + 11 <= n || _vox_error("chunk header at byte $(p - 1) is truncated")
+        id = _vox_id(bytes, p)
+        stop = p + 11 + _rd_le32(bytes, p + 4)
+        stop <= n || _vox_error("$id chunk at byte $(p - 1) runs past the end of the file")
+        c = _VOXCursor(p + 12, stop, id)
+        if id == "SIZE"
+            x = _vox_u32!(bytes, c, "size")
+            y = _vox_u32!(bytes, c, "size")
+            z = _vox_u32!(bytes, c, "size")
+            push!(sizes, (x, y, z))
+            push!(datas, nothing)
+        elseif id == "XYZI"
+            !isempty(datas) && datas[end] === nothing ||
+                _vox_error("XYZI chunk at byte $(p - 1) does not follow a SIZE chunk")
+            count = _vox_u32!(bytes, c, "voxel count")
+            _vox_need(c, 4count, "voxel list")
+            data = bytes[c.pos:(c.pos + 4count - 1)]
+            _vox_check_voxels(sizes[end], data)
+            datas[end] = data
+        elseif id == "RGBA"
+            _vox_need(c, 1024, "palette")
+            palette = Vector{UInt32}(undef, 256)
+            palette[1] = 0x00000000
+            for k in 1:255
+                palette[k + 1] = UInt32(_rd_le32(bytes, c.pos + 4(k - 1)))
+            end
+        elseif id == "nTRN"
+            k, node = _vox_transform!(bytes, c)
+            nodes[k] = node
+        elseif id == "nGRP"
+            k, node = _vox_group!(bytes, c)
+            nodes[k] = node
+        elseif id == "nSHP"
+            k, node = _vox_shape!(bytes, c)
+            nodes[k] = node
+        end
+        p = stop + 1
+    end
+    for (k, d) in enumerate(datas)
+        d === nothing && _vox_error("model $(k - 1) has a SIZE chunk but no XYZI chunk")
+    end
+    chunks = _VOXChunk[(size=s, data=d, palette=palette) for (s, d) in zip(sizes, datas)]
+    scene = isempty(nodes) ? nothing : _vox_scene(nodes, chunks)
+    return (chunks=chunks, scene=scene)
+end
+
+# ------------------------------------------------------------- meshing ----
+# buildMesh (VOXLoader.js:604): per axis d, sweep the slices between voxel
+# layers, mark the faces where exactly one side is solid (positive colour for
+# a face toward +d, negative toward -d), then merge equal mask cells greedily
+# into quads, scanning rows v and columns u.
+#
+# The result is that of the full sweep, but the work follows the voxels:
+# voxel coordinates are bytes, so every face lies within 256 cells of the
+# origin on each axis and larger sizes only add empty space; and a mask row is
+# built and scanned only when a voxel lies in it on either side of the slice
+# (other rows hold no faces, and merging clears every cell it visits, so the
+# mask is all zero again after each slice).
+
+struct _VOXWork
+    volume::Vector{UInt8}             # colour index per cell of the clipped box
+    rows::NTuple{3,Vector{Bool}}      # per axis d: layer x v-row holds a voxel
+    mask::Vector{Int16}
+end
+
+@inline _vox_clip(size::NTuple{3,Int}) = (min(size[1], 256), min(size[2], 256), min(size[3], 256))
+
+function _vox_work(chunks)
+    volume, rows, mask = 0, 0, 0
+    for chunk in chunks
+        c = _vox_clip(chunk.size)
+        volume = max(volume, c[1] * c[2] * c[3])
+        for d in 0:2
+            rows = max(rows, c[d + 1] * c[(d + 2) % 3 + 1])
+            mask = max(mask, c[(d + 1) % 3 + 1] * c[(d + 2) % 3 + 1])
+        end
+    end
+    return _VOXWork(zeros(UInt8, volume), (zeros(Bool, rows), zeros(Bool, rows), zeros(Bool, rows)),
+                    zeros(Int16, mask))
+end
+
+function _vox_check_chunk(chunk)
+    s = chunk.size
+    all(>=(0), s) || throw(ArgumentError("VOX chunk: negative size $s"))
+    length(chunk.data) % 4 == 0 ||
+        throw(ArgumentError("VOX chunk: data length $(length(chunk.data)) is not a multiple of 4"))
+    length(chunk.palette) == 256 ||
+        throw(ArgumentError("VOX chunk: palette has $(length(chunk.palette)) colours, not 256"))
+    _vox_check_voxels(s, chunk.data)
+    return nothing
+end
+
+# Whether row vv of the slice between layers slice - 1 and slice has a voxel.
+@inline _vox_active(rows::Vector{Bool}, slice::Int, vv::Int, cD::Int, cV::Int) =
+    @inbounds (slice > 0 && rows[(slice - 1) * cV + vv + 1]) || (slice < cD && rows[slice * cV + vv + 1])
+
+function _vox_geometry(chunk, work::_VOXWork)
+    data, palette = chunk.data, chunk.palette
+    sx, sy, sz = chunk.size
+    dims = chunk.size
+    cdims = _vox_clip(dims)
+    cx, cy = cdims[1], cdims[2]
+    vol = work.volume
+    @inbounds for j in 1:4:length(data)
+        x, y, z = Int(data[j]), Int(data[j + 1]), Int(data[j + 2])
+        vol[x + y * cx + z * cx * cy + 1] = data[j + 3]
+        xyz = (x, y, z)
+        for d in 0:2
+            v = (d + 2) % 3
+            work.rows[d + 1][xyz[d + 1] * cdims[v + 1] + xyz[v + 1] + 1] = true
+        end
+    end
+    positions = Float64[]
+    indices = Int[]
+    colors = Float64[]
+    has_colors = false
+    mask = work.mask
+    hx, hy, hz = sx / 2, sy / 2, sz / 2
+    @inbounds for d in 0:2
+        u, v = (d + 1) % 3, (d + 2) % 3
+        cD, cU, cV = cdims[d + 1], cdims[u + 1], cdims[v + 1]
+        rows = work.rows[d + 1]
+        sd = d == 0 ? 1 : d == 1 ? cx : cx * cy          # volume stride along d
+        su = u == 0 ? 1 : u == 1 ? cx : cx * cy
+        sv = v == 0 ? 1 : v == 1 ? cx : cx * cy
+        for slice in 0:cD
+            for vv in 0:(cV - 1)
+                _vox_active(rows, slice, vv, cD, cV) || continue
+                base = vv * sv
+                for uu in 0:(cU - 1)
+                    cell = base + uu * su
+                    behind = slice > 0 ? vol[cell + (slice - 1) * sd + 1] : 0x00
+                    infront = slice < cD ? vol[cell + slice * sd + 1] : 0x00
+                    mask[vv * cU + uu + 1] = behind > 0 && infront == 0 ? Int16(behind) :
+                                             infront > 0 && behind == 0 ? -Int16(infront) :
+                                             Int16(0)
+                end
+            end
+            for vv in 0:(cV - 1)
+                _vox_active(rows, slice, vv, cD, cV) || continue
+                n = vv * cU
+                uu = 0
+                while uu < cU
+                    c = mask[n + 1]
+                    if c == 0
+                        uu += 1; n += 1
+                        continue
+                    end
+                    w = 1
+                    while uu + w < cU && mask[n + w + 1] == c
+                        w += 1
+                    end
+                    h = 1
+                    done = false
+                    while vv + h < cV && !done
+                        for k in 0:(w - 1)
+                            if mask[n + k + h * cU + 1] != c
+                                done = true
+                                break
+                            end
+                        end
+                        done || (h += 1)
+                    end
+                    hex = palette[abs(c) + 1]
+                    r, g, b = (hex & 0xff) / 255, ((hex >> 8) & 0xff) / 255, ((hex >> 16) & 0xff) / 255
+                    (r > 0 || g > 0 || b > 0) && (has_colors = true)
+                    lr, lg, lb = _srgb_texel_to_linear(r), _srgb_texel_to_linear(g), _srgb_texel_to_linear(b)
+                    idx = length(positions) ÷ 3
+                    # Corners pos, pos + du, pos + du + dv, pos + dv; Z-up to Y-up.
+                    for (a, bb) in (c > 0 ? ((0, 0), (w, 0), (w, h), (0, h)) :
+                                            ((0, 0), (0, h), (w, h), (w, 0)))
+                        q0 = d == 0 ? slice : u == 0 ? uu + a : vv + bb
+                        q1 = d == 1 ? slice : u == 1 ? uu + a : vv + bb
+                        q2 = d == 2 ? slice : u == 2 ? uu + a : vv + bb
+                        push!(positions, q0 - hx, q2 - hz, -q1 + hy)
+                        push!(colors, lr, lg, lb)
+                    end
+                    push!(indices, idx + 1, idx + 2, idx + 3, idx + 1, idx + 3, idx + 4)
+                    for hh in 0:(h - 1), ww in 0:(w - 1)
+                        mask[n + ww + hh * cU + 1] = 0
+                    end
+                    uu += w
+                    n += w
+                end
+            end
+        end
+    end
+    # Leave the work arrays zero for the next model.
+    @inbounds for j in 1:4:length(data)
+        x, y, z = Int(data[j]), Int(data[j + 1]), Int(data[j + 2])
+        vol[x + y * cx + z * cx * cy + 1] = 0x00
+        xyz = (x, y, z)
+        for d in 0:2
+            v = (d + 2) % 3
+            work.rows[d + 1][xyz[d + 1] * cdims[v + 1] + xyz[v + 1] + 1] = false
+        end
+    end
+    nv = length(positions) ÷ 3
+    normals = _mf_threejs_vertex_normals(positions, indices, nv)
+    geo = BufferGeometry(positions, normals, Float64[], indices, nv, length(indices) ÷ 3)
+    has_colors && set_attribute!(geo, :color, colors, 3)
+    return geo, has_colors
+end
+
+_vox_mesh(geo::BufferGeometry, has_colors::Bool) =
+    Mesh(geo, MeshStandardMaterial(; vertex_colors=has_colors); name="")
+
+# applyTransform (VOXLoader.js:110): the _name attribute, then frame 0's
+# rotation (applyMatrix4 on an untransformed object) and translation.
+function _vox_apply_transform!(object, node::_VOXNode)
+    isempty(node.name) || (object.name = node.name)
+    if node.rotation !== nothing
+        _, quaternion, scale = mat4_decompose(node.rotation)
+        object.rotation = euler_from_quaternion(quaternion)
+        object.scale = scale
+    end
+    t = node.translation
+    t === nothing || (object.position = Vec3(t.x, t.z, -t.y))
+    return object
+end
+
+# Deepest object nesting a scene graph may build. MagicaVoxel scenes nest a
+# few groups; deeper chains are a stack-exhaustion attempt, and Diff3D walks
+# object trees recursively.
+const _VOX_MAX_DEPTH = 1024
+
+# buildObject (VOXLoader.js:152) from node 0, iteratively. Each node may be
+# reached once: MagicaVoxel writes a tree, and a node reached again is a cycle
+# (endless recursion in three.js) or a shared subtree that would be built once
+# per path.
+function _vox_scene(nodes::Dict{Int,_VOXNode}, chunks::Vector{_VOXChunk})
+    work = _vox_work(chunks)
+    geometries = Dict{Int,Tuple{BufferGeometry,Bool}}()
+    function model_mesh(model::Int)
+        model < length(chunks) ||
+            _vox_error("a shape node names model $model, but the file has $(length(chunks))")
+        geo, colored = get!(() -> _vox_geometry(chunks[model + 1], work), geometries, model)
+        return _vox_mesh(geo, colored)
+    end
+    visited = Set{Int}()
+    function visit(id::Int)
+        node = get(nodes, id, nothing)
+        node === nothing && _vox_error("the scene graph names node $id, which the file lacks")
+        id in visited && _vox_error("scene graph node $id is reached twice")
+        push!(visited, id)
+        return node
+    end
+    root = Ref{Any}(nothing)
+    function attach(object, parent, rename::String)
+        isempty(rename) || (object.name = rename)
+        parent === nothing ? (root[] = object) : add!(parent, object)
+        return object
+    end
+    # (node id, parent object, name from pass-through transforms, depth)
+    stack = Tuple{Int,Union{Nothing,Group},String,Int}[(0, nothing, "", 1)]
+    while !isempty(stack)
+        id, parent, rename, depth = pop!(stack)
+        depth <= _VOX_MAX_DEPTH ||
+            _vox_error("the scene graph nests objects deeper than $_VOX_MAX_DEPTH levels")
+        node = visit(id)
+        if node.kind === :transform
+            child = get(nodes, node.child, nothing)
+            child === nothing &&
+                _vox_error("transform node $id names child node $(node.child), which the file lacks")
+            if child.kind === :shape && length(child.ids) == 1
+                visit(node.child)
+                attach(_vox_apply_transform!(model_mesh(child.ids[1]), node), parent, rename)
+            elseif node.rotation === nothing && node.translation === nothing
+                # No transform: the child stands in for this node, named by
+                # the outermost such node that has a name.
+                push!(stack, (node.child, parent, isempty(rename) ? node.name : rename, depth))
+            else
+                group = attach(_vox_apply_transform!(Group(; name=""), node), parent, rename)
+                push!(stack, (node.child, group, "", depth + 1))
+            end
+        elseif node.kind === :group
+            group = attach(Group(; name=""), parent, rename)
+            for k in reverse(node.ids)
+                push!(stack, (k, group, "", depth + 1))
+            end
+        elseif length(node.ids) == 1
+            attach(model_mesh(node.ids[1]), parent, rename)
+        else
+            group = Group(; name="")
+            for m in node.ids
+                add!(group, model_mesh(m))
+            end
+            attach(group, parent, rename)
+        end
+    end
+    return root[]
+end
+
+"""
+    parse_vox(bytes) -> (; chunks, scene)
+
+Parse a MagicaVoxel `.vox` file (version 150 or 200) as three.js
+`VOXLoader.parse` does. `chunks` holds one entry per model: its `size`
+`(x, y, z)`, its `data` (four bytes `x, y, z, colour index` per voxel, as in
+the file) and the file's `palette`, 256 ABGR colours where entry `i + 1` is
+the colour of index `i` (the RGBA chunk, or MagicaVoxel's default palette).
+Build a mesh of a chunk with [`VOXMesh`](@ref) and its occupancy volume with
+[`VOXData3DTexture`](@ref). When the file has a scene graph (nTRN, nGRP and
+nSHP chunks), `scene` is the object built from node 0 as three.js
+`buildObject` builds it: transform nodes give their name, rotation and
+translation (converted from Z-up to Y-up) to the mesh of a single-model shape
+below them, or to a `Group`; group nodes become `Group`s; each model becomes a
+`VOXMesh`. Without a scene graph `scene` is `nothing`.
+
+Differences from `VOXLoader`: meshes of one model in the scene share their
+geometry (three.js builds it again for every instance). Chunk contents are
+located by their declared sizes, as the format specifies (three.js advances by
+the fields it read, VOXLoader.js:391, and so loses its place when the two
+differ). Instead of a `console.error` and an `undefined` result, a TypeError, a
+RangeError, endless recursion or misplaced voxels, an `ArgumentError` is raised
+for a bad magic or version, a truncated chunk, an XYZI chunk that does not
+follow a SIZE chunk or a SIZE chunk without one, a voxel outside its model's
+size, a rotation that is not a signed permutation, a translation that is not
+three numbers separated by single spaces, a scene graph that names a missing
+node or model, a node reached twice (a cycle, VOXLoader.js:152, or a shared
+subtree) and objects nested more than 1024 deep. Frames after the first are read but not decoded, as only
+frame 0 is used.
+"""
+parse_vox(bytes::AbstractVector{UInt8}) =
+    _vox_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))
+
+"""
+    load_vox(path) -> (; chunks, scene)
+
+Read and parse a `.vox` file; see [`parse_vox`](@ref).
+"""
+load_vox(path::AbstractString) = parse_vox(read(path))
+
+"""
+    VOXLoader(path) -> (; chunks, scene)
+
+three.js-style name for [`load_vox`](@ref).
+"""
+VOXLoader(path::AbstractString) = load_vox(path)
+
+"""
+    VOXMesh(chunk) -> Mesh
+
+The mesh three.js `buildMesh` (r186; `VOXMesh` is its deprecated wrapper)
+makes of one chunk of [`parse_vox`](@ref): greedy-merged quads over the
+voxel faces, centred on the model (Z-up converted to Y-up), two triangles per
+quad, normals as `computeVertexNormals` gives them, and when any face colour is
+not black a `:color` attribute (sRGB palette colours decoded to linear) with
+`vertex_colors=true` on its `MeshStandardMaterial`. Work and memory follow the
+voxels, not the declared size. A chunk whose data is not four bytes per voxel,
+whose voxels lie outside its size or whose palette is not 256 colours raises
+an `ArgumentError`.
+"""
+function VOXMesh(chunk)
+    _vox_check_chunk(chunk)
+    return _vox_mesh(_vox_geometry(chunk, _vox_work((chunk,)))...)
+end
+
+# Largest occupancy volume VOXData3DTexture allocates: 128 MiB, eight times a
+# full 256^3 MagicaVoxel model.
+const _VOX_MAX_TEXTURE_CELLS = 1 << 27
+
+"""
+    VOXData3DTexture(chunk) -> (; data, palette)
+
+The volume three.js `buildData3DTexture` (r186; `VOXData3DTexture` is its
+deprecated wrapper) makes of one chunk of [`parse_vox`](@ref), as a plain
+array: `data` is an `Array{UInt8,3}` of the chunk's size, 255 at every listed
+voxel and 0 elsewhere (three.js uploads the same bytes, x fastest, as a
+single-channel `Data3DTexture`), and `palette` is the chunk's palette. A
+volume of more than 2^27 cells, or a chunk [`VOXMesh`](@ref) rejects, raises
+an `ArgumentError`.
+"""
+function VOXData3DTexture(chunk)
+    _vox_check_chunk(chunk)
+    sx, sy, sz = chunk.size
+    cells = widemul(widemul(sx, sy), sz)
+    cells <= _VOX_MAX_TEXTURE_CELLS ||
+        throw(ArgumentError("VOX chunk: a $sx x $sy x $sz volume exceeds $(_VOX_MAX_TEXTURE_CELLS) cells"))
+    data = zeros(UInt8, sx, sy, sz)
+    d = chunk.data
+    @inbounds for j in 1:4:length(d)
+        data[d[j] + 1, d[j + 1] + 1, d[j + 2] + 1] = 0xff
+    end
+    return (data=data, palette=chunk.palette)
+end

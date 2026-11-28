@@ -885,3 +885,469 @@ end
     @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_mdd(good[1:k], mesh())), 0:length(good))
     @test _mf_fuzz(b -> Diff3D.parse_mdd(b, mesh()), good)
 end
+
+# ---------------------------------------------------------------- PDB ----
+
+# Fixed-column records: a CRLF line, a two-letter element, a lowercase one,
+# an atom without element columns (symbol from columns 13-14), a serial used
+# twice, duplicate and reversed CONECT pairs, a self bond and a zero field.
+const _PDB_FIXTURE = join([
+    "HEADER    TEST FIXTURE",
+    "ATOM      1  N   ALA A   1      11.100   6.130  -6.500  1.00  0.00           N",
+    "ATOM      2  CA  ALA A   1      11.640   6.360  -5.180  1.00  0.00           C",
+    "ATOM      3  C   ALA A   1     -12.700   5.410  -4.670  1.00  0.00           C",
+    "ATOM      4  O   ALA A   1       0.000  -0.500 100.250  1.00  0.00           O\r",
+    "HETATM    5 FE   HEM A   1       3.250  -7.750   2.500  1.00  0.00          FE",
+    "HETATM    6 CL   CL  A   1       1.500   2.500   3.500  1.00  0.00          Cl",
+    "ATOM      7  CB  ALA A   1      -1.000  -2.000  -3.000  1.00  0.00",
+    "ATOM      8 H1   ALA A   1       4.000   5.000   6.000  1.00  0.00           H  ",
+    "ATOM      2 ZN   ZN  A   1       7.500   8.500   9.500  1.00  0.00          ZN",
+    "HETATM    9  S   SUL A   1       9.875  -9.875   0.125  1.00  0.00           S",
+    "TER",
+    "CONECT    1    2    3",
+    "CONECT    2    1    5    6    0",
+    "CONECT    3    1",
+    "CONECT    9    9",
+    "CONECT    5    2    7    8    1",
+    "CONECT    4",
+    "END", ""], "\n")
+
+# three.js PDBLoader.parse(_PDB_FIXTURE): atom positions and colours, and the
+# json atoms' CPK bytes and labels. The last atom is (9.87, -9.87, 0.12) in
+# three.js, which reads 7 of the 8 coordinate columns; Diff3D reads all 8.
+const _PDB_POSITIONS = Float32[11.1, 6.13, -6.5, 11.64, 6.36, -5.18, -12.7, 5.41, -4.67,
+    0, -0.5, 100.25, 3.25, -7.75, 2.5, 1.5, 2.5, 3.5, -1, -2, -3, 4, 5, 6, 7.5, 8.5, 9.5,
+    9.875, -9.875, 0.125]
+const _PDB_COLORS = Float32[0.02955683507025242, 0.0802198201417923, 0.9386857151985168,
+    0.2788942754268646, 0.2788942754268646, 0.2788942754268646, 0.2788942754268646,
+    0.2788942754268646, 0.2788942754268646, 1, 0.004024717025458813, 0.004024717025458813,
+    0.7454041838645935, 0.13286831974983215, 0.03310476616024971, 0.013702083379030228,
+    0.8713670969009399, 0.013702083379030228, 0.2788942754268646, 0.2788942754268646,
+    0.2788942754268646, 1, 1, 1, 0.20507873594760895, 0.2158605009317398,
+    0.43415364623069763, 1, 1, 0.02955683507025242]
+const _PDB_JSON = [((48, 80, 248), "N"), ((144, 144, 144), "C"), ((144, 144, 144), "C"),
+    ((255, 13, 13), "O"), ((224, 102, 51), "Fe"), ((31, 240, 31), "Cl"),
+    ((144, 144, 144), "C"), ((255, 255, 255), "H"), ((125, 128, 176), "Zn"),
+    ((255, 255, 48), "S")]
+# three.js bond end points, as atom numbers: serial 2 is the last record with
+# it (Zn, atom 9); pairs listed again in either order add nothing.
+const _PDB_BONDS = [(1, 9), (1, 3), (9, 5), (9, 6), (10, 10), (5, 7), (5, 8), (5, 1)]
+
+function _pdb_check(r)
+    atoms, bonds = r.geometry_atoms, r.geometry_bonds
+    @test atoms.n_vertices == 10 && atoms.n_faces == 0 && isempty(atoms.indices)
+    @test Float32.(atoms.positions) == _PDB_POSITIONS
+    @test Float32.(get_attribute(atoms, :color).data) == _PDB_COLORS
+    @test [(a.color, a.label) for a in r.json.atoms] == _PDB_JSON
+    @test [a.position for a in r.json.atoms] ==
+          [Vec3(atoms.positions[3i - 2], atoms.positions[3i - 1], atoms.positions[3i]) for i in 1:10]
+    @test r.json.atoms[10].position == Vec3(9.875, -9.875, 0.125)
+    @test bonds.n_vertices == 16 && bonds.n_faces == 0
+    expected = reduce(vcat, [[atoms.positions[3a - 2:3a]; atoms.positions[3b - 2:3b]]
+                             for (a, b) in _PDB_BONDS])
+    @test bonds.positions == expected
+end
+
+@testset "PDB atoms, colours and bonds match three.js PDBLoader" begin
+    _pdb_check(Diff3D.parse_pdb(_PDB_FIXTURE))
+    _pdb_check(Diff3D.parse_pdb(SubString(" " * _PDB_FIXTURE, 2)))
+    mktempdir() do dir
+        path = joinpath(dir, "m.pdb")
+        write(path, _PDB_FIXTURE)
+        _pdb_check(Diff3D.load_pdb(path))
+        _pdb_check(Diff3D.PDBLoader(path))
+    end
+    # JavaScript parseInt / parseFloat field semantics; three.js gives atoms
+    # (1.5, -20, 0.25) C, (1, 2, 3) Fe, (4, 5, 6) N and bonds 1-3 and 7-1.
+    quirks = join([
+        "ATOM    0x1  C   ALA A   1     1.5abc  -2e1     +.25e+1               ",
+        "HETATM   +3 FE   HEM A   1       1.000   2.000   3.000  1.00  0.00          fE",
+        "ATOMS     7  N   ALA A   1       4.000   5.000   6.000  1.00  0.00           n",
+        "CONECT  0x1   +3   00  abc",
+        "CONECT   07    1",
+        "CONECT  xyz    0",
+        "conect    1    3",
+        "  ATOM    9  C   ALA A   1       9.000   9.000   9.000  1.00  0.00           C"], "\r\n")
+    q = Diff3D.parse_pdb(quirks)
+    @test q.geometry_atoms.positions == [1.5, -20, 0.25, 1, 2, 3, 4, 5, 6]
+    @test [a.label for a in q.json.atoms] == ["C", "Fe", "N"]
+    @test q.geometry_bonds.positions == [1.5, -20, 0.25, 1, 2, 3, 4, 5, 6, 1.5, -20, 0.25]
+    # No records: empty geometries.
+    e = Diff3D.parse_pdb("")
+    @test e.geometry_atoms.n_vertices == 0 && isempty(e.json.atoms)
+    @test e.geometry_bonds.n_vertices == 0 && isempty(get_attribute(e.geometry_atoms, :color).data)
+end
+
+@testset "PDB malformed input raises ArgumentError" begin
+    # x in columns 31-38, element in 77-78
+    atom(x, el) = "ATOM      1  C   ALA A   1    " * x * "   2.000   3.000  1.00  0.00          " * el
+    @test Diff3D.parse_pdb(atom("   1.000", " C")).geometry_atoms.positions == [1, 2, 3]
+    bad = [
+        atom("   1.000", "XX"),                         # unknown element
+        atom("   1.000", "UU"),                         # three.js has only "uut" ... "uuo"
+        atom("   1.000", "\xc3\xa9"),                   # not ASCII
+        atom("        ", " C"),                         # blank coordinate
+        atom("     abc", " C"),
+        atom("Infinity", " C"),                         # parseFloat gives Infinity
+        atom("   1e999", " C"),                         # overflows
+        "ATOM",                                         # short line: no coordinates
+        "ATOM      1      ALA A   1       1.000   2.000   3.000",   # no element anywhere
+        atom("   1.000", " C") * "\nCONECT    1    2",               # no atom 2
+        "CONECT    5    6",
+        atom("   1.000", " C") * "\nCONECT         1",               # no serial
+    ]
+    for text in bad
+        @test_throws ArgumentError Diff3D.parse_pdb(text)
+    end
+    # Columns 13-14 give the element when 77-78 are blank.
+    @test Diff3D.parse_pdb("ATOM      1  C   ALA A   1       1.000   2.000   3.000").json.atoms[1].label == "C"
+    good = Vector{UInt8}(codeunits(_PDB_FIXTURE))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_pdb(String(good[1:k]))), 0:length(good))
+    @test _mf_fuzz(b -> Diff3D.parse_pdb(String(b)), good)
+end
+
+# `n` atoms with element symbols cycling through C, N, O, Fe and a CONECT
+# record per atom that bonds it to the next three.
+function _pdb_large(n=99_999)
+    io = IOBuffer()
+    els = (" C", " N", " O", "FE")
+    for i in 1:n
+        x, y, z = (i % 1000) / 8, (i % 777) / 4 - 90, -(i % 555) / 2
+        print(io, "ATOM  ", lpad(i, 5), "  C   ALA A", lpad(i % 10000, 4), "    ",
+              lpad(string(x), 8), lpad(string(y), 8), lpad(string(z), 8),
+              "  1.00  0.00          ", els[i % 4 + 1], "\n")
+    end
+    for i in 1:(n - 3)
+        print(io, "CONECT", lpad(i, 5), lpad(i + 1, 5), lpad(i + 2, 5), lpad(i + 3, 5), "\n")
+    end
+    return String(take!(io))
+end
+
+_pdb_allocations(text) = @allocations Diff3D.parse_pdb(text)
+
+@testset "PDB parsing allocates per growth step, not per atom" begin
+    small, large = _pdb_large(20_000), _pdb_large(40_000)
+    _pdb_allocations(small); _pdb_allocations(large)
+    # The output vectors, the serial table and the bond set grow
+    # geometrically: 20 000 more atoms add a few allocations, not thousands.
+    @test _pdb_allocations(large) - _pdb_allocations(small) <= 24
+    r = Diff3D.parse_pdb(large)
+    @test r.geometry_atoms.n_vertices == 40_000 && r.geometry_bonds.n_vertices == 2 * 3 * 39_997
+end
+
+# ---------------------------------------------------------------- VOX ----
+
+_vox_chunk(id, content=UInt8[]; children=UInt8[]) =
+    UInt8[codeunits(id)...; _le32(length(content)); _le32(length(children)); content; children]
+_vox_str(s) = UInt8[_le32(ncodeunits(s)); codeunits(s)...]
+_vox_dict(pairs...) = reduce(vcat, [[_vox_str(k); _vox_str(v)] for (k, v) in pairs];
+                             init=_le32(length(pairs)))
+_vox_model(size, voxels) =
+    [_vox_chunk("SIZE", reduce(vcat, _le32.(size)));
+     _vox_chunk("XYZI", UInt8[_le32(length(voxels)); UInt8[b for v in voxels for b in v]])]
+_vox_trn(id, child; name=nothing, frame=()) =
+    _vox_chunk("nTRN", [_le32(id); name === nothing ? _vox_dict() : _vox_dict("_name" => name);
+                        _le32(child); _le32(0xffffffff); _le32(0); _le32(1); _vox_dict(frame...)])
+_vox_grp(id, children) =
+    _vox_chunk("nGRP", [_le32(id); _vox_dict(); _le32(length(children)); reduce(vcat, _le32.(children); init=UInt8[])])
+_vox_shp(id, models) =
+    _vox_chunk("nSHP", [_le32(id); _vox_dict(); _le32(length(models));
+                        reduce(vcat, [[_le32(m); _vox_dict()] for m in models]; init=UInt8[])])
+_vox_file(chunks::Vector{Vector{UInt8}}; version=150) =
+    UInt8[codeunits("VOX ")...; _le32(version); _vox_chunk("MAIN"; children=reduce(vcat, chunks))]
+_vox_file(chunks::Vector{UInt8}...; version=150) = _vox_file(collect(chunks); version=version)
+
+# Palette: index k is (8k, 255 - k, 3k mod 256) with full alpha, except index 5,
+# which is black.
+_vox_palette() = _vox_chunk("RGBA", reduce(vcat, [k == 5 ? _le32(0xff000000) :
+    _le32(0xff000000 | UInt32(mod(3k, 256)) << 16 | UInt32(mod(255 - k, 256)) << 8 | UInt32(mod(8k, 256)))
+    for k in 1:256]))
+
+# Three models, a 300-voxel-wide one among them, and a scene graph that uses
+# every kind of node: transforms with rotation and translation, without, and
+# named pass-throughs; a group; shapes of one, two and no models.
+function _vox_fixture()
+    m0 = _vox_model((3, 2, 2), [(0, 0, 0, 1), (1, 0, 0, 1), (2, 0, 0, 2), (0, 1, 0, 1),
+                                (0, 0, 1, 3), (1, 1, 1, 1), (2, 1, 1, 9), (2, 1, 1, 0),
+                                (2, 0, 1, 2)])
+    m1 = _vox_model((2, 1, 1), [(0, 0, 0, 5), (1, 0, 0, 5)])
+    m2 = _vox_model((300, 1, 2), [(255, 0, 1, 7), (0, 0, 0, 7), (1, 0, 0, 7), (254, 0, 1, 7)])
+    return _vox_file(m0, m1, m2,
+        _vox_trn(0, 1; name="root"),
+        _vox_grp(1, [2, 4, 6, 8]),
+        _vox_trn(2, 3; name="a", frame=("_r" => "84", "_t" => "1 -2 3")),
+        _vox_shp(3, [0]),
+        _vox_trn(4, 5; frame=("_t" => "10 20 30",)),
+        _vox_shp(5, [1, 2]),
+        _vox_trn(6, 7; name="plain"),
+        _vox_grp(7, [10]),
+        _vox_trn(10, 11; frame=("_r" => "1",)),                     # a reflection
+        _vox_shp(11, [0]),
+        _vox_trn(8, 9; name="deep"),
+        _vox_trn(9, 12),
+        _vox_shp(12, Int[]),
+        _vox_trn(13, 14; frame=("_r" => "40", "_t" => "-1 0 7")),   # unreachable
+        _vox_shp(14, [1]),
+        _vox_palette())
+end
+
+# three.js buildMesh and buildData3DTexture of each chunk of _vox_fixture()
+# (A) and of the second fixture below (B): positions times 2, one normal and
+# (Float32) colour per quad (each quad is 4 vertices, triangles 0 1 2, 0 2 3),
+# and the 1-based cells the texture sets to 255.
+const _VOX_ORACLE_A = [
+    (pos2=[-3, -2, 2, -3, 0, 2, -3, 0, -2, -3, -2, -2, -3, 0, 2, -3, 2, 2, -3, 2, 0, -3,
+         0, 0, -1, -2, 0, -1, -2, -2, -1, 0, -2, -1, 0, 0, -1, 0, 2, -1, 0, 0, -1, 2, 0, -1,
+         2, 2, -1, 0, 0, -1, 2, 0, -1, 2, -2, -1, 0, -2, 1, 0, 2, 1, 2, 2, 1, 2, 0, 1, 0, 0,
+         1, 0, 0, 1, 0, -2, 1, 2, -2, 1, 2, 0, 3, -2, 2, 3, -2, 0, 3, 2, 0, 3, 2, 2, -3, -2,
+         2, 1, -2, 2, 1, 0, 2, -3, 0, 2, -3, 0, 2, -1, 0, 2, -1, 2, 2, -3, 2, 2, 1, -2, 2,
+         3, -2, 2, 3, 2, 2, 1, 2, 2, -3, 0, 0, -3, 2, 0, -1, 2, 0, -1, 0, 0, -1, -2, 0, -1,
+         0, 0, 1, 0, 0, 1, -2, 0, -1, 0, 0, 1, 0, 0, 1, 2, 0, -1, 2, 0, 1, -2, 0, 1, 2, 0,
+         3, 2, 0, 3, -2, 0, -3, -2, -2, -3, 0, -2, -1, 0, -2, -1, -2, -2, -1, 0, -2, -1, 2,
+         -2, 1, 2, -2, 1, 0, -2, -3, -2, 2, -3, -2, 0, 1, -2, 0, 1, -2, 2, 1, -2, 2, 1, -2,
+         0, 3, -2, 0, 3, -2, 2, -3, -2, 0, -3, -2, -2, -1, -2, -2, -1, -2, 0, -1, 0, 2, 1,
+         0, 2, 1, 0, 0, -1, 0, 0, -3, 0, 0, -1, 0, 0, -1, 0, -2, -3, 0, -2, -1, 0, 0, -1, 0,
+         -2, 1, 0, -2, 1, 0, 0, -3, 2, 2, -1, 2, 2, -1, 2, 0, -3, 2, 0, 1, 2, 2, 3, 2, 2, 3,
+         2, 0, 1, 2, 0, -1, 2, 0, 1, 2, 0, 1, 2, -2, -1, 2, -2],
+     normals=[-1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0,
+         0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0,
+         -1, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0,
+         1, 0],
+     colors=Float32[0.002428216, 0.9911021, 0.000910581, 0.009134059, 0.9734453,
+         0.0027317428, 0.002428216, 0.9911021, 0.000910581, 0.009134059, 0.9734453,
+         0.0027317428, 0.002428216, 0.9911021, 0.000910581, 0.0051815165, 0.9822506,
+         0.001821162, 0.002428216, 0.9911021, 0.000910581, 0.0051815165, 0.9822506,
+         0.001821162, 0.002428216, 0.9911021, 0.000910581, 0.009134059, 0.9734453,
+         0.0027317428, 0.0051815165, 0.9822506, 0.001821162, 0.009134059, 0.9734453,
+         0.0027317428, 0.002428216, 0.9911021, 0.000910581, 0.002428216, 0.9911021,
+         0.000910581, 0.0051815165, 0.9822506, 0.001821162, 0.002428216, 0.9911021,
+         0.000910581, 0.002428216, 0.9911021, 0.000910581, 0.002428216, 0.9911021,
+         0.000910581, 0.0051815165, 0.9822506, 0.001821162, 0.002428216, 0.9911021,
+         0.000910581, 0.002428216, 0.9911021, 0.000910581, 0.002428216, 0.9911021,
+         0.000910581, 0.002428216, 0.9911021, 0.000910581, 0.009134059, 0.9734453,
+         0.0027317428, 0.0051815165, 0.9822506, 0.001821162, 0.002428216, 0.9911021,
+         0.000910581],
+     texture=[1, 2, 3, 4, 7, 9, 11, 12]),
+    (pos2=[-2, -1, 1, -2, 1, 1, -2, 1, -1, -2, -1, -1, 2, -1, 1, 2, -1, -1, 2, 1, -1, 2,
+         1, 1, -2, -1, 1, 2, -1, 1, 2, 1, 1, -2, 1, 1, -2, -1, -1, -2, 1, -1, 2, 1, -1, 2,
+         -1, -1, -2, -1, 1, -2, -1, -1, 2, -1, -1, 2, -1, 1, -2, 1, 1, 2, 1, 1, 2, 1, -1,
+         -2, 1, -1],
+     normals=[-1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 1, 0],
+     colors=nothing,
+     texture=[1, 2]),
+    (pos2=[-300, -2, 1, -300, 0, 1, -300, 0, -1, -300, -2, -1, -296, -2, 1, -296, -2, -1,
+         -296, 0, -1, -296, 0, 1, 208, 0, 1, 208, 2, 1, 208, 2, -1, 208, 0, -1, 212, 0, 1,
+         212, 0, -1, 212, 2, -1, 212, 2, 1, -300, -2, 1, -296, -2, 1, -296, 0, 1, -300, 0,
+         1, 208, 0, 1, 212, 0, 1, 212, 2, 1, 208, 2, 1, -300, -2, -1, -300, 0, -1, -296, 0,
+         -1, -296, -2, -1, 208, 0, -1, 208, 2, -1, 212, 2, -1, 212, 0, -1, -300, -2, 1,
+         -300, -2, -1, -296, -2, -1, -296, -2, 1, -300, 0, 1, -296, 0, 1, -296, 0, -1, -300,
+         0, -1, 208, 0, 1, 208, 0, -1, 212, 0, -1, 212, 0, 1, 208, 2, 1, 212, 2, 1, 212, 2,
+         -1, 208, 2, -1],
+     normals=[-1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1,
+         0, -1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0],
+     colors=Float32[0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032, 0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032, 0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032, 0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032, 0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032, 0.039546236, 0.9386857, 0.007499032, 0.039546236, 0.9386857,
+         0.007499032],
+     texture=[1, 2, 555, 556])]
+const _VOX_ORACLE_B = [
+    (pos2=[-2, -2, 2, -2, 0, 2, -2, 0, 0, -2, -2, 0, 0, 0, 0, 0, 2, 0, 0, 2, -2, 0, 0, -2,
+         2, -2, 2, 2, -2, 0, 2, 0, 0, 2, 0, 2, 2, 0, 0, 2, 0, -2, 2, 2, -2, 2, 2, 0, -2, -2,
+         2, 2, -2, 2, 2, 0, 2, -2, 0, 2, -2, -2, 0, -2, 0, 0, 2, 0, 0, 2, -2, 0, 0, 0, 0, 2,
+         0, 0, 2, 2, 0, 0, 2, 0, 0, 0, -2, 0, 2, -2, 2, 2, -2, 2, 0, -2, -2, -2, 2, -2, -2,
+         0, 2, -2, 0, 2, -2, 2, -2, 0, 2, 2, 0, 2, 2, 0, 0, -2, 0, 0, 0, 0, 0, 0, 0, -2, 2,
+         0, -2, 2, 0, 0, 0, 2, 0, 2, 2, 0, 2, 2, -2, 0, 2, -2],
+     normals=[-1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, -1,
+         0, -1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0],
+     colors=Float32[1.0, 1.0, 1.0, 0.0, 0.13286832, 0.60382736, 1.0, 1.0, 1.0, 0.0,
+         0.13286832, 0.60382736, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.13286832, 0.60382736,
+         0.0, 0.13286832, 0.60382736, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.13286832,
+         0.60382736, 0.0, 0.13286832, 0.60382736],
+     texture=[1, 2, 8])]
+_vox_fixture_b() = _vox_file(_vox_model((2, 2, 2), [(0, 0, 0, 1), (1, 1, 1, 200), (1, 0, 0, 1)]);
+                             version=200)
+
+function _vox_check_geometry(geo, oracle)
+    nq = length(oracle.normals) ÷ 3
+    @test geo.n_vertices == 4nq && geo.n_faces == 2nq
+    @test geo.positions == oracle.pos2 ./ 2
+    @test geo.indices == reduce(vcat, [[4q + 1, 4q + 2, 4q + 3, 4q + 1, 4q + 3, 4q + 4]
+                                       for q in 0:(nq - 1)]; init=Int[])
+    @test geo.normals == reduce(vcat, [repeat(oracle.normals[3q + 1:3q + 3], 4) for q in 0:(nq - 1)];
+                                init=Float64[])
+    if oracle.colors === nothing
+        @test !has_attribute(geo, :color)
+    else
+        @test Float32.(get_attribute(geo, :color).data) ==
+              reduce(vcat, [repeat(oracle.colors[3q + 1:3q + 3], 4) for q in 0:(nq - 1)])
+    end
+end
+
+# three.js VOXLoader.parse(_vox_fixture()).scene: (type, name, position,
+# quaternion, scale, model of a mesh, children).
+const _VOX_SCENE = (Group, "root", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), nothing, [
+    (Mesh, "a", (1, 3, 2), (0, 0, 1, 0), (1, 1, 1), 0, []),
+    (Group, "", (10, 30, -20), (0, 0, 0, 1), (1, 1, 1), nothing, [
+        (Group, "", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), nothing, [
+            (Mesh, "", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), 1, []),
+            (Mesh, "", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), 2, [])])]),
+    (Group, "plain", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), nothing, [
+        (Mesh, "", (0, 0, 0), (0, -sqrt(0.5), 0, sqrt(0.5)), (-1, 1, 1), 0, [])]),
+    (Group, "deep", (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), nothing, [])])
+
+function _vox_check_object(o, spec, geometries)
+    type, name, position, quaternion, scale, model, children = spec
+    @test o isa type && o.name == name
+    @test (o.position.x, o.position.y, o.position.z) == position
+    e = o.rotation
+    q = Diff3D.quat_from_euler(e.x, e.y, e.z; order=e.order)
+    # (q and -q are the same rotation; the Euler angles may give either)
+    @test isapprox([q.x, q.y, q.z, q.w], collect(quaternion); atol=1e-12) ||
+          isapprox([q.x, q.y, q.z, q.w], -collect(quaternion); atol=1e-12)
+    @test (o.scale.x, o.scale.y, o.scale.z) == scale
+    if model !== nothing
+        @test o.geometry === geometries[model + 1]
+        @test o.material isa MeshStandardMaterial
+        @test o.material.vertex_colors == has_attribute(o.geometry, :color)
+    end
+    @test length(o.children) == length(children)
+    foreach((c, s) -> _vox_check_object(c, s, geometries), o.children, children)
+end
+
+@testset "VOX chunks, meshes, volumes and scene match three.js VOXLoader" begin
+    r = Diff3D.parse_vox(_vox_fixture())
+    @test length(r.chunks) == 3
+    @test [c.size for c in r.chunks] == [(3, 2, 2), (2, 1, 1), (300, 1, 2)]
+    @test r.chunks[2].data == UInt8[0, 0, 0, 5, 1, 0, 0, 5]
+    # three.js palette[i] for the RGBA chunk is its entry i - 1 (index 0 unused).
+    pal = r.chunks[1].palette
+    @test all(c -> c.palette === pal, r.chunks)
+    @test length(pal) == 256 && pal[1] == 0 && pal[6] == 0xff000000
+    @test pal[2] == 0xff03fe08 && pal[256] == 0xfffd00f8
+    for (chunk, oracle) in zip(r.chunks, _VOX_ORACLE_A)
+        mesh = Diff3D.VOXMesh(chunk)
+        _vox_check_geometry(mesh.geometry, oracle)
+        @test mesh.material isa MeshStandardMaterial
+        @test mesh.material.vertex_colors == (oracle.colors !== nothing)
+        t = Diff3D.VOXData3DTexture(chunk)
+        @test t.data isa Array{UInt8,3} && size(t.data) == chunk.size
+        @test findall(!=(0), vec(t.data)) == oracle.texture && all(t.data[oracle.texture] .== 255)
+        @test t.palette === chunk.palette
+    end
+    # The scene shares one geometry per model.
+    geometries = BufferGeometry[]
+    collect_geometry(o) = (o isa Mesh && push!(geometries, o.geometry); foreach(collect_geometry, o.children))
+    collect_geometry(r.scene)
+    @test length(geometries) == 4 && geometries[1] === geometries[4]
+    _vox_check_geometry(geometries[1], _VOX_ORACLE_A[1])
+    _vox_check_geometry(geometries[2], _VOX_ORACLE_A[2])
+    _vox_check_geometry(geometries[3], _VOX_ORACLE_A[3])
+    _vox_check_object(r.scene, _VOX_SCENE, geometries[[1, 2, 3]])
+    # Version 200, no RGBA chunk (MagicaVoxel's default palette), no scene.
+    b = Diff3D.parse_vox(_vox_fixture_b())
+    @test b.scene === nothing
+    @test b.chunks[1].palette[2] == 0xffffffff && b.chunks[1].palette[256] == 0xff111111
+    _vox_check_geometry(Diff3D.VOXMesh(b.chunks[1]).geometry, _VOX_ORACLE_B[1])
+    @test findall(!=(0), vec(Diff3D.VOXData3DTexture(b.chunks[1]).data)) == _VOX_ORACLE_B[1].texture
+    mktempdir() do dir
+        path = joinpath(dir, "m.vox")
+        write(path, _vox_fixture())
+        @test Diff3D.load_vox(path).chunks[3].size == (300, 1, 2)
+        @test Diff3D.VOXLoader(path).scene.name == "root"
+    end
+end
+
+@testset "VOX malformed input raises ArgumentError" begin
+    m = _vox_model((2, 2, 2), [(0, 0, 0, 1)])
+    shp = _vox_shp(1, [0])
+    trn(frame...) = _vox_file(m, _vox_trn(0, 1; frame=frame), shp)
+    bad = [
+        UInt8[], UInt8[codeunits("VOX ")..., 0x96, 0x00, 0x00],          # header
+        UInt8[codeunits("VOX!")...; _le32(150)],
+        UInt8[codeunits("VOX ")...; _le32(151)],
+        [_vox_file(m); UInt8[0, 1, 2]],                                  # trailing bytes
+        _vox_file(m)[1:end - 1],                                          # truncated
+        UInt8[codeunits("VOX ")...; _le32(150); _vox_chunk("SIZE", _le32(2))],   # short SIZE
+        _vox_file(_vox_chunk("XYZI", _le32(0))),                         # XYZI first
+        _vox_file(m, _vox_chunk("XYZI", _le32(0))),                      # second XYZI
+        _vox_file(_vox_chunk("SIZE", reduce(vcat, _le32.((1, 1, 1))))),     # SIZE alone
+        _vox_file(_vox_chunk("SIZE", reduce(vcat, _le32.((1, 1, 1)))),
+                  _vox_chunk("XYZI", [_le32(0xffffffff); zeros(UInt8, 8)])),     # count
+        _vox_file(_vox_model((2, 2, 2), [(0, 2, 0, 1)])),                  # outside the size
+        _vox_file(_vox_model((0, 0, 0), [(0, 0, 0, 1)])),
+        _vox_file(m, _vox_chunk("RGBA", zeros(UInt8, 1020))),               # short palette
+        _vox_file(m, _vox_chunk("nTRN", [_le32(0); _le32(0xffffffff)])),     # dict count
+        _vox_file(m, _vox_chunk("nTRN", [_le32(0); _le32(1); _le32(0x7fffffff)])),   # string
+        _vox_file(m, _vox_chunk("nGRP", [_le32(0); _le32(0); _le32(1 << 30)])),      # children
+        _vox_file(m, _vox_chunk("nSHP", [_le32(0); _le32(0); _le32(1 << 30)])),      # models
+        trn("_r" => "3"), trn("_r" => "5"), trn("_r" => "abc"), trn("_r" => "256"),
+        trn("_r" => "-1"), trn("_r" => "99999999999999999999"),
+        trn("_t" => "1 2"), trn("_t" => "1  2 3"), trn("_t" => "a b c"), trn("_t" => "1 2 inf"),
+        _vox_file(m, _vox_trn(1, 2), shp),                                  # no node 0
+        _vox_file(m, _vox_trn(0, 5), shp),                                  # missing child
+        _vox_file(m, _vox_trn(0, 1), _vox_shp(1, [1])),                     # missing model
+        _vox_file(m, _vox_grp(0, [1, 2]), _vox_shp(1, [7]), _vox_shp(2, [0])),
+        _vox_file(m, _vox_grp(0, [0])),                                     # self cycle
+        _vox_file(m, _vox_trn(0, 1; frame=("_t" => "0 0 0",)), _vox_grp(1, [0])),   # cycle
+        _vox_file(m, _vox_grp(0, [1, 1]), shp),                             # shared node
+    ]
+    for bytes in bad
+        @test_throws ArgumentError Diff3D.parse_vox(bytes)
+    end
+    # JavaScript parseInt reads "33abc" as 33; extra translation parts are ignored.
+    ok = Diff3D.parse_vox(trn("_r" => " 33abc", "_t" => "1 2 3 junk")).scene
+    @test ok isa Mesh && (ok.position.x, ok.position.y, ok.position.z) == (1, 3, -2)
+    # Deep pass-through chains are walked without recursion; deep nesting of
+    # objects stops at 1024 levels.
+    chain = _vox_file([[m]; [_vox_trn(k, k + 1) for k in 0:99_999]; [_vox_shp(100_000, [0])]])
+    @test Diff3D.parse_vox(chain).scene isa Mesh
+    nest(n) = _vox_file([[m]; [_vox_grp(k, [k + 1]) for k in 0:(n - 2)]; [_vox_shp(n - 1, [0])]])
+    @test Diff3D.parse_vox(nest(1024)).scene isa Group
+    @test_throws ArgumentError Diff3D.parse_vox(nest(1025))
+    @test_throws ArgumentError Diff3D.parse_vox(nest(200_000))
+    # Chunks built by hand are checked before meshing.
+    c = Diff3D.parse_vox(_vox_fixture()).chunks[1]
+    for chunk in [(size=c.size, data=c.data[1:end - 1], palette=c.palette),
+                  (size=(1, 2, 2), data=c.data, palette=c.palette),
+                  (size=(-1, 2, 2), data=UInt8[], palette=c.palette),
+                  (size=c.size, data=c.data, palette=c.palette[1:255])]
+        @test_throws ArgumentError Diff3D.VOXMesh(chunk)
+        @test_throws ArgumentError Diff3D.VOXData3DTexture(chunk)
+    end
+    @test_throws ArgumentError Diff3D.VOXData3DTexture((size=(4096, 4096, 4096), data=UInt8[],
+                                                        palette=c.palette))
+    @test Diff3D.VOXMesh((size=(4096, 4096, 4096), data=UInt8[0, 0, 0, 1], palette=c.palette)).geometry.n_faces == 12
+    good = _vox_fixture()
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_vox(good[1:k])), 0:length(good))
+    @test _mf_fuzz(Diff3D.parse_vox, good)
+end
+
+# A model of n voxels: a solid of cubes in a 64 x 64 x k box, each colour
+# index varying with position, used once by the scene.
+function _vox_large(n=200_000)
+    side = 64
+    voxels = [((i % side), (i ÷ side) % side, i ÷ (side * side), 1 + (i * 7) % 255) for i in 0:(n - 1)]
+    return _vox_file(_vox_model((side, side, cld(n, side * side)), voxels),
+                     _vox_trn(0, 1), _vox_shp(1, [0]))
+end
+
+_vox_allocations(bytes) = @allocations Diff3D.parse_vox(bytes)
+
+@testset "VOX meshing work follows the voxels" begin
+    small, large = _vox_large(20_000), _vox_large(40_000)
+    _vox_allocations(small); _vox_allocations(large)
+    # The output vectors grow geometrically: a few allocations per doubling.
+    @test _vox_allocations(large) - _vox_allocations(small) <= 24
+    # 4000 full-size 256^3 models of one voxel each, every model used five
+    # times: a 2 MB file that three.js would sweep 4000 x 3 x 16.8 million
+    # mask cells for; here each model is meshed once.
+    models = [_vox_model((256, 256, 256), [(k % 256, 255 - k % 256, 7, 1)]) for k in 0:3999]
+    shapes = [_vox_shp(k + 1, [k % 4000]) for k in 0:19_999]
+    bomb = _vox_file([models; [_vox_grp(0, 1:20_000)]; shapes])
+    r = Diff3D.parse_vox(bomb)
+    @test length(r.scene.children) == 20_000
+    @test all(m -> m.geometry.n_faces == 12, r.scene.children)
+end
