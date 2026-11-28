@@ -1751,7 +1751,7 @@ end
 # Octree.getRayTriangles/getSphereTriangles/getBoxTriangles/
 # getCapsuleTriangles: the triangles of every leaf whose box `accepts`
 # accepts, each once, in visiting order.
-function _octree_collect!(out::Vector{_OctreeTriangle}, seen::IdSet{_OctreeTriangle},
+function _octree_collect!(out::Vector{_OctreeTriangle}, seen::Base.IdSet{_OctreeTriangle},
                           tree::Octree, accepts)
     for sub in tree.sub_trees
         accepts(sub.box::Box3{Float64}) || continue
@@ -1769,7 +1769,7 @@ function _octree_collect!(out::Vector{_OctreeTriangle}, seen::IdSet{_OctreeTrian
 end
 
 _octree_candidates(tree::Octree, accepts) =
-    _octree_collect!(_OctreeTriangle[], IdSet{_OctreeTriangle}(), tree, accepts)
+    _octree_collect!(_OctreeTriangle[], Base.IdSet{_OctreeTriangle}(), tree, accepts)
 
 _octree_triangle_values(cands::Vector{_OctreeTriangle}) =
     Triangle{Float64}[ot.triangle for ot in cands]
