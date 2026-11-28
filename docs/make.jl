@@ -27,7 +27,9 @@ makedocs(
         "API Reference" => [
             "Overview" => "api.md",
             "api_math.md",
+            "api_math_operations.md",
             "api_geometry.md",
+            "api_utilities.md",
             "api_materials.md",
             "api_rendering.md",
             "api_animation.md",

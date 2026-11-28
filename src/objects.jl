@@ -1759,7 +1759,7 @@ end
     clone(object; recursive=true) -> new object
 
 A new node of the same type as `object` with a fresh id, no parent, and the
-state of `object` copied into it by [`copy!`](@ref) (three.js
+state of `object` copied into it by [`copy!`](@ref Base.copy!) (three.js
 `Object3D.clone`). With `recursive=true` the children are cloned too. As in
 three.js, a cloned `SkinnedMesh` keeps the skeleton of `object`, so it is still
 posed by the original bones, and geometry and materials are shared.
@@ -1803,7 +1803,7 @@ end
     clone(geometry::BufferGeometry) -> BufferGeometry
 
 A new geometry with copies of every buffer of `geometry` (three.js
-`BufferGeometry.clone`); see [`copy!`](@ref).
+`BufferGeometry.clone`); see [`copy!`](@ref Base.copy!).
 """
 clone(source::BufferGeometry) = copy!(BufferGeometry(), source)
 
