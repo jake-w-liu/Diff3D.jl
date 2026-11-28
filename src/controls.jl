@@ -226,7 +226,7 @@ _start_event_tracking!(target) = nothing
 # would report it at the next update.
 @inline function _change_tracking(controls)
     controls.events.listeners === nothing || return true
-    controls.last_pose_stale = true
+    controls.last_pose_stale || (controls.last_pose_stale = true)
     return false
 end
 
@@ -1116,17 +1116,19 @@ is no auto-rotation while a pointer gesture started by
 """
 function orbit_update!(oc::OrbitControls, delta_time=nothing)
     oc.enabled || return oc
-    _change_tracking(oc) || (_orbit_update_step!(oc, delta_time); return oc)
-    radius = norm(oc.camera.position - oc.target)
+    tracking = _change_tracking(oc)
+    radius = tracking ? norm(oc.camera.position - oc.target) : 0.0
     zoom = oc.camera.zoom
     scale = _orbit_update_step!(oc, delta_time)
-    _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, scale) ||
-                                oc.camera.zoom != zoom)
+    tracking && _orbit_dispatch_change!(oc, _orbit_radius_changed(oc, radius, scale) ||
+                                            oc.camera.zoom != zoom)
     return oc
 end
 
-# The motion of orbit_update!; returns the dolly factor it applied.
-function _orbit_update_step!(oc::OrbitControls, delta_time)
+# The motion of orbit_update!; returns the dolly factor it applied. Inlined
+# into its one caller, so an update without listeners costs what it did
+# before the :change test existed.
+@inline function _orbit_update_step!(oc::OrbitControls, delta_time)
     _validate_orbit_runtime(oc)
     # A frame delta must be a finite real even when auto-rotation is off.
     delta_time === nothing ||
