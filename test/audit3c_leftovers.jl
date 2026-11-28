@@ -496,3 +496,62 @@ end
     @test tree.box === nothing && isempty(tree.sub_trees) && box3_is_empty(tree.bounds)
     @test Diff3D.octree_ray_intersect(tree, Ray(Vec3(0.0, 0.0, 5.0), Vec3(0.0, 0.0, -1.0))) === nothing
 end
+
+# --- 5. LightProbeHelper ------------------------------------------------------
+
+@testset "audit3c leftovers: LightProbeHelper bakes the helper shader's colours" begin
+    # three.js examples/jsm/helpers/LightProbeHelper.js fragment shader:
+    # RECIPROCAL_PI (0.318309886) * shGetIrradianceAt(worldNormal, sh) *
+    # intensity. Oracle: three.js r186 SphericalHarmonics3.getIrradianceAt
+    # (the shader's constants) under Node on the SphereGeometry(1, 32, 16)
+    # normals of a helper of size 2 under a rotated parent, mapped by
+    # Matrix3.getNormalMatrix; three.js stores the normals as Float32, hence
+    # the 1e-6 tolerance.
+    sh = ((0.8, 0.6, 0.4), (0.3, -0.1, 0.2), (-0.2, 0.25, 0.1), (0.15, 0.05, -0.3),
+          (0.1, -0.08, 0.05), (-0.06, 0.12, 0.02), (0.09, 0.04, -0.07), (0.05, -0.05, 0.11),
+          (-0.04, 0.07, 0.03))
+    probe = LightProbe(sh=ntuple(i -> Color3(sh[i]...), 9), intensity=1.7)
+    probe.position = Vec3(0.1, -0.05, 0.0)
+    helper = Diff3D.LightProbeHelper(probe)
+    @test helper isa Mesh && helper.name == "LightProbeHelper"
+    @test helper.material isa MeshBasicMaterial && helper.material.vertex_colors
+    @test helper.geometry.n_vertices == 561 && helper.position == probe.position
+    parent = Group()
+    parent.rotation = Euler(0.4, -0.3, 0.2)
+    add!(parent, helper)
+    @test Diff3D.light_probe_helper_update!(helper, probe, 2.0) === helper
+    @test helper.scale == Vec3(2.0, 2.0, 2.0)
+    colors = helper.geometry.attributes[:color].data
+    oracle = Dict(
+        0 => (0.4667575466494811, 0.28446848544670894, 0.34020849728509783),
+        17 => (0.4667575466494811, 0.28446848544670894, 0.34020849728509783),
+        100 => (0.3804722085425211, 0.27824242634055235, 0.3866626894443177),
+        250 => (0.5456086925794819, 0.2587615020740133, 0.10111373295009973),
+        400 => (0.2071768747885865, 0.2968453490989731, 0.1911113001233906),
+        560 => (0.2633275448076516, 0.3067860596531504, 0.03585672924941919))
+    for (i, rgb) in oracle
+        @test _rows_match([colors[3i+1:3i+3]], [collect(rgb)]; atol=1e-6)
+    end
+    # The probe's intensity and coefficients are read again on update.
+    probe.intensity = 0.85
+    Diff3D.light_probe_helper_update!(helper, probe, 2.0)
+    @test _rows_match([helper.geometry.attributes[:color].data[1:3]],
+                      [collect(oracle[0]) ./ 2]; atol=1e-6)
+    @test_throws ArgumentError Diff3D.light_probe_helper_update!(helper, probe, 0.0)
+    @test_throws ArgumentError Diff3D.light_probe_helper_update!(helper, probe, Inf)
+    @test_throws ArgumentError Diff3D.light_probe_helper_update!(
+        Mesh(BoxGeometry(), MeshBasicMaterial()), probe)
+    # Rendered through the CPU renderer the sphere shows the baked colours:
+    # the pixel at the sphere's centre faces the camera (+z normal).
+    probe.intensity = 1.7
+    front = Diff3D.LightProbeHelper(probe)
+    scene = Scene()
+    add!(scene, front)
+    cam = OrthographicCamera(left=-1.2, right=1.2, top=1.2, bottom=-1.2, near=0.1, far=10.0)
+    cam.position = Vec3(0.1, -0.05, 3.0)
+    cam.target = Vec3(0.1, -0.05, 0.0)
+    rt = RenderTarget(33, 33)
+    render!(rt, scene, cam)
+    expected = Diff3D._fill_color(Vec3(0.0, 0.0, 1.0), probe) * 0.318309886
+    @test _rows_match([rt.color[17, 17, :]], [[expected.r, expected.g, expected.b]]; atol=0.03)
+end

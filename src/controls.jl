@@ -11451,6 +11451,86 @@ function OctreeHelper(octree::Octree; color=Color3(1.0, 1.0, 0.0))
                         name="OctreeHelper")
 end
 
+# LightProbeHelper.js fragment shader: #define RECIPROCAL_PI 0.318309886.
+const _LIGHT_PROBE_HELPER_RECIPROCAL_PI = 0.318309886
+
+"""
+    LightProbeHelper(probe::LightProbe, size=1.0; width_segments=32, height_segments=16) -> Mesh
+
+Sphere showing the irradiance of `probe` (three.js `LightProbeHelper`,
+examples/jsm/helpers/LightProbeHelper.js): a `SphereGeometry` of radius 1,
+placed at `probe.position` and scaled by `size`, whose colour at each normal
+`n` is the helper shader's `RECIPROCAL_PI * irradiance(n) * intensity`
+(`RECIPROCAL_PI = 0.318309886`), with `n` the world-space normal. The
+irradiance is the probe's ambient term as the renderers evaluate it: three.js
+`shGetIrradianceAt` of `probe.sh` (unclamped), plus Diff3D's order-1
+`coeffs` term, which three.js probes do not have.
+
+The colours are baked per vertex into a `:color` attribute shown by a
+`MeshBasicMaterial(vertex_colors=true)`, so every renderer and the WebGL
+export draw them; the renderer's output conversion then encodes them, as
+`linearToOutputTexel` does. three.js evaluates the irradiance per fragment
+from the interpolated normal, while the baked colours interpolate linearly
+between vertices. For the default 32 × 16 sphere the difference in linear
+colour inside a triangle is at most `0.0273 * intensity * m` per channel,
+where `m` is the largest magnitude of that channel among the nine `sh`
+coefficients (the sum over the nine basis functions of each one's largest
+deviation, measured on a 24-step barycentric grid of every triangle); with
+64 × 32 segments it is `0.0070 * intensity * m`, falling about quadratically
+with the segment counts. Scene fog and tone mapping apply to the helper as to any
+`MeshBasicMaterial`; three.js's `ShaderMaterial` takes neither.
+
+Like the other helpers it is built once: call
+[`light_probe_helper_update!`](@ref) after the probe or the helper's parent
+changes (three.js recomputes the uniforms in `onBeforeRender`).
+"""
+function LightProbeHelper(probe::LightProbe, size::Real=1.0; width_segments::Integer=32,
+                          height_segments::Integer=16)
+    geometry = SphereGeometry(radius=1.0, width_segments=width_segments,
+                              height_segments=height_segments)
+    helper = Mesh(geometry, MeshBasicMaterial(vertex_colors=true); name="LightProbeHelper")
+    return light_probe_helper_update!(helper, probe, size)
+end
+
+"""
+    light_probe_helper_update!(helper::Mesh, probe::LightProbe, size=1.0) -> helper
+
+Re-place a [`LightProbeHelper`](@ref) at `probe.position` with scale `size`
+and re-bake its colours from the probe's current coefficients and intensity,
+using the normals of the helper's current world matrix (three.js
+`LightProbeHelper.onBeforeRender` sets the position, scale and intensity
+uniform; its coefficient uniform is shared with the probe). Throws
+`ArgumentError` when `size` is zero or not finite, which leaves no normal
+direction to shade.
+"""
+function light_probe_helper_update!(helper::Mesh, probe::LightProbe, size::Real=1.0)
+    s = _checked_control_scalar(size, "LightProbeHelper size")
+    s == 0.0 && throw(ArgumentError("LightProbeHelper size must be non-zero"))
+    geometry = helper.geometry
+    geometry isa BufferGeometry && length(geometry.normals) == 3 * geometry.n_vertices ||
+        throw(ArgumentError("light_probe_helper_update! needs a helper made by LightProbeHelper"))
+    helper.material isa MeshBasicMaterial && helper.material.vertex_colors ||
+        throw(ArgumentError("light_probe_helper_update! needs a helper made by LightProbeHelper"))
+    helper.position = probe.position
+    helper.scale = Vec3(s, s, s)
+    # normalMatrix * normal followed by the inverse view transform: the
+    # normal under the inverse transpose of the world matrix's 3x3 part.
+    inv = mat4_inverse(compute_world_matrix(helper)::Mat4{Float64}).e
+    colors = Vector{Float64}(undef, 3 * geometry.n_vertices)
+    @inbounds for i in 1:geometry.n_vertices
+        nx, ny, nz = geometry.normals[3i - 2], geometry.normals[3i - 1], geometry.normals[3i]
+        n = normalize(Vec3(inv[1] * nx + inv[2] * ny + inv[3] * nz,
+                           inv[5] * nx + inv[6] * ny + inv[7] * nz,
+                           inv[9] * nx + inv[10] * ny + inv[11] * nz))
+        c = _fill_color(n, probe) * _LIGHT_PROBE_HELPER_RECIPROCAL_PI
+        colors[3i - 2] = c.r
+        colors[3i - 1] = c.g
+        colors[3i] = c.b
+    end
+    geometry.attributes[:color] = BufferAttribute(colors, 3)
+    return helper
+end
+
 """
     ArrowHelper(dir=Vec3(0,0,1), origin=Vec3(0,0,0), length=1.0;
                 color=Color3(1,1,0), head_length=0.2length,
