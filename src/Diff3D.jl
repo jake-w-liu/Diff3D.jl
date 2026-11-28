@@ -481,6 +481,14 @@ export
     vec4_equals, vec4_floor, vec4_from_array, vec4_from_buffer_attribute,
     vec4_length_squared, vec4_manhattan_length, vec4_max, vec4_min, vec4_multiply,
     vec4_random, vec4_round, vec4_round_to_zero, vec4_set_length, vec4_sub_scalar,
-    vec4_to_array, vec4_to_array!
+    vec4_to_array, vec4_to_array!,
+
+    # Modifiers, iso-surfaces, selection and inverse kinematics
+    tessellate_geometry, edge_split_geometry, simplify_geometry, MarchingCubes,
+    marching_cubes_add_ball!, marching_cubes_add_plane_x!,
+    marching_cubes_add_plane_y!, marching_cubes_add_plane_z!,
+    marching_cubes_set_cell!, marching_cubes_get_cell, marching_cubes_blur!,
+    marching_cubes_reset!, marching_cubes_geometry, marching_cubes, LoftGeometry,
+    SelectionBox, selection_box_select, CCDIKSolver, ccd_ik_update!, CCDIKHelper
 
 end # module Diff3D

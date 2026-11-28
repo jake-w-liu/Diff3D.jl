@@ -31,6 +31,8 @@ BoxHelper
 BoxLineGeometry
 BufferAttribute
 BufferGeometry
+CCDIKHelper
+CCDIKSolver
 CameraHelper
 CameraView
 CanvasTexture
@@ -107,7 +109,9 @@ LineDashedMaterial
 LineLoop
 LineObject
 LineSegments
+LoftGeometry
 MapControls
+MarchingCubes
 Mat2
 Mat3
 Mat4
@@ -171,6 +175,7 @@ SVGLoader
 SVGPath
 SVGStyle
 Scene
+SelectionBox
 ShaderMaterial
 ShadowMap
 Shape
@@ -331,6 +336,7 @@ cartesian_to_cylindrical
 cartesian_to_spherical
 catmull_rom_point
 catmull_rom_points
+ccd_ik_update!
 ceil_power_of_two
 center_geometry!
 checker_texture
@@ -430,6 +436,7 @@ drag_pointer_up!
 drag_start!
 earcut_triangulate
 edge_function
+edge_split_geometry
 edges_geometry
 ellipse!
 equirectangular_to_cubemap
@@ -590,6 +597,16 @@ loss_mse
 loss_silhouette_iou
 loss_ssim
 map_linear
+marching_cubes
+marching_cubes_add_ball!
+marching_cubes_add_plane_x!
+marching_cubes_add_plane_y!
+marching_cubes_add_plane_z!
+marching_cubes_blur!
+marching_cubes_geometry
+marching_cubes_get_cell
+marching_cubes_reset!
+marching_cubes_set_cell!
 mat2_from_array
 mat3_determinant
 mat3_equals
@@ -869,6 +886,7 @@ save_webgl_html
 scale_geometry!
 scene_triangle_count
 seeded_random
+selection_box_select
 set_attribute!
 set_draw_range!
 set_focal_length!
@@ -899,6 +917,7 @@ shape_utils_is_clockwise
 shape_utils_triangulate_shape
 sigmoid_approx
 signed_distance_to_triangle
+simplify_geometry
 skeleton_matrices
 smootherstep
 smoothstep
@@ -935,6 +954,7 @@ svg_meshes
 svg_shapes
 svg_stroke_meshes
 svg_strokes
+tessellate_geometry
 test_pattern
 texture_byte_length
 texture_contain!
