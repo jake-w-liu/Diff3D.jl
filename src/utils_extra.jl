@@ -223,3 +223,253 @@ function lut_image(lut::Lut)
     end
     return data
 end
+
+# ========================== math/SimplexNoise.js ==========================
+
+# SimplexNoise.js:19-30 gradient tables.
+const _SIMPLEX_GRAD3 = ((1, 1, 0), (-1, 1, 0), (1, -1, 0), (-1, -1, 0),
+                        (1, 0, 1), (-1, 0, 1), (1, 0, -1), (-1, 0, -1),
+                        (0, 1, 1), (0, -1, 1), (0, 1, -1), (0, -1, -1))
+const _SIMPLEX_GRAD4 = ((0, 1, 1, 1), (0, 1, 1, -1), (0, 1, -1, 1), (0, 1, -1, -1),
+                        (0, -1, 1, 1), (0, -1, 1, -1), (0, -1, -1, 1), (0, -1, -1, -1),
+                        (1, 0, 1, 1), (1, 0, 1, -1), (1, 0, -1, 1), (1, 0, -1, -1),
+                        (-1, 0, 1, 1), (-1, 0, 1, -1), (-1, 0, -1, 1), (-1, 0, -1, -1),
+                        (1, 1, 0, 1), (1, 1, 0, -1), (1, -1, 0, 1), (1, -1, 0, -1),
+                        (-1, 1, 0, 1), (-1, 1, 0, -1), (-1, -1, 0, 1), (-1, -1, 0, -1),
+                        (1, 1, 1, 0), (1, 1, -1, 0), (1, -1, 1, 0), (1, -1, -1, 0),
+                        (-1, 1, 1, 0), (-1, 1, -1, 0), (-1, -1, 1, 0), (-1, -1, -1, 0))
+# SimplexNoise.js:51-59 4D traversal table, indexed by the comparison bits.
+const _SIMPLEX_TABLE4 = (
+    (0, 1, 2, 3), (0, 1, 3, 2), (0, 0, 0, 0), (0, 2, 3, 1), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (1, 2, 3, 0),
+    (0, 2, 1, 3), (0, 0, 0, 0), (0, 3, 1, 2), (0, 3, 2, 1), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (1, 3, 2, 0),
+    (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0),
+    (1, 2, 0, 3), (0, 0, 0, 0), (1, 3, 0, 2), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (2, 3, 0, 1), (2, 3, 1, 0),
+    (1, 0, 2, 3), (1, 0, 3, 2), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (2, 0, 3, 1), (0, 0, 0, 0), (2, 1, 3, 0),
+    (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0),
+    (2, 0, 1, 3), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (3, 0, 1, 2), (3, 0, 2, 1), (0, 0, 0, 0), (3, 1, 2, 0),
+    (2, 1, 0, 3), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (3, 1, 0, 2), (0, 0, 0, 0), (3, 2, 0, 1), (3, 2, 1, 0))
+
+"""
+    SimplexNoise(; random=rand)
+
+Simplex noise generator (three.js addon `SimplexNoise`,
+`examples/jsm/math/SimplexNoise.js`, after Gustavson 2005). The constructor
+draws its 256-entry permutation table as `floor(random() * 256)`, calling
+`random()` exactly 256 times in order, so a `random` that replays the values
+three.js's `r.random()` returns yields the same table and bit-identical noise.
+`random()` must return a real number in `[0, 1)`; any other value raises
+`ArgumentError`.
+
+Evaluate it with [`simplex_noise`](@ref). The field `perm` holds the doubled
+permutation table (512 entries, values 0-255).
+"""
+struct SimplexNoise
+    perm::Vector{Int}
+end
+
+function SimplexNoise(; random=rand)
+    p = Vector{Int}(undef, 256)
+    for i in 1:256
+        r = random()
+        r isa Real || throw(ArgumentError("SimplexNoise random() must return a real number, got $(typeof(r))"))
+        r = Float64(r)
+        0.0 <= r < 1.0 || throw(ArgumentError("SimplexNoise random() must return a value in [0, 1), got $r"))
+        p[i] = Int(floor(r * 256))
+    end
+    perm = Vector{Int}(undef, 512)
+    for i in 0:511
+        perm[i + 1] = p[(i & 255) + 1]
+    end
+    return SimplexNoise(perm)
+end
+
+# JavaScript `i & 255` for the finite integer-valued double `i`: ToInt32 keeps
+# the integer modulo 2^32, so the low byte is `i mod 256`.
+@inline _simplex_wrap(i::Float64) = Int(mod(i, 256.0))
+
+@noinline _throw_simplex_nonfinite() =
+    throw(ArgumentError("simplex_noise needs finite coordinates (three.js returns NaN)"))
+
+@inline _simplex_perm(noise::SimplexNoise, index::Int) = @inbounds noise.perm[index + 1]
+
+# One corner's contribution: `t < 0 ? 0 : t^4 * dot` with three.js's `t *= t`.
+@inline _simplex_corner(t, d) = t < 0 ? zero(t) : (t2 = t * t; t2 * t2 * d)
+
+"""
+    simplex_noise(noise::SimplexNoise, x, y) -> Real
+    simplex_noise(noise::SimplexNoise, x, y, z) -> Real
+    simplex_noise(noise::SimplexNoise, x, y, z, w) -> Real
+
+Simplex noise at a 2D, 3D or 4D point (three.js `SimplexNoise.noise`,
+`noise3d` and `noise4d`), in about `[-1, 1]`. The arithmetic follows three.js
+operation by operation, so `Float64` results are bit-identical for the same
+permutation table. Coordinates may be `ForwardDiff.Dual` or `ADVar`; the cell
+and simplex selection use their primal values, so the derivative is that of
+the smooth polynomial inside the selected simplex. A non-finite coordinate
+raises `ArgumentError` (three.js returns NaN).
+"""
+function simplex_noise(noise::SimplexNoise, xin::Real, yin::Real)
+    (isfinite(_primal_value(xin)) && isfinite(_primal_value(yin))) || _throw_simplex_nonfinite()
+    xin, yin = promote(xin, yin)
+    F2 = 0.5 * (sqrt(3.0) - 1.0)
+    s = (xin + yin) * F2
+    i = floor(Float64(_primal_value(xin + s)))
+    j = floor(Float64(_primal_value(yin + s)))
+    G2 = (3.0 - sqrt(3.0)) / 6.0
+    t = (i + j) * G2
+    X0 = i - t
+    Y0 = j - t
+    x0 = xin - X0
+    y0 = yin - Y0
+    i1, j1 = x0 > y0 ? (1, 0) : (0, 1)
+    x1 = x0 - i1 + G2
+    y1 = y0 - j1 + G2
+    x2 = x0 - 1.0 + 2.0 * G2
+    y2 = y0 - 1.0 + 2.0 * G2
+    ii = _simplex_wrap(i)
+    jj = _simplex_wrap(j)
+    gi0 = _simplex_perm(noise, ii + _simplex_perm(noise, jj)) % 12
+    gi1 = _simplex_perm(noise, ii + i1 + _simplex_perm(noise, jj + j1)) % 12
+    gi2 = _simplex_perm(noise, ii + 1 + _simplex_perm(noise, jj + 1)) % 12
+    g0 = _SIMPLEX_GRAD3[gi0 + 1]
+    g1 = _SIMPLEX_GRAD3[gi1 + 1]
+    g2 = _SIMPLEX_GRAD3[gi2 + 1]
+    n0 = _simplex_corner(0.5 - x0 * x0 - y0 * y0, g0[1] * x0 + g0[2] * y0)
+    n1 = _simplex_corner(0.5 - x1 * x1 - y1 * y1, g1[1] * x1 + g1[2] * y1)
+    n2 = _simplex_corner(0.5 - x2 * x2 - y2 * y2, g2[1] * x2 + g2[2] * y2)
+    return 70.0 * (n0 + n1 + n2)
+end
+
+function simplex_noise(noise::SimplexNoise, xin::Real, yin::Real, zin::Real)
+    (isfinite(_primal_value(xin)) && isfinite(_primal_value(yin)) &&
+     isfinite(_primal_value(zin))) || _throw_simplex_nonfinite()
+    xin, yin, zin = promote(xin, yin, zin)
+    F3 = 1.0 / 3.0
+    s = (xin + yin + zin) * F3
+    i = floor(Float64(_primal_value(xin + s)))
+    j = floor(Float64(_primal_value(yin + s)))
+    k = floor(Float64(_primal_value(zin + s)))
+    G3 = 1.0 / 6.0
+    t = (i + j + k) * G3
+    X0 = i - t
+    Y0 = j - t
+    Z0 = k - t
+    x0 = xin - X0
+    y0 = yin - Y0
+    z0 = zin - Z0
+    # SimplexNoise.js:189-229 simplex selection.
+    if x0 >= y0
+        if y0 >= z0
+            i1, j1, k1, i2, j2, k2 = 1, 0, 0, 1, 1, 0
+        elseif x0 >= z0
+            i1, j1, k1, i2, j2, k2 = 1, 0, 0, 1, 0, 1
+        else
+            i1, j1, k1, i2, j2, k2 = 0, 0, 1, 1, 0, 1
+        end
+    else
+        if y0 < z0
+            i1, j1, k1, i2, j2, k2 = 0, 0, 1, 0, 1, 1
+        elseif x0 < z0
+            i1, j1, k1, i2, j2, k2 = 0, 1, 0, 0, 1, 1
+        else
+            i1, j1, k1, i2, j2, k2 = 0, 1, 0, 1, 1, 0
+        end
+    end
+    x1 = x0 - i1 + G3
+    y1 = y0 - j1 + G3
+    z1 = z0 - k1 + G3
+    x2 = x0 - i2 + 2.0 * G3
+    y2 = y0 - j2 + 2.0 * G3
+    z2 = z0 - k2 + 2.0 * G3
+    x3 = x0 - 1.0 + 3.0 * G3
+    y3 = y0 - 1.0 + 3.0 * G3
+    z3 = z0 - 1.0 + 3.0 * G3
+    ii = _simplex_wrap(i)
+    jj = _simplex_wrap(j)
+    kk = _simplex_wrap(k)
+    gi0 = _simplex_perm(noise, ii + _simplex_perm(noise, jj + _simplex_perm(noise, kk))) % 12
+    gi1 = _simplex_perm(noise, ii + i1 + _simplex_perm(noise, jj + j1 + _simplex_perm(noise, kk + k1))) % 12
+    gi2 = _simplex_perm(noise, ii + i2 + _simplex_perm(noise, jj + j2 + _simplex_perm(noise, kk + k2))) % 12
+    gi3 = _simplex_perm(noise, ii + 1 + _simplex_perm(noise, jj + 1 + _simplex_perm(noise, kk + 1))) % 12
+    g0 = _SIMPLEX_GRAD3[gi0 + 1]
+    g1 = _SIMPLEX_GRAD3[gi1 + 1]
+    g2 = _SIMPLEX_GRAD3[gi2 + 1]
+    g3 = _SIMPLEX_GRAD3[gi3 + 1]
+    n0 = _simplex_corner(0.6 - x0 * x0 - y0 * y0 - z0 * z0, g0[1] * x0 + g0[2] * y0 + g0[3] * z0)
+    n1 = _simplex_corner(0.6 - x1 * x1 - y1 * y1 - z1 * z1, g1[1] * x1 + g1[2] * y1 + g1[3] * z1)
+    n2 = _simplex_corner(0.6 - x2 * x2 - y2 * y2 - z2 * z2, g2[1] * x2 + g2[2] * y2 + g2[3] * z2)
+    n3 = _simplex_corner(0.6 - x3 * x3 - y3 * y3 - z3 * z3, g3[1] * x3 + g3[2] * y3 + g3[3] * z3)
+    return 32.0 * (n0 + n1 + n2 + n3)
+end
+
+@inline _simplex_dot4(g, a, b, c, d) = g[1] * a + g[2] * b + g[3] * c + g[4] * d
+
+@inline function _simplex_hash4(noise::SimplexNoise, ii, jj, kk, ll, a, b, c, d)
+    p(index) = _simplex_perm(noise, index)
+    return p(ii + a + p(jj + b + p(kk + c + p(ll + d)))) % 32
+end
+
+function simplex_noise(noise::SimplexNoise, x::Real, y::Real, z::Real, w::Real)
+    (isfinite(_primal_value(x)) && isfinite(_primal_value(y)) &&
+     isfinite(_primal_value(z)) && isfinite(_primal_value(w))) || _throw_simplex_nonfinite()
+    x, y, z, w = promote(x, y, z, w)
+    F4 = (sqrt(5.0) - 1.0) / 4.0
+    G4 = (5.0 - sqrt(5.0)) / 20.0
+    s = (x + y + z + w) * F4
+    i = floor(Float64(_primal_value(x + s)))
+    j = floor(Float64(_primal_value(y + s)))
+    k = floor(Float64(_primal_value(z + s)))
+    l = floor(Float64(_primal_value(w + s)))
+    t = (i + j + k + l) * G4
+    X0 = i - t
+    Y0 = j - t
+    Z0 = k - t
+    W0 = l - t
+    x0 = x - X0
+    y0 = y - Y0
+    z0 = z - Z0
+    w0 = w - W0
+    # SimplexNoise.js:343-349 ordering bits.
+    c = (x0 > y0 ? 32 : 0) + (x0 > z0 ? 16 : 0) + (y0 > z0 ? 8 : 0) +
+        (x0 > w0 ? 4 : 0) + (y0 > w0 ? 2 : 0) + (z0 > w0 ? 1 : 0)
+    sc = _SIMPLEX_TABLE4[c + 1]
+    i1, j1, k1, l1 = Int(sc[1] >= 3), Int(sc[2] >= 3), Int(sc[3] >= 3), Int(sc[4] >= 3)
+    i2, j2, k2, l2 = Int(sc[1] >= 2), Int(sc[2] >= 2), Int(sc[3] >= 2), Int(sc[4] >= 2)
+    i3, j3, k3, l3 = Int(sc[1] >= 1), Int(sc[2] >= 1), Int(sc[3] >= 1), Int(sc[4] >= 1)
+    x1 = x0 - i1 + G4
+    y1 = y0 - j1 + G4
+    z1 = z0 - k1 + G4
+    w1 = w0 - l1 + G4
+    x2 = x0 - i2 + 2.0 * G4
+    y2 = y0 - j2 + 2.0 * G4
+    z2 = z0 - k2 + 2.0 * G4
+    w2 = w0 - l2 + 2.0 * G4
+    x3 = x0 - i3 + 3.0 * G4
+    y3 = y0 - j3 + 3.0 * G4
+    z3 = z0 - k3 + 3.0 * G4
+    w3 = w0 - l3 + 3.0 * G4
+    x4 = x0 - 1.0 + 4.0 * G4
+    y4 = y0 - 1.0 + 4.0 * G4
+    z4 = z0 - 1.0 + 4.0 * G4
+    w4 = w0 - 1.0 + 4.0 * G4
+    ii = _simplex_wrap(i)
+    jj = _simplex_wrap(j)
+    kk = _simplex_wrap(k)
+    ll = _simplex_wrap(l)
+    gi0 = _simplex_hash4(noise, ii, jj, kk, ll, 0, 0, 0, 0)
+    gi1 = _simplex_hash4(noise, ii, jj, kk, ll, i1, j1, k1, l1)
+    gi2 = _simplex_hash4(noise, ii, jj, kk, ll, i2, j2, k2, l2)
+    gi3 = _simplex_hash4(noise, ii, jj, kk, ll, i3, j3, k3, l3)
+    gi4 = _simplex_hash4(noise, ii, jj, kk, ll, 1, 1, 1, 1)
+    n0 = _simplex_corner(0.6 - x0 * x0 - y0 * y0 - z0 * z0 - w0 * w0,
+                         _simplex_dot4(_SIMPLEX_GRAD4[gi0 + 1], x0, y0, z0, w0))
+    n1 = _simplex_corner(0.6 - x1 * x1 - y1 * y1 - z1 * z1 - w1 * w1,
+                         _simplex_dot4(_SIMPLEX_GRAD4[gi1 + 1], x1, y1, z1, w1))
+    n2 = _simplex_corner(0.6 - x2 * x2 - y2 * y2 - z2 * z2 - w2 * w2,
+                         _simplex_dot4(_SIMPLEX_GRAD4[gi2 + 1], x2, y2, z2, w2))
+    n3 = _simplex_corner(0.6 - x3 * x3 - y3 * y3 - z3 * z3 - w3 * w3,
+                         _simplex_dot4(_SIMPLEX_GRAD4[gi3 + 1], x3, y3, z3, w3))
+    n4 = _simplex_corner(0.6 - x4 * x4 - y4 * y4 - z4 * z4 - w4 * w4,
+                         _simplex_dot4(_SIMPLEX_GRAD4[gi4 + 1], x4, y4, z4, w4))
+    return 27.0 * (n0 + n1 + n2 + n3 + n4)
+end

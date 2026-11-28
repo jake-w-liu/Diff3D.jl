@@ -1,4 +1,4 @@
-using Test, Diff3D
+using Test, Diff3D, ForwardDiff
 
 # Differential tests of the three.js r186 utility addons ported in
 # src/utils_extra.jl. Every oracle number below was produced by running the
@@ -7,6 +7,22 @@ using Test, Diff3D
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+# Mulberry32 as three.js MathUtils.seededRandom (MathUtils.js:242-255), as a
+# closure with its own int32 state; the Node oracles drive three.js with the
+# same generator.
+function mulberry32(seed)
+    state = Ref(seed % UInt32)
+    return function ()
+        state[] += 0x6d2b79f5
+        t = state[]
+        t = (t ⊻ (t >> 15)) * (t | 0x00000001)
+        t ⊻= t + (t ⊻ (t >> 7)) * (t | 0x0000003d)
+        return Float64(t ⊻ (t >> 14)) / 4294967296.0
+    end
+end
+
+allocation_checks_enabled() = Base.JLOptions().opt_level > 0 && Base.JLOptions().code_coverage == 0
 
 lut_colors(l) = [(c.r, c.g, c.b) for c in l.lut]
 # ImageData byte order: RGBA per row, top row first.
@@ -144,4 +160,98 @@ end
     @test_throws ArgumentError Diff3D.lut_image(Diff3D.Lut("audit3c_late", 4))
     copied = copy(l)
     @test copied.lut == l.lut && copied.lut !== l.lut && copied.min_v == -2.0
+end
+
+# ---------------------------------------------------------------------------
+# math/SimplexNoise.js
+# ---------------------------------------------------------------------------
+
+@testset "SimplexNoise is bit-identical to three.js for the same random sequence" begin
+    # new SimplexNoise({ random: mulberry32(1) }) (SimplexNoise.js:34-47).
+    noise = Diff3D.SimplexNoise(random=mulberry32(1))
+    @test noise.perm[1:16] == [160, 0, 135, 251, 247, 71, 156, 184, 109, 254, 116, 125, 35, 103, 63, 39]
+    @test noise.perm[257:512] == noise.perm[1:256]
+    @test Diff3D.SimplexNoise(random=mulberry32(20260611)).perm[1:16] ==
+          [23, 10, 157, 171, 13, 20, 143, 51, 195, 87, 224, 179, 121, 210, 24, 48]
+    # noise / noise3d / noise4d at the first points of mulberry32(100) * 100 - 50.
+    for (x, y, v) in ((-29.56401330884546, -18.517878046259284, 0.2255924456123681),
+                      (3.191873920150101, 38.85124672669917, 0.3871576943790659),
+                      (5.225575249642134, 18.65262044593692, -0.6682482101851953),
+                      (-48.60921388026327, 2.088366146199405, -0.627438460073206))
+        @test Diff3D.simplex_noise(noise, x, y) === v
+    end
+    for (x, y, z, v) in ((47.65425103250891, -42.80746169388294, 23.44733707141131, 0.3532206980278116),
+                         (-24.711297755129635, 13.011273951269686, -28.57354087755084, 0.437973815706762),
+                         (23.29770855139941, -28.682760754600167, 3.5862156422808766, -0.2229741481959585),
+                         (32.44094809051603, -1.636635116301477, -8.760702842846513, -0.44445426651603237))
+        @test Diff3D.simplex_noise(noise, x, y, z) === v
+    end
+    for (x, y, z, w, v) in ((-7.6674038311466575, 6.050020758993924, 34.423923096619546, 37.49992800876498, 0.8694127899128739),
+                            (-45.86263848468661, 23.39209644123912, -12.893969542346895, 44.3228943971917, 0.792623730667035),
+                            (11.518797487951815, -8.380645513534546, 12.864658725447953, -39.79300954379141, -0.10572988572030306),
+                            (1.5478925313800573, -25.497470260597765, 43.02126304246485, 47.72598466370255, -0.1627883260899261))
+        @test Diff3D.simplex_noise(noise, x, y, z, w) === v
+    end
+    # Edge points: lattice points, negatives, and cells past 2^31 where
+    # three.js's `i & 255` wraps through ToInt32.
+    edges = ((0.0, 0.0, 0.0, 0.0), (1.0, 2.0, 3.0, 4.0), (-1.5, -2.25, -3.125, 0.5),
+             (3000000077.3, -4000000005.7, 1000000.1, 25000000000.3), (255.9, 256.1, -0.1, 511.5))
+    e2 = [0.0, -0.23526496123584156, -0.0064407992329679215, 0.46978127745031867, -0.10082161635342175]
+    e3 = [0.0, 0.0, 0.16862000153310014, -0.20980342851721537, 0.7208538126748327]
+    e4 = [0.0, 0.13508598596204313, 0.21740648773376897, 0.3400344252546474, -0.301785047131511]
+    for (k, p) in enumerate(edges)
+        @test Diff3D.simplex_noise(noise, p[1], p[2]) === e2[k]
+        @test Diff3D.simplex_noise(noise, p[1], p[2], p[3]) === e3[k]
+        @test Diff3D.simplex_noise(noise, p...) === e4[k]
+    end
+    # Left-to-right sums of all 200 values per dimension for both seeds; any
+    # single-bit difference changes them.
+    sums = Dict(1 => (-4.347988044721297, 1.3236976592740795, 3.1563244354342697),
+                20260611 => (-4.916241870239538, -12.112189192976686, -3.353336467696286))
+    for seed in (1, 20260611)
+        sn = Diff3D.SimplexNoise(random=mulberry32(seed))
+        points = mulberry32(seed + 99)
+        coord() = (points() - 0.5) * 100
+        acc = [0.0, 0.0, 0.0]
+        for _ in 1:200
+            acc[1] += Diff3D.simplex_noise(sn, coord(), coord())
+        end
+        for _ in 1:200
+            acc[2] += Diff3D.simplex_noise(sn, coord(), coord(), coord())
+        end
+        for _ in 1:200
+            acc[3] += Diff3D.simplex_noise(sn, coord(), coord(), coord(), coord())
+        end
+        @test Tuple(acc) === sums[seed]
+    end
+    # three.js yields NaN for non-finite input; a random() outside [0, 1)
+    # would index past the permutation table.
+    @test_throws ArgumentError Diff3D.simplex_noise(noise, NaN, 0.0)
+    @test_throws ArgumentError Diff3D.simplex_noise(noise, 0.0, Inf, 1.0)
+    @test_throws ArgumentError Diff3D.simplex_noise(noise, 0.0, 1.0, 2.0, -Inf)
+    @test_throws ArgumentError Diff3D.SimplexNoise(random=() -> 1.0)
+    @test_throws ArgumentError Diff3D.SimplexNoise(random=() -> -0.25)
+end
+
+@testset "SimplexNoise differentiates in its coordinates" begin
+    noise = Diff3D.SimplexNoise(random=mulberry32(1))
+    @test (@inferred Diff3D.simplex_noise(noise, 0.3, 0.4)) isa Float64
+    @test (@inferred Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5, 0.6)) isa Float64
+    for n in 2:4
+        f(p) = Diff3D.simplex_noise(noise, p...)
+        p = [0.37, -1.21, 2.53, 0.77][1:n]
+        g = ForwardDiff.gradient(f, p)
+        # Central differences inside the same simplex (step 1e-6).
+        h = 1e-6
+        fd = [(f(p .+ h .* ((1:n) .== k)) - f(p .- h .* ((1:n) .== k))) / 2h for k in 1:n]
+        @test isapprox(g, fd; atol=1e-8)
+        @test isapprox(Diff3D.reverse_gradient(f, p), g; rtol=1e-13, atol=1e-15)
+        @test ForwardDiff.value(f(ForwardDiff.Dual.(p, 1.0))) === f(p)
+    end
+    if allocation_checks_enabled()
+        Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5)
+        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4)) == 0
+        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5)) == 0
+        @test (@allocated Diff3D.simplex_noise(noise, 0.3, 0.4, 0.5, 0.6)) == 0
+    end
 end
