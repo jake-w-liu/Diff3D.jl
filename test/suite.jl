@@ -14333,8 +14333,9 @@ end
             ph = PlaneHelper(pl, 2.0)
             @test ph isa LineSegments
             @test ph.geometry.n_vertices == 10
-            # Julia 1.10/1.12 account 1,664/992 bytes, respectively.
-            @test_opt_alloc 1792 PlaneHelper(pl, 2.0)
+            # Julia 1.10/1.12 account 1,664/992 bytes, respectively, plus
+            # 128 bytes (Julia 1.10) for the record helper_update! rebuilds it from.
+            @test_opt_alloc 1920 PlaneHelper(pl, 2.0)
 
             # PolarGridHelper: 16 spokes + 8 rings * 64 chords = 528 segs = 1056 verts.
             pg = PolarGridHelper(10.0, 16, 8)

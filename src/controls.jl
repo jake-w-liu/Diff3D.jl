@@ -11447,7 +11447,8 @@ end
 """
 Diff3D line segments along +x (red), +y (green), +z (blue). As in three.js
 `AxesHelper`, each axis fades from its pure colour at the origin to a lighter
-tint at its tip (`:color` attribute).
+tint at its tip (`:color` attribute); [`helper_set_colors!`](@ref) recolours
+the axes (three.js `setColors`).
 """
 function AxesHelper(size=1.0)
     size = _geometry_finite_float(size, "AxesHelper size")
@@ -11455,7 +11456,8 @@ function AxesHelper(size=1.0)
     geo = _line_geo(pos)
     # three.js AxesHelper.js colors array.
     set_attribute!(geo, :color, Float64[1,0,0, 1,0.6,0,  0,1,0, 0.6,1,0,  0,0,1, 0,0.6,1], 3)
-    LineSegments(geo, LineBasicMaterial(color=Color3(1.0,1.0,1.0)); name="AxesHelper")
+    helper = LineSegments(geo, LineBasicMaterial(color=Color3(1.0,1.0,1.0)); name="AxesHelper")
+    return _register_helper!(helper, :AxesHelper)
 end
 
 # three.js `new Color(hex)` in the linear working space (Color.setHex with
@@ -11525,7 +11527,8 @@ function GridHelper(size=10.0, divisions=10; color=nothing,
         vi += 4
         k += step
     end
-    _helper_line_object(LineSegments, pos, colors, color, "GridHelper")
+    helper = _helper_line_object(LineSegments, pos, colors, color, "GridHelper")
+    return _register_helper!(helper, :GridHelper)
 end
 
 function _box_edge_positions(c1::Vec3, c2::Vec3, c3::Vec3, c4::Vec3,
@@ -11591,12 +11594,21 @@ end
 """
 Wireframe of the world-space axis-aligned bounding box of `obj` and its
 descendants (three.js `BoxHelper`); the helper itself needs no transform.
+[`helper_update!`](@ref)`(helper)` re-bounds the object (three.js `update`)
+and `helper_update!(helper, object)` bounds another one (three.js
+`setFromObject`).
 """
 function BoxHelper(obj::AbstractObject3D; color=Color3(1.0,1.0,0.0))
+    params = (color=color,)
+    return _register_helper!(_box_helper(obj, params), :BoxHelper, obj,
+                             AbstractObject3D, _box_helper, params)
+end
+
+function _box_helper(obj::AbstractObject3D, p::NamedTuple)
     box = _box_expand_by_object(Box3(), obj)
     box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z ||
         throw(ArgumentError("BoxHelper object has no geometry to bound"))
-    LineSegments(_line_geo(_box_edges(box.min, box.max)), LineBasicMaterial(color=color); name="BoxHelper")
+    LineSegments(_line_geo(_box_edges(box.min, box.max)), LineBasicMaterial(color=p.color); name="BoxHelper")
 end
 
 # CameraHelper.js setColors defaults: frustum, cone, up, target and cross.
@@ -11655,7 +11667,8 @@ edges in `color`. `style=:threejs` draws the 25 segments of three.js
 cone from the camera to the near corners, the up triangle, the centre line
 and the near/far crosses, with three.js's per-vertex `:color`s (the `*_color`
 keywords, three.js `setColors`, in the linear working space) multiplied by the
-material `color`.
+material `color`. [`helper_update!`](@ref) re-reads the camera (three.js
+`update`); [`helper_set_colors!`](@ref) recolours a `:threejs` helper.
 """
 function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
                       style::Symbol=:box,
@@ -11664,11 +11677,20 @@ function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
                       up_color=_CAMERA_HELPER_UP_COLOR,
                       target_color=_CAMERA_HELPER_TARGET_COLOR,
                       cross_color=_CAMERA_HELPER_CROSS_COLOR)
+    params = (color=color, style=style, frustum_color=frustum_color,
+              cone_color=cone_color, up_color=up_color, target_color=target_color,
+              cross_color=cross_color)
+    return _register_helper!(_camera_helper(camera, params), :CameraHelper, camera,
+                             AbstractCamera, _camera_helper, params)
+end
+
+function _camera_helper(camera::AbstractCamera, p::NamedTuple)
+    style, color = p.style, p.color
     style === :box || style === :threejs ||
         throw(ArgumentError("CameraHelper style must be :box or :threejs"))
     style === :threejs && return _camera_helper_threejs(
-        camera, color, frustum_color, cone_color, up_color, target_color,
-        cross_color)
+        camera, color, p.frustum_color, p.cone_color, p.up_color, p.target_color,
+        p.cross_color)
     inv = mat4_inverse(projection_matrix(camera) * view_matrix(camera))
     corner(x,y,z) = mat4_transform_point(inv, Vec3(x,y,z))
     pos = _box_edge_positions(
@@ -11682,13 +11704,33 @@ function CameraHelper(camera::AbstractCamera; color=Color3(1.0,1.0,1.0),
     LineSegments(_line_geo(pos), LineBasicMaterial(color=color); name="CameraHelper")
 end
 
+# CameraHelper.js setColors: the validated colours of the five line groups.
+_camera_helper_palette(frustum_color, cone_color, up_color, target_color, cross_color) =
+    (frustum=_validated_material_color(frustum_color, :frustum_color),
+     cone=_validated_material_color(cone_color, :cone_color),
+     up=_validated_material_color(up_color, :up_color),
+     target=_validated_material_color(target_color, :target_color),
+     cross=_validated_material_color(cross_color, :cross_color))
+
+# Writes the colour of every vertex of the 25 CameraHelper.js segments:
+# segments 1-12 frustum, 13-16 cone, 17-19 up, 20 target, 21-25 cross (the
+# `p`-`c` line included).
+function _camera_helper_colors!(colors::Vector{Float64}, palette)
+    vi = 1
+    for k in 1:length(_CAMERA_HELPER_LINES)
+        c = k <= 12 ? palette.frustum : k <= 16 ? palette.cone :
+            k <= 19 ? palette.up : k == 20 ? palette.target : palette.cross
+        _write_line_color!(colors, vi, c)
+        _write_line_color!(colors, vi + 1, c)
+        vi += 2
+    end
+    return colors
+end
+
 function _camera_helper_threejs(camera::AbstractCamera, color, frustum_color,
                                 cone_color, up_color, target_color, cross_color)
-    palette = (frustum=_validated_material_color(frustum_color, :frustum_color),
-               cone=_validated_material_color(cone_color, :cone_color),
-               up=_validated_material_color(up_color, :up_color),
-               target=_validated_material_color(target_color, :target_color),
-               cross=_validated_material_color(cross_color, :cross_color))
+    palette = _camera_helper_palette(frustum_color, cone_color, up_color, target_color,
+                                     cross_color)
     # Vector3.unproject: projection inverse, then the camera's world matrix.
     inverse_projection = mat4_inverse(projection_matrix(camera))
     inverse_view = mat4_inverse(view_matrix(camera))
@@ -11699,15 +11741,10 @@ function _camera_helper_threejs(camera::AbstractCamera, color, frustum_color,
     pos = Vector{Float64}(undef, 3n)
     colors = Vector{Float64}(undef, 3n)
     vi = 1
-    for (k, (a, b)) in enumerate(_CAMERA_HELPER_LINES)
-        # CameraHelper.js setColors: segments 1-12 frustum, 13-16 cone,
-        # 17-19 up, 20 target, 21-25 cross (the `p`-`c` line included).
-        c = k <= 12 ? palette.frustum : k <= 16 ? palette.cone :
-            k <= 19 ? palette.up : k == 20 ? palette.target : palette.cross
-        _write_line_color!(colors, vi, c)
-        _write_line_color!(colors, vi + 1, c)
+    for (a, b) in _CAMERA_HELPER_LINES
         vi = _write_line_segment!(pos, vi, point(a), point(b))
     end
+    _camera_helper_colors!(colors, palette)
     all(isfinite, pos) || throw(ArgumentError(
         "CameraHelper requires a camera with a finite, invertible frustum"))
     geo = _line_geo(pos)
@@ -11750,10 +11787,20 @@ end
 Wireframe of three.js `DirectionalLightHelper`: a square of half-width
 `size` at the light, facing its target, and a line from the light to the
 target. Both follow the light's world matrix (so a scaled light scales them)
-and are turned toward the target like `Object3D.lookAt`.
+and are turned toward the target like `Object3D.lookAt`. Without an explicit
+`color` the lines take the light's colour, which [`helper_update!`](@ref)
+re-reads with the light and its target (three.js `update`).
 """
-function DirectionalLightHelper(light::DirectionalLight, size=1.0; color=light.color)
-    size = _geometry_finite_float(size, "DirectionalLightHelper size")
+function DirectionalLightHelper(light::DirectionalLight, size=1.0; color=nothing)
+    params = (size=size, color=color)
+    return _register_helper!(_directional_light_helper(light, params),
+                             :DirectionalLightHelper, light, DirectionalLight,
+                             _directional_light_helper, params)
+end
+
+function _directional_light_helper(light::DirectionalLight, p::NamedTuple)
+    color = something(p.color, light.color)
+    size = _geometry_finite_float(p.size, "DirectionalLightHelper size")
     parent = compute_world_matrix(light)::Mat4{Float64}
     target = _light_world_target(light)
     world = _helper_look_at_world(parent, target)
@@ -11786,10 +11833,19 @@ end
 
 three.js `PointLightHelper`: the wireframe of `SphereGeometry(size, 4, 2)`
 (an octahedron) placed by the light's world matrix, drawn as the three edges
-of each of its eight triangles like a `wireframe` mesh.
+of each of its eight triangles like a `wireframe` mesh. Without an explicit
+`color` it takes the light's colour; [`helper_update!`](@ref) re-reads the
+light (three.js `update`).
 """
-function PointLightHelper(light::PointLight, size=1.0; color=light.color)
-    size = _geometry_finite_float(size, "PointLightHelper size")
+function PointLightHelper(light::PointLight, size=1.0; color=nothing)
+    params = (size=size, color=color)
+    return _register_helper!(_point_light_helper(light, params), :PointLightHelper,
+                             light, PointLight, _point_light_helper, params)
+end
+
+function _point_light_helper(light::PointLight, p::NamedTuple)
+    color = something(p.color, light.color)
+    size = _geometry_finite_float(p.size, "PointLightHelper size")
     world = compute_world_matrix(light)::Mat4{Float64}
     # SphereGeometry.js vertex grid for widthSegments 4, heightSegments 2.
     grid = ntuple(Val(3)) do row
@@ -11822,10 +11878,19 @@ three.js `SpotLightHelper`: five lines from the light to `(0,0,1)`,
 `z = 1` (three.js uses 32), scaled to the cone width
 `length * tan(light.angle)` and length `light.distance` (1000 when the
 distance is 0), turned toward the target and placed by the light's world
-matrix.
+matrix. Without an explicit `color` it takes the light's colour;
+[`helper_update!`](@ref) re-reads the light, its target, angle and distance
+(three.js `update`).
 """
-function SpotLightHelper(light::SpotLight; color=light.color, segments::Int=32)
-    segments = _geometry_nonnegative_int(segments, "SpotLightHelper segments")
+function SpotLightHelper(light::SpotLight; color=nothing, segments::Int=32)
+    params = (color=color, segments=segments)
+    return _register_helper!(_spot_light_helper(light, params), :SpotLightHelper,
+                             light, SpotLight, _spot_light_helper, params)
+end
+
+function _spot_light_helper(light::SpotLight, p::NamedTuple)
+    color = something(p.color, light.color)
+    segments = _geometry_nonnegative_int(p.segments, "SpotLightHelper segments")
     total_segments = _geometry_checked_add(
         segments, 5, "SpotLightHelper segment count")
     pos = Vector{Float64}(
@@ -11866,10 +11931,19 @@ turned by `rotateY(π/2)`, placed by the light's world matrix and turned to
 look at the negated light position, drawn as the three edges of each of its
 eight triangles. Without `color`, the first four faces take the sky colour
 and the last four the ground colour as a per-vertex `:color` attribute;
-`color` draws every line in that one colour instead.
+`color` draws every line in that one colour instead. [`helper_update!`](@ref)
+re-reads the light's position and colours (three.js `update`).
 """
 function HemisphereLightHelper(light::HemisphereLight, size=1.0; color=nothing)
-    size = _geometry_finite_float(size, "HemisphereLightHelper size")
+    params = (size=size, color=color)
+    return _register_helper!(_hemisphere_light_helper(light, params),
+                             :HemisphereLightHelper, light, HemisphereLight,
+                             _hemisphere_light_helper, params)
+end
+
+function _hemisphere_light_helper(light::HemisphereLight, p::NamedTuple)
+    color = p.color
+    size = _geometry_finite_float(p.size, "HemisphereLightHelper size")
     parent = compute_world_matrix(light)::Mat4{Float64}
     world = _helper_look_at_world(parent, -_mat4_translation_vec(parent))
     c, s = cos(π * 0.5), sin(π * 0.5)          # geometry.rotateY(Math.PI * 0.5)
@@ -11924,12 +11998,21 @@ skeleton are skipped, matching three.js which only links bone-to-bone. As in
 three.js each segment runs from the bone (`color1`, blue) to its parent
 (`color2`, green) with per-vertex `:color`s, and the material neither tests
 nor writes depth, so the skeleton draws over the mesh. Passing `color` draws
-every segment in that one colour instead.
+every segment in that one colour instead. [`helper_update!`](@ref) re-reads
+the bones' world positions (three.js `updateMatrixWorld`) and
+[`helper_set_colors!`](@ref) recolours the segments (three.js `setColors`).
 """
 function SkeletonHelper(skeleton::Skeleton; color=nothing,
                         color1=Color3(0.0, 0.0, 1.0), color2=Color3(0.0, 1.0, 0.0))
-    color1 = _validated_material_color(color1, :color1)
-    color2 = _validated_material_color(color2, :color2)
+    params = (color=color, color1=color1, color2=color2)
+    return _register_helper!(_skeleton_helper(skeleton, params), :SkeletonHelper,
+                             skeleton, Skeleton, _skeleton_helper, params)
+end
+
+function _skeleton_helper(skeleton::Skeleton, p::NamedTuple)
+    color = p.color
+    color1 = _validated_material_color(p.color1, :color1)
+    color2 = _validated_material_color(p.color2, :color2)
     bones = skeleton.bones
     n_bones = length(bones)
     pos = Vector{Float64}(
@@ -11992,10 +12075,18 @@ the normal. `style=:threejs` returns three.js `PlaneHelper`: a `LineObject`
 (line strip) through its eight points, turned like `Object3D.lookAt(normal)`
 (including three.js's perturbation for a normal along ±y), and a child `Mesh` of the
 two filled triangles in `color` with opacity 0.2, transparent and without
-depth writes.
+depth writes. `helper_update!(helper, plane; size)` shows another plane or
+size (three.js `helper.plane`, `helper.size`; see [`helper_update!`](@ref)).
 """
 function PlaneHelper(plane::Plane, size=1.0; color=Color3(1.0, 1.0, 0.0),
                      style::Symbol=:box)
+    params = (size=size, color=color, style=style)
+    return _register_helper!(_plane_helper(plane, params), :PlaneHelper, plane, Plane,
+                             _plane_helper, params)
+end
+
+function _plane_helper(plane::Plane, p::NamedTuple)
+    size, color, style = p.size, p.color, p.style
     style === :box || style === :threejs ||
         throw(ArgumentError("PlaneHelper style must be :box or :threejs"))
     style === :threejs && return _plane_helper_threejs(plane, size, color)
@@ -12160,16 +12251,26 @@ function PolarGridHelper(radius=10.0, sectors::Int=16, rings::Int=8;
             end
         end
     end
-    _helper_line_object(LineSegments, pos, colors, color, "PolarGridHelper")
+    helper = _helper_line_object(LineSegments, pos, colors, color, "PolarGridHelper")
+    return _register_helper!(helper, :PolarGridHelper)
 end
 
 """
     Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
 
 Wireframe (12 edges) of an axis-aligned `Box3` in world space (three.js
-`Box3Helper`). An empty box raises an `ArgumentError`.
+`Box3Helper`). An empty box raises an `ArgumentError`. A `Box3` is a value:
+`helper_update!(helper, box)` shows another box (three.js `helper.box`; see
+[`helper_update!`](@ref)).
 """
 function Box3Helper(box::Box3; color=Color3(1.0, 1.0, 0.0))
+    params = (color=color,)
+    return _register_helper!(_box3_helper(box, params), :Box3Helper, box, Box3,
+                             _box3_helper, params)
+end
+
+function _box3_helper(box::Box3, p::NamedTuple)
+    color = p.color
     mn = box.min
     mx = box.max
     mn.x <= mx.x && mn.y <= mx.y && mn.z <= mx.z ||
@@ -12214,13 +12315,19 @@ Wireframe of every cell of a built [`Octree`](@ref) (three.js
 `OctreeHelper`, examples/jsm/helpers/OctreeHelper.js): the 12 edges of each
 sub-tree box, depth first in `sub_trees` order, with the vertex order of
 three.js. The root box itself is not drawn, as in three.js, so an octree
-without sub-trees gives an empty geometry. Like the other Diff3D helpers it
-is built once; build a new helper after changing the octree. Positions keep
-`Float64` (three.js stores them as `Float32`).
+without sub-trees gives an empty geometry. [`helper_update!`](@ref) re-reads
+the octree after it changes (three.js `update`). Positions keep `Float64`
+(three.js stores them as `Float32`).
 """
 function OctreeHelper(octree::Octree; color=Color3(1.0, 1.0, 0.0))
+    params = (color=color,)
+    return _register_helper!(_octree_helper(octree, params), :OctreeHelper, octree,
+                             Octree, _octree_helper, params)
+end
+
+function _octree_helper(octree::Octree, p::NamedTuple)
     positions = _octree_helper_traverse!(Float64[], octree.sub_trees)
-    return LineSegments(_line_geo(positions), LineBasicMaterial(color=color);
+    return LineSegments(_line_geo(positions), LineBasicMaterial(color=p.color);
                         name="OctreeHelper")
 end
 
@@ -12253,9 +12360,10 @@ deviation, measured on a 24-step barycentric grid of every triangle); with
 with the segment counts. Scene fog and tone mapping apply to the helper as to any
 `MeshBasicMaterial`; three.js's `ShaderMaterial` takes neither.
 
-Like the other helpers it is built once: call
-[`light_probe_helper_update!`](@ref) after the probe or the helper's parent
-changes (three.js recomputes the uniforms in `onBeforeRender`).
+The colours are baked when the helper is built: call
+[`helper_update!`](@ref) (or [`light_probe_helper_update!`](@ref)) after the
+probe or the helper's parent changes (three.js recomputes the uniforms in
+`onBeforeRender`).
 """
 function LightProbeHelper(probe::LightProbe, size::Real=1.0; width_segments::Integer=32,
                           height_segments::Integer=16)
@@ -12274,9 +12382,16 @@ using the normals of the helper's current world matrix (three.js
 `LightProbeHelper.onBeforeRender` sets the position, scale and intensity
 uniform; its coefficient uniform is shared with the probe). Throws
 `ArgumentError` when `size` is zero or not finite, which leaves no normal
-direction to shade.
+direction to shade. Later [`helper_update!`](@ref) calls re-read this probe
+and size.
 """
 function light_probe_helper_update!(helper::Mesh, probe::LightProbe, size::Real=1.0)
+    _light_probe_helper_bake!(helper, probe, size)
+    return _register_helper!(helper, :LightProbeHelper, probe, LightProbe, nothing,
+                             (size=size,))
+end
+
+function _light_probe_helper_bake!(helper::Mesh, probe::LightProbe, size::Real)
     s = _checked_control_scalar(size, "LightProbeHelper size")
     s == 0.0 && throw(ArgumentError("LightProbeHelper size must be non-zero"))
     geometry = helper.geometry
@@ -12312,40 +12427,51 @@ end
 Arrow from `origin` along `dir` (three.js `ArrowHelper`): a `Group` placed at
 `origin` and rotated so its +y axis follows `dir`, holding a shaft `LineObject`
 and a five-sided cone `Mesh` whose tip sits at distance `length`.
+[`helper_set_direction!`](@ref), [`helper_set_length!`](@ref) and
+[`helper_set_color!`](@ref) change it like three.js `setDirection`,
+`setLength` and `setColor`.
 """
 function ArrowHelper(dir::Vec3=Vec3(0.0, 0.0, 1.0),
                      origin::Vec3=Vec3(0.0, 0.0, 0.0), length::Real=1.0;
                      color=Color3(1.0, 1.0, 0.0),
                      head_length::Real=0.2 * length,
                      head_width::Real=0.2 * head_length)
+    q = _arrow_helper_quaternion(dir)
+    o = _checked_control_vec3(origin, "ArrowHelper origin")
+    shaft, cone_geometry, cone_y = _arrow_helper_parts(length, head_length, head_width)
+    arrow = Group(name="ArrowHelper")
+    arrow.position = o
+    arrow.rotation = _transform_quaternion_to_euler(q, :XYZ)
+    add!(arrow, LineObject(shaft, LineBasicMaterial(color=color); name="ArrowHelperLine"))
+    cone = Mesh(cone_geometry, MeshBasicMaterial(color=color); name="ArrowHelperCone")
+    cone.position = Vec3(0.0, cone_y, 0.0)
+    add!(arrow, cone)
+    return _register_helper!(arrow, :ArrowHelper)
+end
+
+# ArrowHelper.js setDirection: the turn taking +y to the (normalized) `dir`.
+function _arrow_helper_quaternion(dir)
     d = _checked_control_vec3(dir, "ArrowHelper dir")
     scale = max(abs(d.x), abs(d.y), abs(d.z))
     scale > 0.0 || throw(ArgumentError("ArrowHelper dir must be non-zero"))
     d = normalize(d / scale)
-    o = _checked_control_vec3(origin, "ArrowHelper origin")
+    d.y > 0.99999 && return Quaternion(0.0, 0.0, 0.0, 1.0)
+    d.y < -0.99999 && return Quaternion(1.0, 0.0, 0.0, 0.0)
+    axis = normalize(Vec3(d.z, 0.0, -d.x))
+    half = acos(d.y) / 2
+    return Quaternion(axis.x * sin(half), axis.y * sin(half), axis.z * sin(half), cos(half))
+end
+
+# ArrowHelper.js setLength, baked into the parts: the shaft from the origin to
+# `max(0.0001, length - head_length)` and a cone of radius `head_width / 2`
+# and height `head_length` centred `head_length / 2` below the tip.
+function _arrow_helper_parts(length, head_length, head_width)
     len = _geometry_finite_float(length, "ArrowHelper length")
     head = _geometry_finite_float(head_length, "ArrowHelper head_length")
     width = _geometry_finite_float(head_width, "ArrowHelper head_width")
-    q = if d.y > 0.99999
-        Quaternion(0.0, 0.0, 0.0, 1.0)
-    elseif d.y < -0.99999
-        Quaternion(1.0, 0.0, 0.0, 0.0)
-    else
-        axis = normalize(Vec3(d.z, 0.0, -d.x))
-        half = acos(d.y) / 2
-        Quaternion(axis.x * sin(half), axis.y * sin(half), axis.z * sin(half), cos(half))
-    end
-    arrow = Group(name="ArrowHelper")
-    arrow.position = o
-    arrow.rotation = _transform_quaternion_to_euler(q, :XYZ)
     shaft = _line_geo(Float64[0.0, 0.0, 0.0, 0.0, max(0.0001, len - head), 0.0])
-    add!(arrow, LineObject(shaft, LineBasicMaterial(color=color); name="ArrowHelperLine"))
-    cone = Mesh(ConeGeometry(radius=width / 2, height=head, radial_segments=5,
-                             height_segments=1),
-                MeshBasicMaterial(color=color); name="ArrowHelperCone")
-    cone.position = Vec3(0.0, len - head / 2, 0.0)
-    add!(arrow, cone)
-    return arrow
+    cone = ConeGeometry(radius=width / 2, height=head, radial_segments=5, height_segments=1)
+    return shaft, cone, len - head / 2
 end
 
 # World matrix and vertex count of a mesh whose per-vertex `label` vectors a
@@ -12363,13 +12489,19 @@ end
 
 three.js `VertexNormalsHelper`: one segment per vertex of `object`'s geometry,
 from the world-space vertex along its normal transformed by the normal matrix
-(inverse transpose of the world matrix), normalized and scaled to `size`.
-Built once from the object's current state, in world space.
+(inverse transpose of the world matrix), normalized and scaled to `size`, in
+world space. [`helper_update!`](@ref) re-reads the object (three.js `update`).
 """
 function VertexNormalsHelper(object::AbstractObject3D, size=1.0;
                              color=_helper_hex_color(0xff0000))
-    size = _geometry_finite_float(size, "VertexNormalsHelper size")
-    color = _validated_material_color(color, :color)
+    params = (size=size, color=color)
+    return _register_helper!(_vertex_normals_helper(object, params), :VertexNormalsHelper,
+                             object, AbstractObject3D, _vertex_normals_helper, params)
+end
+
+function _vertex_normals_helper(object::AbstractObject3D, p::NamedTuple)
+    size = _geometry_finite_float(p.size, "VertexNormalsHelper size")
+    color = _validated_material_color(p.color, :color)
     geometry, world = _vertex_helper_source(object, "VertexNormalsHelper")
     n = geometry.n_vertices
     length(geometry.normals) == 3n ||
@@ -12399,12 +12531,20 @@ end
 three.js `VertexTangentsHelper`: one segment per vertex of `object`'s
 geometry, from the world-space vertex along its `:tangent` attribute (see
 [`compute_tangents!`](@ref)) transformed as a direction by the world matrix,
-normalized and scaled to `size`. Built once, in world space.
+normalized and scaled to `size`, in world space. [`helper_update!`](@ref)
+re-reads the object (three.js `update`).
 """
 function VertexTangentsHelper(object::AbstractObject3D, size=1.0;
                               color=_helper_hex_color(0x00ffff))
-    size = _geometry_finite_float(size, "VertexTangentsHelper size")
-    color = _validated_material_color(color, :color)
+    params = (size=size, color=color)
+    return _register_helper!(_vertex_tangents_helper(object, params),
+                             :VertexTangentsHelper, object, AbstractObject3D,
+                             _vertex_tangents_helper, params)
+end
+
+function _vertex_tangents_helper(object::AbstractObject3D, p::NamedTuple)
+    size = _geometry_finite_float(p.size, "VertexTangentsHelper size")
+    color = _validated_material_color(p.color, :color)
     geometry, world = _vertex_helper_source(object, "VertexTangentsHelper")
     has_attribute(geometry, :tangent) ||
         throw(ArgumentError("VertexTangentsHelper needs a geometry with a :tangent attribute"))
@@ -12443,10 +12583,19 @@ drawn from the back side (the side the light shines toward). Without `color`
 both take `light.color * light.intensity`, scaled down so its largest
 component is at most 1, as three.js does. The rectangle lies in the frame
 Diff3D shades the light with (centred on it, facing its target); for a light
-not aimed straight up or down that is three.js's `lookAt` frame. Built once,
-in world space.
+not aimed straight up or down that is three.js's `lookAt` frame. It is built
+in world space; [`helper_update!`](@ref) re-reads the light's frame, size and
+colour (three.js `updateMatrixWorld`).
 """
 function RectAreaLightHelper(light::RectAreaLight; color=nothing)
+    params = (color=color,)
+    return _register_helper!(_rect_area_light_helper(light, params),
+                             :RectAreaLightHelper, light, RectAreaLight,
+                             _rect_area_light_helper, params)
+end
+
+function _rect_area_light_helper(light::RectAreaLight, p::NamedTuple)
+    color = p.color
     if color === nothing
         c = light.color * light.intensity
         largest = max(c.r, c.g, c.b)
@@ -12476,4 +12625,336 @@ function RectAreaLightHelper(light::RectAreaLight; color=nothing)
                       MeshBasicMaterial(color=color, side=:back);
                       name="RectAreaLightHelperMesh"))
     return helper
+end
+
+# ========================== Helper updates ==========================
+
+# What a helper was built from (helpers are plain scene objects, so this
+# lives in a side table keyed weakly by the helper): its kind, the subject it
+# shows, the type a replacement subject must have, the function that builds
+# a fresh helper from `(subject, params)` (`nothing` for helpers that have
+# nothing to re-read or update themselves), and the constructor's other
+# arguments. A mutable subject is held through a `WeakRef`: the subject's
+# `parent` and `children` usually lead back to the helper (both sit in one
+# scene, or the helper is the subject's child), and a strong reference from
+# the table would then keep the helper, and so the entry, alive forever.
+# The fields are concrete (`T` is the subject type), so a record is one small
+# allocation: helper constructors stay within their allocation budgets.
+abstract type _HelperRecord end
+
+struct _HelperState{T, S, B, P <: NamedTuple} <: _HelperRecord
+    kind::Symbol
+    subject::S
+    build::B
+    params::P
+end
+
+_helper_state(kind::Symbol, held, ::Type{T}, build, params::NamedTuple) where {T} =
+    _HelperState{T, typeof(held), typeof(build), typeof(params)}(kind, held, build, params)
+
+_helper_subject_type(::_HelperState{T}) where {T} = T
+
+_helper_restate(record::_HelperState{T}; subject=record.subject, params=record.params) where {T} =
+    _helper_state(record.kind, subject, T, record.build, params)
+
+# The records, keyed by a weak reference to the helper (a Dict{WeakRef} finds
+# an entry from the object itself, as Base's WeakKeyDict does). A collected
+# helper's finalizer only marks the table, and the next store, under the
+# lock, drops the entries whose helper is gone. Room for this many helpers is
+# reserved up front, so building helpers does not rehash the table (an
+# allocation proportional to its size) until thousands are alive.
+const _HELPER_RECORDS = sizehint!(Dict{WeakRef, _HelperRecord}(), 4096)
+const _HELPER_LOCK = ReentrantLock()
+const _HELPER_RECORDS_DIRTY = Threads.Atomic{Bool}(false)
+
+_helper_collected(_) = (_HELPER_RECORDS_DIRTY[] = true; nothing)
+
+_helper_hold(subject) = ismutable(subject) ? WeakRef(subject) : subject
+
+function _register_helper!(helper::AbstractObject3D, kind::Symbol, subject=nothing,
+                           ::Type{T}=Nothing, build=nothing,
+                           params::NamedTuple=NamedTuple()) where {T}
+    return _helper_store!(helper, _helper_state(kind, _helper_hold(subject), T, build, params))
+end
+
+function _helper_store!(helper::AbstractObject3D, record::_HelperRecord)
+    lock(_HELPER_LOCK)
+    try
+        if _HELPER_RECORDS_DIRTY[]
+            _HELPER_RECORDS_DIRTY[] = false
+            filter!(entry -> entry.first.value !== nothing, _HELPER_RECORDS)
+        end
+        key = getkey(_HELPER_RECORDS, helper, nothing)
+        if key === nothing
+            finalizer(_helper_collected, helper)
+            key = WeakRef(helper)
+        end
+        _HELPER_RECORDS[key] = record
+    finally
+        unlock(_HELPER_LOCK)
+    end
+    return helper
+end
+
+function _helper_record(helper::AbstractObject3D)
+    lock(_HELPER_LOCK)
+    record = try
+        get(_HELPER_RECORDS, helper, nothing)
+    finally
+        unlock(_HELPER_LOCK)
+    end
+    record === nothing && throw(ArgumentError(
+        "a $(typeof(helper)) named \"$(helper.name)\" was not built by a Diff3D helper constructor"))
+    return record::_HelperRecord
+end
+
+function _helper_record(helper::AbstractObject3D, kinds::Tuple{Vararg{Symbol}}, what::String)
+    record = _helper_record(helper)
+    record.kind in kinds ||
+        throw(ArgumentError("$what applies to $(join(kinds, ", ", " and ")), not a $(record.kind)"))
+    return record
+end
+
+function _helper_subject(record::_HelperRecord)
+    held = record.subject
+    held isa WeakRef || return held
+    subject = held.value
+    subject === nothing && throw(ArgumentError(
+        "the subject of this $(record.kind) no longer exists: a helper refers to its " *
+        "subject weakly, so keep the subject referenced (in a scene or a variable) " *
+        "while its helper is updated"))
+    return subject
+end
+
+# Copies a freshly built helper into `dst` the way three.js helpers update
+# themselves: vertex data and the material colour of the helper and of its
+# parts (children matched by name and type), keeping each object, geometry,
+# transform and the rest of each material.
+function _helper_copy!(dst::AbstractObject3D, src::AbstractObject3D)
+    if hasproperty(dst, :geometry) && hasproperty(src, :geometry)
+        _helper_geometry_copy!(getproperty(dst, :geometry), getproperty(src, :geometry))
+    end
+    if hasproperty(dst, :material) && hasproperty(src, :material)
+        dm = getproperty(dst, :material)
+        sm = getproperty(src, :material)
+        if hasproperty(dm, :color) && hasproperty(sm, :color) && dm.color != sm.color
+            setproperty!(dst, :material, _replace_field_value(dm, :color, sm.color))
+        end
+    end
+    parts = get_children(dst)
+    for part in get_children(src)
+        k = findfirst(c -> typeof(c) === typeof(part) && c.name == part.name, parts)
+        k === nothing || _helper_copy!(parts[k], part)
+    end
+    return dst
+end
+
+_helper_geometry_copy!(dst, src) = dst
+
+function _helper_geometry_copy!(dst::BufferGeometry, src::BufferGeometry)
+    for field in (:positions, :normals, :uvs, :indices)
+        a = getfield(dst, field)
+        b = getfield(src, field)
+        resize!(a, length(b))
+        copyto!(a, b)
+    end
+    dst.n_vertices = src.n_vertices
+    dst.n_faces = src.n_faces
+    for (name, attribute) in src.attributes
+        dst.attributes[name] = attribute
+    end
+    return dst
+end
+
+function _helper_rebuild!(helper::AbstractObject3D, record::_HelperRecord)
+    if record.kind === :LightProbeHelper
+        _light_probe_helper_bake!(helper::Mesh, _helper_subject(record), record.params.size)
+    elseif record.build !== nothing
+        _helper_copy!(helper, record.build(_helper_subject(record), record.params))
+    end
+    return helper
+end
+
+function _helper_with_size(record::_HelperRecord, size)
+    size === nothing && return record.params
+    haskey(record.params, :size) ||
+        throw(ArgumentError("a $(record.kind) has no size to change"))
+    return merge(record.params, (size=size,))
+end
+
+"""
+    helper_update!(helper; size=nothing) -> helper
+    helper_update!(helper, subject; size=nothing) -> helper
+
+Re-read the subject a helper shows and rewrite the helper's vertex data and
+line colour in place (the helper, its parts, geometries, transforms and the
+rest of their materials stay the same objects). This is three.js `update()`
+of `BoxHelper`, `CameraHelper`, `DirectionalLightHelper`,
+`HemisphereLightHelper`, `PointLightHelper`, `SpotLightHelper`,
+`VertexNormalsHelper`, `VertexTangentsHelper` and `OctreeHelper`, and what
+the `updateMatrixWorld` of `SkeletonHelper`, `PlaneHelper`, `Box3Helper` and
+`RectAreaLightHelper` does each frame. For a `LightProbeHelper` it is
+[`light_probe_helper_update!`](@ref) with the probe and size it was last
+given. Light helpers built without `color` follow the light's colour. A
+`GridHelper`, `PolarGridHelper`, `AxesHelper` or `ArrowHelper` shows no
+subject and is returned unchanged.
+
+With `subject` the helper shows that subject from now on: three.js
+`BoxHelper.setFromObject(object)`, or, for subjects that are values in
+Diff3D, `Box3Helper.box = box` and `PlaneHelper.plane = plane`; it must have
+the type the helper was built with. `size` replaces the size the helper was
+built with (three.js `PlaneHelper.size`, `VertexNormalsHelper.size`).
+
+A helper refers to its subject weakly so that the helper can be collected
+with its scene: keep the subject referenced while the helper is updated.
+Throws `ArgumentError` for an object no helper constructor built, for a
+subject that has been collected or has the wrong type, and for anything the
+helper's constructor would reject; the helper is then left unchanged.
+"""
+function helper_update!(helper::AbstractObject3D; size=nothing)
+    record = _helper_record(helper)
+    size === nothing && return _helper_rebuild!(helper, record)
+    updated = _helper_restate(record; params=_helper_with_size(record, size))
+    _helper_rebuild!(helper, updated)
+    return _helper_store!(helper, updated)
+end
+
+function helper_update!(helper::AbstractObject3D, subject; size=nothing)
+    record = _helper_record(helper)
+    T = _helper_subject_type(record)
+    T === Nothing && throw(ArgumentError("a $(record.kind) shows no subject"))
+    subject isa T ||
+        throw(ArgumentError("a $(record.kind) shows a $T, got a $(typeof(subject))"))
+    updated = _helper_restate(record; subject=_helper_hold(subject),
+                              params=_helper_with_size(record, size))
+    _helper_rebuild!(helper, updated)
+    return _helper_store!(helper, updated)
+end
+
+function _helper_color_data(helper::AbstractObject3D, n::Int, kind::Symbol)
+    geometry = getproperty(helper, :geometry)::BufferGeometry
+    has_attribute(geometry, :color) || throw(ArgumentError(
+        "this $kind was built with one `color` and has no vertex colours to set"))
+    attribute = get_attribute(geometry, :color)
+    attribute.item_size == 3 && length(attribute.data) == 3n || throw(ArgumentError(
+        "this $kind's :color attribute no longer has three components per vertex"))
+    return Vector{Float64}(undef, 3n)
+end
+
+"""
+    helper_set_colors!(axes::AxesHelper, x_color, y_color, z_color) -> axes
+    helper_set_colors!(camera_helper, frustum, cone, up, target, cross) -> camera_helper
+    helper_set_colors!(skeleton_helper, color1, color2) -> skeleton_helper
+
+Rewrite the per-vertex `:color` attribute of a helper (three.js `setColors`):
+an `AxesHelper` draws each axis in one colour (both of its vertices, as
+AxesHelper.js `setColors` writes them); a `CameraHelper(...; style=:threejs)`
+takes the colours of its five line groups (CameraHelper.js `setColors`); a
+`SkeletonHelper` colours each bone's end `color1` and its parent's end
+`color2`. The colours are in the linear working space and are kept by later
+[`helper_update!`](@ref) calls. Throws `ArgumentError` for other helpers, a
+helper drawn in one `color` (`style=:box` or an explicit `color`), or an
+invalid colour.
+"""
+function helper_set_colors!(helper::AbstractObject3D, colors...)
+    record = _helper_record(helper, (:AxesHelper, :CameraHelper, :SkeletonHelper),
+                            "helper_set_colors!")
+    kind = record.kind
+    if kind === :AxesHelper
+        length(colors) == 3 ||
+            throw(ArgumentError("an AxesHelper takes three colours, got $(length(colors))"))
+        checked = (_validated_material_color(colors[1], :x_color),
+                   _validated_material_color(colors[2], :y_color),
+                   _validated_material_color(colors[3], :z_color))
+        data = _helper_color_data(helper, 6, kind)
+        for vertex in 1:6
+            _write_line_color!(data, vertex, checked[(vertex + 1) ÷ 2])
+        end
+        set_attribute!(getproperty(helper, :geometry), :color, data, 3)
+        return helper
+    elseif kind === :CameraHelper
+        length(colors) == 5 ||
+            throw(ArgumentError("a CameraHelper takes five colours, got $(length(colors))"))
+        record.params.style === :threejs || throw(ArgumentError(
+            "a CameraHelper with style=:box draws in one colour; build it with style=:threejs"))
+        palette = _camera_helper_palette(colors...)
+        data = _camera_helper_colors!(
+            _helper_color_data(helper, 2 * length(_CAMERA_HELPER_LINES), kind), palette)
+        params = merge(record.params, (frustum_color=palette.frustum, cone_color=palette.cone,
+                                       up_color=palette.up, target_color=palette.target,
+                                       cross_color=palette.cross))
+    else
+        length(colors) == 2 ||
+            throw(ArgumentError("a SkeletonHelper takes two colours, got $(length(colors))"))
+        color1 = _validated_material_color(colors[1], :color1)
+        color2 = _validated_material_color(colors[2], :color2)
+        geometry = getproperty(helper, :geometry)::BufferGeometry
+        data = _helper_color_data(helper, geometry.n_vertices, kind)
+        for vertex in 1:2:geometry.n_vertices
+            _write_line_color!(data, vertex, color1)
+            _write_line_color!(data, vertex + 1, color2)
+        end
+        params = merge(record.params, (color1=color1, color2=color2))
+    end
+    set_attribute!(getproperty(helper, :geometry), :color, data, 3)
+    return _helper_store!(helper, _helper_restate(record; params=params))
+end
+
+function _arrow_helper_part(arrow::AbstractObject3D, T::Type, name::String)
+    for child in get_children(arrow)
+        child isa T && child.name == name && return child
+    end
+    throw(ArgumentError("this ArrowHelper no longer holds its $name"))
+end
+
+"""
+    helper_set_direction!(arrow::ArrowHelper, dir) -> arrow
+
+Turn an [`ArrowHelper`](@ref) so it points along `dir` (three.js
+`ArrowHelper.setDirection`): its rotation becomes the turn taking +y to
+`dir`, `dir` being normalized first as the constructor does. Throws
+`ArgumentError` for a zero or non-finite `dir`.
+"""
+function helper_set_direction!(arrow::AbstractObject3D, dir)
+    _helper_record(arrow, (:ArrowHelper,), "helper_set_direction!")
+    arrow.rotation = _transform_quaternion_to_euler(_arrow_helper_quaternion(dir), :XYZ)
+    return arrow
+end
+
+"""
+    helper_set_length!(arrow::ArrowHelper, length; head_length=0.2length,
+                       head_width=0.2head_length) -> arrow
+
+Resize an [`ArrowHelper`](@ref) (three.js `ArrowHelper.setLength`): the shaft
+runs to `max(0.0001, length - head_length)` and the cone of height
+`head_length` and diameter `head_width` ends at `length`. Throws
+`ArgumentError` for non-finite sizes.
+"""
+function helper_set_length!(arrow::AbstractObject3D, length::Real;
+                            head_length::Real=0.2 * length,
+                            head_width::Real=0.2 * head_length)
+    _helper_record(arrow, (:ArrowHelper,), "helper_set_length!")
+    line = _arrow_helper_part(arrow, LineObject, "ArrowHelperLine")
+    cone = _arrow_helper_part(arrow, Mesh, "ArrowHelperCone")
+    shaft, cone_geometry, cone_y = _arrow_helper_parts(length, head_length, head_width)
+    _helper_geometry_copy!(line.geometry, shaft)
+    _helper_geometry_copy!(cone.geometry, cone_geometry)
+    cone.position = Vec3(0.0, cone_y, 0.0)
+    return arrow
+end
+
+"""
+    helper_set_color!(arrow::ArrowHelper, color) -> arrow
+
+Colour the shaft and the cone of an [`ArrowHelper`](@ref) (three.js
+`ArrowHelper.setColor`), replacing only the `color` of their materials.
+"""
+function helper_set_color!(arrow::AbstractObject3D, color)
+    _helper_record(arrow, (:ArrowHelper,), "helper_set_color!")
+    checked = _validated_material_color(color, :color)
+    for part in (_arrow_helper_part(arrow, LineObject, "ArrowHelperLine"),
+                 _arrow_helper_part(arrow, Mesh, "ArrowHelperCone"))
+        part.material = _replace_field_value(part.material, :color, checked)
+    end
+    return arrow
 end

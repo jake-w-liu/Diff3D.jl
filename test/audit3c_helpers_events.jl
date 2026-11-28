@@ -542,3 +542,541 @@ end
     pointerlock_move!(pc, 25.0, 10.0)
     @test pc.camera.target != before
 end
+
+# ---- Updatable helpers ----
+
+# World-space vertex positions of a helper object (Diff3D bakes most helpers
+# in world space under an identity transform).
+function _he_world(object)
+    world = compute_world_matrix(object)
+    p = object.geometry.positions
+    out = Float64[]
+    for i in 1:3:length(p)
+        q = mat4_transform_point(world, Vec3(p[i], p[i + 1], p[i + 2]))
+        append!(out, (q.x, q.y, q.z))
+    end
+    return out
+end
+
+function _he_bounds(p)
+    xs, ys, zs = p[1:3:end], p[2:3:end], p[3:3:end]
+    return [minimum(xs), minimum(ys), minimum(zs), maximum(xs), maximum(ys), maximum(zs)]
+end
+
+_he_part(object, name) = only(filter(c -> c.name == name, get_children(object)))
+
+_he_close(a, b; atol=2e-6) = length(a) == length(b) && all(isapprox.(a, b; atol=atol))
+
+# The distinct points of a flat position list, rounded (and -0.0 made 0.0).
+_he_points(p) = Set(ntuple(k -> round(p[i + k - 1]; digits=5) + 0.0, 3) for i in 1:3:length(p))
+
+# An ArrowHelper cone: Diff3D's ConeGeometry gives the base cap one shared
+# centre where three.js's has one per segment, so the side vertices (the
+# first 12) are compared in order and the cap as a set of points.
+_he_cone_close(a, b) = _he_close(a[1:36], b[1:36]) && _he_points(a) == _he_points(b)
+
+@testset "Helpers follow their subjects like three.js update()" begin
+    # Oracle: three.js r186 helpers built, their subjects changed, then
+    # update() (or updateMatrixWorld) run under Node; world-space vertex data
+    # in Diff3D's vertex order (triangle edges for wireframes, consecutive
+    # strip points as segments), rounded to 8 digits from Float32 buffers.
+    box_update = [
+        -2.3710177, -1.0329387, 0.12322305, 0.37101772, 2.0329387, 3.8767769,]
+    box_set = [
+        2.5, -1.5, -0.5, 3.5, -0.5, 0.5,]
+    box3 = [
+        0.5, -2.0, 1.0, 2.0, 3.0, 1.5,]
+    camera = [
+        -1.95862, 0.742083, 3.4876136, -1.5575607, 0.742083, 3.7382756, -1.5575607, 0.742083,
+        3.7382756, -1.5229041, 1.0505267, 3.6828251, -1.5229041, 1.0505267, 3.6828251, -1.9239634,
+        1.0505267, 3.432163, -1.9239634, 1.0505267, 3.432163, -1.95862, 0.742083, 3.4876136,
+        -0.34479978, -9.3166799, -16.495457, 15.69757, -9.3166799, -6.4689756, 15.69757, -9.3166799,
+        -6.4689756, 17.083834, 3.0210663, -8.6869974, 17.083834, 3.0210663, -8.6869974, 1.0414638,
+        3.0210663, -18.713479, 1.0414638, 3.0210663, -18.713479, -0.34479978, -9.3166799, -16.495457,
+        -1.95862, 0.742083, 3.4876136, -0.34479978, -9.3166799, -16.495457, -1.5575607, 0.742083,
+        3.7382756, 15.69757, -9.3166799, -6.4689756, -1.9239634, 1.0505267, 3.432163, 1.0414638,
+        3.0210663, -18.713479, -1.5229041, 1.0505267, 3.6828251, 17.083834, 3.0210663, -8.6869974,
+        -2.0, 1.0, 4.0, -1.95862, 0.742083, 3.4876136, -2.0, 1.0,
+        4.0, -1.5575607, 0.742083, 3.7382756, -2.0, 1.0, 4.0, -1.9239634,
+        1.0505267, 3.432163, -2.0, 1.0, 4.0, -1.5229041, 1.0505267, 3.6828251,
+        -1.5813302, 1.0659488, 3.6424532, -1.8620717, 1.0659488, 3.4669898, -1.8620717, 1.0659488,
+        3.4669898, -1.7061055, 1.2047485, 3.5297688, -1.7061055, 1.2047485, 3.5297688, -1.5813302,
+        1.0659488, 3.6424532, -1.7407621, 0.89630483, 3.5852193, 8.3695169, -3.1478068, -12.591227,
+        -2.0, 1.0, 4.0, -1.7407621, 0.89630483, 3.5852193, -1.9412917, 0.89630483,
+        3.4598883, -1.5402324, 0.89630483, 3.7105503, -1.7580904, 0.742083, 3.6129446, -1.7234338,
+        1.0505267, 3.557494, 0.34833203, -3.1478068, -17.604468, 16.390702, -3.1478068, -7.5779865,
+        7.6763851, -9.3166799, -11.482216, 9.0626488, 3.0210663, -13.700238,]
+    camera_colors = [
+        0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294,
+        0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917,
+        0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766,
+        0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294,
+        0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917,
+        0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766,
+        0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294,
+        0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917,
+        0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766, 0.0056053917, 0.015996294, 0.033104766,
+        0.05780543, 0.090841711, 0.13286832, 0.05780543, 0.090841711, 0.13286832, 0.05780543, 0.090841711,
+        0.13286832, 0.05780543, 0.090841711, 0.13286832, 0.05780543, 0.090841711, 0.13286832, 0.05780543,
+        0.090841711, 0.13286832, 0.05780543, 0.090841711, 0.13286832, 0.05780543, 0.090841711, 0.13286832,
+        0.18447499, 0.24620132, 0.31854677, 0.18447499, 0.24620132, 0.31854677, 0.18447499, 0.24620132,
+        0.31854677, 0.18447499, 0.24620132, 0.31854677, 0.18447499, 0.24620132, 0.31854677, 0.18447499,
+        0.24620132, 0.31854677, 0.40197778, 0.49693298, 0.60382736, 0.40197778, 0.49693298, 0.60382736,
+        0.72305512, 0.85499263, 1.0, 0.72305512, 0.85499263, 1.0, 0.72305512, 0.85499263,
+        1.0, 0.72305512, 0.85499263, 1.0, 0.72305512, 0.85499263, 1.0, 0.72305512,
+        0.85499263, 1.0, 0.72305512, 0.85499263, 1.0, 0.72305512, 0.85499263, 1.0,
+        0.72305512, 0.85499263, 1.0, 0.72305512, 0.85499263, 1.0,]
+    camera_ortho = [
+        0.04916192, 0.24756079, 4.3197533, 1.9894469, 0.24756079, 3.8346821, 1.9894469, 0.24756079,
+        3.8346821, 1.9036976, 1.7052988, 3.4916849, 1.9036976, 1.7052988, 3.4916849, -0.036587373,
+        1.7052988, 3.9767561, -0.036587373, 1.7052988, 3.9767561, 0.04916192, 0.24756079, 4.3197533,
+        -11.712381, -11.513982, -42.726418, -9.7720959, -11.513982, -43.211489, -9.7720959, -11.513982,
+        -43.211489, -9.8578452, -10.056244, -43.554486, -9.8578452, -10.056244, -43.554486, -11.79813,
+        -10.056244, -43.069415, -11.79813, -10.056244, -43.069415, -11.712381, -11.513982, -42.726418,
+        0.04916192, 0.24756079, 4.3197533, -11.712381, -11.513982, -42.726418, 1.9894469, 0.24756079,
+        3.8346821, -9.7720959, -11.513982, -43.211489, -0.036587373, 1.7052988, 3.9767561, -11.79813,
+        -10.056244, -43.069415, 1.9036976, 1.7052988, 3.4916849, -9.8578452, -10.056244, -43.554486,
+        1.0, 1.0, 4.0, 0.04916192, 0.24756079, 4.3197533, 1.0, 1.0,
+        4.0, 1.9894469, 0.24756079, 3.8346821, 1.0, 1.0, 4.0, -0.036587373,
+        1.7052988, 3.9767561, 1.0, 1.0, 4.0, 1.9036976, 1.7052988, 3.4916849,
+        1.6083674, 1.7781856, 3.5472957, 0.25016792, 1.7781856, 3.8868456, 0.25016792, 1.7781856,
+        3.8868456, 0.89068048, 2.4341677, 3.5627219, 0.89068048, 2.4341677, 3.5627219, 1.6083674,
+        1.7781856, 3.5472957, 0.97642977, 0.97642977, 3.9057191, -10.785113, -10.785113, -43.140452,
+        1.0, 1.0, 4.0, 0.97642977, 0.97642977, 3.9057191, 0.0062872735, 0.97642977,
+        4.1482547, 1.9465723, 0.97642977, 3.6631835, 1.0193044, 0.24756079, 4.0772177, 0.93355513,
+        1.7052988, 3.7342205, -11.755256, -10.785113, -42.897916, -9.8149705, -10.785113, -43.382988,
+        -10.742238, -11.513982, -42.968953, -10.827988, -10.056244, -43.311951,]
+    dir = [
+        -0.37796437, 4.334767, 1.9683344, -1.2100147, 4.334767, 1.4136342, -1.2100147, 4.334767,
+        1.4136342, -1.6220356, 3.665233, 2.0316656, -1.6220356, 3.665233, 2.0316656, -0.78998533,
+        3.665233, 2.5863658, -0.78998533, 3.665233, 2.5863658, -0.37796437, 4.334767, 1.9683344,
+        -1.0, 4.0, 2.0, 1.0, 4.4408921e-16, -1.0,]
+    dir_color = [
+        0.2, 0.4, 0.6,]
+    hemi = [
+        1.7261387, 1.6846532, -0.86306936, 2.3354102, 1.0, -0.32917961, 2.3354102, 1.0,
+        -0.32917961, 2.6123724, 1.3061862, -1.3061862, 2.6123724, 1.3061862, -1.3061862, 1.7261387,
+        1.6846532, -0.86306936, 2.3354102, 1.0, -0.32917961, 2.2738613, 0.3153468, -1.1369306,
+        2.2738613, 0.3153468, -1.1369306, 2.6123724, 1.3061862, -1.3061862, 2.6123724, 1.3061862,
+        -1.3061862, 2.3354102, 1.0, -0.32917961, 2.2738613, 0.3153468, -1.1369306, 1.6645898,
+        1.0, -1.6708204, 1.6645898, 1.0, -1.6708204, 2.6123724, 1.3061862, -1.3061862,
+        2.6123724, 1.3061862, -1.3061862, 2.2738613, 0.3153468, -1.1369306, 1.6645898, 1.0,
+        -1.6708204, 1.7261387, 1.6846532, -0.86306936, 1.7261387, 1.6846532, -0.86306936, 2.6123724,
+        1.3061862, -1.3061862, 2.6123724, 1.3061862, -1.3061862, 1.6645898, 1.0, -1.6708204,
+        1.7261387, 1.6846532, -0.86306936, 1.6645898, 1.0, -1.6708204, 1.6645898, 1.0,
+        -1.6708204, 1.3876276, 0.69381378, -0.69381378, 1.3876276, 0.69381378, -0.69381378, 1.7261387,
+        1.6846532, -0.86306936, 1.6645898, 1.0, -1.6708204, 2.2738613, 0.3153468, -1.1369306,
+        2.2738613, 0.3153468, -1.1369306, 1.3876276, 0.69381378, -0.69381378, 1.3876276, 0.69381378,
+        -0.69381378, 1.6645898, 1.0, -1.6708204, 2.2738613, 0.3153468, -1.1369306, 2.3354102,
+        1.0, -0.32917961, 2.3354102, 1.0, -0.32917961, 1.3876276, 0.69381378, -0.69381378,
+        1.3876276, 0.69381378, -0.69381378, 2.2738613, 0.3153468, -1.1369306, 2.3354102, 1.0,
+        -0.32917961, 1.7261387, 1.6846532, -0.86306936, 1.7261387, 1.6846532, -0.86306936, 1.3876276,
+        0.69381378, -0.69381378, 1.3876276, 0.69381378, -0.69381378, 2.3354102, 1.0, -0.32917961,]
+    hemi_colors = [
+        0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998,
+        0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1,
+        0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001,
+        0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998,
+        0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1,
+        0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001,
+        0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998,
+        0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1,
+        0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001, 0.1, 0.89999998, 0.30000001,
+        0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2,
+        0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999,
+        0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5,
+        0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2,
+        0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999,
+        0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5,
+        0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2,
+        0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999,
+        0.2, 0.5, 0.69999999, 0.2, 0.5, 0.69999999, 0.2, 0.5,]
+    point = [
+        -2.0, 1.0, 3.0, -2.5, 0.5, 3.0, -2.5, 0.5,
+        3.0, -2.0, 0.5, 3.5, -2.0, 0.5, 3.5, -2.0,
+        1.0, 3.0, -2.0, 1.0, 3.0, -2.0, 0.5, 3.5,
+        -2.0, 0.5, 3.5, -1.5, 0.5, 3.0, -1.5, 0.5,
+        3.0, -2.0, 1.0, 3.0, -2.0, 1.0, 3.0, -1.5,
+        0.5, 3.0, -1.5, 0.5, 3.0, -2.0, 0.5, 2.5,
+        -2.0, 0.5, 2.5, -2.0, 1.0, 3.0, -2.0, 1.0,
+        3.0, -2.0, 0.5, 2.5, -2.0, 0.5, 2.5, -2.5,
+        0.5, 3.0, -2.5, 0.5, 3.0, -2.0, 1.0, 3.0,
+        -2.0, 0.5, 3.5, -2.5, 0.5, 3.0, -2.5, 0.5,
+        3.0, -2.0, 0.0, 3.0, -2.0, 0.0, 3.0, -2.0,
+        0.5, 3.5, -1.5, 0.5, 3.0, -2.0, 0.5, 3.5,
+        -2.0, 0.5, 3.5, -2.0, 0.0, 3.0, -2.0, 0.0,
+        3.0, -1.5, 0.5, 3.0, -2.0, 0.5, 2.5, -1.5,
+        0.5, 3.0, -1.5, 0.5, 3.0, -2.0, 0.0, 3.0,
+        -2.0, 0.0, 3.0, -2.0, 0.5, 2.5, -2.5, 0.5,
+        3.0, -2.0, 0.5, 2.5, -2.0, 0.5, 2.5, -2.0,
+        0.0, 3.0, -2.0, 0.0, 3.0, -2.5, 0.5, 3.0,]
+    point_color = [
+        0.3, 0.6, 0.9,]
+    spot = [
+        1.0, 4.0, 2.0, -2.3919932, -2.7839864, -0.54399491, 1.0, 4.0,
+        2.0, -3.8768072, -2.7839864, 1.4357571, 1.0, 4.0, 2.0, -0.90717922,
+        -2.7839864, -2.5237469, 1.0, 4.0, 2.0, -4.0708196, -1.4724034, -1.8031147,
+        1.0, 4.0, 2.0, -0.71316688, -4.0955695, 0.71512484, -3.8768072, -2.7839864,
+        1.4357571, -4.1757997, -2.5281093, 1.1520746, -4.1757997, -2.5281093, 1.1520746, -4.4062415,
+        -2.2820653, 0.80321312, -4.4062415, -2.2820653, 0.80321312, -4.5592769, -2.0553099, 0.40257921,
+        -4.5592769, -2.0553099, 0.40257921, -4.6290247, -1.8565572, -0.034430973, -4.6290247, -1.8565572,
+        -0.034430973, -4.6128047, -1.693445, -0.4910234, -4.6128047, -1.693445, -0.4910234, -4.5112402,
+        -1.5722417, -0.94965157, -4.5112402, -1.5722417, -0.94965157, -4.3282342, -1.4976051, -1.3926905,
+        -4.3282342, -1.4976051, -1.3926905, -4.0708196, -1.4724034, -1.8031147, -4.0708196, -1.4724034,
+        -1.8031147, -3.7488885, -1.4976051, -2.1651515, -3.7488885, -1.4976051, -2.1651515, -3.3748128,
+        -1.5722417, -2.4648881, -3.3748128, -1.5722417, -2.4648881, -2.9629678, -1.693445, -2.690806,
+        -2.9629678, -1.693445, -2.690806, -2.5291807, -1.8565572, -2.8342231, -2.5291807, -1.8565572,
+        -2.8342231, -2.0901215, -2.0553099, -2.889628, -2.0901215, -2.0553099, -2.889628, -1.662663,
+        -2.2820653, -2.8548915, -1.662663, -2.2820653, -2.8548915, -1.2632323, -2.5281093, -2.7313486,
+        -1.2632323, -2.5281093, -2.7313486, -0.90717922, -2.7839864, -2.5237469, -0.90717922, -2.7839864,
+        -2.5237469, -0.60818677, -3.0398636, -2.2400644, -0.60818677, -3.0398636, -2.2400644, -0.37774498,
+        -3.2859075, -1.8912029, -0.37774498, -3.2859075, -1.8912029, -0.22470956, -3.512663, -1.490569,
+        -0.22470956, -3.512663, -1.490569, -0.15496172, -3.7114157, -1.0535589, -0.15496172, -3.7114157,
+        -1.0535589, -0.17118169, -3.8745279, -0.59696642, -0.17118169, -3.8745279, -0.59696642, -0.27274626,
+        -3.9957312, -0.13833826, -0.27274626, -3.9957312, -0.13833826, -0.45575226, -4.0703678, 0.30470071,
+        -0.45575226, -4.0703678, 0.30470071, -0.71316688, -4.0955695, 0.71512484, -0.71316688, -4.0955695,
+        0.71512484, -1.035098, -4.0703678, 1.0771616, -1.035098, -4.0703678, 1.0771616, -1.4091737,
+        -3.9957312, 1.3768983, -1.4091737, -3.9957312, 1.3768983, -1.8210186, -3.8745279, 1.6028162,
+        -1.8210186, -3.8745279, 1.6028162, -2.2548058, -3.7114157, 1.7462332, -2.2548058, -3.7114157,
+        1.7462332, -2.693865, -3.512663, 1.8016381, -2.693865, -3.512663, 1.8016381, -3.1213234,
+        -3.2859075, 1.7669016, -3.1213234, -3.2859075, 1.7669016, -3.5207541, -3.0398636, 1.6433587,
+        -3.5207541, -3.0398636, 1.6433587, -3.8768072, -2.7839864, 1.4357571,]
+    spot_color = [
+        0.9, 0.5, 0.1,]
+    skeleton = [
+        0.52057446, 0.87758256, 0.0, 1.0, 0.0, 0.0, 0.50135305, 1.9556819,
+        0.29552022, 0.52057446, 0.87758256, 0.0,]
+    skeleton_colors = [
+        0.25, 0.5, 0.75, 1.0, 0.5, 0.0, 0.25, 0.5,
+        0.75, 1.0, 0.5, 0.0,]
+    plane_line = [
+        1.6221877, -1.4513673, -0.10972654, -1.955521, 0.78470066, -0.55694013, -1.0610939, -1.4513673,
+        1.2319143, 0.72776052, 0.78470066, -1.8985809, -1.955521, 0.78470066, -0.55694013, -1.0610939,
+        -1.4513673, 1.2319143, 1.6221877, -1.4513673, -0.10972654, 0.72776052, 0.78470066, -1.8985809,]
+    plane_mesh = [
+        0.72776052, 0.78470066, -1.8985809, -1.955521, 0.78470066, -0.55694013, -1.0610939, -1.4513673,
+        1.2319143, 0.72776052, 0.78470066, -1.8985809, -1.0610939, -1.4513673, 1.2319143, 1.6221877,
+        -1.4513673, -0.10972654,]
+    axes_colors = [
+        0.1, 0.2, 0.30000001, 0.1, 0.2, 0.30000001, 0.40000001, 0.5,
+        0.60000002, 0.40000001, 0.5, 0.60000002, 0.69999999, 0.80000001, 0.89999998, 0.69999999,
+        0.80000001, 0.89999998,]
+    arrow_line = [
+        1.0, 2.0, 3.0, 1.8333333, 3.6666667, 1.3333333,]
+    arrow_cone = [
+        2.0, 4.0, 1.0, 2.0, 4.0, 1.0, 2.0, 4.0,
+        1.0, 2.0, 4.0, 1.0, 2.0, 4.0, 1.0, 2.0,
+        4.0, 1.0, 1.85, 3.75, 1.425, 1.9494402, 3.6527907, 1.3775108,
+        1.8884247, 3.5747575, 1.2689699, 1.7512748, 3.6237396, 1.249377, 1.727527, 3.7320454,
+        1.3458089, 1.85, 3.75, 1.425, 1.8333333, 3.6666667, 1.3333333, 1.8333333,
+        3.6666667, 1.3333333, 1.8333333, 3.6666667, 1.3333333, 1.8333333, 3.6666667, 1.3333333,
+        1.8333333, 3.6666667, 1.3333333, 1.85, 3.75, 1.425, 1.9494402, 3.6527907,
+        1.3775108, 1.8884247, 3.5747575, 1.2689699, 1.7512748, 3.6237396, 1.249377, 1.727527,
+        3.7320454, 1.3458089, 1.85, 3.75, 1.425,]
+    arrow_color = [
+        0.2, 0.3, 0.4,]
+    arrow_line2 = [
+        1.0, 2.0, 3.0, 1.4, 2.8, 2.2,]
+    arrow_cone2 = [
+        1.5, 3.0, 2.0, 1.5, 3.0, 2.0, 1.5, 3.0,
+        2.0, 1.5, 3.0, 2.0, 1.5, 3.0, 2.0, 1.5,
+        3.0, 2.0, 1.404, 2.82, 2.222, 1.4278657, 2.7966698, 2.2106026,
+        1.4132219, 2.7779418, 2.1845528, 1.3803059, 2.7896975, 2.1798505, 1.3746065, 2.8156909,
+        2.2029941, 1.404, 2.82, 2.222, 1.4, 2.8, 2.2, 1.4,
+        2.8, 2.2, 1.4, 2.8, 2.2, 1.4, 2.8, 2.2,
+        1.4, 2.8, 2.2, 1.404, 2.82, 2.222, 1.4278657, 2.7966698,
+        2.2106026, 1.4132219, 2.7779418, 2.1845528, 1.3803059, 2.7896975, 2.1798505, 1.3746065,
+        2.8156909, 2.2029941, 1.404, 2.82, 2.222,]
+    arrow_cone3 = [
+        1.0, 0.5, 3.0, 1.0, 0.5, 3.0, 1.0, 0.5,
+        3.0, 1.0, 0.5, 3.0, 1.0, 0.5, 3.0, 1.0,
+        0.5, 3.0, 1.0, 0.8, 2.97, 1.0285317, 0.8, 2.9907295,
+        1.0176336, 0.8, 3.0242705, 0.98236644, 0.8, 3.0242705, 0.9714683, 0.8,
+        2.9907295, 1.0, 0.8, 2.97, 1.0, 0.8, 3.0, 1.0,
+        0.8, 3.0, 1.0, 0.8, 3.0, 1.0, 0.8, 3.0,
+        1.0, 0.8, 3.0, 1.0, 0.8, 2.97, 1.0285317, 0.8,
+        2.9907295, 1.0176336, 0.8, 3.0242705, 0.98236644, 0.8, 3.0242705, 0.9714683,
+        0.8, 2.9907295, 1.0, 0.8, 2.97,]
+    normals = [
+        -1.0, 2.0, 0.5, -1.0993347, 1.809172, 0.95135057, -0.25040373, 2.5341914,
+        0.89082605, -0.40621471, 2.416137, 1.3510282, -2.2627525, 3.5086131, 0.8599208, -2.2241619,
+        3.4237189, 1.3511475,]
+    tangents = [
+        -1.0, 2.0, 0.5, -0.62520188, 2.2670958, 0.69541299, -0.25040373, 2.5341914,
+        0.89082605, -0.56609184, 2.9113448, 0.98080623, -2.2627525, 3.5086131, 0.8599208, -2.4267399,
+        3.9555361, 1.0127859,]
+    rect_line = [
+        -0.505186, 3.141588, -2.1639145, 2.4052415, 3.141588, -1.4363076, 2.505186, 2.858412,
+        -1.8360855, -0.4052415, 2.858412, -2.5636924, -0.505186, 3.141588, -2.1639145,]
+    rect_mesh = [
+        -0.505186, 3.141588, -2.1639145, 2.4052415, 3.141588, -1.4363076, 2.505186, 2.858412,
+        -1.8360855, -0.505186, 3.141588, -2.1639145, 2.505186, 2.858412, -1.8360855, -0.4052415,
+        2.858412, -2.5636924,]
+    rect_color = [
+        1.0, 0.5, 0.25,]
+
+    # BoxHelper.js:63 update (Box3.setFromObject) and :116 setFromObject.
+    mesh = Mesh(BoxGeometry(width=1.0, height=2.0, depth=3.0), MeshBasicMaterial())
+    mesh.position = Vec3(1.0, 2.0, 3.0)
+    box = BoxHelper(mesh)
+    geometry = box.geometry
+    mesh.position = Vec3(-1.0, 0.5, 2.0)
+    mesh.rotation = Euler(0.3, 0.2, 0.1)
+    mesh.scale = Vec3(2.0, 1.0, 1.0)
+    @test Diff3D.helper_update!(box) === box
+    @test box.geometry === geometry && length(geometry.positions) == 72
+    @test _he_close(_he_bounds(_he_world(box)), box_update)
+    other = Mesh(SphereGeometry(radius=0.5), MeshBasicMaterial())
+    other.position = Vec3(3.0, -1.0, 0.0)
+    Diff3D.helper_update!(box, other)
+    @test _he_close(_he_bounds(_he_world(box)), box_set)
+    # The new object is the one later updates follow.
+    other.position = Vec3(3.0, -1.0, 1.0)
+    Diff3D.helper_update!(box)
+    @test _he_close(_he_bounds(_he_world(box)), box_set .+ [0, 0, 1, 0, 0, 1])
+
+    # Box3Helper.js:54 updateMatrixWorld reads helper.box.
+    b3 = Box3Helper(Box3(Vec3(-1.0, -1.0, -1.0), Vec3(1.0, 1.0, 1.0)))
+    Diff3D.helper_update!(b3, Box3(Vec3(0.5, -2.0, 1.0), Vec3(2.0, 3.0, 1.5)))
+    @test _he_close(_he_bounds(_he_world(b3)), box3)
+
+    # CameraHelper.js:229 update after the camera moves and changes fov/far,
+    # :167 setColors; both styles.
+    cam = PerspectiveCamera(fov=deg2rad(50.0), aspect=1.5, near=0.5, far=10.0)
+    cam.position = Vec3(1.0, 2.0, 5.0)
+    ch = CameraHelper(cam; style=:threejs)
+    chbox = CameraHelper(cam)
+    cam.position = Vec3(-2.0, 1.0, 4.0)
+    cam.target = Vec3(0.5, 0.0, 0.0)
+    cam.fov = deg2rad(35.0)
+    cam.far = 20.0
+    Diff3D.helper_update!(ch)
+    Diff3D.helper_update!(chbox)
+    @test _he_close(_he_world(ch), camera; atol=1e-5)
+    @test chbox.geometry.positions == CameraHelper(cam).geometry.positions
+    hex(h) = Color3(srgb_to_linear(((h >> 16) & 0xff) / 255),
+                    srgb_to_linear(((h >> 8) & 0xff) / 255), srgb_to_linear((h & 0xff) / 255))
+    Diff3D.helper_set_colors!(ch, hex(0x112233), hex(0x445566), hex(0x778899), hex(0xaabbcc),
+                       hex(0xddeeff))
+    @test _he_close(get_attribute(ch.geometry, :color).data, camera_colors)
+    # The colours survive the next update.
+    Diff3D.helper_update!(ch)
+    @test _he_close(get_attribute(ch.geometry, :color).data, camera_colors)
+    @test_throws ArgumentError Diff3D.helper_set_colors!(chbox, hex(0x112233), hex(0x445566),
+                                                  hex(0x778899), hex(0xaabbcc), hex(0xddeeff))
+    ortho = OrthographicCamera(left=-2.0, right=2.0, top=1.5, bottom=-1.5, near=0.1, far=50.0)
+    ortho.position = Vec3(0.0, 3.0, 3.0)
+    och = CameraHelper(ortho; style=:threejs)
+    ortho.zoom = 2.0
+    ortho.position = Vec3(1.0, 1.0, 4.0)
+    Diff3D.helper_update!(och)
+    @test _he_close(_he_world(och), camera_ortho; atol=1e-5)
+
+    # DirectionalLightHelper.js:119 update: plane and target line follow the
+    # light and its target; without a colour the lines take the light's.
+    dl = DirectionalLight(color=Color3(1.0, 0.5, 0.0))
+    dl.position = Vec3(2.0, 3.0, 1.0)
+    dh = DirectionalLightHelper(dl, 0.5)
+    dl.position = Vec3(-1.0, 4.0, 2.0)
+    dl.target = Vec3(1.0, 0.0, -1.0)
+    dl.color = Color3(0.2, 0.4, 0.6)
+    Diff3D.helper_update!(dh)
+    @test _he_close(_he_world(dh), dir)
+    @test _he_close([dh.material.color.r, dh.material.color.g, dh.material.color.b], dir_color)
+
+    # HemisphereLightHelper.js:96 update: colours and lookAt(-position).
+    hl = HemisphereLight(color=Color3(1.0, 0.0, 0.0), ground_color=Color3(0.0, 0.0, 1.0))
+    hl.position = Vec3(0.0, 1.0, 0.0)
+    hh = HemisphereLightHelper(hl, 0.75)
+    hl.position = Vec3(2.0, 1.0, -1.0)
+    hl.color = Color3(0.1, 0.9, 0.3)
+    hl.ground_color = Color3(0.7, 0.2, 0.5)
+    Diff3D.helper_update!(hh)
+    @test _he_close(_he_world(hh), hemi)
+    @test _he_close(get_attribute(hh.geometry, :color).data, hemi_colors)
+
+    # PointLightHelper.js:79 update (colour); the matrix is the light's.
+    pl = PointLight(color=Color3(0.0, 1.0, 0.0))
+    pl.position = Vec3(1.0, 1.0, 1.0)
+    ph = PointLightHelper(pl, 0.5)
+    pl.position = Vec3(-2.0, 0.5, 3.0)
+    pl.color = Color3(0.3, 0.6, 0.9)
+    Diff3D.helper_update!(ph)
+    @test _he_close(_he_world(ph), point)
+    @test _he_close([ph.material.color.r, ph.material.color.g, ph.material.color.b], point_color)
+
+    # SpotLightHelper.js:109 update: cone scale from angle and distance,
+    # lookAt(target), colour.
+    sl = SpotLight(distance=5.0, angle=π / 6)
+    sl.position = Vec3(0.0, 3.0, 0.0)
+    sh = SpotLightHelper(sl)
+    sl.position = Vec3(1.0, 4.0, 2.0)
+    sl.target = Vec3(-1.0, 0.0, 0.5)
+    sl.angle = 0.3
+    sl.distance = 8.0
+    sl.color = Color3(0.9, 0.5, 0.1)
+    Diff3D.helper_update!(sh)
+    @test _he_close(_he_world(sh), spot; atol=1e-4)
+    @test _he_close([sh.material.color.r, sh.material.color.g, sh.material.color.b], spot_color)
+
+    # SkeletonHelper.js:99 updateMatrixWorld (bone world positions) and :141
+    # setColors.
+    b0, b1, b2 = Bone(), Bone(), Bone()
+    add!(b0, b1); add!(b1, b2)
+    b1.position = Vec3(0.0, 1.0, 0.0)
+    b2.position = Vec3(0.0, 1.0, 0.0)
+    skh = SkeletonHelper(Skeleton([b0, b1, b2]))
+    b0.position = Vec3(1.0, 0.0, 0.0)
+    b0.rotation = Euler(0.0, 0.0, 0.5)
+    b1.rotation = Euler(0.3, 0.0, 0.0)
+    b2.position = Vec3(0.5, 1.0, 0.0)
+    Diff3D.helper_update!(skh)
+    @test _he_close(_he_world(skh), skeleton)
+    Diff3D.helper_set_colors!(skh, Color3(0.25, 0.5, 0.75), Color3(1.0, 0.5, 0.0))
+    @test _he_close(get_attribute(skh.geometry, :color).data, skeleton_colors)
+
+    # PlaneHelper.js:67 updateMatrixWorld reads helper.plane and helper.size.
+    plane0 = Plane(Vec3(0.0, 0.0, 1.0), -1.0)
+    plane1 = Plane(normalize(Vec3(1.0, 2.0, 2.0)), 0.5)
+    plh = PlaneHelper(plane0, 2.0; style=:threejs)
+    Diff3D.helper_update!(plh, plane1; size=3.0)
+    @test _he_close(_he_world(plh), plane_line)
+    @test _he_close(_he_world(_he_part(plh, "PlaneHelperMesh")), plane_mesh)
+    plbox = PlaneHelper(plane0, 2.0)
+    Diff3D.helper_update!(plbox, plane1; size=3.0)
+    @test plbox.geometry.positions == PlaneHelper(plane1, 3.0).geometry.positions
+
+    # AxesHelper.js:59 setColors writes both vertices of each axis.
+    ax = AxesHelper(2.0)
+    Diff3D.helper_set_colors!(ax, Color3(0.1, 0.2, 0.3), Color3(0.4, 0.5, 0.6), Color3(0.7, 0.8, 0.9))
+    @test _he_close(get_attribute(ax.geometry, :color).data, axes_colors)
+    @test Diff3D.helper_update!(ax) === ax
+
+    # ArrowHelper.js:91 setDirection, :122 setLength, :138 setColor.
+    arrow = ArrowHelper(Vec3(0.0, 0.0, 1.0), Vec3(1.0, 2.0, 3.0), 2.0)
+    line, cone = _he_part(arrow, "ArrowHelperLine"), _he_part(arrow, "ArrowHelperCone")
+    @test Diff3D.helper_set_direction!(arrow, normalize(Vec3(1.0, 2.0, -2.0))) === arrow
+    Diff3D.helper_set_length!(arrow, 3.0; head_length=0.5, head_width=0.25)
+    Diff3D.helper_set_color!(arrow, Color3(0.2, 0.3, 0.4))
+    @test _he_part(arrow, "ArrowHelperLine") === line
+    @test _he_close(_he_world(line), arrow_line)
+    @test _he_cone_close(_he_world(cone), arrow_cone)
+    @test _he_close([cone.material.color.r, cone.material.color.g, cone.material.color.b],
+                    arrow_color)
+    @test line.material.color == cone.material.color
+    Diff3D.helper_set_length!(arrow, 1.5)
+    @test _he_close(_he_world(line), arrow_line2)
+    @test _he_cone_close(_he_world(cone), arrow_cone2)
+    Diff3D.helper_set_direction!(arrow, Vec3(0.0, -1.0, 0.0))
+    @test _he_cone_close(_he_world(cone), arrow_cone3)
+
+    # VertexNormalsHelper.js:94 and VertexTangentsHelper.js:78 update.
+    g = BufferGeometry(Float64[0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[0, 0, 1, 0, 0.6, 0.8, 0.6, 0, 0.8],
+                       Float64[], [1, 2, 3], 3, 1)
+    set_attribute!(g, :tangent, Float64[1, 0, 0, 1, 0, 1, 0, 1, 0.6, 0.8, 0, -1], 4)
+    m = Mesh(g, MeshBasicMaterial())
+    m.position = Vec3(1.0, 0.0, 0.0)
+    hn = VertexNormalsHelper(m, 0.5)
+    ht = VertexTangentsHelper(m, 0.5)
+    m.position = Vec3(-1.0, 2.0, 0.5)
+    m.rotation = Euler(0.4, -0.2, 0.7)
+    m.scale = Vec3(1.0, 2.0, 0.5)
+    Diff3D.helper_update!(hn); Diff3D.helper_update!(ht)
+    @test _he_close(_he_world(hn), normals)
+    @test _he_close(_he_world(ht), tangents)
+
+    # RectAreaLightHelper.js:74 updateMatrixWorld: size, frame and the colour
+    # light.color * intensity scaled to at most 1.
+    rl = RectAreaLight(width=2.0, height=1.0)
+    rl.position = Vec3(0.0, 2.0, 3.0)
+    rh = RectAreaLightHelper(rl)
+    rl.position = Vec3(1.0, 3.0, -2.0)
+    rl.target = Vec3(0.5, 0.0, 0.0)
+    rl.width = 3.0
+    rl.height = 0.5
+    rl.color = Color3(0.8, 0.4, 0.2)
+    rl.intensity = 2.0
+    Diff3D.helper_update!(rh)
+    @test _he_close(_he_world(rh), rect_line)
+    @test _he_close(_he_world(_he_part(rh, "RectAreaLightHelperMesh")), rect_mesh)
+    @test _he_close([rh.material.color.r, rh.material.color.g, rh.material.color.b], rect_color)
+end
+
+@testset "Helper updates keep the helper's objects and reject what they cannot show" begin
+    light = PointLight()
+    helper = PointLightHelper(light, 0.5; color=Color3(1.0, 0.0, 0.0))
+    material_opacity = LineBasicMaterial(color=Color3(1.0, 0.0, 0.0), opacity=0.5)
+    helper.material = material_opacity
+    helper.position = Vec3(0.0, 0.0, 1.0)
+    light.color = Color3(0.0, 0.0, 1.0)
+    Diff3D.helper_update!(helper)
+    # An explicit colour is kept (PointLightHelper.js:85 `this.color`), and so
+    # are the rest of the material and the helper's own transform.
+    @test helper.material === material_opacity
+    @test helper.position == Vec3(0.0, 0.0, 1.0)
+    @test_throws ArgumentError Diff3D.helper_update!(helper, DirectionalLight())
+    @test_throws ArgumentError Diff3D.helper_update!(LineSegments(BufferGeometry(), LineBasicMaterial()))
+    @test_throws ArgumentError Diff3D.helper_update!(GridHelper(); size=2.0)
+    @test Diff3D.helper_update!(GridHelper()) isa LineSegments
+    @test_throws ArgumentError Diff3D.helper_set_colors!(GridHelper(), Color3(1.0, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.helper_set_colors!(AxesHelper(), Color3(1.0, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.helper_set_direction!(AxesHelper(), Vec3(1.0, 0.0, 0.0))
+    @test_throws ArgumentError Diff3D.helper_set_direction!(ArrowHelper(), Vec3(0.0, 0.0, 0.0))
+    # A rejected update leaves the helper as it was.
+    plane = PlaneHelper(Plane(Vec3(0.0, 0.0, 1.0), -1.0), 2.0)
+    before = copy(plane.geometry.positions)
+    @test_throws ArgumentError Diff3D.helper_update!(plane, Plane(Vec3(0.0, 0.0, 0.0), 0.0))
+    @test_throws ArgumentError Diff3D.helper_update!(plane; size=Inf)
+    @test plane.geometry.positions == before
+    Diff3D.helper_update!(plane)
+    @test plane.geometry.positions == before
+    # LightProbeHelper: helper_update! re-bakes with the last probe and size.
+    probe = LightProbe()
+    lp = LightProbeHelper(probe, 2.0)
+    expected = copy(get_attribute(lp.geometry, :color).data)
+    probe.intensity = 3.0
+    Diff3D.helper_update!(lp)
+    @test get_attribute(lp.geometry, :color).data ≈ 3 .* expected
+    @test lp.scale == Vec3(2.0, 2.0, 2.0)
+end
+
+# Builds a light with a helper in a scene and returns weak references only.
+function _he_helper_scene()
+    scene = Scene()
+    light = SpotLight()
+    helper = SpotLightHelper(light)
+    add!(scene, light)
+    add!(scene, helper)
+    child = PointLight()
+    child_helper = PointLightHelper(child)
+    add!(child, child_helper)
+    return WeakRef(scene), WeakRef(light), WeakRef(helper), WeakRef(child), WeakRef(child_helper)
+end
+
+function _he_orphan_helper()
+    light = PointLight()
+    return PointLightHelper(light), WeakRef(light)
+end
+
+@testset "Helpers and their subjects are collected with their scene" begin
+    refs = _he_helper_scene()
+    GC.gc(); GC.gc()
+    @test all(r -> r.value === nothing, refs)
+    # The helper does not keep its subject alive: once the light is gone an
+    # update says so instead of drawing a stale light.
+    helper, light_ref = _he_orphan_helper()
+    GC.gc(); GC.gc()
+    @test light_ref.value === nothing
+    @test_throws ArgumentError Diff3D.helper_update!(helper)
+end
+
+@testset "Helper records are safe to use from several threads" begin
+    lights = [PointLight() for _ in 1:32]
+    helpers = Vector{Any}(undef, 32)
+    Threads.@threads for i in 1:32
+        helpers[i] = PointLightHelper(lights[i], 0.25)
+        lights[i].position = Vec3(Float64(i), 0.0, 0.0)
+        Diff3D.helper_update!(helpers[i])
+    end
+    @test all(i -> _he_bounds(helpers[i].geometry.positions)[1] ≈ i - 0.25, 1:32)
+end
