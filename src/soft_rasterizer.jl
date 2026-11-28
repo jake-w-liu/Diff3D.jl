@@ -802,10 +802,6 @@ function _soft_check_blending(material::AbstractMaterial)
     # image model has no primitive for.
     material_wireframe(material) &&
         throw(ArgumentError("soft_render_scene draws filled triangles and cannot apply wireframe; use render!"))
-    # Material clipping planes discard fragments, which per-face soft coverage
-    # cannot represent.
-    isempty(material_clipping_planes(material)) ||
-        throw(ArgumentError("soft_render_scene cannot apply material clipping_planes; use render!"))
     return nothing
 end
 
@@ -821,15 +817,17 @@ function _soft_material_draws_opaque(material::AbstractMaterial, geo::BufferGeom
          _has_alpha_map(_material_field(material, :alpha_map)))
     opacity = Float64(material_opacity(material))
     alpha_test = material_alpha_test(material)
-    if material_transparent(material) && (opacity < 1.0 || texture_alpha)
-        throw(ArgumentError("soft_render_scene draws opaque faces and cannot blend a transparent material with opacity < 1 or texture alpha; use render!"))
-    end
     if alpha_test > 0.0 && texture_alpha
         throw(ArgumentError("soft_render_scene cannot apply alpha_test to texture alpha per fragment; use render!"))
     end
     # three.js discards every fragment whose alpha (here the opacity) is below
-    # alphaTest (alphatest_fragment.glsl.js); render! then draws nothing.
-    return opacity >= alpha_test
+    # alphaTest (alphatest_fragment.glsl.js); render! then draws nothing, also
+    # for a transparent material.
+    opacity < alpha_test && return false
+    if material_transparent(material) && (opacity < 1.0 || texture_alpha)
+        throw(ArgumentError("soft_render_scene draws opaque faces and cannot blend a transparent material with opacity < 1 or texture alpha; use render!"))
+    end
+    return true
 end
 
 @inline _soft_near_value(v::Vec4, eps) =
@@ -1362,6 +1360,11 @@ end
     # frontFaceCW; an InstancedMesh passes the flip of its object matrix).
     side = material_side(material)
     mirrored = face_flip === nothing ? _world_mirrors_faces(world) : face_flip
+    planes = material_clipping_planes(material)
+    extra_offset = vertex_offset + geo.n_vertices
+    # Polygon buffers for clipped faces, shared by the faces of this mesh.
+    poly = isempty(planes) ? _SOFT_NO_POLYGON : Vector{Vec3{Float64}}(undef, length(planes) + 3)
+    next = isempty(planes) ? _SOFT_NO_POLYGON : Vector{Vec3{Float64}}(undef, length(planes) + 3)
     for face in selected
         i1,i2,i3 = get_face(geo,face)
         if side !== :double
@@ -1373,11 +1376,86 @@ end
                 ortho_dir) != mirrored
             (side === :front ? !front_facing : front_facing) && continue
         end
+        if !isempty(planes)
+            extra_offset, face_offset = _soft_append_clipped_face!(
+                vertices, faces, colors, planes, poly, next,
+                vertices[vertex_offset+i1], vertices[vertex_offset+i2],
+                vertices[vertex_offset+i3],
+                (i1+vertex_offset,i2+vertex_offset,i3+vertex_offset),
+                face_colors[face], extra_offset, face_offset)
+            continue
+        end
         face_offset += 1
         faces[face_offset] = (i1+vertex_offset,i2+vertex_offset,i3+vertex_offset)
         colors[face_offset] = face_colors[face]
     end
-    return vertex_offset+geo.n_vertices, face_offset
+    return extra_offset, face_offset
+end
+
+# Material clipping planes keep the points with plane distance >= 0 on every
+# plane (three.js clipping_planes_fragment.glsl.js, clipIntersection false, as
+# render!'s _clip_keep). That kept set is convex, so instead of discarding
+# fragments the face itself is clipped against each plane (Sutherland-Hodgman)
+# and the kept polygon is appended as a fan of flat-coloured triangles over new
+# vertices. A face entirely inside keeps its original vertex indices; one
+# entirely outside appends nothing. With k planes a face yields at most k + 1
+# triangles over k + 3 new vertices, the bound `_soft_clip_bounds` reserves
+# per face. `poly` and `next` hold k + 3 vertices each.
+const _SOFT_NO_POLYGON = Vec3{Float64}[]
+
+# (extra vertices, faces) reserved for the `n_faces` drawn faces of a mesh.
+@inline function _soft_clip_bounds(material::AbstractMaterial, n_faces::Int)
+    k = length(material_clipping_planes(material))
+    iszero(k) && return 0, n_faces
+    return _geometry_checked_mul(n_faces, k + 3, "soft_render_scene clipped vertex count"),
+           _geometry_checked_mul(n_faces, k + 1, "soft_render_scene clipped face count")
+end
+
+function _soft_append_clipped_face!(vertices, faces, colors, planes, poly, next,
+                                    w1::Vec3, w2::Vec3, w3::Vec3,
+                                    indices::NTuple{3,Int}, color,
+                                    extra_offset::Int, face_offset::Int)
+    d1 = minimum(pl -> plane_distance_to_point(pl, w1), planes)
+    d2 = minimum(pl -> plane_distance_to_point(pl, w2), planes)
+    d3 = minimum(pl -> plane_distance_to_point(pl, w3), planes)
+    if d1 >= 0 && d2 >= 0 && d3 >= 0
+        face_offset += 1
+        faces[face_offset] = indices
+        colors[face_offset] = color
+        return extra_offset, face_offset
+    end
+    # Each plane adds at most one vertex to the convex polygon.
+    poly[1] = w1; poly[2] = w2; poly[3] = w3
+    n = 3
+    for pl in planes
+        m = 0
+        for k in 1:n
+            a = poly[k]
+            b = poly[k == n ? 1 : k + 1]
+            da = plane_distance_to_point(pl, a)
+            db = plane_distance_to_point(pl, b)
+            if da >= 0
+                m += 1; next[m] = a
+            end
+            if (da >= 0) != (db >= 0)
+                t = da / (da - db)
+                m += 1; next[m] = a + (b - a) * t
+            end
+        end
+        poly, next = next, poly
+        n = m
+        n < 3 && return extra_offset, face_offset
+    end
+    base = extra_offset
+    for k in 1:n
+        vertices[base+k] = poly[k]
+    end
+    for k in 2:n-1
+        face_offset += 1
+        faces[face_offset] = (base+1, base+k, base+k+1)
+        colors[face_offset] = color
+    end
+    return base + n, face_offset
 end
 
 function _soft_append_instances!(vertices, faces, colors, face_colors,
@@ -1407,12 +1485,19 @@ Every extracted face is an opaque filled triangle, so extraction keeps exactly
 the faces `render!` draws that way: faces culled by the material `side` (the
 transformed winding as seen from the camera, flipped for a mirrored object
 matrix) are dropped, and a mesh whose opacity is below its `alpha_test` (with
-no texture alpha) is skipped, as `render!` draws nothing for it. A material
-that `render!` would draw some other way raises an `ArgumentError`: `wireframe`,
-material `clipping_planes`, `alpha_test` against texture alpha, a `transparent`
-material with opacity below 1 or texture alpha, `alpha_hash`, a bump map, and
-blending other than `:normal`. A `transparent` material with opacity 1 and no
-texture alpha blends to the same image as an opaque one and is drawn.
+no texture alpha) is skipped, as `render!` draws nothing for it. Material
+`clipping_planes` clip each face geometrically to the kept region (plane
+distance >= 0 for every plane, where `render!` discards fragments), so the
+extracted triangles cover exactly the pixels `render!` keeps. A material that
+`render!` would draw some other way raises an `ArgumentError`: `wireframe`
+(lines), `alpha_test` against texture alpha (per-fragment discard), a
+`transparent` material with opacity below 1 or texture alpha (the soft image
+is a coverage-and-depth softmax with no blend over the surfaces behind;
+scaling a face's coverage by its opacity would not blend either, since in the
+sharp limit the nearest covering face takes the pixel whatever its weight),
+`alpha_hash`, a bump map, and blending other than `:normal`. A `transparent`
+material with opacity 1 and no texture alpha blends to the same image as an
+opaque one and is drawn.
 Scene extraction uses `Float64` geometry and colors. For derivatives with
 respect to geometry or cameras, use [`soft_render`](@ref) or
 [`differentiable_render`](@ref) with explicit parametric inputs.
@@ -1474,10 +1559,13 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         selected = _draw_face_range(geo)
         isempty(selected) && continue
         _soft_material_draws_opaque(mesh.material, geo) || continue
+        extra_vertices, mesh_faces = _soft_clip_bounds(mesh.material, length(selected))
         total_vertices = _geometry_checked_add(
-            total_vertices, geo.n_vertices, "soft_render_scene vertex count")
+            total_vertices, _geometry_checked_add(geo.n_vertices, extra_vertices,
+                                                  "soft_render_scene vertex count"),
+            "soft_render_scene vertex count")
         total_faces = _geometry_checked_add(
-            total_faces, length(selected), "soft_render_scene face count")
+            total_faces, mesh_faces, "soft_render_scene face count")
         max_mesh_faces = max(max_mesh_faces, geo.n_faces)
     end
     for object in instanced
@@ -1489,8 +1577,11 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         count = length(object.instance_matrices)
         (isempty(selected) || iszero(count)) && continue
         _soft_material_draws_opaque(_instanced_material(object), geo) || continue
-        vertices = _geometry_checked_mul(geo.n_vertices,count,"soft_render_scene instance vertex count")
-        faces = _geometry_checked_mul(length(selected),count,"soft_render_scene instance face count")
+        extra_vertices, instance_faces = _soft_clip_bounds(_instanced_material(object), length(selected))
+        vertices = _geometry_checked_mul(
+            _geometry_checked_add(geo.n_vertices, extra_vertices, "soft_render_scene instance vertex count"),
+            count,"soft_render_scene instance vertex count")
+        faces = _geometry_checked_mul(instance_faces,count,"soft_render_scene instance face count")
         total_vertices = _geometry_checked_add(total_vertices,vertices,"soft_render_scene vertex count")
         total_faces = _geometry_checked_add(total_faces,faces,"soft_render_scene face count")
         max_mesh_faces = max(max_mesh_faces,geo.n_faces)
@@ -1524,7 +1615,9 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         vert_offset,face_offset = _soft_append_instances!(all_verts,all_faces,all_colors,face_colors,
             object,materials,lights,camera_position,view,ortho_dir,vert_offset,face_offset)
     end
-    # Side culling can leave fewer faces than the upper bound allocated above.
+    # Side culling and clipping can leave fewer vertices and faces than the
+    # upper bounds allocated above.
+    _soft_resize_buffer!(all_verts, vert_offset)
     _soft_resize_buffer!(all_faces, face_offset)
     _soft_resize_buffer!(all_colors, face_offset)
 

@@ -166,6 +166,10 @@ end
             ("front side seen from behind", red_plane(MeshBasicMaterial(color=red); flip=true)),
             ("back side seen from the front", red_plane(MeshBasicMaterial(color=red, side=:back))),
             ("alpha_test above opacity", red_plane(MeshBasicMaterial(color=red, opacity=0.3, alpha_test=0.5))),
+            # alphatest_fragment.glsl.js discards before blending, so a transparent
+            # material below its alpha_test draws nothing either.
+            ("transparent below alpha_test",
+             red_plane(MeshBasicMaterial(color=red, transparent=true, opacity=0.3, alpha_test=0.5))),
             ("instanced back side seen from the front",
              InstancedMesh(PlaneGeometry(width=2.0, height=2.0),
                            MeshBasicMaterial(color=red, side=:back), 1)))
@@ -196,11 +200,119 @@ end
             ("transparent opacity 0.25", MeshBasicMaterial(color=red, transparent=true, opacity=0.25)),
             ("transparent alpha map", MeshBasicMaterial(color=red, transparent=true, alpha_map=alpha)),
             ("wireframe", MeshBasicMaterial(color=red, wireframe=true)),
-            ("clipping planes", MeshBasicMaterial(color=red,
-                                                  clipping_planes=[Plane(Vec3(-1.0, 0.0, 0.0), 0.0)])),
             ("alpha_test with alpha map", MeshBasicMaterial(color=red, alpha_test=0.5, alpha_map=alpha)))
         @testset "$label" begin
             @test_throws ArgumentError soft_vs_hard(red_plane(material))
+        end
+    end
+end
+
+@testset "soft_render_scene clips faces by material clipping planes" begin
+    # three.js clipping_planes_fragment.glsl.js discards a fragment with
+    # dot(plane.normal, p) + constant < 0 for any plane (clipIntersection false),
+    # as render! does. Extraction clips each face to the kept region instead, so
+    # at a sharp sigma/gamma the soft image keeps exactly the pixels render! keeps.
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=50.0)
+    camera.position = Vec3(0.0, 0.0, 4.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    red = Color3(1.0, 0.0, 0.0)
+    for planes in ([Plane(Vec3(-1.0, 0.0, 0.0), 0.0)],                   # keep x <= 0
+                   [Plane(Vec3(-1.0, 0.0, 0.0), 0.3), Plane(Vec3(0.0, 1.0, 0.0), 0.2)],
+                   [Plane(Diff3D.normalize(Vec3(1.0, 1.0, 0.0)), 0.1)])
+        for object in (Mesh(PlaneGeometry(width=2.0, height=2.0, width_segments=3,
+                                          height_segments=2),
+                            MeshBasicMaterial(color=red, clipping_planes=planes)),
+                       InstancedMesh(PlaneGeometry(width=2.0, height=2.0),
+                                     MeshBasicMaterial(color=red, clipping_planes=planes), 1))
+            scene = Scene(background=Color3(0.0, 0.0, 0.0))
+            add!(scene, object)
+            rt = RenderTarget(24, 24)
+            render!(rt, scene, camera)
+            soft = soft_render_scene(scene, camera, 24, 24; sigma=1e-4, gamma=1e-4)
+            hard = rt.color[:, :, 1]
+            # Pixels whose centre lies within a pixel of a clip line can differ by
+            # the soft edge; every other pixel agrees.
+            interior = [all(hard[max(i - 1, 1):min(i + 1, 24), max(j - 1, 1):min(j + 1, 24)] .==
+                            hard[i, j]) for i in 1:24, j in 1:24]
+            @test count(interior) > 300
+            @test count(>(0.5), hard) > 20
+            @test all(abs.(soft[:, :, 1] .- hard)[interior] .< 1e-3)
+        end
+    end
+    # Fully clipped away: nothing but the background.
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    add!(scene, Mesh(PlaneGeometry(), MeshBasicMaterial(color=red,
+                                                        clipping_planes=[Plane(Vec3(1.0, 0.0, 0.0), -10.0)])))
+    @test all(iszero, soft_render_scene(scene, camera, 8, 8))
+end
+
+# Centre pixel of a camera-facing plane under heavy fog, for every CPU path.
+function fogged_centre_pixels(material)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    scene.fog = FogExp2(color=Color3(1.0, 0.0, 0.0), density=0.3)
+    mesh = Mesh(PlaneGeometry(width=4.0, height=4.0), material)
+    add!(scene, mesh)
+    camera = depth_plane_camera(:perspective)
+    out = Dict{String,Vector{Float64}}()
+    for flat in (nothing, false)
+        mesh.flat_shading = flat
+        tag = flat === nothing ? "flat" : "per-pixel"
+        for shading in (:flat, :smooth)
+            rt = RenderTarget(16, 16)
+            render!(rt, scene, camera; shading=shading)
+            out["render! $shading $tag"] = rt.color[8, 8, :]
+            rt = RenderTarget(16, 16)
+            render!(rt, scene, camera; shading=shading, cache=RenderCache())
+            out["render! cached $shading $tag"] = rt.color[8, 8, :]
+            rt = RenderTarget(16, 16)
+            render!(rt, scene, camera; shading=shading, logarithmic_depth=true)
+            out["render! log depth $shading $tag"] = rt.color[8, 8, :]
+        end
+        rt = RenderTarget(16, 16)
+        render_msaa!(rt, scene, camera; samples=4)
+        out["render_msaa! $tag"] = rt.color[8, 8, :]
+        rt = RenderTarget(16, 16)
+        render_pooled!(rt, scene, camera, RenderCache())
+        out["render_pooled! $tag"] = rt.color[8, 8, :]
+        rt = RenderTarget(16, 16)
+        render_tiled!(rt, scene, camera; tiles=2, cache=[RenderCache(), RenderCache()])
+        out["render_tiled! $tag"] = rt.color[8, 8, :]
+    end
+    mesh.flat_shading = nothing
+    return out
+end
+
+@testset "MeshDepthMaterial and MeshNormalMaterial ignore scene fog" begin
+    # three.js r186: neither material has a `fog` property, so WebGLPrograms sets
+    # useFog false, and depth.glsl.js / meshnormal.glsl.js include no fog chunk.
+    # Headless three.js r186 renders both unchanged under FogExp2(red, 0.3).
+    # Depth at view depth 3 (near 0.1, far 100): 1 - fragCoordZ = 0.0323656990323657;
+    # a camera-facing normal: packNormalToRGB((0, 0, 1)) = (0.5, 0.5, 1).
+    for (material, expected) in ((MeshDepthMaterial(near=0.1, far=100.0), fill(0.0323656990323657, 3)),
+                                 (MeshNormalMaterial(), [0.5, 0.5, 1.0]))
+        for (path, px) in fogged_centre_pixels(material)
+            @testset "$(nameof(typeof(material))) $path" begin
+                @test px ≈ expected atol = 1e-9
+            end
+        end
+    end
+    # Their wireframes are not fogged either: a MeshNormalMaterial wireframe
+    # draws white edges with or without fog.
+    for fog in (nothing, FogExp2(color=Color3(1.0, 0.0, 0.0), density=0.3))
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        scene.fog = fog
+        add!(scene, Mesh(PlaneGeometry(width=2.0, height=2.0), MeshNormalMaterial(wireframe=true)))
+        rt = RenderTarget(16, 16)
+        render!(rt, scene, depth_plane_camera(:perspective))
+        drawn = [rt.color[i, j, :] for i in 1:16, j in 1:16 if any(>(0.0), rt.color[i, j, :])]
+        @test !isempty(drawn)
+        @test all(c -> c == [1.0, 1.0, 1.0], drawn)
+    end
+    # Materials with fog stay fogged (fog_fragment.glsl.js): a black Basic plane
+    # at depth 3 takes f = 1 - exp(-(0.3 * 3)^2) of the fog colour.
+    for (path, px) in fogged_centre_pixels(MeshBasicMaterial(color=Color3(0.0, 0.0, 0.0)))
+        @testset "Basic $path" begin
+            @test px ≈ [1 - exp(-0.81), 0.0, 0.0] atol = 1e-9
         end
     end
 end
@@ -300,42 +412,84 @@ function rect_light_nonfinite(width; height=10.0, shading=:smooth)
     return count(!isfinite, rt.color)
 end
 
+# The 2.0 quadrature weight of one RectAreaLight Gauss sample, written out as
+# shading.jl evaluated it before ARO-4 (intensity * hx*hy * w_x * w_y * cos / d^2).
+rect_weight_2_0(intensity, hx, hy, wx, wy, emit, dist2) =
+    intensity * (hx * hy) * wx * wy * emit / dist2
+
+# The 3x3 Gauss-Legendre response of a Lambert surface at the origin facing +z
+# to `light`, summed sample by sample exactly as _rect_area_response does.
+function rect_lambert_sum(light, albedo)
+    f = Diff3D.normalize(light.target - light.position)
+    ref = abs(f.y) < 0.95 ? Vec3(0.0, 1.0, 0.0) : Vec3(1.0, 0.0, 0.0)
+    u = Diff3D.normalize(Diff3D.cross(ref, f)); v = Diff3D.cross(f, u)
+    hx = light.width * 0.5; hy = light.height * 0.5
+    nodes = (-0.7745966692414834, 0.0, 0.7745966692414834)
+    weights = (0.5555555555555556, 0.8888888888888888, 0.5555555555555556)
+    total = 0.0
+    for ix in 1:3, iy in 1:3
+        q = light.position + u * (hx * nodes[ix]) + v * (hy * nodes[iy])
+        d2 = Diff3D.dot(q, q)
+        l = q / sqrt(d2)
+        emit = max(Diff3D.dot(-l, f), 0.0)
+        emit <= 0.0 && continue
+        li = rect_weight_2_0(light.intensity, hx, hy, weights[ix], weights[iy], emit, d2)
+        total += albedo / π * li * max(l.z, 0.0)
+    end
+    return total
+end
+
 @testset "RectAreaLight with a huge finite size stays finite" begin
-    # three.js r186 shades RectAreaLight with LTC (lights_physical_pars_fragment
-    # LTC_Evaluate), whose irradiance is bounded by the light's radiance; the CPU
-    # quadrature formed hx * hy and d^2 directly and overflowed to Inf/Inf = NaN.
+    # ARO-4: 2.0 formed hx * hy and d^2 directly, so a width near floatmax
+    # overflowed them to Inf (Inf/Inf = NaN off the centre column).
     for width in (1e100, 1e154, 1e155, 1e200, 1e308, floatmax(Float64)),
         shading in (:flat, :smooth)
-        @test rect_light_nonfinite(width; height=width, shading=shading) == 0
         @test rect_light_nonfinite(width; shading=shading) == 0
+        @test rect_light_nonfinite(10.0; height=width, shading=shading) == 0
     end
-    # Past the point where every sample is either capped or seen at a distance
-    # proportional to the size, the response no longer depends on the size.
-    function rect_response(width)
-        light = RectAreaLight(width=width, height=width)
-        light.position = Vec3(0.0, 0.0, 2.0)
-        light.target = Vec3(0.0, 0.0, 0.0)
-        return Diff3D._rect_area_response(MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8)),
-                                          Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0),
-                                          Vec3(0.0, 0.0, 0.0), light)
+    for width in (1e100, 1e150, 1e154), shading in (:flat, :smooth)
+        @test rect_light_nonfinite(width; height=width, shading=shading) == 0
     end
-    huge = rect_response(1e200)
-    @test all(isfinite, (huge.r, huge.g, huge.b)) && huge.r > 0.0
-    @test rect_response(1e300).r ≈ huge.r rtol = 1e-12
-    @test rect_response(floatmax(Float64)).r ≈ huge.r rtol = 1e-12
-    # Each Gauss sample is a sub-patch of area hx*hy*w_x*w_y whose solid-angle
-    # estimate A cos / d^2 is capped at the hemisphere's 2pi; below the cap the
-    # sample keeps the plain product exactly.
-    p = Vec3(0.0, 0.0, 0.0)
-    q = Vec3(0.0, 0.0, 4.0)
     w = 0.5555555555555556
-    @test Diff3D._rect_area_sample_intensity(2.0, 1.5, 0.5, w, w, 0.9, 0.75, 16.0, p, q) ===
-          2.0 * 0.75 * w * w * 0.9 / 16.0
-    @test Diff3D._rect_area_sample_intensity(2.0, 1e200, 1e200, w, w, 0.9, Inf, Inf, p, q) ===
-          2.0 * 2pi
-    far = Vec3(0.0, 0.0, 1e200)
-    @test Diff3D._rect_area_sample_intensity(2.0, 1e200, 1e200, w, w, 0.9, Inf, Inf, p, far) ≈
-          2.0 * w * w * 0.9 rtol = 1e-12
+    p = Vec3(0.0, 0.0, 0.0)
+    # Every weight that 2.0 computed finitely is kept bit for bit, including the
+    # near field of the default 10x10 light, which the quadrature overestimates.
+    for (intensity, hx, hy, emit, q) in ((2.0, 0.5, 1.5, 0.9, Vec3(0.0, 0.0, 4.0)),
+                                         (1.0, 5.0, 5.0, 1.0, Vec3(0.0, 0.0, 1.0)),
+                                         (3.0, 1e150, 1e-150, 0.3, Vec3(1e-3, 0.0, 0.0)),
+                                         (1.0, 1e100, 1e100, 0.5, Vec3(1e160, 0.0, 0.0)))
+        d2 = max(Diff3D.dot(q, q), 1e-10)
+        @test Diff3D._rect_area_sample_intensity(intensity, hx * hy, hx, hy, w, w, emit,
+                                                 d2, p, q) ===
+              rect_weight_2_0(intensity, hx, hy, w, w, emit, d2)
+    end
+    light = RectAreaLight()   # three.js defaults: 10 x 10, intensity 1
+    light.position = Vec3(0.0, 0.0, 1.0)
+    light.target = Vec3(0.0, 0.0, 0.0)
+    response = Diff3D._rect_area_response(MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8)),
+                                          Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0), p, light)
+    @test response.r === rect_lambert_sum(light, 0.8)
+    # Where 2.0 overflowed, the same quadrature term is evaluated without the
+    # overflow; the reference is the term in 256-bit BigFloat arithmetic.
+    exact(intensity, hx, hy, wx, wy, emit, q) =
+        Float64(big(intensity) * big(hx) * big(hy) * big(wx) * big(wy) * big(emit) /
+                max(big(q.x)^2 + big(q.y)^2 + big(q.z)^2, big(1e-10)))
+    for (intensity, hx, hy, emit, q) in ((1.0, 0.5e308, 5.0, 0.7, Vec3(0.0, 1.0, 3.0)),
+                                         (2.0, 1e200, 1e200, 0.5, Vec3(0.0, 0.0, 1e200)),
+                                         (1.0, 1e300, 1e10, 1e-3, Vec3(1e3, 0.0, 0.0)),
+                                         (1.0, 1e300, 1e10, 0.25, Vec3(1e300, 1e300, 0.0)))
+        d2 = Diff3D.dot(q, q)
+        @test !isfinite(rect_weight_2_0(intensity, hx, hy, w, w, emit, max(d2, 1e-10)))
+        @test Diff3D._rect_area_sample_intensity(intensity, hx * hy, hx, hy, w, w, emit,
+                                                 max(d2, 1e-10), p, q) ≈
+              exact(intensity, hx, hy, w, w, emit, q) rtol = 1e-15
+    end
+    # A zero intensity gave 0 * Inf = NaN; the term is 0.
+    @test Diff3D._rect_area_sample_intensity(0.0, Inf, 1e200, 1e200, w, w, 0.5, 1.0,
+                                             p, Vec3(0.0, 0.0, 1.0)) === 0.0
+    # A term beyond Float64's range saturates at floatmax instead of Inf.
+    @test Diff3D._rect_area_sample_intensity(1.0, Inf, 1e200, 1e200, w, w, 0.5, 1.0,
+                                             p, Vec3(0.0, 0.0, 1.0)) === floatmax(Float64)
 end
 
 # A 2x2 plane filling most of a 16x16 view, rendered every CPU way.

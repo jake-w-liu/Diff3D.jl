@@ -1721,7 +1721,7 @@ struct MeshToonMaterial <: AbstractMaterial
                               depth_write::Bool, clipping_planes,
                               vertex_colors::Bool=false,
                               blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING,
-                              wireframe::Bool=false)
+                              wireframe=false)
         new(_validated_material_color(color, :color),
             _validated_material_color(emissive, :emissive),
             _toon_stored_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
