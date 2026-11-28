@@ -46,6 +46,7 @@ include("textures.jl")
 
 # ========================== Lights ==========================
 include("lights.jl")
+include("math_extra.jl")
 
 # ========================== Shading ==========================
 include("shading.jl")
@@ -89,9 +90,12 @@ include("web_export.jl")
 # ========================== Loaders ==========================
 include("loaders.jl")
 include("jpeg.jl")
+include("zstd.jl")
 include("loaders_extra.jl")
+include("loaders_formats.jl")
 
 # ========================== API documentation ==========================
+include("modifiers.jl")
 include("docs.jl")
 
 # ========================== Exports ==========================
@@ -379,7 +383,9 @@ export
     action_warp!, action_stop_warping!, action_halt!,
 
     # Loaders and exporters
-    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader,
+    save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
+    load_vtk, VTKLoader, parse_3mf, load_3mf, ThreeMFLoader, parse_collada,
+    load_collada, ColladaAsset, ColladaLoader,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,
@@ -401,6 +407,88 @@ export
     earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes,
 
     # Materials and rendering
-    MaterialBlending, material_blending
+    MaterialBlending, material_blending,
+
+    # Animation events, collision and noise
+    mixer_add_event_listener!, mixer_remove_event_listener!,
+    mixer_has_event_listener, mixer_uncache_clip!, mixer_uncache_root!,
+    mixer_uncache_action!, mixer_root, action_root, mixer_stats, Capsule,
+    capsule_center, capsule_translate, capsule_intersects_box, Octree,
+    octree_add_triangle!, octree_calc_box!, octree_split!, octree_build!,
+    octree_clear!, octree_from_graph_node, octree_ray_triangles,
+    octree_sphere_triangles, octree_box_triangles, octree_capsule_triangles,
+    octree_triangle_capsule_intersect, octree_triangle_sphere_intersect,
+    octree_triangle_box_intersect, octree_box_intersect, octree_sphere_intersect,
+    octree_capsule_intersect, octree_ray_intersect, OctreeHelper, LightProbeHelper,
+    light_probe_helper_update!, OBB, obb_from_box3, obb_size, obb_clamp_point,
+    obb_contains_point, obb_intersects_box3, obb_intersects_sphere,
+    obb_intersects_obb, obb_intersects_plane, obb_intersect_ray, obb_intersects_ray,
+    obb_apply_matrix4, improved_noise,
+
+    # Codecs
+    zstd_decompress, save_exr,
+
+    # Math parity
+    Box2, box2_center, box2_clamp_point, box2_contains_box, box2_contains_point,
+    box2_distance_to_point, box2_equals, box2_expand_by_point,
+    box2_expand_by_scalar, box2_expand_by_vector, box2_from_center_and_size,
+    box2_from_points, box2_get_parameter, box2_intersect, box2_intersects_box,
+    box2_is_empty, box2_size, box2_translate, box2_union, box3_from_json,
+    box3_to_json, color_add_scalar, color_apply_matrix3, color_convert,
+    color_from_array, color_from_buffer_attribute, color_management_define!,
+    color_management_definition, color_management_luminance_coefficients,
+    color_management_primaries, color_management_tone_mapping_mode,
+    color_management_transfer, color_sub, color_to_array, color_to_array!,
+    ColorSpaceDefinition, convex_hull_contains_point, convex_hull_faces,
+    convex_hull_from_object, convex_hull_intersect_ray, convex_hull_intersects_ray,
+    convex_hull_vertices, ConvexHull, DEG2RAD, euler_equals, euler_from_array,
+    euler_reorder, euler_to_array, from_half_float, FrustumArray,
+    image_srgb_to_linear, layers_is_enabled, line3_apply_matrix4,
+    line3_distance_sq_to_line3, line3_equals, line3_length_squared, Mat2,
+    mat2_from_array, mat3_equals, mat3_extract_basis, mat3_from_array,
+    mat3_get_column, mat3_multiply_scalar, mat3_rotate, mat3_rotation, mat3_scale,
+    mat3_scaling, mat3_to_array, mat3_to_array!, mat3_transform_vec2,
+    mat3_translate, mat3_translation, mat3_transpose_into_array!,
+    mat4_determinant_affine, mat4_equals, mat4_from_array, mat4_from_mat3,
+    mat4_look_at_rotation, mat4_make_perspective, mat4_multiply_scalar,
+    mat4_to_array, mat4_to_array!, plane_distance_to_sphere, plane_equals,
+    plane_from_json, plane_negate, plane_to_json, plane_translate, quat_equals,
+    quat_from_array, quat_from_buffer_attribute, quat_length, quat_length_squared,
+    quat_multiply_flat!, quat_slerp_flat!, quat_to_array, quat_to_array!, RAD2DEG,
+    ray_equals, ray_intersect_triangle, ray_look_at, ray_recast, REVISION, sh3_add,
+    sh3_add_scaled, sh3_at, sh3_basis_at, sh3_equals, sh3_from_array,
+    sh3_irradiance_at, sh3_lerp, sh3_scale, sh3_to_array, sh3_to_array!,
+    shape_utils_area, shape_utils_is_clockwise, shape_utils_triangulate_shape,
+    sphere_equals, sphere_from_json, sphere_from_points, sphere_make_empty,
+    sphere_to_json, sphere_translate, spherical_make_safe, SphericalHarmonics3,
+    texture_byte_length, texture_contain!, texture_cover!, texture_fill!,
+    to_half_float, triangle_equals, triangle_from_attribute_and_indices,
+    triangle_from_points_and_indices, triangle_interpolated_attribute,
+    vec2_add_scalar, vec2_angle, vec2_angle_to, vec2_ceil, vec2_clamp,
+    vec2_clamp_length, vec2_clamp_scalar, vec2_distance_squared, vec2_divide,
+    vec2_equals, vec2_floor, vec2_from_array, vec2_from_buffer_attribute,
+    vec2_length_squared, vec2_manhattan_distance, vec2_manhattan_length, vec2_max,
+    vec2_min, vec2_multiply, vec2_random, vec2_rotate_around, vec2_round,
+    vec2_round_to_zero, vec2_set_length, vec2_sub_scalar, vec2_to_array,
+    vec2_to_array!, vec3_add_scalar, vec3_apply_normal_matrix, vec3_ceil,
+    vec3_clamp_scalar, vec3_divide, vec3_equals, vec3_floor, vec3_from_array,
+    vec3_from_buffer_attribute, vec3_length_squared, vec3_manhattan_length,
+    vec3_multiply, vec3_random, vec3_random_direction, vec3_round,
+    vec3_round_to_zero, vec3_set_length, vec3_sub_scalar, vec3_to_array,
+    vec3_to_array!, vec3_transform_direction, vec4_add_scalar,
+    vec4_axis_angle_from_quaternion, vec4_axis_angle_from_rotation_matrix,
+    vec4_ceil, vec4_clamp, vec4_clamp_length, vec4_clamp_scalar, vec4_divide,
+    vec4_equals, vec4_floor, vec4_from_array, vec4_from_buffer_attribute,
+    vec4_length_squared, vec4_manhattan_length, vec4_max, vec4_min, vec4_multiply,
+    vec4_random, vec4_round, vec4_round_to_zero, vec4_set_length, vec4_sub_scalar,
+    vec4_to_array, vec4_to_array!,
+
+    # Modifiers, iso-surfaces, selection and inverse kinematics
+    tessellate_geometry, edge_split_geometry, simplify_geometry, MarchingCubes,
+    marching_cubes_add_ball!, marching_cubes_add_plane_x!,
+    marching_cubes_add_plane_y!, marching_cubes_add_plane_z!,
+    marching_cubes_set_cell!, marching_cubes_get_cell, marching_cubes_blur!,
+    marching_cubes_reset!, marching_cubes_geometry, marching_cubes, LoftGeometry,
+    SelectionBox, selection_box_select, CCDIKSolver, ccd_ik_update!, CCDIKHelper
 
 end # module Diff3D

@@ -189,3 +189,9 @@ Run browser verification for every non-planned parity registry entry:
 ```powershell
 python examples/verify_examples_registry.py
 ```
+
+## License
+
+Diff3D.jl is released under the MIT License ([`LICENSE`](LICENSE)). It ports
+algorithms from three.js, earcut, meshoptimizer and opentype.js; their notices
+are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -574,7 +574,24 @@ function _mat4_orthographic_axis(lo, hi, label::String)
     return coefficient, offset
 end
 
-function mat4_orthographic(left, right, bottom, top, near, far)
+"""
+    mat4_orthographic(left, right, bottom, top, near, far;
+                      coordinate_system=:webgl, reversed_depth=false)
+
+Orthographic projection of the box `left`..`right`, `bottom`..`top`,
+`near`..`far` (three.js `Matrix4.makeOrthographic`, which takes `top` before
+`bottom`). `coordinate_system` is the clip-space depth range: `:webgl` for
+`[-1, 1]` or `:webgpu` for `[0, 1]`; `reversed_depth=true` maps `near` to 1
+and `far` to 0, as three.js does for a reversed depth buffer (the same depth
+terms for both coordinate systems, as in three.js). The defaults give the
+matrix of earlier releases. Bounds must be finite and distinct and the
+coefficients representable; otherwise `ArgumentError`, as for an unknown
+`coordinate_system`.
+"""
+function mat4_orthographic(left, right, bottom, top, near, far;
+                           coordinate_system::Symbol=:webgl, reversed_depth::Bool=false)
+    coordinate_system === :webgl || coordinate_system === :webgpu ||
+        throw(ArgumentError("mat4_orthographic coordinate_system must be :webgl or :webgpu, got $(repr(coordinate_system))"))
     isfinite(left) && isfinite(right) ||
         throw(ArgumentError("mat4_orthographic left and right must be finite"))
     isfinite(bottom) && isfinite(top) ||
@@ -590,12 +607,24 @@ function mat4_orthographic(left, right, bottom, top, near, far)
         bottom, top, "mat4_orthographic bottom/top")
     sz, tz = _mat4_orthographic_axis(
         near, far, "mat4_orthographic near/far")
+    # three.js Matrix4.makeOrthographic depth terms (src/math/Matrix4.js):
+    # WebGL keeps the scaled form above; WebGPU and reversed depth use
+    # three.js's expressions.
+    cz, dz = if reversed_depth
+        1 / (far - near), far / (far - near)
+    elseif coordinate_system === :webgpu
+        -1 / (far - near), -near / (far - near)
+    else
+        -sz, tz
+    end
+    (isfinite(cz) && isfinite(dz)) ||
+        throw(ArgumentError("mat4_orthographic near/far bounds produce unrepresentable coefficients"))
     T = promote_type(typeof(sx), typeof(tx), typeof(sy), typeof(ty),
-                     typeof(sz), typeof(tz), Float64)
+                     typeof(cz), typeof(dz), Float64)
     Mat4{T}((convert(T, sx), zero(T), zero(T), zero(T),
              zero(T), convert(T, sy), zero(T), zero(T),
-             zero(T), zero(T), convert(T, -sz), zero(T),
-             convert(T, tx), convert(T, ty), convert(T, tz), one(T)))
+             zero(T), zero(T), convert(T, cz), zero(T),
+             convert(T, tx), convert(T, ty), convert(T, dz), one(T)))
 end
 
 @inline function _mat4_inverse_unscale(value, column_scale, row_scale)
@@ -3487,9 +3516,14 @@ box3_translate(box::Box3, offset::Vec3) = Box3(box.min + offset, box.max + offse
 """
     box3_equals(a, b) -> Bool
 
-Whether the corners of `a` and `b` are equal (three.js `Box3.equals`).
+Whether the corners of `a` and `b` compare equal with `==` per component
+(three.js `Box3.equals`, which uses `===`: `0.0` equals `-0.0` and NaN equals
+nothing).
 """
-box3_equals(a::Box3, b::Box3) = a.min == b.min && a.max == b.max
+box3_equals(a::Box3, b::Box3) =
+    # Component `==`, not the struct default (`===` on the bit patterns).
+    a.min.x == b.min.x && a.min.y == b.min.y && a.min.z == b.min.z &&
+    a.max.x == b.max.x && a.max.y == b.max.y && a.max.z == b.max.z
 
 """
     box3_contains_box(a, b) -> Bool
@@ -4162,4 +4196,86 @@ function color_style(c::Color3; colorspace::Symbol=:srgb)
         throw(ArgumentError("color_style needs finite channels"))
     channel(x) = string(Int(_js_round(x * 255)))
     return "rgb($(channel(out.r)),$(channel(out.g)),$(channel(out.b)))"
+end
+
+# ------------------------- ImprovedNoise -------------------------
+# three.js examples/jsm/math/ImprovedNoise.js (r186), Ken Perlin's 2002
+# improved noise, with the same operations in the same order.
+
+# ImprovedNoise.js `_p` (its second half repeats the first, so p[k] is
+# _IMPROVED_NOISE_P[(k & 255) + 1]).
+const _IMPROVED_NOISE_P = (
+    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30,
+    69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148, 247, 120, 234, 75, 0, 26, 197, 62, 94,
+    252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171,
+    168, 68, 175, 74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122, 60,
+    211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54, 65, 25, 63, 161, 1,
+    216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169, 200, 196, 135, 130, 116, 188, 159, 86,
+    164, 100, 109, 198, 173, 186, 3, 64, 52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118,
+    126, 255, 82, 85, 212, 207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170,
+    213, 119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9, 129, 22, 39,
+    253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104, 218, 246, 97, 228, 251, 34,
+    242, 193, 238, 210, 144, 12, 191, 179, 162, 241, 81, 51, 145, 235, 249, 14, 239, 107, 49,
+    192, 214, 31, 181, 199, 106, 157, 184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254,
+    138, 236, 205, 93, 222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180)
+
+@inline _improved_noise_p(k::Int) = @inbounds _IMPROVED_NOISE_P[(k & 255) + 1]
+
+# `floor(x) & 255` in JavaScript: ToInt32 (non-finite values become 0) of the
+# floored value, then the low byte, which for an integer-valued double is
+# its residue mod 256.
+@inline _improved_noise_cell(f::Float64) = isfinite(f) ? Int(mod(f, 256.0)) : 0
+
+@inline _improved_noise_fade(t) = t * t * t * (t * (t * 6 - 15) + 10)
+@inline _improved_noise_lerp(a, b, t) = (1 - t) * a + t * b   # MathUtils.lerp
+
+@inline function _improved_noise_grad(hash::Int, x, y, z)
+    h = hash & 15
+    u = h < 8 ? x : y
+    v = h < 4 ? y : (h == 12 || h == 14) ? x : z
+    return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v)
+end
+
+"""
+    improved_noise(x, y, z)
+
+Ken Perlin's improved 3D gradient noise at `(x, y, z)` (three.js
+`ImprovedNoise.noise`, examples/jsm/math/ImprovedNoise.js), in about
+`[-1, 1]` and zero at every integer lattice point. It uses the fixed
+permutation table of three.js and repeats its arithmetic, so `Float64`
+results equal three.js bit for bit. The lattice cell comes from the primal
+value, so ForwardDiff `Dual` and reverse-mode inputs differentiate through
+the smooth interpolation. A non-finite coordinate gives `NaN`, as in
+three.js.
+"""
+function improved_noise(x::Real, y::Real, z::Real)
+    fx = floor(Float64(_primal_value(x)))
+    fy = floor(Float64(_primal_value(y)))
+    fz = floor(Float64(_primal_value(z)))
+    X = _improved_noise_cell(fx)
+    Y = _improved_noise_cell(fy)
+    Z = _improved_noise_cell(fz)
+    x = x - fx
+    y = y - fy
+    z = z - fz
+    x1 = x - 1
+    y1 = y - 1
+    z1 = z - 1
+    u = _improved_noise_fade(x)
+    v = _improved_noise_fade(y)
+    w = _improved_noise_fade(z)
+    A = _improved_noise_p(X) + Y
+    AA = _improved_noise_p(A) + Z
+    AB = _improved_noise_p(A + 1) + Z
+    B = _improved_noise_p(X + 1) + Y
+    BA = _improved_noise_p(B) + Z
+    BB = _improved_noise_p(B + 1) + Z
+    p = _improved_noise_p
+    g = _improved_noise_grad
+    l = _improved_noise_lerp
+    return l(l(l(g(p(AA), x, y, z), g(p(BA), x1, y, z), u),
+               l(g(p(AB), x, y1, z), g(p(BB), x1, y1, z), u), v),
+             l(l(g(p(AA + 1), x, y, z1), g(p(BA + 1), x1, y, z1), u),
+               l(g(p(AB + 1), x, y1, z1), g(p(BB + 1), x1, y1, z1), u), v),
+             w)
 end

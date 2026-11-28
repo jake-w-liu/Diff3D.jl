@@ -1163,3 +1163,28 @@ end
         end
     end
 end
+
+function _texture_track_bytes(material)
+    times = collect(range(0.0, 2.0; length=24))
+    mesh = Mesh(BoxGeometry(), material)
+    track = NumberKeyframeTrack(mesh, "material.map.offset.x", times, sin.(times))
+    mixer = AnimationMixer(AnimationClip("offset", AbstractKeyframeTrack[track]))
+    mixer_update!(mixer, 0.016)
+    mixer_update!(mixer, 0.016)
+    return @allocated mixer_update!(mixer, 0.016)
+end
+
+@testset "Texture-transform tracks do not allocate on any mesh material" begin
+    # The 2.1 fields take MeshLambert/Phong/Standard past 32 fields, where
+    # hasproperty's scan of the propertynames tuple is no longer folded and
+    # allocated on every update (272-544 B; MeshPhysicalMaterial already did).
+    if Base.JLOptions().opt_level > 0
+        for Material in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial,
+                         MeshStandardMaterial, MeshPhysicalMaterial)
+            @test _texture_track_bytes(Material(map=Texture(ones(2, 2, 3)))) == 0
+        end
+    end
+    @test Diff3D._material_has_field(MeshPhysicalMaterial(), :map)
+    @test Diff3D._material_has_field(MeshStandardMaterial(), :displacement_map)
+    @test !Diff3D._material_has_field(MeshBasicMaterial(), :roughness_map)
+end
