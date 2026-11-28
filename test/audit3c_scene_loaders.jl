@@ -881,3 +881,589 @@ end
     # (about 30 growing vectors doubling six more times), not one per element.
     @test _sl_allocations(Diff3D.parse_3mf, large) - _sl_allocations(Diff3D.parse_3mf, small) < 400
 end
+
+# ------------------------------- Collada -------------------------------
+
+_sl_dae(body; asset="<unit meter=\"1\"/><up_axis>Y_UP</up_axis>", scene="vs") = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+    <asset>$asset</asset>
+    $body
+    <scene><instance_visual_scene url="#$scene"/></scene>
+    </COLLADA>
+    """
+
+_sl_count(values) = length(split(values))
+_sl_src(id, values, stride) =
+    "<source id=\"$id\"><float_array id=\"$id-a\" count=\"$(_sl_count(values))\">$values</float_array>" *
+    "<technique_common><accessor source=\"#$id-a\" count=\"$(_sl_count(values) ÷ stride)\" stride=\"$stride\"/>" *
+    "</technique_common></source>"
+_sl_names(id, values) =
+    "<source id=\"$id\"><Name_array id=\"$id-a\" count=\"$(_sl_count(values))\">$values</Name_array>" *
+    "<technique_common><accessor source=\"#$id-a\" count=\"$(_sl_count(values))\" stride=\"1\"/>" *
+    "</technique_common></source>"
+_sl_bind(pairs...) = "<bind_material><technique_common>" *
+    join("<instance_material symbol=\"$s\" target=\"#$t\"/>" for (s, t) in pairs) *
+    "</technique_common></bind_material>"
+_sl_input(semantic, source, offset; set=nothing) =
+    "<input semantic=\"$semantic\" source=\"#$source\" offset=\"$offset\"" *
+    (set === nothing ? "" : " set=\"$set\"") * "/>"
+_sl_effect(id, technique, params; extra="") =
+    "<effect id=\"$id\"><profile_COMMON><technique sid=\"common\"><$technique>$params</$technique>$extra" *
+    "</technique></profile_COMMON></effect>"
+_sl_sampler(id, inputs...) =
+    "<sampler id=\"$id\">" * join("<input semantic=\"$s\" source=\"#$src\"/>" for (s, src) in inputs) * "</sampler>"
+_sl_channel(sampler, target) = "<channel source=\"#$sampler\" target=\"$target\"/>"
+# One animation channel: times, values (and optional interpolation names).
+function _sl_anim(id, target, times, values, stride; interpolation=nothing, tangents=nothing)
+    body = _sl_src("$id-t", times, 1) * _sl_src("$id-v", values, stride)
+    inputs = Any[("INPUT", "$id-t"), ("OUTPUT", "$id-v")]
+    if interpolation !== nothing
+        body *= _sl_names("$id-i", interpolation)
+        push!(inputs, ("INTERPOLATION", "$id-i"))
+    end
+    if tangents !== nothing
+        body *= _sl_src("$id-in", tangents[1], tangents[3]) * _sl_src("$id-out", tangents[2], tangents[3])
+        push!(inputs, ("IN_TANGENT", "$id-in"), ("OUT_TANGENT", "$id-out"))
+    end
+    return "<animation id=\"$id\">" * body * _sl_sampler("$id-s", inputs...) * _sl_channel("$id-s", target) * "</animation>"
+end
+
+const _SL_DAE_SCENE = _sl_dae("""
+    <library_cameras>
+     <camera id="cam" name="Cam"><optics><technique_common><perspective><yfov>40</yfov><aspect_ratio>1.5</aspect_ratio><znear>0.5</znear><zfar>300</zfar></perspective></technique_common></optics></camera>
+     <camera id="ortho"><optics><technique_common><orthographic><ymag>4</ymag><aspect_ratio>2</aspect_ratio><znear>1</znear><zfar>50</zfar></orthographic></technique_common></optics></camera>
+    </library_cameras>
+    <library_lights>
+     <light id="sun"><technique_common><directional><color>1 0.5 0.25</color></directional></technique_common></light>
+     <light id="bulb"><technique_common><point><color>0.2 0.4 0.6</color><quadratic_attenuation>0.04</quadratic_attenuation></point></technique_common></light>
+     <light id="spot"><technique_common><spot><color>1 1 1</color><falloff_angle>30</falloff_angle></spot></technique_common></light>
+     <light id="amb"><technique_common><ambient><color>0.1 0.1 0.1</color></ambient></technique_common></light>
+    </library_lights>
+    <library_effects>
+     $(_sl_effect("red-fx", "phong", "<emission><color>0.1 0 0 1</color></emission><diffuse><color>0.8 0.1 0.1 1</color></diffuse><specular><color>0.5 0.5 0.5 1</color></specular><shininess><float>12</float></shininess><transparent opaque=\"A_ONE\"><color>1 1 1 0.5</color></transparent><transparency><float>1</float></transparency>";
+                   extra="<extra><technique profile=\"GOOGLEEARTH\"><double_sided>1</double_sided></technique></extra>"))
+     $(_sl_effect("green-fx", "lambert", "<diffuse><color>0.1 0.7 0.2 1</color></diffuse><emission><color>0 0.05 0 1</color></emission><transparent opaque=\"RGB_ZERO\"><color>0.25 0.25 0.25 1</color></transparent><transparency><float>0.8</float></transparency>"))
+     $(_sl_effect("blue-fx", "constant", "<emission><color>0 0 1 1</color></emission><diffuse><color>0.2 0.3 0.9 1</color></diffuse>"))
+    </library_effects>
+    <library_materials>
+     <material id="red" name="Red"><instance_effect url="#red-fx"/></material>
+     <material id="green"><instance_effect url="#green-fx"/></material>
+     <material id="blue"><instance_effect url="#blue-fx"/></material>
+    </library_materials>
+    <library_geometries>
+     <geometry id="mesh1" name="Mesh1"><mesh>
+      $(_sl_src("pos", "0 0 0 1 0 0 1 1 0 0 1 0 0.5 1.5 0 -0.5 0.5 0", 3))
+      $(_sl_src("nrm", "0 0 1 0 0 -1", 3))
+      $(_sl_src("tex", "0 0 1 0 1 1 0 1 0.5 1 0.25 0.5", 2))
+      <vertices id="verts"><input semantic="POSITION" source="#pos"/></vertices>
+      <triangles material="m0" count="2">$(_sl_input("VERTEX", "verts", 0))$(_sl_input("NORMAL", "nrm", 1))$(_sl_input("TEXCOORD", "tex", 2; set=0))
+       <p>0 0 0 1 0 1 2 0 2  0 1 0 2 1 2 3 1 3</p></triangles>
+      <polylist material="m1" count="2">$(_sl_input("VERTEX", "verts", 0))$(_sl_input("NORMAL", "nrm", 1))$(_sl_input("TEXCOORD", "tex", 2; set=0))
+       <vcount>4 3</vcount><p>0 0 0 1 0 1 2 0 2 3 0 3  1 1 1 4 1 4 5 1 5</p></polylist>
+     </mesh></geometry>
+     <geometry id="wire"><mesh>
+      $(_sl_src("wpos", "0 0 0 1 0 0 1 1 0 0 1 1", 3))
+      <vertices id="wverts"><input semantic="POSITION" source="#wpos"/></vertices>
+      <lines material="m0" count="2">$(_sl_input("VERTEX", "wverts", 0))<p>0 1 2 3</p></lines>
+      <linestrips count="1">$(_sl_input("VERTEX", "wverts", 0))<p>0 1 2 3</p></linestrips>
+     </mesh></geometry>
+    </library_geometries>
+    <library_nodes>
+     <node id="lib-wire" name="LibWire"><instance_geometry url="#wire">$(_sl_bind(("m0", "green")))</instance_geometry></node>
+    </library_nodes>
+    <library_visual_scenes>
+     <visual_scene id="vs" name="TheScene">
+      <node id="n-mesh" name="MeshNode">
+       <translate sid="location">1 2 3</translate><rotate sid="rotationZ">0 0 1 30</rotate>
+       <rotate sid="rotationY">0 1 0 -45</rotate><scale sid="scale">2 2 2</scale>
+       <instance_geometry url="#mesh1">$(_sl_bind(("m0", "red"), ("m1", "blue")))</instance_geometry>
+      </node>
+      <node id="n-cam" name="CamNode"><matrix>1 0 0 5  0 1 0 6  0 0 1 7  0 0 0 1</matrix><instance_camera url="#cam"/></node>
+      <node name="NoId"><instance_camera url="#ortho"/><instance_light url="#sun"/>
+       <node id="inner" name="Inner"><translate>0 1 0</translate><instance_light url="#bulb"/></node></node>
+      <node id="n-lights" name="Lights"><instance_light url="#spot"/><instance_light url="#amb"/><instance_light url="#missing"/></node>
+      <node id="n-inst" name="Instanced"><translate>0 0 -2</translate><instance_node url="#lib-wire"/></node>
+      <node id="n-fallback" name="Fallback"><instance_geometry url="#mesh1"/></node>
+     </visual_scene>
+    </library_visual_scenes>"""; asset="<unit name=\"centimeter\" meter=\"0.01\"/><up_axis>Y_UP</up_axis>")
+
+const _SL_DAE_IDENTITY = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
+
+const _SL_DAE_ANIM = _sl_dae("""
+    <library_animations>
+     $(_sl_anim("a-bone1", "Bone1/transform", "0 0.5 1",
+                "$_SL_DAE_IDENTITY  1 0 0 1 0 1 0 0 0 0 1 0 0 0 0 1  0 -1 0 2 1 0 0 0 0 0 1 0 0 0 0 1", 16))
+     <animation id="a-bone2">
+      $(_sl_anim("a-bone2-x", "Bone2/location.X", "0 1", "0 2", 1; interpolation="STEP STEP"))
+      $(_sl_anim("a-bone2-y", "Bone2/location.Y", "0.5", "3", 1))
+      $(_sl_anim("a-bone2-r", "Bone2/rotZ.ANGLE", "0 1", "0 90", 1))
+     </animation>
+     $(replace(_sl_anim("anon", "skinned/transform(3)(0)", "0 2", "5 6", 1), "<animation id=\"anon\">" => "<animation>"))
+     $(_sl_anim("a-pivot-r", "pivot/rotateZ.ANGLE", "0 1", "0 45", 1))
+     $(_sl_anim("a-pivot-t", "pivot/translate", "0 1", "0 0 0 1 2 3", 3))
+     $(_sl_anim("a-ghost", "ghost/transform", "0", _SL_DAE_IDENTITY, 16))
+    </library_animations>
+    <library_controllers><controller id="ctrl"><skin source="#skinmesh">
+     <bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0.5 0 0 0 1</bind_shape_matrix>
+     $(_sl_names("joints", "Bone1 Bone2"))
+     $(_sl_src("inv", "$_SL_DAE_IDENTITY 1 0 0 0 0 1 0 -1 0 0 1 0 0 0 0 1", 16))
+     $(_sl_src("w", "1 0.6 0.2 0.5 0.2 0.3", 1))
+     <joints><input semantic="JOINT" source="#joints"/><input semantic="INV_BIND_MATRIX" source="#inv"/></joints>
+     <vertex_weights count="4">$(_sl_input("JOINT", "joints", 0))$(_sl_input("WEIGHT", "w", 1))
+      <vcount>1 2 3 1</vcount><v>0 0  0 1 1 2  0 3 1 4 1 5  1 0</v></vertex_weights>
+    </skin></controller></library_controllers>
+    <library_effects>$(_sl_effect("skin-fx", "blinn", "<diffuse><color>0.5 0.5 0.5 1</color></diffuse>"))</library_effects>
+    <library_materials><material id="skinmat"><instance_effect url="#skin-fx"/></material></library_materials>
+    <library_geometries>
+     <geometry id="skinmesh"><mesh>$(_sl_src("sp", "0 0 0 1 0 0 1 2 0 0 2 0", 3))
+      <vertices id="sv"><input semantic="POSITION" source="#sp"/></vertices>
+      <triangles material="mat" count="2">$(_sl_input("VERTEX", "sv", 0))<p>0 1 2 0 2 3</p></triangles></mesh></geometry>
+     <geometry id="tri"><mesh>$(_sl_src("tp", "0 0 0 1 0 0 0 1 0", 3))
+      <vertices id="tv"><input semantic="POSITION" source="#tp"/></vertices>
+      <triangles count="1">$(_sl_input("VERTEX", "tv", 0))<p>0 1 2</p></triangles></mesh></geometry>
+    </library_geometries>
+    <library_visual_scenes>
+     <visual_scene id="vs" name="AnimScene">
+      <node id="Armature" name="Armature">
+       <node id="Bone1" name="Bone1" sid="Bone1" type="JOINT"><matrix sid="transform">$_SL_DAE_IDENTITY</matrix>
+        <node id="Bone2" name="Bone2" sid="Bone2" type="JOINT"><translate sid="location">0 1 0</translate>
+         <rotate sid="rotZ">0 0 1 10</rotate><rotate sid="rotX">1 0 0 20</rotate></node>
+        <node id="Bone3" name="Bone3" sid="Bone3" type="JOINT"/>
+       </node>
+      </node>
+      <node id="skinned" name="Skinned"><matrix sid="transform">$_SL_DAE_IDENTITY</matrix>
+       <instance_controller url="#ctrl"><skeleton>#Bone1</skeleton>$(_sl_bind(("mat", "skinmat")))</instance_controller>
+      </node>
+      <node id="pivot" name="Pivot"><translate sid="translate">1 0 0</translate><translate sid="rotatePivot">0 1 0</translate>
+       <rotate sid="rotateZ">0 0 1 30</rotate><translate sid="rotatePivotInverse">0 -1 0</translate>
+       <instance_geometry url="#tri"/></node>
+     </visual_scene>
+    </library_visual_scenes>"""; asset="<up_axis>Z_UP</up_axis>")
+
+const _SL_DAE_CLIPS = _sl_dae("""
+    <library_animations>
+     $(_sl_anim("a1", "n1/location", "0 1", "0 0 0 1 1 1", 3))
+     <animation id="a2">
+      $(_sl_anim("a2x", "n1/size.X", "0 1", "1 3", 1; interpolation="BEZIER BEZIER", tangents=("0 2.5", "1.5 0", 1)))
+      $(_sl_anim("a2y", "n1/size.Y", "0.5", "2", 1))
+     </animation>
+     $(_sl_anim("a3", "n2/transform(1)(3)", "0 1 2", "4 5 6", 1))
+     $(_sl_anim("a4", "n2/transform", "1.5", "2 0 0 0 0 2 0 0 0 0 2 0 0 0 0 1", 16))
+    </library_animations>
+    <library_animation_clips>
+     <animation_clip id="walk" start="0" end="2"><instance_animation url="#a1"/><instance_animation url="#a2x"/><instance_animation url="#a2y"/></animation_clip>
+     <animation_clip id="run" start="1" end="1"><instance_animation url="#a3"/><instance_animation url="#a4"/></animation_clip>
+    </library_animation_clips>
+    <library_visual_scenes><visual_scene id="vs">
+     <node id="n1" name="N1"><translate sid="location">0 0 0</translate><scale sid="size">1 1 1</scale></node>
+     <node id="n2" name="N2"><matrix sid="transform">1 0 0 1 0 1 0 2 0 0 1 3 0 0 0 1</matrix></node>
+    </visual_scene></library_visual_scenes>""")
+
+const _SL_DAE_MULTIMAT = _sl_dae("""
+    <library_effects>$(_sl_effect("r-fx", "phong", "<diffuse><color>1 0 0 1</color></diffuse>"))$(_sl_effect("b-fx", "lambert", "<diffuse><color>0 0 1 1</color></diffuse>"))</library_effects>
+    <library_materials><material id="r"><instance_effect url="#r-fx"/></material><material id="b"><instance_effect url="#b-fx"/></material></library_materials>
+    <library_geometries><geometry id="g"><mesh>$(_sl_src("p", "0 0 0 1 0 0 0 1 0 1 1 0", 3))
+     <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+     <triangles material="first" count="1">$(_sl_input("VERTEX", "v", 0))<p>0 1 2</p></triangles>
+     <triangles material="second" count="1">$(_sl_input("VERTEX", "v", 0))<p>1 3 2</p></triangles>
+     <triangles count="1">$(_sl_input("VERTEX", "v", 0))<p>0 3 2</p></triangles>
+    </mesh></geometry></library_geometries>
+    <library_visual_scenes><visual_scene id="vs"><node id="n" name="Multi"><instance_geometry url="#g">$(_sl_bind(("first", "r"), ("second", "b")))</instance_geometry></node></visual_scene></library_visual_scenes>""")
+
+const _SL_DAE_TEXTURE = _sl_dae("""
+    <library_images><image id="img1"><init_from>tex%20one.png</init_from></image><image id="img2"><init_from>sub/two.TGA</init_from></image></library_images>
+    <library_effects>
+     <effect id="tex-fx"><profile_COMMON>
+      <newparam sid="surf"><surface type="2D"><init_from>img1</init_from></surface></newparam>
+      <newparam sid="samp"><sampler2D><source>surf</source></sampler2D></newparam>
+      <technique sid="common"><blinn>
+       <diffuse><texture texture="samp" texcoord="UVMap"><extra><technique profile="MAYA"><wrapU>TRUE</wrapU><wrapV>0</wrapV><repeatU>2</repeatU><offsetV>0.25</offsetV></technique></extra></texture></diffuse>
+       <specular><texture texture="img2" texcoord="UVMap"/></specular>
+       <bump><texture texture="img2" texcoord="UVMap"/></bump>
+       <ambient><texture texture="img1" texcoord="UVMap"/></ambient>
+       <emission><texture texture="nosuch" texcoord="UVMap"/></emission>
+      </blinn></technique></profile_COMMON></effect>
+    </library_effects>
+    <library_materials><material id="tm"><instance_effect url="#tex-fx"/></material></library_materials>
+    <library_geometries><geometry id="g"><mesh>$(_sl_src("p", "0 0 0 1 0 0 0 1 0", 3))$(_sl_src("t", "0 0 1 0 0 1", 2))
+     <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+     <triangles material="m" count="1">$(_sl_input("VERTEX", "v", 0))$(_sl_input("TEXCOORD", "t", 0; set=0))<p>0 1 2</p></triangles>
+    </mesh></geometry></library_geometries>
+    <library_visual_scenes><visual_scene id="vs"><node id="n" name="Textured"><instance_geometry url="#g">$(_sl_bind(("m", "tm")))</instance_geometry></node></visual_scene></library_visual_scenes>""")
+
+# A 2x2 PNG and a 2x2 top-left-origin 24-bit TGA for the texture fixture.
+const _SL_DAE_PNG = _SL_TMF_PNG
+const _SL_DAE_TGA = UInt8[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 0x20,
+                          0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]
+
+const _SL_DAE_MISREAD = _sl_dae("""
+    <library_geometries>
+     <geometry id="poly"><mesh>$(_sl_src("pp", "0 0 0 1 0 0 1 1 0 0 1 0 2 0 0 2 1 0", 3))
+      <vertices id="pv"><input semantic="POSITION" source="#pp"/></vertices>
+      <polygons count="2">$(_sl_input("VERTEX", "pv", 0))<p>0 1 2 3</p><p>1 4 5 2</p></polygons></mesh></geometry>
+     <geometry id="pent"><mesh>$(_sl_src("ep", "0 0 0 1 0 0 1 1 0 0.5 1.5 0 -0.5 0.5 0", 3))$(_sl_src("en", "0 0 1", 3))
+      <vertices id="ev"><input semantic="POSITION" source="#ep"/></vertices>
+      <polylist count="1">$(_sl_input("VERTEX", "ev", 0))$(_sl_input("NORMAL", "en", 1))<vcount>5</vcount><p>0 0 1 0 2 0 3 0 4 0</p></polylist></mesh></geometry>
+     <geometry id="colors"><mesh>$(_sl_src("cp", "0 0 0 1 0 0 0 1 0", 3))$(_sl_src("cc", "1 0.5 0.25 0.2 0.4 0.8", 3))$(_sl_src("cu", "0 0 1 0 0 1", 2))
+      <vertices id="cv"><input semantic="POSITION" source="#cp"/><input semantic="TEXCOORD1" source="#cu"/></vertices>
+      <triangles count="1">$(_sl_input("VERTEX", "cv", 0))$(_sl_input("COLOR", "cc", 1))<p>0 0 1 1 2 0</p></triangles></mesh></geometry>
+    </library_geometries>
+    <library_visual_scenes><visual_scene id="vs">
+     <node id="a" name="Polygons"><instance_geometry url="#poly"/></node>
+     <node id="b" name="Pentagon"><instance_geometry url="#pent"/></node>
+     <node id="c" name="Colors"><instance_geometry url="#colors"/></node>
+    </visual_scene></library_visual_scenes>""")
+
+const _SL_DAE_FIXTURES = [("scene.dae", Vector{UInt8}(_SL_DAE_SCENE)),
+                          ("anim.dae", Vector{UInt8}(_SL_DAE_ANIM)),
+                          ("clips.dae", Vector{UInt8}(_SL_DAE_CLIPS)),
+                          ("multimat.dae", Vector{UInt8}(_SL_DAE_MULTIMAT)),
+                          ("texture.dae", Vector{UInt8}(_SL_DAE_TEXTURE)),
+                          ("misread.dae", Vector{UInt8}(_SL_DAE_MISREAD))]
+# Hostile Collada documents: each one raises an ArgumentError.
+_sl_dae_tri(p; extra_src="", inputs=_sl_input("VERTEX", "v", 0), prim="triangles", vcount="", pos="0 0 0 1 0 0 0 1 0") =
+    _sl_dae("""<library_geometries><geometry id="g"><mesh>$(_sl_src("p", pos, 3))$extra_src
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <$prim count="1">$inputs$vcount<p>$p</p></$prim></mesh></geometry></library_geometries>
+        <library_visual_scenes><visual_scene id="vs"><node id="n"><instance_geometry url="#g"/></node></visual_scene></library_visual_scenes>""")
+_sl_dae_nodes(lib, scene) = _sl_dae("<library_nodes>$lib</library_nodes><library_visual_scenes><visual_scene id=\"vs\">$scene</visual_scene></library_visual_scenes>")
+_sl_dae_skin(vcount, v; joints="Bone1", inv=_SL_DAE_IDENTITY, weights="1") = _sl_dae("""
+    <library_controllers><controller id="c"><skin source="#g">$(_sl_names("j", joints))$(_sl_src("i", inv, 16))$(_sl_src("w", weights, 1))
+     <joints><input semantic="JOINT" source="#j"/><input semantic="INV_BIND_MATRIX" source="#i"/></joints>
+     <vertex_weights count="3">$(_sl_input("JOINT", "j", 0))$(_sl_input("WEIGHT", "w", 1))<vcount>$vcount</vcount><v>$v</v></vertex_weights>
+    </skin></controller></library_controllers>
+    <library_geometries><geometry id="g"><mesh>$(_sl_src("p", "0 0 0 1 0 0 0 1 0", 3))
+     <vertices id="v"><input semantic="POSITION" source="#p"/></vertices><triangles count="1">$(_sl_input("VERTEX", "v", 0))<p>0 1 2</p></triangles></mesh></geometry></library_geometries>
+    <library_visual_scenes><visual_scene id="vs"><node id="Bone1" sid="Bone1" type="JOINT"/>
+     <node id="s"><instance_controller url="#c"><skeleton>#Bone1</skeleton></instance_controller></node></visual_scene></library_visual_scenes>""")
+_sl_dae_anim(anim) = _sl_dae("<library_animations>$anim</library_animations>" *
+    "<library_visual_scenes><visual_scene id=\"vs\"><node id=\"n1\"><translate sid=\"location\">0 0 0</translate>" *
+    "<matrix sid=\"transform\">$_SL_DAE_IDENTITY</matrix></node></visual_scene></library_visual_scenes>")
+_sl_dae_image(uri) = replace(_SL_DAE_TEXTURE, "tex%20one.png" => uri)
+
+const _SL_DAE_HOSTILE = Any[
+    # malformed or truncated XML and missing top-level parts
+    "<COLLADA", _SL_DAE_SCENE[1:(end ÷ 2)], _SL_DAE_ANIM[1:(end - 12)], "<foo/>", "plain text",
+    replace(_SL_DAE_SCENE, r"<asset>.*?</asset>"s => ""),
+    replace(_SL_DAE_SCENE, r"<scene>.*?</scene>"s => ""),
+    replace(_SL_DAE_SCENE, "url=\"#vs\"" => "url=\"#nosuch\""),
+    replace(_SL_DAE_SCENE, "<instance_visual_scene url=\"#vs\"/>" => ""),
+    replace(_SL_DAE_SCENE, "<unit name=\"centimeter\" meter=\"0.01\"/>" => "<unit meter=\"abc\"/>"),
+    # indices past the source, negative, non-numeric and overflowing
+    _sl_dae_tri("0 1 3"), _sl_dae_tri("0 1 -1"), _sl_dae_tri("0 1 x"), _sl_dae_tri("0 1 99999999999999999999999"),
+    _sl_dae_tri("0 1"), _sl_dae_tri("0 1 2"; pos="0 0 0 1 0 0 0 1 abc"), _sl_dae_tri("0 1 2"; pos="0 0 0 1 0 0 0 1 1e999"),
+    _sl_dae_tri("0 1 2 3"; prim="polylist", vcount="<vcount>4</vcount>"),
+    _sl_dae_tri("0 1 2"; prim="polylist", vcount="<vcount>1000000000</vcount>"),
+    _sl_dae_tri("0 1 2"; prim="polylist", vcount="<vcount>-3</vcount>"),
+    _sl_dae_tri("0 0 1 1 2 2"; inputs=_sl_input("VERTEX", "v", 0) * _sl_input("NORMAL", "nosuch", 1)),
+    _sl_dae_tri("0 1 2"; inputs=_sl_input("VERTEX", "v", -1)),
+    _sl_dae_tri("0 1 2"; inputs=_sl_input("VERTEX", "v", 99999999999)),
+    replace(_sl_dae_tri("0 1 2"), "stride=\"3\"" => "stride=\"0\""),
+    replace(_sl_dae_tri("0 1 2"), "stride=\"3\"" => "stride=\"-3\""),
+    replace(_sl_dae_tri("0 1 2"), "stride=\"3\"" => "stride=\"99999999999\""),
+    replace(_sl_dae_tri("0 1 2"), "<instance_geometry url=\"#g\"/>" => "<instance_geometry url=\"#nosuch\"/>"),
+    replace(_SL_DAE_SCENE, "<matrix>1 0 0 5  0 1 0 6  0 0 1 7  0 0 0 1</matrix>" => "<matrix>1 0 0 5</matrix>"),
+    replace(_SL_DAE_SCENE, "<translate sid=\"location\">1 2 3</translate>" => "<translate sid=\"location\">1 NaN 3</translate>"),
+    replace(_SL_DAE_SCENE, "<rotate sid=\"rotationZ\">0 0 1 30</rotate>" => "<rotate sid=\"rotationZ\">0 0 1</rotate>"),
+    replace(_SL_DAE_SCENE, "<yfov>40</yfov>" => "<yfov>abc</yfov>"),
+    # skin weights and joints outside their sources
+    _sl_dae_skin("1 1 1", "0 0 0 0 1 0"), _sl_dae_skin("1 1 1", "0 0 0 0 0 1"), _sl_dae_skin("1 1", "0 0 0 0"),
+    _sl_dae_skin("1 1 1", "0 0 0 0 0"), _sl_dae_skin("1 1 -1", "0 0 0 0"), _sl_dae_skin("1 1 1", "0 0 0 0 0 0"; inv="1 0 0"),
+    _sl_dae_skin("1 1 1", "0 0 0 0 0 0"; weights="NaN"),
+    replace(_sl_dae_skin("1 1 1", "0 0 0 0 0 0"), "<skin source=\"#g\">" => "<skin source=\"#nosuch\">"),
+    # animation samplers with bad times or values
+    _sl_dae_anim(_sl_anim("a", "n1/location", "0 1", "0 0 0", 3)),
+    _sl_dae_anim(_sl_anim("a", "n1/location", "1 0", "0 0 0 1 1 1", 3)),
+    _sl_dae_anim(_sl_anim("a", "n1/location", "0 NaN", "0 0 0 1 1 1", 3)),
+    _sl_dae_anim(_sl_anim("a", "n1/location.X", "1 0", "0 1", 1)),
+    _sl_dae_anim(replace(_sl_anim("a", "n1/location", "0 1", "0 0 0 1 1 1", 3), "source=\"#a-s\"" => "source=\"#nosuch\"")),
+    # images that are missing or not images
+    _sl_dae_image("missing.png"), _sl_dae_image("sub/../../../nonexistent/x.png"), _sl_dae_image("sub/two.TGA.txt"),
+    # node cycles, undefined nodes, deep chains and an exponential instance_node bomb
+    _sl_dae_nodes("<node id=\"a\"><instance_node url=\"#a\"/></node>", "<node><instance_node url=\"#a\"/></node>"),
+    _sl_dae_nodes("<node id=\"a\"><instance_node url=\"#b\"/></node><node id=\"b\"><node><instance_node url=\"#a\"/></node></node>",
+                  "<node><instance_node url=\"#a\"/></node>"),
+    _sl_dae_nodes("", "<node id=\"top\"><instance_node url=\"#top\"/></node>"),
+    _sl_dae_nodes("", "<node><instance_node url=\"#nosuch\"/></node>"),
+    _sl_dae_nodes("<node id=\"n0\"/>" * join("<node id=\"n$k\"><instance_node url=\"#n$(k - 1)\"/></node>" for k in 1:2000),
+                  "<node><instance_node url=\"#n2000\"/></node>"),
+    _sl_dae_nodes("<node id=\"n0\"/>" * join("<node id=\"n$k\"><instance_node url=\"#n$(k - 1)\"/><instance_node url=\"#n$(k - 1)\"/></node>" for k in 1:60),
+                  "<node><instance_node url=\"#n60\"/></node>"),
+    _sl_dae_nodes("", "<node>"^2000 * "</node>"^2000),
+    "<x>"^2000 * "</x>"^2000,
+]
+
+_sl_rot(o) = [o.rotation.x, o.rotation.y, o.rotation.z]
+# three.js converts sRGB inputs to linear: Color.setRGB(..., SRGBColorSpace).
+const _SL_SRGB_01 = 0.01002282557165656      # 0.1
+const _SL_SRGB_05 = 0.2140411404715882       # 0.5
+
+@testset "Collada scene, cameras, lights and materials match ColladaLoader" begin
+    r = Diff3D.parse_collada(_SL_DAE_SCENE)
+    @test r isa Diff3D.ColladaAsset && isempty(r.animations)
+    s = r.scene
+    # three.js: the visual scene Group, scaled by the asset unit (ColladaLoader.js:134-135)
+    @test s isa Group && s.name == "TheScene" && _sl_xyz(s.scale) == fill(0.01, 3)
+    @test [c.name for c in s.children] == ["MeshNode", "CamNode", "NoId", "Lights", "Instanced", "Fallback"]
+    mesh_node, cam, noid, lights, inst, fallback = s.children
+    # translate, rotate Z 30, rotate Y -45, scale 2, composed by parseNode (ColladaParser.js:1764) and decomposed (ColladaComposer.js:2536)
+    @test _sl_xyz(mesh_node.position) == [1, 2, 3]
+    @test isapprox(_sl_rot(mesh_node), [0.463647609001, -0.659058035826, 0.684719203002]; atol=1e-11)
+    @test isapprox(_sl_xyz(mesh_node.scale), [2, 2, 2]; atol=1e-14)
+    phong, basic = mesh_node.children
+    # three.js MeshPhongMaterial from the phong effect: sRGB colours made linear,
+    # A_ONE opacity = alpha 0.5 * transparency 1, double_sided extra -> DoubleSide
+    m = phong.material
+    @test m isa MeshPhongMaterial
+    @test isapprox(_sl_rgb(m), [0.6038273388475408, _SL_SRGB_01, _SL_SRGB_01]; atol=1e-15)
+    @test isapprox([m.specular.r, m.specular.g, m.specular.b], fill(_SL_SRGB_05, 3); atol=1e-15)
+    @test isapprox([m.emissive.r, m.emissive.g, m.emissive.b], [_SL_SRGB_01, 0, 0]; atol=1e-15)
+    @test m.shininess == 12 && m.opacity == 0.5 && m.transparent && m.side == :double
+    # three.js triangles group: position, normal and uv attributes
+    @test _sl_f32(phong.geometry.positions) == Float32[0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0]
+    @test _sl_f32(phong.geometry.normals) == Float32[0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, -1, 0, 0, -1]
+    @test _sl_f32(phong.geometry.uvs) == Float32[0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1]
+    # polylist "4 3": the quad as a b d, b c d, then the triangle (ColladaComposer.js:1842-1858)
+    @test basic.material isa MeshBasicMaterial && basic.geometry.n_vertices == 9
+    @test isapprox(_sl_rgb(basic.material), [0.033104766565152086, 0.07323895587043372, 0.7874122893910657]; atol=1e-15)
+    @test _sl_f32(basic.geometry.positions) ==
+          Float32[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0.5, 1.5, 0, -0.5, 0.5, 0]
+    @test _sl_f32(basic.geometry.uvs) == Float32[0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0.5, 1, 0.25, 0.5]
+    # three.js PerspectiveCamera(40, 1.5, 0.5, 300) at the node matrix's translation
+    @test cam isa PerspectiveCamera && cam.name == "CamNode" && _sl_xyz(cam.position) == [5, 6, 7]
+    @test cam.fov ≈ deg2rad(40) && cam.aspect == 1.5 && cam.near == 0.5 && cam.far == 300
+    @test noid.name == "NoId" && noid isa Group
+    point, ortho, sun = noid.children
+    # three.js PointLight: distance sqrt(1 / 0.04) = 5 (ColladaParser.js:1187-1189), decay 2; the Inner node
+    # holds one light only, so the light takes the node's place (ColladaComposer.js:2511-2513)
+    @test point isa PointLight && point.name == "Inner" && _sl_xyz(point.position) == [0, 1, 0]
+    @test isapprox(_sl_rgb(point), [0.033104766565152086, 0.13286832154414627, 0.31854677811435356]; atol=1e-15)
+    @test point.distance ≈ 5 && point.decay == 2
+    # three.js OrthographicCamera: ymag 4 and aspect 2 give left -4, right 4, top 2, bottom -2
+    @test ortho isa OrthographicCamera && (ortho.left, ortho.right, ortho.top, ortho.bottom) == (-4, 4, 2, -2)
+    @test ortho.near == 1 && ortho.far == 50 && _sl_xyz(ortho.position) == [0, 0, 0]
+    # three.js DirectionalLight at its default position (0, 1, 0)
+    @test sun isa DirectionalLight && _sl_xyz(sun.position) == [0, 1, 0]
+    @test isapprox(_sl_rgb(sun), [1, _SL_SRGB_05, 0.050876088164650994]; atol=1e-15)
+    spot, amb = lights.children        # the missing light is skipped with a warning
+    @test spot isa SpotLight && spot.angle ≈ π / 6 && spot.distance == 0 && spot.decay == 2
+    @test amb isa AmbientLight && isapprox(_sl_rgb(amb), fill(_SL_SRGB_01, 3); atol=1e-15)
+    # instance_node of a library node; lines take a LineBasicMaterial and RGB_ZERO
+    # opacity is 1 - 0.25 * 0.8 = 0.8 (ColladaComposer.js:1344-1349)
+    @test _sl_xyz(inst.position) == [0, 0, -2]
+    seg, strip = inst.children
+    @test seg isa LineSegments && seg.material isa LineBasicMaterial
+    @test isapprox(_sl_rgb(seg.material), [_SL_SRGB_01, 0.4479884124320571, 0.033104766565152086]; atol=1e-15)
+    @test seg.material.opacity ≈ 0.8
+    @test strip isa LineObject && _sl_rgb(strip.material) == [1, 1, 1]
+    @test _sl_f32(strip.geometry.positions) == Float32[0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1]
+    # no bind_material: the magenta fallback MeshBasicMaterial (ColladaComposer.js:2606-2642)
+    @test all(c -> c.material isa MeshBasicMaterial && _sl_rgb(c.material) == [1, 0, 1], fallback.children)
+    # an empty document is an empty scene (ColladaLoader.js:89-93)
+    @test isempty(Diff3D.parse_collada("").scene.children)
+end
+
+@testset "Collada skin and animation match ColladaLoader" begin
+    r = Diff3D.parse_collada(_SL_DAE_ANIM)
+    s = r.scene
+    # three.js: Z_UP rotates the scene by -pi/2 about x (ColladaLoader.js:127-131)
+    @test _sl_rot(s) ≈ [-π / 2, 0, 0]
+    armature, skinned, pivot = s.children
+    bone1 = only(armature.children)
+    bone2, bone3 = bone1.children
+    @test bone1 isa Bone && bone2 isa Bone && bone3 isa Bone
+    @test _sl_xyz(bone2.position) == [0, 1, 0]
+    @test isapprox(_sl_rot(bone2), [0.344174502591, 0.059426145348, 0.164201335016]; atol=1e-11)
+    @test skinned isa SkinnedMesh && skinned.name == "Skinned"
+    @test _sl_f32(skinned.geometry.positions) == Float32[0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 0, 0, 1, 2, 0, 0, 2, 0]
+    # three.js skinIndex/skinWeight (0-based; Diff3D's are 1-based): the
+    # strongest four influences, sorted (ColladaComposer.js:1034-1056), normalised (:2457)
+    @test [collect(t) .- 1 for t in skinned.skin_indices] ==
+          [[0, 0, 0, 0], [0, 1, 0, 0], [0, 1, 1, 0], [0, 0, 0, 0], [0, 1, 1, 0], [1, 0, 0, 0]]
+    @test isapprox(reduce(vcat, collect.(skinned.skin_weights)),
+                   [1, 0, 0, 0, 0.75, 0.25, 0, 0, 0.5, 0.3, 0.2, 0, 1, 0, 0, 0, 0.5, 0.3, 0.2, 0, 1, 0, 0, 0]; atol=1e-7)
+    # bindMatrix = bind_shape_matrix; bones Bone1, Bone2 and the unused Bone3
+    # with an identity inverse (ColladaComposer.js:1061-1063, 2254-2352)
+    @test collect(skinned.bind_matrix.e) == [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0.5, 1]
+    @test skinned.skeleton.bones[1] === bone1 && skinned.skeleton.bones[2] === bone2 &&
+          skinned.skeleton.bones[3] === bone3
+    @test collect(skinned.skeleton.bind_inverses[2].e) == [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1]
+    @test collect(skinned.skeleton.bind_inverses[3].e) == [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    # blinn -> MeshPhongMaterial with three.js's default shininess 30
+    @test skinned.material isa MeshPhongMaterial && skinned.material.shininess == 30
+    @test isapprox(_sl_rgb(skinned.material), fill(_SL_SRGB_05, 3); atol=1e-15)
+    # a pivot node becomes nested Groups, one per transform (ColladaComposer.js:2542-2604)
+    names = String[]
+    o = pivot
+    while !isempty(o.children)
+        o = only(o.children)
+        push!(names, o.name)
+    end
+    @test names == ["Pivot_translate", "Pivot_rotatePivot", "Pivot_rotateZ", "Pivot_rotatePivotInverse", "Pivot"]
+    @test o isa Mesh && only(only(pivot.children).children).position.y == 1
+    @test _sl_rot(only(only(only(pivot.children).children).children)) ≈ [0, 0, π / 6]
+    # three.js scene.animations: one "default" clip of 11 tracks, duration 2
+    clip = only(r.animations)
+    @test clip.name == "default" && clip.duration == 2 && length(clip.tracks) == 11
+    t = clip.tracks
+    target(k) = t[k].target
+    @test [target(k) for k in 1:11] == [bone1, bone1, bone1, bone2, bone2, bone2, skinned, skinned, skinned,
+                                       only(only(only(pivot.children).children).children), only(pivot.children)]
+    @test [t[k].property for k in 1:11] ==
+          [:position, :rotation, :scale, :position, :position, :rotation, :position, :rotation, :scale, :rotation, :position]
+    # three.js keyframe values are Float32, hence atol 1e-7 for quaternions.
+    # Bone1/transform: matrices at 0, 0.5, 1 decomposed (ColladaComposer.js:309-352, 781)
+    @test t[1].times == [0, 0.5, 1] && _sl_xyz.(t[1].values) == [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+    q = t[2].values[3]
+    @test isapprox([q.x, q.y, q.z, q.w], [0, 0, 0.707106769, 0.707106769]; atol=1e-7)
+    # location.X with STEP keeps its interpolation; location.Y at a single time;
+    # missing components come from the node's default (ColladaComposer.js:375-391, 556)
+    @test t[4].times == [0, 1] && t[4].interpolation === :step && _sl_xyz.(t[4].values) == [[0, 1, 0], [2, 1, 0]]
+    @test t[5].times == [0.5] && _sl_xyz(only(t[5].values)) == [0, 3, 0]
+    q0, q1 = t[6].values
+    @test isapprox([q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w],
+                   [0.173648179, 0, 0, 0.98480773, 0.122787803, 0.122787803, 0.696364224, 0.696364224]; atol=1e-7)
+    # transform(3)(0) sets row-major element 3 + 4 * 0 (ColladaComposer.js:331): the x translation
+    @test t[7].times == [0, 2] && _sl_xyz.(t[7].values) == [[5, 0, 0], [6, 0, 0]]
+    q = t[10].values[2]
+    @test isapprox([q.x, q.y, q.z, q.w], [0, 0, 0.382683426, 0.923879504]; atol=1e-7)
+    @test t[11].times == [0, 1] && _sl_xyz.(t[11].values) == [[0, 0, 0], [1, 2, 3]]
+end
+
+@testset "Collada animation clips match ColladaLoader" begin
+    r = Diff3D.parse_collada(_SL_DAE_CLIPS)
+    n1, n2 = r.scene.children
+    @test _sl_xyz(n2.position) == [1, 2, 3]
+    walk, run = r.animations
+    # three.js: duration = end - start, and 0 becomes -1, which resets it from the
+    # tracks (ColladaComposer.js:931)
+    @test walk.name == "walk" && walk.duration == 2 && length(walk.tracks) == 3
+    @test run.name == "run" && run.duration == 2 && length(run.tracks) == 6
+    @test all(t -> t.target === n1, walk.tracks) && all(t -> t.target === n2, run.tracks)
+    @test _sl_xyz.(walk.tracks[1].values) == [[0, 0, 0], [1, 1, 1]]
+    # BEZIER size.X: three.js keeps only the keyframe values (Diff3D interpolates
+    # linearly) and size.Y comes as its own track at its own time
+    @test walk.tracks[2].property == :scale && _sl_xyz.(walk.tracks[2].values) == [[1, 1, 1], [3, 1, 1]]
+    @test walk.tracks[3].times == [0.5] && _sl_xyz(only(walk.tracks[3].values)) == [1, 2, 1]
+    # transform(1)(3) sets row-major element 1 + 4 * 3 = 13 (ColladaComposer.js:331),
+    # in the bottom row, which decomposition ignores: the position stays 1 2 3
+    @test run.tracks[1].times == [0, 1, 2] && _sl_xyz.(run.tracks[1].values) == [[1, 2, 3], [1, 2, 3], [1, 2, 3]]
+    @test run.tracks[4].times == [1.5] && _sl_xyz(only(run.tracks[6].values)) == [2, 2, 2]
+end
+
+@testset "Collada multi-material and textures match ColladaLoader" begin
+    multi = only(Diff3D.parse_collada(_SL_DAE_MULTIMAT).scene.children)
+    # three.js: one Mesh with groups 0-3, 3-6, 6-9 and two materials; the
+    # third group has no material. Diff3D: a Group of one Mesh per group.
+    @test multi isa Group && multi.name == "Multi" && length(multi.children) == 2
+    a, b = multi.children
+    @test a.material isa MeshPhongMaterial && _sl_rgb(a.material) == [1, 0, 0]
+    @test b.material isa MeshLambertMaterial && _sl_rgb(b.material) == [0, 0, 1]
+    @test _sl_f32(a.geometry.positions) == Float32[0, 0, 0, 1, 0, 0, 0, 1, 0]
+    @test _sl_f32(b.geometry.positions) == Float32[1, 0, 0, 1, 1, 0, 0, 1, 0]
+    # the default Phong specular 0x111111 converted from sRGB once more (0.0004338538406710807)
+    @test isapprox(a.material.specular.r, 0.0004338538406710807; atol=1e-15)
+
+    mktempdir() do dir
+        mkpath(joinpath(dir, "sub"))
+        write(joinpath(dir, "tex one.png"), _SL_DAE_PNG)
+        write(joinpath(dir, "sub", "two.TGA"), _SL_DAE_TGA)
+        write(joinpath(dir, "model.dae"), _SL_DAE_TEXTURE)
+        for asset in (Diff3D.parse_collada(_SL_DAE_TEXTURE; base_path=dir), Diff3D.load_collada(joinpath(dir, "model.dae")))
+            m = only(asset.scene.children).material
+            # three.js: diffuse -> map (TextureLoader "tex%20one.png", sRGB) with the
+            # MAYA extra wrapU TRUE, wrapV 0, repeatU 2, offsetV 0.25 (ColladaComposer.js:1224-1228)
+            @test m.map isa Texture && m.map.wrap_s == :repeat && m.map.wrap_t == :clamp
+            @test (m.map.offset.x, m.map.offset.y) == (0, 0.25) && (m.map.repeat.x, m.map.repeat.y) == (2, 1)
+            @test m.map.colorspace == :srgb && size(m.map.data)[1:2] == (2, 2)
+            # specular and bump take the TGA (TGALoader, no colour space), ambient
+            # the PNG as lightMap; the unknown emission texture gives no map
+            @test m.specular_map isa Texture && m.specular_map.colorspace == :linear
+            @test m.normal_map isa Texture && m.normal_map.colorspace == :linear
+            @test m.light_map isa Texture && m.light_map.colorspace == :srgb
+            @test m.emissive_map === nothing
+            @test m.specular_map.data[1, 1, 1:3] == [1, 0, 0] && m.specular_map.data[1, 2, 1:3] == [0, 1, 0]
+        end
+    end
+end
+
+@testset "Collada input ColladaLoader misreads" begin
+    polygons, pentagon, colors = Diff3D.parse_collada(_SL_DAE_MISREAD).scene.children
+    # every <p> of <polygons> is a polygon; three.js keeps only the last one
+    # (ColladaParser.js:1347-1359)
+    @test _sl_f32(polygons.geometry.positions) ==
+          Float32[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 2, 0, 0, 1, 1, 0, 2, 0, 0, 2, 1, 0, 1, 1, 0]
+    # a pentagon is triangulated with the corners' own normal indices; three.js
+    # reads every source with the POSITION index (ColladaComposer.js:1866-1876)
+    # and loses the normals. three.js positions:
+    @test _sl_f32(pentagon.geometry.positions) ==
+          Float32[0.5, 1.5, 0, -0.5, 0.5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0.5, 1.5, 0, 0, 0, 0]
+    @test pentagon.geometry.normals == repeat([0.0, 0.0, 1.0], 9)
+    # COLOR converts each colour; three.js starts one element early
+    # (ColladaComposer.js:1815) and leaves the last blue at 0.25
+    @test isapprox(colors.geometry.attributes[:color].data,
+                   [1, _SL_SRGB_05, 0.050876088164650994, 0.033104766565152086, 0.13286832154414627,
+                    0.6038273388475408, 1, _SL_SRGB_05, 0.050876088164650994]; atol=1e-15)
+    # TEXCOORD1 in <vertices> keeps its stride; three.js gives uv1 item size 0
+    # (ColladaComposer.js:1736 sets uv.stride)
+    @test colors.geometry.attributes[:uv2].data == [0, 0, 1, 0, 0, 1] && colors.geometry.attributes[:uv2].item_size == 2
+end
+
+@testset "Collada hostile input raises ArgumentError" begin
+    mktempdir() do dir
+        mkpath(joinpath(dir, "sub"))
+        write(joinpath(dir, "sub", "two.TGA"), _SL_DAE_TGA)
+        write(joinpath(dir, "sub", "two.TGA.txt"), "not an image")
+        for text in _SL_DAE_HOSTILE
+            @test_throws ArgumentError Diff3D.parse_collada(text; base_path=dir)
+        end
+    end
+    # a number three.js reads as Infinity names its element
+    err = try
+        Diff3D.parse_collada(_sl_dae_tri("0 1 2"; pos="0 0 0 1 0 0 0 1 1e999"))
+    catch e
+        e
+    end
+    @test err isa ArgumentError && startswith(err.msg, "Collada: <geometry> \"g\"")
+    # three.js keeps these: a polylist polygon of 2 corners is skipped
+    # (ColladaComposer.js:1842-1860 has no branch for it), and a transform
+    # sampler too short for its stride decomposes to the identity
+    # (three.js tracks position 0 0 0, quaternion 0 0 0 1, scale 1 1 1)
+    empty = only(Diff3D.parse_collada(_sl_dae_tri("0 1 2"; prim="polylist", vcount="<vcount>2</vcount>")).scene.children)
+    @test empty isa Mesh && empty.geometry.n_vertices == 0
+    short = only(Diff3D.parse_collada(_sl_dae_anim(_sl_anim("a", "n1/transform", "0", "1 0 0", 16))).animations)
+    @test [t.property for t in short.tracks] == [:position, :rotation, :scale]
+    @test _sl_xyz(only(short.tracks[1].values)) == [0, 0, 0] && _sl_xyz(only(short.tracks[3].values)) == [1, 1, 1]
+    # <vertices> without POSITION: three.js builds a mesh with no position
+    # attribute (ColladaComposer.js:1776); every material group is empty
+    nopos = only(Diff3D.parse_collada(replace(_SL_DAE_MULTIMAT, "semantic=\"POSITION\"" => "semantic=\"PLACE\"")).scene.children)
+    @test nopos isa Group && isempty(nopos.children)
+    seeds = Vector{UInt8}[last.(_SL_DAE_FIXTURES)...]
+    @test _sl_fuzz(b -> Diff3D.parse_collada(String(b)), seeds, 3000, 20261130)
+end
+
+function _sl_dae_grid(m)
+    io = IOBuffer()
+    for j in 0:m, i in 0:m
+        print(io, i, ' ', j, " 0 ")
+    end
+    positions = String(take!(io))
+    for j in 0:(m - 1), i in 0:(m - 1)
+        a = j * (m + 1) + i
+        print(io, a, ' ', a + 1, ' ', a + m + 2, ' ', a, ' ', a + m + 2, ' ', a + m + 1, ' ')
+    end
+    return _sl_dae("""<library_geometries><geometry id="g"><mesh>$(_sl_src("p", positions, 3))
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles count="$(2 * m^2)">$(_sl_input("VERTEX", "v", 0))<p>$(String(take!(io)))</p></triangles></mesh></geometry></library_geometries>
+        <library_visual_scenes><visual_scene id="vs"><node id="n"><instance_geometry url="#g"/></node></visual_scene></library_visual_scenes>""")
+end
+
+@testset "Collada parsing allocates no memory per vertex" begin
+    small = _sl_dae_grid(16)
+    large = _sl_dae_grid(128)     # 64 times the triangles
+    @test only(Diff3D.parse_collada(large).scene.children).geometry.n_faces == 2 * 128^2
+    # 16384 more triangles of three corners cost a few hundred allocations
+    # (growing vectors doubling six more times), not one per element.
+    @test _sl_allocations(Diff3D.parse_collada, large) - _sl_allocations(Diff3D.parse_collada, small) < 400
+end

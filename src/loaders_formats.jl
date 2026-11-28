@@ -2524,3 +2524,2554 @@ end
 Read the 3MF file at `path` with [`parse_3mf`](@ref).
 """
 load_3mf(path::AbstractString) = parse_3mf(read(path))
+
+# ================================ Collada ================================
+# three.js r186 ColladaLoader.parse (ColladaLoader.js:87-149) on
+# collada/ColladaParser.js (XML to library data) and collada/ColladaComposer.js
+# (library data to objects). Library entries are kept in JavaScript object key
+# order and built with ColladaComposer's getBuild cache, so lazily built
+# entries, rebuilt libraries and shared nodes behave as they do in three.js.
+# Where three.js throws a TypeError, recurses without end or yields NaN, an
+# ArgumentError is raised instead.
+
+const _DAE_CONTEXT = "Collada"
+# Objects created while building, counting every object of a cloned
+# instance_node subtree (a chain of nodes that each instance the previous one
+# twice would otherwise double the scene per level).
+const _DAE_MAX_OBJECTS = 250_000
+# Nesting of node builds: child nodes, instance_node and skeleton roots.
+const _DAE_MAX_DEPTH = 512
+# Steps of skeleton traversal and rotation composition, whose cost is a
+# product of two counts in the file.
+const _DAE_MAX_WORK = 200_000_000
+# MathUtils.DEG2RAD
+const _DAE_DEG2RAD = Float64(π) / 180
+
+@noinline _dae_error(msg::AbstractString) = _fmt_error("$_DAE_CONTEXT: $msg")
+
+# A JavaScript object used as a map: values by key, iterated in
+# OrdinaryOwnPropertyKeys order; assigning an existing key keeps its place.
+struct _DAEObj{V}
+    keys::Vector{String}
+    dict::Dict{String,V}
+end
+_DAEObj{V}() where {V} = _DAEObj{V}(String[], Dict{String,V}())
+function _dae_set!(o::_DAEObj, key::String, value)
+    haskey(o.dict, key) || push!(o.keys, key)
+    o.dict[key] = value
+    return value
+end
+_dae_get(o::_DAEObj, key::String) = get(o.dict, key, nothing)
+_dae_keys(o::_DAEObj) = _js_key_order(o.keys)
+Base.isempty(o::_DAEObj) = isempty(o.keys)
+
+# A JavaScript property key from getAttribute: null becomes "null".
+_dae_key(value::Union{Nothing,String}) = value === nothing ? "null" : value
+_dae_tag(doc::_XMLDoc, node::Int) = doc.names[doc.name[node]]
+_dae_text(doc::_XMLDoc, node::Int) = _xml_text(doc, node, _DAE_CONTEXT)
+
+# parseId: text.substring(1); getAttribute returning null is a TypeError.
+function _dae_ref(value::Union{Nothing,String}, what::AbstractString)
+    value === nothing && _dae_error("$what has no reference")
+    isempty(value) && return ""
+    return value[nextind(value, 1):end]
+end
+
+# parseFloats / parseInts: [] for empty text, else text.trim().split(/\s+/)
+# mapped through parseFloat or parseInt (whitespace alone gives [NaN]).
+function _dae_numbers(doc::_XMLDoc, node::Int, integer::Bool)
+    s, first, last = _xml_text_span(doc, node, _DAE_CONTEXT)
+    out = Float64[]
+    first > last && return out
+    bytes = codeunits(s)
+    i = first
+    while true
+        a, b = _js_next_token(bytes, i, last)
+        a == 0 && break
+        push!(out, integer ? _js_parse_int(s, a, b; auto_hex=true) : _js_parse_float(s, a, b))
+        i = b + 1
+    end
+    isempty(out) && push!(out, NaN)
+    return out
+end
+_dae_floats(doc::_XMLDoc, node::Int) = _dae_numbers(doc, node, false)
+_dae_ints(doc::_XMLDoc, node::Int) = _dae_numbers(doc, node, true)
+
+function _dae_strings(doc::_XMLDoc, node::Int)
+    s = _dae_text(doc, node)
+    out = String[]
+    isempty(s) && return out
+    bytes = codeunits(s)
+    i = 1
+    while true
+        a, b = _js_next_token(bytes, i, ncodeunits(s))
+        a == 0 && break
+        push!(out, _xml_sub(s, a, b))
+        i = b + 1
+    end
+    isempty(out) && push!(out, "")
+    return out
+end
+
+_dae_attr_int(doc::_XMLDoc, node::Int, name::String) =
+    _js_parse_int(_xml_attr(doc, node, name); auto_hex=true)
+
+function _dae_int(value::Float64, what::AbstractString)
+    (isfinite(value) && isinteger(value) && abs(value) <= 2.0^53) ||
+        _dae_error("$what must be an integer (got $(_fmt_number(value)))")
+    return Int(value)
+end
+
+function _dae_stride(stride::Float64, what::AbstractString)
+    (isfinite(stride) && isinteger(stride) && 1 <= stride <= 2.0^31) ||
+        _dae_error("$what has stride $(_fmt_number(stride)); it must be a positive integer")
+    return Int(stride)
+end
+
+_dae_truthy(x::Union{Nothing,Float64}) = x !== nothing && x != 0 && !isnan(x)
+
+# Color.setRGB(r, g, b, SRGBColorSpace): SRGBToLinear (ColorManagement.js).
+_dae_srgb(c::Float64) = c < 0.04045 ? c * 0.0773993808 : (c * 0.9478672986 + 0.0521327014)^2.4
+
+function _dae_rgb(values::Vector{Float64}, what::AbstractString)
+    length(values) >= 3 && all(isfinite, view(values, 1:3)) ||
+        _dae_error("$what needs three finite colour components")
+    return Color3(_dae_srgb(values[1]), _dae_srgb(values[2]), _dae_srgb(values[3]))
+end
+
+# Matrix4.fromArray(values, offset).transpose(): the 16 values row by row.
+function _dae_rows(values::Vector{Float64}, offset::Int, what::AbstractString)
+    offset + 16 <= length(values) ||
+        _dae_error("$what needs 16 numbers from position $offset, the source has $(length(values))")
+    r(i) = (x = values[offset + i]; isfinite(x) ? x : _dae_error("$what has a non-finite element"))
+    return Mat4{Float64}((r(1), r(5), r(9), r(13), r(2), r(6), r(10), r(14),
+                          r(3), r(7), r(11), r(15), r(4), r(8), r(12), r(16)))
+end
+
+_dae_translation(x, y, z) =
+    Mat4{Float64}((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0))
+_dae_scaling(x, y, z) =
+    Mat4{Float64}((x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0))
+
+# Matrix4.makeRotationAxis (the axis is used as given, not normalised).
+function _dae_rotation(x::Float64, y::Float64, z::Float64, angle::Float64)
+    c = cos(angle)
+    s = sin(angle)
+    t = 1 - c
+    tx = t * x
+    ty = t * y
+    return Mat4{Float64}((tx * x + c, tx * y + s * z, tx * z - s * y, 0.0,
+                          tx * y - s * z, ty * y + c, ty * z + s * x, 0.0,
+                          tx * z + s * y, ty * z - s * x, t * z * z + c, 0.0,
+                          0.0, 0.0, 0.0, 1.0))
+end
+
+# Quaternion.setFromAxisAngle (unnormalised axis) and Quaternion.multiply.
+function _dae_axis_angle(x::Float64, y::Float64, z::Float64, angle::Float64)
+    s = sin(angle / 2)
+    return Quaternion(x * s, y * s, z * s, cos(angle / 2))
+end
+_dae_qmul(a::Quaternion, b::Quaternion) =
+    Quaternion(a.x * b.w + a.w * b.x + a.y * b.z - a.z * b.y,
+               a.y * b.w + a.w * b.y + a.z * b.x - a.x * b.z,
+               a.z * b.w + a.w * b.z + a.x * b.y - a.y * b.x,
+               a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+
+function _dae_finite_vec(v::Vec3, what::AbstractString)
+    (isfinite(v.x) && isfinite(v.y) && isfinite(v.z)) || _dae_error("$what is not finite")
+    return v
+end
+
+# object.matrix.copy(m); object.matrix.decompose(position, quaternion, scale).
+function _dae_set_matrix!(obj::AbstractObject3D, m::Mat4{Float64}, what::AbstractString)
+    position, quaternion, scale = mat4_decompose(m)
+    obj.position = _dae_finite_vec(position, "$what position")
+    obj.scale = _dae_finite_vec(scale, "$what scale")
+    rotation = euler_from_quaternion(quaternion)
+    (isfinite(rotation.x) && isfinite(rotation.y) && isfinite(rotation.z)) ||
+        _dae_error("$what rotation is not finite")
+    obj.rotation = rotation
+    return obj
+end
+
+# ------------------------------ library data ------------------------------
+
+struct _DAESource
+    array::Vector{Float64}
+    names::Vector{String}
+    is_names::Bool      # the last array child was a Name_array
+    stride::Float64
+end
+
+function _dae_float_array(source::_DAESource, what::AbstractString)
+    source.is_names && _dae_error("$what is a Name_array where numbers are needed")
+    return source.array
+end
+
+struct _DAEComponent
+    times::Vector{Float64}
+    values::Vector{Float64}
+    stride::Float64
+    array_syntax::Bool
+    indices::Union{Nothing,Vector{Float64}}
+    interpolation::Union{Nothing,Vector{String}}
+    in_tangent::Union{Nothing,Vector{Float64}}
+    out_tangent::Union{Nothing,Vector{Float64}}
+    in_tangent_stride::Float64
+    out_tangent_stride::Float64
+end
+
+struct _DAEChannel
+    id::String
+    sid::String
+    member::Union{Nothing,String}
+    array_syntax::Bool
+    indices::Union{Nothing,Vector{Float64}}
+    sampler::String
+end
+
+mutable struct _DAEAnimation
+    sources::Dict{String,_DAESource}
+    samplers::Dict{String,_DAEObj{String}}
+    channels::_DAEObj{_DAEChannel}
+    build::Union{Nothing,Vector{AbstractKeyframeTrack}}
+end
+
+mutable struct _DAEClip
+    name::String
+    start::Float64
+    stop::Float64
+    animations::Vector{String}
+    build::Union{Nothing,AnimationClip}
+end
+
+mutable struct _DAESkinData
+    bind_shape::Union{Nothing,Vector{Float64}}
+    sources::Dict{String,_DAESource}
+    joints::Union{Nothing,_DAEObj{String}}
+    weight_inputs::Union{Nothing,_DAEObj{Tuple{String,Float64}}}
+    vcount::Union{Nothing,Vector{Float64}}
+    v::Union{Nothing,Vector{Float64}}
+end
+
+struct _DAESkinBuild
+    indices::Vector{Float64}             # four per source vertex
+    weights::Vector{Float64}
+    bind_matrix::Mat4{Float64}
+    joint_names::Vector{Union{Nothing,String}}
+    joint_inverses::Vector{Mat4{Float64}}
+end
+
+mutable struct _DAEController
+    id::Union{Nothing,String}
+    skin::Union{Nothing,_DAESkinData}
+    built::Bool
+    build::Union{Nothing,_DAESkinBuild}
+end
+
+struct _DAETexRef
+    id::String
+    technique::_DAEObj{Float64}
+end
+
+struct _DAEParam
+    color::Union{Nothing,Vector{Float64}}
+    float::Union{Nothing,Float64}
+    texture::Union{Nothing,_DAETexRef}
+    opaque::String                       # for <transparent>
+end
+
+mutable struct _DAEEffect
+    has_profile::Bool
+    surfaces::Dict{String,Union{Nothing,String}}
+    samplers::Dict{String,Union{Nothing,String}}
+    has_technique::Bool
+    type::Union{Nothing,String}
+    parameters::Union{Nothing,_DAEObj{_DAEParam}}
+    double_sided::Union{Nothing,Float64}
+    has_bump::Bool
+    bump::Union{Nothing,_DAETexRef}
+end
+
+mutable struct _DAEMaterial
+    url::Union{Nothing,String}
+    build::Union{Nothing,AbstractMaterial}
+end
+
+mutable struct _DAECamera
+    name::String
+    has_optics::Bool
+    technique::Union{Nothing,String}
+    parameters::Dict{String,Float64}
+    build::Union{Nothing,AbstractObject3D}
+end
+
+mutable struct _DAELight
+    technique::Union{Nothing,String}
+    color::Union{Nothing,Vector{Float64}}
+    falloff::Union{Nothing,Float64}
+    distance::Union{Nothing,Float64}
+    build::Union{Nothing,AbstractObject3D}
+end
+
+mutable struct _DAEPrimitive
+    type::String
+    material::Union{Nothing,String}
+    inputs::_DAEObj{Tuple{String,Float64}}
+    stride::Float64
+    has_uv::Bool
+    vcount::Union{Nothing,Vector{Float64}}
+    p::Union{Nothing,Vector{Float64}}
+end
+
+mutable struct _DAEGeometryBuild
+    geometry::BufferGeometry
+    type::String
+    material_keys::Vector{String}
+    groups::Vector{NTuple{3,Int}}        # (first vertex, vertex count, material index), 0-based
+    skin_indices::Vector{NTuple{4,Int}}  # 1-based, empty unless skinned
+    skin_weights::Vector{NTuple{4,Float64}}
+    parts::Union{Nothing,Vector{Tuple{BufferGeometry,UnitRange{Int}}}}
+end
+
+mutable struct _DAEGeometry
+    name::Union{Nothing,String}
+    sources::Dict{String,_DAESource}
+    vertices::_DAEObj{String}
+    primitives::Vector{_DAEPrimitive}
+    skin::Union{Nothing,_DAESkinBuild}
+    build::Union{Nothing,_DAEObj{_DAEGeometryBuild}}
+end
+
+struct _DAETransform
+    type::String
+    values::Vector{Float64}
+end
+
+struct _DAEInstance
+    id::String
+    materials::Dict{String,String}
+    skeletons::Vector{String}
+end
+
+mutable struct _DAENode
+    name::String
+    type::Union{Nothing,String}
+    id::String
+    sid::Union{Nothing,String}
+    matrix::Mat4{Float64}
+    nodes::Vector{String}
+    instance_cameras::Vector{String}
+    instance_controllers::Vector{_DAEInstance}
+    instance_lights::Vector{String}
+    instance_geometries::Vector{_DAEInstance}
+    instance_nodes::Vector{String}
+    transforms::_DAEObj{String}
+    transform_data::Dict{String,_DAETransform}
+    transform_order::Vector{String}
+    build::Union{Nothing,AbstractObject3D}
+    building::Bool
+    size::Int
+end
+
+mutable struct _DAEVisualScene
+    name::String
+    children::Vector{_DAENode}
+    build::Union{Nothing,Group}
+end
+
+mutable struct _DAEState
+    doc::_XMLDoc
+    base_path::String
+    animations::_DAEObj{_DAEAnimation}
+    clips::_DAEObj{_DAEClip}
+    controllers::_DAEObj{_DAEController}
+    images::_DAEObj{String}
+    effects::_DAEObj{_DAEEffect}
+    materials::_DAEObj{_DAEMaterial}
+    cameras::_DAEObj{_DAECamera}
+    lights::_DAEObj{_DAELight}
+    geometries::_DAEObj{_DAEGeometry}
+    nodes::_DAEObj{_DAENode}
+    visual_scenes::_DAEObj{_DAEVisualScene}
+    generated_ids::Int
+    anonymous_animations::Int
+    clip_list::Vector{AnimationClip}
+    deferred::_DAEObj{_DAEObj{_DAEObj{_DAEComponent}}}
+    transform_nodes::Dict{String,Dict{String,Group}}
+    fallback::Union{Nothing,MeshBasicMaterial}
+    images_decoded::Dict{String,Array{Float64,3}}
+    objects::Int
+    depth::Int
+    work::Int
+end
+
+function _dae_count!(st::_DAEState, n::Int)
+    st.objects += n
+    st.objects <= _DAE_MAX_OBJECTS ||
+        _dae_error("the scene would have more than $_DAE_MAX_OBJECTS objects")
+    return nothing
+end
+
+function _dae_work!(st::_DAEState, n::Int)
+    st.work += n
+    st.work <= _DAE_MAX_WORK ||
+        _dae_error("building the scene needs more than $_DAE_MAX_WORK steps")
+    return nothing
+end
+
+# ------------------------------ parsing ------------------------------
+# ColladaParser.js: each function is named after the one it follows.
+
+# parseSource (ColladaParser.js:1253-1293).
+function _dae_parse_source(doc::_XMLDoc, node::Int)
+    array = Float64[]
+    names = String[]
+    is_names = false
+    stride = 3.0
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "float_array"
+            array = _dae_floats(doc, c)
+            names = String[]
+            is_names = false
+        elseif tag == "Name_array"
+            names = _dae_strings(doc, c)
+            array = Float64[]
+            is_names = true
+        elseif tag == "technique_common"
+            accessor = _xml_first_child_element(doc, c, "accessor")
+            if accessor != 0
+                value = _xml_attr(doc, accessor, "stride")
+                # parseInt(null) makes the stride NaN; COLLADA 1.4.1 defaults it to 1.
+                stride = value === nothing ? 1.0 : _js_parse_int(value; auto_hex=true)
+            end
+        end
+    end
+    return _DAESource(array, names, is_names, stride)
+end
+
+function _dae_input_map(doc::_XMLDoc, node::Int, what::String)
+    inputs = _DAEObj{String}()
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "input") || continue
+        _dae_set!(inputs, _dae_key(_xml_attr(doc, c, "semantic")),
+                  _dae_ref(_xml_attr(doc, c, "source"), "an input of $what"))
+    end
+    return inputs
+end
+
+# parseAnimationChannel (ColladaParser.js:341-394): SID addressing syntax.
+function _dae_parse_channel(doc::_XMLDoc, node::Int)
+    target = _xml_attr(doc, node, "target")
+    target === nothing && _dae_error("an animation channel has no target")
+    slash = findfirst('/', target)
+    slash === nothing && _dae_error("animation channel target \"$target\" has no SID")
+    id = target[1:prevind(target, slash)]
+    rest = target[nextind(target, slash):end]
+    slash2 = findfirst('/', rest)
+    sid = slash2 === nothing ? rest : rest[1:prevind(rest, slash2)]
+    array_syntax = occursin('(', sid)
+    member = nothing
+    indices = nothing
+    if occursin('.', sid)
+        parts = split(sid, '.')
+        sid = String(parts[1])
+        member = String(parts[2])
+    elseif array_syntax
+        parts = split(sid, '(')
+        sid = String(parts[1])
+        indices = Float64[_js_parse_int(replace(parts[k], ")" => ""; count=1); auto_hex=true)
+                   for k in 2:length(parts)]
+    end
+    sampler = _dae_ref(_xml_attr(doc, node, "source"), "animation channel $target")
+    return _DAEChannel(id, sid, member, array_syntax, indices, sampler)
+end
+
+# parseAnimation (ColladaParser.js:256-311).
+function _dae_parse_animation!(st::_DAEState, node::Int)
+    doc = st.doc
+    data = _DAEAnimation(Dict{String,_DAESource}(), Dict{String,_DAEObj{String}}(),
+                         _DAEObj{_DAEChannel}(), nothing)
+    has_children = false
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "source"
+            data.sources[_dae_key(_xml_attr(doc, c, "id"))] = _dae_parse_source(doc, c)
+        elseif tag == "sampler"
+            data.samplers[_dae_key(_xml_attr(doc, c, "id"))] = _dae_input_map(doc, c, "a sampler")
+        elseif tag == "channel"
+            _dae_set!(data.channels, _dae_key(_xml_attr(doc, c, "target")), _dae_parse_channel(doc, c))
+        elseif tag == "animation"
+            _dae_parse_animation!(st, c)
+            has_children = true
+        end
+    end
+    if !has_children
+        id = _xml_attr(doc, node, "id")
+        if id === nothing || isempty(id)
+            # MathUtils.generateUUID(): a key no element id can equal (XML
+            # names cannot contain a NUL character).
+            st.anonymous_animations += 1
+            id = "\0animation$(st.anonymous_animations)"
+        end
+        _dae_set!(st.animations, id, data)
+    end
+    return nothing
+end
+
+# parseAnimationClip (ColladaParser.js:398-425).
+function _dae_parse_clip!(st::_DAEState, node::Int)
+    doc = st.doc
+    id = _xml_attr(doc, node, "id")
+    attr_float(name) = (v = _xml_attr(doc, node, name); v === nothing || isempty(v) ? 0.0 : _js_parse_float(v))
+    clip = _DAEClip(id === nothing || isempty(id) ? "default" : id, attr_float("start"),
+                    attr_float("end"), String[], nothing)
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "instance_animation") || continue
+        push!(clip.animations, _dae_ref(_xml_attr(doc, c, "url"), "an instance_animation"))
+    end
+    _dae_set!(st.clips, _dae_key(id), clip)
+    return nothing
+end
+
+# parseController, parseSkin, parseJoints, parseVertexWeights
+# (ColladaParser.js:429-562).
+function _dae_parse_controller!(st::_DAEState, node::Int)
+    doc = st.doc
+    controller = _DAEController(nothing, nothing, false, nothing)
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        (tag == "skin" || tag == "morph") || continue
+        controller.id = _dae_ref(_xml_attr(doc, c, "source"), "a controller $tag")
+        tag == "skin" || continue
+        skin = _DAESkinData(nothing, Dict{String,_DAESource}(), nothing, nothing, nothing, nothing)
+        for s in _xml_children(doc, c)
+            doc.kind[s] == _XML_ELEMENT || continue
+            stag = _dae_tag(doc, s)
+            if stag == "bind_shape_matrix"
+                skin.bind_shape = _dae_floats(doc, s)
+            elseif stag == "source"
+                skin.sources[_dae_key(_xml_attr(doc, s, "id"))] = _dae_parse_source(doc, s)
+            elseif stag == "joints"
+                skin.joints = _dae_input_map(doc, s, "the skin joints")
+            elseif stag == "vertex_weights"
+                inputs = _DAEObj{Tuple{String,Float64}}()
+                skin.vcount = nothing
+                skin.v = nothing
+                for w in _xml_children(doc, s)
+                    doc.kind[w] == _XML_ELEMENT || continue
+                    wtag = _dae_tag(doc, w)
+                    if wtag == "input"
+                        _dae_set!(inputs, _dae_key(_xml_attr(doc, w, "semantic")),
+                                  (_dae_ref(_xml_attr(doc, w, "source"), "a vertex_weights input"),
+                                   _dae_attr_int(doc, w, "offset")))
+                    elseif wtag == "vcount"
+                        skin.vcount = _dae_ints(doc, w)
+                    elseif wtag == "v"
+                        skin.v = _dae_ints(doc, w)
+                    end
+                end
+                skin.weight_inputs = inputs
+            end
+        end
+        controller.skin = skin
+    end
+    _dae_set!(st.controllers, _dae_key(_xml_attr(doc, node, "id")), controller)
+    return nothing
+end
+
+# parseImage (ColladaParser.js:566-574).
+function _dae_parse_image!(st::_DAEState, node::Int)
+    init = _xml_first_child_element(st.doc, node, "init_from")
+    init == 0 && _dae_error("image \"$(_dae_key(_xml_attr(st.doc, node, "id")))\" has no init_from")
+    _dae_set!(st.images, _dae_key(_xml_attr(st.doc, node, "id")), _dae_text(st.doc, init))
+    return nothing
+end
+
+# parseEffectParameterTexture and its extra technique (ColladaParser.js:811-903).
+function _dae_parse_texture(doc::_XMLDoc, node::Int)
+    technique = _DAEObj{Float64}()
+    for e in _xml_children(doc, node)
+        (doc.kind[e] == _XML_ELEMENT && _dae_tag(doc, e) == "extra") || continue
+        for t in _xml_children(doc, e)
+            (doc.kind[t] == _XML_ELEMENT && _dae_tag(doc, t) == "technique") || continue
+            for p in _xml_children(doc, t)
+                doc.kind[p] == _XML_ELEMENT || continue
+                tag = _dae_tag(doc, p)
+                if tag in ("repeatU", "repeatV", "offsetU", "offsetV")
+                    _dae_set!(technique, tag, _js_parse_float(_dae_text(doc, p)))
+                elseif tag == "wrapU" || tag == "wrapV"
+                    text = uppercase(_dae_text(doc, p))
+                    _dae_set!(technique, tag, text == "TRUE" ? 1.0 : text == "FALSE" ? 0.0 :
+                                              _js_parse_int(_dae_text(doc, p); auto_hex=true))
+                end
+            end
+        end
+    end
+    return _DAETexRef(_dae_key(_xml_attr(doc, node, "texture")), technique)
+end
+
+# parseEffectParameter (ColladaParser.js:779-809).
+function _dae_parse_parameter(doc::_XMLDoc, node::Int, opaque::String)
+    color = nothing
+    value = nothing
+    texture = nothing
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "color"
+            color = _dae_floats(doc, c)
+        elseif tag == "float"
+            value = _js_parse_float(_dae_text(doc, c))
+        elseif tag == "texture"
+            texture = _dae_parse_texture(doc, c)
+        end
+    end
+    return _DAEParam(color, value, texture, opaque)
+end
+
+# parseEffectExtra / parseEffectExtraTechnique (ColladaParser.js:905-979).
+function _dae_parse_effect_extra!(effect::_DAEEffect, doc::_XMLDoc, node::Int)
+    found = false
+    double_sided = nothing
+    has_bump = false
+    bump = nothing
+    for t in _xml_children(doc, node)
+        (doc.kind[t] == _XML_ELEMENT && _dae_tag(doc, t) == "technique") || continue
+        # data.technique = ...: the last technique replaces the others.
+        found = true
+        double_sided = nothing
+        has_bump = false
+        bump = nothing
+        for p in _xml_children(doc, t)
+            doc.kind[p] == _XML_ELEMENT || continue
+            tag = _dae_tag(doc, p)
+            if tag == "double_sided"
+                double_sided = _js_parse_int(_dae_text(doc, p); auto_hex=true)
+            elseif tag == "bump"
+                # parseEffectExtraTechniqueBump: the last <texture> child.
+                has_bump = true
+                bump = nothing
+                for q in _xml_children(doc, p)
+                    (doc.kind[q] == _XML_ELEMENT && _dae_tag(doc, q) == "texture") || continue
+                    bump = _dae_parse_texture(doc, q)
+                end
+            end
+        end
+    end
+    # technique.extra = parseEffectExtra(child): a later <extra> without a
+    # technique clears the earlier one's values.
+    effect.double_sided = found ? double_sided : nothing
+    effect.has_bump = found && has_bump
+    effect.bump = found ? bump : nothing
+    return nothing
+end
+
+# parseEffect, parseEffectProfileCOMMON, parseEffectNewparam, parseEffectSurface,
+# parseEffectSampler, parseEffectTechnique, parseEffectParameters
+# (ColladaParser.js:578-777).
+function _dae_parse_effect!(st::_DAEState, node::Int)
+    doc = st.doc
+    effect = _DAEEffect(false, Dict{String,Union{Nothing,String}}(),
+                        Dict{String,Union{Nothing,String}}(), false, nothing, nothing,
+                        nothing, false, nothing)
+    for profile in _xml_children(doc, node)
+        (doc.kind[profile] == _XML_ELEMENT && _dae_tag(doc, profile) == "profile_COMMON") || continue
+        # data.profile = ...: the last profile_COMMON replaces the others.
+        effect.has_profile = true
+        empty!(effect.surfaces)
+        empty!(effect.samplers)
+        effect.has_technique = false
+        effect.type = nothing
+        effect.parameters = nothing
+        effect.double_sided = nothing
+        effect.has_bump = false
+        effect.bump = nothing
+        for c in _xml_children(doc, profile)
+            doc.kind[c] == _XML_ELEMENT || continue
+            tag = _dae_tag(doc, c)
+            if tag == "newparam"
+                sid = _dae_key(_xml_attr(doc, c, "sid"))
+                for p in _xml_children(doc, c)
+                    doc.kind[p] == _XML_ELEMENT || continue
+                    ptag = _dae_tag(doc, p)
+                    (ptag == "surface" || ptag == "sampler2D") || continue
+                    field = ptag == "surface" ? "init_from" : "source"
+                    value = nothing
+                    for q in _xml_children(doc, p)
+                        (doc.kind[q] == _XML_ELEMENT && _dae_tag(doc, q) == field) || continue
+                        value = _dae_text(doc, q)
+                    end
+                    (ptag == "surface" ? effect.surfaces : effect.samplers)[sid] = value
+                end
+            elseif tag == "technique"
+                effect.has_technique = true
+                effect.type = nothing
+                effect.parameters = nothing
+                effect.double_sided = nothing
+                effect.has_bump = false
+                effect.bump = nothing
+                for t in _xml_children(doc, c)
+                    doc.kind[t] == _XML_ELEMENT || continue
+                    ttag = _dae_tag(doc, t)
+                    if ttag in ("constant", "lambert", "blinn", "phong")
+                        effect.type = ttag
+                        params = _DAEObj{_DAEParam}()
+                        for p in _xml_children(doc, t)
+                            doc.kind[p] == _XML_ELEMENT || continue
+                            ptag = _dae_tag(doc, p)
+                            if ptag in ("emission", "diffuse", "specular", "bump", "ambient",
+                                        "shininess", "transparency")
+                                _dae_set!(params, ptag, _dae_parse_parameter(doc, p, ""))
+                            elseif ptag == "transparent"
+                                opaque = _xml_attr(doc, p, "opaque")
+                                _dae_set!(params, ptag, _dae_parse_parameter(
+                                    doc, p, opaque === nothing ? "A_ONE" : opaque))
+                            end
+                        end
+                        effect.parameters = params
+                    elseif ttag == "extra"
+                        _dae_parse_effect_extra!(effect, doc, t)
+                    end
+                end
+            end
+        end
+    end
+    _dae_set!(st.effects, _dae_key(_xml_attr(doc, node, "id")), effect)
+    return nothing
+end
+
+# parseMaterial (ColladaParser.js:983-1007).
+function _dae_parse_material!(st::_DAEState, node::Int)
+    doc = st.doc
+    material = _DAEMaterial(nothing, nothing)
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "instance_effect") || continue
+        material.url = _dae_ref(_xml_attr(doc, c, "url"), "an instance_effect")
+    end
+    _dae_set!(st.materials, _dae_key(_xml_attr(doc, node, "id")), material)
+    return nothing
+end
+
+# parseCamera, parseCameraOptics, parseCameraTechnique, parseCameraParameters
+# (ColladaParser.js:1011-1108).
+function _dae_parse_camera!(st::_DAEState, node::Int)
+    doc = st.doc
+    name = _xml_attr(doc, node, "name")
+    camera = _DAECamera(name === nothing ? "" : name, false, nothing, Dict{String,Float64}(), nothing)
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "optics") || continue
+        camera.has_optics = true
+        camera.technique = nothing
+        empty!(camera.parameters)
+        common = _xml_first_child_element(doc, c, "technique_common")
+        common == 0 && continue
+        for t in _xml_children(doc, common)
+            doc.kind[t] == _XML_ELEMENT || continue
+            ttag = _dae_tag(doc, t)
+            (ttag == "perspective" || ttag == "orthographic") || continue
+            camera.technique = ttag
+            empty!(camera.parameters)
+            for p in _xml_children(doc, t)
+                doc.kind[p] == _XML_ELEMENT || continue
+                ptag = _dae_tag(doc, p)
+                ptag in ("xfov", "yfov", "xmag", "ymag", "znear", "zfar", "aspect_ratio") || continue
+                camera.parameters[ptag] = _js_parse_float(_dae_text(doc, p))
+            end
+        end
+    end
+    _dae_set!(st.cameras, _dae_key(_xml_attr(doc, node, "id")), camera)
+    return nothing
+end
+
+# parseLight, parseLightTechnique, parseLightParameters (ColladaParser.js:1112-1198).
+function _dae_parse_light!(st::_DAEState, node::Int)
+    doc = st.doc
+    light = _DAELight(nothing, nothing, nothing, nothing, nothing)
+    for c in _xml_children(doc, node)
+        (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "technique_common") || continue
+        light = _DAELight(nothing, nothing, nothing, nothing, nothing)
+        for t in _xml_children(doc, c)
+            doc.kind[t] == _XML_ELEMENT || continue
+            ttag = _dae_tag(doc, t)
+            ttag in ("directional", "point", "spot", "ambient") || continue
+            light.technique = ttag
+            light.color = nothing
+            light.falloff = nothing
+            light.distance = nothing
+            for p in _xml_children(doc, t)
+                doc.kind[p] == _XML_ELEMENT || continue
+                ptag = _dae_tag(doc, p)
+                if ptag == "color"
+                    light.color = _dae_floats(doc, p)
+                elseif ptag == "falloff_angle"
+                    light.falloff = _js_parse_float(_dae_text(doc, p))
+                elseif ptag == "quadratic_attenuation"
+                    f = _js_parse_float(_dae_text(doc, p))
+                    light.distance = _dae_truthy(f) ? sqrt(1 / f) : 0.0
+                end
+            end
+        end
+    end
+    _dae_set!(st.lights, _dae_key(_xml_attr(doc, node, "id")), light)
+    return nothing
+end
+
+# parseGeometryPrimitive (ColladaParser.js:1313-1363). Each <p> of a
+# <polygons> element is one polygon (COLLADA 1.4.1 section 8): three.js keeps
+# only the last <p> and so drops the other polygons.
+function _dae_parse_primitive(doc::_XMLDoc, node::Int, label::String)
+    type = _dae_tag(doc, node)
+    prim = _DAEPrimitive(type, _xml_attr(doc, node, "material"), _DAEObj{Tuple{String,Float64}}(),
+                         0.0, false, nothing, nothing)
+    polygons = Vector{Float64}[]
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "input"
+            semantic = _xml_attr(doc, c, "semantic")
+            offset = _dae_attr_int(doc, c, "offset")
+            set = _dae_attr_int(doc, c, "set")
+            name = _dae_key(semantic)
+            set > 0 && (name *= _fmt_number(set))
+            _dae_set!(prim.inputs, name, (_dae_ref(_xml_attr(doc, c, "source"), "an input of $label"), offset))
+            # Math.max(stride, offset + 1): NaN once any offset is NaN.
+            prim.stride = (isnan(prim.stride) || isnan(offset)) ? NaN : max(prim.stride, offset + 1)
+            semantic == "TEXCOORD" && (prim.has_uv = true)
+        elseif tag == "vcount"
+            prim.vcount = _dae_ints(doc, c)
+        elseif tag == "p"
+            prim.p = _dae_ints(doc, c)
+            type == "polygons" && push!(polygons, prim.p)
+        end
+    end
+    if type == "polygons"
+        isempty(polygons) && _dae_error("$label <polygons> has no <p> element")
+        prim.p = reduce(vcat, polygons)
+        prim.vcount = [length(q) / prim.stride for q in polygons]
+    end
+    return prim
+end
+
+# parseGeometry and parseGeometryVertices (ColladaParser.js:1202-1311).
+function _dae_parse_geometry!(st::_DAEState, node::Int)
+    doc = st.doc
+    id = _xml_attr(doc, node, "id")
+    mesh = _xml_first_child_element(doc, node, "mesh")
+    # convex_mesh, spline and brep are not read: the geometry is not registered.
+    mesh == 0 && return nothing
+    label = "geometry \"$(_dae_key(id))\""
+    geometry = _DAEGeometry(_xml_attr(doc, node, "name"), Dict{String,_DAESource}(),
+                            _DAEObj{String}(), _DAEPrimitive[], nothing, nothing)
+    for c in _xml_children(doc, mesh)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "source"
+            geometry.sources[_dae_key(_xml_attr(doc, c, "id"))] = _dae_parse_source(doc, c)
+        elseif tag == "vertices"
+            vertices = _DAEObj{String}()
+            for v in _xml_children(doc, c)
+                doc.kind[v] == _XML_ELEMENT || continue
+                _dae_set!(vertices, _dae_key(_xml_attr(doc, v, "semantic")),
+                          _dae_ref(_xml_attr(doc, v, "source"), "a vertices input of $label"))
+            end
+            geometry.vertices = vertices
+        elseif tag in ("polygons", "lines", "linestrips", "polylist", "triangles")
+            push!(geometry.primitives, _dae_parse_primitive(doc, c, label))
+        end
+    end
+    _dae_set!(st.geometries, _dae_key(id), geometry)
+    return nothing
+end
+
+function _dae_transform_values(doc::_XMLDoc, node::Int, n::Int, label::String)
+    values = _dae_floats(doc, node)
+    length(values) >= n && all(isfinite, view(values, 1:n)) ||
+        _dae_error("$label <$(_dae_tag(doc, node))> needs $n finite numbers")
+    return values
+end
+
+# parseNodeInstance (ColladaParser.js:1902-1944).
+function _dae_parse_instance(doc::_XMLDoc, node::Int, label::String)
+    materials = Dict{String,String}()
+    skeletons = String[]
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "bind_material"
+            for m in _xml_descendants(doc, c, "instance_material")
+                materials[_dae_key(_xml_attr(doc, m, "symbol"))] =
+                    _dae_ref(_xml_attr(doc, m, "target"), "an instance_material of $label")
+            end
+        elseif tag == "skeleton"
+            push!(skeletons, _dae_ref(_dae_text(doc, c), "a skeleton"))
+        end
+    end
+    return _DAEInstance(_dae_ref(_xml_attr(doc, node, "url"), "an instance in $label"),
+                        materials, skeletons)
+end
+
+# parseNode (ColladaParser.js:1764-1900).
+function _dae_parse_node!(st::_DAEState, node::Int)
+    doc = st.doc
+    name = _xml_attr(doc, node, "name")
+    id = _dae_key(_xml_attr(doc, node, "id"))
+    label = "node \"$id\""
+    data = _DAENode(name === nothing ? "" : name, _xml_attr(doc, node, "type"), id,
+                    _xml_attr(doc, node, "sid"), Mat4(), String[], String[], _DAEInstance[],
+                    String[], _DAEInstance[], String[], _DAEObj{String}(),
+                    Dict{String,_DAETransform}(), String[], nothing, false, 0)
+    for c in _xml_children(doc, node)
+        doc.kind[c] == _XML_ELEMENT || continue
+        tag = _dae_tag(doc, c)
+        if tag == "node"
+            push!(data.nodes, _dae_key(_xml_attr(doc, c, "id")))
+            _dae_parse_node!(st, c)
+        elseif tag == "instance_camera"
+            push!(data.instance_cameras, _dae_ref(_xml_attr(doc, c, "url"), "an instance_camera in $label"))
+        elseif tag == "instance_controller"
+            push!(data.instance_controllers, _dae_parse_instance(doc, c, label))
+        elseif tag == "instance_light"
+            push!(data.instance_lights, _dae_ref(_xml_attr(doc, c, "url"), "an instance_light in $label"))
+        elseif tag == "instance_geometry"
+            push!(data.instance_geometries, _dae_parse_instance(doc, c, label))
+        elseif tag == "instance_node"
+            push!(data.instance_nodes, _dae_ref(_xml_attr(doc, c, "url"), "an instance_node in $label"))
+        elseif tag in ("matrix", "translate", "rotate", "scale")
+            n = tag == "matrix" ? 16 : tag == "rotate" ? 4 : 3
+            values = _dae_transform_values(doc, c, n, label)
+            m = tag == "matrix" ? _dae_rows(values, 0, "$label matrix") :
+                tag == "translate" ? _dae_translation(values[1], values[2], values[3]) :
+                tag == "scale" ? _dae_scaling(values[1], values[2], values[3]) :
+                _dae_rotation(values[1], values[2], values[3], values[4] * _DAE_DEG2RAD)
+            data.matrix = data.matrix * m
+            sid = _dae_key(_xml_attr(doc, c, "sid"))
+            _dae_set!(data.transforms, sid, tag)
+            data.transform_data[sid] = _DAETransform(tag, values)
+            push!(data.transform_order, sid)
+        end
+    end
+    if _dae_get(st.nodes, id) === nothing
+        _dae_set!(st.nodes, id, data)
+    end
+    return data
+end
+
+# parseVisualScene and prepareNodes (ColladaParser.js:1744-1762, 1948-1967).
+function _dae_parse_visual_scene!(st::_DAEState, node::Int)
+    doc = st.doc
+    for element in _xml_descendants(doc, node, "node")
+        _xml_has_attr(doc, element, "id") && continue
+        _xml_set_attr!(doc, element, "id", "three_default_$(st.generated_ids)")
+        st.generated_ids += 1
+    end
+    name = _xml_attr(doc, node, "name")
+    scene = _DAEVisualScene(name === nothing ? "" : name, _DAENode[], nothing)
+    for c in _xml_child_elements(doc, node, "node")
+        push!(scene.children, _dae_parse_node!(st, c))
+    end
+    _dae_set!(st.visual_scenes, _dae_key(_xml_attr(doc, node, "id")), scene)
+    return nothing
+end
+
+# parseLibrary (ColladaParser.js:236-252).
+function _dae_parse_library!(f, st::_DAEState, collada::Int, library::String, element::String)
+    lib = _xml_first_child_element(st.doc, collada, library)
+    lib == 0 && return nothing
+    for c in _xml_child_elements(st.doc, lib, element)
+        try
+            f(st, c)
+        catch err
+            # Number-parsing errors come without the loader's context.
+            (err isa ArgumentError && !startswith(err.msg, _DAE_CONTEXT)) || rethrow()
+            id = _xml_has_attr(st.doc, c, "id") ? " \"$(_xml_attr(st.doc, c, "id"))\"" : ""
+            _dae_error("<$element>$id: $(err.msg)")
+        end
+    end
+    return nothing
+end
+
+# ------------------------------ composing ------------------------------
+# ColladaComposer.js: each function is named after the one it follows.
+
+# buildSkin (ColladaComposer.js:980-1092).
+function _dae_build_skin(skin::_DAESkinData, label::String)
+    inputs = skin.weight_inputs
+    inputs === nothing && _dae_error("$label has no vertex_weights")
+    joint_input = _dae_get(inputs, "JOINT")
+    weight_input = _dae_get(inputs, "WEIGHT")
+    (joint_input === nothing || weight_input === nothing) &&
+        _dae_error("$label vertex_weights need JOINT and WEIGHT inputs")
+    joint_offset = _dae_int(joint_input[2], "$label JOINT offset")
+    weight_offset = _dae_int(weight_input[2], "$label WEIGHT offset")
+    skin.joints === nothing && _dae_error("$label has no joints")
+    joint_id = _dae_get(skin.joints, "JOINT")
+    joint_source = get(skin.sources, joint_id === nothing ? "undefined" : joint_id, nothing)
+    joint_source === nothing && _dae_error("$label joints refer to a JOINT source that is not defined")
+    weight_source = get(skin.sources, weight_input[1], nothing)
+    weight_source === nothing && _dae_error("$label WEIGHT source \"$(weight_input[1])\" is not defined")
+    weights = _dae_float_array(weight_source, "$label WEIGHT source")
+    vcount = skin.vcount
+    vcount === nothing && _dae_error("$label vertex_weights have no vcount")
+    v = skin.v
+    indices = Vector{Float64}(undef, 4 * length(vcount))
+    out_weights = Vector{Float64}(undef, 4 * length(vcount))
+    buffer_index = Float64[]
+    buffer_weight = Float64[]
+    stride = 0
+    for (k, jc) in enumerate(vcount)
+        count = _dae_int(jc, "$label vcount entry")
+        count >= 0 || _dae_error("$label vcount entry $count is negative")
+        empty!(buffer_index)
+        empty!(buffer_weight)
+        for _ in 1:count
+            v === nothing && _dae_error("$label vertex_weights have no <v>")
+            j = stride + joint_offset
+            w = stride + weight_offset
+            (0 <= j < length(v) && 0 <= w < length(v)) ||
+                _dae_error("$label <v> ends before the weights of vertex $(k - 1)")
+            weight_id = v[w + 1]
+            (isinteger(weight_id) && 0 <= weight_id < length(weights)) ||
+                _dae_error("$label weight index $(_fmt_number(weight_id)) is outside the " *
+                           "$(length(weights)) weights")
+            weight = weights[Int(weight_id) + 1]
+            isnan(weight) && _dae_error("$label weight $(Int(weight_id)) is not a number")
+            # vertexSkinData.sort(descending) is stable: insert after equal weights.
+            pos = length(buffer_weight) + 1
+            while pos > 1 && buffer_weight[pos - 1] < weight
+                pos -= 1
+            end
+            insert!(buffer_index, pos, v[j + 1])
+            insert!(buffer_weight, pos, weight)
+            stride += 2
+        end
+        for j in 1:4
+            indices[4(k - 1) + j] = j <= length(buffer_index) ? buffer_index[j] : 0.0
+            out_weights[4(k - 1) + j] = j <= length(buffer_weight) ? buffer_weight[j] : 0.0
+        end
+    end
+    bind = skin.bind_shape === nothing ? Mat4() : _dae_rows(skin.bind_shape, 0, "$label bind_shape_matrix")
+    names = Union{Nothing,String}[]
+    inverses = Mat4{Float64}[]
+    njoints = joint_source.is_names ? length(joint_source.names) : length(joint_source.array)
+    if njoints > 0
+        inverse_id = _dae_get(skin.joints, "INV_BIND_MATRIX")
+        inverse_source = get(skin.sources, inverse_id === nothing ? "undefined" : inverse_id, nothing)
+        inverse_source === nothing && _dae_error("$label joints refer to an INV_BIND_MATRIX source that is not defined")
+        inverse_array = _dae_float_array(inverse_source, "$label INV_BIND_MATRIX source")
+        inverse_stride = _dae_stride(inverse_source.stride, "$label INV_BIND_MATRIX source")
+        for i in 1:njoints
+            # A joint name that is a number never equals a bone name.
+            push!(names, joint_source.is_names ? joint_source.names[i] : nothing)
+            push!(inverses, _dae_rows(inverse_array, (i - 1) * inverse_stride,
+                                      "$label inverse bind matrix $(i - 1)"))
+        end
+    end
+    return _DAESkinBuild(indices, out_weights, bind, names, inverses)
+end
+
+# getController / buildController (ColladaComposer.js:957-978, 1094-1098).
+function _dae_build_controller!(st::_DAEState, key::String, controller::_DAEController)
+    controller.built = true
+    controller.build = nothing
+    skin = controller.skin
+    skin === nothing && return nothing
+    geometry = _dae_get(st.geometries, controller.id === nothing ? "undefined" : controller.id)
+    geometry === nothing &&
+        _dae_error("controller \"$key\" skins geometry \"$(controller.id)\", which is not defined")
+    build = _dae_build_skin(skin, "controller \"$key\" skin")
+    geometry.skin = build
+    controller.build = build
+    return build
+end
+
+function _dae_get_controller(st::_DAEState, id::String)
+    controller = _dae_get(st.controllers, id)
+    controller === nothing && _dae_error("instance_controller refers to controller \"$id\", which is not defined")
+    controller.built || _dae_build_controller!(st, id, controller)
+    return controller
+end
+
+# getImage (ColladaComposer.js:1109-1123): nothing for an unknown image.
+_dae_get_image(st::_DAEState, id::String) = _dae_get(st.images, id)
+
+# An init_from URI as a path: a file:// scheme is dropped and %XX escapes are
+# decoded, as a browser does when it requests the URL.
+function _dae_uri_path(uri::String)
+    s = startswith(uri, "file://") ? uri[8:end] : uri
+    occursin('%', s) || return s
+    bytes = codeunits(s)
+    out = UInt8[]
+    i = 1
+    while i <= length(bytes)
+        b = bytes[i]
+        if b == UInt8('%') && i + 2 <= length(bytes)
+            hex = tryparse(UInt8, String(bytes[(i + 1):(i + 2)]); base=16)
+            if hex !== nothing
+                push!(out, hex)
+                i += 3
+                continue
+            end
+        end
+        push!(out, b)
+        i += 1
+    end
+    decoded = String(out)
+    isvalid(decoded) || _dae_error("image path \"$uri\" decodes to invalid UTF-8")
+    return decoded
+end
+
+# getTextureLoader (ColladaComposer.js:1139-1159) and TextureLoader/TGALoader
+# load: the image file is read and decoded when the material is built.
+function _dae_load_image(st::_DAEState, image::String)
+    path = joinpath(st.base_path, _dae_uri_path(image))
+    cached = get(st.images_decoded, path, nothing)
+    cached === nothing || return cached
+    dot = findlast('.', image)
+    extension = dot === nothing ? "" : lowercase(image[nextind(image, dot):end])
+    isfile(path) || _dae_error("image \"$image\" was not found at $path")
+    bytes = try
+        read(path)
+    catch err
+        err isa SystemError || rethrow()
+        _dae_error("image \"$image\" could not be read: $(sprint(showerror, err))")
+    end
+    decoded = if extension == "tga"
+        _fmt_rethrow_as_argument(() -> _decode_tga(bytes), "$_DAE_CONTEXT: image \"$image\"")
+    else
+        # TextureLoader decodes through the browser's image decoder; Diff3D
+        # decodes PNG and JPEG.
+        (_is_png_bytes(bytes) || _is_jpeg_bytes(bytes)) ||
+            _dae_error("image \"$image\" is not a PNG, JPEG or TGA image")
+        _fmt_rethrow_as_argument(() -> _decode_image_bytes(bytes, path), "$_DAE_CONTEXT: image \"$image\"")
+    end
+    st.images_decoded[path] = decoded
+    return decoded
+end
+
+# getTexture inside buildMaterial (ColladaComposer.js:1189-1261).
+function _dae_texture(st::_DAEState, effect::_DAEEffect, ref::_DAETexRef, colorspace::Symbol,
+                      label::String)
+    image = if haskey(effect.samplers, ref.id)
+        source = effect.samplers[ref.id]
+        surface_id = source === nothing ? "undefined" : source
+        haskey(effect.surfaces, surface_id) ||
+            _dae_error("$label sampler \"$(ref.id)\" uses surface \"$surface_id\", which is not defined")
+        init = effect.surfaces[surface_id]
+        _dae_get_image(st, init === nothing ? "undefined" : init)
+    else
+        # "Undefined sampler. Access image directly (see #12530)."
+        _dae_get_image(st, ref.id)
+    end
+    image === nothing && return nothing
+    data = _dae_load_image(st, image)
+    technique = ref.technique
+    wrap_s, wrap_t = :repeat, :repeat
+    offset = Vec2(0.0, 0.0)
+    repeat = Vec2(1.0, 1.0)
+    if !isempty(technique)
+        value(k) = _dae_get(technique, k)
+        wrap_s = _dae_truthy(value("wrapU")) ? :repeat : :clamp
+        wrap_t = _dae_truthy(value("wrapV")) ? :repeat : :clamp
+        pick(k, default) = _dae_truthy(value(k)) ? value(k) : default
+        offset = Vec2(pick("offsetU", 0.0), pick("offsetV", 0.0))
+        repeat = Vec2(pick("repeatU", 1.0), pick("repeatV", 1.0))
+    end
+    # A texture's defaults: LinearMipmapLinearFilter minification with mipmaps.
+    texture = _fmt_with_context(
+        () -> Texture(data; wrap_s=wrap_s, wrap_t=wrap_t, filter=:bilinear,
+                      min_filter=:linear_mipmap_linear, mag_filter=:linear,
+                      colorspace=colorspace, offset=offset, repeat=repeat),
+        "$_DAE_CONTEXT: $label texture \"$image\"")
+    generate_mipmaps!(texture)
+    return texture
+end
+
+# buildMaterial (ColladaComposer.js:1161-1397).
+function _dae_build_material(st::_DAEState, key::String, material::_DAEMaterial)
+    label = "material \"$key\""
+    url = material.url === nothing ? "undefined" : material.url
+    effect = _dae_get(st.effects, url)
+    effect === nothing && _dae_error("$label uses effect \"$url\", which is not defined")
+    effect.has_profile || _dae_error("$label effect \"$url\" has no profile_COMMON")
+    effect.has_technique || _dae_error("$label effect \"$url\" has no technique")
+    params = effect.parameters
+    params === nothing &&
+        _dae_error("$label effect \"$url\" has no constant, lambert, blinn or phong technique")
+    type = effect.type
+    kind = (type == "phong" || type == "blinn") ? :phong : type == "lambert" ? :lambert : :basic
+    color = Color3(1.0, 1.0, 1.0)
+    # MeshPhongMaterial's default specular, new Color(0x111111), in linear values.
+    specular = Color3(0.005605391621829108, 0.005605391621829108, 0.005605391621829108)
+    emissive = Color3(0.0, 0.0, 0.0)
+    shininess = 30.0
+    map = specular_map = normal_map = light_map = emissive_map = nothing
+    tex(ref, colorspace) = _dae_texture(st, effect, ref, colorspace, label)
+    raw(values, what) = (length(values) >= 3 && all(isfinite, view(values, 1:3))) ?
+        Color3(values[1], values[2], values[3]) : _dae_error("$label $what needs three finite colour components")
+    for k in _dae_keys(params)
+        p = params.dict[k]
+        if k == "diffuse"
+            p.color === nothing || (color = raw(p.color, "diffuse"))
+            p.texture === nothing || (map = tex(p.texture, :srgb))
+        elseif k == "specular"
+            (p.color !== nothing && kind == :phong) && (specular = raw(p.color, "specular"))
+            # Diff3D's Lambert and Basic materials have no specular map.
+            p.texture === nothing || (specular_map = tex(p.texture, :linear))
+        elseif k == "bump"
+            p.texture === nothing || (normal_map = tex(p.texture, :linear))
+        elseif k == "ambient"
+            p.texture === nothing || (light_map = tex(p.texture, :srgb))
+        elseif k == "shininess"
+            (_dae_truthy(p.float) && kind == :phong) && (shininess = p.float)
+        elseif k == "emission"
+            (p.color !== nothing && kind != :basic) && (emissive = raw(p.color, "emission"))
+            p.texture === nothing || (emissive_map = tex(p.texture, :srgb))
+        end
+    end
+    # ColorManagement.colorSpaceToWorking(..., SRGBColorSpace) on every colour
+    # the material has, defaults included.
+    srgb(c) = Color3(_dae_srgb(c.r), _dae_srgb(c.g), _dae_srgb(c.b))
+    color = srgb(color)
+    specular = srgb(specular)
+    emissive = srgb(emissive)
+    transparent_param = _dae_get(params, "transparent")
+    transparency = _dae_get(params, "transparency")
+    transparency_float = transparency === nothing ? 1.0 : transparency.float
+    opacity = 1.0
+    transparent = false
+    if transparent_param !== nothing || transparency !== nothing
+        opaque = transparent_param === nothing ? "A_ONE" : transparent_param.opaque
+        if transparent_param !== nothing && transparent_param.texture !== nothing
+            # "we do not set an alpha map (see #13792)"
+            transparent = true
+        else
+            c = transparent_param === nothing ? [1.0, 1.0, 1.0, 1.0] : transparent_param.color
+            c === nothing && _dae_error("$label <transparent> has neither a colour nor a texture")
+            f = transparency_float === nothing ? NaN : transparency_float
+            component(i) = i <= length(c) ? c[i] : NaN
+            if opaque == "A_ONE"
+                opacity = component(4) * f
+            elseif opaque == "RGB_ZERO"
+                opacity = 1 - component(1) * f
+            elseif opaque == "A_ZERO"
+                opacity = 1 - component(4) * f
+            elseif opaque == "RGB_ONE"
+                opacity = component(1) * f
+            end
+            isnan(opacity) && _dae_error("$label opacity is not a number")
+            opacity < 1 && (transparent = true)
+            # Opacity outside [0, 1] renders as its nearest bound in WebGL;
+            # Diff3D materials accept only [0, 1].
+            opacity = clamp(opacity, 0.0, 1.0)
+        end
+    end
+    side = :front
+    if effect.double_sided !== nothing
+        side = effect.double_sided == 1 ? :double : :front
+    end
+    if effect.has_bump
+        effect.bump === nothing && _dae_error("$label extra bump has no texture")
+        normal_map = tex(effect.bump, :linear)
+    end
+    context = "$_DAE_CONTEXT: $label"
+    return _fmt_with_context(context) do
+        if kind == :phong
+            MeshPhongMaterial(; color=color, specular=specular, emissive=emissive,
+                              shininess=shininess, opacity=opacity, transparent=transparent,
+                              side=side, map=map, specular_map=specular_map,
+                              normal_map=normal_map, light_map=light_map,
+                              emissive_map=emissive_map)
+        elseif kind == :lambert
+            MeshLambertMaterial(; color=color, emissive=emissive, opacity=opacity,
+                                transparent=transparent, side=side, map=map,
+                                normal_map=normal_map, light_map=light_map,
+                                emissive_map=emissive_map)
+        else
+            MeshBasicMaterial(; color=color, opacity=opacity, transparent=transparent,
+                              side=side, map=map, light_map=light_map)
+        end
+    end
+end
+
+function _dae_get_material(st::_DAEState, id::String)
+    material = _dae_get(st.materials, id)
+    material === nothing && _dae_error("instance_material binds material \"$id\", which is not defined")
+    material.build === nothing && (material.build = _dae_build_material(st, id, material))
+    return material.build
+end
+
+# buildCamera (ColladaComposer.js:1406-1449). three.js cameras sit at the
+# origin; Diff3D's constructors place them at (0, 0, 5).
+function _dae_build_camera(key::String, camera::_DAECamera)
+    camera.has_optics || _dae_error("camera \"$key\" has no optics")
+    p = camera.parameters
+    near = get(p, "znear", 0.1)
+    far = get(p, "zfar", 2000.0)
+    obj = _fmt_with_context("$_DAE_CONTEXT: camera \"$key\"") do
+        if camera.technique == "orthographic"
+            ymag = get(p, "ymag", nothing)
+            xmag = get(p, "xmag", nothing)
+            aspect = get(p, "aspect_ratio", NaN)
+            x = xmag === nothing ? (ymag === nothing ? NaN : ymag) * aspect : xmag
+            y = ymag === nothing ? x / aspect : ymag
+            x *= 0.5
+            y *= 0.5
+            OrthographicCamera(; left=-x, right=x, top=y, bottom=-y, near=near, far=far,
+                               name=camera.name)
+        elseif camera.technique == "perspective"
+            PerspectiveCamera(; fov=get(p, "yfov", 50.0) * _DAE_DEG2RAD,
+                              aspect=get(p, "aspect_ratio", 1.0), near=near, far=far,
+                              name=camera.name)
+        else
+            PerspectiveCamera(; fov=50.0 * _DAE_DEG2RAD, aspect=1.0, near=0.1, far=2000.0,
+                              name=camera.name)
+        end
+    end
+    obj.position = Vec3(0.0, 0.0, 0.0)
+    return obj
+end
+
+function _dae_get_camera(st::_DAEState, id::String)
+    camera = _dae_get(st.cameras, id)
+    camera === nothing && return nothing   # "Couldn't find camera with ID"
+    camera.build === nothing && (camera.build = _dae_build_camera(id, camera))
+    return camera.build
+end
+
+# buildLight (ColladaComposer.js:1468-1498).
+function _dae_build_light(key::String, light::_DAELight)
+    technique = light.technique
+    technique === nothing && _dae_error("light \"$key\" has no directional, point, spot or ambient technique")
+    color = light.color === nothing ? Color3(1.0, 1.0, 1.0) : _dae_rgb(light.color, "light \"$key\" colour")
+    distance = _dae_truthy(light.distance) ? light.distance : 0.0
+    return _fmt_with_context("$_DAE_CONTEXT: light \"$key\"") do
+        if technique == "directional"
+            DirectionalLight(; color=color, name="")
+        elseif technique == "point"
+            PointLight(; color=color, distance=distance, name="")
+        elseif technique == "spot"
+            angle = _dae_truthy(light.falloff) ? light.falloff * _DAE_DEG2RAD : π / 3
+            SpotLight(; color=color, distance=distance, angle=angle, name="")
+        else
+            AmbientLight(; color=color, name="")
+        end
+    end
+end
+
+function _dae_get_light(st::_DAEState, id::String)
+    light = _dae_get(st.lights, id)
+    light === nothing && return nothing    # "Couldn't find light with ID"
+    light.build === nothing && (light.build = _dae_build_light(id, light))
+    return light.build
+end
+
+function _dae_prim_stride(prim::_DAEPrimitive, label::String)
+    (isfinite(prim.stride) && isinteger(prim.stride) && prim.stride >= 1) ||
+        _dae_error("$label <$(prim.type)> input offsets are missing or invalid")
+    return Int(prim.stride)
+end
+
+function _dae_input_offset(offset::Float64, label::String)
+    (isfinite(offset) && isinteger(offset) && 0 <= offset <= 2.0^31) ||
+        _dae_error("$label input offset $(_fmt_number(offset)) is not a non-negative integer")
+    return Int(offset)
+end
+
+function _dae_source(geometry::_DAEGeometry, id::String, label::String)
+    source = get(geometry.sources, id, nothing)
+    source === nothing && _dae_error("$label refers to source \"$id\", which is not defined")
+    return source
+end
+
+# The source index stored in <p> at 0-based position k.
+@inline function _dae_p_index(p::Vector{Float64}, k::Int, nitems::Int, label::String)
+    k < length(p) || _dae_error("$label <p> ends before index position $k")
+    v = @inbounds p[k + 1]
+    (isinteger(v) && 0 <= v < nitems) ||
+        _dae_error("$label index $(_fmt_number(v)) is outside the $nitems items of its source")
+    return Int(v)
+end
+
+# The polygon-with-more-than-four-corners branch of buildGeometryData
+# (ColladaComposer.js:1860-1962). The triangulation is computed from the
+# POSITION data of the polygon once and used for every attribute; three.js
+# computes it from each attribute's own source read at input offset 0, so
+# its normals, colours and uvs of such a polygon need not follow its positions.
+function _dae_triangulate!(corners::Vector{Int}, prim::_DAEPrimitive, index::Int, stride::Int,
+                           count::Int, position::Union{Nothing,Tuple{Vector{Float64},Int,Int}},
+                           label::String)
+    position === nothing &&
+        _dae_error("$label: a polygon with more than four vertices needs POSITION data")
+    data, sstride, offset = position
+    p = prim.p
+    nitems = length(data) ÷ sstride
+    point(k) = (i = _dae_p_index(p, index + stride * k + offset, nitems, label) * sstride;
+                Vec3(data[i + 1], sstride >= 2 ? data[i + 2] : 0.0, sstride >= 3 ? data[i + 3] : 0.0))
+    a, b, c = point(0), point(1), point(2)
+    # Triangle.getNormal: (c - b) x (a - b); normalising does not change the comparisons.
+    u = c - b
+    w = a - b
+    n = Vec3(u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x)
+    points = Vector{Vec2{Float64}}(undef, count)
+    for k in 0:(count - 1)
+        q = point(k)
+        points[k + 1] = (abs(n.x) > abs(n.y) && abs(n.x) > abs(n.z)) ? Vec2(q.y, q.z) :
+                        abs(n.y) > abs(n.z) ? Vec2(q.x, q.z) : Vec2(q.x, q.y)
+    end
+    clockwise = _shape_utils_is_clockwise(points)
+    clockwise && reverse!(points)
+    faces = _shape_utils_triangulate!(points, Vector{Vec2{Float64}}[])
+    for t in 1:3:(length(faces) - 2)
+        f0, f1, f2 = faces[t], faces[t + 1], faces[t + 2]
+        i0, i1, i2 = clockwise ? (count - 1 - f0, count - 1 - f2, count - 1 - f1) : (f0, f1, f2)
+        push!(corners, index + stride * i0, index + stride * i1, index + stride * i2)
+    end
+    return corners
+end
+
+# The order in which buildGeometryData visits <p>: 0-based positions of the
+# first index of each corner, quads split as (a, b, d), (b, c, d).
+function _dae_corners(prim::_DAEPrimitive, position, label::String)
+    p = prim.p
+    p === nothing && _dae_error("$label <$(prim.type)> has no <p> element")
+    stride = _dae_prim_stride(prim, label)
+    np = length(p)
+    corners = Int[]
+    if prim.vcount === nothing
+        sizehint!(corners, cld(np, stride))
+        for i in 0:stride:(np - 1)
+            push!(corners, i)
+        end
+        return corners
+    end
+    index = 0
+    for vc in prim.vcount
+        count = _dae_int(vc, "$label vcount entry")
+        count >= 0 || _dae_error("$label vcount entry $count is negative")
+        Int128(index) + Int128(stride) * count <= np ||
+            _dae_error("$label vcount needs more indices than <p> holds")
+        if count == 4
+            push!(corners, index, index + stride, index + 3stride,
+                  index + stride, index + 2stride, index + 3stride)
+        elseif count == 3
+            push!(corners, index, index + stride, index + 2stride)
+        elseif count > 4
+            _dae_triangulate!(corners, prim, index, stride, count, position, label)
+        end
+        index += stride * count
+    end
+    return corners
+end
+
+# pushVector of buildGeometryData for every corner: `ncomp` values per corner,
+# a source with fewer components padded with zeros as WebGL reads a short
+# attribute; `srgb` converts the first three from sRGB to linear.
+function _dae_push!(out::Vector{Float64}, prim::_DAEPrimitive, corners::Vector{Int}, offset::Int,
+                    data::Vector{Float64}, sstride::Int, ncomp::Int, srgb::Bool, label::String)
+    p = prim.p
+    nitems = length(data) ÷ sstride
+    copied = min(sstride, ncomp)
+    for a in corners
+        base = _dae_p_index(p, a + offset, nitems, label) * sstride
+        for c in 1:copied
+            x = @inbounds data[base + c]
+            isfinite(x) || _dae_error("$label source value $x is not finite")
+            push!(out, srgb && c <= 3 ? _dae_srgb(x) : x)
+        end
+        for _ in (copied + 1):ncomp
+            push!(out, 0.0)
+        end
+    end
+    return out
+end
+
+mutable struct _DAEAttribute
+    data::Vector{Float64}
+    ncomp::Int
+end
+
+function _dae_push_source!(attr::_DAEAttribute, geometry::_DAEGeometry, prim::_DAEPrimitive,
+                           corners::Vector{Int}, id::String, offset::Float64, kind::Symbol,
+                           srgb::Bool, label::String)
+    source = _dae_source(geometry, id, label)
+    data = _dae_float_array(source, "$label source \"$id\"")
+    sstride = _dae_stride(source.stride, "$label source \"$id\"")
+    ncomp = kind === :color ? (sstride == 4 ? 4 : 3) : kind === :uv ? 2 : 3
+    # Float32BufferAttribute(array, stride) takes the last stride for the
+    # whole attribute; colours of different widths cannot share it.
+    (attr.ncomp == 0 || attr.ncomp == ncomp) ||
+        _dae_error("$label colour sources have different numbers of components")
+    attr.ncomp = ncomp
+    _dae_push!(attr.data, prim, corners, _dae_input_offset(offset, label), data, sstride,
+               ncomp, srgb, "$label source \"$id\"")
+    return nothing
+end
+
+# buildGeometryType (ColladaComposer.js:1592-1791) with buildGeometryData.
+function _dae_build_geometry_type(geometry::_DAEGeometry, prims::Vector{_DAEPrimitive},
+                                  uvs_need_fix::Bool, label::String)
+    position = _DAEAttribute(Float64[], 3)
+    normal = _DAEAttribute(Float64[], 3)
+    uv = _DAEAttribute(Float64[], 2)
+    uv1 = _DAEAttribute(Float64[], 2)
+    color = _DAEAttribute(Float64[], 0)
+    skin_index = Float64[]
+    skin_weight = Float64[]
+    skin = geometry.skin
+    keys = String[]
+    groups = NTuple{3,Int}[]
+    start = 0
+    for (pi, prim) in enumerate(prims)
+        plabel = "$label <$(prim.type)> $(pi - 1)"
+        # The POSITION data a polygon is triangulated with.
+        vertex = _dae_get(prim.inputs, "VERTEX")
+        position_id = _dae_get(geometry.vertices, "POSITION")
+        position_data = if vertex !== nothing && position_id !== nothing
+            source = _dae_source(geometry, position_id, plabel)
+            (_dae_float_array(source, "$plabel source \"$position_id\""),
+             _dae_stride(source.stride, "$plabel source \"$position_id\""),
+             _dae_input_offset(vertex[2], plabel))
+        else
+            nothing
+        end
+        corners = _dae_corners(prim, position_data, plabel)
+        position_start = length(position.data)
+        (prim.material === nothing || isempty(prim.material)) || push!(keys, prim.material)
+        for name in _dae_keys(prim.inputs)
+            id, offset = prim.inputs.dict[name]
+            if name == "VERTEX"
+                for key in _dae_keys(geometry.vertices)
+                    vid = geometry.vertices.dict[key]
+                    if key == "POSITION"
+                        before = length(position.data)
+                        _dae_push_source!(position, geometry, prim, corners, vid, offset, :position, false, plabel)
+                        if skin !== nothing
+                            o = _dae_input_offset(offset, plabel)
+                            _dae_push!(skin_index, prim, corners, o, skin.indices, 4, 4, false, "$plabel skin")
+                            _dae_push!(skin_weight, prim, corners, o, skin.weights, 4, 4, false, "$plabel skin")
+                        end
+                        if !prim.has_uv && uvs_need_fix
+                            # "fill missing uv coordinates" (#3803)
+                            for _ in 1:((length(position.data) - before) ÷ 3)
+                                push!(uv.data, 0.0, 0.0)
+                            end
+                        end
+                    elseif key == "NORMAL"
+                        _dae_push_source!(normal, geometry, prim, corners, vid, offset, :normal, false, plabel)
+                    elseif key == "COLOR"
+                        # No sRGB conversion for colours given through <vertices>.
+                        _dae_push_source!(color, geometry, prim, corners, vid, offset, :color, false, plabel)
+                    elseif key == "TEXCOORD"
+                        _dae_push_source!(uv, geometry, prim, corners, vid, offset, :uv, false, plabel)
+                    elseif key == "TEXCOORD1"
+                        _dae_push_source!(uv1, geometry, prim, corners, vid, offset, :uv, false, plabel)
+                    end
+                end
+            elseif name == "NORMAL"
+                _dae_push_source!(normal, geometry, prim, corners, id, offset, :normal, false, plabel)
+            elseif name == "COLOR"
+                _dae_push_source!(color, geometry, prim, corners, id, offset, :color, true, plabel)
+            elseif name == "TEXCOORD"
+                _dae_push_source!(uv, geometry, prim, corners, id, offset, :uv, false, plabel)
+            elseif name == "TEXCOORD1"
+                _dae_push_source!(uv1, geometry, prim, corners, id, offset, :uv, false, plabel)
+            end
+        end
+        # The group covers the vertices this primitive added: none when it
+        # has no POSITION data (three.js then has no position attribute).
+        count = (length(position.data) - position_start) ÷ 3
+        push!(groups, (start, count, pi - 1))
+        start += count
+    end
+    n = length(position.data) ÷ 3
+    check(attr, what) = (isempty(attr.data) || length(attr.data) == attr.ncomp * n) ||
+        _dae_error("$label: the $what data cover $(length(attr.data) ÷ max(attr.ncomp, 1)) " *
+                   "vertices, the positions $n")
+    check(normal, "NORMAL")
+    check(uv, "TEXCOORD")
+    check(uv1, "TEXCOORD1")
+    check(color, "COLOR")
+    type = prims[1].type
+    triangles = !(type == "lines" || type == "linestrips")
+    triangles && n % 3 != 0 && _dae_error("$label: $n vertices do not form whole triangles")
+    type == "lines" && isodd(n) && _dae_error("$label: $n vertices do not form whole line segments")
+    attributes = Dict{Symbol,BufferAttribute}()
+    isempty(color.data) || (attributes[:color] = BufferAttribute(color.data, color.ncomp))
+    # three.js r186 'uv1' is Diff3D's :uv2, the second uv set.
+    isempty(uv1.data) || (attributes[:uv2] = BufferAttribute(uv1.data, 2))
+    geo = _fmt_with_context("$_DAE_CONTEXT: $label") do
+        BufferGeometry(position.data, normal.data, uv.data, triangles ? collect(1:n) : Int[],
+                       n, triangles ? n ÷ 3 : 0, attributes)
+    end
+    skin_indices = NTuple{4,Int}[]
+    skin_weights = NTuple{4,Float64}[]
+    if !isempty(skin_index)
+        sizehint!(skin_indices, n)
+        sizehint!(skin_weights, n)
+        for v in 1:n
+            o = 4(v - 1)
+            idx = ntuple(j -> _dae_int(skin_index[o + j], "$label joint index") + 1, 4)
+            all(>=(1), idx) || _dae_error("$label joint index $(minimum(idx) - 1) is negative")
+            w = ntuple(j -> skin_weight[o + j], 4)
+            # SkinnedMesh.normalizeSkinWeights
+            total = abs(w[1]) + abs(w[2]) + abs(w[3]) + abs(w[4])
+            scale = 1 / total
+            push!(skin_indices, idx)
+            push!(skin_weights, scale != Inf ? w .* scale : (1.0, 0.0, 0.0, 0.0))
+        end
+    end
+    return _DAEGeometryBuild(geo, type, keys, groups, skin_indices, skin_weights, nothing)
+end
+
+# buildGeometry (ColladaComposer.js:1559-1590) with groupPrimitives and
+# checkUVCoordinates.
+function _dae_build_geometry(key::String, geometry::_DAEGeometry)
+    out = _DAEObj{_DAEGeometryBuild}()
+    isempty(geometry.primitives) && return out
+    grouped = _DAEObj{Vector{_DAEPrimitive}}()
+    for prim in geometry.primitives
+        list = _dae_get(grouped, prim.type)
+        list === nothing && (list = _dae_set!(grouped, prim.type, _DAEPrimitive[]))
+        push!(list, prim)
+    end
+    for type in _dae_keys(grouped)
+        prims = grouped.dict[type]
+        nuv = count(p -> p.has_uv, prims)
+        _dae_set!(out, type, _dae_build_geometry_type(geometry, prims, 0 < nuv < length(prims),
+                                                      "geometry \"$key\""))
+    end
+    return out
+end
+
+function _dae_get_geometry(st::_DAEState, id::String)
+    geometry = _dae_get(st.geometries, id)
+    geometry === nothing && _dae_error("an instance refers to geometry \"$id\", which is not defined")
+    geometry.build === nothing && (geometry.build = _dae_build_geometry(id, geometry))
+    return geometry.build
+end
+
+# The vertices first:last (1-based) of a non-indexed geometry.
+function _dae_geometry_part(geo::BufferGeometry, range::UnitRange{Int}, triangles::Bool)
+    pick(data, k) = data[(k * (first(range) - 1) + 1):(k * last(range))]
+    n = length(range)
+    attributes = Dict{Symbol,BufferAttribute}(
+        name => BufferAttribute(pick(a.data, a.item_size), a.item_size) for (name, a) in geo.attributes)
+    return BufferGeometry(pick(geo.positions, 3), isempty(geo.normals) ? Float64[] : pick(geo.normals, 3),
+                          isempty(geo.uvs) ? Float64[] : pick(geo.uvs, 2),
+                          triangles ? collect(1:n) : Int[], n, triangles ? n ÷ 3 : 0, attributes)
+end
+
+# Diff3D materials for lines: three.js swaps Phong and Lambert materials for
+# a LineBasicMaterial with their colour, opacity and transparency
+# (ColladaComposer.js:2672-2698); Diff3D's line renderers take only line
+# materials, so a constant (MeshBasicMaterial) one is swapped too.
+_dae_line_material(m::LineBasicMaterial) = m
+_dae_line_material(m::Union{MeshPhongMaterial,MeshLambertMaterial,MeshBasicMaterial}) =
+    LineBasicMaterial(; color=m.color, opacity=m.opacity)
+
+function _dae_object(build::_DAEGeometryBuild, geo::BufferGeometry, material,
+                     skin_range::Union{Nothing,UnitRange{Int}}, skin_bind)
+    type = build.type
+    type == "lines" && return LineSegments(geo, material; name="")
+    type == "linestrips" && return LineObject(geo, material; name="")
+    if skin_bind !== nothing && !isempty(build.skin_indices)
+        skeleton, bind_matrix, label = skin_bind
+        range = skin_range === nothing ? eachindex(build.skin_indices) : skin_range
+        return _fmt_with_context("$_DAE_CONTEXT: $label") do
+            SkinnedMesh(geo, material, skeleton, build.skin_indices[range],
+                        build.skin_weights[range]; name="", bind_matrix=bind_matrix)
+        end
+    end
+    return Mesh(geo, material; name="")
+end
+
+# buildObjects and resolveMaterialBinding (ColladaComposer.js:2606-2745). A
+# geometry of one primitive type bound to several materials is a Mesh with a
+# material array and draw groups in three.js; Diff3D draws one material per
+# mesh, so it becomes a Group with one object per group (as Diff3D's OBJ
+# loader does), skipping groups whose material index has no material, which
+# three.js does not draw.
+function _dae_build_objects(st::_DAEState, geometries::_DAEObj{_DAEGeometryBuild},
+                            bindings::Dict{String,String}, skin_bind)
+    objects = AbstractObject3D[]
+    size = 0
+    for type in _dae_keys(geometries)
+        build = geometries.dict[type]
+        materials = AbstractMaterial[]
+        for key in build.material_keys
+            id = get(bindings, key, nothing)
+            if id === nothing
+                # "Material with key %s not found. Apply fallback material."
+                st.fallback === nothing && (st.fallback = MeshBasicMaterial(; color=Color3(1.0, 0.0, 1.0)))
+                push!(materials, st.fallback)
+            else
+                push!(materials, _dae_get_material(st, id))
+            end
+        end
+        lines = type == "lines" || type == "linestrips"
+        isempty(materials) && push!(materials, lines ? LineBasicMaterial() : MeshPhongMaterial())
+        lines && (materials = AbstractMaterial[_dae_line_material(m) for m in materials])
+        if length(materials) == 1
+            push!(objects, _dae_object(build, build.geometry, materials[1], nothing, skin_bind))
+            size += 1
+            continue
+        end
+        if build.parts === nothing
+            build.parts = Tuple{BufferGeometry,UnitRange{Int}}[]
+            for (first, count, _) in build.groups
+                range = (first + 1):(first + count)
+                push!(build.parts, (_dae_geometry_part(build.geometry, range, !lines), range))
+            end
+        end
+        holder = Group(name="")
+        size += 1
+        for (k, (_, count, index)) in enumerate(build.groups)
+            (count > 0 && index < length(materials)) || continue
+            geo, range = build.parts[k]
+            add!(holder, _dae_object(build, geo, materials[index + 1], range, skin_bind))
+            size += 1
+        end
+        push!(objects, holder)
+    end
+    _dae_count!(st, size)
+    return objects, size
+end
+
+# Object3D.traverse order: the object, then each child's subtree.
+function _dae_bones(st::_DAEState, root::AbstractObject3D, out::Vector{Bone})
+    stack = AbstractObject3D[root]
+    while !isempty(stack)
+        obj = pop!(stack)
+        _dae_work!(st, 1)
+        obj isa Bone && push!(out, obj)
+        children = get_children(obj)
+        for k in length(children):-1:1
+            push!(stack, children[k])
+        end
+    end
+    return out
+end
+
+# buildSkeleton and buildBoneHierarchy (ColladaComposer.js:2254-2399).
+function _dae_build_skeleton(st::_DAEState, skeletons::Vector{String}, skin::_DAESkinBuild, label::String)
+    bones = Bone[]
+    for id in skeletons
+        if _dae_get(st.nodes, id) !== nothing
+            _dae_bones(st, _dae_get_node(st, id, label), bones)
+        elseif (scene = _dae_get(st.visual_scenes, id)) !== nothing
+            # "handle case where the skeleton refers to the visual scene (#13335)"
+            for child in scene.children
+                child.type == "JOINT" && _dae_bones(st, _dae_get_node(st, child.id, label), bones)
+            end
+        end
+        # three.js logs "Unable to find root bone of skeleton" and goes on.
+    end
+    # The first joint of each name gives a bone its inverse; the first bone of
+    # each name takes a joint's place.
+    joint_of = Dict{String,Int}()
+    for (i, name) in enumerate(skin.joint_names)
+        name === nothing || haskey(joint_of, name) || (joint_of[name] = i)
+    end
+    bone_of = Dict{String,Int}()
+    for (j, bone) in enumerate(bones)
+        haskey(bone_of, bone.name) || (bone_of[bone.name] = j)
+    end
+    _dae_work!(st, length(skin.joint_names) + length(bones))
+    processed = falses(length(bones))
+    order = Int[]
+    for name in skin.joint_names
+        j = name === nothing ? nothing : get(bone_of, name, nothing)
+        j === nothing && _dae_error("$label: joint \"$(something(name, ""))\" has no bone in the skeleton")
+        push!(order, j)
+        processed[j] = true
+    end
+    for j in eachindex(bones)
+        processed[j] || push!(order, j)
+    end
+    inverse(bone) = (i = get(joint_of, bone.name, nothing); i === nothing ? Mat4() : skin.joint_inverses[i])
+    return Skeleton(Bone[bones[j] for j in order], Mat4{Float64}[inverse(bones[j]) for j in order])
+end
+
+const _DAE_PIVOT_SIDS = ("rotatePivot", "rotatePivotInverse", "rotatePivotTranslation",
+                         "scalePivot", "scalePivotInverse", "scalePivotTranslation")
+_dae_has_pivot(node::_DAENode) = any(sid -> haskey(node.transforms.dict, sid), _DAE_PIVOT_SIDS)
+
+# wrapWithTransformHierarchy (ColladaComposer.js:2542-2604).
+function _dae_wrap_transforms(st::_DAEState, object::AbstractObject3D, node::_DAENode)
+    nodes = st.transform_nodes[node.id] = Dict{String,Group}()
+    root = Group(name=node.name)
+    parent = root
+    for sid in node.transform_order
+        info = node.transform_data[sid]
+        v = info.values
+        group = Group(name=node.name * "_" * sid)
+        if info.type == "translate"
+            group.position = Vec3(v[1], v[2], v[3])
+        elseif info.type == "rotate"
+            group.rotation = euler_from_quaternion(_dae_axis_angle(v[1], v[2], v[3], v[4] * _DAE_DEG2RAD))
+        elseif info.type == "scale"
+            group.scale = Vec3(v[1], v[2], v[3])
+        else
+            _dae_set_matrix!(group, _dae_rows(v, 0, "node \"$(node.id)\" matrix"), "node \"$(node.id)\" $sid")
+        end
+        nodes[sid] = group
+        add!(parent, group)
+        parent = group
+    end
+    add!(parent, object)
+    _dae_count!(st, length(node.transform_order) + 1)
+    return root, length(node.transform_order) + 1
+end
+
+# getNode with getBuild: a node is built once; a node that contains itself
+# (through child nodes, instance_node or a skeleton) recurses without end in
+# three.js and raises here.
+function _dae_get_node(st::_DAEState, id::String, what::String)
+    node = _dae_get(st.nodes, id)
+    node === nothing && _dae_error("$what refers to node \"$id\", which is not defined")
+    node.build === nothing || return node.build
+    node.building && _dae_error("node \"$id\" contains itself")
+    st.depth < _DAE_MAX_DEPTH || _dae_error("nodes are nested deeper than $_DAE_MAX_DEPTH levels")
+    node.building = true
+    st.depth += 1
+    object = _dae_build_node(st, node)
+    st.depth -= 1
+    node.building = false
+    node.build = object
+    return object
+end
+
+# buildNode (ColladaComposer.js:2401-2540).
+function _dae_build_node(st::_DAEState, node::_DAENode)
+    label = "node \"$(node.id)\""
+    objects = AbstractObject3D[]
+    size = 0
+    for id in node.nodes
+        push!(objects, _dae_get_node(st, id, label))
+        size += _dae_get(st.nodes, id).size
+    end
+    for id in node.instance_cameras
+        camera = _dae_get_camera(st, id)
+        camera === nothing && continue
+        push!(objects, clone(camera))
+        size += 1
+        _dae_count!(st, 1)
+    end
+    for instance in node.instance_controllers
+        controller = _dae_get_controller(st, instance.id)
+        geometries = _dae_get_geometry(st, controller.id === nothing ? "undefined" : controller.id)
+        skin = controller.build
+        skin === nothing && _dae_error("$label instances controller \"$(instance.id)\", which has no skin")
+        clabel = "$label controller \"$(instance.id)\""
+        skeleton = _dae_build_skeleton(st, instance.skeletons, skin, clabel)
+        built, n = _dae_build_objects(st, geometries, instance.materials,
+                                      (skeleton, skin.bind_matrix, clabel))
+        append!(objects, built)
+        size += n
+    end
+    for id in node.instance_lights
+        light = _dae_get_light(st, id)
+        light === nothing && continue
+        push!(objects, clone(light))
+        size += 1
+        _dae_count!(st, 1)
+    end
+    for instance in node.instance_geometries
+        # A skinned geometry instanced without a controller has no skeleton:
+        # three.js makes an unbound SkinnedMesh, Diff3D a Mesh.
+        built, n = _dae_build_objects(st, _dae_get_geometry(st, instance.id), instance.materials, nothing)
+        append!(objects, built)
+        size += n
+    end
+    for id in node.instance_nodes
+        source = _dae_get_node(st, id, label)
+        n = _dae_get(st.nodes, id).size
+        _dae_count!(st, n)
+        push!(objects, clone(source))
+        size += n
+    end
+    joint = node.type == "JOINT"
+    object = if isempty(node.nodes) && length(objects) == 1
+        objects[1]
+    else
+        holder = joint ? Bone(name="") : Group(name="")
+        _dae_count!(st, 1)
+        size += 1
+        for o in objects
+            add!(holder, o)
+        end
+        holder
+    end
+    object.name = joint ? something(node.sid, "") : node.name
+    if !joint && _dae_has_pivot(node)
+        wrapped, n = _dae_wrap_transforms(st, object, node)
+        node.size = size + n
+        return wrapped
+    end
+    _dae_set_matrix!(object, node.matrix, label)
+    node.size = size
+    return object
+end
+
+# buildVisualScene (ColladaComposer.js:2760-2777).
+function _dae_build_visual_scene(st::_DAEState, scene::_DAEVisualScene)
+    group = Group(name=scene.name)
+    _dae_count!(st, 1)
+    for child in scene.children
+        add!(group, _dae_get_node(st, child.id, "visual scene \"$(scene.name)\""))
+    end
+    return group
+end
+
+# ------------------------------ animation ------------------------------
+
+function _dae_component(sources::Dict{String,_DAESource}, sampler::_DAEObj{String},
+                        channel::_DAEChannel, label::String)
+    source(id, what) = (s = get(sources, id === nothing ? "undefined" : id, nothing);
+                        s === nothing ? _dae_error("$label $what source \"$(something(id, "undefined"))\" is not defined") : s)
+    optional(semantic) = (id = _dae_get(sampler, semantic);
+                          (id === nothing || isempty(id)) ? nothing : get(sources, id, nothing))
+    input = source(_dae_get(sampler, "INPUT"), "INPUT")
+    output = source(_dae_get(sampler, "OUTPUT"), "OUTPUT")
+    interpolation = optional("INTERPOLATION")
+    in_tangent = optional("IN_TANGENT")
+    out_tangent = optional("OUT_TANGENT")
+    # An INTERPOLATION array of numbers matches no interpolation name, which
+    # is the same as none.
+    names = (interpolation === nothing || !interpolation.is_names) ? nothing : interpolation.names
+    tangent(s, what) = s === nothing ? nothing : _dae_float_array(s, "$label $what source")
+    return _DAEComponent(_dae_float_array(input, "$label INPUT source"),
+                         _dae_float_array(output, "$label OUTPUT source"), output.stride,
+                         channel.array_syntax, channel.indices, names,
+                         tangent(in_tangent, "IN_TANGENT"), tangent(out_tangent, "OUT_TANGENT"),
+                         in_tangent === nothing ? 0.0 : in_tangent.stride,
+                         out_tangent === nothing ? 0.0 : out_tangent.stride)
+end
+
+const _DAEChannels = _DAEObj{_DAEComponent}
+
+# aggregateAnimationChannels (ColladaComposer.js:258-307): node id, then sid,
+# then member.
+function _dae_aggregate(anim::_DAEAnimation, label::String)
+    aggregated = _DAEObj{_DAEObj{_DAEChannels}}()
+    for target in _dae_keys(anim.channels)
+        channel = anim.channels.dict[target]
+        sampler = get(anim.samplers, channel.sampler, nothing)
+        sampler === nothing && _dae_error("$label channel \"$target\" uses sampler \"$(channel.sampler)\", which is not defined")
+        by_sid = _dae_get(aggregated, channel.id)
+        by_sid === nothing && (by_sid = _dae_set!(aggregated, channel.id, _DAEObj{_DAEChannels}()))
+        members = _dae_get(by_sid, channel.sid)
+        members === nothing && (members = _dae_set!(by_sid, channel.sid, _DAEChannels()))
+        member = (channel.member === nothing || isempty(channel.member)) ? "default" : channel.member
+        _dae_set!(members, member, _dae_component(anim.sources, sampler, channel, "$label channel \"$target\""))
+    end
+    return aggregated
+end
+
+function _dae_check_sorted(component::_DAEComponent, label::String)
+    times = component.times
+    for i in eachindex(times)
+        isnan(times[i]) && _dae_error("$label input times contain NaN")
+        i > 1 && times[i] < times[i - 1] && _dae_error("$label input times are not in increasing order")
+    end
+    return nothing
+end
+
+# evaluateBezierComponent (ColladaComposer.js:612-672); a tangent outside its
+# array reads undefined, which is NaN.
+function _dae_bezier(c::_DAEComponent, i0::Int, i1::Int, t0::Float64, t1::Float64, time::Float64)
+    at(a, i) = 1 <= i <= length(a) ? a[i] : NaN
+    v0 = at(c.values, i0)
+    v1 = at(c.values, i1)
+    tangent_stride = _dae_truthy(c.in_tangent_stride) ? c.in_tangent_stride : 1.0
+    if tangent_stride == 2
+        c0x = at(c.out_tangent, 2(i0 - 1) + 1)
+        c0y = at(c.out_tangent, 2(i0 - 1) + 2)
+        c1x = at(c.in_tangent, 2(i1 - 1) + 1)
+        c1y = at(c.in_tangent, 2(i1 - 1) + 2)
+    else
+        c0x = t0 + (t1 - t0) / 3
+        c0y = at(c.out_tangent, i0)
+        c1x = t1 - (t1 - t0) / 3
+        c1y = at(c.in_tangent, i1)
+    end
+    s = (time - t0) / (t1 - t0)
+    for _ in 1:8
+        s2 = s * s
+        s3 = s2 * s
+        m = 1 - s
+        m2 = m * m
+        m3 = m2 * m
+        bx = m3 * t0 + 3 * m2 * s * c0x + 3 * m * s2 * c1x + s3 * t1
+        dbx = 3 * m2 * (c0x - t0) + 6 * m * s * (c1x - c0x) + 3 * s2 * (t1 - c1x)
+        abs(dbx) < 1e-10 && break
+        err = bx - time
+        abs(err) < 1e-10 && break
+        s = s - err / dbx
+        # Math.max(0, Math.min(1, s)) passes NaN through.
+        s = isnan(s) ? s : max(0.0, min(1.0, s))
+    end
+    s2 = s * s
+    s3 = s2 * s
+    m = 1 - s
+    m2 = m * m
+    m3 = m2 * m
+    return m3 * v0 + 3 * m2 * s * c0y + 3 * m * s2 * c1y + s3 * v1
+end
+
+# getValueAtTime (ColladaComposer.js:556-610) on times checked to be in
+# increasing order, where the first index whose time is not below `time` is
+# the one its linear scan stops at.
+function _dae_value_at(c::Union{Nothing,_DAEComponent}, time::Float64, default::Float64)
+    c === nothing && return default
+    times = c.times
+    values = c.values
+    at(i) = 1 <= i <= length(values) ? values[i] : NaN
+    k = searchsortedfirst(times, time)
+    k > length(times) && return at(length(values))
+    times[k] == time && return at(k)
+    k == 1 && return at(1)
+    i0 = k - 1
+    t0 = times[i0]
+    t1 = times[k]
+    interp = c.interpolation === nothing ? "LINEAR" :
+             i0 <= length(c.interpolation) ? c.interpolation[i0] : ""
+    interp == "STEP" && return at(i0)
+    interp == "BEZIER" && c.in_tangent !== nothing && c.out_tangent !== nothing &&
+        return _dae_bezier(c, i0, k, t0, t1, time)
+    t = (time - t0) / (t1 - t0)
+    return at(i0) + t * (at(k) - at(i0))
+end
+
+const _DAE_AXES = ("X", "Y", "Z", "ANGLE", "default")
+
+# getInterpolationInfo (ColladaComposer.js:674-710) reduced to what
+# applyInterpolation uses: true when every keyframe is STEP. BEZIER tracks
+# (InterpolateBezier) have no Diff3D counterpart and stay linear.
+function _dae_step(channels::_DAEChannels)
+    type = nothing
+    uniform = true
+    for axis in _DAE_AXES
+        c = _dae_get(channels, axis)
+        (c === nothing || c.interpolation === nothing) && continue
+        for s in c.interpolation
+            if type === nothing
+                type = s
+            elseif s != type
+                uniform = false
+            end
+        end
+    end
+    return type == "STEP" && uniform
+end
+
+# getTimesForAllAxes (ColladaComposer.js:540-554).
+function _dae_all_times(channels::_DAEChannels)
+    times = Float64[]
+    for axis in _DAE_AXES
+        c = _dae_get(channels, axis)
+        c === nothing || append!(times, c.times)
+    end
+    for i in eachindex(times)
+        times[i] == 0 && (times[i] = 0.0)   # new Set treats -0 and +0 as one value
+    end
+    return sort!(unique!(times))
+end
+
+function _dae_vec3s(values::Vector{Float64}, n::Int, label::String)
+    length(values) == 3n || _dae_error("$label has $(length(values)) values for $n keyframes")
+    return Vec3{Float64}[Vec3(values[3k - 2], values[3k - 1], values[3k]) for k in 1:n]
+end
+
+_dae_track(label, f) = _fmt_with_context(f, "$_DAE_CONTEXT: $label")
+
+# buildTranslateTrack / buildScaleTrack and their transform-hierarchy forms
+# (ColladaComposer.js:354-402, 490-538, 2901-2944, 2997-3040).
+function _dae_vector_track!(tracks, target::AbstractObject3D, property::Symbol,
+                            channels::_DAEChannels, info::_DAETransform, label::String)
+    d = _dae_get(channels, "default")
+    step = _dae_step(channels) ? :step : :linear
+    if d !== nothing && d.stride == 3
+        times = copy(d.times)
+        values = _dae_vec3s(d.values, length(times), label)
+        push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, step)))
+        return tracks
+    end
+    times = _dae_all_times(channels)
+    isempty(times) && return tracks
+    for axis in ("X", "Y", "Z")
+        c = _dae_get(channels, axis)
+        c === nothing || _dae_check_sorted(c, label)
+    end
+    v = info.values
+    values = Vec3{Float64}[Vec3(_dae_value_at(_dae_get(channels, "X"), t, v[1]),
+                                _dae_value_at(_dae_get(channels, "Y"), t, v[2]),
+                                _dae_value_at(_dae_get(channels, "Z"), t, v[3])) for t in times]
+    push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, step)))
+    return tracks
+end
+
+function _dae_quaternion_track!(tracks, target, times, quaternions, channels, label)
+    interpolation = _dae_step(channels) ? :step : :slerp
+    push!(tracks, _dae_track(label, () -> QuaternionKeyframeTrack(target, :rotation, times,
+                                                                 quaternions, interpolation)))
+    return tracks
+end
+
+_dae_qdot(a::Quaternion, b::Quaternion) = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+_dae_qneg(q::Quaternion) = Quaternion(-q.x, -q.y, -q.z, -q.w)
+
+# buildRotateTrack (ColladaComposer.js:404-488): every rotate of the node,
+# the animated one at its value at each time.
+function _dae_rotate_track!(st::_DAEState, tracks, target::AbstractObject3D, sid::String,
+                            channels::_DAEChannels, node::_DAENode, label::String)
+    angle = _dae_get(channels, "ANGLE")
+    angle === nothing && (angle = _dae_get(channels, "default"))
+    angle === nothing && return tracks
+    times = copy(angle.times)
+    isempty(times) && return tracks
+    _dae_check_sorted(angle, label)
+    rotations = Tuple{String,_DAETransform}[]
+    for rsid in node.transform_order
+        _dae_get(node.transforms, rsid) == "rotate" && push!(rotations, (rsid, node.transform_data[rsid]))
+    end
+    _dae_work!(st, length(times) * (length(rotations) + 1))
+    quaternions = Vector{Quaternion{Float64}}(undef, length(times))
+    previous = Quaternion()
+    for (i, time) in enumerate(times)
+        q = Quaternion()
+        for (rsid, info) in rotations
+            v = info.values
+            degrees = rsid == sid ? _dae_value_at(angle, time, v[4]) : v[4]
+            q = _dae_qmul(q, _dae_axis_angle(v[1], v[2], v[3], degrees * _DAE_DEG2RAD))
+        end
+        i > 1 && _dae_qdot(previous, q) < 0 && (q = _dae_qneg(q))
+        previous = q
+        quaternions[i] = q
+    end
+    return _dae_quaternion_track!(tracks, target, times, quaternions, channels, label)
+end
+
+# buildHierarchyRotateTrack (ColladaComposer.js:2946-2995).
+function _dae_hierarchy_rotate_track!(tracks, target::Group, channels::_DAEChannels,
+                                      info::_DAETransform, label::String)
+    angle = _dae_get(channels, "ANGLE")
+    angle === nothing && (angle = _dae_get(channels, "default"))
+    angle === nothing && return tracks
+    times = copy(angle.times)
+    isempty(times) && return tracks
+    _dae_check_sorted(angle, label)
+    v = info.values
+    quaternions = Vector{Quaternion{Float64}}(undef, length(times))
+    previous = Quaternion()
+    for (i, time) in enumerate(times)
+        q = _dae_axis_angle(v[1], v[2], v[3], _dae_value_at(angle, time, v[4]) * _DAE_DEG2RAD)
+        i > 1 && _dae_qdot(previous, q) < 0 && (q = _dae_qneg(q))
+        previous = q
+        quaternions[i] = q
+    end
+    return _dae_quaternion_track!(tracks, target, times, quaternions, channels, label)
+end
+
+# buildMatrixTracks with prepareAnimationData, transformAnimationData,
+# createMissingKeyframes and createKeyframeTracks (ColladaComposer.js:309-352,
+# 736-923). Keyframes are keyed by time as JavaScript object keys are
+# (String(time): -0 and 0 are one key); a value read outside its array is
+# undefined and counts as missing.
+function _dae_matrix_tracks!(tracks, target::AbstractObject3D, channels::_DAEChannels,
+                             node::_DAENode, label::String)
+    slot = Dict{Float64,Int}()
+    times = Float64[]
+    values = Float64[]     # 16 per keyframe, row by row
+    present = Bool[]
+    # data[time][j] = values[offset]: an offset outside the array (or not a
+    # whole number) reads undefined.
+    function assign!(k, j, source, offset)
+        defined = isinteger(offset) && 0 <= offset < length(source)
+        present[16(k - 1) + j + 1] = defined
+        defined && (values[16(k - 1) + j + 1] = source[Int(offset) + 1])
+        return nothing
+    end
+    for member in _dae_keys(channels)
+        c = channels.dict[member]
+        c.array_syntax && c.indices === nothing &&
+            _dae_error("$label combines member and array selection")
+        stride = c.stride
+        # for (j = 0; j < stride; j++): elements past the 16th are never read.
+        nloop = (isnan(stride) || stride <= 0) ? 0 : stride >= 16 ? 16 : Int(ceil(stride))
+        for (i, t) in enumerate(c.times)
+            isnan(t) && _dae_error("$label input times contain NaN")
+            key = t == 0 ? 0.0 : t
+            k = get(slot, key, 0)
+            if k == 0
+                push!(times, key)
+                append!(values, ntuple(_ -> 0.0, 16))
+                append!(present, ntuple(_ -> false, 16))
+                k = slot[key] = length(times)
+            end
+            offset = (i - 1) * stride
+            if c.array_syntax
+                i0 = length(c.indices) >= 1 ? c.indices[1] : NaN
+                i1 = length(c.indices) >= 2 ? c.indices[2] : NaN
+                index = i0 + 4 * i1
+                (isinteger(index) && 0 <= index <= 15) && assign!(k, Int(index), c.values, offset)
+            else
+                for j in 0:(nloop - 1)
+                    assign!(k, j, c.values, offset + j)
+                end
+            end
+        end
+    end
+    nk = length(times)
+    nk == 0 && return tracks
+    order = sortperm(times; alg=MergeSort)
+    times = times[order]
+    sorted_values = Vector{Float64}(undef, 16nk)
+    sorted_present = Vector{Bool}(undef, 16nk)
+    for (new, old) in enumerate(order)
+        for j in 1:16
+            sorted_values[16(new - 1) + j] = values[16(old - 1) + j]
+            sorted_present[16(new - 1) + j] = present[16(old - 1) + j]
+        end
+    end
+    # defaultMatrix = nodeData.matrix transposed: its elements row by row.
+    m = node.matrix
+    next_present = Vector{Int}(undef, nk)
+    for j in 0:15
+        default = mat4_get(m, j ÷ 4 + 1, j % 4 + 1)
+        idx(k) = 16(k - 1) + j + 1
+        if !any(k -> sorted_present[idx(k)], 1:nk)
+            for k in 1:nk
+                sorted_values[idx(k)] = default
+            end
+            continue
+        end
+        following = 0
+        for k in nk:-1:1
+            sorted_present[idx(k)] && (following = k)
+            next_present[k] = following
+        end
+        for k in 1:nk
+            sorted_present[idx(k)] && continue
+            # getPrev finds keyframe k - 1, which is present or already filled.
+            next = next_present[k]
+            if k == 1
+                sorted_values[idx(k)] = sorted_values[idx(next)]
+            elseif next == 0
+                sorted_values[idx(k)] = sorted_values[idx(k - 1)]
+            else
+                pt, nt = times[k - 1], times[next]
+                pv, nv = sorted_values[idx(k - 1)], sorted_values[idx(next)]
+                sorted_values[idx(k)] = nt - pt == 0 ? pv : (times[k] - pt) * (nv - pv) / (nt - pt) + pv
+            end
+        end
+    end
+    positions = Vector{Vec3{Float64}}(undef, nk)
+    quaternions = Vector{Quaternion{Float64}}(undef, nk)
+    scales = Vector{Vec3{Float64}}(undef, nk)
+    for k in 1:nk
+        position, quaternion, scale = mat4_decompose(_dae_rows(sorted_values, 16(k - 1), "$label keyframe"))
+        positions[k] = position
+        quaternions[k] = quaternion
+        scales[k] = scale
+    end
+    push!(tracks, _dae_track(label, () -> KeyframeTrack(target, :position, copy(times), positions, :linear)))
+    push!(tracks, _dae_track(label, () -> QuaternionKeyframeTrack(target, :rotation, copy(times), quaternions, :slerp)))
+    push!(tracks, _dae_track(label, () -> KeyframeTrack(target, :scale, copy(times), scales, :linear)))
+    return tracks
+end
+
+# buildAnimation (ColladaComposer.js:134-201) with collectDeferredPivotAnimation.
+function _dae_build_animation(st::_DAEState, key::String, anim::_DAEAnimation)
+    tracks = AbstractKeyframeTrack[]
+    label = "animation \"$(replace(key, '\0' => ""))\""
+    aggregated = _dae_aggregate(anim, label)
+    for node_id in _dae_keys(aggregated)
+        node = _dae_get(st.nodes, node_id)
+        node === nothing && continue
+        by_sid = aggregated.dict[node_id]
+        if _dae_has_pivot(node)
+            deferred = _dae_get(st.deferred, node_id)
+            deferred === nothing && (deferred = _dae_set!(st.deferred, node_id, _DAEObj{_DAEChannels}()))
+            for sid in _dae_keys(by_sid)
+                members = _dae_get(deferred, sid)
+                members === nothing && (members = _dae_set!(deferred, sid, _DAEChannels()))
+                for member in _dae_keys(by_sid.dict[sid])
+                    _dae_set!(members, member, by_sid.dict[sid].dict[member])
+                end
+            end
+            continue
+        end
+        object = _dae_get_node(st, node_id, label)
+        rotation_built = false
+        for sid in _dae_keys(by_sid)
+            type = _dae_get(node.transforms, sid)
+            channels = by_sid.dict[sid]
+            tlabel = "$label node \"$node_id\" $sid"
+            if type == "matrix"
+                _dae_matrix_tracks!(tracks, object, channels, node, tlabel)
+            elseif type == "translate"
+                _dae_vector_track!(tracks, object, :position, channels, node.transform_data[sid], tlabel)
+            elseif type == "rotate"
+                rotation_built || _dae_rotate_track!(st, tracks, object, sid, channels, node, tlabel)
+                rotation_built = true
+            elseif type == "scale"
+                _dae_vector_track!(tracks, object, :scale, channels, node.transform_data[sid], tlabel)
+            end
+        end
+    end
+    return tracks
+end
+
+function _dae_get_animation(st::_DAEState, id::String)
+    anim = _dae_get(st.animations, id)
+    anim === nothing && _dae_error("an animation clip instances animation \"$id\", which is not defined")
+    anim.build === nothing && (anim.build = _dae_build_animation(st, id, anim))
+    return anim.build
+end
+
+# new AnimationClip(name, duration, tracks): a negative duration is reset
+# from the tracks (AnimationClip.js constructor).
+function _dae_clip(name::String, duration::Float64, tracks::Vector{AbstractKeyframeTrack})
+    return _fmt_with_context("$_DAE_CONTEXT: animation clip \"$name\"") do
+        duration < 0 ? AnimationClip(name, tracks) : AnimationClip(name, duration, tracks)
+    end
+end
+
+# buildAnimationClip (ColladaComposer.js:926-948).
+function _dae_build_clip(st::_DAEState, clip::_DAEClip)
+    tracks = AbstractKeyframeTrack[]
+    for id in clip.animations
+        append!(tracks, _dae_get_animation(st, id))
+    end
+    duration = clip.stop - clip.start
+    return _dae_clip(clip.name, _dae_truthy(duration) ? duration : -1.0, tracks)
+end
+
+# buildDeferredPivotAnimationTracks and buildTransformHierarchyTracks
+# (ColladaComposer.js:2846-2899).
+function _dae_deferred_tracks!(st::_DAEState, tracks)
+    for node_id in _dae_keys(st.deferred)
+        node = _dae_get(st.nodes, node_id)
+        node === nothing && continue
+        groups = get(st.transform_nodes, node_id, nothing)
+        groups === nothing && continue   # "Transform hierarchy not found for node"
+        by_sid = st.deferred.dict[node_id]
+        for sid in _dae_keys(by_sid)
+            target = get(groups, sid, nothing)
+            target === nothing && continue
+            type = _dae_get(node.transforms, sid)
+            channels = by_sid.dict[sid]
+            label = "node \"$node_id\" $sid"
+            if type == "translate"
+                _dae_vector_track!(tracks, target, :position, channels, node.transform_data[sid], label)
+            elseif type == "rotate"
+                _dae_hierarchy_rotate_track!(tracks, target, channels, node.transform_data[sid], label)
+            elseif type == "scale"
+                _dae_vector_track!(tracks, target, :scale, channels, node.transform_data[sid], label)
+            end
+        end
+    end
+    return tracks
+end
+
+# setupAnimations (ColladaComposer.js:952-1000 region, 805-846).
+function _dae_setup_animations!(st::_DAEState)
+    if isempty(st.clips)
+        isempty(st.animations) && return nothing
+        tracks = AbstractKeyframeTrack[]
+        for id in _dae_keys(st.animations)
+            append!(tracks, _dae_get_animation(st, id))
+        end
+        _dae_deferred_tracks!(st, tracks)
+        push!(st.clip_list, _dae_clip("default", -1.0, tracks))
+    else
+        for id in _dae_keys(st.clips)
+            clip = st.clips.dict[id]
+            clip.build === nothing && (clip.build = _dae_build_clip(st, clip))
+            push!(st.clip_list, clip.build)
+        end
+    end
+    return nothing
+end
+
+"""
+    ColladaAsset
+
+What [`parse_collada`](@ref) and [`load_collada`](@ref) return, as three.js
+`ColladaLoader.parse` does:
+
+- `scene`: the visual scene the document's `<scene>` instances, a [`Group`](@ref)
+  named after it, rotated by (-π/2, 0, 0) for a `Z_UP` asset and scaled by
+  the asset's `unit meter` (an empty [`Scene`](@ref) for empty text);
+- `animations`: a vector of [`AnimationClip`](@ref), one per
+  `<animation_clip>`, or a single clip named `"default"` holding every
+  animation when the document has animations but no clips.
+"""
+struct ColladaAsset
+    scene::AbstractObject3D
+    animations::Vector{AnimationClip}
+end
+
+"""
+    parse_collada(text; base_path=".") -> ColladaAsset
+
+Read a COLLADA (`.dae`) document as three.js r186 `ColladaLoader.parse`
+does, returning a [`ColladaAsset`](@ref). Read, in three.js's order and with
+its defaults:
+
+- `<asset>`: `unit meter` scales the scene and `up_axis` `Z_UP` rotates it;
+- `library_geometries`: `<triangles>`, `<polylist>`, `<polygons>`, `<lines>`
+  and `<linestrips>` with any number of inputs at shared or separate offsets
+  (`VERTEX` with `POSITION`, `NORMAL`, `COLOR`, `TEXCOORD` and `TEXCOORD1`,
+  `set` numbers appended to the semantic), as non-indexed geometry; quads are
+  split into two triangles and larger polygons are ear-clipped;
+  `TEXCOORD1` becomes the `:uv2` attribute;
+- `library_effects` / `library_materials` (`profile_COMMON`): `constant`
+  gives a [`MeshBasicMaterial`](@ref), `lambert` a
+  [`MeshLambertMaterial`](@ref), `phong` and `blinn` a
+  [`MeshPhongMaterial`](@ref); colours are converted from sRGB; diffuse,
+  specular, bump, ambient and emission textures through samplers and
+  surfaces or image ids; `transparent`/`transparency` with the `A_ONE`,
+  `RGB_ZERO`, `A_ZERO` and `RGB_ONE` modes; `double_sided` and the texture
+  `extra` wrap, offset and repeat;
+- `library_images`: `init_from` paths are resolved against `base_path`
+  (`file://` dropped, `%XX` escapes decoded); PNG and JPEG files, and TGA
+  files by extension, are decoded into a [`Texture`](@ref) with mipmaps;
+- `library_cameras` (perspective `yfov`, orthographic `xmag`/`ymag`) and
+  `library_lights` (directional, point, spot, ambient; colour,
+  `quadratic_attenuation` as distance, `falloff_angle`);
+- `library_visual_scenes` / `library_nodes`: node `matrix`, `translate`,
+  `rotate` and `scale` (`lookat` and `skew` are ignored, as in three.js),
+  `instance_geometry` with `bind_material`, `instance_node`,
+  `instance_camera`, `instance_light`, and `instance_controller` with skin
+  controllers, which give [`SkinnedMesh`](@ref)es bound to a
+  [`Skeleton`](@ref) of the `JOINT` nodes under its `<skeleton>` roots, four
+  weights per vertex, normalised; Maya pivot transforms (`rotatePivot` and
+  similar sids) become a chain of groups;
+- `library_animations` / `library_animation_clips`: tracks for animated
+  `matrix`, `translate`, `rotate` and `scale` transforms (whole values, `X`,
+  `Y`, `Z` and `ANGLE` members, matrix elements by index), with `STEP`
+  interpolation kept and `BEZIER` evaluated where three.js resamples.
+
+Where three.js would throw, return `null`, recurse without end or produce NaN
+data, an `ArgumentError` is raised: malformed XML or a `parsererror` element,
+a root that is not `<COLLADA>`, a missing `<asset>` or `<scene>`, references
+to undefined sources, materials, effects, geometries, controllers, nodes or
+visual scenes, indices outside their source, non-integer counts or offsets,
+non-finite numbers, a node that contains itself, nesting deeper than 512
+levels or more than 250000 objects. Other differences from three.js:
+
+- each `<p>` of a `<polygons>` element is a polygon (three.js reads only the
+  last one); `<linestrips>` keep only their last `<p>`, as in three.js;
+- polygons with more than four corners are triangulated from their positions
+  for every attribute; vertex colours of a `COLOR` input are converted from
+  sRGB per colour (three.js converts the components one place early);
+  `TEXCOORD1` in `<vertices>` uses its own stride; an accessor without a
+  `stride` has stride 1 (the COLLADA default);
+- a primitive type bound to several materials becomes a [`Group`](@ref) of
+  one object per material group instead of one mesh with a material array;
+- line primitives get [`LineBasicMaterial`](@ref)s for constant materials
+  too; material names and specular maps of Lambert and constant materials
+  are not kept; a whole-value track three.js gives `InterpolateBezier` is
+  linear; opacities are clamped to [0, 1];
+- a skinned geometry under `instance_geometry` is a [`Mesh`](@ref); images
+  that cannot be found or decoded raise instead of leaving an empty texture.
+
+Kinematics (`library_kinematics_models`, `instance_kinematics_scene`) and
+morph controllers are not read; `ColladaAsset` has no `kinematics` field.
+"""
+function parse_collada(text::AbstractString; base_path::AbstractString=".")
+    if isempty(text)
+        return ColladaAsset(Scene(; name=""), AnimationClip[])
+    end
+    doc = _xml_parse(text, _DAE_CONTEXT)
+    root = doc.root
+    (_dae_tag(doc, root) == "parsererror" || !isempty(_xml_descendants(doc, root, "parsererror"; first_only=true))) &&
+        _dae_error("the document contains a parsererror element")
+    _dae_tag(doc, root) == "COLLADA" || _dae_error("the root element is <$(_dae_tag(doc, root))>, not <COLLADA>")
+    st = _DAEState(doc, String(base_path), _DAEObj{_DAEAnimation}(), _DAEObj{_DAEClip}(),
+                   _DAEObj{_DAEController}(), _DAEObj{String}(), _DAEObj{_DAEEffect}(),
+                   _DAEObj{_DAEMaterial}(), _DAEObj{_DAECamera}(), _DAEObj{_DAELight}(),
+                   _DAEObj{_DAEGeometry}(), _DAEObj{_DAENode}(), _DAEObj{_DAEVisualScene}(),
+                   0, 0, AnimationClip[], _DAEObj{_DAEObj{_DAEChannels}}(),
+                   Dict{String,Dict{String,Group}}(), nothing, Dict{String,Array{Float64,3}}(),
+                   0, 0, 0)
+    # parseAsset (ColladaParser.js:205-232).
+    asset = _xml_first_child_element(doc, root, "asset")
+    asset == 0 && _dae_error("the document has no <asset> element")
+    unit_node = _xml_first_child_element(doc, asset, "unit")
+    unit = (unit_node != 0 && _xml_has_attr(doc, unit_node, "meter")) ?
+           _js_parse_float(_xml_attr(doc, unit_node, "meter")) : 1.0
+    isfinite(unit) || _dae_error("the asset unit meter is not a finite number")
+    up_node = _xml_first_child_element(doc, asset, "up_axis")
+    up_axis = up_node == 0 ? "Y_UP" : _dae_text(doc, up_node)
+    # ColladaParser.parse (ColladaParser.js:150-164).
+    _dae_parse_library!(_dae_parse_animation!, st, root, "library_animations", "animation")
+    _dae_parse_library!(_dae_parse_clip!, st, root, "library_animation_clips", "animation_clip")
+    _dae_parse_library!(_dae_parse_controller!, st, root, "library_controllers", "controller")
+    _dae_parse_library!(_dae_parse_image!, st, root, "library_images", "image")
+    _dae_parse_library!(_dae_parse_effect!, st, root, "library_effects", "effect")
+    _dae_parse_library!(_dae_parse_material!, st, root, "library_materials", "material")
+    _dae_parse_library!(_dae_parse_camera!, st, root, "library_cameras", "camera")
+    _dae_parse_library!(_dae_parse_light!, st, root, "library_lights", "light")
+    _dae_parse_library!(_dae_parse_geometry!, st, root, "library_geometries", "geometry")
+    _dae_parse_library!(_dae_parse_node!, st, root, "library_nodes", "node")
+    _dae_parse_library!(_dae_parse_visual_scene!, st, root, "library_visual_scenes", "visual_scene")
+    # ColladaComposer.compose (ColladaComposer.js:78-105): buildLibrary builds
+    # every entry again, even one built on demand before.
+    for id in _dae_keys(st.animations)
+        st.animations.dict[id].build = _dae_build_animation(st, id, st.animations.dict[id])
+    end
+    for id in _dae_keys(st.clips)
+        st.clips.dict[id].build = _dae_build_clip(st, st.clips.dict[id])
+    end
+    for id in _dae_keys(st.controllers)
+        _dae_build_controller!(st, id, st.controllers.dict[id])
+    end
+    for id in _dae_keys(st.materials)
+        st.materials.dict[id].build = _dae_build_material(st, id, st.materials.dict[id])
+    end
+    for id in _dae_keys(st.cameras)
+        st.cameras.dict[id].build = _dae_build_camera(id, st.cameras.dict[id])
+    end
+    for id in _dae_keys(st.lights)
+        st.lights.dict[id].build = _dae_build_light(id, st.lights.dict[id])
+    end
+    for id in _dae_keys(st.geometries)
+        st.geometries.dict[id].build = _dae_build_geometry(id, st.geometries.dict[id])
+    end
+    for id in _dae_keys(st.visual_scenes)
+        st.visual_scenes.dict[id].build = _dae_build_visual_scene(st, st.visual_scenes.dict[id])
+    end
+    _dae_setup_animations!(st)
+    # parseScene (ColladaComposer.js:2792-2797).
+    scene_node = _xml_first_child_element(doc, root, "scene")
+    scene_node == 0 && _dae_error("the document has no <scene> element")
+    instance = _xml_first_child_element(doc, scene_node, "instance_visual_scene")
+    instance == 0 && _dae_error("<scene> has no instance_visual_scene")
+    url = _dae_ref(_xml_attr(doc, instance, "url"), "instance_visual_scene")
+    visual = _dae_get(st.visual_scenes, url)
+    visual === nothing && _dae_error("<scene> instances visual scene \"$url\", which is not defined")
+    visual.build === nothing && (visual.build = _dae_build_visual_scene(st, visual))
+    scene = visual.build
+    up_axis == "Z_UP" && (scene.rotation = Euler(-π / 2, 0.0, 0.0))
+    scene.scale = scene.scale * unit
+    return ColladaAsset(scene, st.clip_list)
+end
+
+"""
+    load_collada(path) -> ColladaAsset
+
+Read the COLLADA file at `path` with [`parse_collada`](@ref), resolving
+images against the file's directory (three.js `LoaderUtils.extractUrlBase`).
+"""
+function load_collada(path::AbstractString)
+    text = read(path, String)
+    return parse_collada(text; base_path=dirname(abspath(path)))
+end
