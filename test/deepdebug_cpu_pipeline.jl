@@ -417,6 +417,26 @@ function _sprite_scene(count)
     return scene
 end
 
+_primitive_geometry() = BufferGeometry([0.0, 0.0, 0.0, 0.1, 0.05, 0.0, 0.05, 0.12, 0.0],
+                                        Float64[], Float64[], Int[], 3, 0)
+
+# Line strips, segment pairs and loops, and point clouds; a third of each kind
+# blends, so both the opaque and the transparent primitive pass run.
+function _primitive_scene(count; points=false)
+    scene = Scene()
+    for index in 1:count
+        material = points ?
+            PointsMaterial(size=3.0, transparent=index % 3 == 0, opacity=0.6) :
+            LineBasicMaterial(opacity=index % 3 == 0 ? 0.6 : 1.0)
+        object = points ? PointsObject(_primitive_geometry(), material) :
+                 (LineObject, LineSegments, LineLoop)[index % 3 + 1](_primitive_geometry(),
+                                                                    material)
+        object.position = Vec3(0.02index - 0.8, 0.0, -0.01index)
+        add!(scene, object)
+    end
+    return scene
+end
+
 _shadow_frame!(target, scene, camera, cache) =
     render!(target, scene, camera; cache=cache, shadows=true, shadow_resolution=32)
 _plain_frame!(target, scene, camera, cache) = render!(target, scene, camera; cache=cache)
@@ -449,6 +469,9 @@ _smooth_frame!(target, scene, camera, cache) =
                 count, MeshBasicMaterial(wireframe=true, transparent=true,
                                          opacity=0.5))),
         "sprites" => (_plain_frame!, _sprite_scene),
+        "lines" => (_plain_frame!, _primitive_scene),
+        "points" => (_plain_frame!, count -> _primitive_scene(count; points=true)),
+        "sprites, smooth" => (_smooth_frame!, _sprite_scene),
     ]
     for (name, (frame, build)) in cases
         # The scenes draw what they claim to.
@@ -459,6 +482,21 @@ _smooth_frame!(target, scene, camera, cache) =
             per_object = _bytes_per_object(frame, build, camera)
             @test per_object <= 8
             per_object <= 8 || @info "per-object allocation" name per_object
+        end
+    end
+    # The opaque instanced and transparent passes are reached by static calls:
+    # their only union-typed arguments are the shadow query and the frustum.
+    # When three or more arguments were unions the calls were dynamic and boxed
+    # the matrices, target and scalars they were passed, a fixed 400 to 650 B a
+    # frame (release-2.1 allowed 384 B for one sprite).
+    if _PIPELINE_ALLOC_CHECKS
+        for (frame, build) in ((_plain_frame!, _sprite_scene),
+                               (_smooth_frame!, _sprite_scene),
+                               (_plain_frame!, _primitive_scene),
+                               (_plain_frame!, count -> _transparent_instance_scene(
+                                    count, MeshBasicMaterial(transparent=true,
+                                                             opacity=0.5))))
+            @test _cached_frame_bytes(frame, build(12), camera) <= 128
         end
     end
 end

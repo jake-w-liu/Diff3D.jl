@@ -1797,6 +1797,11 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     end
 end
 
+# Placeholders for the smooth-instance scratch of uncached :flat frames; only
+# :smooth frames read that scratch, so these stay empty.
+const _UNUSED_SHADE_VTX = ShadeVtx[]
+const _UNUSED_SHADE_IW = Float64[]
+
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
                          light_buffer::Vector{SceneLight};
@@ -2023,27 +2028,24 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                               meshes, instanced, primitives) :
         (1, _DEFAULT_RENDER_ORDER_KEYS)
 
-    smooth_instance_tri = if shading === :smooth
-        cache === nothing ? Vector{ShadeVtx}(undef, 3) : cache.smooth_tri
+    # Concretely typed even for :flat frames, which never read them: union-typed
+    # scratch here would push the opaque instanced and transparent pass calls
+    # below past union splitting, and their dynamic calls box the matrix and
+    # scalar arguments every frame.
+    smooth_scratch = cache === nothing && shading === :smooth
+    smooth_instance_tri = cache !== nothing ? cache.smooth_tri :
+        smooth_scratch ? Vector{ShadeVtx}(undef, 3) : _UNUSED_SHADE_VTX
+    smooth_instance_clipped = if cache !== nothing
+        cache.smooth_clipped
+    elseif smooth_scratch
+        buffer = ShadeVtx[]
+        sizehint!(buffer, 6)
+        buffer
     else
-        nothing
+        _UNUSED_SHADE_VTX
     end
-    smooth_instance_clipped = if shading === :smooth
-        if cache === nothing
-            buffer = ShadeVtx[]
-            sizehint!(buffer, 6)
-            buffer
-        else
-            cache.smooth_clipped
-        end
-    else
-        nothing
-    end
-    smooth_instance_iw = if shading === :smooth
-        cache === nothing ? Vector{Float64}(undef, 8) : cache.smooth_iw
-    else
-        nothing
-    end
+    smooth_instance_iw = cache !== nothing ? cache.smooth_iw :
+        smooth_scratch ? Vector{Float64}(undef, 8) : _UNUSED_SHADE_IW
 
     primitive_stamp = if primitive_flags.sprites || primitive_flags.lines
         cache === nothing ? zeros(Int, H, W) :
@@ -2167,8 +2169,8 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # transforms into one back-to-front draw list. Depth writes follow each
     # material's `depth_write` field. The order is required for blending and is
     # kept regardless of `sort_objects`. The pass runs behind one function
-    # barrier per frame, so its union-typed scratch arguments resolve once and
-    # the per-item calls inside are static.
+    # barrier per frame (its only union argument is `shadow_fn`, so the call is
+    # union-split and static), and the per-item calls inside are static.
     _transparent_pass_has_candidates(transparent, instanced, wireframe_meshes,
                                      primitives) &&
         _render_transparent_pass!(
@@ -2191,9 +2193,8 @@ end
            is_transparent_material(mat)
 end
 
-# Whether the transparent pass can draw anything this frame. The pass is
-# reached through a dynamic call (its scratch arguments are unions), which
-# boxes its matrix and scalar arguments; frames without candidates skip it.
+# Whether the transparent pass can draw anything this frame; frames without
+# candidates skip it.
 function _transparent_pass_has_candidates(transparent, instanced::Vector,
                                           wireframe_meshes, primitives)
     (isempty(transparent) && isempty(wireframe_meshes) && isempty(primitives)) ||
@@ -2215,9 +2216,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                                    frustum_cull::Bool, bounds_cache, sort_objects,
                                    primitive_stamp, sprite_state)
     # The view-projection and frustum are rebuilt here from the same matrices
-    # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`)
-    # rather than passed: the call is dynamic and each matrix argument would be
-    # boxed every frame.
+    # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`).
     vp = proj * view
     frustum = frustum_cull ? frustum_from_matrix(vp) : nothing
     # `empty!` keeps the cached capacity; a `sizehint!` to the mesh count would
@@ -2813,9 +2812,9 @@ end
 
 # The InstancedMesh material is untyped. A dynamic call with this many
 # arguments boxes the matrices and scalars (784 B per InstancedMesh per frame),
-# so the opaque instanced pass runs behind one function barrier per frame (its
-# union-typed scratch and cache arguments exceed union splitting at the render!
-# call site), and inside it the common material types are split into static
+# so the opaque instanced pass runs behind one function barrier per frame (a
+# static, union-split call: `shadow_fn` and `frustum` are its only union
+# arguments), and inside it the common material types are split into static
 # calls, as `_rasterize_flat_mesh_from_mesh!` does for meshes. `@nospecialize`
 # keeps the call into the splitter static.
 function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading, lights,
