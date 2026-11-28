@@ -763,3 +763,349 @@ function _lod_current_index(lod::LOD, id::Int)
     return index === nothing ? 1 : index
 end
 
+# ============================ Curves and shapes ============================
+
+"""
+    shape_uuid(shape::Shape) -> String
+
+The shape's UUID (three.js `Shape.uuid`), generated with
+[`generate_uuid`](@ref) on first use and stable afterwards (concurrent first
+calls agree). [`clone`](@ref) gives a new one, [`copy!`](@ref) keeps the
+destination's, and [`curve_from_json`](@ref) restores the stored one.
+"""
+function shape_uuid(s::Shape)
+    current = @atomic s.uuid
+    current === nothing || return current
+    fresh = generate_uuid()
+    old, ok = @atomicreplace s.uuid nothing => fresh
+    return ok ? fresh : old::String
+end
+
+"""
+    get_curve_lengths(path) -> Vector{Float64}
+
+Cumulative arc lengths of the pieces of a `CurvePath`, `Path` or `Shape`
+(three.js `CurvePath.getCurveLengths`): entry `i` is the length of pieces
+`1:i`, each measured with `get_length`. A path without pieces gives an empty
+vector.
+"""
+function get_curve_lengths(c::_CompositeCurve)
+    lengths = Vector{Float64}(undef, length(c.curves))
+    sum = 0.0
+    for (i, curve) in enumerate(c.curves)
+        sum += get_length(curve)
+        lengths[i] = sum
+    end
+    return lengths
+end
+
+"""
+    clone(curve::Curve) -> Curve
+
+A curve equal to `curve` that shares no mutable state with it (three.js
+`Curve.clone`, `new this.constructor().copy(this)`). Point-valued curves are
+immutable values, so the copy differs only in its point vectors; a
+`CurvePath`, `Path` or `Shape` gets a clone of every piece (and a `Shape` of
+every hole) and keeps `auto_close` and the current point, as three.js
+`CurvePath.copy`, `Path.copy` and `Shape.copy` do. A cloned `Shape` has a new
+UUID.
+"""
+clone(c::Curve) = isbitstype(typeof(c)) ? c :
+    throw(ArgumentError("clone is not defined for $(typeof(c))"))
+clone(c::SplineCurve) = SplineCurve(copy(c.points))
+clone(c::CatmullRomCurve) = CatmullRomCurve(copy(c.points), c.curve_type, c.closed, c.tension)
+clone(c::NURBSCurve) = NURBSCurve(c.degree, copy(c.knots), copy(c.control_points))
+clone(c::CurvePath{P}) where {P} = copy!(CurvePath{P}(), c)
+clone(c::Path) = copy!(Path(), c)
+clone(c::Shape) = copy!(Shape(), c)
+
+"""
+    copy!(dest, source) -> dest  (CurvePath, Path, Shape)
+
+Replace the pieces of `dest` with clones of the pieces of `source` and copy
+`auto_close` (three.js `CurvePath.copy`), the current point for a `Path` or
+`Shape` (`Path.copy`) and clones of the holes for a `Shape` (`Shape.copy`).
+`dest` keeps its UUID. The other curve types are immutable values; use
+[`clone`](@ref) for them.
+"""
+function Base.copy!(dest::CurvePath{P}, source::CurvePath{P}) where {P}
+    dest === source && return dest
+    dest.curves = Curve{P}[clone(c) for c in source.curves]
+    dest.auto_close = source.auto_close
+    return dest
+end
+
+function Base.copy!(dest::T, source::T) where {T<:_PenPath}
+    dest === source && return dest
+    dest.curves = Curve{Vec2{Float64}}[clone(c) for c in source.curves]
+    dest.auto_close = source.auto_close
+    dest.current_point = source.current_point
+    if dest isa Shape
+        dest.holes = Path[clone(h) for h in source.holes]
+    end
+    return dest
+end
+
+# ---- JSON (Curve.toJSON / fromJSON and the subclasses' overrides) ----
+
+# Every Diff3D curve samples arc length with 200 divisions, three.js's
+# default `arcLengthDivisions`.
+function _curve_json_base(type::String)
+    return Dict{String,Any}(
+        "metadata" => Dict{String,Any}("version" => 4.7, "type" => "Curve",
+                                       "generator" => "Curve.toJSON"),
+        "arcLengthDivisions" => _CURVE_ARC_LENGTH_DIVISIONS,
+        "type" => type)
+end
+
+_curve_json_array(p::Vec2) = Any[p.x, p.y]
+_curve_json_array(p::Vec3) = Any[p.x, p.y, p.z]
+_curve_json_array(p::Vec4) = Any[p.x, p.y, p.z, p.w]
+
+function _curve_json_points!(data, names, points)
+    for (name, p) in zip(names, points)
+        data[name] = _curve_json_array(p)
+    end
+    return data
+end
+
+"""
+    curve_to_json(curve) -> Dict{String,Any}
+
+The three.js JSON object of `curve` (three.js `Curve.toJSON` and the
+overrides of each subclass): `metadata`, `arcLengthDivisions` (200) and
+`type`, plus `v0`..`v3` / `v1`, `v2` point arrays for the line and Bézier
+curves, `aX`, `aY`, `xRadius`, `yRadius`, `aStartAngle`, `aEndAngle`,
+`aClockwise`, `aRotation` for an `EllipseCurve` (also an `ArcCurve`, which
+is an `EllipseCurve` here), `points` for a `SplineCurve`, `points`,
+`closed`, `curveType` and `tension` for a `CatmullRomCurve` (three.js
+`CatmullRomCurve3`), `degree`, `knots`, `controlPoints`, `startKnot` and
+`endKnot` for a `NURBSCurve` (whose `type` is `"Curve"`, as three.js's
+NURBSCurve leaves it), `autoClose` and the `curves` for a
+`CurvePath`, plus `currentPoint` for a `Path`, plus `uuid` and the `holes`
+for a `Shape`. The CurveExtras curves have no JSON form that three.js can
+read back, so they raise `ArgumentError`. Serialize the dictionary with any
+JSON writer; read it back with [`curve_from_json`](@ref).
+"""
+function curve_to_json end
+
+for (T, type, names) in ((LineCurve, "LineCurve", ("v1", "v2")),
+                         (LineCurve3, "LineCurve3", ("v1", "v2")),
+                         (QuadraticBezierCurve, "QuadraticBezierCurve", ("v0", "v1", "v2")),
+                         (QuadraticBezierCurve3, "QuadraticBezierCurve3", ("v0", "v1", "v2")),
+                         (CubicBezierCurve, "CubicBezierCurve", ("v0", "v1", "v2", "v3")),
+                         (CubicBezierCurve3, "CubicBezierCurve3", ("v0", "v1", "v2", "v3")))
+    fields = Tuple(Symbol(n) for n in names)
+    @eval curve_to_json(c::$T) =
+        _curve_json_points!(_curve_json_base($type), $names,
+                            ($((:(getfield(c, $(QuoteNode(f)))) for f in fields)...),))
+end
+
+function curve_to_json(c::EllipseCurve)
+    data = _curve_json_base("EllipseCurve")
+    data["aX"] = c.ax
+    data["aY"] = c.ay
+    data["xRadius"] = c.x_radius
+    data["yRadius"] = c.y_radius
+    data["aStartAngle"] = c.start_angle
+    data["aEndAngle"] = c.end_angle
+    data["aClockwise"] = c.clockwise
+    data["aRotation"] = c.rotation
+    return data
+end
+
+function curve_to_json(c::SplineCurve)
+    data = _curve_json_base("SplineCurve")
+    data["points"] = Any[_curve_json_array(p) for p in c.points]
+    return data
+end
+
+function curve_to_json(c::CatmullRomCurve)
+    data = _curve_json_base("CatmullRomCurve3")
+    data["points"] = Any[_curve_json_array(p) for p in c.points]
+    data["closed"] = c.closed
+    data["curveType"] = String(c.curve_type)
+    data["tension"] = c.tension
+    return data
+end
+
+# Diff3D's NURBSCurve evaluates over the whole knot vector: three.js's
+# default startKnot = 0 and endKnot = knots.length - 1. three.js's
+# NURBSCurve never sets `type`, so its JSON keeps Curve's "Curve".
+function curve_to_json(c::NURBSCurve)
+    data = _curve_json_base("Curve")
+    data["degree"] = c.degree
+    data["knots"] = Any[k for k in c.knots]
+    data["controlPoints"] = Any[_curve_json_array(p) for p in c.control_points]
+    data["startKnot"] = 0
+    data["endKnot"] = length(c.knots) - 1
+    return data
+end
+
+function _curve_path_json!(data, c::_CompositeCurve)
+    data["autoClose"] = c.auto_close
+    data["curves"] = Any[curve_to_json(piece) for piece in c.curves]
+    return data
+end
+
+curve_to_json(c::CurvePath) = _curve_path_json!(_curve_json_base("CurvePath"), c)
+
+function curve_to_json(c::Path)
+    data = _curve_path_json!(_curve_json_base("Path"), c)
+    data["currentPoint"] = _curve_json_array(c.current_point)
+    return data
+end
+
+function curve_to_json(c::Shape)
+    data = _curve_path_json!(_curve_json_base("Shape"), c)
+    data["currentPoint"] = _curve_json_array(c.current_point)
+    data["uuid"] = shape_uuid(c)
+    data["holes"] = Any[curve_to_json(h) for h in c.holes]
+    return data
+end
+
+curve_to_json(c::Curve) =
+    throw(ArgumentError("curve_to_json: three.js has no JSON form for $(nameof(typeof(c)))"))
+
+@noinline _throw_curve_json(msg) = throw(ArgumentError("curve_from_json: $msg"))
+
+function _curve_json_field(json::AbstractDict, key::String)
+    haskey(json, key) || _throw_curve_json("missing \"$key\"")
+    return json[key]
+end
+
+function _curve_json_number(json::AbstractDict, key::String)
+    v = _curve_json_field(json, key)
+    v isa Real && !(v isa Bool) || _throw_curve_json("\"$key\" must be a number")
+    return Float64(v)
+end
+
+function _curve_json_bool(json::AbstractDict, key::String)
+    v = _curve_json_field(json, key)
+    v isa Bool || _throw_curve_json("\"$key\" must be a boolean")
+    return v
+end
+
+function _curve_json_vec(v, n::Int, key::String)
+    v isa AbstractVector && length(v) >= n ||
+        _throw_curve_json("\"$key\" must be an array of $n numbers")
+    for i in 1:n
+        v[i] isa Real && !(v[i] isa Bool) || _throw_curve_json("\"$key\" must hold numbers")
+    end
+    n == 2 && return Vec2(Float64(v[1]), Float64(v[2]))
+    n == 3 && return Vec3(Float64(v[1]), Float64(v[2]), Float64(v[3]))
+    return Vec4(Float64(v[1]), Float64(v[2]), Float64(v[3]), Float64(v[4]))
+end
+_curve_json_vec(json::AbstractDict, key::String, n::Int) =
+    _curve_json_vec(_curve_json_field(json, key), n, key)
+
+function _curve_json_vecs(json::AbstractDict, key::String, n::Int)
+    list = _curve_json_field(json, key)
+    list isa AbstractVector || _throw_curve_json("\"$key\" must be an array")
+    return [_curve_json_vec(p, n, key) for p in list]
+end
+
+"""
+    curve_from_json(json::AbstractDict) -> Curve
+
+The curve described by a three.js curve JSON object (three.js
+`Curve.fromJSON` and the subclass overrides, with the class chosen by
+`type`), as written by [`curve_to_json`](@ref) or three.js `toJSON`. An
+`ArcCurve` becomes an `EllipseCurve`; `CatmullRomCurve3` a
+`CatmullRomCurve`; a `"Curve"` (or `"NURBSCurve"`) with `degree`, `knots`
+and `controlPoints` a `NURBSCurve`; a `CurvePath` is 3D when any piece is,
+else 2D. A `Shape`
+keeps the stored `uuid`. Diff3D curves always use 200 arc-length divisions and
+a `NURBSCurve` evaluates over its whole knot vector, so another
+`arcLengthDivisions`, `startKnot` or `endKnot` raises `ArgumentError`, as do
+an unknown `type` and missing or malformed fields.
+"""
+function curve_from_json(json::AbstractDict)
+    type = _curve_json_field(json, "type")
+    type isa AbstractString || _throw_curve_json("\"type\" must be a string")
+    if haskey(json, "arcLengthDivisions")
+        divisions = _curve_json_number(json, "arcLengthDivisions")
+        divisions == _CURVE_ARC_LENGTH_DIVISIONS ||
+            _throw_curve_json("arcLengthDivisions $divisions is not supported (Diff3D curves use $_CURVE_ARC_LENGTH_DIVISIONS)")
+    end
+    type == "LineCurve" && return LineCurve(_curve_json_vec(json, "v1", 2), _curve_json_vec(json, "v2", 2))
+    type == "LineCurve3" && return LineCurve3(_curve_json_vec(json, "v1", 3), _curve_json_vec(json, "v2", 3))
+    type == "QuadraticBezierCurve" &&
+        return QuadraticBezierCurve((_curve_json_vec(json, k, 2) for k in ("v0", "v1", "v2"))...)
+    type == "QuadraticBezierCurve3" &&
+        return QuadraticBezierCurve3((_curve_json_vec(json, k, 3) for k in ("v0", "v1", "v2"))...)
+    type == "CubicBezierCurve" &&
+        return CubicBezierCurve((_curve_json_vec(json, k, 2) for k in ("v0", "v1", "v2", "v3"))...)
+    type == "CubicBezierCurve3" &&
+        return CubicBezierCurve3((_curve_json_vec(json, k, 3) for k in ("v0", "v1", "v2", "v3"))...)
+    if type == "EllipseCurve" || type == "ArcCurve"
+        return EllipseCurve(_curve_json_number(json, "aX"), _curve_json_number(json, "aY"),
+                            _curve_json_number(json, "xRadius"), _curve_json_number(json, "yRadius"),
+                            _curve_json_number(json, "aStartAngle"), _curve_json_number(json, "aEndAngle"),
+                            _curve_json_bool(json, "aClockwise"), _curve_json_number(json, "aRotation"))
+    end
+    type == "SplineCurve" && return SplineCurve(_curve_json_vecs(json, "points", 2))
+    if type == "CatmullRomCurve3"
+        curve_type = _curve_json_field(json, "curveType")
+        curve_type isa AbstractString || _throw_curve_json("\"curveType\" must be a string")
+        return CatmullRomCurve(_curve_json_vecs(json, "points", 3); curve_type=Symbol(curve_type),
+                               closed=_curve_json_bool(json, "closed"),
+                               tension=_curve_json_number(json, "tension"))
+    end
+    if type == "NURBSCurve" || (type == "Curve" && haskey(json, "degree"))
+        degree = _curve_json_number(json, "degree")
+        isinteger(degree) || _throw_curve_json("\"degree\" must be an integer")
+        knots_json = _curve_json_field(json, "knots")
+        knots_json isa AbstractVector && all(k -> k isa Real && !(k isa Bool), knots_json) ||
+            _throw_curve_json("\"knots\" must be an array of numbers")
+        knots = Float64[k for k in knots_json]
+        _curve_json_number(json, "startKnot") == 0 &&
+            _curve_json_number(json, "endKnot") == length(knots) - 1 ||
+            _throw_curve_json("a NURBSCurve must span its whole knot vector (startKnot 0, endKnot $(length(knots) - 1))")
+        return NURBSCurve(Int(degree), knots, _curve_json_vecs(json, "controlPoints", 4))
+    end
+    type == "CurvePath" && return _curve_path_from_json(json)
+    type == "Path" && return _pen_path_from_json!(Path(), json)
+    if type == "Shape"
+        shape = _pen_path_from_json!(Shape(), json)
+        id = _curve_json_field(json, "uuid")
+        id isa AbstractString || _throw_curve_json("\"uuid\" must be a string")
+        @atomic shape.uuid = String(id)
+        holes = _curve_json_field(json, "holes")
+        holes isa AbstractVector || _throw_curve_json("\"holes\" must be an array")
+        for hole in holes
+            hole isa AbstractDict || _throw_curve_json("each hole must be an object")
+            push!(shape.holes, _pen_path_from_json!(Path(), hole))
+        end
+        return shape
+    end
+    _throw_curve_json("unknown curve type $(repr(type))")
+end
+
+function _curve_json_pieces(json::AbstractDict)
+    list = _curve_json_field(json, "curves")
+    list isa AbstractVector || _throw_curve_json("\"curves\" must be an array")
+    pieces = Curve[]
+    for piece in list
+        piece isa AbstractDict || _throw_curve_json("each curve must be an object")
+        push!(pieces, curve_from_json(piece))
+    end
+    return pieces
+end
+
+function _curve_path_from_json(json::AbstractDict)
+    pieces = _curve_json_pieces(json)
+    P = any(c -> c isa Curve{Vec3{Float64}}, pieces) ? Vec3{Float64} : Vec2{Float64}
+    all(c -> c isa Curve{P}, pieces) || _throw_curve_json("a CurvePath mixes 2D and 3D curves")
+    return CurvePath{P}(Curve{P}[c for c in pieces]; auto_close=_curve_json_bool(json, "autoClose"))
+end
+
+function _pen_path_from_json!(path::_PenPath, json::AbstractDict)
+    pieces = _curve_json_pieces(json)
+    all(c -> c isa Curve{Vec2{Float64}}, pieces) ||
+        _throw_curve_json("a $(nameof(typeof(path))) holds 2D curves only")
+    path.curves = Curve{Vec2{Float64}}[c for c in pieces]
+    path.auto_close = _curve_json_bool(json, "autoClose")
+    path.current_point = _curve_json_vec(json, "currentPoint", 2)
+    return path
+end

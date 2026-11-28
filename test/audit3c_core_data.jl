@@ -401,3 +401,113 @@ end
     @test Diff3D.lod_remove_level!(shared, 5.0)
     @test get_parent(s) === nothing && isempty(get_children(shared))
 end
+
+# Oracle: test/fixtures/core_data_curves_r186.json, written by three.js r186
+# under Node. `from_diff3d[i].json` is three.js `toJSON()` after `fromJSON()`
+# of `curve_to_json` of curve i below; `native` holds curves built in three.js.
+const _CORE_CURVE_FIXTURE =
+    Diff3D._json_parse(read(joinpath(@__DIR__, "fixtures", "core_data_curves_r186.json"), String))
+
+function _core_curves()
+    shape = Shape()
+    move_to!(shape, 0.0, 0.0); line_to!(shape, 2.0, 0.0)
+    quadratic_curve_to!(shape, 3.0, 1.0, 2.0, 2.0)
+    bezier_curve_to!(shape, 1.5, 3.0, 0.5, 3.0, 0.0, 2.0)
+    hole = Path()
+    absarc!(hole, 1.0, 1.0, 0.25, 0.0, 2π, true)
+    push!(shape.holes, hole)
+    @atomic shape.uuid = _CORE_CURVE_FIXTURE["from_diff3d"][8]["json"]["uuid"]
+    path3 = CurvePath([LineCurve3(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0)),
+                       CubicBezierCurve3(Vec3(1.0, 0.0, 0.0), Vec3(2.0, 1.0, 0.0),
+                                         Vec3(2.0, 2.0, 1.0), Vec3(1.0, 3.0, 1.0))];
+                      auto_close=true)
+    return Any[
+        LineCurve(Vec2(0.0, 1.0), Vec2(2.0, 3.5)),
+        QuadraticBezierCurve3(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 2.0, 0.5), Vec3(2.0, 0.0, 1.0)),
+        EllipseCurve(0.5, -0.5, 2.0, 1.0, 0.25, 4.0, true, 0.3),
+        SplineCurve([Vec2(0.0, 0.0), Vec2(1.0, 2.0), Vec2(3.0, 1.0), Vec2(4.0, 3.0)]),
+        CatmullRomCurve([Vec3(0.0, 0.0, 0.0), Vec3(1.0, 2.0, 0.0), Vec3(3.0, 1.0, 1.0),
+                         Vec3(4.0, 3.0, 2.0)]; curve_type=:chordal, closed=true, tension=0.25),
+        NURBSCurve(2, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                   [Vec4(0.0, 0.0, 0.0, 1.0), Vec4(1.0, 2.0, 0.0, 2.0), Vec4(2.0, 0.0, 1.0, 1.0)]),
+        path3,
+        shape,
+    ]
+end
+
+_core_point(p::Vec2) = [p.x, p.y]
+_core_point(p::Vec3) = [p.x, p.y, p.z]
+
+@testset "Curve JSON round trips through three.js (Curve.toJSON / fromJSON)" begin
+    curves = _core_curves()
+    for (curve, oracle) in zip(curves, _CORE_CURVE_FIXTURE["from_diff3d"])
+        json = Diff3D.curve_to_json(curve)
+        # three.js read every field and wrote the same object back.
+        @test json == oracle["json"]
+        # The dictionary survives a JSON text round trip.
+        @test Diff3D._json_parse(sprint(Diff3D._gltfx_json, json)) == json
+        # three.js evaluated the curve it read to the same point and length.
+        @test _core_point(get_point(curve, 0.3)) ≈ oracle["point"] rtol=1e-12
+        @test get_length(curve) ≈ oracle["length"] rtol=1e-12
+        back = Diff3D.curve_from_json(oracle["json"])
+        @test typeof(back) == typeof(curve)
+        @test _core_point(get_point(back, 0.3)) ≈ oracle["point"] rtol=1e-12
+        @test Diff3D.curve_to_json(back) == oracle["json"]
+    end
+    # three.js-built curves read into Diff3D (ArcCurve, CubicBezierCurve,
+    # LineCurve3, CatmullRomCurve3 'catmullrom', a Shape with a hole).
+    for oracle in _CORE_CURVE_FIXTURE["native"]
+        curve = Diff3D.curve_from_json(oracle["json"])
+        @test _core_point(get_point(curve, 0.3)) ≈ oracle["point"] rtol=1e-12 atol=1e-15
+        @test get_length(curve) ≈ oracle["length"] rtol=1e-12
+        expected = copy(oracle["json"])
+        expected["type"] == "ArcCurve" && (expected["type"] = "EllipseCurve")
+        @test Diff3D.curve_to_json(curve) == expected
+        if curve isa Shape
+            @test Diff3D.shape_uuid(curve) == oracle["json"]["uuid"]
+            @test length(curve.holes) == 1 && curve.auto_close
+            # CurvePath.getCurveLengths: [3, 5.986451045034272, 6.18..., 8.60...].
+            @test Diff3D.get_curve_lengths(curve) ≈ oracle["curve_lengths"] rtol=1e-12
+        end
+    end
+    @test Diff3D.get_curve_lengths(Path()) == Float64[]
+    bad = copy(_CORE_CURVE_FIXTURE["native"][3]["json"])
+    bad["arcLengthDivisions"] = 100.0
+    @test_throws ArgumentError Diff3D.curve_from_json(bad)
+    bad["arcLengthDivisions"] = 200.0
+    bad["type"] = "NoSuchCurve"
+    @test_throws ArgumentError Diff3D.curve_from_json(bad)
+    @test_throws ArgumentError Diff3D.curve_from_json(Dict{String,Any}("type" => "LineCurve"))
+    @test_throws ArgumentError Diff3D.curve_to_json(HeartCurve())
+end
+
+@testset "Curve clone/copy, Shape uuid, ShapePath color (Curve.js, Shape.js, ShapePath.js)" begin
+    curves = _core_curves()
+    for curve in curves
+        c = clone(curve)
+        @test typeof(c) == typeof(curve)
+        @test get_point(c, 0.7) == get_point(curve, 0.7)
+    end
+    spline = curves[4]
+    @test clone(spline).points == spline.points && clone(spline).points !== spline.points
+    shape = curves[8]
+    c = clone(shape)
+    # Shape.copy clones the curves and holes; the clone has its own uuid.
+    @test c.curves !== shape.curves && c.holes[1] !== shape.holes[1]
+    @test length(c.holes) == 1 && c.current_point == shape.current_point
+    @test Diff3D.shape_uuid(c) != Diff3D.shape_uuid(shape)
+    id = Diff3D.shape_uuid(c)
+    @test Diff3D.shape_uuid(c) === id
+    d = Shape()
+    did = Diff3D.shape_uuid(d)
+    @test copy!(d, shape) === d
+    @test Diff3D.shape_uuid(d) == did && length(d.curves) == length(shape.curves)
+    @test d.curves[1] == shape.curves[1]
+    p3 = curves[7]
+    q = copy!(CurvePath{Vec3{Float64}}(), p3)
+    @test q.auto_close && length(q.curves) == 2 && q.curves !== p3.curves
+    @test clone(HeartCurve(2.0)) == HeartCurve(2.0)
+    # three.js ShapePath.color defaults to white (Color(), ShapePath.js).
+    @test ShapePath().color == Color3(1.0, 1.0, 1.0)
+    @test ShapePath(color=Color3(1.0, 0.0, 0.0)).color == Color3(1.0, 0.0, 0.0)
+end

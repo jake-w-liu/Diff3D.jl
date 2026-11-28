@@ -1803,8 +1803,10 @@ mutable struct Shape <: Curve{Vec2{Float64}}
     auto_close::Bool
     current_point::Vec2{Float64}
     holes::Vector{Path}
+    # three.js Shape.uuid, created on first use by `shape_uuid`.
+    @atomic uuid::Union{Nothing,String}
     function Shape(points::Union{Nothing,AbstractVector{<:Vec2}}=nothing)
-        shape = new(Curve{Vec2{Float64}}[], false, Vec2(0.0, 0.0), Path[])
+        shape = new(Curve{Vec2{Float64}}[], false, Vec2(0.0, 0.0), Path[], nothing)
         points === nothing || set_from_points!(shape, points)
         return shape
     end
@@ -2523,23 +2525,26 @@ function ExtrudeGeometry(shape::Shape; curve_segments::Integer=12, kwargs...)
 end
 
 """
-    ShapePath(; fill_rule=:nonzero)
+    ShapePath(; fill_rule=:nonzero, color=Color3(1.0, 1.0, 1.0))
 
 A set of 2D sub-paths drawn with pen commands, typically from SVG or font
 outlines (three.js `ShapePath`). [`move_to!`](@ref) starts a new sub-path
 ([`Path`](@ref)); [`line_to!`](@ref), [`quadratic_curve_to!`](@ref),
 [`bezier_curve_to!`](@ref) and [`spline_thru!`](@ref) extend the current one.
 [`to_shapes`](@ref) sorts the sub-paths into outlines and holes by `fill_rule`
-(`:nonzero` or `:evenodd`, three.js `userData.style.fillRule`).
+(`:nonzero` or `:evenodd`, three.js `userData.style.fillRule`). `color` is
+the path's colour (three.js `ShapePath.color`, white by default), metadata
+that loaders and applications read; no geometry depends on it.
 """
 mutable struct ShapePath
     sub_paths::Vector{Path}
     current_path::Union{Nothing,Path}
     fill_rule::Symbol
-    function ShapePath(; fill_rule::Symbol=:nonzero)
+    color::Color3{Float64}
+    function ShapePath(; fill_rule::Symbol=:nonzero, color::Color3=Color3(1.0, 1.0, 1.0))
         fill_rule in (:nonzero, :evenodd) ||
             throw(ArgumentError("ShapePath fill_rule must be :nonzero or :evenodd"))
-        return new(Path[], nothing, fill_rule)
+        return new(Path[], nothing, fill_rule, color)
     end
 end
 
