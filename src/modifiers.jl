@@ -2196,9 +2196,12 @@ spacing .* (i - 1, j - 1, k - 1)`; every cell of the grid is polygonised.
 Returns `vertices::Vector{Vec3{T}}` (one per crossed grid edge, shared by the
 cells around it, at the linear crossing `p1 + (isolevel - f1) / (f2 - f1) *
 (p2 - p1)`), `faces::Vector{NTuple{3,Int}}` (1-based, in three.js's triangle
-order and winding), and unit `normals::Vector{Vec3{T}}` along the negative
-field gradient (central differences, one-sided at the boundary) interpolated
-the same way, zero where the gradient vanishes. `T` follows the field and
+order and winding, counter-clockwise seen from the low-field side), and unit
+`normals::Vector{Vec3{T}}` along the negative field gradient in world space
+(central differences, one-sided at the boundary, divided by `spacing`)
+interpolated the same way, zero where the gradient vanishes. A `spacing` with
+an odd number of negative components mirrors the grid, so each face's last two
+corners are swapped to keep the winding consistent with the normals. `T` follows the field and
 `isolevel`, so the vertex positions are ForwardDiff-differentiable in the field
 values wherever the surface topology (which corners lie below the level)
 stays fixed; `(vertices, faces)` feed [`soft_render`](@ref) directly.
@@ -2257,54 +2260,70 @@ function _marching_cubes_kernel(field::AbstractArray{<:Real,3}, iso::T, origin::
     vertices = Vec3{T}[]
     normals = Vec3{T}[]
     faces = NTuple{3,Int}[]
-    # One vertex per crossed grid edge: key (axis, i, j, k) of the edge's lower end.
-    edge_vertex = Dict{NTuple{4,Int},Int}()
+    # One vertex per crossed grid edge. `edge_vertex[axis, i, j, layer]` is the
+    # vertex of the edge along `axis` whose lower end is sample (i, j, k + layer
+    # - 1) for the cell layer k being polygonised (0: none yet); only the two
+    # sample layers a cell touches are kept, so the memory is O(nx * ny).
+    edge_vertex = zeros(Int, 3, nx, ny, 2)
+    layer_length = 3 * nx * ny
+    # A mirrored grid (odd number of negative spacings) reverses the winding.
+    flip = (spacing.x < 0) ⊻ (spacing.y < 0) ⊻ (spacing.z < 0)
     slots = zeros(Int, 12)
-    for k in 1:(nz - 1), j in 1:(ny - 1), i in 1:(nx - 1)
-        cubeindex = 0
-        for (c, bit) in zip(0:7, (1, 2, 4, 8, 16, 32, 64, 128))
-            d = _MC_CORNERS[c + 1]
-            field[i + d[1], j + d[2], k + d[3]] < iso && (cubeindex |= bit)
+    for k in 1:(nz - 1)
+        if k > 1
+            # Sample layer k was the upper layer of cell layer k - 1.
+            copyto!(edge_vertex, 1, edge_vertex, layer_length + 1, layer_length)
+            fill!(view(edge_vertex, (layer_length + 1):(2layer_length)), 0)
         end
-        bits = @inbounds _MC_EDGE_TABLE[cubeindex + 1]
-        bits == 0 && continue
-        for e in 0:11
-            bits & (1 << e) == 0 && continue
-            c1, c2 = _MC_EDGES[e + 1]
-            d1 = _MC_CORNERS[c1 + 1]
-            d2 = _MC_CORNERS[c2 + 1]
-            a = (i + d1[1], j + d1[2], k + d1[3])
-            b = (i + d2[1], j + d2[2], k + d2[3])
-            axis = d1[1] != d2[1] ? 1 : (d1[2] != d2[2] ? 2 : 3)
-            key = (axis, a[1], a[2], a[3])
-            slot = get(edge_vertex, key, 0)
-            if slot == 0
-                f1 = T(field[a[1], a[2], a[3]])
-                f2 = T(field[b[1], b[2], b[3]])
-                mu = (iso - f1) / (f2 - f1)
-                p = Vec3{T}(origin.x + spacing.x * (a[1] - 1 + (axis == 1 ? mu : zero(T))),
-                            origin.y + spacing.y * (a[2] - 1 + (axis == 2 ? mu : zero(T))),
-                            origin.z + spacing.z * (a[3] - 1 + (axis == 3 ? mu : zero(T))))
-                g1 = _mc_gradient(field, a[1], a[2], a[3], T)
-                g2 = _mc_gradient(field, b[1], b[2], b[3], T)
-                gx = -(g1[1] + (g2[1] - g1[1]) * mu) / spacing.x
-                gy = -(g1[2] + (g2[2] - g1[2]) * mu) / spacing.y
-                gz = -(g1[3] + (g2[3] - g1[3]) * mu) / spacing.z
-                len = sqrt(gx * gx + gy * gy + gz * gz)
-                n = iszero(len) ? Vec3{T}(zero(T), zero(T), zero(T)) : Vec3{T}(gx / len, gy / len, gz / len)
-                push!(vertices, p)
-                push!(normals, n)
-                slot = length(vertices)
-                edge_vertex[key] = slot
+        for j in 1:(ny - 1), i in 1:(nx - 1)
+            cubeindex = 0
+            for (c, bit) in zip(0:7, (1, 2, 4, 8, 16, 32, 64, 128))
+                d = _MC_CORNERS[c + 1]
+                field[i + d[1], j + d[2], k + d[3]] < iso && (cubeindex |= bit)
             end
-            slots[e + 1] = slot
-        end
-        base = cubeindex << 4
-        t = 0
-        @inbounds while _MC_TRI_TABLE[base + t + 1] != -1
-            push!(faces, (slots[_MC_TRI_TABLE[base + t + 1] + 1], slots[_MC_TRI_TABLE[base + t + 2] + 1],
-                          slots[_MC_TRI_TABLE[base + t + 3] + 1]))
-            t += 3
+            bits = @inbounds _MC_EDGE_TABLE[cubeindex + 1]
+            bits == 0 && continue
+            for e in 0:11
+                bits & (1 << e) == 0 && continue
+                c1, c2 = _MC_EDGES[e + 1]
+                d1 = _MC_CORNERS[c1 + 1]
+                d2 = _MC_CORNERS[c2 + 1]
+                a = (i + d1[1], j + d1[2], k + d1[3])
+                b = (i + d2[1], j + d2[2], k + d2[3])
+                axis = d1[1] != d2[1] ? 1 : (d1[2] != d2[2] ? 2 : 3)
+                layer = a[3] - k + 1
+                slot = @inbounds edge_vertex[axis, a[1], a[2], layer]
+                if slot == 0
+                    f1 = T(field[a[1], a[2], a[3]])
+                    f2 = T(field[b[1], b[2], b[3]])
+                    mu = (iso - f1) / (f2 - f1)
+                    p = Vec3{T}(origin.x + spacing.x * (a[1] - 1 + (axis == 1 ? mu : zero(T))),
+                                origin.y + spacing.y * (a[2] - 1 + (axis == 2 ? mu : zero(T))),
+                                origin.z + spacing.z * (a[3] - 1 + (axis == 3 ? mu : zero(T))))
+                    g1 = _mc_gradient(field, a[1], a[2], a[3], T)
+                    g2 = _mc_gradient(field, b[1], b[2], b[3], T)
+                    gx = -(g1[1] + (g2[1] - g1[1]) * mu) / spacing.x
+                    gy = -(g1[2] + (g2[2] - g1[2]) * mu) / spacing.y
+                    gz = -(g1[3] + (g2[3] - g1[3]) * mu) / spacing.z
+                    len = sqrt(gx * gx + gy * gy + gz * gz)
+                    n = iszero(len) ? Vec3{T}(zero(T), zero(T), zero(T)) :
+                        Vec3{T}(gx / len, gy / len, gz / len)
+                    push!(vertices, p)
+                    push!(normals, n)
+                    slot = length(vertices)
+                    @inbounds edge_vertex[axis, a[1], a[2], layer] = slot
+                end
+                slots[e + 1] = slot
+            end
+            base = cubeindex << 4
+            t = 0
+            @inbounds while _MC_TRI_TABLE[base + t + 1] != -1
+                s1 = slots[_MC_TRI_TABLE[base + t + 1] + 1]
+                s2 = slots[_MC_TRI_TABLE[base + t + 2] + 1]
+                s3 = slots[_MC_TRI_TABLE[base + t + 3] + 1]
+                push!(faces, flip ? (s1, s3, s2) : (s1, s2, s3))
+                t += 3
+            end
         end
     end
     return (; vertices, faces, normals)
@@ -2414,8 +2433,9 @@ share their normalized sum.
 
 Throws an `ArgumentError` for fewer than two sections or sections of
 different lengths (three.js logs an error and returns an empty geometry),
-empty sections, non-finite points, and a cap whose first and last points
-project to the same point.
+empty sections, open (`closed=false`) sections of a single point (three.js
+gives them NaN UVs and no faces), non-finite points, and a cap whose first and
+last points project to the same point (three.js throws a `TypeError`).
 """
 function LoftGeometry(sections_in::AbstractVector{<:AbstractVector{<:Vec3}};
                       closed::Bool=true, cap_start::Bool=false, cap_end::Bool=false)
@@ -2433,6 +2453,10 @@ function LoftGeometry(sections_in::AbstractVector{<:AbstractVector{<:Vec3}};
                        for p in section]
     end
     columns >= 1 || throw(ArgumentError("LoftGeometry sections must not be empty"))
+    # One point per open row: no faces, and three.js's v = j / (pointsPerRow - 1)
+    # is 0 / 0, a NaN UV.
+    (closed || columns >= 2) ||
+        throw(ArgumentError("LoftGeometry open sections need at least two points"))
     per_row = closed ? columns + 1 : columns
     n_wall = _geometry_checked_mul(rows, per_row, "LoftGeometry vertex count")
     n_caps = (cap_start + cap_end) * columns
@@ -2919,13 +2943,12 @@ function _ccd_update_one!(solver::CCDIKSolver, ik::_CCDIKChain, override_blend::
             a = effector_vec
             b = target_vec
             axis = Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
-            if axis.x == 0 && axis.y == 0 && axis.z == 0
-                # three.js turns about a zero axis, which scales the bone
-                # quaternion to non-unit length (a distorted, non-rotation matrix).
-                throw(ArgumentError("ccd_ik_update!: link bone $(repr(link.name)) has no rotation " *
-                                    "axis (the effector or the target lies on the link's " *
-                                    "position or directly opposite)"))
-            end
+            # No rotation axis: the effector or the target lies on the link's
+            # position, or they are in exactly opposite directions. three.js
+            # then multiplies the bone quaternion by (0, 0, 0, cos(angle / 2)),
+            # which keeps its rotation but shrinks it to non-unit length and
+            # so distorts the bone matrix; the step is skipped instead.
+            axis.x == 0 && axis.y == 0 && axis.z == 0 && continue
             axis = _sb_normalize(axis)
             half = angle / 2
             s = sin(half)
@@ -2978,10 +3001,13 @@ below 1 (the chain's `blend_factor`, else `global_blend_factor`) each link's
 final rotation is three.js's `slerp` from its rotation before the solve.
 Bone `rotation`s are updated in place.
 
-Throws an `ArgumentError` for non-finite bone positions or blend factor, and
-for a step whose rotation axis is zero (the effector or the target on the
-link's position or directly opposite it), where three.js scales the bone
-quaternion to non-unit length.
+A step whose rotation axis is zero (the effector or the target on the link's
+position, or the two directly opposite) leaves the link as it is. three.js
+there multiplies the bone quaternion by `(0, 0, 0, cos(angle / 2))`: the same
+rotation, shrunk to a non-unit quaternion that distorts the bone matrix (and
+that a `limitation` then turns into an arbitrary turn about its axis).
+
+Throws an `ArgumentError` for non-finite bone positions or blend factor.
 """
 function ccd_ik_update!(solver::CCDIKSolver, global_blend_factor::Real=1.0)
     blend = _geometry_finite_float(global_blend_factor, "ccd_ik_update! global_blend_factor")

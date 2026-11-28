@@ -1288,11 +1288,169 @@ end
     @test_throws ArgumentError Diff3D.CCDIKSolver(mesh, [chain(; links=[L(4; limitation=Vec3(1.0, 1.0, 0.0))])])
     @test_throws ArgumentError Diff3D.CCDIKSolver(mesh, [chain(; links=[L(4)], max_angle=NaN)])
     @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [chain(; links=[L(4)])]), NaN)
-    # A target on the link's own position gives a zero axis, which three.js
-    # turns into a non-unit quaternion.
+    # A target on the link's own position gives a zero axis: the step is
+    # skipped (see the "zero rotation axis" testset below).
     mesh.skeleton.bones[7].position = mesh.skeleton.bones[2].position
-    @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [chain(; effector=2, links=[L(1)])]))
+    before = [b.rotation for b in mesh.skeleton.bones]
+    Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [chain(; effector=2, links=[L(1)])]))
+    @test [b.rotation for b in mesh.skeleton.bones] == before
     bad = mod_ccd_rig(11, (1.0, 1.0, 1.0))
     bad.skeleton.bones[6].position = Vec3(NaN, 0.0, 0.0)
     @test_throws ArgumentError Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(bad, [chain(; links=[L(4)])]))
+end
+
+# ---------------------------------------------------------------------------
+# Review additions. Inputs are exact binary fractions, so three.js's Float32
+# attributes hold them unchanged; oracle values come from three.js r186 under
+# Node on the same inputs.
+
+# A 6 x 5 height field with normals and UVs, two fins on the edge (7, 8) (a
+# non-manifold edge), a duplicate of vertex 14 used by some of its corners,
+# a triangle with a repeated vertex and a collinear one. 0-based indices.
+function rev_simplify_mesh(attrs::Bool)
+    nx, ny = 6, 5
+    pos = Float64[]; nrm = Float64[]; uv = Float64[]
+    for j in 0:ny-1, i in 0:nx-1
+        push!(pos, i / 4, j / 4, ((7i + 3j) % 5) / 8)
+        push!(nrm, ((i + 2j) % 3 - 1) / 2, 0.5, ((2i + j) % 3 - 1) / 4)
+        push!(uv, i / 8, j / 8)
+    end
+    idx = Int[]
+    for j in 0:ny-2, i in 0:nx-2
+        a = j * nx + i; b = a + 1; c = a + nx; d = c + 1
+        (i + j) % 2 == 0 ? append!(idx, (a, b, d, a, d, c)) : append!(idx, (a, b, c, b, d, c))
+    end
+    nv = nx * ny
+    append!(pos, (0.375, 0.375, 0.75, 0.5, 0.125, -0.5))
+    append!(nrm, (0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+    append!(uv, (0.5, 0.5, 0.25, 0.75))
+    append!(idx, (7, 8, nv, 8, 7, nv + 1))
+    append!(pos, pos[3*14+1:3*14+3]); append!(nrm, nrm[3*14+1:3*14+3]); append!(uv, uv[2*14+1:2*14+2])
+    for c in eachindex(idx)
+        idx[c] == 14 && c % 4 == 0 && (idx[c] = nv + 2)
+    end
+    append!(idx, (0, 0, 1, 0, 1, 2))
+    n = length(pos) ÷ 3
+    return BufferGeometry(pos, attrs ? nrm : Float64[], attrs ? uv : Float64[], idx .+ 1, n,
+                          length(idx) ÷ 3)
+end
+
+@testset "simplify_geometry on non-manifold, duplicate and degenerate input" begin
+    # (attributes, count) => (index, SHA-256 of the Float32 position, normal
+    # and uv buffers) of new SimplifyModifier().modify(geometry, count).
+    cases = [
+        (true, -3) => ([1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 3, 5, 7, 8, 5, 8, 6, 7, 9, 8, 9, 10, 8, 9, 11, 12, 9, 12, 10, 4, 3, 13, 3, 14, 13, 3, 6, 15, 3, 15, 14, 6, 8, 15, 8, 16, 17, 8, 10, 18, 8, 18, 16, 10, 12, 18, 12, 19, 18, 13, 14, 20, 13, 20, 21, 14, 17, 20, 15, 22, 20, 15, 16, 23, 17, 23, 22, 16, 18, 23, 18, 24, 23, 18, 19, 25, 18, 25, 24, 21, 20, 26, 20, 27, 26, 20, 22, 28, 20, 28, 27, 22, 23, 28, 23, 29, 28, 23, 24, 30, 23, 30, 29, 24, 25, 30, 25, 31, 30, 3, 6, 32, 6, 3, 33, 1, 1, 2, 1, 2, 5],
+                       "9eb2a0af00cc8d00240ae9ac98b9cdc4103e331e5ff321c9bebadef199e5d8e0",
+                       "39efbb2654f6e818fdb7e0700f710a1a7815b3402ea0a891639fd13bd496cea4",
+                       "53fab3b72ee6f4bf019188ccc164d974291a86a356a36a939b55671130c9f7fe"),
+        (true, 7) => ([1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 3, 5, 7, 8, 5, 8, 6, 7, 9, 8, 9, 10, 8, 9, 11, 10, 4, 3, 12, 3, 13, 12, 3, 6, 14, 3, 14, 13, 6, 8, 14, 10, 15, 8, 12, 13, 16, 12, 16, 17, 13, 18, 16, 14, 19, 16, 18, 20, 19, 14, 8, 20, 8, 15, 21, 8, 21, 20, 17, 16, 22, 16, 23, 22, 16, 19, 24, 16, 24, 23, 19, 20, 24, 20, 25, 24, 20, 26, 25, 20, 21, 26, 21, 27, 26, 1, 2, 5],
+                      "a04c694558f71f14f2a344f04f6af903fd74e1b896967724431529fb4cbcf075",
+                      "970106884daac8bb72d830ee1a7f0514829afffb6172c3db50dd3a14a21c2610",
+                      "5df9517996f4e1c50dcad71250c06f6a7cc2a967a6748767b0ee33c7780ca87a"),
+        (true, 15) => ([1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 7, 5, 7, 3, 6, 8, 7, 3, 9, 4, 3, 7, 10, 4, 9, 11, 4, 11, 12, 10, 13, 11, 9, 14, 13, 10, 7, 14, 7, 8, 15, 7, 15, 14, 11, 16, 12, 11, 13, 17, 11, 17, 16, 13, 14, 17, 14, 18, 17, 14, 19, 18, 14, 15, 19, 1, 2, 5],
+                       "d97bf5f943bad23b8861b7869e98e506285854dc20f6d11670a5d9abbe1b1d42",
+                       "9913d8595cc167c8937d609f6f2cd1f44971fc1098020099f26596c9eb4f9462",
+                       "a9033bdfff23eafef47406162332f444db268f625396633805f1c67ee43f9cbc"),
+        # count >= n_vertices: the target index count is 3 (SimplifyModifier.js:57).
+        (true, 1000) => ([1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 3, 3, 7, 4, 7, 5, 4, 1, 2, 5],
+                         "9b647d4a356e43601f99177173dc85554467c4a68f9a312e0baaf15cfb4728ea",
+                         "3805dc9b2339f303f253a29d6a060adb580c71a675d6cb86d15bf2e1016bc910",
+                         "bd80bc3783d0c957336db1863eab1c3db5eea2d0d7d79e6df2b86fe1d25b7c9a"),
+        (false, 7) => ([1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 3, 5, 7, 8, 5, 8, 6, 7, 9, 8, 9, 10, 8, 9, 11, 12, 9, 12, 10, 4, 3, 13, 3, 14, 13, 3, 6, 15, 3, 15, 14, 6, 8, 15, 10, 12, 8, 12, 16, 8, 13, 14, 17, 13, 17, 18, 14, 19, 17, 15, 20, 17, 8, 16, 21, 8, 21, 19, 18, 17, 22, 17, 23, 22, 17, 20, 24, 17, 24, 23, 20, 19, 24, 19, 25, 24, 19, 26, 25, 19, 21, 26, 21, 27, 26, 3, 6, 28, 1, 2, 5],
+                       "fd26ed2bbf57aafa8a9282fc12d086fa3a38c1e0bb20e4c5dca970c5daa2a645"),
+        (false, 33) => ([1, 2, 3, 2, 4, 3, 4, 5, 6, 4, 6, 3, 5, 7, 6, 3, 8, 1, 3, 9, 8, 3, 6, 9, 1, 8, 10, 6, 7, 10, 10, 7, 1, 1, 2, 4],
+                        "7407872cd8d6c21791cbc71d852d8de7217cc3b4eda16289988ed0e89fbb298a"),
+    ]
+    for ((attrs, count), expected) in cases
+        out = Diff3D.simplify_geometry(rev_simplify_mesh(attrs), count)
+        @test out.indices == expected[1]
+        @test mod_sha32(out.positions) == expected[2]
+        if attrs
+            @test mod_sha32(out.normals) == expected[3]
+            @test mod_sha32(out.uvs) == expected[4]
+        else
+            @test isempty(out.normals) && isempty(out.uvs)
+        end
+    end
+    # Unindexed input is welded with mergeVertices first (SimplifyModifier.js:38).
+    out = Diff3D.simplify_geometry(to_non_indexed(rev_simplify_mesh(true)), 12)
+    @test out.indices == [1, 2, 3, 1, 3, 4, 2, 5, 3, 5, 6, 3, 5, 7, 8, 5, 8, 6, 7, 9, 8, 9, 10, 11, 4, 3, 12, 3, 6, 13, 3, 13, 12, 6, 8, 13, 9, 11, 8, 11, 14, 8, 12, 15, 16, 12, 13, 15, 8, 14, 17, 8, 17, 13, 16, 15, 18, 15, 19, 18, 15, 20, 19, 15, 13, 20, 13, 21, 20, 13, 22, 21, 13, 17, 22, 17, 23, 22, 1, 2, 5]
+    @test mod_sha32(out.positions) == "f780245d99312b9843fab3918786bf2dde682be949aee6af368352f7ecc46d11"
+    @test mod_sha32(out.normals) == "386d23a45629e4000629b781f1b09607319e5decf5256113402c8a224fb67720"
+    @test mod_sha32(out.uvs) == "f763f882920b96961ec87219b5dd6da9579cae003ceebc3296475125ee2ef763"
+end
+
+@testset "marching_cubes keeps the winding on a mirrored grid" begin
+    # A ball (field high inside, radius 2.7 about sample (5, 5, 5)). A closed
+    # surface wound counter-clockwise seen from outside encloses a positive
+    # signed volume sum(a · (b × c)) / 6, and its face normals point the way of
+    # the outward vertex normals; mirroring the grid by a negative spacing must
+    # keep both, so the faces are wound the other way round.
+    field = [-sqrt((i - 5.0)^2 + (j - 5.0)^2 + (k - 5.0)^2) for i in 1:9, j in 1:9, k in 1:9]
+    ref = Diff3D.marching_cubes(field, -2.7)
+    sx(v) = (v.x, v.y, v.z)
+    cr(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
+    dt(a, b) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    for spacing in (Vec3(1.0, 1.0, 1.0), Vec3(-1.0, 1.0, 1.0), Vec3(0.5, -2.0, 1.0),
+                    Vec3(-1.0, -1.0, 1.0), Vec3(-1.0, -1.0, -0.75))
+        r = Diff3D.marching_cubes(field, -2.7; spacing=spacing)
+        @test length(r.faces) == length(ref.faces) == 248
+        volume = 0.0
+        agree = 0
+        for f in r.faces
+            a, b, c = sx(r.vertices[f[1]]), sx(r.vertices[f[2]]), sx(r.vertices[f[3]])
+            volume += dt(a, cr(b, c)) / 6
+            n = cr(b .- a, c .- a)
+            agree += all(dt(n, sx(r.normals[v])) > 0 for v in f)
+        end
+        @test volume > 0
+        @test agree == length(r.faces)
+        # The same vertices, scaled and mirrored.
+        @test all(sx(v) == sx(w) .* (spacing.x, spacing.y, spacing.z)
+                  for (v, w) in zip(r.vertices, ref.vertices))
+    end
+end
+
+@testset "CCDIKSolver: zero rotation axis" begin
+    # Bone b1 at (0, 1, 0) under b0, effector b2 under b1, target b3 under b0;
+    # links b1 then b0, three iterations. A zero axis (CCDIKSolver.js:194-198)
+    # makes three.js multiply the bone quaternion by (0, 0, 0, cos(angle / 2)).
+    # Its quaternions after update() (three.js r186 under Node) are, per case,
+    #   straight chain, target behind:  b0 = b1 = (0, 0, 0, 2.2958450216584675e-49)
+    #   effector on link b1:            b0 = (0, 0, -0.3826834323650898, 0.9238795325112867),
+    #                                   b1 = (0, 0, 0, 0.35355339059327384)
+    #   target on link b1:              b0 = (0, 0, 0, 1), b1 = (0, 0, 0, 0.35355339059327384)
+    # Diff3D skips the step, which keeps the rotation of three.js's quaternion
+    # (normalized) without its non-unit length.
+    function rig(effector, target)
+        b = [Bone(; name="b$i") for i in 0:3]
+        b[2].position = Vec3(0.0, 1.0, 0.0)
+        b[3].position = Vec3(effector...)
+        b[4].position = Vec3(target...)
+        add!(b[1], b[2]); add!(b[2], b[3]); add!(b[1], b[4])
+        geometry = BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[], 1, 0)
+        mesh = SkinnedMesh(geometry, MeshBasicMaterial(), Skeleton(b), [(1, 1, 1, 1)],
+                           [(1.0, 0.0, 0.0, 0.0)])
+        add!(mesh, b[1])
+        Diff3D.ccd_ik_update!(Diff3D.CCDIKSolver(mesh, [(; target=4, effector=3, iteration=3,
+                                                          links=[(; index=2), (; index=1)])]))
+        return [quat_from_euler(x.rotation.x, x.rotation.y, x.rotation.z; order=x.rotation.order)
+                for x in b[1:2]]
+    end
+    near(q, e) = maximum(abs.((q.x, q.y, q.z, q.w) .- e)) <= 1e-15
+    q = rig((0.0, 1.0, 0.0), (0.0, -3.0, 0.0))
+    @test near(q[1], (0, 0, 0, 1)) && near(q[2], (0, 0, 0, 1))
+    q = rig((0.0, 0.0, 0.0), (1.0, 1.0, 0.0))
+    @test near(q[1], (0, 0, -0.3826834323650898, 0.9238795325112867)) && near(q[2], (0, 0, 0, 1))
+    q = rig((0.0, 1.0, 0.0), (0.0, 1.0, 0.0))
+    @test near(q[1], (0, 0, 0, 1)) && near(q[2], (0, 0, 0, 1))
+end
+
+@testset "LoftGeometry rejects open one-point sections" begin
+    # LoftGeometry.js:170: v = j / (pointsPerRow - 1) is 0 / 0 for open
+    # one-point rows; closed ones repeat the point and are well defined.
+    sections = [[Vec3(0.0, 0.0, 0.0)], [Vec3(0.0, 0.0, 1.0)]]
+    @test_throws ArgumentError Diff3D.LoftGeometry(sections; closed=false)
+    g = Diff3D.LoftGeometry(sections)
+    @test g.n_vertices == 4 && all(isfinite, g.uvs)
 end
