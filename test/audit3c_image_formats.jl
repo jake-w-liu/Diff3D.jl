@@ -429,7 +429,6 @@ const _TIFF_UTIF_SHA256 = Dict(
     "ycbcr21" => "5b191f7b2175cbf460a0847e7f9415af21b11f666a6a09ff9a29ce0b3ed1d1d9",
     "rgbf32" => "8e9c6995bfa851db6b27796e654ec800d25815b622c4a803b875cc45906edffc",
     "rgbaf32_be" => "7d63906346496f7ee188ff3c039623b0c1788620f23670356ab2229b4f14093c",
-    "rgbf32_negative" => "9bc352cbd975b0e48b84b743dadde12070f313fce9d45b7cdff40fcaac576a46",
     "grayf32" => "07a6dca18cf8896bb86bb717c2c623abfee1f8bee1893c31cdb22e80b5e15e32",
     "rgb8_tiles_none" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
     "rgb8_tiles_lzw_pred" => "1bc6a016f12d3f0d456f0fdc9b971146436da36aee46d9f9a623192c8731de0b",
@@ -655,6 +654,50 @@ function _tf_codes9(codes)
     return UInt8[sum(bits[8i + k] << (8 - k) for k in 1:8) for i in 0:(length(bits) ÷ 8 - 1)]
 end
 
+# Reviewer additions. UTIF guesses the byte order of 32-bit RGB floats: it
+# reads the words little-endian and byte-swaps all of them when one is
+# negative (utif.module.js:1348-1350), and reads greyscale floats
+# little-endian (:1325); TIFF 6.0 (section 2, "Byte Order") puts every
+# multi-byte sample in the file's byte order, which load_tiff follows.
+@testset "TIFF 32-bit floats are read in the file's byte order (reviewer)" begin
+    w, h = 23, 17
+    fr = Float32[(x + 2y + c) / 40 for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:2]
+    ft = _TF[339 => (3, [3, 3, 3])]
+    le = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 1; extra=ft), [_tf_float_bytes(fr)]))[3]
+    # a negative sample in a little-endian file is clamped to 0 (UTIF swaps every word)
+    fneg = copy(fr); fneg[5] = -0.25f0
+    neg = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 32773; extra=ft), [_tf_packbits(_tf_float_bytes(fneg))]))[3]
+    @test neg[6] == 0x00 && neg[[1:5; 7:end]] == le[[1:5; 7:end]]
+    @test bytes2hex(sha256(neg)) != "9bc352cbd975b0e48b84b743dadde12070f313fce9d45b7cdff40fcaac576a46"   # UTIF's output
+    # big-endian dyadic values: no word reads as negative little-endian, so UTIF does not swap
+    fd = Float32[((x + y + c) % 4) / 4 for y in 0:(h - 1) for x in 0:(w - 1) for c in 0:2]
+    dle = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 1; extra=ft), [_tf_float_bytes(fd)]))[3]
+    dbe = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 1; extra=ft), [_tf_swap(_tf_float_bytes(fd), 4)]; le=false))[3]
+    @test dbe == dle
+    @test dle[1:4] == UInt8[0, 137, 188, 255]        # sRGB(0), sRGB(0.25) = 0.537, sRGB(0.5) = 0.735, times 255
+    # big-endian greyscale floats (UTIF reads them little-endian)
+    fg = Float32[(x - y) / 20 for y in 0:(h - 1) for x in 0:(w - 1)]
+    gt = _TF[339 => (3, [3])]
+    gle = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32], 1, 1; extra=gt), [_tf_float_bytes(fg)]))[3]
+    gbe = _tiff_rgba(_tf_tiff(_tf_basic_tags(w, h, [32], 1, 1; extra=gt), [_tf_swap(_tf_float_bytes(fg), 4)]; le=false))[3]
+    @test gbe == gle
+    @test bytes2hex(sha256(gle)) == "07a6dca18cf8896bb86bb717c2c623abfee1f8bee1893c31cdb22e80b5e15e32"   # UTIF, LE file
+end
+
+@testset "TIFF decode size is bounded by the file size (reviewer)" begin
+    # A 1-bit image of n×n pixels takes 36 n^2 bytes of output; a few file
+    # bytes must not claim one beyond the documented ratio + 2^20 pixels.
+    for (n, cmpr, strip) in ((4000, 32773, UInt8[0x81, 0xff]), (4000, 4, UInt8[0x80]), (11500, 32773, UInt8[0x81, 0xff]))
+        bytes = _tf_tiff(_tf_basic_tags(n, n, [1], 1, cmpr), [strip])
+        @test length(bytes) < 200
+        @test_throws "implausibly large" _tiff_rgba(bytes)
+    end
+    # 1000x1000 1-bit (125000 packed bytes) fits in the 2^20-pixel slack
+    small = _tf_tiff(_tf_basic_tags(1000, 1000, [1], 1, 32773), [UInt8[0x81, 0xff]])
+    w, h, rgba = _tiff_rgba(small)
+    @test (w, h) == (1000, 1000) && rgba[1:4] == UInt8[255, 255, 255, 255]
+end
+
 @testset "TIFF hostile input raises ArgumentError" begin
     cases = Dict(_tf_cases())
     w, h = 23, 17
@@ -713,7 +756,8 @@ end
         n = w * h * length(bps) * 2
         bad(_tf_tiff(_tf_basic_tags(w, h, bps, intp, cmpr; extra=extra), [zeros(UInt8, n)]))
     end
-    bad(_tf_tiff(_tf_basic_tags(w, h, [32], 1, 1; extra=_TF[339 => (3, [3])]), [zeros(UInt8, 4w * h)]; le=false))
+    # 32-bit integer RGB, which UTIF reads as floats (utif.module.js:1347)
+    bad(_tf_tiff(_tf_basic_tags(w, h, [32, 32, 32], 2, 1), [zeros(UInt8, 12w * h)]))
     # the IFD chain after the first IFD is not followed, so a loop is harmless
     ifd = Int(base[5]) | Int(base[6]) << 8
     cnt = Int(base[ifd + 1]) | Int(base[ifd + 2]) << 8
@@ -1174,6 +1218,28 @@ end
     r = Diff3D._uhdr_resample(small, 7, 13)
     @test vec(permutedims(Int.(r[:, :, 1]))) == chrome
     @test Diff3D._uhdr_resample(small, 6, 8) === small
+end
+
+# Reviewer: Chromium's drawImage (chrome-headless-shell 1243, 2D canvas with
+# willReadFrequently and colorSpace "srgb", as UltraHDRLoader.js:641-668) of
+# LCG noise images, SHA-256 of the RGB samples in row order.
+function _uh_lcg_image(w, h)
+    seed = UInt32(w * 7919 + h)
+    img = zeros(UInt8, h, w, 3)
+    for i in 0:(w * h * 4 - 1)
+        i & 3 == 3 && continue
+        seed = seed * UInt32(1103515245) + UInt32(12345)
+        img[(i >> 2) ÷ w + 1, (i >> 2) % w + 1, (i & 3) + 1] = UInt8(seed >> 24)
+    end
+    return img
+end
+@testset "Ultra HDR gain map resampling matches Chromium on aspect-preserving sizes (reviewer)" begin
+    for (w, h, W, H, sha) in ((256, 192, 100, 75, "63554c7ade55e8c0e2cf359b1494f92b920d207719ae6156013236e108acec8e"),
+                              (300, 200, 1203, 802, "44c1c661e427b7114617c8d8cf9f40139cefcf0df83a98df8e8a949d5035e209"),
+                              (64, 48, 192, 144, "9d3839a59cee20ae553062ffd9d076494a97ca5749b0335e4495548a14bc4f7d"))
+        r = Diff3D._uhdr_resample(_uh_lcg_image(w, h), H, W)
+        @test bytes2hex(sha256(vec(permutedims(r, (3, 2, 1))))) == sha
+    end
 end
 
 @testset "Ultra HDR differences from three.js are deliberate" begin
@@ -1957,6 +2023,64 @@ end
 function _mo_allocations(f)
     try f() catch end
     return @allocated try f() catch end
+end
+
+# Reviewer: random streams of the vertex (v0 and v1), index buffer and index
+# sequence formats whose length was found by scanning with the three.js r186
+# wasm decoder until it accepted them (scratch mo_gen_oracle.mjs), so they are
+# not produced from the port's reading of the format.
+@testset "meshopt decoders match the wasm decoder on oracle-accepted streams (reviewer)" begin
+    # (kind, count, size, filter, stream, SHA-256 of the three.js r186 wasm decoder output)
+    cases = [
+        ("index", 3, 4, :none,
+         "e0fee31b4256db1d3723cb5ae7d9845912b3a2",
+         "a726945aefa97eb220a4cb0ea8dcf9d5bbe181b5414f90ae37dc20fa50af7aa1"),
+        ("vertex", 31, 8, :none,
+         "a1100155aa10ff101055ffff10aaffaa55ff00115555110010ff01ff0111100011550155aaff55aa00551010ff0055aa005510100155ff01015510111110ff0155ff11551010ff1000aaffaa010011550155ff5555115501aa10aaaa11ffaa11aa00555511aa6d41a60e36ebc79a2f83ac5e9af0263f81bd9d29afba5182",
+         "b9935c426dffb8b31d8afbfebe0739e5e2c3637d736b3440959131250ab9d6a7"),
+        ("vertex", 31, 8, :octahedral,
+         "a1100155aa10ff101055ffff10aaffaa55ff00115555110010ff01ff0111100011550155aaff55aa00551010ff0055aa005510100155ff01015510111110ff0155ff11551010ff1000aaffaa010011550155ff5555115501aa10aaaa11ffaa11aa00555511aa6d41a60e36ebc79a2f83ac5e9af0263f81bd9d29afba5182",
+         "02dd2c9dba3b280a9103e2f221042900dfeb7194f2710a71db83d21a07688d72"),
+        ("vertex", 31, 8, :quaternion,
+         "a1100155aa10ff101055ffff10aaffaa55ff00115555110010ff01ff0111100011550155aaff55aa00551010ff0055aa005510100155ff01015510111110ff0155ff11551010ff1000aaffaa010011550155ff5555115501aa10aaaa11ffaa11aa00555511aa6d41a60e36ebc79a2f83ac5e9af0263f81bd9d29afba5182",
+         "d4c4aedee72c21319a690973ef0f27e88a6172e4a92c9507a9d0bc12c3e6947e"),
+        ("vertex", 31, 8, :exponential,
+         "a1100155aa10ff101055ffff10aaffaa55ff00115555110010ff01ff0111100011550155aaff55aa00551010ff0055aa005510100155ff01015510111110ff0155ff11551010ff1000aaffaa010011550155ff5555115501aa10aaaa11ffaa11aa00555511aa6d41a60e36ebc79a2f83ac5e9af0263f81bd9d29afba5182",
+         "b7b55b9d5b5c96bae31b1000ac8650bd1c25024aa6fa4c384d36ed32dd5046c7"),
+        ("vertex", 31, 8, :color,
+         "a1100155aa10ff101055ffff10aaffaa55ff00115555110010ff01ff0111100011550155aaff55aa00551010ff0055aa005510100155ff01015510111110ff0155ff11551010ff1000aaffaa010011550155ff5555115501aa10aaaa11ffaa11aa00555511aa6d41a60e36ebc79a2f83ac5e9af0263f81bd9d29afba5182",
+         "e729b252427f2945ae2556c9532528315809ae769c924dfb6ae2bb87bf14921e"),
+        ("vertex", 15, 64, :none,
+         "a0000000e297000000000000000c0000a70006000000000000006d002200000043af000000000000eb9ceb00008100cf002700008700000000002200000000004100000000000000000000fb4d6800ce00000000000000e000430000000000cc00ab00f4920022000000dd00006577008e00000200000000ccdba3050000a400007300440070000000000000700000008f9e000000000000000000770014002c720000f1009800180e8ab0d9000015824ccaea0072000026002c19d200001400b8000000007757000f401500000000b3006b00000000000000003b00d8b1007a00000000290000000000d70000950000f8a90094000094dab3860b6978820b6ef91ad5ae2ba3666697f4107e82d54b438080ae2e685441f3e6c2f41c194b5f9d4d6075a4e8ec4ff0e5c30b81249464d8605cdd45847f",
+         "bd2ba382363e3f5cb99052e5255e441d8315e8352ecd13665986742a1c503690"),
+        ("vertex", 15, 64, :exponential,
+         "a0000000e297000000000000000c0000a70006000000000000006d002200000043af000000000000eb9ceb00008100cf002700008700000000002200000000004100000000000000000000fb4d6800ce00000000000000e000430000000000cc00ab00f4920022000000dd00006577008e00000200000000ccdba3050000a400007300440070000000000000700000008f9e000000000000000000770014002c720000f1009800180e8ab0d9000015824ccaea0072000026002c19d200001400b8000000007757000f401500000000b3006b00000000000000003b00d8b1007a00000000290000000000d70000950000f8a90094000094dab3860b6978820b6ef91ad5ae2ba3666697f4107e82d54b438080ae2e685441f3e6c2f41c194b5f9d4d6075a4e8ec4ff0e5c30b81249464d8605cdd45847f",
+         "3c2ccc04ee3760d0acf41e0cf8c9b5c6d34f124af32b4af9fc723ff9568886e0"),
+        ("vertex", 17, 4, :octahedral,
+         "a005030004060600000b0a000c0406080509030c0e050b05040c0507030e00060a01000f0c03050a0b0e010f09050f020d07010609000b0c060d010404060d050f020a090b0f0a09c5dcdb5270511af2069db5e928f86e0aecba59f69fdd0f98babd6a13f93de23d",
+         "9b7872020adf06e5e3edd72953b2dc0a92de84610196e11e13ff48ddfb1ce027"),
+        ("vertex", 17, 4, :color,
+         "a005030004060600000b0a000c0406080509030c0e050b05040c0507030e00060a01000f0c03050a0b0e010f09050f020d07010609000b0c060d010404060d050f020a090b0f0a09c5dcdb5270511af2069db5e928f86e0aecba59f69fdd0f98babd6a13f93de23d",
+         "6d119257e957d07a9c20c24db049c37aa1dc886761c50acec925dde10e9a9abd"),
+        ("sequence", 73, 2, :none,
+         "d00cfb838df7363acd56a2ecf280f771ad979f02e9bd7be9e6bf588eee50c7e65002c7d4c097b4b46c2ab7f73e1e405fddf13ae594296c69a651a4c9dbb07aac32198b788bb59a4980bf3eb69f219eaff1bcf6780a812c3092511b56cfbf064c68af0ae781eee716ae037e94898d63ccc4488a4d267f63d57fb956ce93644cf82ab3eced8e1671f53e271bb07eda7ed2bbdc19673ce1be01fcd22d3548df253d525ceca6",
+         "d45110211d5068ebe9115a012ef600320044e4f0fde09d3d813ef6acdef79d85"),
+        ("vertex", 15, 8, :quaternion,
+         "a0100100ff110000ff015500111100aaff55aa0001aa010001aa11001055ffaa00110111ff001110aaaa01011055551111aa01ffff551111ff11001011ff550101010000ff0011105542e7afdc8d3108f66ad782c022d2b0bfd668ac0c4bc22dd367869e2602d966dd",
+         "53771b06be30db83a069cd15d827c6c2bbb2856fb1e66ac475069344d0b3f5af"),
+        ("index", 51, 4, :none,
+         "e0ddf8feff01fe32fdfa5f7cfdff47cb26890d0201090603080b0f07090708070b0f09020f0f0e050a",
+         "23b55fdac72e4e66755d24f529ae7ab9a4b320d884d768b9e9e37a94282d3c60"),
+    ]
+    for (kind, count, size, filter, hex, sha) in cases
+        src = hex2bytes(hex)
+        out = kind == "vertex" ? Diff3D.meshopt_decode_vertex_buffer(src, count, size; filter=filter) :
+              kind == "index" ? Diff3D.meshopt_decode_index_buffer(src, count, size) :
+              Diff3D.meshopt_decode_index_sequence(src, count, size)
+        @test (kind, count, size, filter, bytes2hex(sha256(out))) == (kind, count, size, filter, sha)
+    end
+    # a count near typemax(Int) must not overflow the length check
+    @test_throws "code -2" Diff3D.meshopt_decode_index_sequence(UInt8[0xd1, 0, 0, 0, 0], typemax(Int), 2)
 end
 
 @testset "meshopt hostile streams raise ArgumentError" begin

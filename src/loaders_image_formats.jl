@@ -823,7 +823,16 @@ function _tiff_max_ratio(cmpr::Int)
     return 4096                                  # CCITT
 end
 
-const _TIFF_DECODE_SLACK = 1 << 24
+# Compressed images may also be up to this many pixels larger than the ratio
+# allows, for small files. The bound is in pixels because the output (RGBA8,
+# then Float64 RGBA: 36 bytes per pixel) grows with the pixel count, not with
+# the packed size: a 16 MiB byte slack let a 124-byte 1-bit file claim
+# 134 million pixels, about 4.8 GB of output.
+const _TIFF_SLACK_PIXELS = 1 << 20
+
+# Most packed bytes (`bipp`-bit pixels) an `n`-byte file may decode to.
+_tiff_decode_budget(cmpr::Int, n::Int, bipp::Int) =
+    _tiff_max_ratio(cmpr) * n + (cmpr == 1 ? 0 : cld(_TIFF_SLACK_PIXELS * min(bipp, 128), 8))
 
 # Decode the strips or tiles at `soff`/`bcnt` (0-based offsets, used from
 # index `first`) into a `w`×`h` buffer of `bipp`-bit pixels laid out as
@@ -871,12 +880,13 @@ function _tiff_check_conversion(intp::Int, bps::Int, smpls::Int, sfmt::Int, ifd:
         # misreads the others.
         smpls == 1 || (intp == 1 && bps == 8) ||
             _image_format_error("TIFF greyscale $combo is not supported: three.js (UTIF) reads it with the wrong sample stride")
-        intp == 1 && bps == 32 && !ifd.le &&
-            _image_format_error("TIFF big-endian 32-bit greyscale samples are not supported: three.js (UTIF) reads them as little-endian")
     elseif intp == 2
         ok = (bps == 8 && smpls != 2) || (bps == 16 && smpls in (3, 4)) ||
              (bps == 32 && smpls in (3, 4))
         ok || _image_format_error("TIFF RGB $combo is not supported")
+        # UTIF reads every 32-bit RGB sample as a float (utif.module.js:1347).
+        bps == 32 && sfmt != 3 &&
+            _image_format_error("TIFF RGB images with 32-bit samples must be floating point (SampleFormat 3)")
     elseif intp == 3
         bps in (1, 2, 4, 8) || _image_format_error("TIFF palette $combo is not supported")
         smpls == 1 || bps == 8 ||
@@ -996,22 +1006,13 @@ function _tiff_to_rgba8(data::Vector{UInt8}, dlen::Int, w::Int, h::Int, intp::In
                 img[4i + 4] = smpls == 4 ? data[ti + 7] : 0xff
             end
         else
-            # The whole buffer is read as little-endian Float32s; if any is
-            # negative UTIF assumes big-endian data and byte-swaps every word
-            # (Math.min propagates NaN, which disables the swap).
-            nf = length(data) >>> 2
-            mn = 0.0
-            for k in 0:(nf - 1)
-                v = Float64(_tiff_f32le(data, 4k + 1))
-                mn = (isnan(mn) || isnan(v)) ? NaN : min(mn, v)
-            end
-            if mn < 0
-                for k in 0:4:(dlen - 1)
-                    k + 3 < length(data) || break
-                    data[k + 1], data[k + 4] = data[k + 4], data[k + 1]
-                    data[k + 2], data[k + 3] = data[k + 3], data[k + 2]
-                end
-            end
+            # `data` holds little-endian Float32s (_tiff_decode_rgba8 swaps a
+            # big-endian file's words). UTIF instead guesses the byte order:
+            # it reads the words as little-endian and byte-swaps all of them
+            # when one is negative (utif.module.js:1348-1350), which scrambles
+            # a little-endian image holding a negative sample and leaves a
+            # big-endian one scrambled whenever no word, or a NaN word, reads
+            # as negative; that guess is not reproduced.
             gam(k) = begin
                 cv = Float64(_tiff_f32le(data, 4k + 1))
                 cv = isnan(cv) ? NaN : max(0.0, min(1.0, cv))
@@ -1146,7 +1147,8 @@ function _tiff_decode_rgba8(bytes::Vector{UInt8})
     bipp = bps0 * spp
     bipl = _image_checked_mul(cld(_image_checked_mul(w, bipp, "TIFF image row"), 8), 8, "TIFF image row")
     total = _image_checked_mul(h, bipl >>> 3, "TIFF image")
-    total <= _tiff_max_ratio(cmpr) * n + (cmpr == 1 ? 0 : _TIFF_DECODE_SLACK) ||
+    budget = _tiff_decode_budget(cmpr, n, bipp)
+    total <= budget ||
         _image_format_error("TIFF image $(w)x$(h) ($total decoded bytes) is implausibly large for a $n-byte file")
     # Strip or tile layout.
     tw = th = 0
@@ -1159,7 +1161,7 @@ function _tiff_decode_rgba8(bytes::Vector{UInt8})
         th = get1(323, 0)
         (tw > 0 && th > 0) || _image_format_error("TIFF tile size $(tw)x$(th) is invalid")
         _image_checked_mul(_image_checked_mul(tw, th, "TIFF tile"), bipp, "TIFF tile") <=
-            8 * (_tiff_max_ratio(cmpr) * n + (cmpr == 1 ? 0 : _TIFF_DECODE_SLACK)) ||
+            8 * budget ||
             _image_format_error("TIFF tile size $(tw)x$(th) is implausibly large for a $n-byte file")
         soff = _tiff_ints(bytes, ifd, 324)
         bcnt = _tiff_ints(bytes, ifd, 325)
@@ -1220,6 +1222,13 @@ function _tiff_decode_rgba8(bytes::Vector{UInt8})
                            lzw, row)
     end
     dlen >= total || _image_format_error("TIFF strips do not cover the image")
+    if bps == 32 && !ifd.le
+        # 32-bit float samples to little-endian, the order _tiff_to_rgba8 reads.
+        @inbounds for k in 1:4:(length(buf) - 3)
+            buf[k], buf[k + 3] = buf[k + 3], buf[k]
+            buf[k + 1], buf[k + 2] = buf[k + 2], buf[k + 1]
+        end
+    end
     rgba = _tiff_to_rgba8(buf, dlen, w, h, ctx.photometric == 6 && cmpr == 7 ? 2 : ctx.photometric,
                           bps, smpls, ifd, bytes, tiled ? 0 : get1(278, h))
     return w, h, rgba
@@ -1228,8 +1237,13 @@ end
 function _decode_tiff(bytes::Vector{UInt8})
     w, h, rgba = _tiff_decode_rgba8(bytes)
     img = Array{Float64}(undef, h, w, 4)
-    @inbounds for c in 1:4, x in 1:w, y in 1:h
-        img[y, x, c] = _JPEG_N0F8_TO_FLOAT64[rgba[((y - 1) * w + (x - 1)) * 4 + c] + 1]
+    # Bands of 16 rows keep the row-major source lines in cache while the
+    # column-major output is written in order (3.4x faster at 4096x4096).
+    @inbounds for y0 in 1:16:h
+        y1 = min(y0 + 15, h)
+        for c in 1:4, x in 1:w, y in y0:y1
+            img[y, x, c] = _JPEG_N0F8_TO_FLOAT64[rgba[((y - 1) * w + (x - 1)) * 4 + c] + 1]
+        end
     end
     return img
 end
@@ -1253,8 +1267,7 @@ a fourth sample) and 32-bit floats, palette images of 1, 2, 4 and 8 bits
 2×1-subsampled YCbCr.
 
 Conversions follow UTIF: samples of more than 8 bits keep their high byte;
-32-bit RGB floats are clamped to [0, 1] and sRGB-encoded (the whole buffer is
-byte-swapped when any word read as little-endian is negative), while 32-bit
+32-bit RGB floats are clamped to [0, 1] and sRGB-encoded, while 32-bit
 greyscale floats are scaled by 255 and wrapped modulo 256 without encoding;
 8-bit greyscale drops an alpha sample; CMYK is `(255 - c) (255 - k) / 255`
 per channel, and the last pixel of 4-sample CMYK has alpha 0 as in UTIF;
@@ -1267,7 +1280,11 @@ decoder, so JPEG pixels differ by small rounding and chroma-upsampling
 amounts, and for Deflate strips that inflate to more than about 16 times
 their compressed size: UTIF's inflater stops short there and three.js
 returns the rest of the strip as transparent black, while these strips are
-inflated completely. Beyond three.js, planar (`PlanarConfiguration = 2`) images and the
+inflated completely, and for 32-bit floats, which are read in the file's byte
+order: UTIF reads greyscale floats as little-endian and guesses the byte order
+of RGB floats (it byte-swaps every word when one reads as negative), so
+three.js scrambles big-endian float images and little-endian RGB images that
+hold a negative sample. Beyond three.js, planar (`PlanarConfiguration = 2`) images and the
 floating-point predictor are decoded; three.js throws on the first and
 ignores the second. 2-bit white-is-zero and 4-bit black-is-zero images, which
 UTIF leaves transparent black, are scaled like the other depths.
@@ -1275,10 +1292,17 @@ UTIF leaves transparent black, are scaled like the other depths.
 Malformed and unsupported files raise an `ArgumentError`, including those
 three.js decodes to scrambled or blank pixels: old-style JPEG and the raw
 camera compressions, LogLuv, YCbCr subsampling other than 2×1, greyscale with
-extra samples (other than 8-bit black-is-zero), big-endian 32-bit greyscale
-floats, BigTIFF, and strips or tiles that do not cover the image
+extra samples (other than 8-bit black-is-zero), 32-bit integer samples,
+BigTIFF, and strips or tiles that do not cover the image
 or lie outside the file. Tags of a type UTIF cannot read (which make
 three.js throw) are ignored.
+
+To bound memory on hostile files, the image's packed sample data may be at
+most a fixed multiple of the file size: 2 for uncompressed data, 64 for
+PackBits, 2560 for LZW, 1032 for Deflate, 1024 for JPEG, 32 for ThunderScan
+and 4096 for CCITT, plus 2^20 pixels for compressed data; larger images raise
+an `ArgumentError`. The result takes 32 bytes per pixel, and decoding peaks
+at about 40 bytes per pixel.
 """
 load_tiff(path::AbstractString) = _decode_tiff(read(path))
 
@@ -1749,24 +1773,28 @@ end
 
 # The gain map resampled to the SDR size as three.js gets it from
 # `drawImage` on a 2D canvas (UltraHDRLoader.js:651-668). Browsers do not
-# specify that filter; this is the one Chromium's canvas (Skia) applies by
-# default, bilinear with pixel centres at half-integers and edges clamped:
-# the source position in 16.16 fixed point, weights of 4 bits, the weighted
-# sum truncated. Against Chromium (headless shell 1243) canvas output it is
-# exact for 8x6 -> 32x24, 8x6 -> 13x7, 16x12 -> 32x24, 32x24 -> 8x6 and
-# 32x24 -> 1024x768, and off by 1 to 3 levels in 0.03 % (256x192 ->
-# 1001x751), 0.65 % (32x24 -> 333x250) and 1.0 % (256x192 -> 100x75) of
-# the samples.
+# specify that filter; this is the one Chromium's software canvas (Skia,
+# `willReadFrequently`) applies by default: bilinear with pixel centres at
+# half-integers and edges clamped, 4-bit weights and the weighted sum
+# truncated. Source columns advance from the first column's Float32 position
+# in 32.32 fixed point by the Float64 step src/dst; rows are mapped directly
+# in 16.16. Against Chromium (headless shell 1243) canvas output of noise
+# images this is exact for 9 of 11 aspect-preserving sizes tested (100x75
+# from 256x192, 1203x802 from 300x200, 192x144 from 64x48, 2048x1536 from
+# 512x384, 148x116 from 37x29, 32x24 from 96x72, 51x39 from 17x13, 1000x500
+# from 250x125, 404x304 from 101x76); 483x322 from 120x80 and 2000x1500
+# from 40x30 differ in 0.29 % and 0.61 % of the samples (by up to 16 levels
+# on noise, a source texel apart). three.js rejects other sizes.
 function _uhdr_resample(gm::Array{UInt8,3}, H::Int, W::Int)
     h, w, _ = size(gm)
     (h, w) == (H, W) && return gm
-    # 16.16 source position of each destination centre: (first texel, second
-    # texel, 4-bit weight of the second)
-    taps(n, src) = map(1:n) do i
-        f = floor(Int, ((i - 0.5) * (src / n) - 0.5) * 65536)
-        (clamp(f >> 16, 0, src - 1) + 1, clamp((f >> 16) + 1, 0, src - 1) + 1, (f >> 12) & 15)
-    end
-    tx, ty = taps(W, w), taps(H, h)
+    # (first texel, second texel, 4-bit weight of the second) from a 16.16 position
+    tap(f, src) = (clamp(f >> 16, 0, src - 1) + 1, clamp((f >> 16) + 1, 0, src - 1) + 1, (f >> 12) & 15)
+    xscale = w / W
+    x0 = floor(Int, Float64(0.5f0 * Float32(xscale) - 0.5f0) * 4294967296.0)
+    dx = floor(Int, xscale * 4294967296.0)
+    tx = [tap(fld(x0 + (i - 1) * dx, 65536), w) for i in 1:W]
+    ty = [tap(floor(Int, ((i - 0.5) * (h / H) - 0.5) * 65536), h) for i in 1:H]
     out = Array{UInt8}(undef, H, W, 3)
     @inbounds for c in 1:3, x in 1:W
         xa, xb, wx = tx[x]
@@ -1864,8 +1892,10 @@ branch for it that never matches a well-formed segment, so files with only
 ISO metadata raise an `ArgumentError`, as three.js throws on them.
 
 Differences from three.js: the gain map is resampled here with the bilinear
-filter Chromium's canvas uses (three.js leaves it to the browser, and browsers
-differ); APP1 segments other than XMP (such
+filter of Chromium's software canvas, which three.js gets in Chromium (three.js
+leaves the filter to the browser's `drawImage`, and other browsers differ;
+for a few size ratios Chromium picks a neighbouring source texel in under 1 %
+of the samples); APP1 segments other than XMP (such
 as Exif) are ignored, where three.js tries to parse them as XML and throws.
 Files whose base rendition is HDR (`hdrgm:BaseRenditionIsHDR="True"`), which
 three.js does not implement (it treats them as SDR), raise an
@@ -2266,7 +2296,7 @@ function _mo_decode_index_sequence(src::AbstractVector{UInt8}, count::Int, isz::
     _mo_check_index_size(isz)
     n = length(src)
     # header, one byte per index and a 4-byte tail
-    n < 1 + count + 4 && _mo_malformed("index sequence", -2)
+    count > n - 5 && _mo_malformed("index sequence", -2)   # n < 1 + count + 4, without overflow
     src[1] & 0xf0 == 0xd0 || _mo_malformed("index sequence", -1)
     src[1] & 0x0f > 0x01 && _mo_malformed("index sequence", -1)
     safe_end = n - 3                         # index of the tail
