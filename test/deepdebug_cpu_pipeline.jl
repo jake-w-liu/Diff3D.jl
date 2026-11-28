@@ -460,3 +460,89 @@ _smooth_frame!(target, scene, camera, cache) =
         end
     end
 end
+
+# A user-defined group node that counts how often its transform is read, so a
+# test can tell one scene traversal from a walk to the root per drawable.
+mutable struct _CountingGroup <: AbstractObject3D
+    position::Vec3{Float64}
+    rotation::Euler{Float64}
+    scale::Vec3{Float64}
+    parent::Union{Nothing,AbstractObject3D}
+    children::Vector{AbstractObject3D}
+    visible::Bool
+    name::String
+    id::Int
+    render_order::Float64
+end
+
+const _COUNTING_GROUP_READS = Threads.Atomic{Int}(0)
+
+_CountingGroup() = _CountingGroup(Vec3(0.1, 0.0, 0.0), Euler(0.0, 0.2, 0.0),
+                                  Vec3(1.0, 1.0, 1.0), nothing, AbstractObject3D[],
+                                  true, "counting", 0, 0.0)
+
+function Diff3D.get_position(node::_CountingGroup)
+    Threads.atomic_add!(_COUNTING_GROUP_READS, 1)
+    return node.position
+end
+Diff3D.get_rotation(node::_CountingGroup) = node.rotation
+Diff3D.get_scale(node::_CountingGroup) = node.scale
+Diff3D.get_children(node::_CountingGroup) = node.children
+Diff3D.get_parent(node::_CountingGroup) = node.parent
+Diff3D.is_visible(node::_CountingGroup) = node.visible
+Diff3D.set_parent!(node::_CountingGroup, parent) = (node.parent = parent)
+
+function _counting_group_scene(count)
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.3))
+    group = _CountingGroup()
+    add!(scene, group)
+    for index in 1:count
+        mesh = Mesh(BoxGeometry(width=0.2, height=0.2, depth=0.2), MeshLambertMaterial())
+        mesh.position = Vec3(0.3index - 1.0, 0.0, 0.0)
+        mesh.cast_shadow = true
+        mesh.receive_shadow = true
+        add!(group, mesh)
+    end
+    instances = InstancedMesh(BoxGeometry(width=0.1, height=0.1, depth=0.1),
+                              MeshLambertMaterial(), 2)
+    instances.cast_shadow = true
+    add!(group, instances)
+    for light in (DirectionalLight(), PointLight())
+        light.position = Vec3(1.0, 3.0, 2.0)
+        light.cast_shadow = true
+        add!(scene, light)
+    end
+    return scene
+end
+
+function _counted_reads(frame, scene)
+    frame(scene)
+    Threads.atomic_xchg!(_COUNTING_GROUP_READS, 0)
+    frame(scene)
+    return _COUNTING_GROUP_READS[]
+end
+
+@testset "shadowed render! and soft_render_scene reuse one traversal's world matrices (RP-5)" begin
+    # three.js updates every matrixWorld once per frame (Object3D
+    # updateMatrixWorld, called from WebGLRenderer.render) and the shadow pass
+    # reads object.matrixWorld. Transform reads of a shared ancestor must not
+    # grow with the number of drawables below it.
+    camera = _pipeline_camera(z=4.0)
+    frames = [
+        "render! shadows, cached" => scene -> render!(
+            RenderTarget(24, 24), scene, camera; shadows=true, shadow_resolution=16,
+            cache=RenderCache()),
+        "render! shadows, uncached" => scene -> render!(
+            RenderTarget(24, 24), scene, camera; shadows=true, shadow_resolution=16),
+        "soft_render_scene" => scene -> soft_render_scene(scene, camera, 16, 16),
+        "soft_render_scene, workspace" => scene -> soft_render_scene(
+            scene, camera, 16, 16; workspace=SoftRenderSceneWorkspace()),
+    ]
+    for (name, frame) in frames
+        few = _counted_reads(frame, _counting_group_scene(2))
+        many = _counted_reads(frame, _counting_group_scene(12))
+        @test many == few
+        many == few || @info "ancestor transform reads" name few many
+    end
+end

@@ -140,7 +140,17 @@ mutable struct SoftRenderSceneWorkspace
     skinning_matrices::Vector{Mat4{Float64}}
     instanced::Vector{InstancedMesh}
     instanced_materials::Vector{_InstancedMaterialState}
+    mesh_worlds::Vector{Mat4{Float64}}
+    instanced_worlds::Vector{Mat4{Float64}}
 end
+
+SoftRenderSceneWorkspace(vertices, faces, colors, face_colors, soft, meshes, lights,
+                         morph_meshes, morph_positions, skinned, skinned_meshes,
+                         skinning_matrices, instanced, instanced_materials) =
+    SoftRenderSceneWorkspace(vertices, faces, colors, face_colors, soft, meshes, lights,
+                             morph_meshes, morph_positions, skinned, skinned_meshes,
+                             skinning_matrices, instanced, instanced_materials,
+                             Mat4{Float64}[], Mat4{Float64}[])
 
 SoftRenderSceneWorkspace(vertices, faces, colors, face_colors, soft, meshes, lights) =
     SoftRenderSceneWorkspace(vertices, faces, colors, face_colors, soft, meshes, lights,
@@ -1336,11 +1346,11 @@ end
 end
 
 function _soft_append_instances!(vertices, faces, colors, face_colors,
-                                  object::InstancedMesh, materials::Vector{M},
+                                  object::InstancedMesh, base::Mat4{Float64},
+                                  materials::Vector{M},
                                   lights, camera_position, view, ortho_dir,
                                   vertex_offset::Int, face_offset::Int) where {M<:AbstractMaterial}
     geo = _instanced_geometry(object)
-    base = compute_world_matrix(object)
     mirrored = _world_mirrors_faces(base)
     for index in eachindex(object.instance_matrices)
         world = base*object.instance_matrices[index]
@@ -1379,28 +1389,43 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
 
     scene_workspace = workspace isa SoftRenderSceneWorkspace ? workspace : nothing
     _update_scene_lods!(scene, camera)
-    meshes = scene_workspace === nothing ? collect_meshes(scene) :
-        _collect_meshes_into!(scene_workspace.meshes, scene)
+    # One traversal computes every world matrix (three.js updateMatrixWorld
+    # once per frame) instead of a walk to the root per object.
+    meshes = scene_workspace === nothing ? Mesh[] : scene_workspace.meshes
+    mesh_worlds = scene_workspace === nothing ? Mat4{Float64}[] : scene_workspace.mesh_worlds
+    instanced = scene_workspace === nothing ? InstancedMesh[] : scene_workspace.instanced
+    instanced_worlds = scene_workspace === nothing ? Mat4{Float64}[] :
+        scene_workspace.instanced_worlds
+    _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                           instanced_worlds, scene)
     layer_mask = _object_layer_mask(camera)
-    _filter_object_layers!(meshes, nothing, layer_mask)
+    _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     if scene_workspace === nothing
         _prepare_morph_render_meshes!(meshes)
-        _append_skinned_render_meshes!(meshes,scene,SkinnedMesh[]; layer_mask=layer_mask)
+        _append_skinned_render_meshes_worlds!(meshes, mesh_worlds, scene;
+                                              layer_mask=layer_mask)
     else
         _prepare_morph_render_meshes!(meshes, scene_workspace.morph_meshes,
                                       scene_workspace.morph_positions)
-        _append_skinned_render_meshes!(meshes,scene,scene_workspace.skinned,
-            scene_workspace.skinned_meshes,scene_workspace.skinning_matrices,
-            scene_workspace.morph_positions; layer_mask=layer_mask)
+        _append_skinned_render_meshes_worlds!(meshes, mesh_worlds, scene,
+            scene_workspace.skinned, scene_workspace.skinned_meshes,
+            scene_workspace.skinning_matrices, scene_workspace.morph_positions;
+            layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes)
-    instanced = scene_workspace === nothing ? _collect_instanced_into!(InstancedMesh[],scene) :
-        _collect_instanced_into!(scene_workspace.instanced,scene)
-    _filter_object_layers!(instanced,nothing,layer_mask)
+    _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     for object in instanced
         _validate_instanced_mesh(object,"soft_render_scene")
     end
-    filter!(_instanced_triangle_drawable,instanced)
+    kept = 0
+    for index in eachindex(instanced)
+        _instanced_triangle_drawable(instanced[index]) || continue
+        kept += 1
+        instanced[kept] = instanced[index]
+        instanced_worlds[kept] = instanced_worlds[index]
+    end
+    resize!(instanced, kept)
+    resize!(instanced_worlds, kept)
     instance_materials = scene_workspace === nothing ? _InstancedMaterialState[] : scene_workspace.instanced_materials
     _prepare_instanced_material_states!(instance_materials, instanced)
     lights = scene_workspace === nothing ? _collect_lights_into!(SceneLight[], scene, layer_mask) :
@@ -1450,8 +1475,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     vert_offset = 0
     face_offset = 0
 
-    for mesh in meshes
-        world_mat = compute_world_matrix(mesh)
+    for (mesh, world_mat) in zip(meshes, mesh_worlds)
         geo = _mesh_geometry(mesh)
         vert_offset,face_offset = _soft_append_geometry!(all_verts,all_faces,all_colors,face_colors,
             geo,world_mat,mesh.material,lights,camera_position,view,ortho_dir,vert_offset,face_offset)
@@ -1462,7 +1486,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         materials = _instanced_materials!(instance_materials,slot,object,
             _instanced_material(object),object.instance_colors)
         vert_offset,face_offset = _soft_append_instances!(all_verts,all_faces,all_colors,face_colors,
-            object,materials,lights,camera_position,view,ortho_dir,vert_offset,face_offset)
+            object,instanced_worlds[slot],materials,lights,camera_position,view,ortho_dir,
+            vert_offset,face_offset)
     end
 
     soft_render(all_verts, all_faces, all_colors, vp, width, height, config;
