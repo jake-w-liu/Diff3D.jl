@@ -106,6 +106,18 @@ _xml_id(doc::_XMLDoc, name::AbstractString) = get(doc.name_ids, name, 0)
 @inline _xml_name_char(b::UInt8) =
     _xml_name_start(b) || UInt8('0') <= b <= UInt8('9') || b == UInt8('-') || b == UInt8('.')
 
+# Byte classes as 256-entry tables, so the scanning loops test one load per byte.
+_xml_byte_table(pred) = ntuple(k -> pred(UInt8(k - 1)), 256)
+const _XML_NAME_CHAR = _xml_byte_table(_xml_name_char)
+# Bytes that end a run of plain character data: markup, references, CR, the
+# ']' of a ']]>', a control character and the first byte of U+FFFE / U+FFFF.
+const _XML_TEXT_STOP = _xml_byte_table(b -> b == UInt8('<') || b == UInt8('&') || b == UInt8(']') ||
+                                            b == 0xef || (b < 0x20 && b != 0x09 && b != 0x0a))
+# The same for attribute values, which also stop at quotes and whitespace
+# (normalised to spaces).
+const _XML_ATTR_STOP = _xml_byte_table(b -> b == UInt8('"') || b == UInt8('\'') || b == UInt8('<') ||
+                                            b == UInt8('&') || b == 0xef || b < 0x20)
+
 function _xml_find(src::String, pat::String, from::Int)
     r = findnext(pat, src, from)
     r === nothing && return 0
@@ -226,8 +238,10 @@ end
     (j <= n && _xml_name_start(@inbounds bytes[j])) || return (j, 0, 0)
     colons = 0
     colon = 0
-    @inbounds while j <= n && _xml_name_char(bytes[j])
-        if bytes[j] == UInt8(':')
+    @inbounds while j <= n
+        b = bytes[j]
+        _XML_NAME_CHAR[b + 1] || break
+        if b == UInt8(':')
             colons += 1
             colon == 0 && (colon = j)
         end
@@ -374,13 +388,17 @@ function _xml_parse(text::AbstractString, context::AbstractString)
             entity = false
             while j <= n
                 bj = bytes[j]
+                if !_XML_TEXT_STOP[bj + 1]
+                    j += 1
+                    continue
+                end
                 bj == UInt8('<') && break
                 if bj == UInt8('&') || bj == 0x0d
                     entity = true
                 elseif bj == UInt8(']')
                     j + 2 <= n && bytes[j + 1] == UInt8(']') && bytes[j + 2] == UInt8('>') &&
                         _fmt_error("$context: ']]>' in character data")
-                elseif (bj < 0x20 || bj == 0xef) && _xml_bad_char(bytes, j, n)
+                elseif _xml_bad_char(bytes, j, n)
                     _fmt_error("$context: invalid character in character data")
                 end
                 j += 1
@@ -528,13 +546,18 @@ function _xml_parse(text::AbstractString, context::AbstractString)
                 v = j + 1
                 entity = false
                 k = v
-                while k <= n && bytes[k] != q
+                while k <= n
                     bk = bytes[k]
+                    if !_XML_ATTR_STOP[bk + 1]
+                        k += 1
+                        continue
+                    end
+                    bk == q && break
                     bk == UInt8('<') &&
                         _fmt_error("$context: '<' in the value of attribute $aname")
                     if bk == UInt8('&') || bk == 0x09 || bk == 0x0a || bk == 0x0d
                         entity = true
-                    elseif (bk < 0x20 || bk == 0xef) && _xml_bad_char(bytes, k, n)
+                    elseif _xml_bad_char(bytes, k, n)
                         _fmt_error("$context: invalid character in the value of attribute $aname")
                     end
                     k += 1
