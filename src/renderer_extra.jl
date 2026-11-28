@@ -1659,6 +1659,38 @@ function _render_pooled_smooth_meshes!(rt::RenderTarget, meshes::Vector{Mesh},
     return nothing
 end
 
+# The opaque meshes `render_pooled!` and `render_tiled!` draw, split into the
+# flat and per-pixel lists and sorted nearest first by bounding-sphere centre
+# depth, then object id, exactly as `render!` sorts its opaque lists
+# (three.js painterSortStable, WebGLRenderLists.js:1-29). With depth testing
+# or writing disabled, or at equal depths, the draw order decides a pixel.
+function _sorted_opaque_meshes!(cache::RenderCache, meshes::Vector{Mesh},
+                                worlds::Vector{Mat4{Float64}}, view::Mat4)
+    flat = cache.opaque_flat
+    flat_worlds = cache.opaque_flat_worlds
+    smooth = cache.smooth_meshes
+    smooth_worlds = cache.smooth_worlds
+    empty!(flat); empty!(flat_worlds); empty!(smooth); empty!(smooth_worlds)
+    @inbounds for i in eachindex(meshes)
+        mesh = meshes[i]
+        mat = _mesh_material(mesh)
+        (is_transparent_material(mat) || material_wireframe(mat)) && continue
+        if _mesh_is_flat(mesh, :flat)
+            push!(flat, mesh); push!(flat_worlds, worlds[i])
+        else
+            push!(smooth, mesh); push!(smooth_worlds, worlds[i])
+        end
+    end
+    # Rebuilt each frame as in `render!`: geometry may change between frames.
+    empty!(cache.bound_geometries)
+    empty!(cache.bounds)
+    bounds_cache = (cache.bound_geometries, cache.bounds)
+    _sort_meshes_by_depth!(flat, flat_worlds, view, true, cache.mesh_depths, bounds_cache)
+    _sort_meshes_by_depth!(smooth, smooth_worlds, view, true, cache.mesh_depths,
+                           bounds_cache)
+    return flat, flat_worlds, smooth, smooth_worlds
+end
+
 """
     render_pooled!(rt, scene, camera, cache; shading=:flat)
 
@@ -1701,19 +1733,18 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     _collect_lights_into!(cache.lights, scene, layer_mask)
     try
         _arm_light_world_cache!(cache.lights)
-        # Ascending (group order, render order) as `render!` draws them; the
-        # traversal order within one key is unchanged.
+        opaque_flat, opaque_flat_worlds, smooth_meshes, smooth_worlds =
+            _sorted_opaque_meshes!(cache, cache.meshes, cache.mesh_worlds, view)
+        # Ascending (group order, render order) as `render!` draws them, each
+        # bucket front to back.
         order_count, order_keys = _render_order_buckets(cache.mesh_depths, cache.meshes,
                                                         cache.instanced)
         for order_bucket in 1:order_count
-            for i in eachindex(cache.meshes)
-                mesh = cache.meshes[i]
+            for i in eachindex(opaque_flat)
+                mesh = opaque_flat[i]
                 _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) ||
                     continue
-                mat = _mesh_material(mesh)
-                (!is_transparent_material(mat) && !material_wireframe(mat)) || continue
-                _mesh_is_flat(mesh, :flat) || continue
-                _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, cache.mesh_worlds[i],
+                _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, opaque_flat_worlds[i],
                                                        cache.lights, proj, view, near,
                                                        camera_position, cache.tri, cache.clipped,
                                                        cache.sx, cache.sy, cache.sz, cache.colors,
@@ -1734,7 +1765,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                     rt, im, instanced_slot, base, cache, proj, view, near, camera_position,
                     ortho_dir)
             end
-            _render_pooled_smooth_meshes!(rt, cache.meshes, cache.mesh_worlds, cache.lights,
+            _render_pooled_smooth_meshes!(rt, smooth_meshes, smooth_worlds, cache.lights,
                                           proj, view, near, camera_position, ortho_dir, cache,
                                           1, rt.height, order_keys, order_bucket, order_count)
         end
@@ -3797,12 +3828,8 @@ function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
     return nothing
 end
 
-# The opaque flat meshes and triangle instances `_render_tiled_band!` draws
-# through the flat pooled rasterizer.
-@inline _tiled_flat_mesh(mesh::Mesh) =
-    (mat = _mesh_material(mesh);
-     !material_wireframe(mat) && !is_transparent_material(mat) && _mesh_is_flat(mesh, :flat))
-
+# The triangle instances `_render_tiled_band!` draws through the flat pooled
+# rasterizer.
 @inline _tiled_flat_instanced(im::InstancedMesh) =
     (mat = _instanced_material(im);
      _instanced_triangle_drawable(im) && !is_transparent_material(mat) &&
@@ -3967,15 +3994,11 @@ function _prepare_tiled_draws!(shared::RenderCache, thread_caches::Vector{Render
     empty!(weights)
     resize!(mesh_draw, length(meshes))
     resize!(instanced_draw, length(instanced))
+    # `meshes` is the sorted opaque flat list the bands draw.
     @inbounds for i in eachindex(meshes)
-        mesh = meshes[i]
-        if _tiled_flat_mesh(mesh)
-            push!(jobs, (i, 0))
-            push!(weights, length(_draw_face_range(_mesh_geometry(mesh))))
-            mesh_draw[i] = length(jobs)
-        else
-            mesh_draw[i] = 0
-        end
+        push!(jobs, (i, 0))
+        push!(weights, length(_draw_face_range(_mesh_geometry(meshes[i]))))
+        mesh_draw[i] = length(jobs)
     end
     @inbounds for slot in eachindex(instanced)
         im = instanced[slot]
@@ -4050,20 +4073,21 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
     sy = thread_cache.sy
     sz = thread_cache.sz
     colorbuf = thread_cache.colors
-    # Ascending (group order, render order) as `render!` draws its opaque pass.
+    shared = thread_caches[1]
+    opaque_flat = shared.opaque_flat
+    opaque_flat_worlds = shared.opaque_flat_worlds
+    # Ascending (group order, render order) as `render!` draws its opaque pass,
+    # each bucket front to back.
     for order_bucket in 1:order_count
-        for i in eachindex(meshes)
-            mesh = meshes[i]
+        for i in eachindex(opaque_flat)
+            mesh = opaque_flat[i]
             _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
-            mat = _mesh_material(mesh)
-            material_wireframe(mat) && continue
-            (is_transparent_material(mat) || !_mesh_is_flat(mesh, :flat)) && continue
             if records !== nothing
                 _replay_tiled_draw!(rt, records.tiled_draws[records.tiled_mesh_draw[i]],
                                     thread_caches, ylo, yhi)
                 continue
             end
-            _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, mesh_worlds[i],
+            _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, opaque_flat_worlds[i],
                                                    lights, proj, view, near, camera_position,
                                                    tri, clipped, sx, sy, sz, colorbuf,
                                                    1, rt.width, ylo, yhi, ortho_dir,
@@ -4099,7 +4123,8 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
                 ortho_dir, ylo, yhi, thread_cache.smooth_tri,
                 thread_cache.smooth_clipped, thread_cache.smooth_iw)
         end
-        _render_pooled_smooth_meshes!(rt, meshes, mesh_worlds, lights, proj, view, near,
+        _render_pooled_smooth_meshes!(rt, shared.smooth_meshes, shared.smooth_worlds,
+                                      lights, proj, view, near,
                                       camera_position, ortho_dir, thread_cache, ylo, yhi,
                                       order_keys, order_bucket, order_count)
         # Same order as `render!`: opaque mesh wireframes after the smooth pass,
@@ -4319,6 +4344,8 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         _instanced_materials!(instanced_material_states, instanced_slot, im,
                               mat, im.instance_colors)
     end
+    opaque_flat, opaque_flat_worlds, _, _ =
+        _sorted_opaque_meshes!(shared_cache, meshes, mesh_worlds, view)
     wireframe_items = _tiled_transparent_wireframe_items!(
         shared_cache.transparent_items, meshes, mesh_worlds, instanced,
         instanced_worlds, view, frustum_from_matrix(proj * view),
@@ -4333,7 +4360,8 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         # directly, as `render_pooled!` does.
         records = if active_tiles > 1
             _prepare_tiled_draws!(shared_cache, thread_caches, thread_count, rt,
-                                  meshes, mesh_worlds, instanced, instanced_worlds,
+                                  opaque_flat, opaque_flat_worlds, instanced,
+                                  instanced_worlds,
                                   lights, proj, view, near, camera_position, ortho_dir)
             shared_cache
         else

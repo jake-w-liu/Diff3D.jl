@@ -237,3 +237,79 @@ end
     @test all(iszero, target.color[:, 20:end, :])
     @test any(>(0.05), target.color[:, 1:14, :])
 end
+
+function _order_scenes()
+    scenes = Pair{String,Scene}[]
+    # cross-backend repro_9: an opaque depth_test=false mesh behind a normal
+    # one, added first. render! (and three.js, which draws the opaque list
+    # front to back, WebGLRenderLists.js painterSortStable) draws it last.
+    let s = Scene()
+        overlay = Mesh(BoxGeometry(), MeshBasicMaterial(color=Color3(0.0, 1.0, 0.0),
+                                                        depth_test=false))
+        overlay.position = Vec3(0.2, 0.0, -1.0)
+        near = Mesh(BoxGeometry(), MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0)))
+        near.position = Vec3(0.0, 0.0, 1.0)
+        add!(s, overlay)
+        add!(s, near)
+        push!(scenes, "depth_test=false behind" => s)
+    end
+    # Coplanar planes at equal depth: the later draw wins under LessEqual
+    # (rasterizer.jl `_depth_passes`), and equal depths draw in id order.
+    let s = Scene()
+        second = Mesh(PlaneGeometry(width=2.0, height=2.0),
+                      MeshBasicMaterial(color=Color3(0.0, 0.0, 1.0)))
+        first = Mesh(PlaneGeometry(width=2.0, height=2.0),
+                     MeshBasicMaterial(color=Color3(1.0, 1.0, 0.0)))
+        add!(s, first)
+        add!(s, second)
+        # Reverse the traversal order of the two ids.
+        s.children[1], s.children[2] = s.children[2], s.children[1]
+        push!(scenes, "coplanar" => s)
+    end
+    # Per-pixel and flat meshes with depth_write=false: each list is sorted.
+    let s = _lit_scene()
+        for index in 1:4
+            mesh = Mesh(SphereGeometry(radius=0.6),
+                        MeshPhongMaterial(color=Color3(index / 4, 0.3, 1 - index / 4),
+                                          depth_write=false))
+            mesh.position = Vec3(0.25index - 0.6, 0.0, 0.4index - 1.0)
+            isodd(index) && (mesh.flat_shading = false)
+            add!(s, mesh)
+        end
+        push!(scenes, "depth_write=false stack" => s)
+    end
+    # render_order buckets keep their own front-to-back order.
+    let s = Scene()
+        for index in 1:3
+            mesh = Mesh(PlaneGeometry(width=1.5, height=1.5),
+                        MeshBasicMaterial(color=Color3(index / 3, 1 - index / 3, 0.5),
+                                          depth_test=false))
+            mesh.position = Vec3(0.3index - 0.6, 0.0, -0.5index)
+            mesh.render_order = index == 2 ? 1.0 : 0.0
+            add!(s, mesh)
+        end
+        push!(scenes, "render_order" => s)
+    end
+    return scenes
+end
+
+@testset "render_pooled!/render_tiled! draw opaque meshes in render!'s order (XB-3)" begin
+    camera = first(_parity_cameras())
+    for (name, scene) in _order_scenes()
+        expected = RenderTarget(30, 24)
+        render!(expected, scene, camera)
+        pooled = RenderTarget(30, 24)
+        render_pooled!(pooled, scene, camera, RenderCache())
+        @test pooled.color == expected.color
+        for tiles in (1, 2, 24)
+            tiled = RenderTarget(30, 24)
+            render_tiled!(tiled, scene, camera; tiles=tiles)
+            @test tiled.color == expected.color
+        end
+    end
+    # The repro_9 centre pixel is the green overlay, as in render!.
+    scene = last(first(_order_scenes()))
+    target = RenderTarget(30, 24)
+    render_pooled!(target, scene, camera, RenderCache())
+    @test target.color[12, 15, :] == [0.0, 1.0, 0.0]
+end
