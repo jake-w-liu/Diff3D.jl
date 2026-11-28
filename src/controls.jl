@@ -388,10 +388,15 @@ mutable struct OrbitControls <: AbstractControls
     last_pose_stale::Bool
     # three.js EventDispatcher listeners (see add_event_listener!).
     events::EventDispatcher
-    # The field layout without the event state, which starts empty.
-    OrbitControls(args::Vararg{Any, 55}) =
-        new(args..., _control_view(args[1]), args[2], _control_view(args[1]),
-            false, EventDispatcher())
+end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:55]
+    @eval OrbitControls($(a...)) =
+        OrbitControls($(a...), _control_view($(a[1])), $(a[2]), _control_view($(a[1])),
+                      false, EventDispatcher())
 end
 
 
@@ -1847,10 +1852,15 @@ mutable struct TrackballControls <: AbstractControls
     last_pose_stale::Bool
     # three.js EventDispatcher listeners (see add_event_listener!).
     events::EventDispatcher
-    # The field layout without the event state, which starts empty.
-    TrackballControls(args::Vararg{Any, 47}) =
-        new(args..., args[1].position, args[1].up, Float64(args[1].zoom), false,
-            EventDispatcher())
+end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:47]
+    @eval TrackballControls($(a...)) =
+        TrackballControls($(a...), $(a[1]).position, $(a[1]).up, Float64($(a[1]).zoom), false,
+                          EventDispatcher())
 end
 
 
@@ -3240,9 +3250,13 @@ mutable struct FirstPersonControls <: AbstractControls
     lat_velocity::Float64
     # three.js EventDispatcher listeners (see add_event_listener!).
     events::EventDispatcher
-    # The field layout without the event state, which starts empty.
-    FirstPersonControls(args::Vararg{Any, 33}) =
-        new(args..., EventDispatcher())
+end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:33]
+    @eval FirstPersonControls($(a...)) = FirstPersonControls($(a...), EventDispatcher())
 end
 
 
@@ -4640,9 +4654,13 @@ mutable struct ArcballControls <: AbstractControls
     # dropped when it rolls back (see _arcball_transaction); `nothing` outside
     # a call made with listeners.
     event_queue::Union{Nothing, Vector{Any}}
-    # The field layout without the event state, which starts empty.
-    ArcballControls(args::Vararg{Any, 92}) =
-        new(args..., EventDispatcher(), nothing)
+end
+
+# The field layout without the event state, which starts empty. The
+# arguments are named, not a Vararg tuple: a tuple of more than 32 elements is
+# not inferred, and splatting it boxed every field.
+let a = [Symbol(:arg, i) for i in 1:92]
+    @eval ArcballControls($(a...)) = ArcballControls($(a...), EventDispatcher(), nothing)
 end
 
 
