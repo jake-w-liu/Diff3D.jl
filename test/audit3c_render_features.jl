@@ -763,6 +763,49 @@ end
     @test a.color == b.color
 end
 
+@testset "Displaced proxies keep the render order of their mesh" begin
+    # Two overlapping transparent planes without depth testing, so the draw
+    # order alone decides which lies on top; render_order draws the nearer one
+    # first, against the back-to-front sort. A zero-scale displacement map
+    # leaves the geometry unchanged, so the image must equal the undisplaced
+    # one: a proxy that dropped render_order would be drawn in sort order.
+    flat_map = Texture(fill(0.5, 2, 2, 3); colorspace=:linear, filter=:nearest)
+    camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.0, 0.0, 5.0)
+    function layered(displaced::Bool)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        kw = displaced ? (displacement_map=flat_map, displacement_scale=0.0) : (;)
+        near = Mesh(PlaneGeometry(width=2.0, height=2.0),
+                    MeshLambertMaterial(; color=Color3(1.0, 0.0, 0.0), opacity=0.5,
+                                        transparent=true, depth_test=false,
+                                        emissive=Color3(1.0, 0.0, 0.0), kw...))
+        near.position = Vec3(0.0, 0.0, 1.0); near.render_order = -9
+        far = Mesh(PlaneGeometry(width=2.0, height=2.0),
+                   MeshBasicMaterial(color=Color3(0.0, 0.0, 1.0), opacity=0.5, transparent=true,
+                                     depth_test=false))
+        far.render_order = -5
+        add!(scene, near); add!(scene, far)
+        return scene
+    end
+    for draw in ((t, s) -> render!(t, s, camera),
+                 (t, s) -> render!(t, s, camera; shading=:smooth),
+                 (t, s) -> render!(t, s, camera; cache=RenderCache()))
+        a = RenderTarget(16, 16); draw(a, layered(true))
+        b = RenderTarget(16, 16); draw(b, layered(false))
+        @test a.color == b.color
+        # render_order -9 < -5: the near red plane is drawn first, blue over
+        # it; at render order 0 the near plane would sort last.
+        @test a.color[8, 8, 3] > a.color[8, 8, 1]
+    end
+    group = Group(); group.render_order = 4
+    mesh = Mesh(PlaneGeometry(), MeshLambertMaterial(displacement_map=flat_map))
+    mesh.render_order = -3
+    add!(group, mesh)
+    proxies = Diff3D._prepare_displaced_render_meshes!([mesh])
+    @test proxies[1] !== mesh
+    @test Diff3D._render_order_key(proxies[1]) == Diff3D._render_order_key(mesh) == (4.0, -3.0)
+end
+
 @testset "displacement_map in the WebGL export and on instances" begin
     texture = _displacement_texture()
     material = MeshLambertMaterial(displacement_map=texture, displacement_scale=0.8,
