@@ -1098,6 +1098,11 @@ Squared distance between the segments `a` and `b` and their closest points
 (three.js `Line3.distanceSqToLine3`, after Ericson's Real-Time Collision
 Detection 5.1.9, with its `1e-16` degenerate-segment threshold and the start
 of `a` as the choice for parallel segments).
+
+When both segments are points (squared lengths at most `1e-16`) the closest
+points are `a.start` and `b.start`. three.js returns the same distance but
+leaves `a.start - b.start` in its first closest-point target (Line3.js
+`c1.copy(p1); c2.copy(p2); c1.sub(c2)`), which is not a point of `a`.
 """
 function line3_distance_sq_to_line3(l1::Line3, l2::Line3)
     epsilon = 1e-8 * 1e-8
@@ -1253,8 +1258,11 @@ plane_from_json(json::AbstractDict) = Plane(vec3_from_array(json["normal"]), jso
 `Spherical.makeSafe`).
 """
 function spherical_make_safe(s::Spherical)
+    # three.js EPS = 0.000001; the bounds take phi's floating-point type so a
+    # Float32 Spherical stays Float32 (Float64 bounds are the three.js values).
+    F = float(typeof(s.phi))
     eps = 0.000001
-    return Spherical(s.radius, _js_clamp(s.phi, eps, π - eps), s.theta)
+    return Spherical(s.radius, _js_clamp(s.phi, convert(F, eps), convert(F, π - eps)), s.theta)
 end
 
 # ========================== Triangle ==========================
@@ -2360,7 +2368,12 @@ has the same order dependence). The hull is the exact hull of the points:
 beyond-face tests use exact orientation predicates, whereas three.js discards
 points within `tolerance` of a face, so a point that far outside a face can be
 a vertex here but not in three.js. Four or more points that are all coplanar
-raise `ArgumentError` (three.js builds a degenerate hull from them).
+raise `ArgumentError` (three.js builds a degenerate hull from them, or for
+collinear points throws a `TypeError`). For points in general position the
+faces are three.js's, but a face can start at a different corner, so its
+normal and constant can differ from three.js's in the last bits and a query
+exactly on the boundary (an origin on a face, a ray through an edge or
+corner) can be decided the other way.
 
 [`convex_hull_faces`](@ref) and [`convex_hull_vertices`](@ref) return the
 faces as triangles and the hull's corner points.

@@ -582,8 +582,11 @@ Orthographic projection of the box `left`..`right`, `bottom`..`top`,
 `near`..`far` (three.js `Matrix4.makeOrthographic`, which takes `top` before
 `bottom`). `coordinate_system` is the clip-space depth range: `:webgl` for
 `[-1, 1]` or `:webgpu` for `[0, 1]`; `reversed_depth=true` maps `near` to 1
-and `far` to 0, as three.js does for a reversed depth buffer. Bounds must be
-finite and distinct.
+and `far` to 0, as three.js does for a reversed depth buffer (the same depth
+terms for both coordinate systems, as in three.js). The defaults give the
+matrix of earlier releases. Bounds must be finite and distinct and the
+coefficients representable; otherwise `ArgumentError`, as for an unknown
+`coordinate_system`.
 """
 function mat4_orthographic(left, right, bottom, top, near, far;
                            coordinate_system::Symbol=:webgl, reversed_depth::Bool=false)

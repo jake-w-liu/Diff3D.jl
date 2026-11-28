@@ -1717,6 +1717,15 @@ end
     @test near(Diff3D.line3_apply_matrix4(Line3(Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492), Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492)), Mat4((1.2061535124666989, -2.080139657482505, 0.681829210370779, -3.675562529824674, -4.694030440878123, -1.6183390188962221, -0.5677661951631308, -3.717781372833997, -3.5440027597360313, -3.993530091829598, -4.340793646406382, 4.994351796340197, 3.7346798414364457, -2.7216006675735116, 1.5070105926133692, 3.1290251994505525))), Line3(Vec3(0.30805742216545706, -0.03502852301362395, -0.20441325393134158), Vec3(0.30805742216545706, -0.03502852301362395, -0.20441325393134158)))
     @test same(Diff3D.line3_equals(Line3(Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492), Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492)), Line3(Vec3(0.8159833634272218, 0.35180019680410624, 2.004036195576191), Vec3(0.4215969447977841, 2.0954599184915423, 2.035864540375769))), false)
     @test same(Diff3D.line3_equals(Line3(Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492), Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492)), Line3(Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492), Vec3(-2.013620948418975, -3.587315957993269, 2.123439200222492))), true)
+    # Both segments are points. three.js r186 under Node returns 25 with
+    # c1 = (-3, -4, 0) = p1 - p2 and c2 = (4, 6, 3) (Line3.js "Both segments
+    # degenerate into points": c1.copy(p1); c2.copy(p2); c1.sub(c2)). The
+    # distance is three.js's; the first closest point is p1 itself (Ericson
+    # 5.1.9), the deviation documented at line3_distance_sq_to_line3.
+    point_a = Line3(Vec3(1.0, 2.0, 3.0), Vec3(1.0, 2.0, 3.0))
+    point_b = Line3(Vec3(4.0, 6.0, 3.0), Vec3(4.0, 6.0, 3.0))
+    @test Diff3D.line3_distance_sq_to_line3(point_a, point_b) ===
+          (25.0, Vec3(1.0, 2.0, 3.0), Vec3(4.0, 6.0, 3.0))
 end
 
 @testset "Plane, Sphere and Box3 members match three.js r186" begin
@@ -1811,6 +1820,15 @@ end
     @test same(Diff3D.spherical_make_safe(Spherical(2.0, 3.1415925535897933, 0.3)), (2.0, 3.141591653589793, 0.3))
     @test same(Diff3D.spherical_make_safe(Spherical(2.0, -1.0, 0.3)), (2.0, 0.000001, 0.3))
     @test same(Diff3D.spherical_make_safe(Spherical(2.0, 4.0, 0.3)), (2.0, 3.141591653589793, 0.3))
+    # Float32 stays Float32: the clamped phi is three.js's double result
+    # (0.000001 and 3.141591653589793 above) rounded to Float32, which is
+    # Math.fround of those values under Node (9.999999974752427e-7 and
+    # 3.1415915489196777).
+    @test Diff3D.spherical_make_safe(Spherical(2.0f0, 0.0f0, 0.3f0)) ===
+          Spherical(2.0f0, Float32(9.999999974752427e-7), 0.3f0)
+    @test Diff3D.spherical_make_safe(Spherical(2.0f0, 4.0f0, 0.3f0)) ===
+          Spherical(2.0f0, Float32(3.1415915489196777), 0.3f0)
+    @test Diff3D.spherical_make_safe(Spherical(2.0f0, 0.5f0, 0.3f0)) === Spherical(2.0f0, 0.5f0, 0.3f0)
 end
 
 @testset "Triangle members match three.js r186" begin
