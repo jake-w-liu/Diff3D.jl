@@ -1480,3 +1480,241 @@ function ray_intersect_triangle(ray::Ray, a::Vec3, b::Vec3, c::Vec3,
     (det > 0 ? t_scaled < 0 : t_scaled > 0) && return nothing
     return ray_at(ray, t_scaled / det)
 end
+
+# ========================== SphericalHarmonics3 ==========================
+# three.js src/math/SphericalHarmonics3.js.
+
+"""
+    SphericalHarmonics3(coefficients)
+    SphericalHarmonics3()
+    SphericalHarmonics3(probe::LightProbe)
+
+Second-order spherical harmonics: nine coefficients, each a `Vec3` or a
+`Color3`, in three.js order L00, L1-1, L10, L11, L2-2, L2-1, L20, L21, L22
+(three.js `SphericalHarmonics3`). `coefficients` is a tuple or vector of nine
+values of one kind; their element types are promoted. `SphericalHarmonics3()`
+is nine zero `Vec3{Float64}` (three.js `new SphericalHarmonics3()` and
+`zero`), and `zero(sh)` zeros any value. `SphericalHarmonics3(probe)` returns
+the `sh` coefficients a [`LightProbe`](@ref) stores, as `Color3{Float64}`.
+`SphericalHarmonics3{C}(sh)` converts the coefficients to kind `C` (for example
+`Color3{Float64}` from `Vec3`). `sh[i]` is coefficient `i` (1-based).
+
+The value is immutable: the three.js methods that change `this` return a new
+value here ([`sh3_add`](@ref), [`sh3_add_scaled`](@ref), [`sh3_scale`](@ref),
+[`sh3_lerp`](@ref)); [`sh3_at`](@ref), [`sh3_irradiance_at`](@ref),
+[`sh3_basis_at`](@ref), [`sh3_equals`](@ref), [`sh3_from_array`](@ref) and
+[`sh3_to_array`](@ref) cover the rest.
+"""
+struct SphericalHarmonics3{C<:Union{Vec3,Color3}}
+    coefficients::NTuple{9,C}
+end
+
+@inline _sh3_parts(c::Vec3) = (c.x, c.y, c.z)
+@inline _sh3_parts(c::Color3) = (c.r, c.g, c.b)
+@inline _sh3_rebuild(::Vec3, x, y, z) = Vec3(x, y, z)
+@inline _sh3_rebuild(::Color3, r, g, b) = Color3(r, g, b)
+@inline _sh3_convert(::Type{V}, c) where {V<:Vec3} = V(_sh3_parts(c)...)
+@inline _sh3_convert(::Type{C}, c) where {C<:Color3} = C(_sh3_parts(c)...)
+
+function SphericalHarmonics3(coefficients::Union{Tuple,AbstractVector})
+    length(coefficients) == 9 || throw(ArgumentError(
+        "SphericalHarmonics3 needs nine coefficients, got $(length(coefficients))"))
+    values = ntuple(i -> coefficients[firstindex(coefficients) + i - 1], Val(9))
+    if all(c -> c isa Vec3, values)
+        T = promote_type(map(c -> typeof(c.x), values)...)
+        return SphericalHarmonics3(map(c -> _sh3_convert(Vec3{T}, c), values))
+    elseif all(c -> c isa Color3, values)
+        T = promote_type(map(c -> typeof(c.r), values)...)
+        return SphericalHarmonics3(map(c -> _sh3_convert(Color3{T}, c), values))
+    end
+    throw(ArgumentError(
+        "SphericalHarmonics3 coefficients must be nine Vec3 or nine Color3 values"))
+end
+SphericalHarmonics3() = SphericalHarmonics3(ntuple(_ -> Vec3(0.0, 0.0, 0.0), Val(9)))
+SphericalHarmonics3{C}(sh::SphericalHarmonics3) where {C<:Union{Vec3,Color3}} =
+    SphericalHarmonics3(map(c -> _sh3_convert(C, c), sh.coefficients))
+SphericalHarmonics3(probe::LightProbe) = SphericalHarmonics3(probe.sh)
+
+Base.zero(sh::SphericalHarmonics3) = SphericalHarmonics3(map(
+    c -> _sh3_rebuild(c, map(zero, _sh3_parts(c))...), sh.coefficients))
+Base.getindex(sh::SphericalHarmonics3, i::Integer) = sh.coefficients[i]
+
+# Per-coefficient `a + b * s`, the order of Vector3/Color addScaledVector
+# (`this.x += v.x * s`).
+@inline function _sh3_add_scaled(a, b, s)
+    pa, pb = _sh3_parts(a), _sh3_parts(b)
+    return _sh3_rebuild(a, pa[1] + pb[1] * s, pa[2] + pb[2] * s, pa[3] + pb[3] * s)
+end
+@inline function _sh3_add(a, b)
+    pa, pb = _sh3_parts(a), _sh3_parts(b)
+    return _sh3_rebuild(a, pa[1] + pb[1], pa[2] + pb[2], pa[3] + pb[3])
+end
+@inline function _sh3_scaled(a, s)
+    pa = _sh3_parts(a)
+    return _sh3_rebuild(a, pa[1] * s, pa[2] * s, pa[3] * s)
+end
+# Vector3.lerp / Color.lerp: this.x += (v.x - this.x) * alpha.
+@inline function _sh3_lerp(a, b, alpha)
+    pa, pb = _sh3_parts(a), _sh3_parts(b)
+    return _sh3_rebuild(a, pa[1] + (pb[1] - pa[1]) * alpha, pa[2] + (pb[2] - pa[2]) * alpha,
+                        pa[3] + (pb[3] - pa[3]) * alpha)
+end
+@inline _sh3_float(sh::SphericalHarmonics3, normal::Vec3) =
+    float(promote_type(typeof(_sh3_parts(sh.coefficients[1])[1]), typeof(normal.x)))
+
+"""
+    sh3_at(sh, normal) -> coefficient kind
+
+Radiance of `sh` in the direction `normal`, assumed unit length (three.js
+`SphericalHarmonics3.getAt`): the coefficients weighted by
+[`sh3_basis_at`](@ref)`(normal)`, accumulated in three.js's order. The result
+is a `Vec3` or `Color3` like the coefficients.
+"""
+function sh3_at(sh::SphericalHarmonics3, normal::Vec3)
+    F = _sh3_float(sh, normal)
+    x, y, z = normal.x, normal.y, normal.z
+    c = sh.coefficients
+    # SphericalHarmonics3.js getAt: band 0, then bands 1 and 2 by addScaledVector.
+    t = _sh3_scaled(c[1], convert(F, 0.282095))
+    t = _sh3_add_scaled(t, c[2], convert(F, 0.488603) * y)
+    t = _sh3_add_scaled(t, c[3], convert(F, 0.488603) * z)
+    t = _sh3_add_scaled(t, c[4], convert(F, 0.488603) * x)
+    t = _sh3_add_scaled(t, c[5], convert(F, 1.092548) * (x * y))
+    t = _sh3_add_scaled(t, c[6], convert(F, 1.092548) * (y * z))
+    t = _sh3_add_scaled(t, c[7], convert(F, 0.315392) * (convert(F, 3.0) * z * z - one(F)))
+    t = _sh3_add_scaled(t, c[8], convert(F, 1.092548) * (x * z))
+    t = _sh3_add_scaled(t, c[9], convert(F, 0.546274) * (x * x - y * y))
+    return t
+end
+
+"""
+    sh3_irradiance_at(sh, normal) -> coefficient kind
+
+Irradiance (radiance convolved with the cosine lobe) of `sh` for a surface with
+unit normal `normal` (three.js `SphericalHarmonics3.getIrradianceAt`, the same
+weights as `shGetIrradianceAt` in lights_pars_begin.glsl.js). For a
+[`LightProbe`](@ref) built from `sh` it is the term the probe adds before
+`intensity`.
+"""
+function sh3_irradiance_at(sh::SphericalHarmonics3, normal::Vec3)
+    F = _sh3_float(sh, normal)
+    x, y, z = normal.x, normal.y, normal.z
+    c = sh.coefficients
+    # SphericalHarmonics3.js getIrradianceAt; doubling a constant is exact.
+    t = _sh3_scaled(c[1], convert(F, 0.886227))
+    t = _sh3_add_scaled(t, c[2], convert(F, 2.0 * 0.511664) * y)
+    t = _sh3_add_scaled(t, c[3], convert(F, 2.0 * 0.511664) * z)
+    t = _sh3_add_scaled(t, c[4], convert(F, 2.0 * 0.511664) * x)
+    t = _sh3_add_scaled(t, c[5], convert(F, 2.0 * 0.429043) * x * y)
+    t = _sh3_add_scaled(t, c[6], convert(F, 2.0 * 0.429043) * y * z)
+    t = _sh3_add_scaled(t, c[7], convert(F, 0.743125) * z * z - convert(F, 0.247708))
+    t = _sh3_add_scaled(t, c[8], convert(F, 2.0 * 0.429043) * x * z)
+    t = _sh3_add_scaled(t, c[9], convert(F, 0.429043) * (x * x - y * y))
+    return t
+end
+
+"""
+    sh3_basis_at(normal) -> NTuple{9}
+
+The nine real spherical-harmonic basis values at the unit direction `normal`
+(three.js static `SphericalHarmonics3.getBasisAt`, which fills an array).
+"""
+function sh3_basis_at(normal::Vec3)
+    F = float(typeof(normal.x))
+    x, y, z = normal.x, normal.y, normal.z
+    return (convert(F, 0.282095),
+            convert(F, 0.488603) * y, convert(F, 0.488603) * z, convert(F, 0.488603) * x,
+            convert(F, 1.092548) * x * y, convert(F, 1.092548) * y * z,
+            convert(F, 0.315392) * (convert(F, 3.0) * z * z - one(F)),
+            convert(F, 1.092548) * x * z, convert(F, 0.546274) * (x * x - y * y))
+end
+
+"""
+    sh3_add(a, b) -> SphericalHarmonics3
+    sh3_add_scaled(a, b, s) -> SphericalHarmonics3
+    sh3_scale(sh, s) -> SphericalHarmonics3
+    sh3_lerp(a, b, alpha) -> SphericalHarmonics3
+
+Coefficient-wise `a + b`, `a + b * s`, `sh * s` and `a + (b - a) * alpha`
+(three.js `SphericalHarmonics3.add`, `addScaledSH`, `scale`, `lerp`, in the
+same operation order). The result keeps the coefficient kind of the first
+argument.
+"""
+sh3_add(a::SphericalHarmonics3, b::SphericalHarmonics3) =
+    SphericalHarmonics3(map(_sh3_add, a.coefficients, b.coefficients))
+@doc (@doc sh3_add)
+sh3_add_scaled(a::SphericalHarmonics3, b::SphericalHarmonics3, s::Real) =
+    SphericalHarmonics3(map((p, q) -> _sh3_add_scaled(p, q, s), a.coefficients, b.coefficients))
+@doc (@doc sh3_add)
+sh3_scale(sh::SphericalHarmonics3, s::Real) =
+    SphericalHarmonics3(map(p -> _sh3_scaled(p, s), sh.coefficients))
+@doc (@doc sh3_add)
+sh3_lerp(a::SphericalHarmonics3, b::SphericalHarmonics3, alpha::Real) =
+    SphericalHarmonics3(map((p, q) -> _sh3_lerp(p, q, alpha), a.coefficients, b.coefficients))
+
+"""
+    sh3_equals(a, b) -> Bool
+
+Whether every coefficient component of `a` equals that of `b` under `==`
+(three.js `SphericalHarmonics3.equals`, which compares with `===`: `0.0` equals
+`-0.0` and NaN equals nothing). The coefficient kinds may differ.
+"""
+function sh3_equals(a::SphericalHarmonics3, b::SphericalHarmonics3)
+    for i in 1:9
+        pa, pb = _sh3_parts(a.coefficients[i]), _sh3_parts(b.coefficients[i])
+        (pa[1] == pb[1] && pa[2] == pb[2] && pa[3] == pb[3]) || return false
+    end
+    return true
+end
+
+"""
+    sh3_from_array(values, offset=0) -> SphericalHarmonics3
+    sh3_to_array(sh) -> Vector
+    sh3_to_array!(dest, sh, offset=0) -> dest
+
+Read nine `Vec3` coefficients from the 27 values starting `offset` elements
+after the first index of `values`, or write the coefficients' 27 components
+in the same layout (three.js `SphericalHarmonics3.fromArray`, `toArray`).
+Reading or writing past the end raises `BoundsError`; a negative `offset`
+raises `ArgumentError`.
+"""
+function sh3_from_array(values::AbstractVector{<:Real}, offset::Integer=0)
+    offset >= 0 || throw(ArgumentError("sh3_from_array offset must be non-negative"))
+    base = firstindex(values) + offset
+    checkbounds(values, base:(base + 26))
+    flat = promote(ntuple(i -> values[base + i - 1], Val(27))...)
+    return SphericalHarmonics3(ntuple(
+        i -> Vec3(flat[3i - 2], flat[3i - 1], flat[3i]), Val(9)))
+end
+@doc (@doc sh3_from_array)
+sh3_to_array(sh::SphericalHarmonics3) = sh3_to_array!(
+    Vector{typeof(_sh3_parts(sh.coefficients[1])[1])}(undef, 27), sh)
+@doc (@doc sh3_from_array)
+function sh3_to_array!(dest::AbstractVector, sh::SphericalHarmonics3, offset::Integer=0)
+    offset >= 0 || throw(ArgumentError("sh3_to_array! offset must be non-negative"))
+    base = firstindex(dest) + offset
+    checkbounds(dest, base:(base + 26))
+    for i in 1:9
+        p = _sh3_parts(sh.coefficients[i])
+        dest[base + 3i - 3] = p[1]
+        dest[base + 3i - 2] = p[2]
+        dest[base + 3i - 1] = p[3]
+    end
+    return dest
+end
+
+# A SphericalHarmonics3 passed as `LightProbe(; sh=...)` is stored as the nine
+# Color3{Float64} values the probe already holds; the storage is unchanged.
+_validated_light_probe_sh(sh::SphericalHarmonics3) =
+    _validated_light_probe_sh(map(c -> _sh3_convert(Color3{Float64}, c), sh.coefficients))
+
+"""
+    LightProbe(sh::SphericalHarmonics3; intensity=1.0, name="LightProbe")
+
+Light probe whose `sh` coefficients are those of `sh`, stored as
+`Color3{Float64}` (three.js `new LightProbe(sh, intensity)`); its `coeffs` term
+is zero. `LightProbe(; sh=...)` also accepts a `SphericalHarmonics3`, and
+`SphericalHarmonics3(probe)` reads the coefficients back.
+"""
+LightProbe(sh::SphericalHarmonics3; intensity=1.0, name="LightProbe") =
+    LightProbe(; sh=sh, intensity=intensity, name=name)
