@@ -1190,3 +1190,367 @@ function radix_sort!(array::AbstractVector; aux=nothing, get=identity, reversed:
     _radix_block!(array, buffer, get, reversed, bins, 0, 0, n)
     return array
 end
+
+# ========================== utils/CameraUtils.js ==========================
+
+# Vector3.normalize: divideScalar( length() || 1 ).
+@inline function _threejs_normalize(v::Vec3{Float64})
+    len = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    inverse = 1 / (iszero(len) || isnan(len) ? 1.0 : len)
+    return Vec3(v.x * inverse, v.y * inverse, v.z * inverse)
+end
+
+"""
+    frame_corners!(camera::PerspectiveCamera, bottom_left, bottom_right, top_left;
+                   estimate_view_frustum=false) -> camera
+
+Orient `camera` and give it the off-axis projection that exactly frames the
+rectangle with the given corners, seen from `camera.position` (three.js
+`CameraUtils.frameCorners`). The rotation (three.js's
+`setFromUnitVectors` construction) is stored in `camera.rotation` and the
+camera becomes `rotation_driven`. three.js writes the projection matrix
+directly; Diff3D computes projections from the camera's parameters, so the
+same frustum (left, right, bottom and top at the near plane from three.js's
+formulas) is encoded as a view offset over the camera's field of view and
+aspect (`camera.view`, see [`set_view_offset!`](@ref)), and
+`projection_matrix(camera)` reproduces three.js's matrix up to rounding.
+With `estimate_view_frustum=true` the field of view is first set to
+three.js's conservative estimate, converted to radians. As in three.js the
+position and corners are used in the camera's parent space.
+
+The browser export rejects cameras with a view offset, so a framed camera
+renders with the CPU renderers only. The eye must lie in front of the
+rectangle (three.js would produce a mirrored frustum otherwise) and the
+corners must span a rectangle; otherwise `ArgumentError`.
+"""
+function frame_corners!(camera::PerspectiveCamera, bottom_left::Vec3, bottom_right::Vec3,
+                        top_left::Vec3; estimate_view_frustum::Bool=false)
+    pa = Vec3{Float64}(bottom_left.x, bottom_left.y, bottom_left.z)
+    pb = Vec3{Float64}(bottom_right.x, bottom_right.y, bottom_right.z)
+    pc = Vec3{Float64}(top_left.x, top_left.y, top_left.z)
+    all(isfinite, (pa.x, pa.y, pa.z, pb.x, pb.y, pb.z, pc.x, pc.y, pc.z)) ||
+        throw(ArgumentError("frame_corners! needs finite corners"))
+    pe = camera.position
+    n = camera.near
+    f = camera.far
+    # CameraUtils.js:41-53.
+    vr = _threejs_normalize(pb - pa)
+    vu = _threejs_normalize(pc - pa)
+    vn = _threejs_normalize(cross(vr, vu))
+    va = pa - pe
+    vb = pb - pe
+    vc = pc - pe
+    d = -dot(va, vn)
+    l = dot(vr, va) * n / d
+    r = dot(vr, vb) * n / d
+    b = dot(vu, va) * n / d
+    t = dot(vu, vc) * n / d
+    (isfinite(d) && d > 0) ||
+        throw(ArgumentError("frame_corners! needs the camera in front of the rectangle (distance $d)"))
+    (isfinite(l) && isfinite(r) && isfinite(b) && isfinite(t) && r > l && t > b) ||
+        throw(ArgumentError("frame_corners! needs corners that span a rectangle"))
+    # CameraUtils.js:56-57.
+    q_up = quat_from_unit_vectors(Vec3(0.0, 1.0, 0.0), vu)
+    q = quat_multiply(quat_from_unit_vectors(quat_rotate_vector(q_up, Vec3(0.0, 0.0, 1.0)), vn), q_up)
+    fov = camera.fov
+    if estimate_view_frustum
+        # CameraUtils.js:73-76, in radians.
+        fov = atan((norm(pb - pa) + norm(pc - pa)) / norm(va)) / min(1.0, camera.aspect)
+        (isfinite(fov) && 0 < fov < π) ||
+            throw(ArgumentError("frame_corners! estimated field of view $fov is not in (0, π)"))
+    end
+    # projection_matrix's off-axis frustum (cameras.jl, PerspectiveCamera.js
+    # updateProjectionMatrix) solved for the view window giving l, r, b, t.
+    zoom = camera.zoom
+    aspect = camera.aspect
+    top0 = n * tan(0.5 * fov) / zoom
+    height0 = 2 * top0
+    width0 = aspect * height0
+    left0 = -0.5 * width0
+    skew = camera.film_offset
+    skew_shift = iszero(skew) ? 0.0 :
+                 n * skew / (camera.film_gauge * min(aspect, 1.0))
+    full_width = aspect
+    full_height = 1.0
+    view = _camera_view(:PerspectiveCamera, full_width, full_height,
+                        (l - skew_shift - left0) * full_width / width0,
+                        (top0 - t) * full_height / height0,
+                        (r - l) * full_width / width0,
+                        (t - b) * full_height / height0)
+    camera.fov = fov
+    camera.view = view
+    camera.rotation = euler_from_quaternion(q, camera.rotation.order)
+    camera.rotation_driven = true
+    return camera
+end
+
+# ========================== utils/SceneUtils.js ==========================
+
+struct _ObjectTraversal{V}
+    root::AbstractObject3D
+end
+
+"""
+    traverse_generator(object)
+    traverse_visible_generator(object)
+    traverse_ancestors_generator(object)
+
+Lazy iterators over a scene graph (three.js `SceneUtils.traverseGenerator`,
+`traverseVisibleGenerator` and `traverseAncestorsGenerator`):
+`traverse_generator` yields `object` and then its descendants depth first in
+child order, as [`traverse`](@ref) visits them; `traverse_visible_generator`
+does the same but skips every invisible node with its subtree; and
+`traverse_ancestors_generator` yields the parent of `object`, its parent, and
+so on to the root. As with the three.js generators, a node's children are read
+when the iteration moves past that node, so the loop body may change them.
+"""
+traverse_generator(object::AbstractObject3D) = _ObjectTraversal{false}(object)
+@doc (@doc traverse_generator)
+traverse_visible_generator(object::AbstractObject3D) = _ObjectTraversal{true}(object)
+
+Base.IteratorSize(::Type{<:_ObjectTraversal}) = Base.SizeUnknown()
+Base.eltype(::Type{<:_ObjectTraversal}) = AbstractObject3D
+
+# State: pending (node, expand) entries; `expand` pushes the node's children.
+function Base.iterate(it::_ObjectTraversal{V},
+                      stack::Vector{Tuple{AbstractObject3D,Bool}}=
+                          Tuple{AbstractObject3D,Bool}[(it.root, false)]) where {V}
+    while !isempty(stack)
+        node, expand = pop!(stack)
+        if expand
+            children = get_children(node)
+            for i in length(children):-1:1
+                push!(stack, (children[i], false))
+            end
+            continue
+        end
+        V && !is_visible(node) && continue
+        push!(stack, (node, true))
+        return node, stack
+    end
+    return nothing
+end
+
+struct _AncestorTraversal
+    object::AbstractObject3D
+end
+
+@doc (@doc traverse_generator)
+traverse_ancestors_generator(object::AbstractObject3D) = _AncestorTraversal(object)
+
+Base.IteratorSize(::Type{_AncestorTraversal}) = Base.SizeUnknown()
+Base.eltype(::Type{_AncestorTraversal}) = AbstractObject3D
+
+function Base.iterate(it::_AncestorTraversal, node::AbstractObject3D=it.object)
+    parent = get_parent(node)
+    parent === nothing && return nothing
+    return parent, parent
+end
+
+# Object3D.copy (Object3D.js:1546-1580) into a Group: the transform, name,
+# visibility, render order and layers; then a clone of each child.
+function _group_copy_object!(group::Group, source::AbstractObject3D)
+    group.name = source.name
+    group.position = get_position(source)
+    group.rotation = get_rotation(source)
+    group.scale = get_scale(source)
+    group.visible = is_visible(source)
+    hasproperty(source, :render_order) && (group.render_order = source.render_order)
+    _copy_object_layers!(group, source)
+    _copy_object_children!(group, source, true)
+    return group
+end
+
+@inline function _euler_from_matrix_rotation(q::Quaternion)
+    # Object3D.quaternion -> rotation (Euler.setFromQuaternion, order XYZ).
+    return euler_from_quaternion(q, :XYZ)
+end
+
+"""
+    create_meshes_from_instanced_mesh(instanced::InstancedMesh) -> Group
+
+A `Group` with one `Mesh` per instance (three.js
+`SceneUtils.createMeshesFromInstancedMesh`): each mesh shares the geometry
+and material and takes the decomposed instance matrix as its position,
+rotation and scale. As in three.js, the group then copies the instanced
+mesh's own transform, name, visibility, render order and layers and receives
+a clone of each of its children; instance colors are not carried over.
+"""
+function create_meshes_from_instanced_mesh(instanced::InstancedMesh)
+    _validate_instanced_mesh(instanced, "create_meshes_from_instanced_mesh")
+    group = Group()
+    for matrix in instanced.instance_matrices
+        mesh = Mesh(instanced.geometry, instanced.material)
+        position, quaternion, scale = mat4_decompose(matrix)
+        mesh.position = position
+        mesh.rotation = _euler_from_matrix_rotation(quaternion)
+        mesh.scale = scale
+        add!(group, mesh)
+    end
+    return _group_copy_object!(group, instanced)
+end
+
+const _MORPH_ATTRIBUTE_PREFIXES = ("morphPosition", "morphNormal", "morphTangent")
+
+"""
+    create_meshes_from_multi_material_mesh(mesh::Mesh) -> Group
+
+Split a mesh whose `material` is a vector into one `Mesh` per draw group
+(three.js `SceneUtils.createMeshesFromMultiMaterialMesh`). As in three.js the
+mesh's geometry is first reordered in place by [`merge_groups!`](@ref); each
+merged group then becomes an unindexed geometry holding its corners'
+positions, normals, UVs and named vertex attributes (morph targets are not
+carried, as three.js copies only `geometry.attributes`), drawn with
+`mesh.material[material_index + 1]`. The group copies the mesh's transform,
+name, visibility, render order and layers and a clone of each child. A mesh
+with a single material is returned unchanged, as three.js does. A group whose
+material index has no material raises `ArgumentError` (three.js would fall
+back to a default material).
+"""
+function create_meshes_from_multi_material_mesh(mesh::Mesh)
+    materials = mesh.material
+    materials isa AbstractVector || return mesh
+    geometry = mesh.geometry
+    geometry isa BufferGeometry ||
+        throw(ArgumentError("create_meshes_from_multi_material_mesh needs a BufferGeometry"))
+    for (_, _, material_index) in geometry.groups
+        0 <= material_index < length(materials) ||
+            throw(ArgumentError("create_meshes_from_multi_material_mesh: no material for index $material_index"))
+    end
+    # SceneUtils.js:71-76: Group.copy( mesh ) (children clones first), then mergeGroups.
+    object = _group_copy_object!(Group(), mesh)
+    merge_groups!(geometry)
+    n = geometry.n_vertices
+    isempty(geometry.normals) ||
+        _vertex_attribute_cover(geometry.normals, 3, n, "create_meshes_from_multi_material_mesh", "normals")
+    isempty(geometry.uvs) ||
+        _vertex_attribute_cover(geometry.uvs, 2, n, "create_meshes_from_multi_material_mesh", "uvs")
+    names = [name for name in keys(geometry.attributes)
+             if !any(prefix -> startswith(String(name), prefix), _MORPH_ATTRIBUTE_PREFIXES)]
+    for name in names
+        attr = geometry.attributes[name]
+        _vertex_attribute_cover(attr.data, attr.item_size, n,
+                                "create_meshes_from_multi_material_mesh", "attribute $name")
+    end
+    for (start, count, material_index) in geometry.groups
+        entries = view(geometry.indices, (3 * (start - 1) + 1):(3 * (start - 1 + count)))
+        m = length(entries)
+        attributes = Dict{Symbol,BufferAttribute}()
+        for name in names
+            attr = geometry.attributes[name]
+            attributes[name] = BufferAttribute(_gather_vertex_data(attr.data, attr.item_size, entries),
+                                               attr.item_size)
+        end
+        part = BufferGeometry(_gather_vertex_data(geometry.positions, 3, entries),
+                              isempty(geometry.normals) ? Float64[] :
+                                  _gather_vertex_data(geometry.normals, 3, entries),
+                              isempty(geometry.uvs) ? Float64[] :
+                                  _gather_vertex_data(geometry.uvs, 2, entries),
+                              collect(1:m), m, count, attributes)
+        add!(object, Mesh(part, materials[material_index + 1]))
+    end
+    return object
+end
+
+"""
+    create_multi_material_object(geometry, materials) -> Group
+
+A `Group` with one `Mesh` per material, all sharing `geometry` (three.js
+`SceneUtils.createMultiMaterialObject`).
+"""
+function create_multi_material_object(geometry, materials::AbstractVector)
+    group = Group()
+    for material in materials
+        add!(group, Mesh(geometry, material))
+    end
+    return group
+end
+
+# Sprite.js:32-46: the shared quad's four corner positions.
+const _SPRITE_QUAD = (Vec3(-0.5, -0.5, 0.0), Vec3(0.5, -0.5, 0.0), Vec3(0.5, 0.5, 0.0),
+                      Vec3(-0.5, 0.5, 0.0))
+
+_reduce_object_vertices(f, value, ::AbstractObject3D) = value
+
+function _reduce_object_vertices(f, value, sprite::Sprite)
+    world = compute_world_matrix(sprite)
+    for corner in _SPRITE_QUAD
+        value = f(value, mat4_transform_point(world, corner))
+    end
+    return value
+end
+
+function _reduce_object_vertices(f, value,
+                                 object::Union{LineObject,LineSegments,LineLoop,PointsObject})
+    geometry = object.geometry
+    geometry isa BufferGeometry || return value
+    _validate_geometry_vertices(geometry, "reduce_vertices")
+    world = compute_world_matrix(object)
+    p = geometry.positions
+    for v in 1:geometry.n_vertices
+        value = f(value, mat4_transform_point(world, Vec3(p[3v - 2], p[3v - 1], p[3v])))
+    end
+    return value
+end
+
+# Mesh.getVertexPosition (Mesh.js:154-194): morph targets, then skinning;
+# a skinned vertex stays in the mesh's bind space (no world matrix).
+function _reduce_object_vertices(f, value, object::Union{Mesh,InstancedMesh,SkinnedMesh})
+    geometry = object.geometry
+    geometry isa BufferGeometry || return value
+    _validate_geometry_vertices(geometry, "reduce_vertices")
+    influences = hasproperty(object, :morph_target_influences) ?
+                 object.morph_target_influences : Float64[]
+    _validate_morph_influences(influences)
+    _validate_morph_position_targets(geometry, influences)
+    skin = object isa SkinnedMesh ? _morphed_skin_palette(object) : nothing
+    world = object isa SkinnedMesh ? Mat4() : compute_world_matrix(object)
+    for v in 1:geometry.n_vertices
+        p = _morphed_vertex(geometry.positions, geometry, influences, _morph_position_symbol, v)
+        if skin === nothing
+            p = mat4_transform_point(world, p)
+        else
+            p = _morphed_bone_transform(object, skin, v, p)
+        end
+        value = f(value, p)
+    end
+    return value
+end
+
+"""
+    reduce_vertices(object, f, initial)
+
+Fold `f(value, vertex)` over the vertices of every visible object with a
+geometry in the subtree of `object` (three.js `SceneUtils.reduceVertices`),
+starting from `initial`, and return the result. Vertices of meshes include
+their morph targets and are in world space; the vertices of a `SkinnedMesh`
+are skinned in its bind space and, as in three.js, not transformed by its
+world matrix. Lines, points and sprites (whose quad is three.js's shared
+sprite geometry) contribute their world-space positions.
+"""
+function reduce_vertices(object::AbstractObject3D, f, initial)
+    value = initial
+    for node in traverse_visible_generator(object)
+        value = _reduce_object_vertices(f, value, node)
+    end
+    return value
+end
+
+"""
+    sort_instanced_mesh!(instanced::InstancedMesh, compare) -> instanced
+
+Reorder the instances (three.js `SceneUtils.sortInstancedMesh`): the
+instance indices `1:count` are sorted stably with the comparator
+`compare(a, b)`, which returns a negative number when instance `a` comes
+first, zero for a tie and a positive number otherwise (as for JavaScript's
+`Array.prototype.sort`, which is stable), and the instance matrices and
+colors are permuted to that order.
+"""
+function sort_instanced_mesh!(instanced::InstancedMesh, compare)
+    count = instanced_count(instanced)
+    tokens = collect(1:count)
+    sort!(tokens; lt=(a, b) -> compare(a, b) < 0, alg=MergeSort)
+    instanced.instance_matrices = instanced.instance_matrices[tokens]
+    instanced.instance_colors = instanced.instance_colors[tokens]
+    return instanced
+end

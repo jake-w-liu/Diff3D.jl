@@ -22,7 +22,15 @@ function mulberry32(seed)
     end
 end
 
-allocation_checks_enabled() = Base.JLOptions().opt_level > 0 && Base.JLOptions().code_coverage == 0
+# 64-bit LCG used to generate morph-target deltas for the Node oracles
+# (Knuth's MMIX constants, top 53 bits).
+function lcg_unit(seed)
+    state = Ref(UInt64(seed))
+    return () -> (state[] = state[] * 6364136223846793005 + 1442695040888963407;
+                  Float64(state[] >> 11) / 2.0^53)
+end
+
+allocation_checks_enabled() =Base.JLOptions().opt_level > 0 && Base.JLOptions().code_coverage == 0
 
 lut_colors(l) = [(c.r, c.g, c.b) for c in l.lut]
 # ImageData byte order: RGBA per row, top row first.
@@ -536,4 +544,165 @@ end
         # Only the 5×256 bin table is allocated.
         @test (@allocated Diff3D.radix_sort!(work; aux)) <= 8192
     end
+end
+
+# ---------------------------------------------------------------------------
+# utils/CameraUtils.js and utils/SceneUtils.js
+# ---------------------------------------------------------------------------
+
+@testset "frame_corners! gives three.js's frameCorners projection and orientation" begin
+    # PerspectiveCamera( 50, 1.5, 0.1, 100 ) at (0.3, 0.5, 4); frameCorners with
+    # corners (-1,-0.5,0), (1.2,-0.4,0.1), (-1.1,0.9,0.05) (CameraUtils.js:34-80).
+    proj = [3.5360793453722903, 0, 0, 0, 0, 5.550493906233996, 0, 0, -0.3827160493827161,
+            -0.49049429657794663, -1.002002002002002, -1, 0, 0, -0.20020020020020018, 0]
+    view = [0.9965079200052082, -0.07120188545089051, -0.04361486988553449, 0,
+            0.06952782059593132, 0.9968263963124661, -0.0387687732315862, 0,
+            0.0462368633243414, 0.03560094272544523, 0.9982959107133444, 0,
+            -0.5186637395968937, -0.6194564034227468, -3.960714795271924, 1]
+    for (estimate, fov_degrees) in ((false, 50.0), (true, 39.85509955025948))
+        camera = PerspectiveCamera(fov=deg2rad(50), aspect=1.5, near=0.1, far=100.0)
+        camera.position = Vec3(0.3, 0.5, 4.0)
+        @test Diff3D.frame_corners!(camera, Vec3(-1.0, -0.5, 0.0), Vec3(1.2, -0.4, 0.1),
+                                    Vec3(-1.1, 0.9, 0.05); estimate_view_frustum=estimate) === camera
+        # Same matrices up to rounding of the view-offset encoding (measured 4.4e-16).
+        @test isapprox(collect(projection_matrix(camera).e), proj; atol=1e-14)
+        @test isapprox(collect(view_matrix(camera).e), view; atol=1e-14)
+        @test camera.rotation_driven
+        @test rad2deg(camera.fov) ≈ fov_degrees rtol = 1e-14
+    end
+    camera = PerspectiveCamera(near=0.1, far=10.0)
+    camera.position = Vec3(0.0, 0.0, -1.0)  # behind the rectangle: mirrored frustum in three.js
+    @test_throws ArgumentError Diff3D.frame_corners!(camera, Vec3(-1.0, -1.0, 0.0), Vec3(1.0, -1.0, 0.0),
+                                                     Vec3(-1.0, 1.0, 0.0))
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    @test_throws ArgumentError Diff3D.frame_corners!(camera, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0),
+                                                     Vec3(-1.0, 1.0, 0.0))
+end
+
+function audit_knot_with_groups()
+    knot = TorusKnotGeometry(radius=1.0, tube=0.3, tubular_segments=24, radial_segments=6)
+    add_group!(knot, 1, 40, 1); add_group!(knot, 41, 60, 0); add_group!(knot, 101, 50, 1)
+    add_group!(knot, 151, 80, 2); add_group!(knot, 231, knot.n_faces - 230, 0)
+    return knot
+end
+
+@testset "SceneUtils mesh conversions match three.js" begin
+    material = MeshBasicMaterial()
+    instanced = InstancedMesh(audit_box(), material, 3)
+    specs = (((1.0, 2.0, 3.0), (0.1, 0.2, 0.3), (1.0, 1.0, 1.0)),
+             ((-0.5, 0.0, 2.0), (1.1, -0.4, 2.0), (2.0, 0.5, 1.5)),
+             ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-1.0, 1.0, 1.0)))
+    for (i, (p, r, s)) in enumerate(specs)
+        set_instance_matrix!(instanced, i, mat4_compose(Vec3(p...), quat_from_euler(r...), Vec3(s...)))
+    end
+    instanced.position = Vec3(0.5, -1.0, 2.0)
+    instanced.rotation = Euler(0.3, 0.0, -0.2)
+    instanced.scale = Vec3(1.0, 2.0, 1.0)
+    instanced.name = "inst"
+    add!(instanced, Object3D())
+    group = Diff3D.create_meshes_from_instanced_mesh(instanced)
+    # SceneUtils.js:29-53: three meshes, then Group.copy adds the child's clone.
+    @test group isa Group && group.name == "inst" && length(group.children) == 4
+    @test all(c -> c isa Mesh && c.geometry === instanced.geometry && c.material === material,
+              group.children[1:3]) && group.children[4] isa Object3D
+    @test group.position == Vec3(0.5, -1.0, 2.0) && group.scale == Vec3(1.0, 2.0, 1.0)
+    # mesh.matrixWorld after group.updateMatrixWorld(); three.js stores the
+    # instance matrices in a Float32Array, hence the 1e-7 tolerance.
+    worlds = ([1.0419935862308114, 0.45548924292406084, -0.025895381745242113, 0, 0.09151064816474991,
+               1.7785592665408485, 0.7111548731045989, 0, 0.1558322053678609, -0.5091094218794736,
+               0.8632750900727955, 0, 2.2747439010214863, 1.668816773374091, 5.965816576185054, 1],
+              [-0.3087735833177388, 1.7955862584038569, 2.0980689742702707, 0, -0.3852183647019337,
+               0.276744521967881, -0.19256199129211835, 0, -1.0617207680387595, -2.38001981444625,
+               -0.0802433390963283, 0, 0.009966711079379187, -1.4961423828333353, 3.940028379098125, 1],
+              [-0.9800665778412416, 0.18979606097868743, 0.05871080169382652, 0, 0.3973386615901224,
+               1.8725867271683985, 0.579258955251031, 0, 3.469446951953614e-18, -0.2955202066613395,
+               0.955336489125606, 0, 0.5, -1, 2, 1])
+    for k in 1:3
+        @test maximum(abs.(collect(compute_world_matrix(group.children[k]).e) .- worlds[k])) <= 1e-7
+    end
+
+    # createMeshesFromMultiMaterialMesh on the knot with five groups: mergeGroups
+    # leaves materials 0, 1, 2 with 354, 270, 240 corners.
+    materials = [MeshBasicMaterial(), MeshBasicMaterial(), MeshBasicMaterial()]
+    multi = Mesh(audit_knot_with_groups(), materials)
+    split = Diff3D.create_meshes_from_multi_material_mesh(multi)
+    @test [c.material for c in split.children] == materials
+    @test [c.geometry.n_vertices for c in split.children] == [354, 270, 240]
+    @test [c.geometry.n_faces for c in split.children] == [118, 90, 80]
+    firsts = ([-0.021267651174183236, 0.871357676493711, 0.15616367729664038],
+              [1.2000091873831065, -0.002099963562919681, -0.001049999281065043],
+              [0.7999981975664829, -0.0005769032749271781, 0.0008652395465320149])
+    sums = (-259.40225594642567, 184.6899246896943, 74.71233125673025)  # left-to-right sums
+    for k in 1:3
+        @test split.children[k].geometry.positions[1:3] == firsts[k]
+        @test foldl(+, split.children[k].geometry.positions) == sums[k]
+    end
+    @test multi.geometry.groups == [(1, 118, 0), (119, 90, 1), (209, 80, 2)]
+    single = Mesh(audit_box(), material)
+    @test Diff3D.create_meshes_from_multi_material_mesh(single) === single
+    bad = Mesh(audit_knot_with_groups(), materials[1:2])
+    @test_throws ArgumentError Diff3D.create_meshes_from_multi_material_mesh(bad)
+
+    shared = audit_box()
+    multi_object = Diff3D.create_multi_material_object(shared, materials)
+    @test length(multi_object.children) == 3 &&
+          all(k -> multi_object.children[k].geometry === shared &&
+                   multi_object.children[k].material === materials[k], 1:3)
+end
+
+@testset "reduce_vertices, sort_instanced_mesh! and traversal iterators match three.js" begin
+    material = MeshBasicMaterial()
+    sphere = SphereGeometry(radius=0.8, width_segments=7, height_segments=5)
+    r = lcg_unit(5)
+    for t in 0:1
+        set_attribute!(sphere, Symbol("morphPosition$t"), [(r() - 0.5) * 0.4 for _ in 1:3sphere.n_vertices], 3)
+        set_attribute!(sphere, Symbol("morphNormal$t"), [(r() - 0.5) * 0.2 for _ in 1:3sphere.n_vertices], 3)
+    end
+    root = Group()
+    root.position = Vec3(1.0, 0.5, -2.0); root.rotation = Euler(0.2, 0.4, -0.1); root.scale = Vec3(1.5, 1.0, 0.5)
+    box = Mesh(audit_box(), material); box.position = Vec3(0.0, 1.0, 0.0); box.rotation = Euler(0.7, 0.0, 0.3)
+    add!(root, box)
+    hidden = Mesh(audit_box(), material); hidden.visible = false; add!(root, hidden)
+    morph = Mesh(sphere, material); morph.morph_target_influences = [0.3, -0.7]
+    morph.position = Vec3(-1.0, 0.0, 0.5); add!(box, morph)
+    points = PointsObject(audit_box(), PointsMaterial()); points.scale = Vec3(2.0, 2.0, 2.0); add!(root, points)
+    sprite = Sprite(SpriteMaterial()); sprite.position = Vec3(3.0, 3.0, 3.0); sprite.scale = Vec3(2.0, 1.0, 1.0)
+    add!(root, sprite)
+    # reduceVertices( root, ( acc, v ) => [ acc0 + x + 2y + 3z, max x, min z, count ] ):
+    # 52 box + 48 morphed sphere + 52 points + 4 sprite corners.
+    reduced = Diff3D.reduce_vertices(root, (acc, v) -> (acc[1] + v.x + 2v.y + 3v.z, max(acc[2], v.x),
+                                                         min(acc[3], v.z), acc[4] + 1), (0.0, -Inf, Inf, 0))
+    @test reduced[4] == 156
+    @test isapprox(reduced[1], -365.5478273159946; rtol=1e-14)
+    @test isapprox(reduced[2], 7.4047189974109235; rtol=1e-14)
+    @test isapprox(reduced[3], -3.838725458678653; rtol=1e-14)
+
+    # sortInstancedMesh by floor(translation x), ties stable: the instance
+    # y translations (original indices) end up as below.
+    instanced = InstancedMesh(audit_box(), material, 8)
+    xs = [2.5, 0.1, 2.9, -1.2, 0.7, 2.0, -1.9, 0.3]
+    for i in 1:8
+        set_instance_matrix!(instanced, i, mat4_translation(xs[i], Float64(i - 1), 0.0))
+        set_instance_color!(instanced, i, Color3(i / 10, 0.0, 0.0))
+    end
+    Diff3D.sort_instanced_mesh!(instanced, (a, b) -> floor(get_instance_matrix(instanced, a).e[13]) -
+                                                     floor(get_instance_matrix(instanced, b).e[13]))
+    @test [get_instance_matrix(instanced, i).e[14] for i in 1:8] == [3, 6, 1, 4, 7, 0, 2, 5]
+    @test [get_instance_color(instanced, i).r for i in 1:8] == [4, 7, 2, 5, 8, 1, 3, 6] ./ 10
+
+    node(name) = (o = Object3D(); o.name = name; o)
+    t, a, b, c, d, e, f = node("r"), node("a"), node("b"), node("c"), node("d"), node("e"), node("f")
+    b.visible = false
+    add!(t, a); add!(t, b); add!(a, c); add!(a, d); add!(b, e); add!(d, f)
+    @test [x.name for x in Diff3D.traverse_generator(t)] == ["r", "a", "c", "d", "f", "b", "e"]
+    @test [x.name for x in Diff3D.traverse_visible_generator(t)] == ["r", "a", "c", "d", "f"]
+    @test [x.name for x in Diff3D.traverse_ancestors_generator(f)] == ["d", "a", "r"]
+    @test isempty(collect(Diff3D.traverse_ancestors_generator(t)))
+    # Children are read when the iteration moves past a node (generator laziness).
+    seen = String[]
+    for x in Diff3D.traverse_generator(t)
+        push!(seen, x.name)
+        x === c && add!(c, node("late"))
+    end
+    @test seen == ["r", "a", "c", "late", "d", "f", "b", "e"]
 end
