@@ -1447,3 +1447,444 @@ function load_hdr_cube_texture(paths::AbstractVector; type::Symbol=:half, colors
     return CubeTexture(ntuple(i -> Texture(images[i]; colorspace=colorspace, min_filter=min_filter,
                                            mag_filter=mag_filter, kwargs...), 6))
 end
+
+# ============================== Ultra HDR ==============================
+# three.js UltraHDRLoader (examples/jsm/loaders/UltraHDRLoader.js): a JPEG
+# whose MPF index (APP2) locates a second JPEG, the gain map, with the gain
+# map metadata in XMP (`hdrgm:` attributes, APP1). The HDR image is the SDR
+# image scaled per channel by 2^(log boost), converted with three.js's sRGB
+# approximation.
+#
+# r186 also has an ISO 21496-1 branch, but it compares the namespace with the
+# bytes from the segment's length field on (UltraHDRLoader.js:216-222,
+# `section[ 2 + j ]` with `section` starting at the 0xFF marker), so it never
+# matches a well-formed segment and three.js reads no ISO metadata; neither
+# does this port.
+
+mutable struct _UltraHDRMeta
+    version::String
+    base_is_hdr::Bool
+    gain_min::Float64
+    gain_max::Float64
+    gamma::Float64
+    offset_sdr::Float64
+    offset_hdr::Float64
+    cap_min::Float64
+    cap_max::Float64
+end
+_UltraHDRMeta() = _UltraHDRMeta("", false, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+
+const _XMP_NAMESPACE = b"http://ns.adobe.com/xap/1.0/\0"
+
+# White space as JavaScript's String.prototype.trim and parseFloat skip it.
+_js_space(c::Char) = isspace(c) || c == '﻿'
+
+# JavaScript `parseFloat`: leading white space, then the longest prefix that
+# is a decimal literal or "Infinity" (with an optional sign); NaN otherwise.
+function _js_parse_float(s::AbstractString)
+    t = String(lstrip(_js_space, s))
+    b = codeunits(t)
+    n = length(b)
+    i = 1
+    sign = 1.0
+    if i <= n && (b[i] == UInt8('+') || b[i] == UInt8('-'))
+        b[i] == UInt8('-') && (sign = -1.0)
+        i += 1
+    end
+    startswith(SubString(t, i), "Infinity") && return sign * Inf
+    isdig(k) = k <= n && UInt8('0') <= b[k] <= UInt8('9')
+    j = i
+    digits = 0
+    while isdig(j); j += 1; digits += 1; end
+    if j <= n && b[j] == UInt8('.')
+        j += 1
+        while isdig(j); j += 1; digits += 1; end
+    end
+    digits == 0 && return NaN
+    if j <= n && (b[j] == UInt8('e') || b[j] == UInt8('E'))
+        k = j + 1
+        k <= n && (b[k] == UInt8('+') || b[k] == UInt8('-')) && (k += 1)
+        if isdig(k)
+            while isdig(k); k += 1; end
+            j = k
+        end
+    end
+    lit = String(b[i:(j - 1)])
+    return sign * parse(Float64, startswith(lit, ".") ? "0" * lit : lit)
+end
+
+# JavaScript `Number(string)`: trimmed; empty is 0; 0x/0o/0b integers; else
+# the whole string must be a decimal literal or "Infinity".
+function _js_number(s::AbstractString)
+    t = String(strip(_js_space, s))
+    isempty(t) && return 0.0
+    for (pre, base) in (("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2))
+        if startswith(t, pre)
+            digits = t[3:end]
+            v = isempty(digits) ? nothing : tryparse(BigInt, digits; base=base)
+            return v === nothing ? NaN : Float64(v)
+        end
+    end
+    sign = startswith(t, "-") ? -1.0 : 1.0
+    body = startswith(t, "-") || startswith(t, "+") ? t[2:end] : t
+    body == "Infinity" && return sign * Inf
+    occursin(r"^([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$", body) || return NaN
+    return sign * parse(Float64, startswith(body, ".") ? "0" * body : body)
+end
+
+const _XML_ENTITIES = Dict("lt" => '<', "gt" => '>', "amp" => '&', "quot" => '"', "apos" => '\'')
+
+# An attribute value with its references replaced and white space normalized
+# (XML 1.0 section 3.3.3).
+function _xml_attribute_value(s::AbstractString)
+    io = IOBuffer()
+    i = firstindex(s)
+    while i <= lastindex(s)
+        c = s[i]
+        if c == '&'
+            j = findnext(';', s, i)
+            j === nothing && _image_format_error("XMP attribute has an unterminated entity reference")
+            name = s[nextind(s, i):prevind(s, j)]
+            if startswith(name, "#")
+                v = startswith(name, "#x") ? tryparse(UInt32, name[3:end]; base=16) : tryparse(UInt32, name[2:end])
+                (v === nothing || !isvalid(Char, v) || v == 0) &&
+                    _image_format_error("XMP attribute has an invalid character reference &$name;")
+                write(io, Char(v))
+            else
+                haskey(_XML_ENTITIES, name) || _image_format_error("XMP attribute uses an undefined entity &$name;")
+                write(io, _XML_ENTITIES[name])
+            end
+            i = nextind(s, j)
+        else
+            write(io, c in ('\t', '\n', '\r') ? ' ' : c)
+            i = nextind(s, i)
+        end
+    end
+    return String(take!(io))
+end
+
+_xml_name_char(c::Char) = !(isspace(c) || c in ('/', '>', '=', '<', '"', '\''))
+
+# The elements of an XML document as (qualified name, attributes) in document
+# order. Malformed XML raises an ArgumentError: a browser DOMParser returns a
+# parser-error document whose content depends on the browser.
+function _xml_elements(s::String)
+    elems = Tuple{String,Dict{String,String}}[]
+    stack = String[]
+    n = ncodeunits(s)
+    bad(msg) = _image_format_error("XMP metadata is not well-formed XML: $msg")
+    skip_space(p) = (while p <= n && isspace(s[p]); p = nextind(s, p); end; p)
+    i = 1
+    while i <= n
+        j = findnext('<', s, i)
+        j === nothing && break
+        rest = SubString(s, j)
+        if startswith(rest, "<!--")
+            k = findnext("-->", s, j + 4); k === nothing && bad("unterminated comment"); i = last(k) + 1
+        elseif startswith(rest, "<![CDATA[")
+            k = findnext("]]>", s, j + 9); k === nothing && bad("unterminated CDATA section"); i = last(k) + 1
+        elseif startswith(rest, "<?")
+            k = findnext("?>", s, j + 2); k === nothing && bad("unterminated processing instruction"); i = last(k) + 1
+        elseif startswith(rest, "<!")
+            k = findnext('>', s, j + 2); k === nothing && bad("unterminated declaration"); i = k + 1
+        elseif startswith(rest, "</")
+            k = findnext('>', s, j + 2); k === nothing && bad("unterminated end tag")
+            name = strip(s[(j + 2):prevind(s, k)])
+            (isempty(stack) || stack[end] != name) && bad("mismatched end tag </$name>")
+            pop!(stack)
+            i = k + 1
+        else
+            p = j + 1
+            q = p
+            while q <= n && _xml_name_char(s[q]); q = nextind(s, q); end
+            q == p && bad("empty element name")
+            name = s[p:prevind(s, q)]
+            attrs = Dict{String,String}()
+            p = q
+            closed = false
+            while true
+                p = skip_space(p)
+                p > n && bad("unterminated start tag <$name")
+                if s[p] == '>'
+                    p += 1
+                    break
+                elseif s[p] == '/'
+                    (p + 1 <= n && s[p + 1] == '>') || bad("stray / in <$name")
+                    p += 2
+                    closed = true
+                    break
+                end
+                a = p
+                while p <= n && _xml_name_char(s[p]); p = nextind(s, p); end
+                a == p && bad("bad attribute in <$name")
+                aname = s[a:prevind(s, p)]
+                p = skip_space(p)
+                (p <= n && s[p] == '=') || bad("attribute $aname has no value")
+                p = skip_space(p + 1)
+                (p <= n && (s[p] == '"' || s[p] == '\'')) || bad("attribute $aname is not quoted")
+                e = findnext(s[p], s, p + 1)
+                e === nothing && bad("unterminated value of $aname")
+                raw = s[(p + 1):prevind(s, e)]
+                occursin('<', raw) && bad("< in the value of $aname")
+                haskey(attrs, aname) && bad("duplicate attribute $aname")
+                attrs[aname] = _xml_attribute_value(raw)
+                p = e + 1
+            end
+            isempty(stack) && !isempty(elems) && bad("more than one root element")
+            push!(elems, (name, attrs))
+            closed || push!(stack, name)
+            i = p
+        end
+    end
+    isempty(stack) || bad("unclosed element <$(stack[end])>")
+    isempty(elems) && bad("no root element")
+    return elems
+end
+
+# UltraHDRLoader._parseXMPMetadata (UltraHDRLoader.js:538-590): the XML
+# between the first '<' and the last '>' of the segment (decoded as UTF-8); a
+# packet with a `Container:Directory` element is the primary image's
+# descriptor and is skipped; otherwise the attributes of the first
+# `rdf:Description` set every field, with three.js's defaults and
+# conversions (OffsetSDR/HDR are multiplied by 64).
+function _uhdr_parse_xmp!(meta::_UltraHDRMeta, section::AbstractVector{UInt8})
+    text = String(copy(section))
+    isvalid(text) || (text = String(map(c -> isvalid(c) ? c : '�', collect(text))))
+    a = findfirst('<', text)
+    b = findlast('>', text)
+    (a === nothing || b === nothing || b < a) && _image_format_error("XMP packet has no XML")
+    elems = _xml_elements(text[a:b])
+    any(e -> e[1] == "Container:Directory", elems) && return meta
+    k = findfirst(e -> e[1] == "rdf:Description", elems)
+    k === nothing && _image_format_error("XMP gain map packet has no rdf:Description element")
+    for e in elems
+        startswith(e[1], "hdrgm:") &&
+            _image_format_error("XMP gain map field $(e[1]) is given as an element; only attribute values (one channel) are supported")
+    end
+    attrs = elems[k][2]
+    getattr(name) = get(attrs, name, nothing)
+    # `parseFloat( attr || default )`: a missing or empty attribute gives the default
+    pf(name, default) = (v = getattr(name); v === nothing || isempty(v) ? default : _js_parse_float(v))
+    # `parseFloat( attr / ( 1 / 64 ) )`: null / (1/64) is 0, else Number(attr) * 64
+    off(name) = (v = getattr(name); v === nothing ? 0.0 : _js_number(v) / (1 / 64))
+    v = getattr("hdrgm:Version")
+    meta.version = v === nothing ? "" : v
+    meta.base_is_hdr = getattr("hdrgm:BaseRenditionIsHDR") == "True"
+    meta.gain_min = pf("hdrgm:GainMapMin", 0.0)
+    meta.gain_max = pf("hdrgm:GainMapMax", 1.0)
+    meta.gamma = pf("hdrgm:Gamma", 1.0)
+    meta.offset_sdr = off("hdrgm:OffsetSDR")
+    meta.offset_hdr = off("hdrgm:OffsetHDR")
+    meta.cap_min = pf("hdrgm:HDRCapacityMin", 0.0)
+    meta.cap_max = pf("hdrgm:HDRCapacityMax", 1.0)
+    return meta
+end
+
+# The MPF entries (UltraHDRLoader.js:243-304) read at the fixed positions
+# three.js uses, relative to the APP2 length field: primary size and offset
+# at 60 and 64, gain map size and offset at 76 and 80, in the byte order of
+# the MP header; the gain map offset is relative to that header.
+function _uhdr_mpf(d::AbstractVector{UInt8}, section_offset::Int, n::Int, off::Int)
+    length(d) >= 84 || _image_format_error("Ultra HDR MPF segment at byte $off is truncated")
+    le = d[7] == 0x49 && d[8] == 0x49 && d[9] == 0x2a && d[10] == 0x00
+    rd(p) = le ? Int(d[p + 1]) | Int(d[p + 2]) << 8 | Int(d[p + 3]) << 16 | Int(d[p + 4]) << 24 :
+                 Int(d[p + 1]) << 24 | Int(d[p + 2]) << 16 | Int(d[p + 3]) << 8 | Int(d[p + 4])
+    psize, poff = rd(60), rd(64)
+    gsize, goff = rd(76), rd(80) + section_offset + 6
+    (poff + psize <= n && goff + gsize <= n) || _image_format_error("Ultra HDR MPF entries point outside the file")
+    return (poff + 1):(poff + psize), (goff + 1):(goff + gsize)
+end
+
+# UltraHDRLoader.parse (UltraHDRLoader.js:112-348): the marker scan, which
+# runs over the whole file (both JPEGs, entropy-coded data included), parsing
+# the APP1 and APP2 segments in file order. Returns the metadata and the two
+# JPEG byte ranges.
+function _uhdr_scan(bytes::Vector{UInt8})
+    n = length(bytes)
+    at(p) = p <= n ? Int(bytes[p]) : 0     # 1-based; an undefined byte is 0 in `<<` and `|`
+    meta = _UltraHDRMeta()
+    primary = nothing
+    gainmap = nothing
+    nx = length(_XMP_NAMESPACE)
+    off = 0                                 # 0-based, as in three.js
+    while off < n - 1
+        if bytes[off + 1] != 0xff
+            off += 1
+            continue
+        end
+        marker = bytes[off + 2]
+        if marker == 0xd8
+            off += 2
+        elseif marker == 0xe0 || marker == 0xe1 || marker == 0xe2
+            seg_end = off + 2 + ((at(off + 3) << 8) | at(off + 4))
+            seg_end <= n ||
+                _image_format_error("Ultra HDR APP$(marker - 0xe0) segment at byte $off runs past the end of the file")
+            section = view(bytes, (off + 1):seg_end)
+            if marker == 0xe1
+                length(section) >= 4 + nx && view(section, 5:(4 + nx)) == _XMP_NAMESPACE &&
+                    _uhdr_parse_xmp!(meta, section)
+            elseif marker == 0xe2
+                # three.js reads 4 bytes after the length field (DataView RangeError otherwise)
+                length(section) >= 8 || _image_format_error("Ultra HDR APP2 segment at byte $off is truncated")
+                if view(section, 5:8) == b"MPF\0"
+                    primary, gainmap = _uhdr_mpf(view(section, 3:length(section)), off + 2, n, off)
+                end
+            end
+            off = seg_end
+        elseif 0xc0 <= marker <= 0xfe && marker != 0xd9 && !(0xd0 <= marker <= 0xd7)
+            off += 2 + ((at(off + 3) << 8) | at(off + 4))
+        else
+            off += 2
+        end
+    end
+    isempty(meta.version) && _image_format_error("not a valid Ultra HDR image: no gain map metadata version")
+    (primary === nothing || gainmap === nothing) &&
+        _image_format_error("Ultra HDR image has no MPF index locating the primary and gain map images")
+    return meta, primary, gainmap
+end
+
+# The gain map resampled to the SDR size as three.js gets it from
+# `drawImage` on a 2D canvas (UltraHDRLoader.js:651-668). Browsers do not
+# specify that filter; this is the one Chromium's canvas (Skia) applies by
+# default, bilinear with pixel centres at half-integers and edges clamped:
+# the source position in 16.16 fixed point, weights of 4 bits, the weighted
+# sum truncated. Against Chromium (headless shell 1243) canvas output it is
+# exact for 8x6 -> 32x24, 8x6 -> 13x7, 16x12 -> 32x24, 32x24 -> 8x6 and
+# 32x24 -> 1024x768, and off by 1 to 3 levels in 0.03 % (256x192 ->
+# 1001x751), 0.65 % (32x24 -> 333x250) and 1.0 % (256x192 -> 100x75) of
+# the samples.
+function _uhdr_resample(gm::Array{UInt8,3}, H::Int, W::Int)
+    h, w, _ = size(gm)
+    (h, w) == (H, W) && return gm
+    # 16.16 source position of each destination centre: (first texel, second
+    # texel, 4-bit weight of the second)
+    taps(n, src) = map(1:n) do i
+        f = floor(Int, ((i - 0.5) * (src / n) - 0.5) * 65536)
+        (clamp(f >> 16, 0, src - 1) + 1, clamp((f >> 16) + 1, 0, src - 1) + 1, (f >> 12) & 15)
+    end
+    tx, ty = taps(W, w), taps(H, h)
+    out = Array{UInt8}(undef, H, W, 3)
+    @inbounds for c in 1:3, x in 1:W
+        xa, xb, wx = tx[x]
+        for y in 1:H
+            ya, yb, wy = ty[y]
+            v = Int(gm[ya, xa, c]) * (16 - wx) * (16 - wy) + Int(gm[ya, xb, c]) * wx * (16 - wy) +
+                Int(gm[yb, xa, c]) * (16 - wx) * wy + Int(gm[yb, xb, c]) * wx * wy
+            out[y, x, c] = UInt8(v >> 8)
+        end
+    end
+    return out
+end
+
+# UltraHDRLoader.js:33-40 (SRGB_TO_LINEAR) and _srgbToLinear (:592-611).
+const _UHDR_SRGB_TO_LINEAR = [(i * 0.003717127 + 0.0521327014)^2.4 for i in 0:1023]
+@inline function _uhdr_srgb_to_linear(v::Float64)
+    v < 10.31475 && return v * 0.000303527
+    v < 1024 && return @inbounds _UHDR_SRGB_TO_LINEAR[unsafe_trunc(Int, v) + 1]
+    return (v * 0.003717127 + 0.0521327014)^2.4
+end
+
+# _applyGainmapToSDR (UltraHDRLoader.js:682-740) on 8-bit SDR and gain map
+# samples of one size. The boost depends only on the channel and the gain map
+# sample, so it is tabulated: 2^(logBoost * weight), or 1 where that exponent
+# is 0, with logBoost = min + (max - min) * (g / 255)^(1 / gamma).
+function _uhdr_apply(meta::_UltraHDRMeta, sdr::Array{UInt8,3}, gm::Array{UInt8,3}, half::Bool)
+    H, W, _ = size(sdr)
+    max_boost = 1.8^(meta.cap_max * 0.5)
+    weight = min(max((log2(max_boost) - meta.cap_min) / (meta.cap_max - meta.cap_min), 0.0), 1.0)
+    isnan(weight) &&
+        _image_format_error("Ultra HDR gain map metadata gives no display weight (HDRCapacityMin = HDRCapacityMax = 0)")
+    gmin, gmax, gamma = meta.gain_min, meta.gain_max, meta.gamma
+    inv_gamma = 1.0 / gamma
+    boost = Vector{Float64}(undef, 256)
+    for g in 0:255
+        gv = g * 0.00392156862745098
+        rec = gamma == 1.0 ? gv : gv^inv_gamma
+        lb = gmin + (gmax - gmin) * rec
+        boost[g + 1] = lb * weight == 0.0 ? 1.0 : 2.0^(lb * weight)
+    end
+    out = Array{Float64}(undef, H, W, 3)
+    osdr, ohdr = meta.offset_sdr, meta.offset_hdr
+    @inbounds for c in 1:3
+        for x in 1:W, y in 1:H
+            hdr = (Float64(sdr[y, x, c]) + osdr) * boost[Int(gm[y, x, c]) + 1] - ohdr
+            lin = min(max(_uhdr_srgb_to_linear(hdr), 0.0), 65504.0)
+            out[y, x, c] = half ? Float64(_half_to_float(_three_to_half(lin))) : Float64(Float32(lin))
+        end
+    end
+    return out
+end
+
+function _uhdr_check_meta(meta::_UltraHDRMeta)
+    meta.base_is_hdr &&
+        _image_format_error("Ultra HDR images whose base rendition is HDR are not supported (three.js UltraHDRLoader does not implement them)")
+    vals = (meta.gain_min, meta.gain_max, meta.gamma, meta.offset_sdr, meta.offset_hdr, meta.cap_min, meta.cap_max)
+    all(isfinite, vals) || _image_format_error("Ultra HDR gain map metadata has a non-finite value")
+    meta.gamma > 0 || _image_format_error("Ultra HDR gain map gamma must be positive")
+    return nothing
+end
+
+function _decode_ultrahdr(bytes::Vector{UInt8}, half::Bool)
+    meta, primary, gainmap = _uhdr_scan(bytes)
+    _uhdr_check_meta(meta)
+    sdr = _as_argument_error(() -> _jpeg_decode_rgb8(bytes[primary]), "Ultra HDR primary image")
+    gm = _as_argument_error(() -> _jpeg_decode_rgb8(bytes[gainmap]), "Ultra HDR gain map image")
+    H, W = size(sdr, 1), size(sdr, 2)
+    W / H == size(gm, 2) / size(gm, 1) ||
+        _image_format_error("Ultra HDR aspect ratio mismatch between the SDR ($(W)×$(H)) and gain map ($(size(gm, 2))×$(size(gm, 1))) images")
+    return _uhdr_apply(meta, sdr, _uhdr_resample(gm, H, W), half)
+end
+
+"""
+    load_ultrahdr(path; type=:half) -> Array{Float64,3}
+
+Decode an Ultra HDR JPEG (a JPEG with a gain map) into a linear H×W×3 HDR
+image with row 1 at the top, as three.js `UltraHDRLoader` reconstructs it:
+the MPF index locates the SDR and gain map JPEGs, the gain map metadata is
+read from XMP (`hdrgm:` attributes), both JPEGs are decoded
+(with Diff3D's JPEG decoder; three.js uses the browser's), the gain map is
+resampled to the SDR size, and each channel is
+
+    hdr = (sdr + offsetSDR) · 2^(logBoost · w) − offsetHDR,
+    logBoost = GainMapMin + (GainMapMax − GainMapMin) · (g / 255)^(1 / Gamma),
+
+with `sdr` and `g` the 8-bit samples and `w` the display weight three.js
+derives from `HDRCapacityMin/Max` (UltraHDRLoader.js:682-689), then passed
+through three.js's sRGB-to-linear approximation and clamped to [0, 65504].
+`type = :half` (three.js's default `HalfFloatType`) rounds the values to half
+precision as `DataUtils.toHalfFloat` does (by truncation); `type = :float`
+(`FloatType`) rounds them to Float32. three.js's conventions are kept,
+including its defaults for missing attributes and `OffsetSDR`/`OffsetHDR`
+multiplied by 64. ISO 21496-1 metadata is not read: three.js r186 has a
+branch for it that never matches a well-formed segment, so files with only
+ISO metadata raise an `ArgumentError`, as three.js throws on them.
+
+Differences from three.js: the gain map is resampled here with the bilinear
+filter Chromium's canvas uses (three.js leaves it to the browser, and browsers
+differ); APP1 segments other than XMP (such
+as Exif) are ignored, where three.js tries to parse them as XML and throws.
+Files whose base rendition is HDR (`hdrgm:BaseRenditionIsHDR="True"`), which
+three.js does not implement (it treats them as SDR), raise an
+`ArgumentError`, as do malformed files, XMP that is not well-formed XML or
+gives a gain map field as an element, non-finite metadata (which gives NaN
+pixels in three.js), a non-positive gamma, and SDR and gain map images of
+different aspect ratios.
+"""
+function load_ultrahdr(path::AbstractString; type::Symbol=:half)
+    type in (:half, :float) || _image_format_error("load_ultrahdr type must be :half or :float, got :$type")
+    return _decode_ultrahdr(read(path), type === :half)
+end
+
+"""
+    UltraHDRLoader(path; type=:half, kwargs...) -> Texture
+
+Load an Ultra HDR JPEG with [`load_ultrahdr`](@ref) into a linear
+[`Texture`](@ref); other keywords are passed to `Texture`. The defaults are
+those of the three.js `UltraHDRLoader` texture (UltraHDRLoader.js:482-497):
+linear colour space, clamp-to-edge wrapping, linear magnification and
+trilinear minification.
+"""
+UltraHDRLoader(path::AbstractString; type::Symbol=:half, colorspace::Symbol=:linear, wrap_s=:clamp,
+               wrap_t=:clamp, min_filter=:linear_mipmap_linear, mag_filter=:linear, kwargs...) =
+    Texture(load_ultrahdr(path; type=type); colorspace=colorspace, wrap_s=wrap_s, wrap_t=wrap_t,
+            min_filter=min_filter, mag_filter=mag_filter, kwargs...)

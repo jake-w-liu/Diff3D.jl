@@ -1,8 +1,9 @@
 using Test, Diff3D, Base64, SHA
 
 # Image-format loaders ported from three.js r186: TIFF (TIFFLoader.js over
-# UTIF, examples/jsm/libs/utif.module.js) and cube textures
-# (CubeTextureLoader.js, HDRCubeTextureLoader.js).
+# UTIF, examples/jsm/libs/utif.module.js), cube textures
+# (CubeTextureLoader.js, HDRCubeTextureLoader.js) and Ultra HDR
+# (UltraHDRLoader.js).
 #
 # ============================== TIFF ==============================
 # Oracle: three.js r186 examples/jsm/loaders/TIFFLoader.js run under Node 26
@@ -977,4 +978,276 @@ end
     @test_throws ArgumentError Diff3D.load_cube_texture(lp)
     save_png(lp[4], fill(0.5, 4, 5, 3))
     @test_throws ArgumentError Diff3D.load_cube_texture(lp)
+end
+
+# ============================== Ultra HDR ==============================
+# Oracle: three.js r186 examples/jsm/loaders/UltraHDRLoader.js `parse` run in
+# headless Chromium (chrome-headless-shell 1243, for its DOMParser, which
+# Node lacks) on the files the generators below build. createImageBitmap and
+# the 2D canvas were stubbed to return the SDR pixels Diff3D decodes and the
+# gain map pixels Diff3D decodes and resamples, so the comparison covers the
+# marker scan, the MPF and XMP parsing and the gain-map math. The same runs
+# without stubs (Chromium's own JPEG decoding and canvas scaling) gave the
+# same bytes for every case that completed. The JPEGs below were written by
+# ImageMagick 7 (`magick -size WxH xc: -fx ... -strip -quality 90|92`):
+# "sdr" 32x24 4:2:0 colour, "gm_small" 8x6 grey, "gm_full" 32x24 grey,
+# "gm_rgb" 16x12 4:4:4 colour.
+const _UH_JPEG = Dict(
+    "sdr" => "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAYACADASIAAhEBAxEB/8QAGQAAAwADAAAAAAAAAAAAAAAAAAYIBQcJ/8QAJRAAAQIGAQMFAAAAAAAAAAAAAgEDAAQFBgcRIQgScRMxMkFR/8QAFwEAAwEAAAAAAAAAAAAAAAAABQYHCP/EACMRAAEDBAIBBQAAAAAAAAAAAAQBAgUAAwYhBxESCBMUMVH/2gAMAwEAAhEDEQA/AKttWt0iv2yKGrakQRK3ULhqWuSYfKWbQtqvskIlJzZO2fKCw86QoKa5WH/H+ZpO8Z9tp9wT7lROViJ45h0hBX3Gj9q2h/MIUnifsgxrlVmtJU/UDB1RtmdV9poxQV3wkbADLdQslhGXXCBB45WLooOMKVcVC9UGwIiD8iQOp7CbsmUwUq2qa38UjQWMHjZAYgxzdp+1SoXMAA8N+LJIjbjk63St1L4cmaOT6yzaoib12p5ifMaTNXtu4BU+9BE/vzBBDHx/cUyI8b6IuqUB5QjI8kYPJdPai10RxBnwabRmmZl3WhROVjO3Hc9Kv81bUgNS4gggsPAgjEOItN6dSz6iY0eMGstETxTX1X//2Q==",
+    "gm_small" => "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAAGAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//EAB8QAAEDBAMBAAAAAAAAAAAAAAMBAgQFBhITBwgRFP/aAAgBAQAAPwBODINE67dfLi5jHBDNl2/Tx/ABwNg3zjlHHi7W5jVQocwlJi9Ha0fj67xF/9k=",
+    "gm_full" => "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAAYACABAREA/8QAGwAAAgEFAAAAAAAAAAAAAAAAAwUJAgQGBwj/xAAgEAABAwUBAQEBAAAAAAAAAAABAgMFAAQGBxIRCCFR/9oACAEBAAA/ANl6++mYTVFqiwv320KaHJ6P8q8zn6xx/ZlkuOsrhtSnAU/hrlXPvlyc2leLkLFhxaXD0PAapwP5YndX3iJC+t3EJbIUfQawDfuFZpPSr7sEl8oUo+ce0o0ngOeQswy9MouA2Fgnv2pRtE5zhEFEstTi2AtKQD35RN553g05EPMwi7cuFBA4IpVonWuHZVFsvziGStSQT35Tbc+qcGxqIduIdtgLSkkcgVGTvDZ+a4vKvMQrj4QlRA4Joekdo5tk8szbzTj5bUoA9k1//9k=",
+    "gm_rgb" => "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAMABADAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABwQAAEDBQAAAAAAAAAAAAAAAAYAJFEIIzNC0f/EABkBAAIDAQAAAAAAAAAAAAAAAAYIAwUHCf/EAB4RAAEEAQUAAAAAAAAAAAAAAAAEBQYiAgMHMlFh/9oADAMBAAIRAxEAPwA2g9PONjGqgRuPpSxDcDjYQgPTzjYxqixG4+jSRDcDjYQoMEj1tnEcWRI9bPs5PRB6WVsIUHCR62ziOIrR6+fY0kQellbH/9k=",
+)
+
+# A JPEG marker segment: FF marker, big-endian length (payload + 2), payload.
+_uh_seg(marker::UInt8, payload::AbstractVector{UInt8}) =
+    vcat(UInt8[0xff, marker, (length(payload) + 2) >> 8, (length(payload) + 2) & 0xff], payload)
+_uh_xmp(xml::AbstractString) = _uh_seg(0xe1, vcat(b"http://ns.adobe.com/xap/1.0/\0", Vector{UInt8}(xml)))
+_uh_iso(data::AbstractVector{UInt8}) = _uh_seg(0xe2, vcat(b"urn:iso:std:iso:ts:21496:-1\0", data))
+# Segments inserted after the SOI marker of a JPEG.
+_uh_insert(jpeg::AbstractVector{UInt8}, segs) = vcat(jpeg[1:2], segs..., jpeg[3:end])
+
+_uh_u32(v, le) = le ? UInt8[v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff] :
+                      UInt8[(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
+_uh_u16(v, le) = le ? UInt8[v & 0xff, v >> 8] : UInt8[v >> 8, v & 0xff]
+
+# The MPF APP2 segment of CIPA DC-007: "MPF\0", a TIFF header, an MP index
+# IFD with MPFVersion, NumberOfImages and MPEntry (two 16-byte entries:
+# attribute, size, offset relative to the TIFF header, two dependent-image
+# numbers).
+function _uh_mpf(psize, gsize, grel; le::Bool=true)
+    p = UInt8[]
+    append!(p, b"MPF\0")
+    append!(p, le ? UInt8[0x49, 0x49, 0x2a, 0x00] : UInt8[0x4d, 0x4d, 0x00, 0x2a])
+    append!(p, _uh_u32(8, le))
+    append!(p, _uh_u16(3, le))
+    append!(p, _uh_u16(0xb000, le), _uh_u16(7, le), _uh_u32(4, le), b"0100")
+    append!(p, _uh_u16(0xb001, le), _uh_u16(4, le), _uh_u32(1, le), _uh_u32(2, le))
+    append!(p, _uh_u16(0xb002, le), _uh_u16(7, le), _uh_u32(32, le), _uh_u32(50, le))
+    append!(p, _uh_u32(0, le))
+    append!(p, _uh_u32(0x030000, le), _uh_u32(psize, le), _uh_u32(0, le), _uh_u16(0, le), _uh_u16(0, le))
+    append!(p, _uh_u32(0, le), _uh_u32(gsize, le), _uh_u32(grel, le), _uh_u16(0, le), _uh_u16(0, le))
+    return _uh_seg(0xe2, p)
+end
+
+const _UH_PRIMARY_XMP = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"""
+
+# A gain map XMP packet with the given hdrgm attributes (name => value).
+_uh_gain_xmp(attrs) =
+    """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Diff3D">\n <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n  <rdf:Description rdf:about="" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" """ *
+    join(["hdrgm:$k=\"$v\"" for (k, v) in attrs], "\n   ") * "/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>"
+
+# ISO 21496-1 gain map metadata: versions 0/0, flags, headrooms and
+# per-channel (min, max, gamma, offset SDR, offset HDR) as fractions; with
+# `common` one denominator for all.
+function _uh_iso_data(; flags::UInt8=0x00, common=nothing, base=(0, 1), alt=(3, 1),
+                      channels=[((0, 1), (2, 1), (1, 1), (1, 64), (1, 64))])
+    d = UInt8[0, 0, 0, 0, flags]
+    s32(v) = _uh_u32(reinterpret(UInt32, Int32(v)), false)
+    u32(v) = _uh_u32(UInt32(v), false)
+    if common !== nothing
+        append!(d, u32(common), u32(base[1]), u32(alt[1]))
+        for (mn, mx, g, os, oh) in channels
+            append!(d, s32(mn[1]), s32(mx[1]), u32(g[1]), s32(os[1]), s32(oh[1]))
+        end
+    else
+        append!(d, u32(base[1]), u32(base[2]), u32(alt[1]), u32(alt[2]))
+        for (mn, mx, g, os, oh) in channels
+            append!(d, s32(mn[1]), u32(mn[2]), s32(mx[1]), u32(mx[2]), u32(g[1]), u32(g[2]),
+                    s32(os[1]), u32(os[2]), s32(oh[1]), u32(oh[2]))
+        end
+    end
+    return d
+end
+
+# An Ultra HDR file: the SDR JPEG with `primary_segs` (the MPF segment is
+# added after them) followed by the gain map JPEG with `gain_segs`.
+function _uh_file(sdr::Vector{UInt8}, gain::Vector{UInt8}; primary_segs=[_uh_xmp(_UH_PRIMARY_XMP)],
+                  gain_segs=[], le::Bool=true)
+    g = _uh_insert(gain, gain_segs)
+    mpf_len = length(_uh_mpf(0, 0, 0))
+    head = 2 + sum(length, primary_segs; init=0)      # 0-based position of the MPF marker
+    psize = length(sdr) + sum(length, primary_segs; init=0) + mpf_len
+    mpf = _uh_mpf(psize, length(g), psize - (head + 8); le=le)
+    return vcat(_uh_insert(sdr, vcat(primary_segs, [mpf])), g)
+end
+
+# Ultra HDR test cases: name => (file bytes, type).
+_uh_jpeg(name) = base64decode(_UH_JPEG[name])
+
+const _UH_XMP_A = ["Version" => "1.0", "GainMapMin" => "0", "GainMapMax" => "2.5", "Gamma" => "1",
+                   "OffsetSDR" => "0.015625", "OffsetHDR" => "0.015625", "HDRCapacityMin" => "0",
+                   "HDRCapacityMax" => "2.5"]
+const _UH_XMP_B = ["Version" => "1.0", "GainMapMin" => "-0.5", "GainMapMax" => "3.25", "Gamma" => "2.2",
+                   "HDRCapacityMin" => "0.5", "HDRCapacityMax" => "3"]
+const _UH_ISO_MULTI = [((-1, 2), (5, 2), (3, 2), (1, 64), (1, 128)),
+                       ((0, 1), (7, 4), (1, 1), (1, 32), (0, 1)),
+                       ((1, 4), (3, 1), (5, 7), (0, 1), (1, 16))]
+
+function _uh_cases()
+    sdr, small, full, rgb = _uh_jpeg("sdr"), _uh_jpeg("gm_small"), _uh_jpeg("gm_full"), _uh_jpeg("gm_rgb")
+    xmp(attrs) = [_uh_xmp(_uh_gain_xmp(attrs))]
+    iso(; kw...) = [_uh_iso(_uh_iso_data(; kw...))]
+    exif = _uh_seg(0xe1, vcat(b"Exif\0\0", b"MM\0*\0\0\0\b\0\0\0\0\0\0"))
+    return [
+        "xmp_small_half" => (_uh_file(sdr, small; gain_segs=xmp(_UH_XMP_A)), :half),
+        "xmp_small_float" => (_uh_file(sdr, small; gain_segs=xmp(_UH_XMP_A)), :float),
+        "xmp_gamma_full_be" => (_uh_file(sdr, full; gain_segs=xmp(_UH_XMP_B), le=false), :half),
+        "xmp_defaults" => (_uh_file(sdr, full; gain_segs=xmp(["Version" => "1.0"])), :float),
+        "xmp_numbers" => (_uh_file(sdr, small; gain_segs=xmp(["Version" => "2.0", "GainMapMax" => " 2.5e0abc",
+                                                              "OffsetSDR" => " .0625 ", "Gamma" => "",
+                                                              "HDRCapacityMax" => "2.5px", "OffsetHDR" => "-0.03125"])), :float),
+        "iso_only" => (_uh_file(sdr, small; gain_segs=iso(; base=(1, 1), alt=(8, 1), channels=[_UH_ISO_MULTI[1]])), :half),
+        "xmp_gray_rgb_resample" => (_uh_file(sdr, rgb; gain_segs=xmp(_UH_XMP_B)), :float),
+        "xmp_then_iso" => (_uh_file(sdr, small; gain_segs=vcat(xmp(_UH_XMP_B), iso(; base=(1, 1), alt=(8, 1),
+                                                                                  channels=[_UH_ISO_MULTI[3]]))), :half),
+        "exif_primary" => (_uh_file(sdr, small; primary_segs=[exif, _uh_xmp(_UH_PRIMARY_XMP)], gain_segs=xmp(_UH_XMP_A)), :half),
+        "base_hdr" => (_uh_file(sdr, small; gain_segs=xmp(vcat(_UH_XMP_A, ["BaseRenditionIsHDR" => "True"]))), :half),
+    ]
+end
+
+# SHA-256 of `texData.data` (RGBA, half bits or Float32) from three.js.
+const _UH_THREE_SHA256 = Dict(
+    "xmp_small_half" => "6c4bd83ae93c89169128d94d079f37a07dd04423dcfcb90a05acdd49bfb254ed",
+    "xmp_small_float" => "c39b95b1c07b8d8fab9defaea62354e9fdd6c823fbcc2d396eab0364c5af084b",
+    "xmp_gamma_full_be" => "e8659ed6974caef64947816a301108baee33fd47a5a9b4609a98e7e7b8262001",
+    "xmp_defaults" => "3e568f71e208ec20cea9b6acda66773c63b96260f4bd176514ce635e9e0e7317",
+    "xmp_numbers" => "e0ca2dab066f1520f1ba76fa8b6ef06ce68bfd075a3239f447352e518bde9c4c",
+    "xmp_gray_rgb_resample" => "0591811705e8b877e4eb3a1f370b1dbd7dd5f8d8aa117247aa7612f412439d64",
+    "xmp_then_iso" => "bc532d248740875b959c65d83217fb456956aeb2fd5b28527e03ffbb4ab50272")
+
+function _uh_write(bytes)
+    path = joinpath(mktempdir(), "image.jpg")
+    write(path, bytes)
+    return path
+end
+
+@testset "load_ultrahdr matches three.js UltraHDRLoader" begin
+    cases = Dict(_uh_cases())
+    for (name, sha) in _UH_THREE_SHA256
+        bytes, type = cases[name]
+        img = Diff3D.load_ultrahdr(_uh_write(bytes); type=type)
+        @test size(img) == (24, 32, 3)
+        @test (name, bytes2hex(sha256(_hc_three_bytes(img, type === :half)))) == (name, sha)
+    end
+    # The formula of UltraHDRLoader.js:682-736 written out for pixels of
+    # xmp_gamma_full_be (gamma 2.2, GainMapMin -0.5, GainMapMax 3.25,
+    # HDRCapacityMin 0.5, HDRCapacityMax 3, no offsets; gain map at full size).
+    sdr = Diff3D._jpeg_decode_rgb8(_uh_jpeg("sdr"))
+    gm = Diff3D._jpeg_decode_rgb8(_uh_jpeg("gm_full"))
+    w = min(max((log2(1.8^(3 * 0.5)) - 0.5) / (3 - 0.5), 0.0), 1.0)
+    img = Diff3D.load_ultrahdr(_uh_write(cases["xmp_gamma_full_be"][1]); type=:float)
+    for (y, x, c) in ((1, 1, 1), (12, 17, 2), (24, 32, 3))
+        lb = -0.5 + 3.75 * (gm[y, x, c] * 0.00392156862745098)^(1 / 2.2)
+        v = sdr[y, x, c] * 2.0^(lb * w)
+        lin = v < 10.31475 ? v * 0.000303527 : v < 1024 ? (floor(v) * 0.003717127 + 0.0521327014)^2.4 :
+              (v * 0.003717127 + 0.0521327014)^2.4
+        @test img[y, x, c] == Float64(Float32(min(lin, 65504)))
+    end
+    # The texture three.js builds: linear, clamp-to-edge, LinearFilter
+    # magnification, LinearMipMapLinearFilter minification (UltraHDRLoader.js:482-497)
+    path = _uh_write(cases["xmp_small_half"][1])
+    tex = Diff3D.UltraHDRLoader(path)
+    @test tex.colorspace == :linear && tex.wrap_s == :clamp && tex.wrap_t == :clamp
+    @test tex.min_filter == :linear_mipmap_linear && tex.mag_filter == :linear
+    @test tex.data == Diff3D.load_ultrahdr(path)
+    @test Diff3D.UltraHDRLoader(path; type=:float).data == Diff3D.load_ultrahdr(path; type=:float)
+    # JavaScript number parsing of XMP attributes (values from Node 26)
+    @test Diff3D._js_parse_float.(["  1.5e3xyz", ".5", "5e", "1.e2", "+.5e-1q", "  7", "0x10"]) ==
+          [1500, 0.5, 5, 100, 0.05, 7, 0]
+    @test all(isnan, Diff3D._js_parse_float.(["e5", ".", ""])) && Diff3D._js_parse_float("-Infinityx") == -Inf
+    @test Diff3D._js_number.(["0x10", " 1. ", "", "-.5e1", "0b101", " \t3e2\n", "+7"]) == [16, 1, 0, -5, 5, 300, 7]
+    @test all(isnan, Diff3D._js_number.(["1e", ".", "-0x10", "1_0"])) && Diff3D._js_number("Infinity") == Inf
+end
+
+@testset "Ultra HDR gain map resampling follows Chromium's canvas" begin
+    # Chromium's drawImage of gm_small (8x6) onto a 13x7 canvas, red channel
+    # in row order (getImageData, chrome-headless-shell 1243)
+    chrome = [0, 12, 32, 50, 68, 87, 107, 124, 144, 164, 184, 202, 216, 13, 25, 45, 63, 82, 103, 122, 138, 160,
+              178, 192, 214, 231, 28, 38, 56, 78, 98, 117, 135, 151, 173, 193, 210, 230, 244, 42, 53, 72, 92, 113,
+              133, 151, 167, 186, 206, 227, 173, 129, 54, 67, 89, 106, 125, 147, 166, 182, 200, 220, 241, 115, 16,
+              70, 82, 103, 121, 140, 159, 178, 196, 217, 221, 208, 110, 34, 83, 95, 117, 137, 157, 175, 193, 209,
+              231, 169, 21, 28, 46]
+    small = Diff3D._jpeg_decode_rgb8(_uh_jpeg("gm_small"))
+    r = Diff3D._uhdr_resample(small, 7, 13)
+    @test vec(permutedims(Int.(r[:, :, 1]))) == chrome
+    @test Diff3D._uhdr_resample(small, 6, 8) === small
+end
+
+@testset "Ultra HDR differences from three.js are deliberate" begin
+    cases = Dict(_uh_cases())
+    # three.js r186 never matches its ISO 21496-1 namespace test
+    # (UltraHDRLoader.js:216-222 compares from the length field), so an
+    # ISO-only file has no version and both throw (Chromium: "Not a valid
+    # UltraHDR image"); an ISO block after the XMP is ignored (xmp_then_iso
+    # decodes with _UH_XMP_B, three.js hash above).
+    @test_throws ArgumentError Diff3D.load_ultrahdr(_uh_write(cases["iso_only"][1]))
+    # An Exif APP1 makes three.js throw "TypeError: Cannot read properties of
+    # undefined (reading 'getAttribute')" (it is parsed as XMP); it is ignored.
+    @test Diff3D.load_ultrahdr(_uh_write(cases["exif_primary"][1])) ==
+          Diff3D.load_ultrahdr(_uh_write(cases["xmp_small_half"][1]))
+    # BaseRenditionIsHDR="True": three.js applies the SDR formula anyway (its
+    # output hashes as xmp_small_half's); not implemented, so rejected.
+    @test_throws ArgumentError Diff3D.load_ultrahdr(_uh_write(cases["base_hdr"][1]))
+end
+
+@testset "Ultra HDR hostile input raises ArgumentError" begin
+    sdr, small, full = _uh_jpeg("sdr"), _uh_jpeg("gm_small"), _uh_jpeg("gm_full")
+    xmp(a) = [_uh_xmp(_uh_gain_xmp(a))]
+    good = _uh_file(sdr, small; gain_segs=xmp(_UH_XMP_A))
+    @test Diff3D._decode_ultrahdr(good, true) isa Array{Float64,3}
+    bad(b) = @test_throws ArgumentError Diff3D._decode_ultrahdr(b, true)
+    @test_throws ArgumentError Diff3D.load_ultrahdr(_uh_write(good); type=:byte)
+    bad(sdr)                                                   # plain JPEG: no metadata
+    bad(UInt8[])
+    bad(good[1:20])                                            # APP1 runs past the end
+    bad(good[1:(length(good) - 200)])                          # gain map past the end (MPF)
+    bad(_uh_file(sdr, small))                                  # no gain map metadata
+    bad(vcat(sdr, _uh_insert(small, xmp(_UH_XMP_A))))          # no MPF
+    for attrs in (["GainMapMax" => "2"],                       # no Version
+                  ["Version" => ""], ["Version" => "1.0", "Gamma" => "0"], ["Version" => "1.0", "Gamma" => "-1"],
+                  ["Version" => "1.0", "GainMapMax" => "abc"], ["Version" => "1.0", "OffsetSDR" => "x"],
+                  ["Version" => "1.0", "HDRCapacityMin" => "Infinity"],
+                  ["Version" => "1.0", "HDRCapacityMin" => "0", "HDRCapacityMax" => "0"])
+        bad(_uh_file(sdr, small; gain_segs=xmp(attrs)))
+    end
+    for xml in ("<x:xmpmeta><rdf:RDF><rdf:Description hdrgm:Version='1.0'></rdf:RDF></x:xmpmeta>",
+                "<a><rdf:Description hdrgm:Version=1.0/></a>", "<a b='&bogus;'/>", "no xml here",
+                "<a><b/></a><c/>", "<x:xmpmeta><other hdrgm:Version='1.0'/></x:xmpmeta>",
+                "<r><rdf:Description hdrgm:Version='1.0'><hdrgm:GainMapMax>2</hdrgm:GainMapMax></rdf:Description></r>")
+        bad(_uh_file(sdr, small; gain_segs=[_uh_xmp(xml)]))
+    end
+    # a gain map that is not a decodable JPEG
+    bad(_uh_file(sdr, UInt8[0xff, 0xd8, 0xff, 0xd9]; gain_segs=xmp(_UH_XMP_A)))
+    # SDR 32x24 with a 30x24 gain map: aspect mismatch (UltraHDRLoader.js:631)
+    g30 = copy(full)
+    sof = findfirst(i -> g30[i] == 0xff && g30[i + 1] == 0xc0, 1:(length(g30) - 1))
+    g30[sof + 7] = 0x00; g30[sof + 8] = 30                    # SOF0 width 32 -> 30
+    @test size(Diff3D._jpeg_decode_rgb8(g30)) == (24, 30, 3)
+    bad(_uh_file(sdr, g30; gain_segs=xmp(_UH_XMP_A)))
+    # MPF sizes and offsets outside the file (entries at 60/64 and 76/80 of
+    # the segment after its marker, UltraHDRLoader.js:273-289)
+    mpf = 2 + length(_uh_xmp(_UH_PRIMARY_XMP))                # 0-based MPF marker position
+    bad(_tf_patch(good, mpf + 2 + 76 + 1, _tf_u32le(10^6)))
+    bad(_tf_patch(good, mpf + 2 + 80 + 1, _tf_u32le(10^6)))
+    bad(_tf_patch(good, mpf + 2 + 60 + 1, _tf_u32le(10^6)))
+    # fixed-seed mutation fuzz
+    state = UInt32(0x1b873593)
+    nextr() = (state ⊻= state << 13; state ⊻= state >> 17; state ⊻= state << 5; Int(state))
+    failures = String[]
+    for k in 1:800
+        b = copy(good)
+        for _ in 1:(1 + nextr() % 4)
+            p = nextr() % length(b) + 1
+            r = nextr() % 4
+            r == 0 ? (b[p] = UInt8(nextr() & 0xff)) : r == 1 ? (b[p] ⊻= UInt8(1 << (nextr() % 8))) :
+            r == 2 ? (b[p] = 0xff) : (b = b[1:max(1, p - 1)])
+        end
+        try
+            Diff3D._decode_ultrahdr(b, k % 2 == 0)
+        catch err
+            err isa ArgumentError || push!(failures, "case $k: $(typeof(err))")
+        end
+    end
+    @test isempty(failures)
 end
