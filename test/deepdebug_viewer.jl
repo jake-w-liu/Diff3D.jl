@@ -353,3 +353,39 @@ end
     # scale 12 or 20, 187 sampled pixels; the bumps swing the Lambert shade over 150-184/255):
     # MeshLambert and MeshPhong match exactly, MeshStandard within 1/255.
 end
+
+@testset "exported sRGB colour textures decode before filtering with EXT_sRGB" begin
+    html = _ddv_viewer_html()
+    # three.js uploads an SRGBColorSpace texture as SRGB8_ALPHA8 (WebGLTextures.js
+    # getInternalFormat), so the GPU decodes each texel before filtering. With EXT_sRGB the
+    # viewer does the same for colour slots; data slots keep the raw RGBA upload.
+    @test occursin("const format=srgb?srgbExt.SRGB_ALPHA_EXT:gl.RGBA;", html)
+    @test occursin("o.tex=makeColorTexture(o.texture);", html)
+    @test occursin("o.emissiveTex=makeColorTexture(o.emissiveTexture);", html)
+    @test occursin("o.normalTex=makeTexture(o.normalTexture);", html)
+    r = _ddv_node_json(html, ["isPow2", "usesMipmaps", "srgbUpload", "textureColorSpace"], """
+        const t=(w,h,minFilter,colorspace)=>({width:w,height:h,minFilter:minFilter,colorspace:colorspace});
+        const cases=[t(4,4,"linear","srgb"),t(3,2,"linear_mipmap_linear","srgb"),t(4,4,"linear_mipmap_linear","srgb"),t(4,4,"linear","linear")];
+        const withExt=cases.map(c=>[srgbUpload(c),textureColorSpace(c)]);
+        srgbExt=null;
+        const without=cases.map(c=>[srgbUpload(c),textureColorSpace(c)]);
+        console.log(JSON.stringify({withExt,without}));"""; prelude="let srgbExt={SRGB_ALPHA_EXT:0x8C42};")
+    if r !== nothing
+        # With EXT_sRGB every sRGB colour texture decodes in hardware, a mipmapped one with the
+        # mip chain built in linear light (uploadSrgbMipmaps, as EXT_sRGB has no
+        # generateMipmap); without it the shader decodes after filtering (the documented
+        # fallback). A linear texture is never decoded.
+        @test r["withExt"] == [[true, 0], [true, 0], [true, 0], [false, 0]]
+        @test r["without"] == [[false, 1], [false, 1], [false, 1], [false, 0]]
+    end
+    # The mip chain of a black/white texel pair averages in linear light: level 1 of a 2x1
+    # texture is linear 0.5, sRGB byte 188, where averaging the encoded bytes gives 128.
+    m = _ddv_node_json(html, ["linearToSrgb", "srgbToLinear", "uploadSrgbMipmaps"], """
+        const levels=[]; const gl={TEXTURE_2D:0x0DE1,UNSIGNED_BYTE:0x1401,texImage2D:(target,level,f,w,h,b,f2,type,data)=>levels.push([level,w,h,Array.from(data)])};
+        uploadSrgbMipmaps({width:2,height:1,data:[0,0,0,255,255,255,255,255]});
+        console.log(JSON.stringify(levels));"""; prelude="const srgbExt={SRGB_ALPHA_EXT:0x8C42};")
+    m === nothing || @test m == [[1, 1, 1, [188, 188, 188, 255]]]
+    # Headless Chromium against three.js r186 (black/white one-texel stripes in sRGB: a
+    # magnified 2x2, an NPOT 3x2, a mipmapped 4x4 and a minified mipmapped 64x64): every
+    # sampled pixel matches; the shader decode after filtering was up to 74/255 darker.
+end

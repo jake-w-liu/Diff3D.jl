@@ -4708,6 +4708,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   gl.getExtension("OES_standard_derivatives");
   let instancingExt=gl.getExtension("ANGLE_instanced_arrays");
   let anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+  let srgbExt=gl.getExtension("EXT_sRGB");
   let maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
   // WebGL 1 only guarantees 10-bit mediump floats in fragment shaders. Some
   // implementations honour that minimum, which is too coarse for interpolated
@@ -5154,16 +5155,29 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     if(a>1) gl.texParameterf(target,anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT,a);
   }
   function validTexturePayload(t){ return !!(t&&Number.isFinite(t.width)&&Number.isFinite(t.height)&&t.width>0&&t.height>0&&t.data&&t.data.length===t.width*t.height*4); }
+  // A colour texture in sRGB is stored as EXT_sRGB SRGB_ALPHA_EXT when the context has the
+  // extension, so each texel is decoded before filtering, as three.js's SRGB8_ALPHA8 upload
+  // (WebGLUtils.js convert, WebGLTextures.js getInternalFormat) and render!'s CPU decode do.
+  // Without the extension an sRGB texture stays RGBA and is decoded in the shader after
+  // filtering (colorTex). Data slots (normal, bump, roughness, ...) always read the raw upload.
+  function srgbUpload(t){ return !!srgbExt&&!!t&&t.colorspace==="srgb"; }
+  function srgbToLinear(x){ return x<0.04045?x*0.0773993808:Math.pow(x*0.9478672986+0.0521327014,2.4); }
+  // EXT_sRGB cannot generateMipmap, so the mip chain of an sRGB texture is built here: each
+  // level the 2x2 box average of the one above in linear light, as generateMipmap does for
+  // three.js's SRGB8_ALPHA8 textures, re-encoded to sRGB bytes.
+  function uploadSrgbMipmaps(t){ let w=t.width, h=t.height, src=new Float32Array(w*h*4), level=0; const d=t.data; for(let i=0;i<w*h*4;i++) src[i]=(i&3)===3?d[i]/255:srgbToLinear(d[i]/255); while(w>1||h>1){ const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1), sx=w>1?2:1, sy=h>1?2:1, dst=new Float32Array(nw*nh*4), bytes=new Uint8Array(nw*nh*4); for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=src[4*((sy*y+dy)*w+sx*x+dx)+c]; const v=sum/(sx*sy), k=4*(y*nw+x)+c; dst[k]=v; bytes[k]=Math.round(255*Math.min(1,Math.max(0,c===3?v:linearToSrgb(v)))); } level++; gl.texImage2D(gl.TEXTURE_2D,level,srgbExt.SRGB_ALPHA_EXT,nw,nh,0,srgbExt.SRGB_ALPHA_EXT,gl.UNSIGNED_BYTE,bytes); src=dst; w=nw; h=nh; } }
   function uploadTextureData(t,tex){
     if(!validTexturePayload(t)) throw new Error("Texture payload is invalid");
+    const srgb=tex===t.__webglSrgbTexture;
     gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,t.width,t.height,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(t.data));
+    const format=srgb?srgbExt.SRGB_ALPHA_EXT:gl.RGBA;
+    gl.texImage2D(gl.TEXTURE_2D,0,format,t.width,t.height,0,format,gl.UNSIGNED_BYTE,new Uint8Array(t.data));
     const pot=isPow2(t.width)&&isPow2(t.height);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,pot?wrapMode(t.wrapS):gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,pot?wrapMode(t.wrapT):gl.CLAMP_TO_EDGE);
     const minFilter=t.minFilter||t.filter, magFilter=t.magFilter||t.filter;
-    if(pot&&usesMipmaps(minFilter)) gl.generateMipmap(gl.TEXTURE_2D);
+    if(pot&&usesMipmaps(minFilter)){ if(srgb) uploadSrgbMipmaps(t); else gl.generateMipmap(gl.TEXTURE_2D); }
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,minFilterMode(minFilter,pot));
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,magFilterMode(magFilter));
     applyAnisotropy(gl.TEXTURE_2D,t);
@@ -5175,6 +5189,14 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     const tex=gl.createTexture();
     uploadTextureData(t,tex);
     t.__webglTexture=tex;
+    return tex;
+  }
+  function makeColorTexture(t){
+    if(!srgbUpload(t)) return makeTexture(t);
+    if(t.__webglSrgbTexture) return t.__webglSrgbTexture;
+    const tex=gl.createTexture();
+    t.__webglSrgbTexture=tex;
+    try{ uploadTextureData(t,tex); }catch(err){ delete t.__webglSrgbTexture; gl.deleteTexture(tex); throw err; }
     return tex;
   }
   const cubeTargets=[gl.TEXTURE_CUBE_MAP_POSITIVE_X,gl.TEXTURE_CUBE_MAP_NEGATIVE_X,gl.TEXTURE_CUBE_MAP_POSITIVE_Y,gl.TEXTURE_CUBE_MAP_NEGATIVE_Y,gl.TEXTURE_CUBE_MAP_POSITIVE_Z,gl.TEXTURE_CUBE_MAP_NEGATIVE_Z];
@@ -5329,6 +5351,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function refreshTexture(t){
     if(!t||t.needsUpdate!==true) return;
     if(t.__webglTexture) uploadTextureData(t,t.__webglTexture);
+    if(t.__webglSrgbTexture) uploadTextureData(t,t.__webglSrgbTexture);
     // Every derived map must observe this change, including objects drawn later.
     t.__textureUpdateVersion=++textureUpdateVersion;
     t.needsUpdate=false;
@@ -5431,7 +5454,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     for(let i=0;i<vertexCount;i++) defaultSkinWeight[4*i]=1;
     const cpuDeformed=o.hasMorphTargets||!!(o.skin&&o.skin.bones&&o.skin.bones.length&&!(o.shaderSkin||o.textureSkin)), usage=cpuDeformed?gl.DYNAMIC_DRAW:gl.STATIC_DRAW;
     o.posBuf=buf(o.positions,gl.ARRAY_BUFFER,Float32Array,usage); o.nrmBuf=buf(o.normals,gl.ARRAY_BUFFER,Float32Array,usage); o.tanBuf=buf(o.tangents,gl.ARRAY_BUFFER,Float32Array,usage); o.uvBuf=buf(o.uvs); o.uv2Buf=buf(o.uv2s||o.uvs); o.colorBuf=buf(o.colors); o.lineDistanceBuf=buf(o.lineDistances||new Array(vertexCount).fill(0)); o.skinIndexBuf=buf(o.skin?o.skin.indices:defaultSkinIndex); o.skinWeightBuf=buf(o.skin?o.skin.weights:defaultSkinWeight);
-    o.tex=makeTexture(o.texture); o.alphaTex=makeTexture(o.alphaTexture); o.emissiveTex=makeTexture(o.emissiveTexture); o.aoTex=makeTexture(o.aoTexture); o.lightTex=makeTexture(o.lightTexture); o.roughnessTex=makeTexture(o.roughnessTexture); o.metalnessTex=makeTexture(o.metalnessTexture); o.normalTex=makeTexture(o.normalTexture); o.clearcoatNormalTex=clearcoatNormalTexturesEnabled?makeTexture(o.clearcoatNormalTexture):null; o.matcapTex=makeTexture(o.matcapTexture); o.gradientTex=makeTexture(o.gradientTexture); o.physicalScalarTex=physicalTexturesEnabled?makeTexture(packedTexture([o.clearcoatTexture,o.clearcoatRoughnessTexture,o.transmissionTexture,o.sheenRoughnessTexture],[0,1,0,3])):null; o.physicalScalar2Tex=physicalTexturesEnabled?makeTexture(packedTexture([o.iridescenceTexture,o.iridescenceThicknessTexture,o.specularIntensityTexture,o.thicknessTexture||o.anisotropyTexture],[0,1,3,o.thicknessTexture?1:2])):null; o.sheenColorTex=physicalTexturesEnabled?makeTexture(o.sheenColorTexture):null; o.specularColorTex=physicalTexturesEnabled?makeTexture(o.specularColorTexture):null; o.boneTex=o.textureSkin?makeBoneTexture(o):null; o.envCubeTex=cubeTexturesEnabled?makeCubeTexture(o.envTexture):null;
+    o.tex=makeColorTexture(o.texture); o.alphaTex=makeTexture(o.alphaTexture); o.emissiveTex=makeColorTexture(o.emissiveTexture); o.aoTex=makeTexture(o.aoTexture); o.lightTex=makeTexture(o.lightTexture); o.roughnessTex=makeTexture(o.roughnessTexture); o.metalnessTex=makeTexture(o.metalnessTexture); o.normalTex=makeTexture(o.normalTexture); o.clearcoatNormalTex=clearcoatNormalTexturesEnabled?makeTexture(o.clearcoatNormalTexture):null; o.matcapTex=makeColorTexture(o.matcapTexture); o.gradientTex=makeTexture(o.gradientTexture); o.physicalScalarTex=physicalTexturesEnabled?makeTexture(packedTexture([o.clearcoatTexture,o.clearcoatRoughnessTexture,o.transmissionTexture,o.sheenRoughnessTexture],[0,1,0,3])):null; o.physicalScalar2Tex=physicalTexturesEnabled?makeTexture(packedTexture([o.iridescenceTexture,o.iridescenceThicknessTexture,o.specularIntensityTexture,o.thicknessTexture||o.anisotropyTexture],[0,1,3,o.thicknessTexture?1:2])):null; o.sheenColorTex=physicalTexturesEnabled?makeColorTexture(o.sheenColorTexture):null; o.specularColorTex=physicalTexturesEnabled?makeColorTexture(o.specularColorTexture):null; o.boneTex=o.textureSkin?makeBoneTexture(o):null; o.envCubeTex=cubeTexturesEnabled?makeCubeTexture(o.envTexture):null;
     if(o.indexType===gl.UNSIGNED_INT && !gl.getExtension("OES_element_index_uint")) throw new Error("OES_element_index_uint is required for this exported geometry");
     o.idxBuf=buf(o.indices,gl.ELEMENT_ARRAY_BUFFER,o.indexType===gl.UNSIGNED_INT ? Uint32Array : Uint16Array);
     const instMats=(o.instanceMatrices&&o.instanceMatrices.length)?o.instanceMatrices:null, instColData=instMats?new Array(instMats.length*3).fill(1):null;
@@ -5444,9 +5467,9 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // those keys first or it hands back the lost context's handles. three.js replaces its whole
   // property map instead (WebGLProperties.js:38-42). No gl.delete* is issued for dead names.
   function resetTextureUploads(c){
-    for(const e of (c.textures||[])) if(e&&e.texture) delete e.texture.__webglTexture;
+    for(const e of (c.textures||[])) if(e&&e.texture){ delete e.texture.__webglTexture; delete e.texture.__webglSrgbTexture; }
     for(const e of (c.envTextures||[])) if(e&&e.texture) delete e.texture.__webglCubeTexture;
-    for(const o of (c.objects||[])){ for(const t of objectTextures(o)) delete t.__webglTexture; if(o.envTexture) delete o.envTexture.__webglCubeTexture; }
+    for(const o of (c.objects||[])){ for(const t of objectTextures(o)){ delete t.__webglTexture; delete t.__webglSrgbTexture; } if(o.envTexture) delete o.envTexture.__webglCubeTexture; }
   }
   // The shader sources and capability flags were built for the first context. A restored context
   // is used only if it still provides them; otherwise the rebuild says why instead of drawing
@@ -5464,6 +5487,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gl.getExtension("OES_standard_derivatives");
     instancingExt=gl.getExtension("ANGLE_instanced_arrays");
     anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    srgbExt=gl.getExtension("EXT_sRGB");
     maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
     floatTextureExt=gl.getExtension("OES_texture_float"); textureLodExt=gl.getExtension("EXT_shader_texture_lod");
     checkRestoredCapabilities();
@@ -5763,7 +5787,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function linearToSrgb(x){ return x<0.0031308?x*12.92:1.055*Math.pow(x,0.41666)-0.055; }
   function backgroundClearColor(c){ if(c.clearColor) return c.clearColor; const b=c.background, srgb=(c.outputColorSpaceMode||0)===1; return c.clearColor=srgb?[linearToSrgb(b[0]),linearToSrgb(b[1]),linearToSrgb(b[2])]:[b[0],b[1],b[2]]; }
   function texCoord(t,def=0){ return t&&t.texCoord!=null?t.texCoord:def; }
-  function textureColorSpace(t){ return t&&t.colorspace==="srgb"?1:0; }
+  function textureColorSpace(t){ return t&&t.colorspace==="srgb"&&!srgbUpload(t)?1:0; }
   const IDENTITY3=Object.freeze([1,0,0,0,1,0,0,0,1]), IDENTITY4=Object.freeze(M4.ident()), ZERO_ENV_COLORS=Object.freeze(new Array(18).fill(0)), NO_SHADOWS=[], instanceNormalScratch=new Array(9);
   // The transpose is written into storage the texture keeps, so a draw allocates nothing for it.
   function texMatrix(t){ const tm=t&&t.matrix; if(!tm) return IDENTITY3; const out=t.__texMatrix||(t.__texMatrix=new Array(9)); out[0]=tm[0]; out[1]=tm[3]; out[2]=tm[6]; out[3]=tm[1]; out[4]=tm[4]; out[5]=tm[7]; out[6]=tm[2]; out[7]=tm[5]; out[8]=tm[8]; return out; }
