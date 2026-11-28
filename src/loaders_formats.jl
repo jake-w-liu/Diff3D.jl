@@ -5075,3 +5075,33 @@ function load_collada(path::AbstractString)
     text = read(path, String)
     return parse_collada(text; base_path=dirname(abspath(path)))
 end
+
+# ------------------------- three.js-named loaders -------------------------
+
+"""
+    VTKLoader(path) -> BufferGeometry
+
+Load a `.vtk` or `.vtp` file with [`load_vtk`](@ref), matching three.js
+`VTKLoader` naming; like `VTKLoader.load`, the result is the geometry alone,
+to be wrapped in a `Mesh` with a material of your choice.
+"""
+VTKLoader(path::AbstractString) = load_vtk(path)
+
+"""
+    ThreeMFLoader(path) -> Group
+
+Load a `.3mf` file with [`load_3mf`](@ref), matching three.js
+`ThreeMFLoader` naming; the result is the Group of build items that
+`ThreeMFLoader.load` returns.
+"""
+ThreeMFLoader(path::AbstractString) = load_3mf(path)
+
+"""
+    ColladaLoader(path) -> ColladaAsset
+
+Load a `.dae` file with [`load_collada`](@ref), matching three.js
+`ColladaLoader` naming; images resolve against the file's directory, as
+`ColladaLoader.load` resolves them against the URL's base, and the result
+holds the `scene` and `animations` three.js returns.
+"""
+ColladaLoader(path::AbstractString) = load_collada(path)

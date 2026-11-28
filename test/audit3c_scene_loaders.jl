@@ -1467,3 +1467,33 @@ end
     # (growing vectors doubling six more times), not one per element.
     @test _sl_allocations(Diff3D.parse_collada, large) - _sl_allocations(Diff3D.parse_collada, small) < 400
 end
+
+# ---------------------------- loader wrappers ----------------------------
+
+@testset "VTKLoader, ThreeMFLoader and ColladaLoader load files like three.js" begin
+    mktempdir() do dir
+        vtk = joinpath(dir, "poly.vtk")
+        write(vtk, _SL_VTK_ASCII_POLY)
+        # three.js VTKLoader.load hands the parsed BufferGeometry to onLoad
+        g = Diff3D.VTKLoader(vtk)
+        @test g isa BufferGeometry
+        @test g.positions == Diff3D.parse_vtk(_SL_VTK_ASCII_POLY).positions
+        @test g.indices == Diff3D.parse_vtk(_SL_VTK_ASCII_POLY).indices
+        tmf = joinpath(dir, "basic.3mf")
+        write(tmf, _SL_TMF_BASIC)
+        # three.js ThreeMFLoader.load hands the build Group to onLoad
+        group = Diff3D.ThreeMFLoader(tmf)
+        @test group isa Group
+        @test _sl_is_default_tetra(only(only(group.children).children))
+        mkpath(joinpath(dir, "sub"))
+        write(joinpath(dir, "tex one.png"), _SL_DAE_PNG)
+        write(joinpath(dir, "sub", "two.TGA"), _SL_DAE_TGA)
+        dae = joinpath(dir, "model.dae")
+        write(dae, _SL_DAE_TEXTURE)
+        # ColladaLoader.load resolves images against the file's directory
+        asset = Diff3D.ColladaLoader(dae)
+        @test asset isa Diff3D.ColladaAsset
+        @test only(asset.scene.children).material.map.wrap_t == :clamp
+        @test_throws SystemError Diff3D.ColladaLoader(joinpath(dir, "missing.dae"))
+    end
+end
