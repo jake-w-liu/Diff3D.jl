@@ -453,3 +453,85 @@ function _copy_geometry_metadata!(dest::BufferGeometry, source::BufferGeometry)
     return dest
 end
 
+# ============================ Morph targets ============================
+
+# Number of morph targets of one kind (`prefix` is "morphPosition",
+# "morphNormal" or "morphTangent"): one more than the largest 0-based index
+# among the geometry's attributes named `<prefix><index>`.
+function _geometry_morph_count(g::BufferGeometry, prefix::String)
+    count = 0
+    for name in keys(g.attributes)
+        s = String(name)
+        startswith(s, prefix) || continue
+        digits = SubString(s, ncodeunits(prefix) + 1)
+        (!isempty(digits) && all(isdigit, digits)) || continue
+        index = tryparse(Int, digits)
+        index === nothing && continue
+        count = max(count, index + 1)
+    end
+    return count
+end
+
+_morph_object(obj) =
+    hasproperty(obj, :morph_target_influences) && hasproperty(obj, :morph_target_names) ||
+    throw(ArgumentError("$(typeof(obj)) has no morph targets"))
+
+"""
+    morph_target_dictionary(object) -> Dict{String,Int}
+
+Morph target name → 1-based influence index of a `Mesh`, `SkinnedMesh`,
+`LineObject`, `LineSegments`, `LineLoop` or `PointsObject` (three.js
+`morphTargetDictionary`, whose values are 0-based). Target `i` is keyed by
+`object.morph_target_names[i]`, or by `string(i - 1)` when that name is empty
+or missing, as three.js keys an unnamed target by `String(m)`; with duplicate
+names the later target wins, as in three.js `updateMorphTargets`. The
+dictionary covers `max(length(names), length(influences))` targets and is
+built from the object's state on each call.
+"""
+function morph_target_dictionary(obj::AbstractObject3D)
+    _morph_object(obj)
+    names = getproperty(obj, :morph_target_names)
+    n = max(length(names), length(getproperty(obj, :morph_target_influences)))
+    dict = Dict{String,Int}()
+    for i in 1:n
+        name = i <= length(names) && !isempty(names[i]) ? names[i] : string(i - 1)
+        dict[name] = i
+    end
+    return dict
+end
+
+"""
+    update_morph_targets!(object) -> object
+
+Size the morph state of `object` to its geometry (three.js
+`Mesh.updateMorphTargets`, also on Line and Points): when the geometry has
+morph attributes, `morph_target_influences` becomes zeros, one per target, and
+`morph_target_names` is resized to the same count, keeping the existing names
+and naming new targets `string(i - 1)` (three.js `name || String(m)`); both
+are new vectors, as three.js assigns new arrays. The
+targets are counted on the `:morphPosition<i>` attributes, or on
+`:morphNormal<i>` / `:morphTangent<i>` when there are no position targets
+(three.js uses the first morph attribute array of the geometry). A geometry
+without morph attributes leaves the object unchanged, as in three.js.
+"""
+function update_morph_targets!(obj::AbstractObject3D)
+    _morph_object(obj)
+    geo = getproperty(obj, :geometry)
+    geo isa BufferGeometry ||
+        throw(ArgumentError("update_morph_targets! needs an object with a BufferGeometry"))
+    count = 0
+    for prefix in ("morphPosition", "morphNormal", "morphTangent")
+        count = _geometry_morph_count(geo, prefix)
+        count > 0 && break
+    end
+    count == 0 && return obj
+    count <= _GEOMETRY_MAX_SUBDIVISIONS ||
+        throw(ArgumentError("update_morph_targets!: $count morph targets exceed the safety limit"))
+    # three.js assigns new arrays rather than editing the old ones.
+    old_names = getproperty(obj, :morph_target_names)
+    names = String[i <= length(old_names) ? old_names[i] : string(i - 1) for i in 1:count]
+    setproperty!(obj, :morph_target_influences, zeros(count))
+    setproperty!(obj, :morph_target_names, names)
+    return obj
+end
+

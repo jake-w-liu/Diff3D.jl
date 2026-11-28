@@ -261,3 +261,43 @@ end
                          Dict{Symbol,BufferAttribute}(), NTuple{3,Int}[], (1, 2)).draw_range == (1, 2)
 end
 
+@testset "Morph target dictionary and updateMorphTargets (Mesh.js:137-163)" begin
+    # Node: three morph position targets named "smile", "", "smile":
+    # influences [0,0,0], dictionary {"1": 1, "smile": 2} (0-based values).
+    g = BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[], 1, 0)
+    for i in 0:2
+        set_attribute!(g, Symbol(:morphPosition, i), [1.0, 0.0, 0.0], 3)
+    end
+    m = Mesh(g, MeshBasicMaterial(); morph_target_influences=[0.5],
+             morph_target_names=["smile", "", "smile"])
+    old_influences = m.morph_target_influences
+    @test Diff3D.update_morph_targets!(m) === m
+    @test m.morph_target_influences == [0.0, 0.0, 0.0]
+    @test m.morph_target_influences !== old_influences    # new arrays, as three.js
+    @test Diff3D.morph_target_dictionary(m) == Dict("1" => 2, "smile" => 3)
+    # A geometry without morph attributes leaves the object unchanged
+    # (Node: influences stay [0.25]).
+    m2 = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.25])
+    Diff3D.update_morph_targets!(m2)
+    @test m2.morph_target_influences == [0.25]
+    @test Diff3D.morph_target_dictionary(m2) == Dict("0" => 1)
+    # Normal-only targets on Points: Node dictionary {"0": 0, "1": 1}.
+    gp = BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[], 1, 0)
+    set_attribute!(gp, :morphNormal0, [1.0, 0.0, 0.0], 3)
+    set_attribute!(gp, :morphNormal1, [1.0, 0.0, 0.0], 3)
+    p = PointsObject(gp, PointsMaterial())
+    Diff3D.update_morph_targets!(p)
+    @test p.morph_target_influences == [0.0, 0.0]
+    @test p.morph_target_names == ["0", "1"]
+    @test Diff3D.morph_target_dictionary(p) == Dict("0" => 1, "1" => 2)
+    # Line objects too; a sparse target list counts up to the largest index.
+    gl = BufferGeometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], Float64[], Float64[], Int[], 2, 0)
+    set_attribute!(gl, :morphPosition3, zeros(6), 3)
+    l = LineObject(gl, LineBasicMaterial(); morph_target_names=["a"])
+    Diff3D.update_morph_targets!(l)
+    @test l.morph_target_influences == zeros(4)
+    @test l.morph_target_names == ["a", "1", "2", "3"]
+    @test_throws ArgumentError Diff3D.update_morph_targets!(Group())
+    @test_throws ArgumentError Diff3D.morph_target_dictionary(Group())
+end
+
