@@ -1130,7 +1130,15 @@ function Base.setproperty!(light::_PowerLight, name::Symbol, value)
 end
 
 Base.propertynames(light::_PowerLight, private::Bool=false) =
-    (fieldnames(typeof(light))..., :power)
+    (_object3d_propertynames(typeof(light))..., :power)
+
+# An unrolled test: SpotLight's property list reaches Base's 32-element
+# tuple limit, past which the `in` scan of `hasproperty` is no longer folded.
+@generated function Base.hasproperty(light::_PowerLight, name::Symbol)
+    names = (_object3d_propertynames(light)..., :power)
+    checks = [:(name === $(QuoteNode(n)) && return true) for n in names]
+    return Expr(:block, checks..., :(return false))
+end
 
 @inline function _validate_light_parameters(light::AmbientLight)
     _validated_light_color(light.color, :color)

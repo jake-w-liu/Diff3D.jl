@@ -394,3 +394,222 @@ end
     expected = compute_local_matrix(driven)
     @test _os_close(_OS.mat4_inverse(_OS.view_matrix(driven)).e, expected.e; atol=1e-12)
 end
+
+# ---- Review additions ----
+
+@testset "Object3D state properties are listed by propertynames" begin
+    # Every name getproperty answers is listed, so `hasproperty` agrees with
+    # property access (Base: hasproperty(x, s) = s in propertynames(x)).
+    for node in _os_all_nodes()
+        names = propertynames(node)
+        for name in (:uuid, :user_data, :animations, :up, :pivot)
+            @test name in names && hasproperty(node, name)
+        end
+        @test all(name -> (getproperty(node, name); true), names)
+        @test !hasproperty(node, :no_such_property)
+        @test allunique(names)
+    end
+    @test hasproperty(PointLight(), :power) && hasproperty(SpotLight(), :uuid)
+    # A user-defined node without the state field reads `up` and `pivot` as
+    # their defaults but holds no uuid, user data or clips.
+    plain = _OSPlainNode()
+    @test hasproperty(plain, :up) && hasproperty(plain, :pivot) && plain.pivot === nothing
+    @test !hasproperty(plain, :uuid) && !hasproperty(plain, :user_data)
+end
+
+# A pivoted node under a pivoted ancestor, checked against three.js r186 under
+# Node (Object3D.updateMatrix with pivot, Object3D.js:1144-1166, then
+# updateMatrixWorld, Box3.setFromObject, Raycaster.intersectObject with a
+# camera for the sprite, lookAt): the same objects built in three.js, numbers
+# printed with full precision.
+function _os_pivot_tree()
+    setT!(o, p, r, order, s, pv) = (o.position = Vec3(p...); o.rotation = Euler(r..., order);
+                                     o.scale = Vec3(s...); o.pivot = Vec3(pv...))
+    A = Group(); A.name = "A"
+    setT!(A, (0.3, -0.2, 0.5), (0.2, -0.4, 0.1), :XYZ, (1.2, 0.8, 1.1), (0.5, 0.25, -0.3))
+    B = Mesh(BoxGeometry(width=1.0, height=0.6, depth=0.8), MeshBasicMaterial()); B.name = "B"
+    setT!(B, (1.0, 0.5, -0.25), (0.7, 0.1, -0.3), :YXZ, (0.9, 1.3, 0.7), (-0.4, 0.2, 0.6))
+    add!(A, B)
+    C = _OS.Sprite(_OS.SpriteMaterial()); C.name = "C"
+    setT!(C, (0.2, 0.8, 0.1), (0.3, 0.2, 0.1), :XYZ, (0.5, 0.3, 1.0), (0.1, -0.1, 0.2))
+    add!(B, C)
+    D = _OS.InstancedMesh(BoxGeometry(width=0.3, height=0.3, depth=0.3), MeshBasicMaterial(), 2)
+    D.name = "D"
+    setT!(D, (-0.8, 0.1, 0.2), (0.0, 0.5, 0.0), :XYZ, (1.0, 1.5, 1.0), (0.2, 0.2, 0.2))
+    D.instance_matrices[1] = _OS.mat4_translation(0.1, 0.0, 0.0)
+    D.instance_matrices[2] = _OS.mat4_translation(-0.2, 0.4, 0.1)
+    add!(A, D)
+    F = PointLight(); F.name = "F"
+    setT!(F, (0.1, 0.2, 0.3), (0.4, 0.0, 0.0), :XYZ, (1.0, 1.0, 1.0), (0.3, 0.0, -0.2))
+    add!(B, F)
+    G = PerspectiveCamera(fov=deg2rad(50), near=0.1, far=100.0, rotation_driven=true); G.name = "G"
+    setT!(G, (0.0, 0.5, 3.0), (-0.1, 0.2, 0.0), :XYZ, (1.0, 1.0, 1.0), (0.0, 0.0, -1.0))
+    add!(A, G)
+    line_geometry = BufferGeometry()
+    _OS.set_from_points!(line_geometry, [Vec3(-1.0, 0.0, 0.0), Vec3(1.0, 0.2, 0.0)])
+    L = _OS.LineObject(line_geometry, LineBasicMaterial()); L.name = "L"
+    setT!(L, (0.0, -0.6, 0.4), (0.0, 0.0, 0.3), :XYZ, (1.0, 1.0, 1.0), (0.5, 0.0, 0.0))
+    add!(A, L)
+    return (; A, B, C, D, F, G, L)
+end
+
+@testset "pivot on every node kind under a pivoted ancestor (three.js oracle)" begin
+    n = _os_pivot_tree()
+    worlds = compute_world_matrices(n.A)
+    expected = Dict{AbstractObject3D,NTuple{16,Float64}}(
+        n.B => (1.0467962084255955, -0.08736988989102186, 0.12152351365104763, 0.0, 0.11377391075833582, 0.6059611032012908, 1.0952556823216884, 0.0, -0.1362393358561276, -0.46048009217763614, 0.49703110707916687, 0.0, 1.0761453712928057, 0.3956580459913774, 0.482167782327905, 1.0),
+        n.C => (0.5300055929577059, 0.04068334073004972, 0.10387411154338164, 0.0, -0.011274419115519286, 0.13106250674108305, 0.35351014992521546, 0.0, 0.04745403784516061, -0.6240063697064195, 0.1722915910488414, 0.0, 1.3653353618181265, 0.7893150141540708, 1.4249184318005663, 1.0),
+        n.D => (1.1704894862710127, 0.11847357907130164, -0.05525521482984902, 0.0, -0.11034319916571805, 1.1794727850564861, 0.19148975875740942, 0.0, 0.15132750081138374, -0.16464088422874623, 1.1012985978215544, 0.0, -0.9555515614704, -0.3057860290629988, 0.12650658133774428, 1.0),
+        n.F => (1.0467962084255955, -0.08736988989102186, 0.12152351365104763, 0.0, 0.05173861500834363, 0.3788077418797161, 1.202350317241125, 0.0, -0.16979038583142125, -0.6601026197318415, 0.031283313322850115, 0.0, 1.1559977635351355, 0.33004474447840143, 0.7693310435298342, 1.0),
+        n.G => (1.1639655144415024, 0.04873199735385358, 0.2711222246320827, 0.0, -0.03042996854061651, 0.8024818813835543, 0.02789036358627127, 0.0, -0.20643482157103946, -0.11437749020921825, 1.0760686045956878, 0.0, -0.9599294761110051, -0.34327336930880903, 3.3520675080002684, 1.0),
+        n.L => (1.0288935739486746, 0.2562910760711568, 0.4958095841926443, 0.0, -0.3952753597097588, 0.7437965642053757, -0.019743736189686, 0.0, -0.4283601765395155, -0.20128522842998578, 0.9929712060130061, 0.0, 0.04822890230857531, -0.8874131094685773, 0.5386641888169168, 1.0))
+    for (node, world) in expected
+        @test _os_close(compute_world_matrix(node).e, world; atol=1e-14)
+        @test _os_close(worlds[node].e, world; atol=1e-14)
+    end
+    # The light's world position and the rotation-driven camera's eye (the
+    # view drops the parent's scale, which three.js keeps, also unpivoted).
+    @test _os_close(_OS._light_world_position(n.F), expected[n.F][13:15]; atol=1e-14)
+    @test _os_close(_OS.mat4_inverse(_OS.view_matrix(n.G)).e[13:15], expected[n.G][13:15]; atol=1e-12)
+    # localToWorld / worldToLocal / Box3.setFromObject.
+    @test _os_close(_OS.local_to_world(n.B, Vec3(0.1, 0.2, 0.3)),
+                    (1.1627079735301942, 0.3699692499892425, 0.8624806022810976); atol=1e-14)
+    @test _os_close(_OS.world_to_local(n.B, Vec3(0.4, -0.5, 1.2)),
+                    (-0.3916250789714515, -0.13620185115186403, 1.8401257218971403); atol=1e-13)
+    box = _OS.box3_from_object(n.A)
+    # three.js BoxGeometry positions are Float32.
+    @test _os_close((box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z),
+                    (-1.448610779010474, -1.143704185539734, -0.10598313804479353,
+                     1.6881713852438958, 0.8751879378896372, 1.653610562534865); atol=1e-7)
+    # Raycasts (Line threshold 0.05 as in the three.js run): the mesh, the
+    # camera-facing sprite and an instance.
+    cam = PerspectiveCamera(fov=deg2rad(50), near=0.1, far=100.0); cam.position = Vec3(0.0, 0.0, 8.0)
+    cast(o, d) = [(hit.object.name, hit.distance)
+                  for hit in _OS.raycast(_OS.Raycaster(o, d; line_threshold=0.05, camera=cam), n.A)]
+    matches(got, want) = length(got) == length(want) &&
+        all(g[1] == w[1] && isapprox(g[2], w[2]; atol=1e-7) for (g, w) in zip(got, want))
+    @test matches(cast(Vec3(0.6 + 3 * 0.13, 0.4 - 2 * 0.13, 6.0), normalize(Vec3(-0.03, -0.016, -1.0))),
+                  [("B", 5.659978248329975)])
+    @test matches(cast(Vec3(0.6 + 6 * 0.13, 0.4 + 2 * 0.13, 6.0), normalize(Vec3(-0.06, 0.016, -1.0))),
+                  [("C", 4.583893838607704), ("B", 5.384120267707799)])
+    origin = Vec3(0.0, 0.0, 6.0)
+    toward = _OS.mat4_transform_point(compute_world_matrix(n.D), Vec3(0.1, 0.0, 0.0))
+    hits = _OS.raycast(_OS.Raycaster(origin, normalize(toward - origin); line_threshold=0.05, camera=cam), n.A)
+    @test length(hits) == 1 && hits[1].object === n.D && hits[1].instance_id == 1 &&
+          isapprox(hits[1].distance, 5.773559807500301; atol=1e-7)
+    # lookAt from the pivoted world position (Object3D.js:609-643).
+    look_at!(n.B, Vec3(2.0, 1.0, 3.0))
+    q = _os_quat(n.B)
+    q = q.w < 0 ? _OS.Quaternion(-q.x, -q.y, -q.z, -q.w) : q
+    @test _os_close(q, (-0.183169130754432, 0.37232966367199943, -0.0026899219849269955,
+                        0.9098419947486907); atol=1e-14)
+end
+
+@testset "pivot set after a cached render of a morphed mesh" begin
+    # The cached morph proxy shares the mesh's Object3D state: a pivot set
+    # after the first cached frame (which built the proxy) moves the proxy as
+    # it moves the mesh. `_prepare_morph_render_meshes!` is the step every
+    # renderer runs on a RenderCache's proxies.
+    geometry = BoxGeometry()
+    set_attribute!(geometry, :morphPosition0, repeat([0.2, 0.0, 0.0], geometry.n_vertices), 3)
+    mesh = Mesh(geometry, MeshBasicMaterial(); morph_target_influences=[0.5])
+    mesh.rotation = Euler(0.0, 0.0, 0.8)
+    proxies = Mesh[]
+    _OS._prepare_morph_render_meshes!(Mesh[mesh], proxies)
+    proxy = only(proxies)
+    @test proxy !== mesh && proxy.pivot === nothing
+    mesh.pivot = Vec3(1.0, 1.0, 0.0)
+    _OS._prepare_morph_render_meshes!(Mesh[mesh], proxies)
+    @test only(proxies) === proxy && proxy.pivot == mesh.pivot
+    @test compute_world_matrix(proxy).e == compute_world_matrix(mesh).e
+end
+
+@testset "pivot and user data in exports and SceneUtils" begin
+    # USDZExporter.js:635-693: static translate:pivot ops; the lines below are
+    # three.js r186 output for this scene (USDZExporter.parseAsync, model.usda).
+    scene = Scene()
+    p = Group(); p.name = "P"
+    p.position = Vec3(0.5, -1.25, 2.0); p.rotation = Euler(0.3, -0.2, 0.7)
+    p.scale = Vec3(1.5, 0.5, 2.0); p.pivot = Vec3(0.25, 1.0, -0.75)
+    m = Mesh(BoxGeometry(), MeshStandardMaterial()); m.name = "M"; m.pivot = Vec3(-0.5, 0.0, 0.125)
+    add!(p, m); add!(scene, p)
+    path = tempname() * ".usdz"
+    save_usdz(path, scene)
+    ops = [strip(l) for l in split(String(read(path)), '\n') if occursin("xformOp", l)]
+    order = "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:translate:pivot\", " *
+            "\"xformOp:orient\", \"xformOp:scale\", \"!invert!xformOp:translate:pivot\"]"
+    @test ops == ["float3 xformOp:translate = (0.5000000, -1.250000, 2.000000)",
+                  "float3 xformOp:translate:pivot = (0.2500000, 1.000000, -0.7500000)",
+                  "quatf xformOp:orient = (0.9293000, 0.1058285, -0.1437137, 0.3233392)",
+                  "float3 xformOp:scale = (1.500000, 0.5000000, 2.000000)", order,
+                  "float3 xformOp:translate = (0.000000, 0.000000, 0.000000)",
+                  "float3 xformOp:translate:pivot = (-0.5000000, 0.000000, 0.1250000)",
+                  "quatf xformOp:orient = (1.000000, 0.000000, 0.000000, 0.000000)",
+                  "float3 xformOp:scale = (1.000000, 1.000000, 1.000000)", order]
+    rm(path; force=true)
+    # GLTFExporter.serializeUserData (GLTFExporter.js:772-806) writes userData
+    # as node extras; three.js r186 gives G {"a":1,"b":[1.5,"x",null,true],
+    # "c":{"d":"e"}} and no extras on the mesh. GLTFLoader merges extras back
+    # (assignExtrasToUserData, GLTFLoader.js:2360-2376).
+    scene = Scene()
+    g = Group(); g.name = "G"
+    g.user_data = Dict{String,Any}("a" => 1, "b" => Any[1.5, "x", nothing, true],
+                                   "c" => Dict{String,Any}("d" => "e"))
+    add!(scene, g); add!(g, Mesh(BoxGeometry(), MeshBasicMaterial()))
+    piv = Group(); piv.name = "P"; piv.pivot = Vec3(1.0, 0.0, 0.0)
+    piv.user_data = Dict{String,Any}("k" => 2); add!(piv, Group()); add!(scene, piv)
+    path = tempname() * ".gltf"
+    save_gltf(path, scene)
+    json = _OS._json_parse(read(path, String))
+    extras = Dict(get(nd, "name", "") => get(nd, "extras", nothing) for nd in json["nodes"])
+    @test extras["G"] == Dict{String,Any}("a" => 1, "b" => Any[1.5, "x", nothing, true],
+                                         "c" => Dict{String,Any}("d" => "e"))
+    @test extras["Mesh"] === nothing
+    # three.js replaces the container's extras.pivot by the user data (and
+    # loses the pivot on reload); Diff3D keeps both.
+    @test extras["P"] == Dict{String,Any}("k" => 2, "pivot" => [1.0, 0.0, 0.0])
+    loaded = load_gltf(path)
+    @test get_object_by_name(loaded, "G").user_data == extras["G"]
+    reloaded = get_object_by_name(loaded, "P")
+    @test reloaded.user_data == Dict{String,Any}("k" => 2) && reloaded.pivot == Vec3(1.0, 0.0, 0.0)
+    rm(path; force=true)
+    bad = Group(); bad.user_data = Dict{String,Any}("v" => Vec3(1.0, 2.0, 3.0))
+    s = Scene(); add!(s, bad)
+    @test_throws ArgumentError save_gltf(tempname() * ".gltf", s)
+    clash = Group(); clash.pivot = Vec3(1.0, 0.0, 0.0); clash.user_data = Dict{String,Any}("pivot" => 1)
+    s = Scene(); add!(s, clash)
+    @test_throws ArgumentError save_gltf(tempname() * ".gltf", s)
+    # A pivot container stores position + pivot, so translation (and
+    # morph-weight) tracks of a pivoted node are refused.
+    mover = Mesh(BoxGeometry(), MeshBasicMaterial()); mover.pivot = Vec3(1.0, 0.0, 0.0)
+    s = Scene(); add!(s, mover)
+    slide = AnimationClip("slide", 1.0, AbstractKeyframeTrack[
+        _OS.KeyframeTrack(mover, :position, [0.0, 1.0], [Vec3(), Vec3(1.0, 0.0, 0.0)], :linear)])
+    @test_throws ArgumentError save_gltf(tempname() * ".gltf", s; animations=[slide])
+    # SceneUtils.createMeshesFromInstancedMesh: group.copy(instancedMesh)
+    # (SceneUtils.js:48; Object3D.copy, Object3D.js:1605-1652) copies up,
+    # pivot, userData (deeply) and animations.
+    inst = _OS.InstancedMesh(BoxGeometry(), MeshBasicMaterial(), 2)
+    inst.pivot = Vec3(0.5, 0.0, 0.0); inst.up = Vec3(0.0, 0.0, 1.0)
+    inst.user_data = Dict{String,Any}("tag" => Any[1])
+    group = _OS.create_meshes_from_instanced_mesh(inst)
+    @test group.pivot == inst.pivot && group.up == inst.up
+    @test group.user_data == inst.user_data && group.user_data["tag"] !== inst.user_data["tag"]
+    # A camera aimed by its target has no rotation to pivot about.
+    aimed = PerspectiveCamera(); aimed.position = Vec3(0.0, 0.0, 5.0); aimed.pivot = Vec3(1.0, 0.0, 0.0)
+    @test_throws ArgumentError _OS.apply_matrix4!(aimed, _OS.mat4_translation(1.0, 0.0, 0.0))
+    @test_throws ArgumentError _OS.apply_quaternion!(aimed,
+                                                     _OS.quat_from_axis_angle(Vec3(0.0, 1.0, 0.0), 0.3))
+end
+
+@testset "clone allocates no more than release 2.1" begin
+    # release 2.1 measured: clone(Group) 512 B (1.13) / 608 B (1.10), clone of
+    # a Mesh 2512 / 2576 B, of a SpotLight 2672 / 2864 B (a tuple of field
+    # values built in a loop is boxed); the generated shell does not box.
+    clone_bytes(x) = (clone(x); @allocated clone(x))
+    if Base.JLOptions().opt_level > 0
+        @test clone_bytes(Group()) <= 512
+        @test clone_bytes(Mesh(BoxGeometry(), MeshBasicMaterial())) <= 512
+        @test clone_bytes(SpotLight()) <= 640
+    end
+end

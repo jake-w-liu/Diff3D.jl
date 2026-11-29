@@ -1528,6 +1528,9 @@ function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)
     posed.render_order = mesh.render_order
     posed._render_group_order = mesh._render_group_order
     posed.layers = mesh.layers
+    # The cached proxy shares the mesh's Object3D state (its pivot among it),
+    # which the mesh may have created since the proxy was built.
+    @atomic posed._object3d = getfield(mesh, :_object3d)
     return posed
 end
 
@@ -1777,7 +1780,7 @@ end
 
 function _copy_object_layers!(dest::AbstractObject3D, source::AbstractObject3D)
     mask = _object_layer_mask(source)
-    if hasproperty(dest, :layers)
+    if hasfield(typeof(dest), :layers)
         getfield(dest, :layers).mask = mask
     elseif mask != _DEFAULT_OBJECT_LAYER_MASK || _object_has_layer_state(dest)
         object_layers(dest).mask = mask
@@ -1844,18 +1847,18 @@ end
 
 # A detached shell of `source`'s type with its own id and no children, built
 # from the full positional field list so inner-constructor validation runs.
-function _object_clone_shell(source::T) where {T<:AbstractObject3D}
-    # `Val`: `ntuple` unrolls a constant length; a plain count above 10 builds
-    # the tuple dynamically.
-    values = ntuple(Val(fieldcount(T))) do index
+# Generated so each argument is a typed expression for its field (a tuple
+# built field by field holds unions, which the constructor call boxes).
+@generated function _object_clone_shell(source::T) where {T<:AbstractObject3D}
+    args = map(1:fieldcount(T)) do index
         name = fieldname(T, index)
-        name === :parent ? nothing :
-        name === :children ? AbstractObject3D[] :
-        name === :id ? _next_id() :
-        name === :_object3d ? nothing :
-        _object_clone_shell_value(source, name, getfield(source, index))
+        name === :parent ? :nothing :
+        name === :children ? :(AbstractObject3D[]) :
+        name === :id ? :(_next_id()) :
+        name === :_object3d ? :nothing :
+        :(_object_clone_shell_value(source, $(QuoteNode(name)), getfield(source, $index)))
     end
-    return T(values...)
+    return :(T($(args...)))
 end
 
 _object_clone_shell_value(::AbstractObject3D, name::Symbol, value) =

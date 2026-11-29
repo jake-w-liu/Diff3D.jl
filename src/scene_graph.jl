@@ -182,20 +182,17 @@ renderers, raycasting, bounds and exports use is built from it.
 """
 function compute_local_matrix(obj::AbstractObject3D)
     _validate_object_transform(obj)
-    return _apply_pivot(_compose_local_matrix(obj), _object_pivot(obj))
-end
-
-function _compose_local_matrix(obj::AbstractObject3D)
     pos = get_position(obj)
     rot = get_rotation(obj)
     scl = get_scale(obj)
     q = quat_from_euler(rot.x, rot.y, rot.z; order=rot.order)
     composed = mat4_compose(pos, q, scl)
-    _compose_matches_product(composed, quat_to_mat4(q), scl) && return composed
-    T = mat4_translation(pos.x, pos.y, pos.z)
-    R = quat_to_mat4(q)
-    S = mat4_scaling(scl.x, scl.y, scl.z)
-    T * R * S
+    # One body (no out-of-line composition call): Julia 1.10 does not inline
+    # a separate helper here, which cost 10-25% per node matrix.
+    local_matrix = _compose_matches_product(composed, quat_to_mat4(q), scl) ? composed :
+        mat4_translation(pos.x, pos.y, pos.z) * quat_to_mat4(q) *
+        mat4_scaling(scl.x, scl.y, scl.z)
+    return _apply_pivot(local_matrix, _object_pivot(obj))
 end
 
 @inline _apply_pivot(m::Mat4, ::Nothing) = m
@@ -723,6 +720,20 @@ const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up, :pivot)
      name === :pivot) &&
     !hasfield(typeof(obj), name)
 
+# A node's property names: its fields, then the state properties it reads
+# through `getproperty` without a field of its own (`up` and `pivot` read as
+# their defaults on a node type without the state field; `uuid`, `user_data`
+# and `animations` need it). One constant tuple per type, so
+# `hasproperty(node, name)` with a literal `name` still folds when compiled.
+@generated function _object3d_propertynames(::Type{T}) where {T<:AbstractObject3D}
+    names = fieldnames(T)
+    state = hasfield(T, :_object3d) ? _OBJECT3D_STATE_PROPERTIES : (:up, :pivot)
+    return (names..., Tuple(name for name in state if !(name in names))...)
+end
+
+Base.propertynames(obj::AbstractObject3D, private::Bool=false) =
+    _object3d_propertynames(typeof(obj))
+
 @noinline _throw_object3d_state(obj::AbstractObject3D, name::Symbol) =
     throw(ArgumentError("$(nameof(typeof(obj))) has no `$name` property; a user-defined " *
                         "node type stores it in a field named `$name`, or holds " *
@@ -811,7 +822,8 @@ The node's UUID (three.js `Object3D.uuid`), also read as `object.uuid`. It is
 generated with [`generate_uuid`](@ref) on first use and stays the same
 afterwards; concurrent first calls agree on one value. [`copy!`](@ref Base.copy!)
 keeps the destination's UUID and [`clone`](@ref) gives the clone a new one, as
-in three.js. Assign a specific UUID with `object.uuid = id`.
+in three.js; `deepcopy` copies it, as it copies `id`. Assign a specific UUID
+with `object.uuid = id`.
 """
 function object_uuid(obj::AbstractObject3D)
     hasfield(typeof(obj), :uuid) && return getfield(obj, :uuid)
@@ -827,8 +839,11 @@ end
     object_user_data(object) -> Dict{String,Any}
 
 The node's user data dictionary (three.js `Object3D.userData`), also read as
-`object.user_data`, created empty on first use. Renderers, exporters and
-loaders other than the one that fills it (the FBX loader) do not read it.
+`object.user_data`, created empty on first use. Renderers do not read it; the
+FBX loader fills it, and [`save_gltf`](@ref) and [`load_gltf`](@ref) carry it
+as node `extras` (GLTFExporter `serializeUserData`, GLTFLoader
+`assignExtrasToUserData`); the WebGL and USDZ exports leave it out, as the
+three.js USDZExporter does.
 [`copy!`](@ref Base.copy!) and [`clone`](@ref) give the destination a deep copy
 (`deepcopy`), as three.js `Object3D.copy` copies `userData` through a JSON
 round trip. Replace it with `object.user_data = dict`.
@@ -1240,7 +1255,11 @@ Apply `matrix` to the node's local transform (three.js `Object3D.applyMatrix4`):
 the local matrix is premultiplied by `matrix` and decomposed into `position`,
 `rotation` (keeping its Euler order) and `scale`, so shear is dropped and a
 singular product gives the identity rotation and unit scale, as three.js
-`Matrix4.decompose` does. A camera aimed by `target` and `up` keeps that form:
+`Matrix4.decompose` does. As in three.js the decomposed matrix includes a
+`pivot`'s offset, which stays set and is applied again. Where the product has
+shear three.js keeps the non-unit quaternion it extracts; Diff3D stores Euler
+angles of the normalized rotation, so such results differ slightly. A camera
+aimed by `target` and `up` (not allowed with a `pivot`) keeps that form:
 its position, aim and up are those of the decomposed matrix, with the target at
 the transformed target's distance. Raises `ArgumentError` for a matrix with
 non-finite entries or a non-finite result, leaving `object` unchanged.

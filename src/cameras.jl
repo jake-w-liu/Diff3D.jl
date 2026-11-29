@@ -862,6 +862,7 @@ function apply_matrix4!(camera::AbstractCamera, matrix::Mat4)
     camera.rotation_driven &&
         return invoke(apply_matrix4!, Tuple{AbstractObject3D,Mat4}, camera, matrix)
     label = "apply_matrix4!"
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
     m = _validated_object_matrix(matrix, label)
     _validate_object_transform(camera)
     position, target, q = _camera_aim_quaternion(camera, label)
@@ -875,6 +876,7 @@ function apply_quaternion!(camera::AbstractCamera, q::Quaternion)
     camera.rotation_driven &&
         return invoke(apply_quaternion!, Tuple{AbstractObject3D,Quaternion}, camera, q)
     label = "apply_quaternion!"
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
     rotation = _validated_object_quaternion(q, label)
     _validate_object_transform(camera)
     position, target, aim = _camera_aim_quaternion(camera, label)
