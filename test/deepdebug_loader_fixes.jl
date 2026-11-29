@@ -675,3 +675,43 @@ end
     @test mat(Dict("KHR_materials_sheen" => Dict("sheenRoughnessFactor" => 0.4))).sheen_roughness == 0.4
     @test mat(Dict("KHR_materials_ior" => Dict("ior" => 1.4))).sheen == 0.0
 end
+
+# ------------------------------------------------------------------------
+# 4. SVG: paint server references and stroke-linecap/linejoin values
+# ------------------------------------------------------------------------
+
+_ldf_svg(text) = mktempdir() do dir
+    path = joinpath(dir, "s.svg")
+    write(path, text)
+    load_svg(path)
+end
+
+@testset "SVG url() paint and unknown stroke-linecap/linejoin load as SVGLoader" begin
+    white = Diff3D.Color3(1.0, 1.0, 1.0)
+    doc = _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10">
+      <defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>
+      <rect width="5" height="5" fill="url(#g)"/>
+      <rect x="10" width="5" height="5" style="fill: url('#g') #f00; stroke: url(#g)"/>
+      <rect x="20" width="5" height="5" fill="#f00" stroke="url(#missing)" stroke-width="2"/>
+    </svg>""")
+    # SVGLoader.js:243-245 keeps the path Color white for a url() fill; the
+    # gradient definition inside <defs> draws nothing.
+    @test length(doc.paths) == 3
+    @test doc.paths[1].style.fill == white && doc.paths[1].style.stroke === nothing
+    @test doc.paths[2].style.fill == white && doc.paths[2].style.stroke == white
+    @test doc.paths[3].style.fill == Diff3D.Color3(1.0, 0.0, 0.0) && doc.paths[3].style.stroke == white
+    # Any other linecap is stroked as butt, any other linejoin as miter, even
+    # under an inherited value (SVGLoader copies the attribute as written).
+    doc = _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10">
+      <g stroke-linecap="round" stroke-linejoin="round" stroke="#000">
+        <line x1="0" y1="0" x2="10" y2="0" stroke-linecap="undefined" stroke-linejoin="undefined"/>
+        <line x1="0" y1="5" x2="10" y2="5"/>
+      </g>
+    </svg>""")
+    @test doc.paths[1].style.stroke_linecap === :butt && doc.paths[1].style.stroke_linejoin === :miter
+    @test doc.paths[2].style.stroke_linecap === :round && doc.paths[2].style.stroke_linejoin === :round
+    # miter-clip, which SVGLoader draws and Diff3D does not, stays an error,
+    # and so does a colour three.js would also not parse outside url().
+    @test_throws ErrorException _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><line x2="1" stroke="#000" stroke-linejoin="miter-clip"/></svg>""")
+    @test_throws "unsupported SVG color" _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="notacolor"/></svg>""")
+end

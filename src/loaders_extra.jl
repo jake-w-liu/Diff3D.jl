@@ -8801,6 +8801,14 @@ _svg_linear_to_srgb(c::Float64) =
 # linear working color space (Color.js setRGB/setHSL/setHex ->
 # ColorManagement.colorSpaceToWorking). SVG paint colors are therefore stored
 # linear, like every other material color in Diff3D.
+# Fill and stroke paint. A paint server reference (`url(#gradient)`, with or
+# without a fallback) is painted white: SVGLoader skips Color.setStyle for a
+# fill starting with `url` and leaves the path's Color at its white default
+# (SVGLoader.js:243-245), and the stroke Color a consumer builds from
+# `style.stroke` (Color.setStyle) keeps that default too.
+_svg_paint(raw::AbstractString) =
+    startswith(lowercase(lstrip(String(raw))), "url") ? Color3(1.0, 1.0, 1.0) : _svg_color(raw)
+
 function _svg_color(raw::AbstractString)
     srgb = _svg_color_srgb(raw)
     srgb === nothing && return nothing
@@ -8886,8 +8894,8 @@ function _svg_style_from_attrs(parent::SVGStyle, attrs::AbstractDict,
                                viewport::Union{Nothing,NTuple{2,Float64}}=nothing)
     local_attrs = _svg_cascaded_style_attrs(attrs, css_rules, tag, context,
                                             _SVG_STYLE_KEYS)
-    fill = haskey(local_attrs, "fill") ? _svg_color(local_attrs["fill"]) : parent.fill
-    stroke = haskey(local_attrs, "stroke") ? _svg_color(local_attrs["stroke"]) : parent.stroke
+    fill = haskey(local_attrs, "fill") ? _svg_paint(local_attrs["fill"]) : parent.fill
+    stroke = haskey(local_attrs, "stroke") ? _svg_paint(local_attrs["stroke"]) : parent.stroke
     stroke_width = haskey(local_attrs, "stroke-width") ?
                    _svg_length(local_attrs, "stroke-width"; viewport) :
                    parent.stroke_width
@@ -9020,7 +9028,10 @@ function _svg_linecap(raw::AbstractString)
     value == "butt" && return :butt
     value == "round" && return :round
     value == "square" && return :square
-    error("unsupported SVG stroke-linecap $raw")
+    # SVGLoader copies any other value (such as an editor's "undefined") and
+    # strokes it as butt, the default branch of addCapGeometry
+    # (SVGLoader.js:3069-3073).
+    return :butt
 end
 
 function _svg_linejoin(raw::AbstractString)
@@ -9028,7 +9039,11 @@ function _svg_linejoin(raw::AbstractString)
     value == "miter" && return :miter
     value == "round" && return :round
     value == "bevel" && return :bevel
-    error("unsupported SVG stroke-linejoin $raw")
+    value == "miter-clip" && error("unsupported SVG stroke-linejoin $raw")
+    # SVGLoader copies any other value and joins it as a miter, the default
+    # branch of its join switch (SVGLoader.js:2509-2546); miter-clip, which it
+    # draws differently, is not implemented.
+    return :miter
 end
 
 function _svg_fill_rule(raw::AbstractString)
