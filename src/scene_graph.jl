@@ -423,8 +423,15 @@ LineObject(args::Vararg{Any,12}) = LineObject(args..., 0.0, false, Layers())
 LineObject(args::Vararg{Any,13}) = LineObject(args..., false, Layers())
 LineObject(args::Vararg{Any,14}) = LineObject(args..., Layers())
 
+# Shared read-only defaults: the keyword constructors below `collect` them
+# into each node's own vectors, so a default empty vector is not allocated
+# only to be copied.
+const _NO_MORPH_INFLUENCES = Float64[]
+const _NO_MORPH_NAMES = String[]
+
 function LineObject(geometry, material; name="Line",
-                    morph_target_influences=Float64[], morph_target_names=String[],
+                    morph_target_influences=_NO_MORPH_INFLUENCES,
+                    morph_target_names=_NO_MORPH_NAMES,
                     cast_shadow::Bool=false)
     LineObject(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
               nothing, AbstractObject3D[], true, name, _next_id(),
@@ -478,7 +485,8 @@ PointsObject(args::Vararg{Any,13}) = PointsObject(args..., false, Layers())
 PointsObject(args::Vararg{Any,14}) = PointsObject(args..., Layers())
 
 function PointsObject(geometry, material; name="Points",
-                      morph_target_influences=Float64[], morph_target_names=String[],
+                      morph_target_influences=_NO_MORPH_INFLUENCES,
+                      morph_target_names=_NO_MORPH_NAMES,
                       cast_shadow::Bool=false)
     PointsObject(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
                  nothing, AbstractObject3D[], true, name, _next_id(),

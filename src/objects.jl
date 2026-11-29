@@ -253,7 +253,8 @@ LineSegments(args::Vararg{Any,13}) = LineSegments(args..., false, Layers())
 LineSegments(args::Vararg{Any,14}) = LineSegments(args..., Layers())
 
 function LineSegments(geometry, material; name="LineSegments",
-                      morph_target_influences=Float64[], morph_target_names=String[],
+                      morph_target_influences=_NO_MORPH_INFLUENCES,
+                      morph_target_names=_NO_MORPH_NAMES,
                       cast_shadow::Bool=false)
     LineSegments(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
                  true, name, _next_id(), geometry, material,
@@ -308,7 +309,8 @@ LineLoop(args::Vararg{Any,13}) = LineLoop(args..., false, Layers())
 LineLoop(args::Vararg{Any,14}) = LineLoop(args..., Layers())
 
 function LineLoop(geometry, material; name="LineLoop",
-                  morph_target_influences=Float64[], morph_target_names=String[],
+                  morph_target_influences=_NO_MORPH_INFLUENCES,
+                  morph_target_names=_NO_MORPH_NAMES,
                   cast_shadow::Bool=false)
     LineLoop(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
              true, name, _next_id(), geometry, material,
