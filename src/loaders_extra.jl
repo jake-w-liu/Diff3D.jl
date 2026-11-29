@@ -1846,12 +1846,34 @@ function _decode_tga(bytes::AbstractVector{UInt8})
         width * height <= 128 * (n - offset) ||
             _decoder_error("TGA run-length data is truncated: $(width)x$(height) pixels need more than $(n - offset) bytes")
         _tga_unrle(bytes, offset, total, psize)
-    else
-        offset + total <= n || _decoder_error("TGA pixel data is truncated")
+    elseif offset + total <= n
         @view bytes[(offset + 1):(offset + total)]
+    else
+        # Raw data that an exporter wrote short before a complete TGA 2.0
+        # footer (the three.js manual's windmill_2 textures): tgaParse takes
+        # the short subarray, footer included, and every missing byte reads
+        # as 0. A file cut off in transit has no footer and stays an error. A
+        # zero index is a palette colour, not three.js's black, so colour-
+        # mapped images stay an error too. At least half of the declared data
+        # must be present (the bound load_tiff puts on uncompressed data), so
+        # a small file cannot claim a huge image.
+        (!use_pal && _tga_has_footer(bytes) && total <= 2 * (n - offset)) ||
+            _decoder_error("TGA pixel data is truncated")
+        short = zeros(UInt8, total)
+        copyto!(short, 1, bytes, offset + 1, n - offset)
+        short
     end
     return _tga_rgba(pixels, width, height, pixel_size, use_grey, use_pal, palette,
                      (flags & 0x30) >> 4)
+end
+
+# The 26-byte TGA 2.0 footer: extension and developer offsets, then the
+# signature "TRUEVISION-XFILE." and a NUL.
+function _tga_has_footer(bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    n >= 18 + 26 || return false
+    signature = codeunits("TRUEVISION-XFILE.\0")
+    return @views bytes[(n - 17):n] == signature
 end
 
 # TGALoader.js tgaParse: packets with the high bit set repeat one pixel
@@ -1937,7 +1959,11 @@ colour-mapped (24-bit palettes of up to 256 entries), true-colour (16, 24 and
 32-bit) and greyscale (8-bit, or 16-bit grey + alpha) images, raw or
 run-length encoded, in any of the four origins. 16-bit colour pixels follow
 `TGALoader`: each 5-bit channel `c` becomes `8c / 255`, and the pixel is
-transparent when its top bit is set. Malformed files raise an error.
+transparent when its top bit is set. Uncompressed true-colour and greyscale
+pixel data that its exporter wrote short, before a TGA 2.0 footer, is read as
+three.js reads it (the footer bytes continue the data and missing bytes are
+0) when at least half of it is present. Other malformed files, including
+files cut off before their end, raise an error.
 """
 load_tga(path::AbstractString) = _decode_tga(read(path))
 
