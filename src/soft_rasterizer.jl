@@ -799,6 +799,24 @@ end
 # The soft image model composites by coverage and depth; it has no framebuffer
 # blend equation, so a material whose blending is not NormalBlending is rejected
 # instead of being drawn as if it were opaque.
+# The soft image blends every face by its soft depth weight; it has no depth
+# buffer for a depth function or polygon offset, no colour mask, no dithered
+# output, and clips by convex polygon clipping, which forms a union of planes.
+function _soft_check_material_state(material::AbstractMaterial)
+    state = material_state(material)
+    state.depth_func === :lequal ||
+        throw(ArgumentError("soft_render_scene has no depth buffer and cannot apply depth_func :$(state.depth_func); use render!"))
+    state.polygon_offset &&
+        throw(ArgumentError("soft_render_scene has no depth buffer and cannot apply polygon_offset; use render!"))
+    state.color_write ||
+        throw(ArgumentError("soft_render_scene cannot apply color_write=false; use render!"))
+    state.dithering &&
+        throw(ArgumentError("soft_render_scene cannot apply dithering; use render!"))
+    state.clip_intersection && length(material_clipping_planes(material)) > 1 &&
+        throw(ArgumentError("soft_render_scene clips by a union of planes and cannot apply clip_intersection; use render!"))
+    return nothing
+end
+
 function _soft_check_blending(material::AbstractMaterial)
     material_blending(material).mode === :normal ||
         throw(ArgumentError("soft_render_scene does not support blending :$(material_blending(material).mode); use render! for blended materials"))
@@ -812,6 +830,7 @@ function _soft_check_blending(material::AbstractMaterial)
     # image model has no primitive for.
     material_wireframe(material) &&
         throw(ArgumentError("soft_render_scene draws filled triangles and cannot apply wireframe; use render!"))
+    _soft_check_material_state(material)
     return nothing
 end
 

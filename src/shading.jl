@@ -236,30 +236,30 @@ end
 @inline _with_vertex_color(m::AbstractMaterial, vc::Color3) = m
 function _with_vertex_color(m::LineBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
+    _carry_material_state(LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                       opacity=m.opacity, depth_test=m.depth_test,
                       depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::LineDashedMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
+    _carry_material_state(LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                        scale=m.scale, dash_size=m.dash_size,
                        gap_size=m.gap_size, opacity=m.opacity,
                        depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::PointsMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
+    _carry_material_state(PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
                    transparent=m.transparent, map=m.map, alpha_map=m.alpha_map,
                    alpha_test=m.alpha_test, size_attenuation=m.size_attenuation,
                    depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
+    _carry_material_state(MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
                       side=m.side, map=m.map, alpha_map=m.alpha_map,
                       ao_map=m.ao_map, light_map=m.light_map,
@@ -271,11 +271,11 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       clipping_planes=m.clipping_planes,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash)
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash), m)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_material_state(MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                         opacity=m.opacity, transparent=m.transparent,
                         wireframe=m.wireframe, side=m.side,
                         map=m.map, normal_map=m.normal_map,
@@ -296,11 +296,11 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
+    _carry_material_state(MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
                       emissive=m.emissive, shininess=m.shininess,
                       glossiness=m.glossiness,
                       opacity=m.opacity, transparent=m.transparent,
@@ -323,11 +323,11 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_material_state(MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          opacity=m.opacity, transparent=m.transparent, side=m.side,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
@@ -346,12 +346,12 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 
 function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
     g = clamp(Float64(glossiness), 0.0, 1.0)
-    MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
+    _carry_material_state(MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
                       shininess=_phong_shininess_from_glossiness(g),
                       glossiness=g, opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
@@ -373,7 +373,7 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m)
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
@@ -412,7 +412,7 @@ function _phong_mapped_terms(m::MeshPhongMaterial, specular_map, glossiness_map,
 end
 function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_material_state(MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          clearcoat=m.clearcoat, clearcoat_roughness=m.clearcoat_roughness,
                          transmission=m.transmission, ior=m.ior, opacity=m.opacity,
@@ -459,7 +459,7 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 
 # Per-face average of the three vertices' RGB colors from the geometry's :color

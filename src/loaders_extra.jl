@@ -14573,7 +14573,34 @@ _gltf_material_alpha_map(mat) =
 _gltf_material_alpha_test(mat) =
     hasproperty(mat, :alpha_test) ? Float64(getproperty(mat, :alpha_test)) : 0.0
 
+# glTF material.name becomes Material.name (GLTFLoader assignExtrasToUserData
+# and `materialDef.name`); line and point materials copy it with the other
+# base properties (Material.prototype.copy, GLTFLoader.js:3500-3530).
+function _gltf_named_material(mat::AbstractMaterial, gltf, mi)
+    mi === nothing && return mat
+    materials = get(gltf, "materials", Any[])
+    m = materials[_gltf_checked_index(mi, length(materials), "material") + 1]
+    m isa AbstractDict || return mat
+    name = get(m, "name", "")
+    name isa AbstractString ||
+        throw(ArgumentError("glTF material name must be a string"))
+    isempty(name) && return mat
+    return _with_material_state(mat, _material_state_with_name(material_state(mat), name))
+end
+
+_material_state_with_name(s::MaterialState, name::AbstractString) =
+    MaterialState(name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
+                  s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
+                  s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog)
+
+_gltf_copy_state(new::AbstractMaterial, old::AbstractMaterial) =
+    _with_material_state(new, material_state(old))
+
 function _gltf_line_material(mat)
+    _gltf_copy_state(_gltf_line_material_base(mat), mat)
+end
+
+function _gltf_line_material_base(mat)
     LineBasicMaterial(color=_gltf_material_color(mat),
                       opacity=_gltf_material_opacity(mat),
                       depth_test=_gltf_material_depth_test(mat),
@@ -14581,6 +14608,10 @@ function _gltf_line_material(mat)
 end
 
 function _gltf_points_material(mat)
+    _gltf_copy_state(_gltf_points_material_base(mat), mat)
+end
+
+function _gltf_points_material_base(mat)
     # glTF points are one pixel; three.js GLTFLoader.js:3514 disables size
     # attenuation for the same reason.
     PointsMaterial(color=_gltf_material_color(mat),
@@ -15273,6 +15304,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         end
         mat = _gltf_material(gltf, buffers, dir, mi; texture_cache=texture_cache)
         vertex_colors && (mat = _gltf_enable_vertex_colors(mat))
+        mat = _gltf_named_material(mat, gltf, mi)
         material_cache[material_key] = mat
         return mat
     end
@@ -16452,6 +16484,9 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         _gltfx_error("$(nameof(T)) clipping planes cannot be exported")
     hasfield(T, :wireframe) && mat.wireframe &&
         _gltfx_error("wireframe materials cannot be exported")
+    # glTF materials carry only their name of the three.js Material base state.
+    _web_material_state_renders_default(mat) ||
+        _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering or fog) other than the default, which glTF cannot represent")
     side = hasfield(T, :side) ? mat.side : :front
     side === :back &&
         _gltfx_error("back-side materials cannot be exported; glTF materials are single- or double-sided")
@@ -16528,6 +16563,9 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
     end
     side === :double && (def["doubleSided"] = true)
     mat isa MeshPhysicalMaterial && _gltfx_physical_extensions!(w, def, mat)
+    # GLTFExporter.processMaterialAsync: `if ( material.name !== '' ) materialDef.name`.
+    name = material_state(mat).name
+    isempty(name) || (def["name"] = name)
     return def
 end
 

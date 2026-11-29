@@ -3,24 +3,68 @@
 # Produces an H×W×3 Float64 image array (RGB, values in [0,1]).
 # --------------------------------------------------------------------------
 
+# The per-material fragment operations of MaterialState that the CPU kernels
+# apply (WebGLState.setMaterial): the depth comparison (index into
+# `_DEPTH_FUNCS` minus one; 3 is LessEqualDepth), the colour mask, three.js
+# dithering and the polygon offset. `offset_units` is already `r·units` with
+# `r = 2^-24` in window depth.
+struct _FragmentOps
+    depth_func::UInt8
+    color_write::Bool
+    dithering::Bool
+    polygon_offset::Bool
+    offset_factor::Float64
+    offset_units::Float64
+end
+
+const _DEPTH_FUNC_LEQUAL = 0x03
+const _DEFAULT_FRAGMENT_OPS = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0)
+# Smallest resolvable window-depth difference: three.js requests a 24-bit depth
+# buffer (WebGLRenderer `depth: true`), whose r is 2^-24 (GL ES 3.0 §3.6.5).
+const _POLYGON_OFFSET_R = 2.0^-24
+
+function _material_fragment_ops(state::MaterialState)
+    func = UInt8(findfirst(==(state.depth_func), _DEPTH_FUNCS)::Int - 1)
+    return _FragmentOps(func, state.color_write, state.dithering, state.polygon_offset,
+                        state.polygon_offset ? state.polygon_offset_factor : 0.0,
+                        state.polygon_offset ? state.polygon_offset_units * _POLYGON_OFFSET_R : 0.0)
+end
+
+@inline _default_fragment_ops(ops::_FragmentOps) =
+    ops.depth_func === _DEPTH_FUNC_LEQUAL && ops.color_write && !ops.dithering &&
+    !ops.polygon_offset
+
 # Shared only by the internal target wrapper for one render. These values are
-# fixed after construction; a reference keeps ordinary targets compact.
-mutable struct _RenderViewState
+# fixed after construction; a reference keeps ordinary targets compact. A
+# material's non-default fragment operations ride in `ops`; the per-frame state
+# stores `nothing` there, so it keeps the size (and allocation) it had before.
+mutable struct _RenderViewState{O<:Union{Nothing,_FragmentOps}}
     model::Union{Nothing,Fog,FogExp2}
     view::Mat4{Float64}
     inv_log_far::Float64
+    ops::O
 end
+
+_RenderViewState(model, view, inv_log_far) =
+    _RenderViewState{Nothing}(model, view, inv_log_far, nothing)
+
+# The two concrete states a target can carry (a small union the compiler splits).
+const _ViewStates = Union{_RenderViewState{Nothing},_RenderViewState{_FragmentOps}}
+
+@inline _fragment_ops(::Nothing) = _DEFAULT_FRAGMENT_OPS
+@inline _fragment_ops(::_RenderViewState{Nothing}) = _DEFAULT_FRAGMENT_OPS
+@inline _fragment_ops(state::_RenderViewState{_FragmentOps}) = state.ops
 
 struct RenderTarget{T<:Real}
     width::Int
     height::Int
     color::Array{T, 3}    # H × W × 3 (RGB)
     depth::Matrix{T}      # H × W
-    view_state::Union{Nothing,_RenderViewState}
+    view_state::Union{Nothing,_ViewStates}
 
     function RenderTarget{T}(width::Int, height::Int, color::Array{T,3},
                              depth::Matrix{T},
-                             view_state::Union{Nothing,_RenderViewState}=nothing) where {T<:Real}
+                             view_state::Union{Nothing,_ViewStates}=nothing) where {T<:Real}
         (width > 0 && height > 0) ||
             throw(ArgumentError("RenderTarget dimensions must be positive"))
         size(color) == (height, width, 3) ||
@@ -55,17 +99,88 @@ end
 # WebGLPrograms sets useFog false and their shaders (depth.glsl.js,
 # meshnormal.glsl.js) include no fog chunk: scene fog never reaches them. Their
 # meshes draw into the target without the fog model, keeping its depth encoding.
-@inline _material_has_no_fog(mat) = mat isa Union{MeshDepthMaterial,MeshNormalMaterial}
+# A material with `fog = false` is drawn the same way (WebGLPrograms.js:
+# `fog: !!fog && material.fog`).
+@inline _material_has_no_fog(mat) =
+    mat isa Union{MeshDepthMaterial,MeshNormalMaterial} || !_material_fog_flag(mat)
 
-@inline _material_fog_target(rt::RenderTarget, mat) =
-    _material_has_no_fog(mat) ? _fogless_target(rt) : rt
+@noinline _material_fog_flag(mat::AbstractMaterial) = material_state(mat).fog
+@inline _material_fog_flag(_) = true
+
+# The target a material draws into: without the scene fog when the material has
+# none, and carrying the material's fragment operations when they differ from
+# the defaults. Materials with the default state reuse `rt` unchanged.
+@inline function _material_fog_target(rt::RenderTarget, mat)
+    target = _material_has_no_fog(mat) ? _fogless_target(rt) : rt
+    _material_has_fragment_ops(mat) || return target
+    return _with_fragment_ops(target, _material_ops(mat))
+end
+
+@noinline _material_has_fragment_ops(mat::AbstractMaterial) =
+    !_default_fragment_ops(_material_ops(mat))
+@inline _material_has_fragment_ops(_) = false
+@inline _material_ops(mat::AbstractMaterial) = _material_fragment_ops(material_state(mat))
+
+function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
+    state = rt.view_state
+    new_state = state === nothing ?
+        _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
+        _RenderViewState(state.model, state.view, state.inv_log_far, ops)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state)
+end
+
+# GL polygon offset (GL ES 3.0 §3.6.5) for one filled triangle: every fragment
+# depth moves by `factor·DZ + r·units` in window depth, with DZ the largest
+# window-space depth slope per pixel. The CPU depth is NDC z (window depth
+# `(z + 1)/2`) unless it is the logarithmic encoding, which is already a [0, 1]
+# window value; a constant per triangle, the offset is added to its vertices.
+@inline function _polygon_offset_depths(state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
+    ops = _fragment_ops(state)
+    ops.polygon_offset || return z1, z2, z3
+    area = (s2x - s1x) * (s3y - s1y) - (s3x - s1x) * (s2y - s1y)
+    (isfinite(area) && !iszero(area)) || return z1, z2, z3
+    dzdx = ((z2 - z1) * (s3y - s1y) - (z3 - z1) * (s2y - s1y)) / area
+    dzdy = ((z3 - z1) * (s2x - s1x) - (z2 - z1) * (s3x - s1x)) / area
+    log_encoded = state !== nothing && !iszero(state.inv_log_far)
+    scale = log_encoded ? 1.0 : 2.0   # NDC z spans twice the window range
+    # dz/dx and dz/dy are in the stored encoding; DZ in window units is that
+    # over `scale`, and the window offset maps back by `scale`.
+    offset = ops.offset_factor * max(abs(dzdx), abs(dzdy)) + scale * ops.offset_units
+    isfinite(offset) || return z1, z2, z3
+    return z1 + offset, z2 + offset, z3 + offset
+end
+
+# three.js dithering (dithering_pars_fragment.glsl.js) on an output colour: the
+# hash `rand(gl_FragCoord.xy)` (common.glsl.js) in single precision, as the GPU
+# evaluates it, picks a shift between ±(0.5, -0.5, 0.5)/255. three.js adds it
+# to the sRGB-encoded fragment colour (it runs after colorspace_fragment), so a
+# linear CPU colour is encoded, shifted and decoded again.
+@inline function _dither_rand(x::Float32, y::Float32)
+    dt = x * 12.9898f0 + y * 78.233f0
+    pi32 = Float32(π)
+    sn = dt - pi32 * floor(dt / pi32)
+    v = sin(sn) * 43758.5453f0
+    return v - floor(v)
+end
+
+@inline function _dither_color(c::Color3, px::Int, py::Int, height::Int)
+    g = Float64(_dither_rand(Float32(px - 0.5), Float32(height - py + 0.5)))
+    shift = (1.0 - 2.0 * g) * (0.5 / 255.0)
+    return Color3(srgb_to_linear(linear_to_srgb(c.r) + shift),
+                  srgb_to_linear(linear_to_srgb(c.g) - shift),
+                  srgb_to_linear(linear_to_srgb(c.b) + shift))
+end
+
+@inline _fragment_color(ops::_FragmentOps, c::Color3, px::Int, py::Int, height::Int) =
+    ops.dithering ? _dither_color(c, px, py, height) : c
 
 # `rt` without its fog model, keeping its depth encoding.
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
-    unfogged = iszero(state.inv_log_far) ? nothing :
-        _RenderViewState(nothing, state.view, state.inv_log_far)
+    unfogged = iszero(state.inv_log_far) && state.ops === nothing ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far, state.ops)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
 end
 
@@ -276,12 +391,32 @@ const _EMPTY_INT_STAMP = zeros(Int, 0, 0)
 # use this one test.
 @inline _depth_passes(depth::AbstractMatrix{T}, z, py::Int, px::Int) where {T} =
     convert(T, z) <= @inbounds(depth[py, px])
+# A material's `depth_func` (WebGLState.setFunc): `func` indexes `_DEPTH_FUNCS`
+# from 0 (never, always, less, lequal, equal, gequal, greater, notequal).
+@inline function _depth_passes(depth::AbstractMatrix{T}, z, py::Int, px::Int,
+                               func::UInt8) where {T}
+    func === _DEPTH_FUNC_LEQUAL && return _depth_passes(depth, z, py, px)
+    zt = convert(T, z)
+    stored = @inbounds depth[py, px]
+    func === 0x00 && return false
+    func === 0x01 && return true
+    func === 0x02 && return zt < stored
+    func === 0x04 && return zt == stored
+    func === 0x05 && return zt >= stored
+    func === 0x06 && return zt > stored
+    return zt != stored
+end
 @inline _inside_near_clip(z) = isfinite(z) && z >= -one(z)
 
 struct _CombinedClippingPlanes{G,M}
     global_planes::G
     material_planes::M
+    # MaterialState.clip_intersection: the material planes clip a fragment
+    # only when it is outside all of them (clipping_planes_fragment.glsl.js).
+    intersection::Bool
 end
+_CombinedClippingPlanes(global_planes, material_planes) =
+    _CombinedClippingPlanes(global_planes, material_planes, false)
 
 Base.isempty(planes::_CombinedClippingPlanes) =
     isempty(planes.global_planes) && isempty(planes.material_planes)
@@ -298,8 +433,12 @@ Base.isempty(planes::_CombinedClippingPlanes) =
 end
 
 @inline function _clip_keep(planes::_CombinedClippingPlanes, wp::Vec3)
-    return _clip_keep(planes.global_planes, wp) &&
-           _clip_keep(planes.material_planes, wp)
+    _clip_keep(planes.global_planes, wp) || return false
+    planes.intersection || return _clip_keep(planes.material_planes, wp)
+    @inbounds for pl in planes.material_planes
+        plane_distance_to_point(pl, wp) < 0 || return true
+    end
+    return false
 end
 
 # Rasterize one screen-space triangle (flat color) with z-buffer. `ylo`/`yhi`
@@ -322,6 +461,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     # Skip triangles with non-finite screen coords, and clamp extreme-but-finite
     # extents into the buffer (in float) before the Int conversion, so an
     # off-screen/degenerate vertex contributes nothing instead of an InexactError.
@@ -350,7 +492,7 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     if has_clip || has_alpha || has_fog
                         # Perspective-correct world position (weight by 1/w).
                         iw = w0*iw1 + w1*iw2 + w2*iw3
@@ -372,9 +514,12 @@ end
                         end
                     end
                     depth_write && (rt.depth[py, px] = z)
-                    rt.color[py, px, 1] = fragment_color.r
-                    rt.color[py, px, 2] = fragment_color.g
-                    rt.color[py, px, 3] = fragment_color.b
+                    if ops.color_write
+                        fragment_color = _fragment_color(ops, fragment_color, px, py, H)
+                        rt.color[py, px, 1] = fragment_color.r
+                        rt.color[py, px, 2] = fragment_color.g
+                        rt.color[py, px, 3] = fragment_color.b
+                    end
                 end
             end
         end
@@ -394,6 +539,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -418,7 +566,7 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     iw = w0*iw1 + w1*iw2 + w2*iw3
                     a0 = w0*iw1/iw; a1 = w1*iw2/iw; a2 = w2*iw3/iw
                     if has_clip || has_fog
@@ -435,9 +583,12 @@ end
                     _fragment_alpha(alpha_base, albedo_map, alpha_map, u, v, u2, v2) >= alpha_test ||
                         continue
                     depth_write && (rt.depth[py, px] = z)
-                    rt.color[py, px, 1] = fragment_color.r
-                    rt.color[py, px, 2] = fragment_color.g
-                    rt.color[py, px, 3] = fragment_color.b
+                    if ops.color_write
+                        fragment_color = _fragment_color(ops, fragment_color, px, py, H)
+                        rt.color[py, px, 1] = fragment_color.r
+                        rt.color[py, px, 2] = fragment_color.g
+                        rt.color[py, px, 3] = fragment_color.b
+                    end
                 end
             end
         end
@@ -632,6 +783,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -735,7 +889,7 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             frag_alpha = alpha_base
             # Perspective-correct interpolation: weight by 1/w.
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
@@ -1073,17 +1227,20 @@ end
                     camera_view, shadow_fn)
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
+            col = _fragment_color(ops, col, px, py, H)
             if blend
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
                 # one shared edge.
-                _blend_pixel!(rt, py, px, col, frag_alpha, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col, frag_alpha, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
-                rt.color[py, px, 1] = col.r
-                rt.color[py, px, 2] = col.g
-                rt.color[py, px, 3] = col.b
+                if ops.color_write
+                    rt.color[py, px, 1] = col.r
+                    rt.color[py, px, 2] = col.g
+                    rt.color[py, px, 3] = col.b
+                end
             end
         end
     end
@@ -1138,6 +1295,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -1170,7 +1330,7 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             alpha_base < alpha_test && continue
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
             a0 = b0 * iw1 / iw; a1 = b1 * iw2 / iw; a2 = b2 * iw3 / iw
@@ -1202,14 +1362,17 @@ end
                     camera_view, shadow_fn)
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
+            col = _fragment_color(ops, col, px, py, H)
             if blend
-                _blend_pixel!(rt, py, px, col, alpha_base, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col, alpha_base, blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
-                rt.color[py, px, 1] = col.r
-                rt.color[py, px, 2] = col.g
-                rt.color[py, px, 3] = col.b
+                if ops.color_write
+                    rt.color[py, px, 1] = col.r
+                    rt.color[py, px, 2] = col.g
+                    rt.color[py, px, 3] = col.b
+                end
             end
         end
     end
@@ -1238,7 +1401,8 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     modelview = view * world_mat
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     material_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
@@ -1636,7 +1800,8 @@ function _render_instanced_mesh_flat!(rt::RenderTarget, geo, mat, instance_mater
                                       stamp_cache, frustum, bounds_cache)
     wireframe = material_wireframe(mat)
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     material_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     use_pooled_flat_path = colorbuf isa Vector{Color3{Float64}} &&
                            !wireframe && shadow_fn === nothing &&
                            isempty(mesh_clipping_planes) && !log_depth &&
@@ -2582,7 +2747,8 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
         return nothing
     end
     mesh_clipping_planes = _combined_clipping_planes(
-        clipping_planes, material_clipping_planes(instance_material))
+        clipping_planes, material_clipping_planes(instance_material),
+        _material_clip_intersection(instance_material))
     # The combined plane list is a union too; resolve it before the keyword call.
     if mesh_clipping_planes isa Vector{Plane{Float64}}
         _draw_transparent_instance_flat!(
@@ -3330,6 +3496,10 @@ function material_clipping_planes(m::AbstractMaterial)
     return planes
 end
 
+# The material planes that clip its shadow caster (MaterialState.clip_shadows).
+@inline _material_shadow_clipping_planes(m::AbstractMaterial) =
+    material_state(m).clip_shadows ? material_clipping_planes(m) : _NO_PLANES
+
 @inline function _shade_flat_shader_face(geo, fi::Int, world_mat::Mat4,
                                          mat::ShaderMaterial, lights,
                                          cam_pos::Vec3, normal_mat::Mat4,
@@ -3355,7 +3525,11 @@ end
         mat, lights; shadow_fn=shadow_fn))
 end
 
-function _combined_clipping_planes(global_planes, material_planes)
+function _combined_clipping_planes(global_planes, material_planes,
+                                   intersection::Bool=false)
+    # One plane clips the same as a union or an intersection.
+    intersection && length(material_planes) > 1 &&
+        return _CombinedClippingPlanes(global_planes, material_planes, true)
     isempty(material_planes) && return global_planes
     isempty(global_planes) && return material_planes
     return _CombinedClippingPlanes(global_planes, material_planes)
@@ -3679,6 +3853,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -3727,8 +3904,9 @@ end
                 end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
-                    _blend_pixel!(rt, py, px, fragment_color, frag_alpha, blending)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                    ops.color_write && _blend_pixel!(rt, py, px,
+                        _fragment_color(ops, fragment_color, px, py, H), frag_alpha, blending)
                     depth_write && (rt.depth[py, px] = z)
                 end
             end

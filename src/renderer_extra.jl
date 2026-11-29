@@ -373,6 +373,11 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     # scale by the supersampling factor; a GPU forms them per pixel.
     _object_tree_has_bump(scene) && throw(ArgumentError(
         "render_msaa! supersamples and cannot reproduce the per-pixel derivatives of bump_map or alpha_hash; use render!"))
+    # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
+    # the pixel's gl_FragCoord and the polygon offset's slope term is per pixel,
+    # neither of which a supersampled frame reproduces.
+    _object_tree_has_per_pixel_state(scene) && throw(ArgumentError(
+        "render_msaa! supersamples and cannot reproduce per-pixel dithering or a polygon_offset_factor; use render!"))
     big_w = _render_checked_mul(
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
@@ -385,6 +390,22 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     downsample!(rt.color, big.color, ss)
     _resolve_min_depth!(rt.depth, big.depth, ss)
     return rt
+end
+
+@noinline function _material_per_pixel_state(material::AbstractMaterial)
+    state = material_state(material)
+    return state.dithering || (state.polygon_offset && state.polygon_offset_factor != 0)
+end
+
+function _object_tree_has_per_pixel_state(object)
+    if hasproperty(object, :material)
+        material = getproperty(object, :material)
+        material isa AbstractMaterial && _material_per_pixel_state(material) && return true
+    end
+    for child in object.children
+        _object_tree_has_per_pixel_state(child) && return true
+    end
+    return false
 end
 
 function _object_tree_has_bump(object)
@@ -490,10 +511,13 @@ struct _TiledFlatDraw
     # The material draws without scene fog (MeshDepthMaterial and
     # MeshNormalMaterial, see `_material_fog_target`).
     fogless::Bool
+    # The material's depth function, colour mask, dithering and polygon offset.
+    ops::_FragmentOps
 end
 
 _TiledFlatDraw() = _TiledFlatDraw(1, 1, 0, _TILED_PLAIN_DRAW, true, true, 0.0, 1.0,
-                                  _NO_PLANES, nothing, nothing, false)
+                                  _NO_PLANES, nothing, nothing, false,
+                                  _DEFAULT_FRAGMENT_OPS)
 
 """
 Reusable scratch buffers for the flat opaque path, so repeated frames allocate a
@@ -727,7 +751,8 @@ function _rasterize_flat_mesh_cached!(rt::RenderTarget, geo::BufferGeometry,
                                       flat_iw=nothing)
     mesh_shadow_fn = shadow_fn === nothing ? nothing : (mesh.receive_shadow ? shadow_fn : nothing)
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     material_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     _rasterize_geo_flat!(rt, geo, world, _world_mirrors_faces(world), mat, lights,
                          proj, view, near, cam_pos,
                          tri, clipped, sx, sy, sz; alpha=alpha, stamp=stamp,
@@ -1190,12 +1215,18 @@ function _collect_render_drawables_worlds_visit!(meshes::Vector{Mesh},
         return nothing
     end
     world = parent_world * compute_local_matrix(obj)
+    material_visible = _object_material_visible(obj)
+    primitive &= material_visible
     if obj isa Mesh
-        push!(meshes, obj)
-        push!(mesh_worlds, world)
+        if material_visible
+            push!(meshes, obj)
+            push!(mesh_worlds, world)
+        end
     elseif obj isa InstancedMesh
-        push!(instanced, obj)
-        push!(instanced_worlds, world)
+        if material_visible
+            push!(instanced, obj)
+            push!(instanced_worlds, world)
+        end
     end
     if primitive
         push!(primitives, obj)
@@ -1343,6 +1374,7 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
     # Material clipping planes discard fragments per pixel, as `render!` does
     # (three.js material.clippingPlanes); the plain loop below has no plane test.
     planes = material_clipping_planes(mat)
+    _check_pooled_clip_intersection(mat, planes)
     if _has_render_fog(rt.view_state) || !isempty(planes) ||
        _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
@@ -1788,9 +1820,12 @@ end
                              blending::_BlendState=_DEFAULT_BLEND_STATE)
     (1 <= x <= rt.width && 1 <= y <= rt.height && xlo <= x <= xhi && ylo <= y <= yhi) || return false
     (_inside_near_clip(z) && _inside_far_clip(z)) || return false
-    @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x)
+    ops = _fragment_ops(rt.view_state)
+    @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x, ops.depth_func)
         depth_write && (rt.depth[y, x] = z)
-        if !_default_blending(blending)
+        col = _fragment_color(ops, col, x, y, rt.height)
+        if !ops.color_write
+        elseif !_default_blending(blending)
             # A non-default blend always runs its equation: unlike source-over,
             # it can change the pixel at alpha 0 or 1.
             _blend_pixel_general!(rt, y, x, col.r, col.g, col.b, alpha, blending)
@@ -2073,6 +2108,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
                                       distance_attribute::D=material isa LineDashedMaterial ?
                                           _geometry_attribute_for_components(geo, :lineDistance, 1) : nothing) where {C,D}
     _validate_material_parameters(material)
+    rt = _material_fog_target(rt, material)
     col = _point_material_color(material, instance_color)
     linewidth = hasfield(typeof(material), :linewidth) ?
         _line_material_width(getfield(material, :linewidth)) : 1.0
@@ -2564,6 +2600,9 @@ end
     min_y = max(floor(Int, clamp(min(s1y, s2y, s3y), 1.0, fH)), 1, ylo)
     max_y = min(ceil(Int,  clamp(max(s1y, s2y, s3y), 1.0, fH)), H, yhi)
     (min_x <= max_x && min_y <= max_y) || return nothing
+    ops = _fragment_ops(rt.view_state)
+    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                                        s3x, s3y, z3)
     has_tex = tex !== nothing
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
@@ -2580,7 +2619,7 @@ end
             stamp !== nothing && stamp[py, px] == stamp_id && continue
             z = b0 * z1 + b1 * z2 + b2 * z3
             (_inside_near_clip(z) && _inside_far_clip(z)) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             a0 = b0; a1 = b1; a2 = b2
             if has_clip || needs_uv || has_fog
                 iw = b0*iw1 + b1*iw2 + b2*iw3
@@ -2605,9 +2644,11 @@ end
             end
             col = clamp_color(col)
             has_fog && (col = _render_fog_color(rt.view_state,col,wp))
+            col = _fragment_color(ops, col, px, py, H)
             depth_write && (rt.depth[py, px] = z)
             blend || (frag_alpha = 1.0)
-            if !_default_blending(blending)
+            if !ops.color_write
+            elseif !_default_blending(blending)
                 _blend_pixel_general!(rt, py, px, col.r, col.g, col.b, frag_alpha, blending)
             elseif frag_alpha >= 1.0
                 rt.color[py, px, 1] = col.r; rt.color[py, px, 2] = col.g; rt.color[py, px, 3] = col.b
@@ -2650,6 +2691,7 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                        state::_SpriteRenderState)
     _validate_sprite_center(obj, "Sprite render")
     _validate_material_parameters(mat)
+    rt = _material_fog_target(rt, mat)
     state.stamp_id += 1
     stamp_id = state.stamp_id
     tint = _material_field(mat, :color)
@@ -2908,6 +2950,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
                                 instance_color::Color3,
                                 color_attribute::C=_geometry_attribute_for_components(geo, :color, 3)) where {C}
     _validate_material_parameters(material)
+    rt = _material_fog_target(rt, material)
     base_color = _point_material_color(material, instance_color)
     alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
     blend = _primitive_transparent(material)
@@ -3660,6 +3703,8 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     attr_tris = scratch.tiled_attr_tris
     fogless = _material_has_no_fog(mat)
     fogless && (rt = _fogless_target(rt))
+    ops = _material_ops(mat)
+    _default_fragment_ops(ops) || (rt = _with_fragment_ops(rt, ops))
     W, H = rt.width, rt.height
     state = rt.view_state
     inv_log_far = state === nothing ? 0.0 : state.inv_log_far
@@ -3695,7 +3740,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     first = mode === _TILED_PLAIN_DRAW ? length(tris) + 1 : length(attr_tris) + 1
     empty_draw = _TiledFlatDraw(worker, first, first - 1, mode, depth_test,
                                 depth_write, alpha_test, alpha_base, planes,
-                                alpha_albedo_map, alpha_alpha_map, fogless)
+                                alpha_albedo_map, alpha_alpha_map, fogless, ops)
     use_fragment_alpha || alpha_base >= alpha_test || return empty_draw
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     attr_tri = scratch.smooth_tri
@@ -3788,12 +3833,22 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     last = mode === _TILED_PLAIN_DRAW ? length(tris) : length(attr_tris)
     return _TiledFlatDraw(worker, first, last, mode, depth_test, depth_write,
                           alpha_test, alpha_base, planes, alpha_albedo_map,
-                          alpha_alpha_map, fogless)
+                          alpha_alpha_map, fogless, ops)
+end
+
+# render_pooled! and render_tiled! keep a material's planes as the plain
+# vector their union test reads; an intersection of several planes is drawn by
+# render!.
+@noinline function _check_pooled_clip_intersection(mat::AbstractMaterial, planes)
+    _material_clip_intersection(mat) && length(planes) > 1 &&
+        throw(ArgumentError("render_pooled! and render_tiled! clip by the union of a material's clipping_planes and cannot apply clip_intersection; use render!"))
+    return nothing
 end
 
 # A material's clipping planes as the concrete vector a draw record stores.
 @inline function _tiled_planes(mat::AbstractMaterial)
     planes = material_clipping_planes(mat)
+    _check_pooled_clip_intersection(mat, planes)
     planes isa Vector{Plane{Float64}} && return planes
     return _material_clipping_planes(planes)
 end
@@ -3803,6 +3858,7 @@ function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
                              thread_caches::Vector{RenderCache}, ylo::Int, yhi::Int)
     draw.first > draw.last && return nothing
     draw.fogless && (rt = _fogless_target(rt))
+    _default_fragment_ops(draw.ops) || (rt = _with_fragment_ops(rt, draw.ops))
     owner = thread_caches[draw.worker]
     xhi = rt.width
     depth_test = draw.depth_test
