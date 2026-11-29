@@ -6214,6 +6214,11 @@ triangle list with flat normals, without draw groups. Glyph outlines become
 [`ShapePath`](@ref)s sorted by [`to_shapes`](@ref), and the glyphs are laid
 out as in the default mode. A zero `depth` then yields both lids and zero-area
 side walls, as in three.js.
+
+[`geometry_parameters`](@ref) of the result is the NamedTuple `(; font, text,
+size, curve_segments, depth, bevel_enabled, bevel_size, bevel_thickness,
+bevel_segments, triangulation)` of the arguments (three.js keeps
+`{shapes, options}` from its ExtrudeGeometry base instead).
 """
 function TextGeometry(font::FontData, text::AbstractString;
                       size::Real=1.0, curve_segments::Integer=8,
@@ -6222,6 +6227,16 @@ function TextGeometry(font::FontData, text::AbstractString;
                       bevel_thickness::Real=bevel_size,
                       bevel_segments::Integer=1,
                       triangulation::Symbol=:ear_clip)
+    params = (; font, text, size, curve_segments, depth, bevel_enabled, bevel_size,
+                bevel_thickness, bevel_segments, triangulation)
+    return _with_parameters(_text_geometry(font, text, size, curve_segments, depth,
+                                           bevel_enabled, bevel_size, bevel_thickness,
+                                           bevel_segments, triangulation), params)
+end
+
+function _text_geometry(font::FontData, text::AbstractString, size, curve_segments, depth,
+                        bevel_enabled, bevel_size, bevel_thickness, bevel_segments,
+                        triangulation)
     zdepth = Float64(depth)
     isfinite(zdepth) && zdepth >= 0.0 ||
         throw(ArgumentError("depth must be finite and non-negative"))

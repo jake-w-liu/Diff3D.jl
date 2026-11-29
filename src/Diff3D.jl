@@ -100,6 +100,7 @@ include("loaders_fbx.jl")
 include("loaders_usd.jl")
 
 # ========================== Utilities and modifiers ==========================
+include("core_extra.jl")
 include("utils_extra.jl")
 include("modifiers.jl")
 

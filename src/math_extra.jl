@@ -122,7 +122,7 @@ for (V, P, F) in ((:Vec2, :vec2, (:x, :y)),
             count = length(attribute.data) ÷ size
             1 <= index <= count || throw(BoundsError(attribute.data, (index - 1) * size + 1))
             base = (index - 1) * size
-            return $V($((:(attribute.data[base + $k]) for k in 1:N)...))
+            return $V($((:(_attribute_read(attribute, base + $k)) for k in 1:N)...))
         end
         $(Symbol(P, :_random))(; random=rand) = $V($((:(random()) for _ in 1:N)...))
     end
@@ -307,7 +307,9 @@ end
 First two, three or four components of item `index` (1-based) of the
 `BufferAttribute` (three.js `fromBufferAttribute(attribute, index - 1)`). The
 attribute's `item_size` must be at least the vector's length: three.js would
-read the next item's components there, which raises `ArgumentError` here.
+read the next item's components there, which raises `ArgumentError` here. A
+`normalized` integer attribute is decoded to `Float64` as three.js `getX`
+decodes it (see [`denormalize_component`](@ref)).
 """
 vec3_from_buffer_attribute
 @doc (@doc vec3_from_buffer_attribute) vec2_from_buffer_attribute

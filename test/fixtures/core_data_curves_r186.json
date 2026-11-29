@@ -1,0 +1,681 @@
+{
+ "_source": "three.js r186 under Node v26: toJSON after fromJSON of Diff3D curve_to_json output (from_diff3d), and three.js-built curves (native); point = getPoint(0.3)",
+ "from_diff3d": [
+  {
+   "point": [
+    0.6,
+    1.75
+   ],
+   "length": 3.2015621187164274,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "LineCurve",
+    "v1": [
+     0,
+     1
+    ],
+    "v2": [
+     2,
+     3.5
+    ]
+   }
+  },
+  {
+   "point": [
+    0.6,
+    0.84,
+    0.3
+   ],
+   "length": 3.1319077432078877,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "QuadraticBezierCurve3",
+    "v0": [
+     0,
+     0,
+     0
+    ],
+    "v1": [
+     1,
+     2,
+     0.5
+    ],
+    "v2": [
+     2,
+     0,
+     1
+    ]
+   }
+  },
+  {
+   "point": [
+    2.311825554675032,
+    -0.45049642383346533
+   ],
+   "length": 4.018124167991046,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "EllipseCurve",
+    "aX": 0.5,
+    "aY": -0.5,
+    "xRadius": 2,
+    "yRadius": 1,
+    "aStartAngle": 0.25,
+    "aEndAngle": 4,
+    "aClockwise": true,
+    "aRotation": 0.3
+   }
+  },
+  {
+   "point": [
+    0.8549999999999999,
+    1.9125
+   ],
+   "length": 6.867688955877496,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "SplineCurve",
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      4,
+      3
+     ]
+    ]
+   }
+  },
+  {
+   "point": [
+    1.3554715955411603,
+    1.9655188230492575,
+    0.1330848736066126
+   ],
+   "length": 13.028032377647124,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "CatmullRomCurve3",
+    "points": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      1,
+      2,
+      0
+     ],
+     [
+      3,
+      1,
+      1
+     ],
+     [
+      4,
+      3,
+      2
+     ]
+    ],
+    "closed": true,
+    "curveType": "chordal",
+    "tension": 0.25
+   }
+  },
+  {
+   "point": [
+    0.7183098591549296,
+    1.1830985915492958,
+    0.06338028169014084
+   ],
+   "length": 3.6447419187628673,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "Curve",
+    "degree": 2,
+    "knots": [
+     0,
+     0,
+     0,
+     1,
+     1,
+     1
+    ],
+    "controlPoints": [
+     [
+      0,
+      0,
+      0,
+      1
+     ],
+     [
+      1,
+      2,
+      0,
+      2
+     ],
+     [
+      2,
+      0,
+      1,
+      1
+     ]
+    ],
+    "startKnot": 0,
+    "endKnot": 5
+   }
+  },
+  {
+   "point": [
+    1.2588750509554778,
+    0.2861734690930643,
+    0.02556239968887831
+   ],
+   "length": 4.623989292335528,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "CurvePath",
+    "autoClose": true,
+    "curves": [
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "LineCurve3",
+      "v1": [
+       0,
+       0,
+       0
+      ],
+      "v2": [
+       1,
+       0,
+       0
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "CubicBezierCurve3",
+      "v0": [
+       1,
+       0,
+       0
+      ],
+      "v1": [
+       2,
+       1,
+       0
+      ],
+      "v2": [
+       2,
+       2,
+       1
+      ],
+      "v3": [
+       1,
+       3,
+       1
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "point": [
+    2.055005245449225,
+    0.05660744697578277
+   ],
+   "length": 6.929750761012592,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "Shape",
+    "autoClose": false,
+    "curves": [
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "LineCurve",
+      "v1": [
+       0,
+       0
+      ],
+      "v2": [
+       2,
+       0
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "QuadraticBezierCurve",
+      "v0": [
+       2,
+       0
+      ],
+      "v1": [
+       3,
+       1
+      ],
+      "v2": [
+       2,
+       2
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "CubicBezierCurve",
+      "v0": [
+       2,
+       2
+      ],
+      "v1": [
+       1.5,
+       3
+      ],
+      "v2": [
+       0.5,
+       3
+      ],
+      "v3": [
+       0,
+       2
+      ]
+     }
+    ],
+    "currentPoint": [
+     0,
+     2
+    ],
+    "uuid": "9ec9fc2b-4a63-4832-bf85-d4b5a3943c46",
+    "holes": [
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "Path",
+      "autoClose": false,
+      "curves": [
+       {
+        "metadata": {
+         "version": 4.7,
+         "type": "Curve",
+         "generator": "Curve.toJSON"
+        },
+        "arcLengthDivisions": 200,
+        "type": "EllipseCurve",
+        "aX": 1,
+        "aY": 1,
+        "xRadius": 0.25,
+        "yRadius": 0.25,
+        "aStartAngle": 0,
+        "aEndAngle": 6.283185307179586,
+        "aClockwise": true,
+        "aRotation": 0
+       }
+      ],
+      "currentPoint": [
+       1.25,
+       1
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "native": [
+  {
+   "point": [
+    2.3607883642767318,
+    4.673622080184306
+   ],
+   "length": 5.999975000031253,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "ArcCurve",
+    "aX": 1,
+    "aY": 2,
+    "xRadius": 3,
+    "yRadius": 3,
+    "aStartAngle": 0.5,
+    "aEndAngle": 2.5,
+    "aClockwise": false,
+    "aRotation": 0
+   },
+   "curve_lengths": null
+  },
+  {
+   "point": [
+    0.8999999999999998,
+    0.7199999999999999
+   ],
+   "length": 3.7488180889976324,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "CubicBezierCurve",
+    "v0": [
+     0,
+     0
+    ],
+    "v1": [
+     1,
+     2
+    ],
+    "v2": [
+     2,
+     -1
+    ],
+    "v3": [
+     3,
+     1
+    ]
+   },
+   "curve_lengths": null
+  },
+  {
+   "point": [
+    0.4,
+    1.4,
+    3.3
+   ],
+   "length": 3.0000000000000044,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "LineCurve3",
+    "v1": [
+     1,
+     2,
+     3
+    ],
+    "v2": [
+     -1,
+     0,
+     4
+    ]
+   },
+   "curve_lengths": null
+  },
+  {
+   "point": [
+    0.5808,
+    0.7824,
+    -0.1008
+   ],
+   "length": 3.2655620862541426,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "CatmullRomCurve3",
+    "points": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      1,
+      1,
+      0
+     ],
+     [
+      2,
+      0,
+      1
+     ]
+    ],
+    "closed": false,
+    "curveType": "catmullrom",
+    "tension": 0.7
+   },
+   "curve_lengths": null
+  },
+  {
+   "point": [
+    2.582461509660057,
+    0
+   ],
+   "length": 8.60820503220019,
+   "json": {
+    "metadata": {
+     "version": 4.7,
+     "type": "Curve",
+     "generator": "Curve.toJSON"
+    },
+    "arcLengthDivisions": 200,
+    "type": "Shape",
+    "autoClose": true,
+    "curves": [
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "LineCurve",
+      "v1": [
+       0,
+       0
+      ],
+      "v2": [
+       3,
+       0
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "SplineCurve",
+      "points": [
+       [
+        3,
+        0
+       ],
+       [
+        3.5,
+        1
+       ],
+       [
+        2,
+        2
+       ]
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "LineCurve",
+      "v1": [
+       2,
+       2
+      ],
+      "v2": [
+       1.9800665778412416,
+       2.1986693307950613
+      ]
+     },
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "EllipseCurve",
+      "aX": 1,
+      "aY": 2,
+      "xRadius": 1,
+      "yRadius": 0.5,
+      "aStartAngle": 0,
+      "aEndAngle": 3.141592653589793,
+      "aClockwise": false,
+      "aRotation": 0.2
+     }
+    ],
+    "currentPoint": [
+     0.019933422158758374,
+     1.8013306692049387
+    ],
+    "uuid": "e02954e3-15ea-48f7-b248-a62c82171ff3",
+    "holes": [
+     {
+      "metadata": {
+       "version": 4.7,
+       "type": "Curve",
+       "generator": "Curve.toJSON"
+      },
+      "arcLengthDivisions": 200,
+      "type": "Path",
+      "autoClose": false,
+      "curves": [
+       {
+        "metadata": {
+         "version": 4.7,
+         "type": "Curve",
+         "generator": "Curve.toJSON"
+        },
+        "arcLengthDivisions": 200,
+        "type": "LineCurve",
+        "v1": [
+         1,
+         0.5
+        ],
+        "v2": [
+         1.5,
+         0.5
+        ]
+       },
+       {
+        "metadata": {
+         "version": 4.7,
+         "type": "Curve",
+         "generator": "Curve.toJSON"
+        },
+        "arcLengthDivisions": 200,
+        "type": "LineCurve",
+        "v1": [
+         1.5,
+         0.5
+        ],
+        "v2": [
+         1.25,
+         1
+        ]
+       }
+      ],
+      "currentPoint": [
+       1.25,
+       1
+      ]
+     }
+    ]
+   },
+   "curve_lengths": [
+    3,
+    5.986451045034272,
+    6.186117878327929,
+    8.60820503220019
+   ]
+  }
+ ]
+}

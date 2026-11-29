@@ -855,8 +855,9 @@ end
 
 Concatenate the data of several attributes into one (three.js
 `BufferGeometryUtils.mergeAttributes`). Every attribute must have the same
-`item_size` and element type; where three.js logs an error and returns
-`null` (or throws, for an empty list), this raises `ArgumentError`.
+`item_size`, element type and `normalized` flag, which the result keeps;
+where three.js logs an error and returns `null` (or throws, for an empty
+list), this raises `ArgumentError`.
 """
 function merge_attributes(attributes::AbstractVector{<:BufferAttribute})
     isempty(attributes) && throw(ArgumentError("merge_attributes needs at least one attribute"))
@@ -869,6 +870,8 @@ function merge_attributes(attributes::AbstractVector{<:BufferAttribute})
             throw(ArgumentError("merge_attributes: element types differ ($T and $(eltype(attr.data)))"))
         attr.item_size == item_size ||
             throw(ArgumentError("merge_attributes: item sizes differ ($item_size and $(attr.item_size))"))
+        attr.normalized == first_attr.normalized ||
+            throw(ArgumentError("merge_attributes: normalized flags differ"))
         total = _geometry_checked_add(total, length(attr.data), "merge_attributes length")
     end
     data = Vector{T}(undef, total)
@@ -877,7 +880,7 @@ function merge_attributes(attributes::AbstractVector{<:BufferAttribute})
         copyto!(data, offset, attr.data, 1, length(attr.data))
         offset += length(attr.data)
     end
-    return BufferAttribute(data, item_size)
+    return BufferAttribute(data, item_size, first_attr.normalized)
 end
 
 """
@@ -895,7 +898,8 @@ and for attribute `j` its 0-based `offsets[j]` within a stride and
 
 All attributes must have the same element type, the same vertex count and at
 most four components (three.js copies through `getX`..`getW`); an empty list
-or any other mismatch raises `ArgumentError`.
+or any other mismatch raises `ArgumentError`. The packed buffer has no
+`normalized` flag, so a normalized attribute also raises `ArgumentError`.
 """
 function interleave_attributes(attributes::AbstractVector{<:BufferAttribute})
     isempty(attributes) && throw(ArgumentError("interleave_attributes needs at least one attribute"))
@@ -905,6 +909,8 @@ function interleave_attributes(attributes::AbstractVector{<:BufferAttribute})
     for attr in attributes
         eltype(attr.data) === T ||
             throw(ArgumentError("interleave_attributes: element types differ ($T and $(eltype(attr.data)))"))
+        attr.normalized &&
+            throw(ArgumentError("interleave_attributes cannot pack a normalized attribute"))
         1 <= attr.item_size <= 4 ||
             throw(ArgumentError("interleave_attributes supports 1 to 4 components, got $(attr.item_size)"))
         rem(length(attr.data), attr.item_size) == 0 ||

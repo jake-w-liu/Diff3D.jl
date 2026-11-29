@@ -249,8 +249,11 @@ end
 # Field layout before `render_order` was added (three.js default 0).
 LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0)
 
+# The morph defaults are empty tuples: `collect` makes the object's own vectors,
+# so an empty-vector default would only be an extra allocation (helpers build a
+# LineSegments each, under the suite's allocation bounds).
 function LineSegments(geometry, material; name="LineSegments",
-                      morph_target_influences=Float64[], morph_target_names=String[])
+                      morph_target_influences=(), morph_target_names=())
     LineSegments(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
                  true, name, _next_id(), geometry, material,
                  collect(Float64, morph_target_influences),
@@ -1780,7 +1783,8 @@ end
 # the index and every attribute array, the groups and the draw range.
 _cloned_geometry_attributes(attributes::Dict{Symbol, BufferAttribute}) =
     Dict{Symbol, BufferAttribute}(name => BufferAttribute(copy(attribute.data),
-                                                          attribute.item_size)
+                                                          attribute.item_size,
+                                                          attribute.normalized)
                                   for (name, attribute) in attributes)
 
 """
@@ -1788,7 +1792,9 @@ _cloned_geometry_attributes(attributes::Dict{Symbol, BufferAttribute}) =
 
 Replace the contents of `dest` with copies of the position, normal, uv and
 index buffers, named attributes, groups and draw range of `source` (three.js
-`BufferGeometry.copy`). No array is shared afterwards.
+`BufferGeometry.copy`). No array is shared afterwards. The `name` and the
+generator `parameters` are copied and the `user_data` dictionary is shared,
+as three.js `copy` shares `userData`; `dest` keeps its own uuid.
 """
 function Base.copy!(dest::BufferGeometry, source::BufferGeometry)
     dest === source && return dest
@@ -1801,6 +1807,7 @@ function Base.copy!(dest::BufferGeometry, source::BufferGeometry)
     dest.attributes = _cloned_geometry_attributes(source.attributes)
     dest.groups = copy(source.groups)
     dest.draw_range = source.draw_range
+    _copy_geometry_metadata!(dest, source)
     return dest
 end
 
@@ -1844,6 +1851,8 @@ Box of the first three components of every item of `attribute` (three.js
 `Box3.setFromBufferAttribute`). Items with fewer than three components take
 `0` for the missing ones; three.js instead reads the next item's values there
 (`BufferAttribute.getY`/`getZ` index past the item, BufferAttribute.js:487).
+A `normalized` integer attribute is bounded by its decoded values, as three.js
+reads it through `getX`.
 """
 function box3_from_buffer_attribute(attribute::BufferAttribute)
     size = attribute.item_size
@@ -1851,12 +1860,26 @@ function box3_from_buffer_attribute(attribute::BufferAttribute)
     data = attribute.data
     rem(length(data), size) == 0 ||
         throw(ArgumentError("box3_from_buffer_attribute data length is not a multiple of the item size"))
+    attribute.normalized && return _box3_from_normalized_attribute(attribute)
     box = Box3()
     for start in 1:size:length(data)
         z = zero(eltype(data))
         box = box3_expand_by_point(box, Vec3(data[start],
                                              size >= 2 ? data[start + 1] : z,
                                              size >= 3 ? data[start + 2] : z))
+    end
+    return box
+end
+
+# Box3.setFromBufferAttribute reads through Vector3.fromBufferAttribute, so a
+# normalized integer attribute is bounded by its decoded values.
+function _box3_from_normalized_attribute(attribute::BufferAttribute)
+    size = attribute.item_size
+    box = Box3()
+    for start in 1:size:length(attribute.data)
+        box = box3_expand_by_point(box, Vec3(_attribute_read(attribute, start),
+                                             size >= 2 ? _attribute_read(attribute, start + 1) : 0.0,
+                                             size >= 3 ? _attribute_read(attribute, start + 2) : 0.0))
     end
     return box
 end
