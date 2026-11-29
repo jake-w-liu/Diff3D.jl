@@ -2609,11 +2609,12 @@ const _UC_VARIANT_PATH = r"\A(.+?)/\{(\w+)=(\w+)\}/(.+)\z"s
 function _uc_variant_ancestors(c::_USDComposer, path::String)
     out = Tuple{String,String}[]
     isempty(c.variant_prims) && return out
-    n = ncodeunits(path)
     i = 1
     while true
         j = findnext('/', path, i + 1)
-        e = j === nothing ? n : j - 1
+        # Character indices, not byte offsets: a prim name may end in a
+        # multi-byte (or invalid) UTF-8 sequence.
+        e = j === nothing ? lastindex(path) : prevind(path, j)
         e >= 2 || break
         anc = SubString(path, 1, e)
         anc in c.variant_prims && push!(out, (String(anc), j === nothing ? "" : path[(j + 1):end]))

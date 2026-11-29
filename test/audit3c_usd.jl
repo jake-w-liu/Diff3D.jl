@@ -3123,3 +3123,18 @@ end
     end
     @test _usdt_find(_usdt_parse(skin("1")).scene, "M") isa Diff3D.SkinnedMesh
 end
+
+@testset "USD review: variant prims with multi-byte names" begin
+    # Found by mutation fuzzing on Julia 1.10: a variant-set prim whose name
+    # ends in a multi-byte character raised StringIndexError, because the
+    # ancestor walk sliced at byte offsets.
+    for nm in ("Aé", "A€", "A\U1F600")
+        src = """#usda 1.0
+            def Xform "$nm" ( variants = { string v = "a" } prepend variantSets = "v" ) {
+                variantSet "v" = { "a" { def Xform "K" { double3 xformOp:translate = (1, 2, 3)
+                    uniform token[] xformOpOrder = ["xformOp:translate"] } } }
+            }"""
+        k = _usdt_find(_usdt_parse(src).scene, "K")
+        @test k !== nothing && k.position == Diff3D.Vec3(1.0, 2.0, 3.0)
+    end
+end
