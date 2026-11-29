@@ -55,8 +55,13 @@ end
 # WebGLPrograms sets useFog false and their shaders (depth.glsl.js,
 # meshnormal.glsl.js) include no fog chunk: scene fog never reaches them. Their
 # meshes draw into the target without the fog model, keeping its depth encoding.
-@inline function _material_fog_target(rt::RenderTarget{T}, mat) where {T}
-    mat isa Union{MeshDepthMaterial,MeshNormalMaterial} || return rt
+@inline _material_has_no_fog(mat) = mat isa Union{MeshDepthMaterial,MeshNormalMaterial}
+
+@inline _material_fog_target(rt::RenderTarget, mat) =
+    _material_has_no_fog(mat) ? _fogless_target(rt) : rt
+
+# `rt` without its fog model, keeping its depth encoding.
+@inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
     unfogged = iszero(state.inv_log_far) ? nothing :
@@ -1792,6 +1797,11 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     end
 end
 
+# Placeholders for the smooth-instance scratch of uncached :flat frames; only
+# :smooth frames read that scratch, so these stay empty.
+const _UNUSED_SHADE_VTX = ShadeVtx[]
+const _UNUSED_SHADE_IW = Float64[]
+
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
                          light_buffer::Vector{SceneLight};
@@ -1897,14 +1907,19 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         _validate_triangle_geometry_indices(_instanced_geometry(im), "render!")
     end
     shadow_fn = if shadows
+        # The world matrices of this frame's single traversal (three.js
+        # updateMatrixWorld once per frame), not a walk to the root per caster.
         if cache === nothing
             _build_shadow_query_from_drawables!(IdDict{AbstractLight,ShadowMap}(), nothing,
-                lights, meshes, instanced; resolution=shadow_resolution,
-                clipping_planes=clipping_planes)
+                lights, meshes, mesh_worlds, instanced, instanced_worlds;
+                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                primitives=primitives, primitive_worlds=primitive_worlds)
         else
             _build_shadow_query_from_drawables!(cache.shadow_maps, cache.shadow_depths,
-                lights, meshes, instanced; resolution=shadow_resolution,
-                clipping_planes=clipping_planes)
+                lights, meshes, mesh_worlds, instanced, instanced_worlds;
+                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                primitives=primitives, primitive_worlds=primitive_worlds,
+                morph_scratch=cache.morph_positions)
         end
     else
         nothing
@@ -2013,27 +2028,24 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                               meshes, instanced, primitives) :
         (1, _DEFAULT_RENDER_ORDER_KEYS)
 
-    smooth_instance_tri = if shading === :smooth
-        cache === nothing ? Vector{ShadeVtx}(undef, 3) : cache.smooth_tri
+    # Concretely typed even for :flat frames, which never read them: union-typed
+    # scratch here would push the opaque instanced and transparent pass calls
+    # below past union splitting, and their dynamic calls box the matrix and
+    # scalar arguments every frame.
+    smooth_scratch = cache === nothing && shading === :smooth
+    smooth_instance_tri = cache !== nothing ? cache.smooth_tri :
+        smooth_scratch ? Vector{ShadeVtx}(undef, 3) : _UNUSED_SHADE_VTX
+    smooth_instance_clipped = if cache !== nothing
+        cache.smooth_clipped
+    elseif smooth_scratch
+        buffer = ShadeVtx[]
+        sizehint!(buffer, 6)
+        buffer
     else
-        nothing
+        _UNUSED_SHADE_VTX
     end
-    smooth_instance_clipped = if shading === :smooth
-        if cache === nothing
-            buffer = ShadeVtx[]
-            sizehint!(buffer, 6)
-            buffer
-        else
-            cache.smooth_clipped
-        end
-    else
-        nothing
-    end
-    smooth_instance_iw = if shading === :smooth
-        cache === nothing ? Vector{Float64}(undef, 8) : cache.smooth_iw
-    else
-        nothing
-    end
+    smooth_instance_iw = cache !== nothing ? cache.smooth_iw :
+        smooth_scratch ? Vector{Float64}(undef, 8) : _UNUSED_SHADE_IW
 
     primitive_stamp = if primitive_flags.sprites || primitive_flags.lines
         cache === nothing ? zeros(Int, H, W) :
@@ -2156,12 +2168,62 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # Transparent pass: merge ordinary meshes and individual instance
     # transforms into one back-to-front draw list. Depth writes follow each
     # material's `depth_write` field. The order is required for blending and is
-    # kept regardless of `sort_objects`.
+    # kept regardless of `sort_objects`. The pass runs behind one function
+    # barrier per frame (its only union argument is `shadow_fn`, so the call is
+    # union-split and static), and the per-item calls inside are static.
+    _transparent_pass_has_candidates(transparent, instanced, wireframe_meshes,
+                                     primitives) &&
+        _render_transparent_pass!(
+            rt, transparent, transparent_worlds, instanced, instanced_worlds,
+            wireframe_meshes, wireframe_worlds, primitives, primitive_worlds, shading,
+            lights, proj, view, near, camera, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, W, H, log_depth,
+            inv_log_far, ortho_dir, cache, frustum_cull, bounds_cache, sort_objects,
+            primitive_stamp, sprite_state)
+
+    return original_target
+end
+
+# Instanced meshes whose instances are drawn by the transparent pass.
+@inline function _instanced_in_transparent_pass(im)
+    _instanced_triangle_drawable(im) || return false
+    mat = _instanced_material(im)
+    return material_wireframe(mat) ? _primitive_transparent(mat) :
+           is_transparent_material(mat)
+end
+
+# Whether the transparent pass can draw anything this frame; frames without
+# candidates skip it.
+function _transparent_pass_has_candidates(transparent, instanced::Vector,
+                                          wireframe_meshes, primitives)
+    (isempty(transparent) && isempty(wireframe_meshes) && isempty(primitives)) ||
+        return true
+    for im in instanced
+        _instanced_in_transparent_pass(im) && return true
+    end
+    return false
+end
+
+function _render_transparent_pass!(rt, transparent, transparent_worlds, instanced,
+                                   instanced_worlds, wireframe_meshes, wireframe_worlds,
+                                   primitives, primitive_worlds, shading, lights, proj,
+                                   view, near, camera, camera_position, shadow_fn,
+                                   tri, clipped, sx, sy, sz, colorbuf,
+                                   smooth_instance_tri, smooth_instance_clipped,
+                                   smooth_instance_iw, clipping_planes, xlo, xhi, ylo,
+                                   yhi, W, H, log_depth, inv_log_far, ortho_dir, cache,
+                                   frustum_cull::Bool, bounds_cache, sort_objects,
+                                   primitive_stamp, sprite_state)
+    # The view-projection and frustum are rebuilt here from the same matrices
+    # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`).
+    vp = proj * view
+    frustum = frustum_cull ? frustum_from_matrix(vp) : nothing
+    # `empty!` keeps the cached capacity; a `sizehint!` to the mesh count would
+    # shrink it every frame before instances and primitives regrow it.
     transparent_items = if cache === nothing
         sizehint!(_TransparentRenderItem[], length(transparent))
     else
-        # The cached list keeps its capacity between frames; a size hint here
-        # would shrink it and make the pushes below grow it again every frame.
         empty!(cache.transparent_items)
     end
     @inbounds for index in eachindex(transparent)
@@ -2174,10 +2236,8 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             _render_order_key(mesh, sort_objects)...))
     end
     @inbounds for (instanced_slot, im) in pairs(instanced)
-        _instanced_triangle_drawable(im) || continue
+        _instanced_in_transparent_pass(im) || continue
         mat = _instanced_material(im)
-        (material_wireframe(mat) ? _primitive_transparent(mat) :
-         is_transparent_material(mat)) || continue
         cache === nothing || _instanced_materials!(
             cache.instanced_materials, instanced_slot, im, mat,
             im.instance_colors)
@@ -2211,9 +2271,32 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             _render_order_key(mesh, sort_objects)...))
     end
     @inbounds for primitive_index in eachindex(primitives)
-        _push_transparent_primitive_items!(
-            transparent_items, primitives[primitive_index], primitive_index,
-            primitive_worlds[primitive_index], view, bounds_cache, sort_objects)
+        object = primitives[primitive_index]
+        base = primitive_worlds[primitive_index]
+        # Static calls per primitive type: a dynamic call would box the world
+        # matrix, the bounds cache and the order key for every primitive.
+        if object isa Sprite
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        elseif object isa LineObject
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        elseif object isa LineSegments
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        elseif object isa LineLoop
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        elseif object isa PointsObject
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        elseif object isa InstancedMesh
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        else
+            _push_transparent_primitive!(transparent_items, object, primitive_index,
+                                         base, view, bounds_cache, sort_objects)
+        end
     end
     if !isempty(transparent_items)
         _sort_transparent_items!(transparent_items)
@@ -2254,78 +2337,23 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                         smooth_iw=cache === nothing ? nothing : cache.smooth_iw,
                         worlds=(world,))
                 end
-            elseif item.kind == _TRANSPARENT_INSTANCE_ITEM
+            elseif item.kind == _TRANSPARENT_INSTANCE_ITEM ||
+                   item.kind == _TRANSPARENT_INSTANCED_WIREFRAME_ITEM
                 instanced_slot = item.object_index
-                instance_index = item.instance_index
                 im = instanced[instanced_slot]
-                geo = _instanced_geometry(im)
-                base_material = _instanced_material(im)
-                instance_material = cache === nothing ?
-                    _with_vertex_color(
-                        base_material, im.instance_colors[instance_index]) :
-                    _cached_instanced_material_at(
-                        cache.instanced_materials, instanced_slot,
-                        instance_index, base_material)
-                world = instanced_worlds[instanced_slot] *
-                        im.instance_matrices[instance_index]
-                mesh_shadow_fn = object_receives_shadow(im) ? shadow_fn : nothing
-                mesh_clipping_planes = _combined_clipping_planes(
-                    clipping_planes,
-                    material_clipping_planes(instance_material))
-                if shading === :smooth
-                    _render_smooth_geometry!(
-                        rt, geo, instance_material, world, lights,
-                        proj, view, near, camera_position, mesh_shadow_fn,
-                        smooth_instance_tri::Vector{ShadeVtx},
-                        smooth_instance_clipped::Vector{ShadeVtx},
-                        sx, sy, sz,
-                        smooth_instance_iw::Vector{Float64},
-                        clipping_planes, xlo, xhi, ylo, yhi,
-                        log_depth, inv_log_far, ortho_dir, stamp, sid;
-                        mirrored=_world_mirrors_faces(
-                            instanced_worlds[instanced_slot]))
-                else
-                    _rasterize_geo_flat!(
-                        rt, geo, world,
-                        _world_mirrors_faces(instanced_worlds[instanced_slot]),
-                        instance_material, lights, proj, view,
-                        near, camera_position, tri, clipped, sx, sy, sz;
-                        alpha=Float64(material_opacity(instance_material)),
-                        stamp=stamp, stamp_id=sid,
-                        shadow_fn=mesh_shadow_fn,
-                        clipping_planes=mesh_clipping_planes,
-                        colorbuf=colorbuf,
-                        xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                        log_depth=log_depth, inv_log_far=inv_log_far,
-                        ortho_dir=ortho_dir,
-                        flat_attr_tri=cache === nothing ? nothing :
-                                      cache.smooth_tri,
-                        flat_attr_clipped=cache === nothing ? nothing :
-                                         cache.smooth_clipped,
-                        flat_iw=cache === nothing ? nothing : cache.smooth_iw)
-                end
+                _draw_transparent_instance_split!(
+                    _instanced_material(im), item.kind == _TRANSPARENT_INSTANCE_ITEM,
+                    rt, im, instanced_slot, item.instance_index,
+                    instanced_worlds[instanced_slot], shading, lights, proj, view,
+                    near, camera_position, shadow_fn, tri, clipped, sx, sy, sz,
+                    colorbuf, smooth_instance_tri, smooth_instance_clipped,
+                    smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi,
+                    log_depth, inv_log_far, ortho_dir, stamp, sid, cache)
             elseif item.kind == _TRANSPARENT_WIREFRAME_ITEM
                 mesh = wireframe_meshes[item.object_index]
                 _render_wireframe_mesh_from_mesh!(
                     rt, mesh, wireframe_worlds[item.object_index],
                     proj, view, near, xlo, xhi, ylo, yhi, cache)
-            elseif item.kind == _TRANSPARENT_INSTANCED_WIREFRAME_ITEM
-                instanced_slot = item.object_index
-                instance_index = item.instance_index
-                object = instanced[instanced_slot]
-                base_material = _instanced_material(object)
-                instance_material = cache === nothing ?
-                    _with_vertex_color(
-                        base_material,
-                        object.instance_colors[instance_index]) :
-                    _cached_instanced_material_at(
-                        cache.instanced_materials, instanced_slot,
-                        instance_index, base_material)
-                world = instanced_worlds[instanced_slot] *
-                        object.instance_matrices[instance_index]
-                _render_wireframe_mesh_cached!(
-                    rt, _instanced_geometry(object), instance_material,
-                    world, proj, view, near, xlo, xhi, ylo, yhi, cache)
             elseif item.kind == _TRANSPARENT_SPRITE_ITEM
                 fill!(primitive_stamp, 0)
                 sprite_state.stamp = primitive_stamp
@@ -2381,8 +2409,219 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             end
         end
     end
+    return nothing
+end
 
-    return original_target
+# Queue a blending primitive (or each instance of an instanced line or point
+# mesh) for the transparent pass.
+function _push_transparent_primitive!(transparent_items::Vector,
+                                      object::AbstractObject3D, primitive_index::Int,
+                                      base::Mat4{Float64}, view::Mat4, bounds_cache,
+                                      sort_objects::Bool)
+    _render_primitive_blends(object) || return nothing
+    center = _render_primitive_sort_center(object, bounds_cache)
+    group_order, render_order = _render_order_key(object, sort_objects)
+    if object isa InstancedMesh
+        kind = _instanced_line_drawable(object) ?
+               _TRANSPARENT_INSTANCED_LINE_ITEM :
+               _TRANSPARENT_INSTANCED_POINT_ITEM
+        @inbounds for instance_index in eachindex(object.instance_matrices)
+            world = base * object.instance_matrices[instance_index]
+            push!(transparent_items, _TransparentRenderItem(
+                _render_sort_depth(world, view, center), kind,
+                primitive_index, instance_index, object.id,
+                group_order, render_order))
+        end
+    else
+        push!(transparent_items, _TransparentRenderItem(
+            _render_sort_depth(base, view, center),
+            _render_primitive_item_kind(object), primitive_index, 0,
+            object.id, group_order, render_order))
+    end
+    return nothing
+end
+
+# The InstancedMesh material is untyped. Splitting the built-in material types
+# into static calls keeps each transparent instance's world matrix, material
+# and keyword arguments from being boxed by a dynamic call (about 1.1 KB per
+# instance per frame); `@nospecialize` keeps the call into the splitter static.
+function _draw_transparent_instance_split!(@nospecialize(mat), shaded::Bool, rt, im,
+                                           instanced_slot, instance_index, base,
+                                           shading, lights, proj, view, near,
+                                           camera_position, shadow_fn, tri, clipped, sx,
+                                           sy, sz, colorbuf, smooth_instance_tri,
+                                           smooth_instance_clipped, smooth_instance_iw,
+                                           clipping_planes, xlo, xhi, ylo, yhi,
+                                           log_depth, inv_log_far, ortho_dir, stamp,
+                                           sid, cache)
+    if mat isa MeshBasicMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshLambertMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshPhongMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshStandardMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshPhysicalMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshNormalMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshToonMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshMatcapMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    elseif mat isa MeshDepthMaterial
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    else
+        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
+            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
+            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, sid, cache)
+    end
+    return nothing
+end
+
+# One transparent instance: a shaded triangle draw, or (`shaded == false`) its
+# blended wireframe.
+function _draw_transparent_instance!(base_material::AbstractMaterial, shaded::Bool,
+                                     rt, im, instanced_slot, instance_index, base,
+                                     shading, lights, proj, view, near, camera_position,
+                                     shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+                                     smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw, clipping_planes, xlo, xhi, ylo,
+                                     yhi, log_depth, inv_log_far, ortho_dir, stamp, sid,
+                                     cache)
+    geo = _instanced_geometry(im)
+    instance_material = cache === nothing ?
+        _with_vertex_color(base_material, im.instance_colors[instance_index]) :
+        _cached_instanced_material_at(cache.instanced_materials, instanced_slot,
+                                      instance_index, base_material)
+    world = base * im.instance_matrices[instance_index]
+    if !shaded
+        _render_wireframe_mesh_cached!(rt, geo, instance_material, world, proj, view,
+                                       near, xlo, xhi, ylo, yhi, cache)
+        return nothing
+    end
+    # Branch instead of forming `receives ? shadow_fn : nothing`: on Julia 1.10
+    # a union-typed argument reaching the keyword call below made that call
+    # dynamic, boxing each instance's matrices and keyword tuple.
+    if object_receives_shadow(im)
+        _draw_transparent_instance_shaded!(
+            rt, geo, instance_material, world, base, shading, lights, proj, view,
+            near, camera_position, shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+            smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw,
+            clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
+            stamp, sid, cache)
+    else
+        _draw_transparent_instance_shaded!(
+            rt, geo, instance_material, world, base, shading, lights, proj, view,
+            near, camera_position, nothing, tri, clipped, sx, sy, sz, colorbuf,
+            smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw,
+            clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
+            stamp, sid, cache)
+    end
+    return nothing
+end
+
+function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, base,
+                                            shading, lights, proj, view, near,
+                                            camera_position, mesh_shadow_fn, tri,
+                                            clipped, sx, sy, sz, colorbuf,
+                                            smooth_instance_tri, smooth_instance_clipped,
+                                            smooth_instance_iw, clipping_planes, xlo,
+                                            xhi, ylo, yhi, log_depth, inv_log_far,
+                                            ortho_dir, stamp, sid, cache)
+    if shading === :smooth
+        _render_smooth_geometry!(
+            rt, geo, instance_material, world, lights,
+            proj, view, near, camera_position, mesh_shadow_fn,
+            smooth_instance_tri::Vector{ShadeVtx},
+            smooth_instance_clipped::Vector{ShadeVtx},
+            sx, sy, sz,
+            smooth_instance_iw::Vector{Float64},
+            clipping_planes, xlo, xhi, ylo, yhi,
+            log_depth, inv_log_far, ortho_dir, stamp, sid;
+            mirrored=_world_mirrors_faces(base))
+        return nothing
+    end
+    mesh_clipping_planes = _combined_clipping_planes(
+        clipping_planes, material_clipping_planes(instance_material))
+    # The combined plane list is a union too; resolve it before the keyword call.
+    if mesh_clipping_planes isa Vector{Plane{Float64}}
+        _draw_transparent_instance_flat!(
+            rt, geo, instance_material, world, base, lights, proj, view, near,
+            camera_position, mesh_shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+            mesh_clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+            ortho_dir, stamp, sid, cache)
+    else
+        _draw_transparent_instance_flat!(
+            rt, geo, instance_material, world, base, lights, proj, view, near,
+            camera_position, mesh_shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+            mesh_clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+            ortho_dir, stamp, sid, cache)
+    end
+    return nothing
+end
+
+function _draw_transparent_instance_flat!(rt, geo, instance_material, world, base,
+                                          lights, proj, view, near, camera_position,
+                                          mesh_shadow_fn, tri, clipped, sx, sy, sz,
+                                          colorbuf, mesh_clipping_planes, xlo, xhi,
+                                          ylo, yhi, log_depth, inv_log_far, ortho_dir,
+                                          stamp, sid, cache)
+    _rasterize_geo_flat!(
+        rt, geo, world, _world_mirrors_faces(base),
+        instance_material, lights, proj, view,
+        near, camera_position, tri, clipped, sx, sy, sz;
+        alpha=Float64(material_opacity(instance_material)),
+        stamp=stamp, stamp_id=sid,
+        shadow_fn=mesh_shadow_fn,
+        clipping_planes=mesh_clipping_planes,
+        colorbuf=colorbuf,
+        xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
+        log_depth=log_depth, inv_log_far=inv_log_far,
+        ortho_dir=ortho_dir,
+        flat_attr_tri=cache === nothing ? nothing : cache.smooth_tri,
+        flat_attr_clipped=cache === nothing ? nothing : cache.smooth_clipped,
+        flat_iw=cache === nothing ? nothing : cache.smooth_iw)
+    return nothing
 end
 
 """
@@ -2573,9 +2812,9 @@ end
 
 # The InstancedMesh material is untyped. A dynamic call with this many
 # arguments boxes the matrices and scalars (784 B per InstancedMesh per frame),
-# so the opaque instanced pass runs behind one function barrier per frame (its
-# union-typed scratch and cache arguments exceed union splitting at the render!
-# call site), and inside it the common material types are split into static
+# so the opaque instanced pass runs behind one function barrier per frame (a
+# static, union-split call: `shadow_fn` and `frustum` are its only union
+# arguments), and inside it the common material types are split into static
 # calls, as `_rasterize_flat_mesh_from_mesh!` does for meshes. `@nospecialize`
 # keeps the call into the splitter static.
 function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading, lights,
@@ -2760,11 +2999,15 @@ end
     _mesh_local_bounding_sphere(geo, bounds_cache).center
 @inline _render_sort_center(::Any, bounds_cache) = _ZERO_V3
 
+# The geometry field of a primitive is untyped; resolving it here keeps the
+# centre and the bounds cache from being boxed by a dynamic call per primitive.
 function _render_primitive_sort_center(object::AbstractObject3D, bounds_cache)
     object isa Sprite && return _ZERO_V3
     object isa InstancedMesh &&
         return _render_sort_center(_instanced_geometry(object), bounds_cache)
-    return _render_sort_center(object.geometry, bounds_cache)
+    geo = object.geometry
+    geo isa BufferGeometry || return _ZERO_V3
+    return _render_sort_center(geo, bounds_cache)
 end
 
 _mesh_view_depth(mesh::Mesh, view::Mat4, bounds_cache=nothing) =
@@ -2789,36 +3032,6 @@ struct _TransparentRenderItem
     id::Int
     group_order::Float64
     render_order::Float64
-end
-
-# Transparent-pass items of one line, point or sprite object. This is a
-# function barrier: the object comes from an abstractly typed list, and reading
-# its sort centre and render-order key through dynamic dispatch at the call
-# site would box each of them on every frame.
-@noinline function _push_transparent_primitive_items!(
-        transparent_items::Vector{_TransparentRenderItem}, object::AbstractObject3D,
-        primitive_index::Int, base::Mat4{Float64}, view, bounds_cache,
-        sort_objects::Bool)
-    _render_primitive_blends(object) || return nothing
-    center = _render_primitive_sort_center(object, bounds_cache)
-    if object isa InstancedMesh
-        kind = _instanced_line_drawable(object) ?
-               _TRANSPARENT_INSTANCED_LINE_ITEM :
-               _TRANSPARENT_INSTANCED_POINT_ITEM
-        @inbounds for instance_index in eachindex(object.instance_matrices)
-            world = base * object.instance_matrices[instance_index]
-            push!(transparent_items, _TransparentRenderItem(
-                _render_sort_depth(world, view, center), kind,
-                primitive_index, instance_index, object.id,
-                _render_order_key(object, sort_objects)...))
-        end
-    else
-        push!(transparent_items, _TransparentRenderItem(
-            _render_sort_depth(base, view, center),
-            _render_primitive_item_kind(object), primitive_index, 0,
-            object.id, _render_order_key(object, sort_objects)...))
-    end
-    return nothing
 end
 
 _TransparentRenderItem(depth, kind, object_index, instance_index, id) =

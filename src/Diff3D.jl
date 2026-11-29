@@ -100,6 +100,7 @@ include("loaders_fbx.jl")
 include("loaders_usd.jl")
 
 # ========================== Utilities and modifiers ==========================
+include("core_extra.jl")
 include("utils_extra.jl")
 include("modifiers.jl")
 
@@ -530,6 +531,23 @@ export
     EventDispatcher, add_event_listener!, remove_event_listener!,
     has_event_listener, dispatch_event!, AbstractControls, transform_pointer_down!,
     transform_pointer_up!, transform_reset!, helper_update!, helper_set_colors!,
-    helper_set_direction!, helper_set_length!, helper_set_color!
+    helper_set_direction!, helper_set_length!, helper_set_color!,
+
+    # Core data
+    attribute_count, attribute_get_component, attribute_set_component!,
+    attribute_get_x, attribute_get_y, attribute_get_z, attribute_get_w,
+    attribute_set_x!, attribute_set_y!, attribute_set_z!, attribute_set_w!,
+    attribute_set_xy!, attribute_set_xyz!, attribute_set_xyzw!, attribute_copy_at!,
+    attribute_copy_array!, attribute_apply_matrix3!, attribute_apply_matrix4!,
+    attribute_apply_normal_matrix!, attribute_transform_direction!,
+    Float32BufferAttribute, Float16BufferAttribute, Uint32BufferAttribute,
+    Int32BufferAttribute, Uint16BufferAttribute, Int16BufferAttribute,
+    Uint8BufferAttribute, Int8BufferAttribute, Uint8ClampedBufferAttribute,
+    geometry_uuid, geometry_user_data, geometry_parameters, morph_target_dictionary,
+    update_morph_targets!, normalize_skin_weights!, apply_bone_transform,
+    skeleton_pose!, skinned_mesh_pose!, get_bone_by_name, lod_remove_level!,
+    lod_current_level, shape_uuid, get_curve_lengths, curve_to_json,
+    curve_from_json, texture_uuid, texture_user_data, track_value_size,
+    track_to_json, track_from_json, clip_to_json, clip_from_json
 
 end # module Diff3D

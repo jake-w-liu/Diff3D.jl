@@ -69,6 +69,7 @@ end
 
 function PolyhedronGeometry(base_verts::Vector{<:Vec3}, base_faces::Vector{NTuple{3,Int}};
                             radius=1.0, detail=0)
+    params = (; vertices=base_verts, faces=base_faces, radius, detail)
     radius = _geometry_finite_float(radius, "PolyhedronGeometry radius")
     detail = _geometry_nonnegative_int(detail, "PolyhedronGeometry detail")
     verts = Vector{Vec3{Float64}}(undef, length(base_verts))
@@ -120,27 +121,30 @@ function PolyhedronGeometry(base_verts::Vector{<:Vec3}, base_faces::Vector{NTupl
             end
         end
     end
-    BufferGeometry(positions, normals, uvs, indices, vi, n_faces)
+    _with_parameters(BufferGeometry(positions, normals, uvs, indices, vi, n_faces), params)
 end
 
 function OctahedronGeometry(; radius=1.0, detail=0)
+    params = (; radius, detail)
     radius = _geometry_finite_float(radius, "OctahedronGeometry radius")
     detail = _geometry_nonnegative_int(detail, "OctahedronGeometry detail")
     v = [Vec3(1.0,0,0), Vec3(-1.0,0,0), Vec3(0.0,1.0,0), Vec3(0.0,-1.0,0),
          Vec3(0.0,0,1.0), Vec3(0.0,0,-1.0)]
     f = NTuple{3,Int}[(1,3,5),(1,5,4),(1,4,6),(1,6,3),(2,3,6),(2,6,4),(2,4,5),(2,5,3)]
-    PolyhedronGeometry(v, f; radius=radius, detail=detail)
+    _with_parameters(PolyhedronGeometry(v, f; radius=radius, detail=detail), params)
 end
 
 function TetrahedronGeometry(; radius=1.0, detail=0)
+    params = (; radius, detail)
     radius = _geometry_finite_float(radius, "TetrahedronGeometry radius")
     detail = _geometry_nonnegative_int(detail, "TetrahedronGeometry detail")
     v = [Vec3(1.0,1,1), Vec3(-1.0,-1,1), Vec3(-1.0,1,-1), Vec3(1.0,-1,-1)]
     f = NTuple{3,Int}[(3,2,1),(1,4,3),(2,4,1),(3,4,2)]
-    PolyhedronGeometry(v, f; radius=radius, detail=detail)
+    _with_parameters(PolyhedronGeometry(v, f; radius=radius, detail=detail), params)
 end
 
 function DodecahedronGeometry(; radius=1.0, detail=0)
+    params = (; radius, detail)
     radius = _geometry_finite_float(radius, "DodecahedronGeometry radius")
     detail = _geometry_nonnegative_int(detail, "DodecahedronGeometry detail")
     t = (1 + sqrt(5)) / 2
@@ -156,7 +160,7 @@ function DodecahedronGeometry(; radius=1.0, detail=0)
           (4,14,12),(4,12,0),(4,0,8),(11,9,5),(11,5,19),(11,19,7),(19,5,14),(19,14,4),
           (19,4,17),(1,12,14),(1,14,5),(1,5,9)]
     f = NTuple{3,Int}[(a+1, b+1, c+1) for (a, b, c) in f0]
-    PolyhedronGeometry(v, f; radius=radius, detail=detail)
+    _with_parameters(PolyhedronGeometry(v, f; radius=radius, detail=detail), params)
 end
 
 # ========================== ConvexGeometry ==========================
@@ -1356,6 +1360,7 @@ function _validate_lathe_points(points::Vector{<:Vec2})
 end
 
 function LatheGeometry(points::Vector{<:Vec2}; segments=12, phi_start=0.0, phi_length=2π)
+    params = (; points, segments, phi_start, phi_length)
     np = length(points)
     _validate_lathe_points(points)
     phi_start = _geometry_finite_scalar(phi_start, "LatheGeometry phi_start")
@@ -1415,7 +1420,8 @@ function LatheGeometry(points::Vector{<:Vec2}; segments=12, phi_start=0.0, phi_l
         indices[out + 5] = b
         out += 6
     end
-    BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== TubeGeometry ==========================
@@ -1470,6 +1476,7 @@ point back to the first, frames are twisted so the seam matches
 the first one with `u = 1`.
 """
 function TubeGeometry(path::Vector{<:Vec3}; radius=1.0, radial_segments=8, closed::Bool=false)
+    params = (; path, radius, radial_segments, closed)
     _validate_tube_path(path)
     @inbounds for i in 2:length(path)
         _geometry_delta_norm3(
@@ -1562,7 +1569,8 @@ function TubeGeometry(path::Vector{<:Vec3}; radius=1.0, radial_segments=8, close
         indices[out + 5] = c
         out += 6
     end
-    BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Curves (three.js extras) ==========================
@@ -1795,8 +1803,10 @@ mutable struct Shape <: Curve{Vec2{Float64}}
     auto_close::Bool
     current_point::Vec2{Float64}
     holes::Vector{Path}
+    # three.js Shape.uuid, created on first use by `shape_uuid`.
+    @atomic uuid::Union{Nothing,String}
     function Shape(points::Union{Nothing,AbstractVector{<:Vec2}}=nothing)
-        shape = new(Curve{Vec2{Float64}}[], false, Vec2(0.0, 0.0), Path[])
+        shape = new(Curve{Vec2{Float64}}[], false, Vec2(0.0, 0.0), Path[], nothing)
         points === nothing || set_from_points!(shape, points)
         return shape
     end
@@ -2433,6 +2443,7 @@ first ring's position and frame for its last ring. UVs are
 """
 function TubeGeometry(path::Curve{Vec3{Float64}}; tubular_segments::Integer=64,
                       radius::Real=1.0, radial_segments::Integer=8, closed::Bool=false)
+    params = (; path, tubular_segments, radius, radial_segments, closed)
     ts = _geometry_positive_int(tubular_segments, "TubeGeometry tubular_segments")
     rs = _geometry_positive_int(radial_segments, "TubeGeometry radial_segments")
     r = _geometry_finite_float(radius, "TubeGeometry radius")
@@ -2477,7 +2488,8 @@ function TubeGeometry(path::Curve{Vec3{Float64}}; tubular_segments::Integer=64,
         indices[out:out + 5] .= (a, b, d, b, c, d)
         out += 6
     end
-    return BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces)
+    geo = BufferGeometry(positions, normals, uvs, indices, n_vertices, n_faces)
+    return _with_parameters(geo, params)
 end
 
 """
@@ -2490,8 +2502,10 @@ Flat triangulated [`Shape`](@ref) with its holes, sampled by
 """
 function ShapeGeometry(shape::Shape; curve_segments::Integer=12,
                        triangulation::Symbol=:ear_clip)
+    params = (; shape, curve_segments, triangulation)
     points = extract_points(shape, _geometry_positive_int(curve_segments, "ShapeGeometry curve_segments"))
-    return ShapeGeometry(points.shape; holes=points.holes, triangulation=triangulation)
+    geo = ShapeGeometry(points.shape; holes=points.holes, triangulation=triangulation)
+    return _with_parameters(geo, params)
 end
 
 """
@@ -2503,29 +2517,34 @@ option `curveSegments`); its holes become the `holes` keyword and the other
 keywords are passed on.
 """
 function ExtrudeGeometry(shape::Shape; curve_segments::Integer=12, kwargs...)
+    params = (; shape, curve_segments, kwargs...)
     haskey(kwargs, :holes) && throw(ArgumentError("ExtrudeGeometry(::Shape) takes its holes from shape.holes"))
     points = extract_points(shape, _geometry_positive_int(curve_segments, "ExtrudeGeometry curve_segments"))
-    return ExtrudeGeometry(points.shape; holes=points.holes, kwargs...)
+    return _with_parameters(ExtrudeGeometry(points.shape; holes=points.holes, kwargs...),
+                            params)
 end
 
 """
-    ShapePath(; fill_rule=:nonzero)
+    ShapePath(; fill_rule=:nonzero, color=Color3(1.0, 1.0, 1.0))
 
 A set of 2D sub-paths drawn with pen commands, typically from SVG or font
 outlines (three.js `ShapePath`). [`move_to!`](@ref) starts a new sub-path
 ([`Path`](@ref)); [`line_to!`](@ref), [`quadratic_curve_to!`](@ref),
 [`bezier_curve_to!`](@ref) and [`spline_thru!`](@ref) extend the current one.
 [`to_shapes`](@ref) sorts the sub-paths into outlines and holes by `fill_rule`
-(`:nonzero` or `:evenodd`, three.js `userData.style.fillRule`).
+(`:nonzero` or `:evenodd`, three.js `userData.style.fillRule`). `color` is
+the path's colour (three.js `ShapePath.color`, white by default), metadata
+that loaders and applications read; no geometry depends on it.
 """
 mutable struct ShapePath
     sub_paths::Vector{Path}
     current_path::Union{Nothing,Path}
     fill_rule::Symbol
-    function ShapePath(; fill_rule::Symbol=:nonzero)
+    color::Color3{Float64}
+    function ShapePath(; fill_rule::Symbol=:nonzero, color::Color3=Color3(1.0, 1.0, 1.0))
         fill_rule in (:nonzero, :evenodd) ||
             throw(ArgumentError("ShapePath fill_rule must be :nonzero or :evenodd"))
-        return new(Path[], nothing, fill_rule)
+        return new(Path[], nothing, fill_rule, color)
     end
 end
 
@@ -3786,7 +3805,8 @@ the difference samples, or an `ArgumentError` is thrown. See
 [`ParametricFunctions`](@ref) for three.js's example surfaces.
 """
 ParametricGeometry(fn::Function, slices::Integer=8, stacks::Integer=8) =
-    _parametric_geometry(fn, slices, stacks, "ParametricGeometry")
+    _with_parameters(_parametric_geometry(fn, slices, stacks, "ParametricGeometry"),
+                     (; func=fn, slices, stacks))
 
 """
     NURBSSurfaceGeometry(surface::NURBSSurface; slices=20, stacks=20)
@@ -4889,6 +4909,8 @@ function _shape_triangulate(outer::Vector{Vec2{Float64}},
 end
 
 const _NO_SHAPE_HOLES = Vector{Vec2{Float64}}[]
+# Never mutated: the cap list of a closed extrusion sweep, which has no caps.
+const _NO_CAP_TRIANGLES = NTuple{3,Int}[]
 
 function _shape_clean_holes(holes)
     isempty(holes) && return _NO_SHAPE_HOLES
@@ -5163,7 +5185,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
     shape, ranges = _extrude_loops(outer, holes)
     shape_normals = isempty(holes) ? _extrude_shape_vertex_normals(shape) :
         reduce(vcat, (_extrude_shape_vertex_normals(shape[r]) for r in ranges))
-    cap_triangles = closed ? NTuple{3,Int}[] : _shape_triangulate(outer, holes)
+    # A closed sweep has no caps; the shared empty list is only iterated.
+    cap_triangles = closed ? _NO_CAP_TRIANGLES : _shape_triangulate(outer, holes)
     np = length(shape)
     nr = length(path)
     segments = closed ? nr : nr - 1
@@ -5307,8 +5330,9 @@ does, which may give no triangles at all.
 """
 function ShapeGeometry(shape::Vector{<:Vec2}; holes=Vector{Vec2{Float64}}[],
                        triangulation::Symbol=:ear_clip)
+    params = (; shape, holes, triangulation)
     _shape_triangulation(triangulation, "ShapeGeometry") === :earcut &&
-        return _shape_geometry_earcut(shape, holes)
+        return _with_parameters(_shape_geometry_earcut(shape, holes), params)
     outer = _extrude_clean_shape(shape)   # normalize to CCW (+z normal)
     hole_loops = _shape_clean_holes(holes)
     points, _ = _extrude_loops(outer, hole_loops)
@@ -5341,7 +5365,7 @@ function ShapeGeometry(shape::Vector{<:Vec2}; holes=Vector{Vec2{Float64}}[],
         indices[out + 2] = c
         out += 3
     end
-    BufferGeometry(positions, normals, uvs, indices, np, n_faces)
+    _with_parameters(BufferGeometry(positions, normals, uvs, indices, np, n_faces), params)
 end
 
 # three.js ExtrudeGeometry `getBevelVec`: the unnormalized move of `pt` onto
@@ -5426,6 +5450,8 @@ function ExtrudeGeometry(shape::Vector{<:Vec2}; depth=1.0, extrude_path=nothing,
                          bevel_enabled::Bool=false, bevel_thickness=0.2,
                          bevel_size=nothing, bevel_offset=0.0, bevel_segments=3,
                          triangulation::Symbol=:ear_clip)
+    params = (; shape, depth, extrude_path, holes, steps, bevel_enabled, bevel_thickness,
+                bevel_size, bevel_offset, bevel_segments, triangulation)
     if _shape_triangulation(triangulation, "ExtrudeGeometry") === :earcut
         extrude_path === nothing || extrude_path isa Curve{Vec3{Float64}} ||
             throw(ArgumentError("ExtrudeGeometry with triangulation=:earcut needs " *
@@ -5435,14 +5461,17 @@ function ExtrudeGeometry(shape::Vector{<:Vec2}; depth=1.0, extrude_path=nothing,
         outer = _earcut_path_points(shape, "ExtrudeGeometry shape points")
         hole_loops = Vector{Vec2{Float64}}[_earcut_path_points(h, "ExtrudeGeometry hole points")
                                            for h in holes]
-        return _extrude_threejs_geometry(((outer, hole_loops),), opt, extrude_path)
+        geo = _extrude_threejs_geometry(((outer, hole_loops),), opt, extrude_path)
+        return _with_parameters(geo, params)
     end
     if extrude_path isa Curve
         extrude_path isa Curve{Vec3{Float64}} ||
             throw(ArgumentError("ExtrudeGeometry extrude_path curve must be a 3D Curve"))
-        return _extrude_path_geometry(shape, extrude_path, holes, steps)
+        return _with_parameters(_extrude_path_geometry(shape, extrude_path, holes, steps),
+                                params)
     end
-    extrude_path !== nothing && return _extrude_path_geometry(shape, extrude_path, holes)
+    extrude_path !== nothing &&
+        return _with_parameters(_extrude_path_geometry(shape, extrude_path, holes), params)
     depth = _geometry_finite_float(depth, "ExtrudeGeometry depth")
     steps = _geometry_positive_int(steps, "ExtrudeGeometry steps")
     thickness = _geometry_finite_float(bevel_thickness, "ExtrudeGeometry bevel_thickness")
@@ -5559,7 +5588,8 @@ function ExtrudeGeometry(shape::Vector{<:Vec2}; depth=1.0, extrude_path=nothing,
             vi += 4
         end
     end
-    BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ---- three.js r186 construction with Earcut (`triangulation=:earcut`) ----
@@ -6009,6 +6039,7 @@ end
 
 function CapsuleGeometry(; radius=1.0, length=1.0, cap_segments=4, radial_segments=8,
                          height_segments=1)
+    params = (; radius, length, cap_segments, radial_segments, height_segments)
     radius = _geometry_finite_float(radius, "CapsuleGeometry radius")
     length = max(0.0, _geometry_finite_float(length, "CapsuleGeometry length"))
     _geometry_check_abs_sum(length * 0.5, radius, "CapsuleGeometry")
@@ -6094,7 +6125,8 @@ function CapsuleGeometry(; radius=1.0, length=1.0, cap_segments=4, radial_segmen
         indices[out + 5] = i3
         out += 6
     end
-    BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    geo = BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
+    _with_parameters(geo, params)
 end
 
 # ========================== Edges / Wireframe ==========================
@@ -6253,10 +6285,11 @@ pairs are the segments. Throws an `ArgumentError` when a draw group lies outside
 the geometry's faces.
 """
 function wireframe_geometry(geo::BufferGeometry)
+    params = (; geometry=geo)
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
-    geo.n_vertices <= _EDGE_KEY32_MAX ?
+    _with_parameters(geo.n_vertices <= _EDGE_KEY32_MAX ?
         _wireframe_geometry_keyed(geo, UInt64) :
-        _wireframe_geometry_keyed(geo, UInt128)
+        _wireframe_geometry_keyed(geo, UInt128), params)
 end
 
 function _wireframe_geometry_keyed(geo::BufferGeometry, ::Type{K}) where {K<:Union{UInt64,UInt128}}
@@ -6362,13 +6395,14 @@ EdgesGeometry.js exactly:
   edges) follow, in the order they were first recorded.
 """
 function edges_geometry(geo::BufferGeometry; threshold_angle=deg2rad(1.0))
+    params = (; geometry=geo, threshold_angle)
     _validate_triangle_geometry_indices(geo, "edges_geometry")
     threshold_angle = _geometry_finite_float(
         threshold_angle, "edges_geometry threshold_angle")
     cosT = cos(threshold_angle)
-    geo.n_vertices <= _EDGE_KEY32_MAX ?
+    _with_parameters(geo.n_vertices <= _EDGE_KEY32_MAX ?
         _edges_geometry_keyed(geo, cosT, UInt64) :
-        _edges_geometry_keyed(geo, cosT, UInt128)
+        _edges_geometry_keyed(geo, cosT, UInt128), params)
 end
 
 function _edges_geometry_keyed(geo::BufferGeometry, cosT::Float64,
@@ -6498,6 +6532,7 @@ The dimensions must be finite and positive and the radius finite and
 non-negative (a zero side would make three.js's UVs `NaN`).
 """
 function RoundedBoxGeometry(; width=1.0, height=1.0, depth=1.0, segments=2, radius=0.1)
+    params = (; width, height, depth, segments, radius)
     width = _geometry_finite_float(width, "RoundedBoxGeometry width")
     height = _geometry_finite_float(height, "RoundedBoxGeometry height")
     depth = _geometry_finite_float(depth, "RoundedBoxGeometry depth")
@@ -6512,7 +6547,7 @@ function RoundedBoxGeometry(; width=1.0, height=1.0, depth=1.0, segments=2, radi
     radius = min(width / 2, height / 2, depth / 2, radius)
     box = BoxGeometry(width=1.0, height=1.0, depth=1.0, width_segments=total,
                       height_segments=total, depth_segments=total)
-    total == 1 && return box
+    total == 1 && return _with_parameters(box, params)
     geo = to_non_indexed(box)
     positions, normals, uvs = geo.positions, geo.normals, geo.uvs
     bx, by, bz = width / 2 - radius, height / 2 - radius, depth / 2 - radius
@@ -6559,7 +6594,7 @@ function RoundedBoxGeometry(; width=1.0, height=1.0, depth=1.0, segments=2, radi
         uvs[j + 1] = u
         uvs[j + 2] = v
     end
-    return geo
+    return _with_parameters(geo, params)
 end
 
 """

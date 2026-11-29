@@ -5,7 +5,7 @@ Buffer geometry, primitive generators, curves, paths and shapes, extrusion, poly
 ```@autodocs
 Modules = [Diff3D]
 Private = false
-Pages = ["src/geometries.jl", "src/geometries_extra.jl", "src/teapot_geometry.jl", "src/csg.jl"]
+Pages = ["src/geometries.jl", "src/geometries_extra.jl", "src/core_extra.jl", "src/teapot_geometry.jl", "src/csg.jl"]
 ```
 
 ## Parametric Surface Functions
