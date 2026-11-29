@@ -715,3 +715,47 @@ end
     @test_throws ErrorException _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><line x2="1" stroke="#000" stroke-linejoin="miter-clip"/></svg>""")
     @test_throws "unsupported SVG color" _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="notacolor"/></svg>""")
 end
+
+# ------------------------------------------------------------------------
+# 6. The XML parser reserves its node and attribute arrays up front
+# ------------------------------------------------------------------------
+
+function _ldf_xml_bytes(doc)
+    sum(sizeof, (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
+                 doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity,
+                 doc.attr_name, doc.attr_vfirst, doc.attr_vlast, doc.attr_entity))
+end
+
+@testset "XML parser allocates its arrays once" begin
+    io = IOBuffer()
+    print(io, "<?xml version=\"1.0\"?>\n<model><mesh><vertices>\n")
+    for i in 1:60_000
+        print(io, "  <vertex x=\"", i, "\" y=\"", 2i, "\" z=\"0.5\" />\n")
+    end
+    print(io, "</vertices></mesh></model>\n")
+    text = String(take!(io))
+    parse_once(t) = Diff3D._xml_parse(t, "test")
+    parse_once(text)
+    doc = parse_once(text)
+    allocated = @allocated parse_once(text)
+    # The arrays the document keeps, plus its source string and names; growth
+    # by doubling allocated about three times this before the reservation.
+    @test allocated < 1.3 * _ldf_xml_bytes(doc) + 2 * sizeof(text)
+    @test length(doc.kind) == 120_004 && length(doc.attr_name) == 180_000
+    # The reservation is a hint: a document whose estimate is wrong (markup
+    # characters in text and attribute values) parses the same.
+    odd = "<a k=\"x=y\">1 &gt; 0, a=b, &lt;c&gt;<b/>t</a>"
+    d = parse_once(odd)
+    @test length(d.kind) == 4 && length(d.attr_name) == 1
+    @test Diff3D._xml_attr(d, d.root, "k") == "x=y"
+    @test Diff3D._xml_text(d, d.root) == "1 > 0, a=b, <c>t"
+    # Markup characters in text, comments and CDATA reserve nothing: 300 kB of
+    # them in three nodes allocate a few kB (a count of every `>` and `=` would
+    # reserve about 18 MB).
+    odd = "<a><!-- it's > = -->" * ">"^200_000 * "=a=b="^20_000 * "<![CDATA[<<<<>>>>]]></a>"
+    parse_once(odd)
+    @test (@allocated parse_once(odd)) < 0.1 * sizeof(odd)
+    d = parse_once(odd)
+    @test length(d.kind) == 3 && isempty(d.attr_name)
+    @test length(Diff3D._xml_text(d, d.root)) == 200_000 + 100_000 + 8
+end

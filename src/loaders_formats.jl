@@ -365,6 +365,78 @@ function _xml_check_namespaces!(doc::_XMLDoc, scope::_XMLScope, node::Int, depth
     return nothing
 end
 
+# Reserve the node and attribute arrays for the counts the markup suggests, so
+# that a large document (a 3MF mesh of one element per vertex) fills them
+# without the repeated copying of amortised growth. A scan of tags: a node per
+# `<` that does not start an end tag, a text node per tag-closing `>` that text
+# follows, an attribute per `=` inside a tag outside quotes; comments and CDATA
+# sections are skipped (a CDATA section is one text node). Markup characters in
+# text or attribute values therefore count nothing. The counts are estimates
+# (malformed markup can mislead them); a wrong one only changes how often push!
+# grows an array, never the parse.
+function _xml_reserve!(doc::_XMLDoc, bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    nodes = 1
+    attrs = 0
+    in_tag = false
+    quote_byte = 0x00
+    i = 1
+    @inbounds while i <= n
+        b = bytes[i]
+        if in_tag
+            if quote_byte != 0x00
+                b == quote_byte && (quote_byte = 0x00)
+            elseif b == UInt8('"') || b == UInt8('\'')
+                quote_byte = b
+            elseif b == UInt8('=')
+                attrs += 1
+            elseif b == UInt8('>')
+                in_tag = false
+                nodes += (i < n && bytes[i + 1] != UInt8('<'))
+            end
+        elseif b == UInt8('<')
+            if _xml_reserve_at(bytes, i, "<!--")
+                i = _xml_reserve_skip(bytes, i + 4, "-->")
+                continue
+            elseif _xml_reserve_at(bytes, i, "<![CDATA[")
+                nodes += 1
+                i = _xml_reserve_skip(bytes, i + 9, "]]>")
+                continue
+            end
+            in_tag = true
+            nodes += (i == n || bytes[i + 1] != UInt8('/'))
+        end
+        i += 1
+    end
+    for v in (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
+              doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity)
+        sizehint!(v, nodes)
+    end
+    for v in (doc.attr_name, doc.attr_vfirst, doc.attr_vlast, doc.attr_entity)
+        sizehint!(v, attrs)
+    end
+    return doc
+end
+
+# Whether the ASCII string `s` occurs in `bytes` at index `i`.
+@inline function _xml_reserve_at(bytes::AbstractVector{UInt8}, i::Int, s::String)
+    i + ncodeunits(s) - 1 <= length(bytes) || return false
+    @inbounds for k in 1:ncodeunits(s)
+        bytes[i + k - 1] == codeunit(s, k) || return false
+    end
+    return true
+end
+
+# The index after the first `close` at or after `i`, or past the end.
+function _xml_reserve_skip(bytes::AbstractVector{UInt8}, i::Int, close::String)
+    n = length(bytes)
+    while i <= n
+        _xml_reserve_at(bytes, i, close) && return i + ncodeunits(close)
+        i += 1
+    end
+    return n + 1
+end
+
 function _xml_parse(text::AbstractString, context::AbstractString)
     src = String(text)
     # TextDecoder (and the decoding a browser applies to a fetched document)
@@ -375,6 +447,7 @@ function _xml_parse(text::AbstractString, context::AbstractString)
     doc = _XMLDoc(src, UInt8[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], Int[],
                   Int[], Int[], Bool[], Int[], Int[], Int[], Bool[], String[],
                   Dict{String,Int}(), 0, Dict{Tuple{Int,Int},String}())
+    _xml_reserve!(doc, bytes)
     i = 1
     # UTF-8 byte order mark
     n >= 3 && bytes[1] == 0xef && bytes[2] == 0xbb && bytes[3] == 0xbf && (i = 4)
@@ -757,7 +830,8 @@ function _xml_select_pair(doc::_XMLDoc, node::Int, a::AbstractString, b::Abstrac
     found = _xml_descendants(doc, node, b; local_name=true)
     aid = _xml_id(doc, a)
     aid == 0 && return Int[]
-    return filter(c -> _xml_has_ancestor(doc, c, aid), found)
+    # In place: `found` is this call's own vector (one Int per 3MF vertex).
+    return filter!(c -> _xml_has_ancestor(doc, c, aid), found)
 end
 
 function _xml_select_first(doc::_XMLDoc, node::Int, name::AbstractString)
