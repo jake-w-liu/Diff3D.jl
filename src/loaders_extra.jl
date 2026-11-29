@@ -1096,20 +1096,27 @@ const _KTX2_IDENTIFIER = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB,
 
 # Supported uncompressed Vulkan formats ->
 # (channel count, component kind, color space).
-# 8-bit UNORM/SRGB decode to [0,1]; 16/32-bit SFLOAT decode to linear unclamped
-# HDR values (used by KTX2 environment maps), reusing the EXR float helpers.
+# 8- and 16-bit UNORM/SRGB decode to [0,1]; 16/32-bit SFLOAT and the packed
+# unsigned floats decode to linear unclamped HDR values (used by KTX2
+# environment maps), reusing the EXR float helpers. three.js KTX2Loader uploads
+# each of these (FORMAT_MAP, KTX2Loader.js:977-998), the 16-bit UNORM one as a
+# normalized UnsignedShortType texture and the packed ones as
+# UnsignedInt101111Type / UnsignedInt5999Type that the GPU decodes.
 const _KTX2_VKFORMATS = Dict{Int,Tuple{Int,Symbol,Symbol}}(
     9 => (1, :unorm8, :linear), 15 => (1, :unorm8, :srgb),
     16 => (2, :unorm8, :linear), 22 => (2, :unorm8, :srgb),
     23 => (3, :unorm8, :linear), 29 => (3, :unorm8, :srgb),
     37 => (4, :unorm8, :linear), 43 => (4, :unorm8, :srgb),
     76 => (1, :sfloat16, :linear), 83 => (2, :sfloat16, :linear),
-    90 => (3, :sfloat16, :linear), 97 => (4, :sfloat16, :linear),
+    90 => (3, :sfloat16, :linear), 91 => (4, :unorm16, :linear),
+    97 => (4, :sfloat16, :linear),
     100 => (1, :sfloat32, :linear), 103 => (2, :sfloat32, :linear),
     106 => (3, :sfloat32, :linear), 109 => (4, :sfloat32, :linear),
+    122 => (3, :ufloat_b10g11r11, :linear), 123 => (3, :ufloat_e5b9g9r9, :linear),
 )
 
-_ktx2_comp_bytes(kind::Symbol) = kind === :unorm8 ? 1 : kind === :sfloat16 ? 2 : 4
+# typeSize of a format (KTX 2.0: the component size, 4 for a PACK32 format).
+_ktx2_comp_bytes(kind::Symbol) = kind === :unorm8 ? 1 : (kind === :sfloat16 || kind === :unorm16) ? 2 : 4
 
 # Little-endian u64 from two u32 reads (`_rd_le32` is defined later in-module).
 @inline _rd_le64(b, i) = _rd_le32(b, i) | (_rd_le32(b, i + 4) << 32)
@@ -1155,7 +1162,22 @@ _ktx2_orientation(bytes, kvd_off, kvd_len) =
 _ktx2_swizzle(bytes, kvd_off, kvd_len) =
     _ktx2_key_value(bytes, kvd_off, kvd_len, b"KTXswizzle")
 
-function _decode_ktx2(bytes::AbstractVector{UInt8})
+# The base level of a KTX2 file (load_ktx2, TextureLoader, glTF image/ktx2).
+_decode_ktx2(bytes::AbstractVector{UInt8}) = first(_ktx2_decode(bytes, false))
+
+# Every level of a KTX2 file, base first: three.js KTX2Loader's
+# `texture.mipmaps` (createRawTexture, KTX2Loader.js:1138-1210).
+_decode_ktx2_levels(bytes::AbstractVector{UInt8}) = _ktx2_decode(bytes, true)
+
+# Bytes per pixel of a supported vkFormat: channels times the component size,
+# or the 32-bit word of a packed format.
+_ktx2_pixel_bytes(channels::Int, kind::Symbol) =
+    kind === :ufloat_b10g11r11 || kind === :ufloat_e5b9g9r9 ? 4 : channels * _ktx2_comp_bytes(kind)
+
+# Decode the levels of a KTX2 file: all of them with `all_levels`, otherwise
+# only the base level. The range of every level is checked either way, as
+# ktx-parse reads each level's data (three.js fails on one out of the file).
+function _ktx2_decode(bytes::AbstractVector{UInt8}, all_levels::Bool)
     length(bytes) >= 80 ||
         error("KTX2 image is truncated: a valid header needs at least 80 bytes, got $(length(bytes))")
     _is_ktx2_bytes(bytes) ||
@@ -1180,7 +1202,7 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     vkFormat != 0 ||
         error("KTX2 vkFormat 0 (Basis Universal) is not supported; Basis transcoding is not implemented")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
-        error("KTX2 vkFormat $vkFormat is not supported; only uncompressed 8-bit UNORM/SRGB and 16/32-bit SFLOAT R/RG/RGB/RGBA formats are implemented")
+        error("KTX2 vkFormat $vkFormat is not supported; only uncompressed 8-bit UNORM/SRGB, 16-bit UNORM (RGBA), 16/32-bit SFLOAT R/RG/RGB/RGBA and packed B10G11R11/E5B9G9R9 UFLOAT formats are implemented")
     channels, kind, _ = _KTX2_VKFORMATS[vkFormat]
     cbytes = _ktx2_comp_bytes(kind)
     typeSize == cbytes ||
@@ -1193,12 +1215,19 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
         error("KTX2 cube maps (faceCount=$faceCount) are not supported")
     layerCount == 0 ||
         error("KTX2 texture arrays (layerCount=$layerCount) are not supported")
-    levelCount <= 1 ||
-        error("KTX2 mipmapped textures (levelCount=$levelCount) are not supported")
+    # levelCount 0 asks for mipmaps generated at load time and stores one
+    # level (ktx-parse reads max(1, levelCount) levels).
+    nlevels = max(levelCount, 1)
 
-    pixel_bytes = channels * cbytes
-    length(bytes) >= 104 ||                         # 80-byte header + one level entry
+    pixel_bytes = _ktx2_pixel_bytes(channels, kind)
+    # 80-byte header and the level index, checked before the chain length so
+    # that a crafted levelCount cannot loop past the file.
+    nlevels <= (length(bytes) - 80) ÷ 24 ||
         error("KTX2 level index is truncated")
+    # A full chain ends at 1x1 (KTX 2.0: levelCount <= log2(max(width, height)) + 1).
+    max_levels = 8 * sizeof(Int) - leading_zeros(max(pixelWidth, pixelHeight))
+    nlevels <= max_levels ||
+        error("KTX2 levelCount $levelCount exceeds the $max_levels levels of a $(pixelWidth)x$(pixelHeight) mip chain")
     # Level data must fit in the file, uncompressed or after the largest
     # expansion of its supercompression (DEFLATE 1032:1, zlib's deflateBound;
     # Zstandard 32768:1, a 4-byte RLE block per 128 KiB). Bound the dimensions
@@ -1211,58 +1240,91 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     maxpix = max_level_bytes ÷ max(1, pixel_bytes)
     (pixelWidth <= maxpix && pixelHeight <= maxpix && pixelWidth <= maxpix ÷ pixelHeight) ||
         error("KTX2 dimensions $(pixelWidth)x$(pixelHeight) exceed the $(length(bytes))-byte file")
-    byteOffset = _rd_le64(bytes, 81)                # level 0 = full resolution
-    byteLength = _rd_le64(bytes, 89)
-    uncompressedByteLength = _rd_le64(bytes, 97)
-    expected = pixelWidth * pixelHeight * pixel_bytes
-    if superScheme == 0
-        uncompressedByteLength == byteLength ||
-            error("KTX2 level 0 uncompressedByteLength $uncompressedByteLength does not match byteLength $byteLength without supercompression")
-        byteLength == expected ||
-            error("KTX2 level 0 byteLength $byteLength does not match $(pixelWidth)x$(pixelHeight)x$channels x$cbytes = $expected uncompressed bytes")
-    else
-        uncompressedByteLength == expected ||
-            error("KTX2 level 0 uncompressedByteLength $uncompressedByteLength does not match $(pixelWidth)x$(pixelHeight)x$channels x$cbytes = $expected bytes")
-    end
-    # Overflow-safe: byteOffset/byteLength come from a u64 read (signed Int), so a
-    # crafted huge offset must not make `byteOffset + byteLength` wrap past the guard.
-    (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
-     byteLength <= length(bytes) - byteOffset) ||
-        error("KTX2 level 0 data range exceeds the file length $(length(bytes))")
-    if superScheme == 2
-        # Zstandard (RFC 8878) level data, decoded to exactly
-        # `uncompressedByteLength` bytes as three.js KTX2Loader does through
-        # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
-        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
-        level = try
-            _zstd_decompress(stream, expected)
-        catch err
-            err isa ArgumentError || rethrow()
-            throw(ArgumentError("KTX2 Zstandard level 0 data is invalid: $(err.msg)"))
+    flips = _ktx2_flips(bytes, kvdOffset, kvdLength)
+    images = Array{Float64,3}[]
+    for level in 0:(nlevels - 1)
+        name = "level $level"
+        w = max(1, pixelWidth >> level)
+        h = max(1, pixelHeight >> level)
+        entry = 81 + 24 * level
+        byteOffset = _rd_le64(bytes, entry)
+        byteLength = _rd_le64(bytes, entry + 8)
+        uncompressedByteLength = _rd_le64(bytes, entry + 16)
+        expected = w * h * pixel_bytes
+        if superScheme == 0
+            uncompressedByteLength == byteLength ||
+                error("KTX2 $name uncompressedByteLength $uncompressedByteLength does not match byteLength $byteLength without supercompression")
+            byteLength == expected ||
+                error("KTX2 $name byteLength $byteLength does not match $(w)x$(h) pixels x $pixel_bytes bytes = $expected uncompressed bytes")
+        else
+            uncompressedByteLength == expected ||
+                error("KTX2 $name uncompressedByteLength $uncompressedByteLength does not match $(w)x$(h) pixels x $pixel_bytes bytes = $expected bytes")
         end
-        length(level) == expected ||
-            throw(ArgumentError("KTX2 Zstandard level 0 decodes to $(length(level)) bytes, expected $expected"))
-        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
-                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
-    end
-    if superScheme == 3
-        # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
-        # stream's own header and Adler-32 checks.
-        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
-        level = try
-            _zlib_inflate(stream, expected, nothing)
-        catch err
-            err isa ErrorException || rethrow()
-            error("KTX2 ZLIB level 0 data is invalid: $(err.msg)")
+        # Overflow-safe: byteOffset/byteLength come from a u64 read (signed Int), so a
+        # crafted huge offset must not make `byteOffset + byteLength` wrap past the guard.
+        (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
+         byteLength <= length(bytes) - byteOffset) ||
+            error("KTX2 $name data range exceeds the file length $(length(bytes))")
+        (all_levels || level == 0) || continue
+        image = if superScheme == 2
+            # Zstandard (RFC 8878) level data, decoded to exactly
+            # `uncompressedByteLength` bytes as three.js KTX2Loader does through
+            # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
+            stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+            data = try
+                _zstd_decompress(stream, expected)
+            catch err
+                err isa ArgumentError || rethrow()
+                throw(ArgumentError("KTX2 Zstandard $name data is invalid: $(err.msg)"))
+            end
+            length(data) == expected ||
+                throw(ArgumentError("KTX2 Zstandard $name decodes to $(length(data)) bytes, expected $expected"))
+            _ktx2_level_image(data, 0, w, h, channels, kind, cbytes, flips...)
+        elseif superScheme == 3
+            # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
+            # stream's own header and Adler-32 checks.
+            stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+            data = try
+                _zlib_inflate(stream, expected, nothing)
+            catch err
+                err isa ErrorException || rethrow()
+                error("KTX2 ZLIB $name data is invalid: $(err.msg)")
+            end
+            length(data) == expected ||
+                error("KTX2 ZLIB $name inflates to $(length(data)) bytes, expected $expected")
+            _ktx2_level_image(data, 0, w, h, channels, kind, cbytes, flips...)
+        else
+            _ktx2_level_image(bytes, byteOffset, w, h, channels, kind, cbytes, flips...)
         end
-        length(level) == expected ||
-            error("KTX2 ZLIB level 0 inflates to $(length(level)) bytes, expected $expected")
-        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
-                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+        push!(images, image)
     end
-    return _ktx2_level_image(bytes, byteOffset, pixelWidth, pixelHeight, channels, kind,
-                             cbytes, _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+    return images
 end
+
+# Unsigned 11- and 10-bit floats (Vulkan "Unsigned 11-Bit/10-Bit
+# Floating-Point Numbers"): a 5-bit exponent with bias 15 and a 6- or 5-bit
+# mantissa, no sign; exponent 0 is denormal (m / 2^bits * 2^-14), exponent 31
+# infinity (m = 0) or NaN.
+@inline function _ktx2_ufloat(x::UInt32, mantissa_bits::Int)
+    e = Int(x >> mantissa_bits)
+    m = Int(x & ((UInt32(1) << mantissa_bits) - UInt32(1)))
+    e == 31 && return m == 0 ? Inf : NaN
+    e == 0 && return ldexp(Float64(m), -14 - mantissa_bits)
+    return ldexp(Float64(m + (1 << mantissa_bits)), e - 15 - mantissa_bits)
+end
+
+# VK_FORMAT_B10G11R11_UFLOAT_PACK32: R in bits 0-10, G in 11-21, B in 22-31.
+@inline function _ktx2_b10g11r11(v::UInt32, channel::Int)
+    channel == 1 && return _ktx2_ufloat(v & 0x000007ff, 6)
+    channel == 2 && return _ktx2_ufloat((v >> 11) & 0x000007ff, 6)
+    return _ktx2_ufloat(v >> 22, 5)
+end
+
+# VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: 9-bit mantissas R (bits 0-8), G (9-17),
+# B (18-26) and a shared 5-bit exponent (27-31), value = m * 2^(e - 15 - 9)
+# (Vulkan "Shared Exponent Format"; no implied one, no special values).
+@inline _ktx2_e5b9g9r9(v::UInt32, channel::Int) =
+    ldexp(Float64((v >> (9 * (channel - 1))) & 0x000001ff), Int(v >> 27) - 24)
 
 # (flip_x, flip_y) of the KTXorientation metadata.
 function _ktx2_flips(bytes::AbstractVector{UInt8}, kvdOffset::Int, kvdLength::Int)
@@ -1286,7 +1348,7 @@ end
 function _ktx2_level_image(bytes::AbstractVector{UInt8}, byteOffset::Int, pixelWidth::Int,
                            pixelHeight::Int, channels::Int, kind::Symbol, cbytes::Int,
                            flip_x::Bool, flip_y::Bool)
-    pixel_bytes = channels * cbytes
+    pixel_bytes = _ktx2_pixel_bytes(channels, kind)
     # The level data (in bounds, checked above) is row-major; the H×W×C image
     # is column-major, so rows are stored a band at a time, column by column.
     img = Array{Float64}(undef, pixelHeight, pixelWidth, channels)
@@ -1298,10 +1360,19 @@ function _ktx2_level_image(bytes::AbstractVector{UInt8}, byteOffset::Int, pixelW
             for y in y0:y1
                 srow = flip_y ? (pixelHeight - y + 1) : y
                 px = byteOffset + (srow - 1) * row_bytes + (scol - 1) * pixel_bytes  # 0-based
+                if kind === :ufloat_b10g11r11 || kind === :ufloat_e5b9g9r9
+                    word = UInt32(_rd_le32(bytes, px + 1))
+                    for c in 1:channels
+                        img[y, x, c] = kind === :ufloat_b10g11r11 ? _ktx2_b10g11r11(word, c) :
+                                       _ktx2_e5b9g9r9(word, c)
+                    end
+                    continue
+                end
                 for c in 1:channels
                     b1 = px + (c - 1) * cbytes + 1                     # 1-based component byte
                     img[y, x, c] = kind === :unorm8 ? bytes[b1] / 255.0 :
                                    kind === :sfloat16 ? _half_to_float(_rd_le16(bytes, b1)) :
+                                   kind === :unorm16 ? _rd_le16(bytes, b1) / 65535.0 :
                                    Float64(_rd_f32(bytes, b1))
                 end
             end
@@ -1318,15 +1389,22 @@ const _KTX2_MAX_ZSTD_RATIO = 32768
     load_ktx2(path) -> Array{Float64,3}
 
 Decode a KTX2 (Khronos texture) file into an `H×W×C` image, matching the
-layout produced by [`load_png`](@ref). Supports single-level 8-bit
-R/RG/RGB/RGBA `UNORM`/`SRGB` formats (decoded to `[0, 1]`) and 16/32-bit
-`SFLOAT` formats (decoded to linear unclamped HDR values), stored without
-supercompression, with Zstandard supercompression (scheme 2, decoded by
+layout produced by [`load_png`](@ref). Supports 8-bit R/RG/RGB/RGBA
+`UNORM`/`SRGB` formats and `R16G16B16A16_UNORM` (decoded to `[0, 1]`),
+16/32-bit `SFLOAT` R/RG/RGB/RGBA formats and the packed
+`B10G11R11_UFLOAT_PACK32` and `E5B9G9R9_UFLOAT_PACK32` formats (decoded to
+linear unclamped HDR values, as the GPU decodes what three.js `KTX2Loader`
+uploads), stored without supercompression, with Zstandard supercompression (scheme 2, decoded by
 [`zstd_decompress`](@ref) as three.js `KTX2Loader` decodes it), or with ZLIB
 supercompression (scheme 3, which three.js `KTX2Loader` does not read), and
 honors the `KTXorientation` metadata. Basis Universal (`vkFormat` 0, BasisLZ)
 payloads need a transcoder Diff3D does not have and raise a clear error
 instead of guessing. Corrupt Zstandard level data raises an `ArgumentError`.
+
+A file with a mip chain (`levelCount` above 1) is read: `load_ktx2`
+returns its base level (the first of three.js's `texture.mipmaps`), and
+[`TextureLoader`](@ref) attaches the other levels, decoded the same way, as
+the texture's `mipmaps`. Every level's data range is checked.
 """
 load_ktx2(path::String) = _decode_ktx2(read(path))
 
@@ -1387,20 +1465,28 @@ PNG and JPEG textures default to sRGB. KTX2 textures infer linear or sRGB from
 their Vulkan format. Single-channel and two-channel KTX2 images are expanded
 to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
-overrides the default.
+overrides the default. A KTX2 mip chain becomes the texture's `mipmaps` (the
+levels after the base, as three.js `KTX2Loader` gives them in
+`texture.mipmaps`), unless a `mipmaps` keyword is given; the filters stay
+the `Texture` defaults (three.js sets `NearestMipmapNearestFilter`), so pass
+a mipmapped `min_filter` to sample the levels.
 """
 function TextureLoader(path::String; kwargs...)
     bytes = read(path)
-    image = _decode_image_bytes(bytes, path)
     if _is_ktx2_bytes(bytes)
+        levels = _decode_ktx2_levels(bytes)
         swizzle = _ktx2_swizzle(
             bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
-        image = _ktx2_texture_data(image, swizzle)
+        levels = [_ktx2_texture_data(level, swizzle) for level in levels]
+        mipmaps = levels[2:end]
+        kw = haskey(kwargs, :mipmaps) ? kwargs : (; mipmaps=mipmaps, kwargs...)
         if !haskey(kwargs, :colorspace)
             _, _, colorspace = _KTX2_VKFORMATS[_rd_le32(bytes, 13)]
-            return Texture(image; colorspace=colorspace, kwargs...)
+            return Texture(levels[1]; colorspace=colorspace, kw...)
         end
+        return Texture(levels[1]; kw...)
     end
+    image = _decode_image_bytes(bytes, path)
     return Texture(image; kwargs...)
 end
 

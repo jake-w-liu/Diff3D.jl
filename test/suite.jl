@@ -28993,10 +28993,10 @@ end
     mktempdir() do directory
         for (format, metadata) in Diff3D._KTX2_VKFORMATS
             channels, kind, expected_colorspace = metadata
-            component_bytes = Diff3D._ktx2_comp_bytes(kind)
+            # Packed formats (122, 123) store a pixel in one 32-bit word.
             path = joinpath(directory, "format-$format.ktx2")
             write(path, metadata_ktx2(
-                format, zeros(UInt8, channels * component_bytes)))
+                format, zeros(UInt8, Diff3D._ktx2_pixel_bytes(channels, kind))))
 
             texture = TextureLoader(path)
             @test texture.colorspace === expected_colorspace
@@ -30668,8 +30668,10 @@ end
         ktx2_contract_fixture(depth=1))
     @test_throws "texture arrays (layerCount=1) are not supported" Diff3D._decode_ktx2(
         ktx2_contract_fixture(layers=1))
-    @test_throws "mipmapped textures (levelCount=2) are not supported" Diff3D._decode_ktx2(
-        ktx2_contract_fixture(levels=2))
+    # A mip chain loads (Diff3D 2.1; three.js KTX2Loader reads every level):
+    # the base level, and both levels with _decode_ktx2_levels.
+    @test size(Diff3D._decode_ktx2(ktx2_contract_fixture(levels=2))) == (2, 2, 1)
+    @test size.(Diff3D._decode_ktx2_levels(ktx2_contract_fixture(levels=2))) == [(2, 2, 1), (1, 1, 1)]
     @test_throws "typeSize 2 does not match vkFormat 9 component size 1" Diff3D._decode_ktx2(
         ktx2_contract_fixture(type_size=2))
     @test_throws "uncompressedByteLength 2 does not match byteLength 1" Diff3D._decode_ktx2(

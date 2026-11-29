@@ -407,3 +407,154 @@ end
               Diff3D.MissingTexture[]
     end
 end
+
+# ------------------------------------------------------------------------
+# 2. KTX2 mip chains and the 16-bit UNORM and packed unsigned float formats
+# ------------------------------------------------------------------------
+
+_ldf_le64(x) = vcat(_ldf_le32(x & 0xffffffff), _ldf_le32((x >> 32) & 0xffffffff))
+
+# A KTX2 file of `levels` (each a byte vector, base first), stored back to
+# front after the level index as KTX 2.0 lays them out; `index` overrides
+# the (offset, length, uncompressed length) of a level entry.
+function _ldf_ktx2(vk, type_size, width, height, levels; scheme=0, level_count=length(levels),
+                   uncompressed=map(length, levels), index=Dict{Int,NTuple{3,Int}}())
+    head = vcat(Diff3D._KTX2_IDENTIFIER,
+                reduce(vcat, _ldf_le32.((vk, type_size, width, height, 0, 0, 1, level_count, scheme, 0, 0, 0, 0))),
+                _ldf_le64(0), _ldf_le64(0))
+    data_start = length(head) + 24 * length(levels)
+    offsets = zeros(Int, length(levels))
+    body = UInt8[]
+    for k in length(levels):-1:1
+        offsets[k] = data_start + length(body)
+        append!(body, levels[k])
+        while length(body) % 4 != 0
+            push!(body, 0x00)
+        end
+    end
+    entries = UInt8[]
+    for k in eachindex(levels)
+        o, l, u = get(index, k - 1, (offsets[k], length(levels[k]), uncompressed[k]))
+        append!(entries, _ldf_le64(o), _ldf_le64(l), _ldf_le64(u))
+    end
+    return vcat(head, entries, body)
+end
+
+# zlib (RFC 1950) of stored DEFLATE blocks, with its Adler-32.
+function _ldf_zlib(raw::Vector{UInt8})
+    out = UInt8[0x78, 0x01]
+    chunks = isempty(raw) ? [UInt8[]] : [raw[i:min(i + 65534, end)] for i in 1:65535:length(raw)]
+    for (k, c) in enumerate(chunks)
+        n = length(c)
+        append!(out, UInt8(k == length(chunks)), _ldf_le16(n), _ldf_le16(~UInt16(n) & 0xffff), c)
+    end
+    a, b = UInt32(1), UInt32(0)
+    for x in raw
+        a = (a + x) % 65521
+        b = (b + a) % 65521
+    end
+    adler = (b << 16) | a
+    return append!(out, UInt8[(adler >> 24) & 0xff, (adler >> 16) & 0xff, (adler >> 8) & 0xff, adler & 0xff])
+end
+
+# The H x W x C image of row-major unorm8 level bytes.
+_ldf_rgba8_image(bytes, w, h) = [bytes[((y - 1) * w + (x - 1)) * 4 + c] / 255 for y in 1:h, x in 1:w, c in 1:4]
+
+# Independent decoders of the packed formats (Vulkan "Unsigned 11-Bit/10-Bit
+# Floating-Point Numbers" and "Shared Exponent Format"), built as Float32 bit
+# patterns rather than Diff3D's ldexp form.
+function _ldf_ref_ufloat(x::UInt32, mbits::Int)
+    e = (x >> mbits) & 0x0000001f
+    m = x & ((UInt32(1) << mbits) - UInt32(1))
+    e == 0x0000001f && return m == 0 ? Inf : NaN
+    e == 0 && return Float64(m) / 2.0^(14 + mbits)
+    return Float64(reinterpret(Float32, (UInt32(e + 0x00000070) << 23) | (m << (23 - mbits))))
+end
+_ldf_ref_5999(v::UInt32, c) = Float64((v >> (9 * (c - 1))) & 0x000001ff) * 2.0^(Int(v >> 27) - 24)
+_ldf_same(a, b) = a === b || (isnan(a) && isnan(b))
+
+@testset "KTX2 mip chains load with every level" begin
+    w, h = 4, 2
+    l0 = UInt8[(7k + 3) % 256 for k in 0:(w * h * 4 - 1)]
+    l1 = UInt8[(11k + 1) % 256 for k in 0:7]
+    l2 = UInt8[200, 100, 50, 25]
+    file = _ldf_ktx2(37, 1, w, h, [l0, l1, l2])
+    levels = Diff3D._decode_ktx2_levels(file)
+    @test length(levels) == 3
+    @test levels[1] == _ldf_rgba8_image(l0, 4, 2)
+    @test levels[2] == _ldf_rgba8_image(l1, 2, 1)
+    @test levels[3] == _ldf_rgba8_image(l2, 1, 1)
+    @test Diff3D._decode_ktx2(file) == levels[1]
+    mktempdir() do dir
+        path = joinpath(dir, "m.ktx2")
+        write(path, file)
+        @test load_ktx2(path) == levels[1]
+        tex = TextureLoader(path)
+        @test tex.data == levels[1] && tex.mipmaps == levels[2:3] && tex.colorspace === :linear
+        # An explicit mipmaps keyword wins; other keywords pass through.
+        @test isempty(TextureLoader(path; mipmaps=Array{Float64,3}[]).mipmaps)
+        t2 = TextureLoader(path; colorspace=:srgb, min_filter=:nearest_mipmap_nearest)
+        @test t2.colorspace === :srgb && length(t2.mipmaps) == 2
+        # The authored levels are what a mipmapped sampler reads.
+        @test sample_texture_lod(t2, 0.5, 0.5, 2) == Diff3D.Color3(200 / 255, 100 / 255, 50 / 255)
+    end
+    # ZLIB-supercompressed levels.
+    z = _ldf_ktx2(37, 1, w, h, _ldf_zlib.([l0, l1, l2]); scheme=3, uncompressed=[32, 8, 4])
+    @test Diff3D._decode_ktx2_levels(z) == levels
+    # A partial chain, and the pinned 2.0 contract fixture's two levels.
+    @test length(Diff3D._decode_ktx2_levels(_ldf_ktx2(37, 1, w, h, [l0, l1]))) == 2
+    # More levels than a chain has, a level of the wrong size and a level out
+    # of the file stay errors (ErrorException, as every KTX2 error).
+    @test_throws "levelCount 4 exceeds the 3 levels" Diff3D._decode_ktx2(_ldf_ktx2(37, 1, w, h, [l0, l1, l2, l2]))
+    @test_throws ErrorException Diff3D._decode_ktx2(_ldf_ktx2(37, 1, w, h, [l0, l1, l2, l2]))
+    @test_throws "level 1 byteLength 4 does not match" Diff3D._decode_ktx2(_ldf_ktx2(37, 1, w, h, [l0, l2, l2]))
+    bad = _ldf_ktx2(37, 1, w, h, [l0, l1, l2]; index=Dict(2 => (10_000, 4, 4)))
+    @test_throws "level 2 data range exceeds the file length" Diff3D._decode_ktx2(bad)
+    @test_throws ErrorException Diff3D._decode_ktx2_levels(bad)
+    @test_throws "level index is truncated" Diff3D._decode_ktx2(_ldf_ktx2(37, 1, w, h, [l0]; level_count=3))
+end
+
+@testset "KTX2 R16G16B16A16_UNORM and packed unsigned floats" begin
+    # vkFormat 91: normalized 16-bit (three.js: UnsignedShortType, normalized).
+    vals = UInt16[0, 1, 32768, 65535, 12345, 54321, 2, 65534]
+    file91 = _ldf_ktx2(91, 2, 2, 1, [reduce(vcat, _ldf_le16.(vals))])
+    img = Diff3D._decode_ktx2(file91)
+    @test size(img) == (1, 2, 4)
+    @test vec(permutedims(img, (3, 2, 1))) == Float64.(vals) ./ 65535
+    # The packed unsigned floats, exhaustively against the Vulkan definitions.
+    @test all(x -> _ldf_same(Diff3D._ktx2_ufloat(x, 6), _ldf_ref_ufloat(x, 6)), UInt32(0):UInt32(0x7ff))
+    @test all(x -> _ldf_same(Diff3D._ktx2_ufloat(x, 5), _ldf_ref_ufloat(x, 5)), UInt32(0):UInt32(0x3ff))
+    @test Diff3D._ktx2_ufloat(UInt32(0x3c0), 6) == 1.0 && Diff3D._ktx2_ufloat(UInt32(0x7c0), 6) == Inf
+    @test Diff3D._ktx2_ufloat(UInt32(1), 6) == 2.0^-20 && Diff3D._ktx2_ufloat(UInt32(0x7bf), 6) == 65024.0
+    @test Diff3D._ktx2_ufloat(UInt32(1), 5) == 2.0^-19 && Diff3D._ktx2_ufloat(UInt32(0x3df), 5) == 64512.0
+    # every 9-bit mantissa at every exponent, in each of the three positions
+    @test all(UInt32(0):UInt32(0x3fff)) do me
+        m, e = me & 0x1ff, me >> 9
+        all(c -> Diff3D._ktx2_e5b9g9r9((e << 27) | (m << (9 * (c - 1))), c) == _ldf_ref_5999((e << 27) | (m << (9 * (c - 1))), c) &&
+                 Diff3D._ktx2_e5b9g9r9((e << 27) | (m << (9 * (c - 1))), c) == Float64(m) * 2.0^(Int(e) - 24), 1:3)
+    end
+    # Channel placement on fixed-seed random words (a 64-bit LCG).
+    state = UInt64(0x9e3779b97f4a7c15)
+    words = UInt32[]
+    for _ in 1:4096
+        state = state * 0x5851f42d4c957f2d + 0x14057b7ef767814f
+        push!(words, UInt32(state >> 32))
+    end
+    ref101111(v, c) = c == 1 ? _ldf_ref_ufloat(v & 0x7ff, 6) : c == 2 ? _ldf_ref_ufloat((v >> 11) & 0x7ff, 6) :
+                      _ldf_ref_ufloat(v >> 22, 5)
+    @test all(v -> all(c -> _ldf_same(Diff3D._ktx2_b10g11r11(v, c), ref101111(v, c)), 1:3), words)
+    @test all(v -> all(c -> Diff3D._ktx2_e5b9g9r9(v, c) == _ldf_ref_5999(v, c), 1:3), words)
+    # Whole files: 3x2 images of the first words, with a mip level each.
+    for (vk, ref) in ((122, ref101111), (123, _ldf_ref_5999))
+        base = reduce(vcat, _ldf_le32.(words[1:6]))
+        file = _ldf_ktx2(vk, 4, 3, 2, [base, _ldf_le32(words[7])])
+        levels = Diff3D._decode_ktx2_levels(file)
+        @test size(levels[1]) == (2, 3, 3) && size(levels[2]) == (1, 1, 3)
+        @test all(_ldf_same(levels[1][y, x, c], ref(words[(y - 1) * 3 + x], c)) for y in 1:2, x in 1:3, c in 1:3)
+        @test all(_ldf_same(levels[2][1, 1, c], ref(words[7], c)) for c in 1:3)
+        @test Diff3D._KTX2_VKFORMATS[vk][3] === :linear
+        @test_throws "typeSize 1 does not match" Diff3D._decode_ktx2(_ldf_ktx2(vk, 1, 3, 2, [base]))
+    end
+    # Formats outside the set still raise ErrorException.
+    @test_throws ErrorException Diff3D._decode_ktx2(_ldf_ktx2(124, 4, 1, 1, [UInt8[0, 0, 0, 0]]))
+end
