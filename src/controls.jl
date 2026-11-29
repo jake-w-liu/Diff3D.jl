@@ -7948,8 +7948,8 @@ end
 # Component `c` (1-based) of a Bezier key interval [lo, lo + 1] at time `t`,
 # for a track of `stride` numbers per key (BezierInterpolant.interpolate_):
 # the out tangent of key `lo` and the in tangent of key `lo + 1`.
-@inline function _bezier_component(in_tangents::Vector{Float64},
-                                   out_tangents::Vector{Float64}, stride::Int,
+@inline function _bezier_component(in_tangents::AbstractVector,
+                                   out_tangents::AbstractVector, stride::Int,
                                    lo::Int, c::Int, t0, t, t1, v0, v1)
     o0 = (lo - 1) * 2 * stride + 2 * (c - 1)
     o1 = lo * 2 * stride + 2 * (c - 1)
@@ -8243,6 +8243,497 @@ function sample_track(track::AbstractKeyframeTrack, t)
     # end of their keyframe arrays and raise a bare BoundsError.
     isnan(t) && throw(ArgumentError("sample_track: query time t must not be NaN"))
     return _track_value(track, t)
+end
+
+# ---- Public interpolants (three.js Interpolant and its subclasses) --------
+
+"""
+    AbstractInterpolant
+
+Supertype of the three.js-style interpolants [`DiscreteInterpolant`](@ref),
+[`LinearInterpolant`](@ref), [`CubicInterpolant`](@ref),
+[`QuaternionLinearInterpolant`](@ref) and [`BezierInterpolant`](@ref)
+(three.js `Interpolant`). Each holds flat `parameter_positions` (the key
+times), flat `sample_values` (`value_size` numbers per key, key by key), the
+`result_buffer` that [`interpolant_evaluate`](@ref) fills and returns, and
+`cached_index`, the 0-based upper key index of the interval found by the last
+evaluation (three.js `_cachedIndex`), from which the next search starts.
+"""
+abstract type AbstractInterpolant end
+
+function _interpolant_check(kind::String, positions::AbstractVector, values::AbstractVector,
+                            value_size::Integer, result::AbstractVector)
+    value_size >= 1 || throw(ArgumentError("$kind value_size must be at least 1"))
+    isempty(positions) && throw(ArgumentError("$kind needs at least one parameter position"))
+    length(values) == value_size * length(positions) || throw(ArgumentError(
+        "$kind needs value_size ($value_size) sample values per parameter position " *
+        "($(length(positions)) positions, $(length(values)) values)"))
+    length(result) >= value_size || throw(ArgumentError(
+        "$kind result_buffer needs at least value_size ($value_size) entries"))
+    return nothing
+end
+
+const _INTERPOLANT_DOC_ARGS = """
+`parameter_positions` are the key times in increasing order and
+`sample_values` the flat key values, `value_size` per key; `result_buffer`
+(default: a new vector like `sample_values` of length `value_size`) receives
+each result. The vectors are used, not copied, as in three.js. A
+`value_size` below 1, no positions, a value count other than
+`value_size * length(parameter_positions)` or a short result buffer throws
+`ArgumentError`."""
+
+"""
+    DiscreteInterpolant(parameter_positions, sample_values, value_size[, result_buffer])
+
+Step interpolant (three.js `DiscreteInterpolant`): the values of the key at
+or before the evaluation time, the first key's before it. The values may be
+of any type (numbers, `Bool`s, strings). $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct DiscreteInterpolant{P<:Real,V,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function DiscreteInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                                 result::R=similar(values, value_size)) where {P<:Real,V,R<:AbstractVector}
+        _interpolant_check("DiscreteInterpolant", positions, values, value_size, result)
+        new{P,V,R}(positions, values, Int(value_size), result, 0)
+    end
+end
+
+"""
+    LinearInterpolant(parameter_positions, sample_values, value_size[, result_buffer])
+
+Linear interpolant (three.js `LinearInterpolant`): between keys `k` and
+`k + 1` each component is `v_k * (1 - w) + v_{k+1} * w` with
+`w = (t - t_k) / (t_{k+1} - t_k)`, in three.js's operation order; outside the
+keys the end values. $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct LinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function LinearInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                               result::R=similar(values, value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+        _interpolant_check("LinearInterpolant", positions, values, value_size, result)
+        new{P,V,R}(positions, values, Int(value_size), result, 0)
+    end
+end
+
+"""
+    CubicInterpolant(parameter_positions, sample_values, value_size[, result_buffer];
+                     ending_start=:zero_curvature, ending_end=:zero_curvature)
+
+Cubic Hermite interpolant with Catmull-Rom style tangents from the
+neighbouring keys (three.js `CubicInterpolant`, `InterpolateSmooth`).
+`ending_start`/`ending_end` (three.js `settings.endingStart`/`endingEnd`)
+choose how the first and last intervals extend the curve:
+`:zero_curvature` (ZeroCurvatureEnding, a natural spline), `:zero_slope`
+(ZeroSlopeEnding) or `:wrap_around` (WrapAroundEnding, the other end of the
+keys); they are mutable fields and, as in three.js, are read only when an
+evaluation enters a different key interval. $_INTERPOLANT_DOC_ARGS Another
+ending throws `ArgumentError`.
+"""
+mutable struct CubicInterpolant{P<:Real,V<:Real,R<:AbstractVector,W} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+    ending_start::Symbol
+    ending_end::Symbol
+    weight_prev::W
+    offset_prev::Int
+    weight_next::W
+    offset_next::Int
+
+    function CubicInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                              result::R=similar(values, value_size);
+                              ending_start::Symbol=:zero_curvature,
+                              ending_end::Symbol=:zero_curvature) where {P<:Real,V<:Real,R<:AbstractVector}
+        _interpolant_check("CubicInterpolant", positions, values, value_size, result)
+        _check_cubic_ending(ending_start)
+        _check_cubic_ending(ending_end)
+        W = typeof(zero(P) / oneunit(P))
+        # three.js starts the weights and offsets at -0.
+        new{P,V,R,W}(positions, values, Int(value_size), result, 0, ending_start, ending_end,
+                     -zero(W), 0, -zero(W), 0)
+    end
+end
+
+_check_cubic_ending(e::Symbol) =
+    e in (:zero_curvature, :zero_slope, :wrap_around) ? nothing : throw(ArgumentError(
+        "CubicInterpolant ending must be :zero_curvature, :zero_slope or :wrap_around, not :$e"))
+
+"""
+    QuaternionLinearInterpolant(parameter_positions, sample_values, value_size=4[, result_buffer])
+
+Spherical linear interpolant of unit quaternions stored `x, y, z, w` per key
+(three.js `QuaternionLinearInterpolant`, through `Quaternion.slerpFlat`).
+three.js writes every quadruple of a longer value to the same four result
+entries, so Diff3D takes only `value_size == 4` (`ArgumentError` otherwise).
+$_INTERPOLANT_DOC_ARGS
+"""
+mutable struct QuaternionLinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function QuaternionLinearInterpolant(positions::Vector{P}, values::Vector{V},
+                                         value_size::Integer=4,
+                                         result::R=similar(values, value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+        value_size == 4 || throw(ArgumentError(
+            "QuaternionLinearInterpolant value_size must be 4, not $value_size"))
+        _interpolant_check("QuaternionLinearInterpolant", positions, values, value_size, result)
+        new{P,V,R}(positions, values, 4, result, 0)
+    end
+end
+
+"""
+    BezierInterpolant(parameter_positions, sample_values, value_size[, result_buffer];
+                      in_tangents, out_tangents)
+
+Cubic Bezier interpolant (three.js `BezierInterpolant`, `InterpolateBezier`):
+the tangents are the interpolant's three.js `inTangents`/`outTangents` (which
+`KeyframeTrack` copies from `track.settings`), one absolute
+`(time, value)` pair per component and key (`2 * value_size` numbers per
+key). Between keys `k` and `k + 1` each component follows the Bezier curve
+with the out tangent of key `k` and the in tangent of key `k + 1` as inner
+control points; its parameter at the evaluation time is solved with at most
+8 clamped Newton steps, as three.js does. three.js falls back to linear
+interpolation without tangents; Diff3D requires them (finite, the right
+length) and throws `ArgumentError` otherwise. $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct BezierInterpolant{P<:Real,V<:Real,R<:AbstractVector,T<:Real} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+    in_tangents::Vector{T}
+    out_tangents::Vector{T}
+
+    function BezierInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                               result::R=similar(values, value_size);
+                               in_tangents::Vector{T}, out_tangents::Vector{T}) where {P<:Real,V<:Real,R<:AbstractVector,T<:Real}
+        _interpolant_check("BezierInterpolant", positions, values, value_size, result)
+        n = 2 * value_size * length(positions)
+        length(in_tangents) == n && length(out_tangents) == n || throw(ArgumentError(
+            "BezierInterpolant needs $n in and out tangent numbers (2 per value)"))
+        all(isfinite, in_tangents) && all(isfinite, out_tangents) ||
+            throw(ArgumentError("BezierInterpolant tangents must be finite"))
+        new{P,V,R,T}(positions, values, Int(value_size), result, 0, in_tangents, out_tangents)
+    end
+end
+
+# Interpolant.copySampleValue_: the values of key `index` (0-based).
+function _interpolant_copy!(it::AbstractInterpolant, index::Int)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset = index * stride
+    @inbounds for i in 1:stride
+        result[i] = values[offset + i]
+    end
+    return result
+end
+
+# parameterPositions[i] (0-based) with JavaScript's undefined outside the array.
+@inline _interpolant_position(pp::Vector, i::Int) =
+    (0 <= i < length(pp)) ? (true, @inbounds pp[i + 1]) : (false, zero(eltype(pp)))
+
+"""
+    interpolant_evaluate(interpolant, t) -> result_buffer
+
+The interpolated values at `t` in the interpolant's `result_buffer` (three.js
+`Interpolant.evaluate`). The key interval is searched from the one the last
+evaluation found (`cached_index`): forward and backward by up to two keys,
+else by binary search on the side of `t`, so evaluating at increasing or
+decreasing times costs O(1) per call; before the first key the first values
+and from the last key on the last values are copied. The search, its
+boundary cases and each interpolant's arithmetic follow three.js r186
+operation for operation. Evaluation allocates nothing.
+"""
+function interpolant_evaluate(it::AbstractInterpolant, t::Real)
+    pp = it.parameter_positions
+    n = length(pp)
+    i1 = it.cached_index
+    t1d, t1 = _interpolant_position(pp, i1)
+    t0d, t0 = _interpolant_position(pp, i1 - 1)
+    # 0: no interval yet, 1: found by a linear scan (seek), 2: binary search.
+    found = 0
+    right = 0
+    if !(t1d && t < t1)                                   # forward_scan
+        give_up_at = i1 + 2
+        while true
+            if !t1d
+                t0d && t < t0 && break                    # break forward_scan
+                i1 = n                                    # after end
+                it.cached_index = i1
+                return _interpolant_copy!(it, i1 - 1)
+            end
+            if i1 == give_up_at
+                right = n
+                found = 2
+                break
+            end
+            t0d, t0 = true, t1
+            i1 += 1
+            t1d, t1 = _interpolant_position(pp, i1)
+            if t1d && t < t1
+                found = 1
+                break
+            end
+        end
+    end
+    if found == 0
+        if !(t0d && t >= t0)                              # backward scan
+            t1gd, t1g = _interpolant_position(pp, 1)      # looping?
+            if t1gd && t < t1g
+                i1 = 2
+                t0d, t0 = true, t1g
+            end
+            give_up_at = i1 - 2
+            while true
+                if !t0d                                   # before start
+                    it.cached_index = 0
+                    return _interpolant_copy!(it, 0)
+                end
+                if i1 == give_up_at
+                    right = i1
+                    i1 = 0
+                    found = 2
+                    break
+                end
+                t1d, t1 = t0d, t0
+                i1 -= 1
+                t0d, t0 = _interpolant_position(pp, i1 - 1)
+                if t0d && t >= t0
+                    found = 1
+                    break
+                end
+            end
+        else
+            return _interpolant_interpolate!(it, i1, t0, t, t1)   # the interval is valid
+        end
+    end
+    if found == 2                                         # binary search
+        while i1 < right
+            mid = (i1 + right) >>> 1
+            if t < @inbounds pp[mid + 1]
+                right = mid
+            else
+                i1 = mid + 1
+            end
+        end
+        t1d, t1 = _interpolant_position(pp, i1)
+        t0d, t0 = _interpolant_position(pp, i1 - 1)
+        if !t0d
+            it.cached_index = 0
+            return _interpolant_copy!(it, 0)
+        end
+        if !t1d
+            i1 = n
+            it.cached_index = i1
+            return _interpolant_copy!(it, i1 - 1)
+        end
+    end
+    it.cached_index = i1
+    _interpolant_interval_changed!(it, i1, t0, t1)
+    return _interpolant_interpolate!(it, i1, t0, t, t1)
+end
+
+_interpolant_interval_changed!(::AbstractInterpolant, i1, t0, t1) = nothing
+
+# CubicInterpolant.intervalChanged_.
+function _interpolant_interval_changed!(it::CubicInterpolant, i1::Int, t0, t1)
+    pp = it.parameter_positions
+    i_prev = i1 - 2
+    i_next = i1 + 1
+    prev_d, t_prev = _interpolant_position(pp, i_prev)
+    next_d, t_next = _interpolant_position(pp, i_next)
+    if !prev_d
+        if it.ending_start === :zero_slope              # f'(t0) = 0
+            i_prev = i1
+            t_prev = 2 * t0 - t1
+        elseif it.ending_start === :wrap_around         # the other end of the curve
+            i_prev = length(pp) - 2
+            t_prev = t0 + pp[i_prev + 1] - pp[i_prev + 2]
+        else                                            # f''(t0) = 0, a natural spline
+            i_prev = i1
+            t_prev = t1
+        end
+    end
+    if !next_d
+        if it.ending_end === :zero_slope                # f'(tN) = 0
+            i_next = i1
+            t_next = 2 * t1 - t0
+        elseif it.ending_end === :wrap_around
+            i_next = 1
+            t_next = t1 + pp[2] - pp[1]
+        else                                            # f''(tN) = 0
+            i_next = i1 - 1
+            t_next = t0
+        end
+    end
+    half_dt = (t1 - t0) * 0.5
+    stride = it.value_size
+    it.weight_prev = half_dt / (t0 - t_prev)
+    it.weight_next = half_dt / (t_next - t1)
+    it.offset_prev = i_prev * stride
+    it.offset_next = i_next * stride
+    return nothing
+end
+
+# DiscreteInterpolant.interpolate_.
+_interpolant_interpolate!(it::DiscreteInterpolant, i1::Int, t0, t, t1) =
+    _interpolant_copy!(it, i1 - 1)
+
+# LinearInterpolant.interpolate_.
+function _interpolant_interpolate!(it::LinearInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset1 = i1 * stride
+    offset0 = offset1 - stride
+    weight1 = (t - t0) / (t1 - t0)
+    weight0 = 1 - weight1
+    @inbounds for i in 1:stride
+        result[i] = values[offset0 + i] * weight0 + values[offset1 + i] * weight1
+    end
+    return result
+end
+
+# CubicInterpolant.interpolate_.
+function _interpolant_interpolate!(it::CubicInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    o1 = i1 * stride
+    o0 = o1 - stride
+    oP = it.offset_prev
+    oN = it.offset_next
+    wP = it.weight_prev
+    wN = it.weight_next
+    p = (t - t0) / (t1 - t0)
+    pp = p * p
+    ppp = pp * p
+    sP = -wP * ppp + 2 * wP * pp - wP * p
+    s0 = (1 + wP) * ppp + (-1.5 - 2 * wP) * pp + (-0.5 + wP) * p + 1
+    s1 = (-1 - wN) * ppp + (1.5 + wN) * pp + 0.5 * p
+    sN = wN * ppp - wN * pp
+    @inbounds for i in 1:stride
+        result[i] = sP * values[oP + i] + s0 * values[o0 + i] + s1 * values[o1 + i] +
+                    sN * values[oN + i]
+    end
+    return result
+end
+
+# QuaternionLinearInterpolant.interpolate_ through Quaternion.slerpFlat.
+function _interpolant_interpolate!(it::QuaternionLinearInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    v = it.sample_values
+    alpha = (t - t0) / (t1 - t0)
+    o1 = i1 * 4
+    o0 = o1 - 4
+    @inbounds begin
+        x0 = v[o0 + 1]; y0 = v[o0 + 2]; z0 = v[o0 + 3]; w0 = v[o0 + 4]
+        x1 = v[o1 + 1]; y1 = v[o1 + 2]; z1 = v[o1 + 3]; w1 = v[o1 + 4]
+    end
+    s = 1 - alpha
+    tt = alpha
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1
+        dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        if dot < 0
+            x1 = -x1; y1 = -y1; z1 = -z1; w1 = -w1
+            dot = -dot
+        end
+        if dot < 0.9995
+            theta = acos(dot)
+            sn = sin(theta)
+            s = sin(s * theta) / sn
+            tt = sin(tt * theta) / sn
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+        else
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+            f = 1 / sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+            x0 *= f; y0 *= f; z0 *= f; w0 *= f
+        end
+    end
+    @inbounds begin
+        result[1] = x0; result[2] = y0; result[3] = z0; result[4] = w0
+    end
+    return result
+end
+
+# BezierInterpolant.interpolate_.
+function _interpolant_interpolate!(it::BezierInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset1 = i1 * stride
+    offset0 = offset1 - stride
+    @inbounds for i in 1:stride
+        result[i] = _bezier_component(it.in_tangents, it.out_tangents, stride, i1, i, t0, t,
+                                      t1, values[offset0 + i], values[offset1 + i])
+    end
+    return result
+end
+
+# Flat key values of a track, value_size numbers per key.
+_track_flat_values(values::Vector{Float64}) = copy(values)
+_track_flat_values(values::Vector{Vec3{Float64}}) = Float64[c for v in values for c in (v.x, v.y, v.z)]
+_track_flat_values(values::Vector{Quaternion{Float64}}) =
+    Float64[c for q in values for c in (q.x, q.y, q.z, q.w)]
+_track_flat_values(values::Vector{Vector{Float64}}) = Float64[c for v in values for c in v]
+_track_flat_values(values::Union{Vector{Bool},Vector{String}}) = copy(values)
+
+"""
+    track_create_interpolant(track[, result_buffer]) -> AbstractInterpolant
+
+The interpolant three.js `KeyframeTrack.createInterpolant` makes for
+`track`'s interpolation: [`DiscreteInterpolant`](@ref) for `:step` (and for
+every `BooleanKeyframeTrack` and `StringKeyframeTrack`),
+[`LinearInterpolant`](@ref) for `:linear`, [`CubicInterpolant`](@ref) with
+zero-curvature endings for `:cubic`, [`QuaternionLinearInterpolant`](@ref)
+for a `QuaternionKeyframeTrack`'s `:slerp` and [`BezierInterpolant`](@ref)
+with the track's tangents for `:bezier`, over the track's times and values
+flattened to [`track_value_size`](@ref) numbers per key. Unlike three.js,
+whose interpolant reads the track's own arrays, the interpolant holds copies:
+later edits of the track do not reach it. The glTF cubic-spline tracks (whose
+interpolant three.js's GLTFLoader defines, not the core) throw
+`ArgumentError`; [`sample_track`](@ref) samples them.
+"""
+function track_create_interpolant(tr::AbstractKeyframeTrack, result::Union{Nothing,AbstractVector}=nothing)
+    tr isa _CubicSplineTrack && throw(ArgumentError(
+        "track_create_interpolant: glTF cubic-spline tracks ($(nameof(typeof(tr)))) have no " *
+        "core three.js interpolant; use sample_track"))
+    times = copy(tr.times)
+    values = _track_flat_values(tr.values)
+    size = length(values) ÷ length(times)
+    buffer = result === nothing ? similar(values, size) : result
+    mode = tr.interpolation
+    mode === :step && return DiscreteInterpolant(times, values, size, buffer)
+    mode === :linear && return LinearInterpolant(times, values, size, buffer)
+    mode === :cubic && return CubicInterpolant(times, values, size, buffer)
+    mode === :slerp && return QuaternionLinearInterpolant(times, values, size, buffer)
+    mode === :bezier && return BezierInterpolant(times, values, size, buffer;
+                                                 in_tangents=copy(tr.in_tangents),
+                                                 out_tangents=copy(tr.out_tangents))
+    throw(ArgumentError("track_create_interpolant: unsupported interpolation :$mode"))
 end
 
 """
