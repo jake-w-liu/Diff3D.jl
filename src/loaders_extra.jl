@@ -14883,7 +14883,7 @@ function _gltf_enable_vertex_colors(m::MeshStandardMaterial)
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          alpha_map=m.alpha_map, ao_map=m.ao_map,
                          emissive_map=m.emissive_map, vertex_colors=true,
-                         alpha_test=m.alpha_test, envmap=m.envmap, light_map=m.light_map,
+                         alpha_test=m.alpha_test, envmap=m.envmap, env_map_rotation=m.env_map_rotation, light_map=m.light_map,
                          emissive_intensity=m.emissive_intensity,
                          ao_map_intensity=m.ao_map_intensity,
                          light_map_intensity=m.light_map_intensity,
@@ -14895,7 +14895,7 @@ function _gltf_enable_vertex_colors(m::MeshPhysicalMaterial)
                          roughness=m.roughness, clearcoat=m.clearcoat,
                          clearcoat_roughness=m.clearcoat_roughness,
                          transmission=m.transmission, ior=m.ior, opacity=m.opacity,
-                         transparent=m.transparent, side=m.side, envmap=m.envmap,
+                         transparent=m.transparent, side=m.side, envmap=m.envmap, env_map_rotation=m.env_map_rotation,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          ao_map=m.ao_map, emissive_map=m.emissive_map, alpha_map=m.alpha_map,
@@ -16788,6 +16788,9 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         _gltfx_error("$(nameof(T)) clipping planes cannot be exported")
     hasfield(T, :wireframe) && mat.wireframe &&
         _gltfx_error("wireframe materials cannot be exported")
+    # glTF materials have no environment-map rotation (GLTFExporter.js writes none).
+    hasfield(T, :env_map_rotation) && _env_map_rotation_active(mat.env_map_rotation) &&
+        _gltfx_error("$(nameof(T)).env_map_rotation is set; glTF has no slot for it")
     # glTF materials carry only their name of the three.js Material base state.
     _web_material_state_renders_default(mat) ||
         _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering or fog) other than the default, which glTF cannot represent")

@@ -3275,6 +3275,15 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
+    env_rotation = _web_material_env_map_rotation(mat)
+    if env_rotation !== nothing
+        write(io, ",\"envMapRotation\":[")
+        for (i, value) in enumerate(env_rotation)
+            i == 1 || write(io, ',')
+            _js_write_num(io, value, num_buf)
+        end
+        write(io, ']')
+    end
     if _material_bump_active(mat)
         write(io, ",\"bumpScale\":")
         _js_write_num(io, mat.bump_scale, num_buf)
@@ -4699,6 +4708,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                render_order::Bool=false,
                                material_features::Bool=false,
                                basic_specular_map::Bool=false,
+                               env_map_rotation::Bool=false,
                                viewer_features=_WEB_NO_VIEWER_FEATURES,
                                material_state::Bool=false)
     _web_validate_title(title)
@@ -6416,9 +6426,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
     material_features &&
         (all_rewrites = (all_rewrites...,
-                         (basic_specular_map ?
-                          _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR :
-                          _WEB_MATERIAL_FEATURE_REWRITES)...))
+                         _web_material_feature_rewrites(basic_specular_map,
+                                                        env_map_rotation)...))
+    env_map_rotation &&
+        (all_rewrites = (all_rewrites..., _WEB_ENV_MAP_ROTATION_REWRITES...))
     material_state &&
         (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
     viewer_features.light_probes &&
@@ -6623,28 +6634,89 @@ const _WEB_MATERIAL_STATE_REWRITES = (
 # environment map is scaled by a specular map: MeshBasic's env term takes the
 # specular map's red channel as specularStrength (specularmap_fragment.glsl.js,
 # envmap_fragment.glsl.js), as the lit path's `classicEnv` already does.
-const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR = map(_WEB_MATERIAL_FEATURE_REWRITES) do rewrite
-    replacement = last(rewrite)
-    replacement isa AbstractString || return rewrite
-    return first(rewrite) => replace(replacement,
+# `_WEB_MATERIAL_FEATURE_REWRITES` with its replacement text adjusted for two
+# optional features, so exports without them keep the group as it was:
+# - `basic_specular`: MeshBasic's env term takes the specular map's red channel
+#   as specularStrength (specularmap_fragment.glsl.js, envmap_fragment.glsl.js),
+#   as the lit path's `classicEnv` already does;
+# - `env_rotation`: the classic env ray is rotated by uEnvMapRotation before the
+#   cube-map x mirror (envmap_fragment.glsl.js:39).
+function _web_material_feature_variant(basic_specular::Bool, env_rotation::Bool)
+    edits = Pair{String,String}[]
+    basic_specular && push!(edits,
         "bc=classicEnvRay(bc,vClassicReflect,1.0);" =>
             "bc=classicEnvRay(bc,vClassicReflect,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0);")
+    env_rotation && push!(edits,
+        "vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0);" =>
+            "vec3 rd=uEnvMapRotation*d; vec3 e=envColor(vec3(-rd.x,rd.y,rd.z),0.0);")
+    for edit in edits
+        hits = count(r -> last(r) isa AbstractString && occursin(first(edit), last(r)),
+                     _WEB_MATERIAL_FEATURE_REWRITES)
+        hits == 1 || error("viewer material-feature edit matches $hits rewrites: $(first(edit))")
+    end
+    return map(_WEB_MATERIAL_FEATURE_REWRITES) do rewrite
+        replacement = last(rewrite)
+        replacement isa AbstractString || return rewrite
+        return first(rewrite) => foldl(replace, edits; init=replacement)
+    end
+end
+
+const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR = _web_material_feature_variant(true, false)
+const _WEB_MATERIAL_FEATURE_REWRITES_ENV_ROTATION = _web_material_feature_variant(false, true)
+const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR_ENV_ROTATION = _web_material_feature_variant(true, true)
+
+_web_material_feature_rewrites(basic_specular::Bool, env_rotation::Bool) =
+    basic_specular ?
+        (env_rotation ? _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR_ENV_ROTATION :
+                        _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR) :
+        (env_rotation ? _WEB_MATERIAL_FEATURE_REWRITES_ENV_ROTATION :
+                        _WEB_MATERIAL_FEATURE_REWRITES)
+
+# Environment-map rotation (three.js envMapRotation), for exports with a
+# material that has an environment map and a non-zero rotation. Every env
+# lookup direction is multiplied by the uploaded matrix (envmap_fragment.glsl.js:39,
+# envmap_physical_pars_fragment.glsl.js getIBLIrradiance/getIBLRadiance); the
+# classic ray's rotation is in `_web_material_feature_variant`. The transmission
+# stand-in `behind` is not an env lookup in three.js (it samples the
+# transmission render target), so it stays unrotated.
+const _WEB_ENV_MAP_ROTATION_REWRITES = (
+    "  vec3 envColor(vec3 dir,float rough){ if(" =>
+        "  uniform mat3 uEnvMapRotation;\n  vec3 envColor(vec3 dir,float rough){ if(",
+    "uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n," =>
+        "uUseEnvMap*envColor(uEnvMapRotation*normalize(mix(reflect(-v,n),n,",
+    "uUseEnvMap*PI_*envColor(n,1.0)" =>
+        "uUseEnvMap*PI_*envColor(uEnvMapRotation*n,1.0)",
+    "uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN," =>
+        "uUseEnvMap*envColor(uEnvMapRotation*normalize(mix(reflect(-v,clearcoatN),clearcoatN,",
+    "uniform1f(p,\"uLightMapIntensity\",o.lightMapIntensity==null?1:o.lightMapIntensity);" =>
+        "uniform1f(p,\"uLightMapIntensity\",o.lightMapIntensity==null?1:o.lightMapIntensity); uniformMat3(p,\"uEnvMapRotation\",o.envMapRotation||IDENTITY3);",
+)
+
+# The column-major matrix the viewer multiplies env lookup directions by, or
+# `nothing` when the material samples its environment map unrotated.
+function _web_material_env_map_rotation(mat)
+    mat isa AbstractMaterial && hasfield(typeof(mat), :env_map_rotation) || return nothing
+    _envmap_field(mat) === nothing && return nothing
+    rotation = mat.env_map_rotation
+    _env_map_rotation_active(rotation) || return nothing
+    return _env_map_rotation_matrix(rotation)
 end
 
 _web_basic_specular_env(mat) =
     mat isa MeshBasicMaterial && mat.specular_map isa Texture &&
     _web_material_env_combine(mat) != 0
 
-function _web_node_has_basic_specular_env(node::AbstractObject3D)
-    hasproperty(node, :material) &&
-        _web_basic_specular_env(getproperty(node, :material)) && return true
+# Whether any node of a scene, visible or not (including LOD levels), carries a
+# material for which `predicate` holds. The walk creates no objects.
+function _web_node_any_material(predicate, node::AbstractObject3D)
+    hasproperty(node, :material) && predicate(getproperty(node, :material)) && return true
     if node isa LOD
         for level in node.levels
-            _web_node_has_basic_specular_env(level.object) && return true
+            _web_node_any_material(predicate, level.object) && return true
         end
     end
     for child in get_children(node)
-        _web_node_has_basic_specular_env(child) && return true
+        _web_node_any_material(predicate, child) && return true
     end
     return false
 end
@@ -7113,7 +7185,10 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                               extra_rewrites=(data_rewrite,),
                               render_order=_web_cases_have_render_order(cases),
                               material_features=_web_cases_have_material_features(cases),
-                              basic_specular_map=any(case -> _web_node_has_basic_specular_env(case.scene), cases),
+                              basic_specular_map=any(case -> _web_node_any_material(
+                                  _web_basic_specular_env, case.scene), cases),
+                              env_map_rotation=any(case -> _web_node_any_material(
+                                  m -> _web_material_env_map_rotation(m) !== nothing, case.scene), cases),
                               viewer_features=_web_cases_viewer_features(cases),
                               material_state=any(case -> _web_node_has_material_state(case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")

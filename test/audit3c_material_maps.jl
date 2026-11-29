@@ -173,3 +173,176 @@ end
         @test !occursin(sampled, page(_mm_specular_material("spec_lambert")))
     end
 end
+
+# ---------------------------------------------------------------- env_map_rotation
+
+# The oracle page's cube: one 8-bit colour per face, in the order
+# +X, -X, +Y, -Y, +Z, -Z (CubeTexture.images), uploaded as NoColorSpace.
+const _MM_FACES = ((230, 40, 40), (40, 230, 230), (40, 230, 40), (230, 40, 230),
+                   (40, 40, 230), (230, 230, 40))
+_mm_face_texture(rgb) = Texture(cat((fill(c / 255, 2, 2) for c in rgb)...; dims=3);
+                                filter=:nearest, colorspace=:linear)
+_mm_faces_cube(faces=_MM_FACES) = CubeTexture(ntuple(i -> _mm_face_texture(faces[i]), 6))
+
+function _mm_rotation_material(name)
+    rotated(x, y, z, order=:XYZ) =
+        MeshBasicMaterial(color=Color3(1.0, 1.0, 1.0), envmap=_mm_faces_cube(), combine=:mix,
+                          reflectivity=1.0, env_map_rotation=Euler(x, y, z, order))
+    name == "rot_none" && return rotated(0.0, 0.0, 0.0)
+    name == "rot_y90" && return rotated(0.0, pi / 2, 0.0)
+    name == "rot_x90" && return rotated(pi / 2, 0.0, 0.0)
+    name == "rot_xy" && return rotated(pi / 2, pi / 2, 0.0)
+    name == "rot_xy_zyx" && return rotated(pi / 2, pi / 2, 0.0, :ZYX)
+    name == "rot_z30" && return rotated(0.0, 0.9, 0.5)
+    name == "rot_lambert" &&
+        return MeshLambertMaterial(color=Color3(1.0, 1.0, 1.0), envmap=_mm_faces_cube(), combine=:add,
+                                   reflectivity=1.0, env_map_rotation=Euler(0.0, -pi / 2, 0.0, :XYZ))
+    name == "rot_phong" &&
+        return MeshPhongMaterial(color=Color3(0.0, 0.0, 0.0), envmap=_mm_faces_cube(), combine=:add,
+                                 reflectivity=1.0, env_map_rotation=Euler(pi, 0.0, 0.0, :XYZ))
+    error("unknown case $name")
+end
+
+# three.js r186 bytes at (row, column) (10,10), (10,54), (32,32), (54,10), (54,54).
+# WebGLMaterials.js:245-251: envMapRotation = mirrorX * transpose(R(euler));
+# envmap_fragment.glsl.js:39 samples textureCube(envMap, envMapRotation * reflectVec).
+const _MM_ROTATION_POINTS = ((10, 10), (10, 54), (32, 32), (54, 10), (54, 54))
+const _MM_R, _MM_C, _MM_G, _MM_M, _MM_B, _MM_Y =
+    (244, 110, 110), (110, 244, 244), (110, 244, 110), (244, 110, 244), (110, 110, 244), (244, 244, 110)
+const _MM_ROTATION_ORACLES = [
+    ("rot_none", ntuple(_ -> _MM_B, 5)),     # the +Z face, unrotated
+    ("rot_y90", ntuple(_ -> _MM_R, 5)),
+    ("rot_x90", ntuple(_ -> _MM_G, 5)),
+    ("rot_xy", ntuple(_ -> _MM_G, 5)),       # Euler order XYZ (Matrix4.js makeRotationFromEuler)
+    ("rot_xy_zyx", ntuple(_ -> _MM_R, 5)),   # the same angles in order ZYX
+    ("rot_z30", (_MM_G, _MM_B, _MM_R, _MM_R, _MM_B)),
+    ("rot_lambert", ntuple(_ -> _MM_C, 5)),  # MeshLambertMaterial.js envMapRotation, AddOperation
+    ("rot_phong", ntuple(_ -> _MM_Y, 5)),    # MeshPhongMaterial.js envMapRotation
+]
+# The exported viewer, driven in headless Chromium, matches every byte above
+# (worst difference 0 at these points; the 64x64 frames differ only on the
+# antialiased silhouette, as the viewer antialiases and the oracle page does not).
+
+@testset "env_map_rotation rotates the environment lookup (three.js r186)" begin
+    camera = _mm_camera()
+    for (name, expected) in _MM_ROTATION_ORACLES
+        scene = _mm_plane_scene(_mm_rotation_material(name))
+        # Diff3D's :flat mode evaluates MeshBasic's env ray once per face, so
+        # the case whose lookup varies across the plane is checked smooth only.
+        for shading in (name == "rot_z30" ? (:smooth,) : (:flat, :smooth))
+            rt = RenderTarget(64, 64)
+            render!(rt, scene, camera; shading=shading)
+            for (point, want) in zip(_MM_ROTATION_POINTS, expected)
+                @test _mm_close(_mm_pixel(rt, point...), want) || (name, shading, point, _mm_pixel(rt, point...))
+            end
+        end
+        rt = RenderTarget(64, 64)
+        render!(rt, scene, camera)
+        msaa = RenderTarget(64, 64)
+        render_msaa!(msaa, scene, camera; samples=4, shading=:smooth)
+        @test all(_mm_close(_mm_pixel(msaa, p...), w) for (p, w) in zip(_MM_ROTATION_POINTS, expected))
+        pooled = RenderTarget(64, 64)
+        render_pooled!(pooled, scene, camera, RenderCache())
+        @test pooled.color == rt.color
+        for tiles in (1, 3)
+            tiled = RenderTarget(64, 64)
+            render_tiled!(tiled, scene, camera; tiles=tiles)
+            @test tiled.color == rt.color
+        end
+    end
+    # soft_render_scene shades with the same lookup; its coverage blends in the
+    # background, so it is compared with an unrotated cube whose every face is
+    # the one the rotation selects.
+    for (name, face) in (("rot_y90", 1), ("rot_x90", 3), ("rot_xy_zyx", 1))
+        soft = soft_render_scene(_mm_plane_scene(_mm_rotation_material(name)), camera, 64, 64; sigma=1e-4)
+        plain = MeshBasicMaterial(color=Color3(1.0, 1.0, 1.0), combine=:mix, reflectivity=1.0,
+                                  envmap=_mm_faces_cube(ntuple(_ -> _MM_FACES[face], 6)))
+        reference = soft_render_scene(_mm_plane_scene(plain), camera, 64, 64; sigma=1e-4)
+        @test _mm_pixel(soft, 32, 32) == _mm_pixel(reference, 32, 32)
+    end
+    # MeshStandard/Physical sample their environment along envMapRotation * ray
+    # (envmap_physical_pars_fragment.glsl.js:33) with no x mirror for the PMREM
+    # (WebGLMaterials.js:247). Rotating by y = 90 degrees therefore equals the
+    # unrotated cube with its faces permuted by R^T = Ry(-90): +X <- +Z,
+    # -X <- -Z, +Z <- -X, -Z <- +X.
+    f = _MM_FACES
+    permuted = _mm_faces_cube((f[5], f[6], f[3], f[4], f[2], f[1]))
+    for M in (MeshStandardMaterial, MeshPhysicalMaterial)
+        rotated = M(color=Color3(1.0, 1.0, 1.0), metalness=1.0, roughness=0.0,
+                    envmap=_mm_faces_cube(), env_map_rotation=Euler(0.0, pi / 2, 0.0, :XYZ))
+        plain = M(color=Color3(1.0, 1.0, 1.0), metalness=1.0, roughness=0.0, envmap=permuted)
+        a = RenderTarget(64, 64); b = RenderTarget(64, 64)
+        render!(a, _mm_plane_scene(rotated), camera)
+        render!(b, _mm_plane_scene(plain), camera)
+        @test a.color == b.color
+        @test render!(RenderTarget(64, 64), _mm_plane_scene(M(color=Color3(1.0, 1.0, 1.0), metalness=1.0,
+                      roughness=0.0, envmap=_mm_faces_cube())), camera).color != a.color
+    end
+    # Vertex colours rebuild the material per fragment and keep the rotation.
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    set_attribute!(geo, :color, fill(0.5, 3 * geo.n_vertices), 3)
+    scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    m = _mm_rotation_material("rot_y90")
+    add!(scene, Mesh(geo, MeshBasicMaterial(color=m.color, envmap=m.envmap, combine=:mix,
+                                            reflectivity=1.0, vertex_colors=true,
+                                            env_map_rotation=m.env_map_rotation)))
+    rt = RenderTarget(64, 64)
+    render!(rt, scene, camera)
+    @test _mm_close(_mm_pixel(rt, 32, 32), _MM_R)
+end
+
+@testset "env_map_rotation construction, compatibility and export" begin
+    for M in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial,
+              MeshStandardMaterial, MeshPhysicalMaterial)
+        @test M().env_map_rotation == Euler(0.0, 0.0, 0.0, :XYZ)
+        m = M(env_map_rotation=Euler(0.1, 0.2, 0.3, :ZYX))
+        @test m.env_map_rotation == Euler(0.1, 0.2, 0.3, :ZYX)
+        @test M(env_map_rotation=Euler(1, 0, 0)).env_map_rotation === Euler(1.0, 0.0, 0.0, :XYZ)
+        # A negative zero is stored as zero, so it is the unrotated default.
+        @test M(env_map_rotation=Euler(-0.0, 0.0, -0.0, :XYZ)).env_map_rotation ===
+              M().env_map_rotation
+        @test m != M() && clone(m).env_map_rotation == m.env_map_rotation
+        @test_throws ArgumentError M(env_map_rotation=(0.1, 0.2, 0.3))
+        @test_throws ArgumentError M(env_map_rotation=Euler(NaN, 0.0, 0.0, :XYZ))
+        @test_throws ArgumentError M(env_map_rotation=Euler(0.0, 0.0, 0.0, :XXY))
+        # The positional constructor of the previous field list keeps working.
+        n = fieldcount(M) - 1
+        source = M(color=Color3(0.2, 0.3, 0.4))
+        old = M(ntuple(i -> getfield(source, i), n)...)
+        @test all(i -> isequal(getfield(old, i), getfield(source, i)), 1:fieldcount(M))
+        # glTF has no environment-map rotation (GLTFExporter.js writes none);
+        # an unrotated material still exports.
+        scene = Scene()
+        add!(scene, Mesh(BoxGeometry(), M(env_map_rotation=Euler(0.0, 0.5, 0.0, :XYZ))))
+        @test_throws ArgumentError save_gltf(tempname() * ".glb", scene)
+        plain = Scene()
+        add!(plain, Mesh(BoxGeometry(), M()))
+        path = tempname() * ".glb"
+        save_gltf(path, plain)
+        @test isfile(path)
+    end
+    # The viewer uploads the rotation and rotates every env lookup only when an
+    # export has a rotated environment map; other exports keep their page.
+    camera = _mm_camera()
+    mktempdir() do dir
+        page(material) = begin
+            path = joinpath(dir, "p.html")
+            save_webgl_html(path, [WebGLExportCase("c", "C", "", _mm_plane_scene(material); camera=camera)];
+                            chrome=false)
+            read(path, String)
+        end
+        uniform = "uniformMat3(p,\"uEnvMapRotation\",o.envMapRotation||IDENTITY3);"
+        rotated = page(_mm_rotation_material("rot_y90"))
+        @test occursin(uniform, rotated) && occursin("\"envMapRotation\":[", rotated)
+        @test occursin("vec3 rd=uEnvMapRotation*d;", rotated)
+        @test occursin("envColor(uEnvMapRotation*n,1.0)", rotated)
+        for material in (_mm_rotation_material("rot_none"),
+                         MeshBasicMaterial(env_map_rotation=Euler(0.0, 0.5, 0.0, :XYZ)))
+            html = page(material)
+            @test !occursin(uniform, html) && !occursin("envMapRotation\":", html)
+        end
+        standard = page(MeshStandardMaterial(envmap=_mm_faces_cube(),
+                                             env_map_rotation=Euler(0.0, 0.5, 0.0, :XYZ)))
+        @test occursin(uniform, standard) && occursin("envColor(uEnvMapRotation*n,1.0)", standard)
+    end
+end
