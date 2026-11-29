@@ -403,8 +403,9 @@ end
         @test isempty(shallow.children)
         # Every remaining field matches, by value or by shared reference.
         for name in fieldnames(typeof(node))
+            # `layers` is checked above: the copy owns its own Layers.
             name in (:parent, :children, :id, :levels, :_camera_levels,
-                     :_world_cache) && continue
+                     :_world_cache, :layers) && continue
             @test isequal(getfield(copy, name), getfield(node, name))
         end
     end

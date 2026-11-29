@@ -431,6 +431,70 @@ end
 _InstancedMaterialState() =
     _InstancedMaterialState(nothing, nothing, Color3{Float64}[], AbstractMaterial[])
 
+# One screen-space triangle that `render_tiled!` transforms, clips, projects and
+# shades once per frame, then rasterizes in every row band it overlaps.
+# `ymin:ymax` is the row range `_rasterize_tri!` would clamp it to before
+# applying a band's limits.
+struct _TiledTri
+    s1x::Float64
+    s1y::Float64
+    z1::Float64
+    s2x::Float64
+    s2y::Float64
+    z2::Float64
+    s3x::Float64
+    s3y::Float64
+    z3::Float64
+    color::Color3{Float64}
+    ymin::Int
+    ymax::Int
+end
+
+# A `_TiledTri` with the perspective-correct varyings that per-fragment
+# clipping planes, fog and alpha testing interpolate.
+struct _TiledAttrTri
+    tri::_TiledTri
+    wp1::Vec3{Float64}
+    wp2::Vec3{Float64}
+    wp3::Vec3{Float64}
+    iw1::Float64
+    iw2::Float64
+    iw3::Float64
+    uv1::Vec2{Float64}
+    uv2::Vec2{Float64}
+    uv3::Vec2{Float64}
+    uv2_1::Vec2{Float64}
+    uv2_2::Vec2{Float64}
+    uv2_3::Vec2{Float64}
+end
+
+const _TILED_PLAIN_DRAW = 0x00
+const _TILED_WORLD_DRAW = 0x01
+const _TILED_ALPHA_DRAW = 0x02
+
+# The recorded triangles of one opaque flat mesh or instance: records
+# `first:last` of worker `worker`'s buffer (`tiled_attr_tris` unless `mode` is
+# `_TILED_PLAIN_DRAW`), with the fragment state the band rasterizer needs.
+struct _TiledFlatDraw
+    worker::Int
+    first::Int
+    last::Int
+    mode::UInt8
+    depth_test::Bool
+    depth_write::Bool
+    alpha_test::Float64
+    alpha_base::Float64
+    planes::Vector{Plane{Float64}}
+    albedo_map::Union{Nothing,Texture}
+    alpha_map::Union{Nothing,Texture}
+    # The material draws without scene fog (MeshDepthMaterial and
+    # MeshNormalMaterial, see `_material_fog_target`).
+    fogless::Bool
+end
+
+_TiledFlatDraw() = _TiledFlatDraw(1, 1, 0, _TILED_PLAIN_DRAW, true, true, 0.0, 1.0,
+                                  _NO_PLANES, nothing, nothing, false)
+
 """
 Reusable scratch buffers for the flat opaque path, so repeated frames allocate a
 bounded amount (independent of frame count). Mesh/light lists and the per-face
@@ -481,6 +545,15 @@ mutable struct RenderCache
     transparent_items::Vector{_TransparentRenderItem}
     skinned_matrices::Vector{Mat4{Float64}}
     morph_positions::Vector{Vec3{Float64}}
+    # `render_tiled!` per-frame triangle records: each worker owns the records
+    # it produced; the first cache holds the draw table shared by every band.
+    tiled_tris::Vector{_TiledTri}
+    tiled_attr_tris::Vector{_TiledAttrTri}
+    tiled_draws::Vector{_TiledFlatDraw}
+    tiled_jobs::Vector{NTuple{2,Int}}
+    tiled_job_weights::Vector{Int}
+    tiled_worker_starts::Vector{Int}
+    tiled_steps::Vector{Tuple{UInt8,Int}}
 end
 function RenderCache()
     cl = Vector{Vec4{Float64}}(undef, 0); sizehint!(cl, 6)
@@ -501,7 +574,8 @@ function RenderCache()
                 BufferGeometry[], BoundingSphere{Float64}[],
                 Matrix{Float64}[], IdDict{AbstractLight,ShadowMap}(),
                 Float64[], _TransparentRenderItem[], Mat4{Float64}[],
-                Vec3{Float64}[])
+                Vec3{Float64}[], _TiledTri[], _TiledAttrTri[], _TiledFlatDraw[],
+                NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[])
 end
 
 function _reset_render_cache_scene_refs!(cache::RenderCache)
@@ -526,6 +600,8 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     empty!(cache.bound_geometries)
     empty!(cache.bounds)
     isempty(cache.shadow_maps) || empty!(cache.shadow_maps)
+    # Draw records reference material planes and textures.
+    empty!(cache.tiled_draws)
     return cache
 end
 
@@ -1264,11 +1340,16 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
                                      mirrored::Union{Nothing,Bool}=nothing)
     rt = _material_fog_target(rt, mat)
     face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
-    if _has_render_fog(rt.view_state) || _render_pooled_uses_fragment_alpha(geo, mat)
+    # Material clipping planes discard fragments per pixel, as `render!` does
+    # (three.js material.clippingPlanes); the plain loop below has no plane test.
+    planes = material_clipping_planes(mat)
+    if _has_render_fog(rt.view_state) || !isempty(planes) ||
+       _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
         return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj, view,
                                     near, cam_pos,
                                     tri, clipped, sx, sy, sz; colorbuf=colorbuf,
+                                    clipping_planes=planes,
                                     log_depth=!iszero(inv_log_far), inv_log_far=inv_log_far,
                                     xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
                                     ortho_dir=ortho_dir,
@@ -1581,6 +1662,38 @@ function _render_pooled_smooth_meshes!(rt::RenderTarget, meshes::Vector{Mesh},
     return nothing
 end
 
+# The opaque meshes `render_pooled!` and `render_tiled!` draw, split into the
+# flat and per-pixel lists and sorted nearest first by bounding-sphere centre
+# depth, then object id, exactly as `render!` sorts its opaque lists
+# (three.js painterSortStable, WebGLRenderLists.js:1-29). With depth testing
+# or writing disabled, or at equal depths, the draw order decides a pixel.
+function _sorted_opaque_meshes!(cache::RenderCache, meshes::Vector{Mesh},
+                                worlds::Vector{Mat4{Float64}}, view::Mat4)
+    flat = cache.opaque_flat
+    flat_worlds = cache.opaque_flat_worlds
+    smooth = cache.smooth_meshes
+    smooth_worlds = cache.smooth_worlds
+    empty!(flat); empty!(flat_worlds); empty!(smooth); empty!(smooth_worlds)
+    @inbounds for i in eachindex(meshes)
+        mesh = meshes[i]
+        mat = _mesh_material(mesh)
+        (is_transparent_material(mat) || material_wireframe(mat)) && continue
+        if _mesh_is_flat(mesh, :flat)
+            push!(flat, mesh); push!(flat_worlds, worlds[i])
+        else
+            push!(smooth, mesh); push!(smooth_worlds, worlds[i])
+        end
+    end
+    # Rebuilt each frame as in `render!`: geometry may change between frames.
+    empty!(cache.bound_geometries)
+    empty!(cache.bounds)
+    bounds_cache = (cache.bound_geometries, cache.bounds)
+    _sort_meshes_by_depth!(flat, flat_worlds, view, true, cache.mesh_depths, bounds_cache)
+    _sort_meshes_by_depth!(smooth, smooth_worlds, view, true, cache.mesh_depths,
+                           bounds_cache)
+    return flat, flat_worlds, smooth, smooth_worlds
+end
+
 """
     render_pooled!(rt, scene, camera, cache; shading=:flat)
 
@@ -1623,19 +1736,18 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     _collect_lights_into!(cache.lights, scene, layer_mask)
     try
         _arm_light_world_cache!(cache.lights)
-        # Ascending (group order, render order) as `render!` draws them; the
-        # traversal order within one key is unchanged.
+        opaque_flat, opaque_flat_worlds, smooth_meshes, smooth_worlds =
+            _sorted_opaque_meshes!(cache, cache.meshes, cache.mesh_worlds, view)
+        # Ascending (group order, render order) as `render!` draws them, each
+        # bucket front to back.
         order_count, order_keys = _render_order_buckets(cache.mesh_depths, cache.meshes,
                                                         cache.instanced)
         for order_bucket in 1:order_count
-            for i in eachindex(cache.meshes)
-                mesh = cache.meshes[i]
+            for i in eachindex(opaque_flat)
+                mesh = opaque_flat[i]
                 _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) ||
                     continue
-                mat = _mesh_material(mesh)
-                (!is_transparent_material(mat) && !material_wireframe(mat)) || continue
-                _mesh_is_flat(mesh, :flat) || continue
-                _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, cache.mesh_worlds[i],
+                _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, opaque_flat_worlds[i],
                                                        cache.lights, proj, view, near,
                                                        camera_position, cache.tri, cache.clipped,
                                                        cache.sx, cache.sy, cache.sz, cache.colors,
@@ -1656,7 +1768,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                     rt, im, instanced_slot, base, cache, proj, view, near, camera_position,
                     ortho_dir)
             end
-            _render_pooled_smooth_meshes!(rt, cache.meshes, cache.mesh_worlds, cache.lights,
+            _render_pooled_smooth_meshes!(rt, smooth_meshes, smooth_worlds, cache.lights,
                                           proj, view, near, camera_position, ortho_dir, cache,
                                           1, rt.height, order_keys, order_bucket, order_count)
         end
@@ -1711,6 +1823,23 @@ end
     return wrote
 end
 
+# The shadow pass draws casting lines through `_draw_line!` into a depth-only
+# target: keep the nearest in-range NDC depth, as the triangle shadow raster
+# does (`_raster_depth!`).
+@inline function _put_stamped_pixel!(target::_ShadowDepthTarget, x::Int, y::Int, z,
+                                     ::Color3, xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                     ::Bool, ::Bool, ::Float64, ::Nothing, ::Int,
+                                     ::_BlendState=_DEFAULT_BLEND_STATE)
+    (xlo <= x <= xhi && ylo <= y <= yhi) || return false
+    _shadow_depth_in_range(z) || return false
+    depth = target.depth
+    @inbounds if z < depth[y, x]
+        depth[y, x] = z
+        return true
+    end
+    return false
+end
+
 # The major-axis line equation is used only to bound candidate pixels. Keeping
 # its setup independent of the scissor makes coverage and depth crop invariant.
 function _line_raster_equation(a0::Float64, b0::Float64, a1::Float64, b1::Float64)
@@ -1737,7 +1866,8 @@ end
 
 # Rasterize the circular stroke footprint once per pixel. Scissoring only bounds
 # the scan; it does not resample the segment or change its interpolation.
-function _draw_line!(rt::RenderTarget, x0, y0, z0, x1, y1, z1, col::Color3,
+function _draw_line!(rt::Union{RenderTarget,_ShadowDepthTarget},
+                     x0, y0, z0, x1, y1, z1, col::Color3,
                      linewidth::Real=1.0,
                      xlo::Int=1, xhi::Int=rt.width,
                      ylo::Int=1, yhi::Int=rt.height,
@@ -3497,6 +3627,715 @@ bokeh_pass(depth::AbstractMatrix; focus_depth::Real, aperture::Real=0.02) =
 
 # ========================== Tiled / parallel rasterization ==========================
 
+# Row range `_rasterize_tri!` clamps a screen triangle to before it applies a
+# band's `ylo:yhi`; `(1, 0)` for a triangle it rejects (degenerate area or a
+# non-finite vertex), which then draws nothing in any band.
+@inline function _tiled_tri_rows(H::Int, s1x, s1y, s2x, s2y, s3x, s3y)
+    area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
+    abs(area) < 1e-10 && return (1, 0)
+    (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
+     isfinite(s3x) && isfinite(s3y)) || return (1, 0)
+    fH = Float64(H)
+    ymin = max(floor(Int, clamp(min(s1y, s2y, s3y), 1.0, fH)), 1)
+    ymax = min(ceil(Int, clamp(max(s1y, s2y, s3y), 1.0, fH)), H)
+    return (ymin, ymax)
+end
+
+# Transform, cull, clip, project and shade one opaque flat geometry once for a
+# `render_tiled!` frame, appending its screen triangles to `worker`'s records.
+# It evaluates exactly what `_rasterize_geo_flat_pooled!` evaluates (and, with
+# fog, material clipping planes or alpha-tested texture alpha, what its
+# `_rasterize_geo_flat!` fallback evaluates), so replaying the records band by
+# band writes the same pixels as running that rasterizer in every band.
+function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget,
+                             geo::BufferGeometry, world_mat::Mat4, face_flip::Bool,
+                             mat::M, planes::Vector{Plane{Float64}}, lights,
+                             proj::Mat4, view::Mat4, near, cam_pos::Vec3,
+                             ortho_dir) where {M<:AbstractMaterial}
+    tri = scratch.tri
+    clipped = scratch.clipped
+    sx = scratch.sx; sy = scratch.sy; sz = scratch.sz
+    colorbuf = scratch.colors
+    tris = scratch.tiled_tris
+    attr_tris = scratch.tiled_attr_tris
+    fogless = _material_has_no_fog(mat)
+    fogless && (rt = _fogless_target(rt))
+    W, H = rt.width, rt.height
+    state = rt.view_state
+    inv_log_far = state === nothing ? 0.0 : state.inv_log_far
+    log_depth = !iszero(inv_log_far)
+    generic = _has_render_fog(state) || !isempty(planes) ||
+              _render_pooled_uses_fragment_alpha(geo, mat)
+    depth_test = material_depth_test(mat)
+    depth_write = material_depth_write(mat)
+    side = material_side(mat)
+    has_normals = length(geo.normals) >= geo.n_vertices * 3
+    normal_mat = mat4_transpose(mat4_inverse(world_mat))
+    modelview = view * world_mat
+    lazy_shader_faces = mat isa ShaderMaterial
+    face_colors = if lazy_shader_faces
+        nothing
+    elseif generic && mat isa MeshDepthMaterial
+        _shade_depth_faces!(colorbuf, geo, modelview, mat, ortho_dir !== nothing)
+    else
+        _shade_mesh_faces_flip!(colorbuf, geo, world_mat, mat, lights, cam_pos,
+                                face_flip; camera_view=view, ortho_dir=ortho_dir)
+    end
+    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    albedo_map = has_uvs ? _material_field(mat, :map) : nothing
+    alpha_map = has_uvs ? _material_field(mat, :alpha_map) : nothing
+    alpha_albedo_map = albedo_map isa Texture ? albedo_map::Texture : nothing
+    alpha_alpha_map = alpha_map isa Texture ? alpha_map::Texture : nothing
+    alpha_test = material_alpha_test(mat)
+    alpha_base = Float64(material_opacity(mat))
+    use_fragment_alpha = generic && alpha_test > 0.0 &&
+                         (_has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map))
+    mode = use_fragment_alpha ? _TILED_ALPHA_DRAW :
+           generic ? _TILED_WORLD_DRAW : _TILED_PLAIN_DRAW
+    first = mode === _TILED_PLAIN_DRAW ? length(tris) + 1 : length(attr_tris) + 1
+    empty_draw = _TiledFlatDraw(worker, first, first - 1, mode, depth_test,
+                                depth_write, alpha_test, alpha_base, planes,
+                                alpha_albedo_map, alpha_alpha_map, fogless)
+    use_fragment_alpha || alpha_base >= alpha_test || return empty_draw
+    uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
+    attr_tri = scratch.smooth_tri
+    attr_clipped = scratch.smooth_clipped
+    empty!(attr_clipped)
+    siw = scratch.smooth_iw
+    view_inv = mode === _TILED_WORLD_DRAW ? mat4_inverse(view) : view
+    @inbounds for fi in _draw_face_range(geo)
+        i1, i2, i3 = get_face(geo, fi)
+        v1 = get_vertex(geo, i1); v2 = get_vertex(geo, i2); v3 = get_vertex(geo, i3)
+        if side !== :double
+            w1 = mat4_transform_point(world_mat, v1)
+            w2 = mat4_transform_point(world_mat, v2)
+            w3 = mat4_transform_point(world_mat, v3)
+            wc = _mean3_vec3(w1, w2, w3)
+            front_facing = _face_front_facing(
+                w1, w2, w3, wc, cam_pos, ortho_dir) != face_flip
+            (side === :front ? !front_facing : front_facing) && continue
+        end
+        tri[1] = mat4_transform_vec4(modelview, Vec4(v1.x, v1.y, v1.z, 1.0))
+        tri[2] = mat4_transform_vec4(modelview, Vec4(v2.x, v2.y, v2.z, 1.0))
+        tri[3] = mat4_transform_vec4(modelview, Vec4(v3.x, v3.y, v3.z, 1.0))
+        if use_fragment_alpha
+            for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
+                uv = Vec2(geo.uvs[(vi-1)*2+1], geo.uvs[(vi-1)*2+2])
+                uv2v = if uv2_attr === nothing
+                    uv
+                else
+                    uv2_tuple = _vertex_uv_attr(uv2_attr::BufferAttribute, vi)
+                    Vec2(uv2_tuple[1], uv2_tuple[2])
+                end
+                attr_tri[slot] = ShadeVtx(tri[slot], mat4_transform_point(world_mat, vtx),
+                                          _ZERO_V3, uv, uv2v, Color3(1.0, 1.0, 1.0))
+            end
+            m = _clip_near_attr!(attr_clipped, attr_tri, 3, near)
+            m < 3 && continue
+            for k in 1:m
+                cv = mat4_transform_vec4(proj, attr_clipped[k].vp)
+                invw = 1.0 / cv.w
+                ndcx = cv.x * invw; ndcy = cv.y * invw; ndcz = cv.z * invw
+                sx[k] = (ndcx + 1) * 0.5 * W
+                sy[k] = (1 - ndcy) * 0.5 * H
+                sz[k] = log_depth ? _encode_log_depth(cv.w, inv_log_far) : ndcz
+                siw[k] = invw
+            end
+        else
+            m = _clip_near!(clipped, tri, 3, near)
+            m < 3 && continue
+            for k in 1:m
+                cv = mat4_transform_vec4(proj, clipped[k])
+                invw = 1.0 / cv.w
+                ndcx = cv.x * invw; ndcy = cv.y * invw; ndcz = cv.z * invw
+                sx[k] = (ndcx + 1) * 0.5 * W
+                sy[k] = (1 - ndcy) * 0.5 * H
+                sz[k] = log_depth ? _encode_log_depth(cv.w, inv_log_far) : ndcz
+            end
+        end
+        fc = lazy_shader_faces ?
+             _shade_flat_shader_face(geo, fi, world_mat, mat, lights, cam_pos,
+                                     normal_mat, has_normals;
+                                     ortho_dir=ortho_dir, mirrored=face_flip) :
+             face_colors[fi]
+        for k in 2:(m - 1)
+            ymin, ymax = _tiled_tri_rows(H, sx[1], sy[1], sx[k], sy[k], sx[k+1], sy[k+1])
+            ymin > ymax && continue
+            record = _TiledTri(sx[1], sy[1], sz[1], sx[k], sy[k], sz[k],
+                               sx[k+1], sy[k+1], sz[k+1], fc, ymin, ymax)
+            if use_fragment_alpha
+                a1 = attr_clipped[1]; ak = attr_clipped[k]; ak1 = attr_clipped[k+1]
+                push!(attr_tris, _TiledAttrTri(record, a1.wp, ak.wp, ak1.wp,
+                                               siw[1], siw[k], siw[k+1],
+                                               a1.uv, ak.uv, ak1.uv,
+                                               a1.uv2, ak.uv2, ak1.uv2))
+            elseif mode === _TILED_WORLD_DRAW
+                cp1 = clipped[1]; cpk = clipped[k]; cpk1 = clipped[k+1]
+                wp1 = mat4_transform_point(view_inv, Vec3(cp1.x, cp1.y, cp1.z))
+                wp2 = mat4_transform_point(view_inv, Vec3(cpk.x, cpk.y, cpk.z))
+                wp3 = mat4_transform_point(view_inv, Vec3(cpk1.x, cpk1.y, cpk1.z))
+                iw1 = 1.0 / mat4_transform_vec4(proj, cp1).w
+                iw2 = 1.0 / mat4_transform_vec4(proj, cpk).w
+                iw3 = 1.0 / mat4_transform_vec4(proj, cpk1).w
+                push!(attr_tris, _TiledAttrTri(record, wp1, wp2, wp3, iw1, iw2, iw3,
+                                               _ZERO_V2, _ZERO_V2, _ZERO_V2,
+                                               _ZERO_V2, _ZERO_V2, _ZERO_V2))
+            else
+                push!(tris, record)
+            end
+        end
+    end
+    last = mode === _TILED_PLAIN_DRAW ? length(tris) : length(attr_tris)
+    return _TiledFlatDraw(worker, first, last, mode, depth_test, depth_write,
+                          alpha_test, alpha_base, planes, alpha_albedo_map,
+                          alpha_alpha_map, fogless)
+end
+
+# A material's clipping planes as the concrete vector a draw record stores.
+@inline function _tiled_planes(mat::AbstractMaterial)
+    planes = material_clipping_planes(mat)
+    planes isa Vector{Plane{Float64}} && return planes
+    return _material_clipping_planes(planes)
+end
+
+# Rasterize the part of one recorded draw that falls in rows `ylo:yhi`.
+function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
+                             thread_caches::Vector{RenderCache}, ylo::Int, yhi::Int)
+    draw.first > draw.last && return nothing
+    draw.fogless && (rt = _fogless_target(rt))
+    owner = thread_caches[draw.worker]
+    xhi = rt.width
+    depth_test = draw.depth_test
+    depth_write = draw.depth_write
+    if draw.mode === _TILED_PLAIN_DRAW
+        tris = owner.tiled_tris
+        @inbounds for index in draw.first:draw.last
+            t = tris[index]
+            (t.ymax < ylo || t.ymin > yhi) && continue
+            _rasterize_tri!(rt, t.s1x, t.s1y, t.z1, t.s2x, t.s2y, t.z2,
+                            t.s3x, t.s3y, t.z3, t.color, ylo, yhi;
+                            xlo=1, xhi=xhi,
+                            depth_test=depth_test, depth_write=depth_write)
+        end
+        return nothing
+    end
+    attr_tris = owner.tiled_attr_tris
+    planes = draw.planes
+    if draw.mode === _TILED_WORLD_DRAW
+        @inbounds for index in draw.first:draw.last
+            a = attr_tris[index]
+            t = a.tri
+            (t.ymax < ylo || t.ymin > yhi) && continue
+            _rasterize_tri!(rt, t.s1x, t.s1y, t.z1, t.s2x, t.s2y, t.z2,
+                            t.s3x, t.s3y, t.z3, t.color, ylo, yhi;
+                            xlo=1, xhi=xhi, clipping_planes=planes,
+                            wp1=a.wp1, wp2=a.wp2, wp3=a.wp3,
+                            iw1=a.iw1, iw2=a.iw2, iw3=a.iw3,
+                            depth_test=depth_test, depth_write=depth_write)
+        end
+        return nothing
+    end
+    alpha_test = draw.alpha_test
+    alpha_base = draw.alpha_base
+    albedo_map = draw.albedo_map
+    alpha_map = draw.alpha_map
+    @inbounds for index in draw.first:draw.last
+        a = attr_tris[index]
+        t = a.tri
+        (t.ymax < ylo || t.ymin > yhi) && continue
+        _rasterize_tri_alpha!(rt, t.s1x, t.s1y, t.z1, t.s2x, t.s2y, t.z2,
+                              t.s3x, t.s3y, t.z3, t.color, ylo, yhi, 1, xhi,
+                              planes, a.wp1, a.wp2, a.wp3, a.iw1, a.iw2, a.iw3,
+                              depth_test, depth_write, alpha_test, alpha_base,
+                              albedo_map, alpha_map, a.uv1, a.uv2, a.uv3,
+                              a.uv2_1, a.uv2_2, a.uv2_3)
+    end
+    return nothing
+end
+
+function _record_tiled_mesh_material!(scratch::RenderCache, worker::Int,
+                                      rt::RenderTarget, mesh::Mesh, mat::M,
+                                      world::Mat4{Float64}, lights, proj::Mat4,
+                                      view::Mat4, near, cam_pos::Vec3,
+                                      ortho_dir) where {M<:AbstractMaterial}
+    return _record_tiled_flat!(scratch, worker, rt, _mesh_geometry(mesh), world,
+                               _world_mirrors_faces(world), mat, _tiled_planes(mat),
+                               lights, proj, view, near, cam_pos, ortho_dir)
+end
+
+function _record_tiled_mesh!(scratch::RenderCache, worker::Int, rt::RenderTarget,
+                             mesh::Mesh, world::Mat4{Float64}, lights, proj::Mat4,
+                             view::Mat4, near, cam_pos::Vec3, ortho_dir)
+    mat = mesh.material
+    args = (world, lights, proj, view, near, cam_pos, ortho_dir)
+    if mat isa MeshBasicMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshLambertMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshPhongMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshStandardMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshNormalMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshPhysicalMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshToonMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshMatcapMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa MeshDepthMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    elseif mat isa ShaderMaterial
+        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
+    end
+    return _record_tiled_mesh_material!(scratch, worker, rt, mesh,
+                                        mat::AbstractMaterial, args...)
+end
+
+# Record instances `first_instance:last_instance` of one InstancedMesh into the
+# draws `first_draw:...`. A function barrier on the instance material type.
+function _record_tiled_instances_material!(draws::Vector{_TiledFlatDraw},
+                                           first_draw::Int, scratch::RenderCache,
+                                           worker::Int, rt::RenderTarget,
+                                           im::InstancedMesh, ::M,
+                                           materials_state::_InstancedMaterialState,
+                                           first_instance::Int, last_instance::Int,
+                                           base::Mat4{Float64}, lights, proj::Mat4,
+                                           view::Mat4, near, cam_pos::Vec3,
+                                           ortho_dir) where {M<:AbstractMaterial}
+    materials = materials_state.materials::Vector{M}
+    geo = _instanced_geometry(im)
+    matrices = im.instance_matrices
+    mirrored = _world_mirrors_faces(base)
+    @inbounds for instance_index in first_instance:last_instance
+        draws[first_draw + instance_index - first_instance] =
+            _record_tiled_flat!(scratch, worker, rt, geo, base * matrices[instance_index],
+                                mirrored, materials[instance_index],
+                                _tiled_planes(materials[instance_index]),
+                                lights, proj, view, near, cam_pos, ortho_dir)
+    end
+    return nothing
+end
+
+function _record_tiled_instances!(draws::Vector{_TiledFlatDraw}, first_draw::Int,
+                                  scratch::RenderCache, worker::Int,
+                                  rt::RenderTarget, im::InstancedMesh,
+                                  materials_state::_InstancedMaterialState,
+                                  first_instance::Int, last_instance::Int,
+                                  base::Mat4{Float64}, lights, proj::Mat4,
+                                  view::Mat4, near, cam_pos::Vec3, ortho_dir)
+    mat = im.material
+    args = (materials_state, first_instance, last_instance, base, lights, proj,
+            view, near, cam_pos, ortho_dir)
+    if mat isa MeshBasicMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshLambertMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshPhongMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshStandardMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshNormalMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshPhysicalMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshToonMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshMatcapMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa MeshDepthMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    elseif mat isa ShaderMaterial
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
+    else
+        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im,
+                                          _instanced_material(im), args...)
+    end
+    return nothing
+end
+
+# Record the draws of jobs `first_job:last_job` with worker `worker`'s scratch
+# into the window's draw table (job `j` at `draws[j - draw_offset]`).
+function _record_tiled_jobs!(shared::RenderCache, thread_caches::Vector{RenderCache},
+                             worker::Int, first_job::Int, last_job::Int,
+                             draw_offset::Int,
+                             rt::RenderTarget, meshes::Vector{Mesh},
+                             mesh_worlds::Vector{Mat4{Float64}},
+                             instanced::Vector{InstancedMesh},
+                             instanced_worlds::Vector{Mat4{Float64}}, lights,
+                             proj::Mat4, view::Mat4, near, cam_pos::Vec3, ortho_dir)
+    scratch = thread_caches[worker]
+    jobs = shared.tiled_jobs
+    draws = shared.tiled_draws
+    states = shared.instanced_materials
+    job = first_job
+    @inbounds while job <= last_job
+        object_index, instance_index = jobs[job]
+        if instance_index == 0
+            draws[job - draw_offset] = _record_tiled_mesh!(scratch, worker, rt,
+                                                           meshes[object_index],
+                                             mesh_worlds[object_index], lights, proj,
+                                             view, near, cam_pos, ortho_dir)
+            job += 1
+            continue
+        end
+        # Consecutive instances of one InstancedMesh share one dispatch.
+        last = job
+        while last < last_job && jobs[last + 1][1] == object_index &&
+              jobs[last + 1][2] == jobs[last][2] + 1
+            last += 1
+        end
+        _record_tiled_instances!(draws, job - draw_offset, scratch, worker, rt,
+                                 instanced[object_index],
+                                 states[object_index], instance_index,
+                                 instance_index + (last - job),
+                                 instanced_worlds[object_index], lights, proj, view,
+                                 near, cam_pos, ortho_dir)
+        job = last + 1
+    end
+    return nothing
+end
+
+# A multi-band `render_tiled!` frame is a list of draw steps in the order every
+# band draws them: one job per opaque flat mesh or triangle instance, plus the
+# per-pixel meshes, wireframes and blended wireframes at their place in that
+# order. Jobs are numbered in step order.
+const _TILED_JOB_STEP = 0x00
+const _TILED_INSTANCED_WIREFRAME_STEP = 0x01
+const _TILED_SMOOTH_STEP = 0x02
+const _TILED_MESH_WIREFRAME_STEP = 0x03
+const _TILED_WIREFRAME_ITEMS_STEP = 0x04
+
+# Faces of the jobs recorded per window. The frame is shaded and projected one
+# window at a time, so record storage is bounded by the window (or by one mesh
+# larger than it) instead of growing with the scene, while each window costs
+# two parallel launches. Meshes are the unit of parallel shading, so a window
+# holds several typical meshes (about 7 MB of records at 112 B per triangle).
+const _TILED_WINDOW_FACES = 65536
+
+function _prepare_tiled_steps!(shared::RenderCache, meshes::Vector{Mesh},
+                               instanced::Vector{InstancedMesh},
+                               order_keys::Vector{Float64}, order_count::Int)
+    steps = shared.tiled_steps
+    jobs = shared.tiled_jobs
+    weights = shared.tiled_job_weights
+    empty!(steps)
+    empty!(jobs)
+    empty!(weights)
+    # `meshes` is the sorted opaque flat list. Ascending (group order, render
+    # order) as `render!` draws its opaque pass, each bucket front to back.
+    @inbounds for order_bucket in 1:order_count
+        for i in eachindex(meshes)
+            mesh = meshes[i]
+            _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
+            push!(jobs, (i, 0))
+            push!(weights, max(length(_draw_face_range(_mesh_geometry(mesh))), 1))
+            push!(steps, (_TILED_JOB_STEP, length(jobs)))
+        end
+        for (slot, im) in pairs(instanced)
+            _instanced_triangle_drawable(im) || continue
+            _in_render_order_bucket(im, order_keys, order_bucket, order_count) || continue
+            mat = _instanced_material(im)
+            is_transparent_material(mat) && continue
+            if material_wireframe(mat)
+                push!(steps, (_TILED_INSTANCED_WIREFRAME_STEP, slot))
+                continue
+            end
+            faces = max(length(_draw_face_range(_instanced_geometry(im))), 1)
+            for instance_index in eachindex(im.instance_matrices)
+                push!(jobs, (slot, instance_index))
+                push!(weights, faces)
+                push!(steps, (_TILED_JOB_STEP, length(jobs)))
+            end
+        end
+        push!(steps, (_TILED_SMOOTH_STEP, order_bucket))
+        push!(steps, (_TILED_MESH_WIREFRAME_STEP, order_bucket))
+    end
+    push!(steps, (_TILED_WIREFRAME_ITEMS_STEP, 0))
+    return steps
+end
+
+# Shade and project jobs `first_job:last_job` once (in parallel over contiguous
+# job ranges of about equal face count) into the window's draw table. Which
+# worker records a draw changes only where its records live, never their
+# values, so the image does not depend on the thread count.
+function _record_tiled_window!(shared::RenderCache, thread_caches::Vector{RenderCache},
+                               thread_count::Int, first_job::Int, last_job::Int,
+                               rt::RenderTarget, meshes::Vector{Mesh},
+                               mesh_worlds::Vector{Mat4{Float64}},
+                               instanced::Vector{InstancedMesh},
+                               instanced_worlds::Vector{Mat4{Float64}}, lights,
+                               proj::Mat4, view::Mat4, near, cam_pos::Vec3, ortho_dir)
+    weights = shared.tiled_job_weights
+    job_count = last_job - first_job + 1
+    draw_offset = first_job - 1
+    resize!(shared.tiled_draws, job_count)
+    starts = shared.tiled_worker_starts
+    workers = min(thread_count, job_count)
+    resize!(starts, workers + 1)
+    total = 0
+    @inbounds for job in first_job:last_job
+        total += weights[job]
+    end
+    starts[1] = first_job
+    job = first_job
+    accumulated = 0
+    @inbounds for worker in 1:(workers - 1)
+        target = div(total * worker, workers)
+        while job <= last_job && accumulated + weights[job] <= target
+            accumulated += weights[job]
+            job += 1
+        end
+        starts[worker + 1] = job
+    end
+    starts[workers + 1] = last_job + 1
+    for worker in 1:workers
+        empty!(thread_caches[worker].tiled_tris)
+        empty!(thread_caches[worker].tiled_attr_tris)
+    end
+    if workers == 1
+        _record_tiled_jobs!(shared, thread_caches, 1, first_job, last_job, draw_offset,
+                            rt, meshes, mesh_worlds, instanced, instanced_worlds, lights,
+                            proj, view, near, cam_pos, ortho_dir)
+    else
+        # Each iteration owns its cache even if a CPU shader yields.
+        Threads.@threads for worker in 1:workers
+            _record_tiled_jobs!(shared, thread_caches, worker, starts[worker],
+                                starts[worker + 1] - 1, draw_offset, rt, meshes,
+                                mesh_worlds, instanced, instanced_worlds, lights, proj,
+                                view, near, cam_pos, ortho_dir)
+        end
+    end
+    return nothing
+end
+
+# Opaque mesh wireframes of one render-order bucket, after its per-pixel pass
+# as `render!` draws them.
+function _render_tiled_mesh_wireframes!(rt::RenderTarget, meshes::Vector{Mesh},
+                                        mesh_worlds::Vector{Mat4{Float64}}, proj::Mat4,
+                                        view::Mat4, near, ylo::Int, yhi::Int,
+                                        thread_cache::RenderCache,
+                                        order_keys::Vector{Float64}, order_bucket::Int,
+                                        order_count::Int)
+    for i in eachindex(meshes)
+        mesh = meshes[i]
+        _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
+        mat = _mesh_material(mesh)
+        (material_wireframe(mat) && !_primitive_transparent(mat)) || continue
+        _render_wireframe_mesh_from_mesh!(rt, mesh, mesh_worlds[i],
+                                          proj, view, near, 1, rt.width,
+                                          ylo, yhi, thread_cache)
+    end
+    return nothing
+end
+
+# Blended wireframes, back to front.
+function _render_tiled_wireframe_items!(rt::RenderTarget, meshes::Vector{Mesh},
+                                        mesh_worlds::Vector{Mat4{Float64}},
+                                        instanced::Vector{InstancedMesh},
+                                        instanced_worlds::Vector{Mat4{Float64}},
+                                        instanced_material_states, proj::Mat4,
+                                        view::Mat4, near, ylo::Int, yhi::Int,
+                                        thread_cache::RenderCache,
+                                        wireframe_items::Vector{_TransparentRenderItem})
+    for item in wireframe_items
+        if item.kind == _TRANSPARENT_WIREFRAME_ITEM
+            _render_wireframe_mesh_from_mesh!(rt, meshes[item.object_index],
+                                              mesh_worlds[item.object_index],
+                                              proj, view, near, 1, rt.width,
+                                              ylo, yhi, thread_cache)
+        else
+            _render_tiled_instanced_wireframes!(
+                rt, instanced[item.object_index], item.object_index,
+                instanced_worlds[item.object_index], instanced_material_states,
+                proj, view, near, ylo, yhi, thread_cache, item.instance_index)
+        end
+    end
+    return nothing
+end
+
+# Draw steps `first_step:last_step` into rows `ylo:yhi`, replaying the window's
+# recorded jobs.
+function _render_tiled_band_steps!(rt::RenderTarget, meshes::Vector{Mesh},
+                                   mesh_worlds::Vector{Mat4{Float64}},
+                                   instanced::Vector{InstancedMesh},
+                                   instanced_worlds::Vector{Mat4{Float64}},
+                                   instanced_material_states, lights,
+                                   camera_position::Vec3, proj::Mat4, view::Mat4,
+                                   near, ortho_dir, thread_caches::Vector{RenderCache},
+                                   cache_idx::Int, ylo::Int, yhi::Int,
+                                   wireframe_items::Vector{_TransparentRenderItem},
+                                   order_keys::Vector{Float64}, order_count::Int,
+                                   first_step::Int, last_step::Int, draw_offset::Int)
+    ylo > yhi && return nothing
+    thread_cache = thread_caches[cache_idx]
+    empty!(thread_cache.clipped)
+    shared = thread_caches[1]
+    steps = shared.tiled_steps
+    draws = shared.tiled_draws
+    @inbounds for step in first_step:last_step
+        kind, arg = steps[step]
+        if kind == _TILED_JOB_STEP
+            _replay_tiled_draw!(rt, draws[arg - draw_offset], thread_caches, ylo, yhi)
+        elseif kind == _TILED_INSTANCED_WIREFRAME_STEP
+            _render_tiled_instanced_wireframes!(
+                rt, instanced[arg], arg, instanced_worlds[arg], instanced_material_states,
+                proj, view, near, ylo, yhi, thread_cache, 0)
+        elseif kind == _TILED_SMOOTH_STEP
+            _render_pooled_smooth_meshes!(rt, shared.smooth_meshes, shared.smooth_worlds,
+                                          lights, proj, view, near, camera_position,
+                                          ortho_dir, thread_cache, ylo, yhi, order_keys,
+                                          arg, order_count)
+        elseif kind == _TILED_MESH_WIREFRAME_STEP
+            _render_tiled_mesh_wireframes!(rt, meshes, mesh_worlds, proj, view, near,
+                                           ylo, yhi, thread_cache, order_keys, arg,
+                                           order_count)
+        else
+            _render_tiled_wireframe_items!(rt, meshes, mesh_worlds, instanced,
+                                           instanced_worlds, instanced_material_states,
+                                           proj, view, near, ylo, yhi, thread_cache,
+                                           wireframe_items)
+        end
+    end
+    return nothing
+end
+
+# Run steps `first_step:last_step` in every band: contiguous bands per worker,
+# each worker owning one cache even if a shader yields and its task migrates.
+function _run_tiled_window_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
+                                  thread_count::Int, meshes::Vector{Mesh},
+                                  mesh_worlds::Vector{Mat4{Float64}},
+                                  instanced::Vector{InstancedMesh},
+                                  instanced_worlds::Vector{Mat4{Float64}},
+                                  instanced_material_states, lights,
+                                  camera_position::Vec3, proj::Mat4, view::Mat4,
+                                  near, ortho_dir, thread_caches::Vector{RenderCache},
+                                  wireframe_items::Vector{_TransparentRenderItem},
+                                  order_keys::Vector{Float64}, order_count::Int,
+                                  first_step::Int, last_step::Int, draw_offset::Int)
+    band = cld(H, active_tiles)
+    if thread_count == 1
+        for t in 1:active_tiles
+            _render_tiled_band_steps!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                      instanced_material_states, lights, camera_position,
+                                      proj, view, near, ortho_dir, thread_caches, 1,
+                                      (t - 1) * band + 1, min(t * band, H),
+                                      wireframe_items, order_keys, order_count,
+                                      first_step, last_step, draw_offset)
+        end
+        return nothing
+    end
+    # Quotient/remainder partitioning avoids multiplying the tile count by the
+    # worker count.
+    bands_per_work, extra_bands = divrem(active_tiles, thread_count)
+    Threads.@threads for cache_idx in 1:thread_count
+        first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
+        last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
+        for t in first_band:last_band
+            _render_tiled_band_steps!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                      instanced_material_states, lights, camera_position,
+                                      proj, view, near, ortho_dir, thread_caches,
+                                      cache_idx, (t - 1) * band + 1, min(t * band, H),
+                                      wireframe_items, order_keys, order_count,
+                                      first_step, last_step, draw_offset)
+        end
+    end
+    return nothing
+end
+
+# Draw every band directly: each band transforms and shades the geometry that
+# reaches its rows.
+function _run_tiled_direct_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
+                                  thread_count::Int, meshes::Vector{Mesh},
+                                  mesh_worlds::Vector{Mat4{Float64}},
+                                  instanced::Vector{InstancedMesh},
+                                  instanced_worlds::Vector{Mat4{Float64}},
+                                  instanced_material_states, lights,
+                                  camera_position::Vec3, proj::Mat4, view::Mat4,
+                                  near, ortho_dir, thread_caches::Vector{RenderCache},
+                                  wireframe_items::Vector{_TransparentRenderItem},
+                                  order_keys::Vector{Float64}, order_count::Int)
+    band = cld(H, active_tiles)
+    if thread_count == 1
+        for t in 1:active_tiles
+            cache_idx = thread_count == active_tiles ? t : 1
+            _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                instanced_material_states, lights, camera_position, proj,
+                                view, near, ortho_dir, thread_caches, cache_idx,
+                                (t - 1) * band + 1, min(t * band, H), wireframe_items,
+                                order_keys, order_count)
+        end
+        return nothing
+    end
+    # Each iteration owns a cache even if a shader yields and its task migrates.
+    # Contiguous bands keep each owner's writes together. Quotient/remainder
+    # partitioning avoids multiplying the tile count by the worker count.
+    bands_per_work, extra_bands = divrem(active_tiles, thread_count)
+    Threads.@threads for cache_idx in 1:thread_count
+        first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
+        last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
+        for t in first_band:last_band
+            _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                instanced_material_states, lights, camera_position, proj,
+                                view, near, ortho_dir, thread_caches, cache_idx,
+                                (t - 1) * band + 1, min(t * band, H), wireframe_items,
+                                order_keys, order_count)
+        end
+    end
+    return nothing
+end
+
+# A multi-band frame: shade and project each window of jobs once, then let
+# every band rasterize it. Bands draw the steps in the same order whatever the
+# window boundaries, so the image matches drawing every band in one pass.
+function _render_tiled_windows!(rt::RenderTarget, H::Int, active_tiles::Int,
+                                thread_count::Int, window_faces::Int,
+                                meshes::Vector{Mesh}, mesh_worlds::Vector{Mat4{Float64}},
+                                opaque_flat::Vector{Mesh},
+                                opaque_flat_worlds::Vector{Mat4{Float64}},
+                                instanced::Vector{InstancedMesh},
+                                instanced_worlds::Vector{Mat4{Float64}},
+                                instanced_material_states, lights,
+                                camera_position::Vec3, proj::Mat4, view::Mat4,
+                                near, ortho_dir, thread_caches::Vector{RenderCache},
+                                wireframe_items::Vector{_TransparentRenderItem},
+                                order_keys::Vector{Float64}, order_count::Int)
+    shared = thread_caches[1]
+    steps = _prepare_tiled_steps!(shared, opaque_flat, instanced, order_keys, order_count)
+    weights = shared.tiled_job_weights
+    first_step = 1
+    while first_step <= length(steps)
+        last_step = first_step - 1
+        first_job = 0
+        last_job = -1
+        faces = 0
+        @inbounds while last_step < length(steps)
+            kind, arg = steps[last_step + 1]
+            if kind == _TILED_JOB_STEP
+                weight = weights[arg]
+                faces > 0 && faces + weight > window_faces && break
+                faces += weight
+                first_job == 0 && (first_job = arg)
+                last_job = arg
+            end
+            last_step += 1
+        end
+        first_job > 0 &&
+            _record_tiled_window!(shared, thread_caches, thread_count, first_job, last_job,
+                                  rt, opaque_flat, opaque_flat_worlds, instanced,
+                                  instanced_worlds, lights, proj, view, near,
+                                  camera_position, ortho_dir)
+        _run_tiled_window_bands!(rt, H, active_tiles, thread_count, meshes, mesh_worlds,
+                                 instanced, instanced_worlds, instanced_material_states,
+                                 lights, camera_position, proj, view, near, ortho_dir,
+                                 thread_caches, wireframe_items, order_keys, order_count,
+                                 first_step, last_step, max(first_job - 1, 0))
+        first_step = last_step + 1
+    end
+    return nothing
+end
+
 function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
                              mesh_worlds::Vector{Mat4{Float64}},
                              instanced::Vector{InstancedMesh},
@@ -3518,15 +4357,16 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
     sy = thread_cache.sy
     sz = thread_cache.sz
     colorbuf = thread_cache.colors
-    # Ascending (group order, render order) as `render!` draws its opaque pass.
+    shared = thread_caches[1]
+    opaque_flat = shared.opaque_flat
+    opaque_flat_worlds = shared.opaque_flat_worlds
+    # Ascending (group order, render order) as `render!` draws its opaque pass,
+    # each bucket front to back.
     for order_bucket in 1:order_count
-        for i in eachindex(meshes)
-            mesh = meshes[i]
+        for i in eachindex(opaque_flat)
+            mesh = opaque_flat[i]
             _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
-            mat = _mesh_material(mesh)
-            material_wireframe(mat) && continue
-            (is_transparent_material(mat) || !_mesh_is_flat(mesh, :flat)) && continue
-            _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, mesh_worlds[i],
+            _rasterize_flat_mesh_pooled_from_mesh!(rt, mesh, opaque_flat_worlds[i],
                                                    lights, proj, view, near, camera_position,
                                                    tri, clipped, sx, sy, sz, colorbuf,
                                                    1, rt.width, ylo, yhi, ortho_dir,
@@ -3552,34 +4392,19 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
                 ortho_dir, ylo, yhi, thread_cache.smooth_tri,
                 thread_cache.smooth_clipped, thread_cache.smooth_iw)
         end
-        _render_pooled_smooth_meshes!(rt, meshes, mesh_worlds, lights, proj, view, near,
+        _render_pooled_smooth_meshes!(rt, shared.smooth_meshes, shared.smooth_worlds,
+                                      lights, proj, view, near,
                                       camera_position, ortho_dir, thread_cache, ylo, yhi,
                                       order_keys, order_bucket, order_count)
         # Same order as `render!`: opaque mesh wireframes after the smooth pass,
         # then blended wireframes back to front.
-        for i in eachindex(meshes)
-            mesh = meshes[i]
-            _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
-            mat = _mesh_material(mesh)
-            (material_wireframe(mat) && !_primitive_transparent(mat)) || continue
-            _render_wireframe_mesh_from_mesh!(rt, mesh, mesh_worlds[i],
-                                              proj, view, near, 1, rt.width,
-                                              ylo, yhi, thread_cache)
-        end
+        _render_tiled_mesh_wireframes!(rt, meshes, mesh_worlds, proj, view, near, ylo,
+                                       yhi, thread_cache, order_keys, order_bucket,
+                                       order_count)
     end
-    for item in wireframe_items
-        if item.kind == _TRANSPARENT_WIREFRAME_ITEM
-            _render_wireframe_mesh_from_mesh!(rt, meshes[item.object_index],
-                                              mesh_worlds[item.object_index],
-                                              proj, view, near, 1, rt.width,
-                                              ylo, yhi, thread_cache)
-        else
-            _render_tiled_instanced_wireframes!(
-                rt, instanced[item.object_index], item.object_index,
-                instanced_worlds[item.object_index], instanced_material_states,
-                proj, view, near, ylo, yhi, thread_cache, item.instance_index)
-        end
-    end
+    _render_tiled_wireframe_items!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                   instanced_material_states, proj, view, near, ylo, yhi,
+                                   thread_cache, wireframe_items)
     return nothing
 end
 
@@ -3691,7 +4516,9 @@ flat shading, and a mesh whose `flat_shading` is `false` is shaded per pixel.
 Like [`render_pooled!`](@ref), it skips blended meshes (`transparent`, or a
 `blending` other than `:normal`).
 
-Passing a `cache` vector reuses scratch buffers across repeated calls. The vector
+Passing a `cache` vector reuses scratch buffers across repeated calls, and with
+more than one band it shades and projects flat geometry once per frame for all
+bands (without one, each band processes the geometry that reaches it). The vector
 must have at least `min(tiles, target.height, Threads.nthreads())` entries.
 The active entries must be distinct: each parallel work item owns one cache
 throughout its bands, including when a CPU shader yields. Do not share these
@@ -3772,6 +4599,8 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         _instanced_materials!(instanced_material_states, instanced_slot, im,
                               mat, im.instance_colors)
     end
+    opaque_flat, opaque_flat_worlds, _, _ =
+        _sorted_opaque_meshes!(shared_cache, meshes, mesh_worlds, view)
     wireframe_items = _tiled_transparent_wireframe_items!(
         shared_cache.transparent_items, meshes, mesh_worlds, instanced,
         instanced_worlds, view, frustum_from_matrix(proj * view),
@@ -3780,36 +4609,23 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                                                     instanced)
     try
         _arm_light_world_cache!(lights)
-        band = cld(H, active_tiles)
-        if thread_count == 1
-            for t in 1:active_tiles
-                ylo = (t - 1) * band + 1
-                yhi = min(t * band, H)
-                cache_idx = thread_count == active_tiles ? t : 1
-                _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
-                                    instanced_material_states,
-                                    lights, camera_position, proj, view,
-                                    near, ortho_dir, thread_caches, cache_idx, ylo, yhi,
-                                    wireframe_items, order_keys, order_count)
-            end
+        if active_tiles == 1 || cache === nothing
+            # Each band rasterizes directly, as `render_pooled!` does. Caches
+            # created for this call alone would pay the record storage on every
+            # call, so only caller-supplied caches take the recorded path.
+            _run_tiled_direct_bands!(rt, H, active_tiles, thread_count, meshes,
+                                     mesh_worlds, instanced, instanced_worlds,
+                                     instanced_material_states, lights, camera_position,
+                                     proj, view, near, ortho_dir, thread_caches,
+                                     wireframe_items, order_keys, order_count)
         else
-            # Each iteration owns a cache even if a shader yields and its task migrates.
-            # Contiguous bands keep each owner's writes together. Quotient/remainder
-            # partitioning avoids multiplying the tile count by the worker count.
-            bands_per_work, extra_bands = divrem(active_tiles, thread_count)
-            Threads.@threads for cache_idx in 1:thread_count
-                first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
-                last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
-                for t in first_band:last_band
-                    ylo = (t - 1) * band + 1
-                    yhi = min(t * band, H)
-                    _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
-                                        instanced_material_states,
-                                        lights, camera_position, proj, view,
-                                        near, ortho_dir, thread_caches, cache_idx, ylo, yhi,
-                                        wireframe_items, order_keys, order_count)
-                end
-            end
+            # With more bands, flat geometry is shaded and projected once per
+            # frame and each band rasterizes the shared records.
+            _render_tiled_windows!(rt, H, active_tiles, thread_count, _TILED_WINDOW_FACES,
+                                   meshes, mesh_worlds, opaque_flat, opaque_flat_worlds,
+                                   instanced, instanced_worlds, instanced_material_states,
+                                   lights, camera_position, proj, view, near, ortho_dir,
+                                   thread_caches, wireframe_items, order_keys, order_count)
         end
     finally
         _disarm_light_world_cache!(lights)

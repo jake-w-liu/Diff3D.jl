@@ -63,10 +63,13 @@ mutable struct PerspectiveCamera <: AbstractCamera
     film_offset::Float64
     view::Union{Nothing, CameraView}
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layout before `render_order` was added (three.js default 0).
 PerspectiveCamera(args::Vararg{Any,21}) = PerspectiveCamera(args..., 0.0)
+# Field layout before `layers` was added (three.js default: channel 0 only).
+PerspectiveCamera(args::Vararg{Any,22}) = PerspectiveCamera(args..., Layers())
 
 # Earlier field layouts: without `rotation_driven`, and without the film,
 # focus and view-offset fields added after it (three.js defaults).
@@ -626,10 +629,13 @@ mutable struct OrthographicCamera <: AbstractCamera
     rotation_driven::Bool
     view::Union{Nothing, CameraView}
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
 # Field layout before `render_order` was added (three.js default 0).
 OrthographicCamera(args::Vararg{Any,20}) = OrthographicCamera(args..., 0.0)
+# Field layout before `layers` was added (three.js default: channel 0 only).
+OrthographicCamera(args::Vararg{Any,21}) = OrthographicCamera(args..., Layers())
 
 # Earlier field layouts: without `rotation_driven`, and without `view`.
 OrthographicCamera(args::Vararg{Any,18}) = OrthographicCamera(args..., false)

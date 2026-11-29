@@ -1,5 +1,10 @@
 using Test, Diff3D
 
+# A user-defined node without a `layers` field: its mask lives in the store.
+mutable struct DeepdebugLayerProbe <: Diff3D.AbstractObject3D
+    id::Int
+end
+
 @testset "ray parallel to a line segment reports the three.js hit" begin
     # three.js Ray.distanceSqToSegment (Ray.js:274-277): for a ray parallel to
     # the segment every overlapping point is equally close, and the segment end
@@ -90,7 +95,13 @@ end
     @test Diff3D._object_layer_mask(mesh) == Diff3D._DEFAULT_OBJECT_LAYER_MASK
     layered = Mesh(BoxGeometry(), MeshBasicMaterial())
     layers_set!(object_layers(layered), 3)
+    # Built-in nodes keep the mask in their `layers` field; a node type without
+    # one uses the store, which arms the flag.
+    @test object_layers(layered) === layered.layers
+    probe = DeepdebugLayerProbe(1)
+    layers_set!(object_layers(probe), 4)
     @test Diff3D._OBJECT_LAYER_STORE_USED[]
+    @test Diff3D._object_layer_mask(probe) == UInt32(1) << 4
     @test Diff3D._object_layer_mask(layered) == UInt32(1) << 3
     @test Diff3D._object_layer_mask(mesh) == Diff3D._DEFAULT_OBJECT_LAYER_MASK
     # Off the face diagonal, so exactly one triangle is hit.

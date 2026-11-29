@@ -5,12 +5,8 @@
 # --------------------------------------------------------------------------
 
 # ========================== Layers ==========================
-# three.js channel bitmask. Default: channel 0 enabled (mask = 1).
-
-mutable struct Layers
-    mask::UInt32
-end
-Layers() = Layers(UInt32(1))
+# three.js channel bitmask (the `Layers` type is defined in scene_graph.jl,
+# before the node types that store one).
 
 layers_set!(l::Layers, channel::Int)    = (l.mask = UInt32(1) << (channel & 31); l)
 layers_enable!(l::Layers, channel::Int) = (l.mask |= (UInt32(1) << (channel & 31)); l)
@@ -85,6 +81,7 @@ mutable struct InstancedMesh <: AbstractObject3D
     instance_colors::Vector{Color3{Float64}}
     draw_mode::Symbol
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 
     function InstancedMesh(position::Vec3{Float64}, rotation::Euler{Float64},
                            scale::Vec3{Float64},
@@ -95,13 +92,14 @@ mutable struct InstancedMesh <: AbstractObject3D
                            receive_shadow::Bool,
                            instance_matrices::Vector{Mat4{Float64}},
                            instance_colors::Vector{Color3{Float64}},
-                           draw_mode::Symbol, render_order::Real=0.0)
+                           draw_mode::Symbol, render_order::Real=0.0,
+                           layers::Layers=Layers())
         _validate_instanced_data(instance_matrices, instance_colors,
                                  "InstancedMesh")
         new(position, rotation, scale, parent, children, visible, name, id,
             geometry, material, cast_shadow, receive_shadow, instance_matrices,
             instance_colors, _validate_instanced_draw_mode(draw_mode),
-            Float64(render_order))
+            Float64(render_order), layers)
     end
 end
 
@@ -244,20 +242,28 @@ mutable struct LineSegments <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0)
+# Field layouts before `render_order`, `cast_shadow` and `layers` were added
+# (three.js defaults 0, false and channel 0 only).
+LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0, false, Layers())
+LineSegments(args::Vararg{Any,13}) = LineSegments(args..., false, Layers())
+LineSegments(args::Vararg{Any,14}) = LineSegments(args..., Layers())
 
-# The morph defaults are empty tuples: `collect` makes the object's own vectors,
-# so an empty-vector default would only be an extra allocation (helpers build a
-# LineSegments each, under the suite's allocation bounds).
+# The morph defaults are shared empty constants: `collect` makes the object's
+# own vectors, so a fresh empty-vector default would only be an extra
+# allocation (helpers build a LineSegments each, under the suite's allocation
+# bounds).
 function LineSegments(geometry, material; name="LineSegments",
-                      morph_target_influences=(), morph_target_names=())
+                      morph_target_influences=_NO_MORPH_INFLUENCES,
+                      morph_target_names=_NO_MORPH_NAMES,
+                      cast_shadow::Bool=false)
     LineSegments(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
                  true, name, _next_id(), geometry, material,
                  collect(Float64, morph_target_influences),
-                 collect(String, morph_target_names))
+                 collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function LineSegments(position::Vec3{Float64}, rotation::Euler{Float64},
@@ -296,17 +302,24 @@ mutable struct LineLoop <: AbstractObject3D
     morph_target_influences::Vector{Float64}
     morph_target_names::Vector{String}
     render_order::Float64  # three.js Object3D.renderOrder
+    cast_shadow::Bool      # three.js Object3D.castShadow (default false)
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LineLoop(args::Vararg{Any,12}) = LineLoop(args..., 0.0)
+# Field layouts before `render_order`, `cast_shadow` and `layers` were added
+# (three.js defaults 0, false and channel 0 only).
+LineLoop(args::Vararg{Any,12}) = LineLoop(args..., 0.0, false, Layers())
+LineLoop(args::Vararg{Any,13}) = LineLoop(args..., false, Layers())
+LineLoop(args::Vararg{Any,14}) = LineLoop(args..., Layers())
 
 function LineLoop(geometry, material; name="LineLoop",
-                  morph_target_influences=Float64[], morph_target_names=String[])
+                  morph_target_influences=_NO_MORPH_INFLUENCES,
+                  morph_target_names=_NO_MORPH_NAMES,
+                  cast_shadow::Bool=false)
     LineLoop(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
              true, name, _next_id(), geometry, material,
              collect(Float64, morph_target_influences),
-             collect(String, morph_target_names))
+             collect(String, morph_target_names), 0.0, cast_shadow)
 end
 
 function LineLoop(position::Vec3{Float64}, rotation::Euler{Float64},
@@ -353,10 +366,13 @@ mutable struct Sprite <: AbstractObject3D
     material::Any
     center::Vec2{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Sprite(args::Vararg{Any,10}) = Sprite(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Sprite(args::Vararg{Any,10}) = Sprite(args..., 0.0, Layers())
+Sprite(args::Vararg{Any,11}) = Sprite(args..., Layers())
 
 @inline function _validate_sprite_center(sprite::Sprite, context::String)
     center = sprite.center
@@ -471,10 +487,13 @@ mutable struct LOD <: AbstractObject3D
     _camera_levels::WeakKeyDict{AbstractCamera,Int}
     _manual_level::Int
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-LOD(args::Vararg{Any,12}) = LOD(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+LOD(args::Vararg{Any,12}) = LOD(args..., 0.0, Layers())
+LOD(args::Vararg{Any,13}) = LOD(args..., Layers())
 
 LOD(position, rotation, scale, parent, children, visible, name, id, levels) =
     LOD(position, rotation, scale, parent, children, visible, name, id, levels, true)
@@ -687,10 +706,13 @@ mutable struct Bone <: AbstractObject3D
     name::String
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-Bone(args::Vararg{Any,8}) = Bone(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+Bone(args::Vararg{Any,8}) = Bone(args..., 0.0, Layers())
+Bone(args::Vararg{Any,9}) = Bone(args..., Layers())
 
 function Bone(; name="Bone")
     Bone(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
@@ -748,10 +770,13 @@ mutable struct SkinnedMesh <: AbstractObject3D
     bind_matrix::Mat4{Float64}
     bind_matrix_inverse::Mat4{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
+    layers::Layers         # three.js Object3D.layers
 end
 
-# Field layout before `render_order` was added (three.js default 0).
-SkinnedMesh(args::Vararg{Any,20}) = SkinnedMesh(args..., 0.0)
+# Field layouts before `render_order` and `layers` were added (three.js
+# defaults 0 and channel 0 only).
+SkinnedMesh(args::Vararg{Any,20}) = SkinnedMesh(args..., 0.0, Layers())
+SkinnedMesh(args::Vararg{Any,21}) = SkinnedMesh(args..., Layers())
 
 function SkinnedMesh(geometry, material, skeleton::Skeleton,
                      skin_indices, skin_weights; name="SkinnedMesh",
@@ -1229,7 +1254,7 @@ function _skinned_render_mesh(sm::SkinnedMesh)
     Mesh(Vec3(), Euler(), scale, nothing, AbstractObject3D[],
          sm.visible, sm.name, sm.id, geo, sm.material,
          nothing, sm.cast_shadow, sm.receive_shadow, Float64[], String[],
-         sm.render_order, _ancestor_group_order(sm))
+         sm.render_order, _ancestor_group_order(sm), sm.layers)
 end
 
 function _skinned_normal_output_length(geo::BufferGeometry)
@@ -1326,6 +1351,7 @@ function _update_skinned_render_mesh!(proxy::Mesh, sm::SkinnedMesh,
     proxy.receive_shadow = sm.receive_shadow
     proxy.render_order = sm.render_order
     proxy._render_group_order = _ancestor_group_order(sm)
+    proxy.layers = sm.layers
     empty!(proxy.morph_target_influences)
     empty!(proxy.morph_target_names)
     return proxy
@@ -1429,7 +1455,8 @@ function _morph_render_mesh(mesh::Mesh, scratch)
                 AbstractObject3D[], mesh.visible, mesh.name, mesh.id,
                 _morph_render_geometry(mesh, scratch), mesh.material,
                 mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
-                Float64[], String[], mesh.render_order, mesh._render_group_order)
+                Float64[], String[], mesh.render_order, mesh._render_group_order,
+                mesh.layers)
 end
 
 function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)
@@ -1447,6 +1474,7 @@ function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)
     posed.receive_shadow = mesh.receive_shadow
     posed.render_order = mesh.render_order
     posed._render_group_order = mesh._render_group_order
+    posed.layers = mesh.layers
     return posed
 end
 
@@ -1557,8 +1585,23 @@ end
     return _ancestor_group_order(obj)
 end
 
-@inline _render_order_key(obj::AbstractObject3D) =
+@inline _render_order_key_of(obj::AbstractObject3D) =
     (_render_group_order(obj), _node_render_order(obj))
+
+# Drawable lists such as render!'s primitives are abstractly typed; branching
+# over the drawable types keeps the key tuple from being boxed by a dynamic
+# call per object.
+@inline function _render_order_key(obj::AbstractObject3D)
+    obj isa Mesh && return _render_order_key_of(obj)
+    obj isa InstancedMesh && return _render_order_key_of(obj)
+    obj isa Sprite && return _render_order_key_of(obj)
+    obj isa LineObject && return _render_order_key_of(obj)
+    obj isa LineSegments && return _render_order_key_of(obj)
+    obj isa LineLoop && return _render_order_key_of(obj)
+    obj isa PointsObject && return _render_order_key_of(obj)
+    obj isa SkinnedMesh && return _render_order_key_of(obj)
+    return _render_order_key_of(obj)::NTuple{2,Float64}
+end
 
 @inline _render_order_key(obj::AbstractObject3D, sorted::Bool) =
     sorted ? _render_order_key(obj) : (0.0, 0.0)
@@ -1654,11 +1697,15 @@ const _OBJECT_COPIED_VECTORS = (:morph_target_influences, :morph_target_names,
 # A material array is sliced as well (Mesh.js:126, Line.js:107, Points.js:85).
 @inline _object_copy_value(name::Symbol, value) =
     name in _OBJECT_COPIED_VECTORS ? copy(value) :
+    name === :layers ? Layers(value.mask) :
     name === :material && value isa AbstractVector ? copy(value) : value
 
 function _copy_object_fields!(dest::T, source::T) where {T<:AbstractObject3D}
     for name in fieldnames(T)
         name in _OBJECT_COPY_LINK_FIELDS && continue
+        # three.js copies `layers.mask` into the destination's own Layers
+        # (Object3D.js:1622); `_copy_object_layers!` does that.
+        name === :layers && continue
         _object_copy_skips_field(dest, name) && continue
         setfield!(dest, name, _object_copy_value(name, getfield(source, name)))
     end
