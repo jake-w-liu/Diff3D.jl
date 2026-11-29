@@ -496,6 +496,42 @@ end
     ShadeVtx(vp, wp, wn, uv, uv2, vc)
 end
 
+# World tangents and bitangents (three.js vTangent, vBitangent) of a face's vertices, from
+# the shaded vertices `tri` (their world normals).
+@inline function _face_vertex_tangents(tangents::BufferAttribute, i1::Int, i2::Int, i3::Int,
+                                       tri::Vector{ShadeVtx}, world_mat::Mat4)
+    @inbounds begin
+        T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, tri[1].wn)
+        T2, B2 = _vertex_tangent_frame(tangents, i2, world_mat, tri[2].wn)
+        T3, B3 = _vertex_tangent_frame(tangents, i3, world_mat, tri[3].wn)
+    end
+    return (T1, T2, T3, B1, B2, B3)
+end
+
+# The face tangents at the vertices of one near-clipped sub-triangle: clipping makes each
+# vertex an affine combination of the face's vertices, recovered from its world position,
+# so interpolating these is the perspective-correct interpolation of the face's varyings.
+@inline function _clipped_vertex_tangents(face::NTuple{6,Vec3{Float64}}, tri::Vector{ShadeVtx},
+                                          q1::Vec3, q2::Vec3, q3::Vec3)
+    @inbounds p1, p2, p3 = tri[1].wp, tri[2].wp, tri[3].wp
+    (q1 === p1 && q2 === p2 && q3 === p3) && return face
+    e1 = p2 - p1; e2 = p3 - p1
+    d11 = dot(e1, e1); d12 = dot(e1, e2); d22 = dot(e2, e2)
+    den = d11 * d22 - d12 * d12
+    function at(q)
+        den == 0 && return (face[1], face[4])
+        r = q - p1
+        r1 = dot(r, e1); r2 = dot(r, e2)
+        b2 = (d22 * r1 - d12 * r2) / den
+        b3 = (d11 * r2 - d12 * r1) / den
+        b1 = 1.0 - b2 - b3
+        return (face[1] * b1 + face[2] * b2 + face[3] * b3,
+                face[4] * b1 + face[5] * b2 + face[6] * b3)
+    end
+    T1, B1 = at(q1); T2, B2 = at(q2); T3, B3 = at(q3)
+    return (T1, T2, T3, B1, B2, B3)
+end
+
 function _clip_near_attr!(out::Vector{ShadeVtx}, verts::Vector{ShadeVtx}, n::Int, near)
     empty!(out)
     @inbounds for i in 1:n
@@ -583,7 +619,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4(), orthographic::Bool=false) where {M<:AbstractMaterial}
+        inv_world::Mat4=Mat4(), orthographic::Bool=false,
+        vertex_tangents=nothing) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -597,7 +634,7 @@ end
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
             normal_sign=normal_sign, inv_world=inv_world,
-            orthographic=orthographic)
+            orthographic=orthographic, vertex_tangents=vertex_tangents)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -611,7 +648,7 @@ end
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
         normal_sign=normal_sign, inv_world=inv_world,
-        orthographic=orthographic)
+        orthographic=orthographic, vertex_tangents=vertex_tangents)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -628,7 +665,8 @@ end
         blend::Bool=false,
         normal_sign::Float64=1.0,
         inv_world::Mat4=Mat4(),
-        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
+        orthographic::Bool=false,
+        vertex_tangents=nothing) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -697,27 +735,46 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
+    # Front faces take three.js r186's tangent frame (normal_fragment_begin.glsl.js): the
+    # interpolated tangent attribute, or getTangentFrame's cotangent frame of the UVs with
+    # this triangle's window winding (`area` is the window-space, y-up signed area). Back
+    # faces keep the 2.1 frame.
+    r186_frame = normal_sign > 0
+    winding = positive_area ? 1.0 : -1.0
+    zero_seed = (wp1 - wp1, wp1 - wp1, 0.0, 0.0, 0.0, 0.0)
     normal_seed_valid = false
     normal_tangent = Vec3(0.0, 0.0, 0.0)
     normal_handedness = 0.0
+    normal_cotangent = zero_seed
     if has_normalmap
         normal_uvs = _texture_uv_set(normal_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        normal_seed_valid, normal_tangent, normal_handedness =
-            _normal_map_tangent_seed(wp1, wp2, wp3, normal_uvs[1], normal_uvs[2],
-                                     normal_uvs[3])
+        if r186_frame
+            tuv = _transformed_uvs(normal_map, normal_uvs)
+            normal_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
+        else
+            normal_seed_valid, normal_tangent, normal_handedness =
+                _normal_map_tangent_seed(wp1, wp2, wp3, normal_uvs[1], normal_uvs[2],
+                                         normal_uvs[3])
+        end
     end
     clearcoat_seed_valid = false
     clearcoat_tangent = Vec3(0.0, 0.0, 0.0)
     clearcoat_handedness = 0.0
+    clearcoat_cotangent = zero_seed
     if has_clearcoat_map
         clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        clearcoat_seed_valid, clearcoat_tangent, clearcoat_handedness =
-            _normal_map_tangent_seed(wp1, wp2, wp3, clearcoat_uvs[1],
-                                     clearcoat_uvs[2], clearcoat_uvs[3])
+        if r186_frame
+            tuv = _transformed_uvs(clearcoat_map, clearcoat_uvs)
+            clearcoat_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
+        else
+            clearcoat_seed_valid, clearcoat_tangent, clearcoat_handedness =
+                _normal_map_tangent_seed(wp1, wp2, wp3, clearcoat_uvs[1],
+                                         clearcoat_uvs[2], clearcoat_uvs[3])
+        end
     end
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
@@ -792,16 +849,38 @@ end
                 # perturbation, or the clearcoatNormalMap-perturbed one
                 # (clearcoat_normal_fragment_begin/maps.glsl.js).
                 clearcoat_n = wn
-                if clearcoat_seed_valid
+                attr_t = attr_b = wn
+                if vertex_tangents !== nothing && r186_frame
+                    vt = vertex_tangents::NTuple{6,Vec3{Float64}}
+                    attr_t = _frame_unit(vt[1] * a0 + vt[2] * a1 + vt[3] * a2)
+                    attr_b = _frame_unit(vt[4] * a0 + vt[5] * a1 + vt[6] * a2)
+                end
+                if has_clearcoat_map && r186_frame
+                    cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
+                    clearcoat_n = vertex_tangents === nothing ?
+                        _apply_normal_map_cotangent(wn, clearcoat_map, cu, cv,
+                                                    clearcoat_cotangent, winding,
+                                                    material.clearcoat_normal_scale) :
+                        _normal_from_frame(wn, attr_t, attr_b, clearcoat_map, cu, cv,
+                                           material.clearcoat_normal_scale)
+                elseif clearcoat_seed_valid
                     cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
                     clearcoat_n = _apply_normal_map_tangent_seed(
                         wn, clearcoat_map, cu, cv, clearcoat_tangent,
                         clearcoat_handedness, material.clearcoat_normal_scale)
                 end
                 # normalMap perturbs the shading normal before lighting (same
-                # helper as the flat path); the tangent frame uses the UV set
+                # frame as the flat path); the tangent frame uses the UV set
                 # selected by the texture metadata.
-                if normal_seed_valid
+                if has_normalmap && r186_frame
+                    nu, nv = _map_uv(normal_map, u, v, u2, v2)
+                    wn = vertex_tangents === nothing ?
+                        _apply_normal_map_cotangent(wn, normal_map, nu, nv,
+                                                    normal_cotangent, winding,
+                                                    normal_scale) :
+                        _normal_from_frame(wn, attr_t, attr_b, normal_map, nu, nv,
+                                           normal_scale)
+                elseif normal_seed_valid
                     nu, nv = _map_uv(normal_map, u, v, u2, v2)
                     wn = _apply_normal_map_tangent_seed(wn, normal_map, nu, nv,
                                                         normal_tangent,
@@ -1407,6 +1486,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
     passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
+    tangents = _normal_map_tangents(geo, normal_map)
     for pass in passes, fi in _draw_face_range(geo)
         pass_side = pass == 1 ? :back : pass == 2 ? :front : side
         i1, i2, i3 = get_face(geo, fi)
@@ -1462,8 +1542,30 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
             sz[k] = log_depth ? _encode_log_depth(cv.w, inv_log_far) : cv.z * invw
             iw[k] = invw
         end
+        # The r186 normal-map frame of a front face with a tangent attribute: the world
+        # tangent and bitangent of each (possibly near-clipped) vertex.
+        face_tangents = tangents !== nothing && front_facing ?
+            _face_vertex_tangents(tangents, i1, i2, i3, tri, world_mat) : nothing
         @inbounds for k in 2:(m - 1)
-            if has_uv_maps
+            if has_uv_maps && face_tangents !== nothing
+                _rasterize_tri_smooth!(rt,
+                    sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
+                    sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,
+                    sx[k+1], sy[k+1], sz[k+1], iw[k+1], -clipped[k+1].vp.z, clipped[k+1].wp, clipped[k+1].wn, clipped[k+1].uv, clipped[k+1].uv2, clipped[k+1].vc,
+                    mat, lights, cam_pos, camera_view, mesh_shadow_fn,
+                    albedo_map, alpha_map,
+                    normal_map, roughness_map, metalness_map, specular_map,
+                    glossiness_map, physical_pbr_map,
+                    ao_map, emissive_map, light_map, normal_scale, mesh_clipping_planes;
+                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
+                    depth_test=depth_test, depth_write=depth_write,
+                    stamp=nothing, stamp_id=0,
+                    use_vertex_colors=use_vertex_colors, blend=blend,
+                    normal_sign=normal_sign, inv_world=inv_world,
+                    orthographic=ortho_dir !== nothing,
+                    vertex_tangents=_clipped_vertex_tangents(
+                        face_tangents, tri, clipped[1].wp, clipped[k].wp, clipped[k+1].wp))
+            elseif has_uv_maps
                 _rasterize_tri_smooth!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
                     sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,

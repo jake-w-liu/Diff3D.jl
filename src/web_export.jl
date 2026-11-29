@@ -6347,6 +6347,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_SRGB_TEXTURE_REWRITES...))
     viewer_features.dfg_lut &&
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
+    get(viewer_features, :normal_maps, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_NORMAL_MAP_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6632,14 +6634,32 @@ const _WEB_DFG_LUT_REWRITES = (
             "      if(dfgLutEnabled) bindTextureUnit(dfgLutTextureUnit,gl.TEXTURE_2D,dfgLutTex);\n",
 )
 
+# three.js r186 normal-map tangent frames, for exports with a normal or clearcoat normal map
+# on a mesh. Without a tangent attribute a front face takes getTangentFrame
+# (normalmap_pars_fragment.glsl.js:16-37) on the world position, which the view rotation
+# carries to three.js's view-space form: T and B share one scale, so the frame is neither
+# orthogonal nor unit length. Back faces keep the 2.1 frame. With tangents, the clearcoat
+# normal map uses them only when a normal map is set too (USE_TANGENT, WebGLPrograms.js
+# vertexTangents); otherwise tbn2 is getTangentFrame of the clearcoat UV.
+const _WEB_NORMAL_MAP_REWRITES = (
+    "  uniform float uFlatShading;\n" =>
+        "  uniform float uFlatShading;\n" *
+            "  mat3 tangentFrame(vec3 n, vec2 uv){ vec3 q0=dFdx(vWorld), q1=dFdy(vWorld); vec2 st0=dFdx(uv), st1=dFdy(uv); vec3 q1perp=cross(q1,n), q0perp=cross(n,q0); vec3 T=q1perp*st0.x+q0perp*st1.x; vec3 B=q1perp*st0.y+q0perp*st1.y; float det=max(dot(T,T),dot(B,B)); float scale=det==0.0?0.0:inversesqrt(det); return mat3(T*scale,B*scale,n); }\n",
+    " vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }" =>
+        " if(gl_FrontFacing) return normalize(tangentFrame(n,uv)*map); vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }",
+    "map.xy*=uClearcoatNormalScale; if(uUseTangents==1){" =>
+        "map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){",
+)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
-                                 srgb_textures=false, dfg_lut=false)
+                                 srgb_textures=false, dfg_lut=false, normal_maps=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
     shadow_settings::Bool
     dfg_lut::Bool
     const textures::_WebTextureRegistry
+    normal_maps::Bool
 end
 
 # Which of the rewrite groups above an export needs. Like
@@ -6647,7 +6667,7 @@ end
 # including LOD levels, so it may include a group the page leaves unused but never
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
-    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
+    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry(), false)
     camera_offsets = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
@@ -6657,7 +6677,8 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                       (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
-            camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut)
+            camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
+            normal_maps=scan.normal_maps)
 end
 
 function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
@@ -6693,6 +6714,9 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         end
     elseif mat isa AbstractMaterial
         triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        triangles && (_web_material_normal_texture(mat) !== nothing ||
+                      _web_material_clearcoat_normal_texture(mat) !== nothing) &&
+            (scan.normal_maps = true)
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -6711,7 +6735,7 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = false
+    probes = shadow_settings = offsets = srgb = dfg = normal_maps = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6731,10 +6755,13 @@ function _web_data_viewer_features(data_json::AbstractString)
         for obj in _web_json_list(case, "objects")
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
+            obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
+                ((get(obj, "normalTexture", nothing) !== nothing && !haskey(obj, "bumpScale")) ||
+                 get(obj, "clearcoatNormalTexture", nothing) !== nothing) && (normal_maps = true)
         end
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
-            srgb_textures=srgb, dfg_lut=dfg)
+            srgb_textures=srgb, dfg_lut=dfg, normal_maps=normal_maps)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
