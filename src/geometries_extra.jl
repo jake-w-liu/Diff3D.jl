@@ -3909,6 +3909,14 @@ function _Earcut(capacity::Int)
     return e
 end
 
+# Empty a workspace for the next polygon, keeping the capacity of its arrays
+# (callers that triangulate many small polygons reuse one workspace).
+function _ec_reset!(e::_Earcut)
+    empty!(e.i); empty!(e.x); empty!(e.y); empty!(e.prev); empty!(e.next)
+    empty!(e.z); empty!(e.prevz); empty!(e.nextz); empty!(e.steiner); empty!(e.triangles)
+    return e
+end
+
 # createNode (earcut.js:653-664)
 function _ec_create!(e::_Earcut, i::Int, x::Float64, y::Float64)
     push!(e.i, i); push!(e.x, x); push!(e.y, y)
@@ -4456,12 +4464,18 @@ end
 # earcut (earcut.js:5-43) on flat coordinates with 0-based hole start vertices.
 # Returns 0-based vertex indices, three per triangle.
 function _earcut(data::Vector{Float64}, hole_starts::Vector{Int}, dim::Int)
+    e = _Earcut(length(data) ÷ dim + 4 * length(hole_starts) + 8)
+    sizehint!(e.triangles, 3 * (length(data) ÷ dim + 2 * length(hole_starts)))
+    return _earcut!(e, data, hole_starts, dim)
+end
+
+# _earcut in the empty workspace `e`; the result is e.triangles, valid until
+# the workspace is reset.
+function _earcut!(e::_Earcut, data::Vector{Float64}, hole_starts::Vector{Int}, dim::Int)
     has_holes = !isempty(hole_starts)
     outer_len = has_holes ? hole_starts[1] * dim : length(data)
-    e = _Earcut(length(data) ÷ dim + 4 * length(hole_starts) + 8)
     outer = _ec_linked_list!(e, data, 0, outer_len, dim, true)
     (outer == 0 || e.next[outer] == e.prev[outer]) && return e.triangles
-    sizehint!(e.triangles, 3 * (length(data) ÷ dim + 2 * length(hole_starts)))
     has_holes && (outer = _ec_eliminate_holes!(e, data, hole_starts, outer, dim))
     min_x = 0.0
     min_y = 0.0

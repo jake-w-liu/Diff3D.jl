@@ -95,6 +95,8 @@ include("loaders_extra.jl")
 include("loaders_formats.jl")
 include("loaders_mesh_formats.jl")
 include("loaders_image_formats.jl")
+include("loaders_scene_formats.jl")
+include("loaders_fbx.jl")
 include("loaders_usd.jl")
 
 # ========================== Utilities and modifiers ==========================
@@ -399,6 +401,9 @@ export
     load_hdr_cube_texture, load_ultrahdr, UltraHDRLoader,
     meshopt_decode_vertex_buffer, meshopt_decode_index_buffer,
     meshopt_decode_index_sequence, meshopt_decode_gltf_buffer, load_ktx, KTXLoader,
+    ColladaJoint, ColladaKinematics, collada_joint_value, collada_set_joint_value!,
+    parse_kmz, load_kmz, KMZLoader, parse_lwo, load_lwo, LWOLoader, LWOAsset,
+    parse_fbx, load_fbx, FBXLoader, FBXAsset,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,
