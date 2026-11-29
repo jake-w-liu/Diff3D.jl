@@ -2374,26 +2374,48 @@ end
 # b_k·iw_k (constant over the triangle), so
 # dn = da_1·(wn2 - wn1) + da_2·(wn3 - wn1) is exactly zero when the vertex normals agree
 # (flat and constant-normal surfaces keep their roughness bit for bit), and
-# dN = (q - N·(N·q))/(iw·|n|) with q = iw·dn. `_geometry_roughness_seed` forms the
-# per-triangle constants once; `_geometry_roughness` evaluates one pixel from the
-# interpolated normal `n`, its unit form `N` and the perspective weights a1, a2 and iw.
-@inline function _geometry_roughness_seed(wn1::Vec3, wn2::Vec3, wn3::Vec3, iw1, iw2, iw3,
-                                          db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy)
+# dN = (q - N·(N·q))/(iw·|n|) with q = iw·dn. The view transform R is linear, so
+# R·(q - N·(N·q)) = R·q - (R·N)·(N·q), with R·q from R·(wn2 - wn1) and R·(wn3 - wn1) and
+# R·N = (a0·R·wn1 + a1·R·wn2 + a2·R·wn3)/|n|: `_geometry_roughness_seed` forms these
+# per-triangle constants once (zeros when `active` is false), and `_geometry_roughness`
+# evaluates one pixel from the interpolated normal `n`, its unit form `N` and the
+# perspective weights a0, a1, a2 and iw with no matrix product.
+@inline _plain_dot(a::Vec3, b::Vec3) = a.x * b.x + a.y * b.y + a.z * b.z
+
+# The seed's view-space vectors; skipped (same element type, zero) for surfaces that do not
+# take geometryRoughness, so other materials pay no per-triangle matrix products.
+@inline function _view_direction_or_zero(active::Bool, m::Mat4{M}, d::Vec3{T}) where {M,T}
+    active && return mat4_transform_direction(m, d)
+    z = zero(promote_type(M, T))
+    return Vec3(z, z, z)
+end
+
+@inline function _geometry_roughness_seed(active::Bool, wn1::Vec3, wn2::Vec3, wn3::Vec3,
+                                          iw1, iw2, iw3, db0_dx, db1_dx, db2_dx,
+                                          db0_dy, db1_dy, db2_dy, camera_view::Mat4)
     c1x = db1_dx * iw2; c2x = db2_dx * iw3
     c1y = db1_dy * iw2; c2y = db2_dy * iw3
-    return (wn2 - wn1, wn3 - wn1, c1x, c2x, db0_dx * iw1 + c1x + c2x,
+    d21 = wn2 - wn1; d31 = wn3 - wn1
+    rw1 = _view_direction_or_zero(active, camera_view, wn1)
+    rw2 = _view_direction_or_zero(active, camera_view, wn2)
+    rw3 = _view_direction_or_zero(active, camera_view, wn3)
+    rd21 = _view_direction_or_zero(active, camera_view, d21)
+    rd31 = _view_direction_or_zero(active, camera_view, d31)
+    return (d21, d31, rd21, rd31, rw1, rw2, rw3, c1x, c2x, db0_dx * iw1 + c1x + c2x,
             c1y, c2y, db0_dy * iw1 + c1y + c2y)
 end
 
-@inline function _geometry_roughness(seed, n::Vec3, N::Vec3, a1, a2, iw,
-                                     camera_view::Mat4)
-    d21, d31, c1x, c2x, cx, c1y, c2y, cy = seed
-    s = iw * dot(n, N)                     # iw·|n|
+@inline function _geometry_roughness(seed, n::Vec3, N::Vec3, a0, a1, a2, iw)
+    d21, d31, rd21, rd31, rw1, rw2, rw3, c1x, c2x, cx, c1y, c2y, cy = seed
+    len = _plain_dot(n, N)                 # |n|
+    s = iw * len
     (s > 0 && isfinite(s)) || return zero(s)
-    qx = d21 * (c1x - a1 * cx) + d31 * (c2x - a2 * cx)
-    qy = d21 * (c1y - a1 * cy) + d31 * (c2y - a2 * cy)
-    tx = mat4_transform_direction(camera_view, qx - N * dot(N, qx))
-    ty = mat4_transform_direction(camera_view, qy - N * dot(N, qy))
+    ux = c1x - a1 * cx; vx = c2x - a2 * cx
+    uy = c1y - a1 * cy; vy = c2y - a2 * cy
+    e1 = _plain_dot(N, d21); e2 = _plain_dot(N, d31)
+    rn = (rw1 * a0 + rw2 * a1 + rw3 * a2) / len   # R·N
+    tx = rd21 * ux + rd31 * vx - rn * (e1 * ux + e2 * vx)
+    ty = rd21 * uy + rd31 * vy - rn * (e1 * uy + e2 * vy)
     g = max(max(abs(tx.x), abs(ty.x)), max(abs(tx.y), abs(ty.y)),
             max(abs(tx.z), abs(ty.z))) / s
     return isfinite(g) ? g : zero(g)

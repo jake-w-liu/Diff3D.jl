@@ -794,8 +794,9 @@ end
     # The mapped shading forms these pixels take do not validate the material per pixel.
     geometry_rough && _validate_material_parameters(material)
     pixel_scale = _render_pixel_scale(rt.view_state)
-    geometry_seed = _geometry_roughness_seed(wn1, wn2, wn3, iw1, iw2, iw3, db0_dx, db1_dx,
-                                             db2_dx, db0_dy, db1_dy, db2_dy)
+    geometry_seed = _geometry_roughness_seed(geometry_rough, wn1, wn2, wn3, iw1, iw2, iw3,
+                                             db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                                             camera_view)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -831,8 +832,8 @@ end
             n_unit = normalize(n_interp)
             wn = n_unit * normal_sign
             geo_g = geometry_rough ?
-                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a1, a2, iw,
-                                            camera_view)) * pixel_scale : 0.0
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a0, a1, a2,
+                                            iw)) * pixel_scale : 0.0
             vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                         a0*vc1.g + a1*vc2.g + a2*vc3.g,
                         a0*vc1.b + a1*vc2.b + a2*vc3.b)
@@ -1311,8 +1312,9 @@ end
               _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
     db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
               _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
-    geometry_seed = _geometry_roughness_seed(wn1, wn2, wn3, iw1, iw2, iw3, db0_dx, db1_dx,
-                                             db2_dx, db0_dy, db1_dy, db2_dy)
+    geometry_seed = _geometry_roughness_seed(geometry_rough, wn1, wn2, wn3, iw1, iw2, iw3,
+                                             db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                                             camera_view)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1347,8 +1349,8 @@ end
             wn = n_unit * normal_sign
             vd = _direction_between(wp, cam_pos)
             geo_g = geometry_rough ?
-                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a1, a2, iw,
-                                            camera_view)) * pixel_scale : 0.0
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a0, a1, a2,
+                                            iw)) * pixel_scale : 0.0
             if material isa MeshDepthMaterial
                 col = _depth_material_fragment_color(
                     material, fragment_view_depth, orthographic)
