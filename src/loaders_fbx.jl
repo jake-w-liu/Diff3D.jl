@@ -59,32 +59,8 @@ _fbx_get(::Any, ::String) = nothing
 _fbx_has(o::_FBXObj, key::String) = haskey(o.index, key)
 _fbx_has(::Any, ::String) = false
 
-# CanonicalNumericIndexString below 2^32 - 1 (an array index).
-function _fbx_index_key(k::String)
-    n = ncodeunits(k)
-    (1 <= n <= 10) || return -1
-    b = codeunits(k)
-    (b[1] == UInt8('0') && n > 1) && return -1
-    v = 0
-    @inbounds for c in b
-        UInt8('0') <= c <= UInt8('9') || return -1
-        v = 10v + Int(c - UInt8('0'))
-    end
-    return v < 4294967295 ? v : -1
-end
-
 # Keys in JavaScript property order (OrdinaryOwnPropertyKeys).
-function _fbx_keys(o::_FBXObj)
-    indexed = Tuple{Int,String}[]
-    rest = String[]
-    for k in o.keys
-        v = _fbx_index_key(k)
-        v >= 0 ? push!(indexed, (v, k)) : push!(rest, k)
-    end
-    isempty(indexed) && return rest
-    sort!(indexed; by=first)
-    return vcat(String[k for (_, k) in indexed], rest)
-end
+_fbx_keys(o::_FBXObj) = _js_key_order(o.keys)
 
 # Number.prototype.toString for a double (property keys of non-integer ids).
 function _fbx_js_number_string(x::Float64)
@@ -132,10 +108,7 @@ _fbx_isnumber(v) = v isa Real && !(v isa Bool)
 # TextDecoder('utf-8').decode: a leading BOM is dropped and malformed
 # sequences become U+FFFD.
 function _fbx_decode_text(bytes::AbstractVector{UInt8})
-    first = firstindex(bytes)
-    n = length(bytes)
-    start = (n >= 3 && bytes[first] == 0xef && bytes[first + 1] == 0xbb && bytes[first + 2] == 0xbf) ? 3 : 0
-    s = String(bytes[(first + start):lastindex(bytes)])
+    s = String(_has_utf8_bom(bytes) ? bytes[4:end] : bytes[1:end])
     return isvalid(s) ? s : _utf8_replace_invalid(s)
 end
 
@@ -419,16 +392,25 @@ function _fbx_parse_binary(bytes::Vector{UInt8})
         node === nothing ? (closed = true) : _fbx_set!(tree, _fbx_name_key(node), node)
     end
     # The top-level node list ends with a null record, which three.js reads
-    # only when more than the footer follows it. A file cut within 176 bytes
-    # after a top-level node has no null record there, and three.js returns
-    # the nodes before the cut (Diff3D-only: an error).
+    # only when more than the footer follows it, and never checks. Diff3D
+    # accepts what writers produce: the null record, a footer (its last 16
+    # bytes are the FBX footer magic) without one, or nothing at all after
+    # the last node. Other trailing bytes are a record cut short, which
+    # three.js skips silently (Diff3D-only: an error).
     if !closed
         head = version >= 7500 ? 25 : 13
-        (r.offset + head <= length(bytes) && all(iszero, view(bytes, (r.offset + 1):(r.offset + head)))) ||
-            _fbx_error("the file is truncated: its node list ends at offset $(r.offset) without the null record that closes it")
+        rest = length(bytes) - r.offset
+        null_record = rest >= head && all(iszero, view(bytes, (r.offset + 1):(r.offset + head)))
+        footer = rest >= 16 && view(bytes, (length(bytes) - 15):length(bytes)) == _FBX_FOOTER_MAGIC
+        rest == 0 || null_record || footer ||
+            _fbx_error("the file is truncated: its node list ends at offset $(r.offset) with $rest bytes that are neither a null record nor the footer")
     end
     return tree
 end
+
+# The last 16 bytes of the footer the FBX SDK writes.
+const _FBX_FOOTER_MAGIC = UInt8[0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e,
+                                0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b]
 
 # ========================== ASCII reader ==========================
 # TextParser (FBXLoader.js:3452-3783). The regular expressions are matched
@@ -798,6 +780,10 @@ mutable struct _FBXState
     skinned::Vector{Tuple{SkinnedMesh,Any}}         # each SkinnedMesh and its _FBXGeometry
     texture_source::IdDict{Any,String}              # each built Texture or CubeTexture => its image file, or "embedded"
     env_source::IdDict{Any,Texture}                 # each environment CubeTexture => the equirectangular Texture
+    material_name::Dict{Int64,String}               # Material id => material.name
+    material_names::IdDict{AbstractObject3D,String} # each Mesh, SkinnedMesh or Line => its material's name
+    texture_names::IdDict{Any,String}               # each Texture or CubeTexture => texture.name
+    geometry_names::IdDict{BufferGeometry,String}   # each geometry => geo.name
 end
 
 _fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
@@ -892,13 +878,22 @@ function _fbx_vec3(v, what::AbstractString)
 end
 
 # getEulerOrder (FBXLoader.js:4585-4608): the three.js intrinsic order of an
-# FBX extrinsic RotationOrder (6, spheric XYZ, reads as 0).
+# FBX extrinsic RotationOrder (6, spheric XYZ, reads as 0). Any other value
+# gives `enums[order]`, undefined, returned as `nothing`: the static
+# transform then uses ZYX (`eulerOrder || defaultEulerOrder`, 4501) and the
+# rotation tracks Euler's default XYZ (`euler.set(x, y, z, undefined)`, 3135).
 const _FBX_EULER_ORDERS = (:ZYX, :YZX, :XZY, :ZXY, :YXZ, :XYZ)
 function _fbx_euler_order(v)
-    n = _fbx_truthy(v) ? _fbx_number(v) : 0.0
-    n === nothing && _fbx_error("RotationOrder is not a number (got $(repr(v)))")
-    n == 6 && return :ZYX
-    (isinteger(n) && 0 <= n <= 5) || _fbx_error("RotationOrder $(repr(v)) is not one of the FBX orders 0-6")
+    _fbx_truthy(v) || return :ZYX          # order || 0
+    v === true && return nothing           # enums[true]
+    if v isa AbstractString                # enums["1"] is element 1; "01", " 1" and "6" name none
+        k = findfirst(==(String(v)), ("0", "1", "2", "3", "4", "5"))
+        return k === nothing ? nothing : _FBX_EULER_ORDERS[k]
+    end
+    n = _fbx_number(v)
+    n === nothing && return nothing
+    n == 6 && return :ZYX                  # order === 6
+    (isinteger(n) && 0 <= n <= 5) || return nothing
     return _FBX_EULER_ORDERS[Int(n) + 1]
 end
 
@@ -940,30 +935,13 @@ _fbx_model_name(attr_name) = _fbx_truthy(attr_name) ? _fbx_sanitize_name(attr_na
 
 # Color.fromArray(value) then colorSpaceToWorking(..., SRGBColorSpace)
 # (ColorManagement.js:205-209).
-_fbx_srgb_to_linear(c::Float64) = c < 0.04045 ? c * 0.0773993808 : (c * 0.9478672986 + 0.0521327014)^2.4
 function _fbx_color(v, what::AbstractString)
     c = _fbx_vec3(v isa AbstractVector ? v : (v === nothing ? nothing : v), what)
     c === nothing && _fbx_error("$what is not a colour (got $(repr(v)))")
-    return Color3(_fbx_srgb_to_linear(c.x), _fbx_srgb_to_linear(c.y), _fbx_srgb_to_linear(c.z))
+    return Color3(_threejs_srgb_to_linear(c.x), _threejs_srgb_to_linear(c.y), _threejs_srgb_to_linear(c.z))
 end
 
 # ========================== Transforms ==========================
-
-# Matrix4.lookAt (Matrix4.js) with three.js's degenerate-direction handling.
-function _fbx_look_at_rotation(eye::Vec3, target::Vec3, up::Vec3)
-    z = eye - target
-    dot(z, z) == 0 && (z = Vec3(z.x, z.y, 1.0))
-    z = z / norm(z)
-    x = cross(up, z)
-    if dot(x, x) == 0
-        z = abs(up.z) == 1 ? Vec3(z.x + 0.0001, z.y, z.z) : Vec3(z.x, z.y, z.z + 0.0001)
-        z = z / norm(z)
-        x = cross(up, z)
-    end
-    x = x / norm(x)
-    y = cross(z, x)
-    return Mat4((x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0))
-end
 
 _fbx_translation(v::Vec3) = mat4_translation(v.x, v.y, v.z)
 
@@ -1260,8 +1238,8 @@ function _fbx_set_look_at!(st::_FBXState, model::AbstractObject3D, node::_FBXObj
             push!(targets, (model, pos))
         else
             eye_order = model isa AbstractCamera || model isa AbstractLight
-            m = eye_order ? _fbx_look_at_rotation(Vec3(), pos, Vec3(0.0, 1.0, 0.0)) :
-                            _fbx_look_at_rotation(pos, Vec3(), Vec3(0.0, 1.0, 0.0))
+            m = eye_order ? mat4_look_at_rotation(Vec3(), pos, Vec3(0.0, 1.0, 0.0)) :
+                            mat4_look_at_rotation(pos, Vec3(), Vec3(0.0, 1.0, 0.0))
             _fbx_set_quaternion!(model, quat_from_rotation_matrix(m))
         end
     end
@@ -1309,7 +1287,7 @@ function _fbx_global_settings!(st::_FBXState)
         c = _fbx_vec3(_fbx_pvalue(gs, "AmbientColor"), "GlobalSettings AmbientColor")
         c === nothing && _fbx_error("GlobalSettings AmbientColor is not three finite numbers")
         if c.x != 0 || c.y != 0 || c.z != 0
-            color = Color3(_fbx_srgb_to_linear(c.x), _fbx_srgb_to_linear(c.y), _fbx_srgb_to_linear(c.z))
+            color = Color3(_threejs_srgb_to_linear(c.x), _threejs_srgb_to_linear(c.y), _threejs_srgb_to_linear(c.z))
             add!(st.root, AmbientLight(; color, intensity=1.0, name=""))
         end
     end
@@ -1383,6 +1361,7 @@ mutable struct _FBXTexture
     srgb::Bool
     built::Union{Nothing,Texture}
     cube::Union{Nothing,CubeTexture}
+    name::String                       # texture.name = textureNode.attrName (417)
 end
 
 # Two numbers of a texture Scaling or Translation. An ASCII file keeps a
@@ -1405,7 +1384,8 @@ function _fbx_parse_textures(st::_FBXState, images)
         wrap(key) = (p = _fbx_get(node, key); p === nothing || _fbx_is(_fbx_pvalue(node, key), 0)) ? :repeat : :clamp
         repeat = _fbx_has(node, "Scaling") ? _fbx_vec2_value(_fbx_pvalue(node, "Scaling"), "$what Scaling") : Vec2(1.0, 1.0)
         offset = _fbx_has(node, "Translation") ? _fbx_vec2_value(_fbx_pvalue(node, "Translation"), "$what Translation") : Vec2(0.0, 0.0)
-        out[id] = _FBXTexture(id, image, wrap("WrapModeU"), wrap("WrapModeV"), repeat, offset, false, nothing, nothing)
+        out[id] = _FBXTexture(id, image, wrap("WrapModeU"), wrap("WrapModeV"), repeat, offset, false, nothing, nothing,
+                              _fbx_attr_name(node))
     end
     return out
 end
@@ -1423,15 +1403,23 @@ function _fbx_decode_image(st::_FBXState, img::_FBXImage, what::String)
             _fbx_error("$what image \"$(img.name)\" could not be read: $(sprint(showerror, err))")
         end
     end
-    data = if _fbx_image_extension(img.name) == "tga" && !_is_png_bytes(bytes) && !_is_jpeg_bytes(bytes)
+    data = if _fbx_is_tiff_bytes(bytes)
+        # TIFF, as TIFFLoader decodes it (load_tiff).
+        _fmt_rethrow_as_argument(() -> _decode_tiff(bytes), "FBX: $what image \"$(img.name)\"")
+    elseif _fbx_image_extension(img.name) == "tga" && !_is_png_bytes(bytes) && !_is_jpeg_bytes(bytes)
         _fmt_rethrow_as_argument(() -> _decode_tga(bytes), "FBX: $what image \"$(img.name)\"")
     else
         (_is_png_bytes(bytes) || _is_jpeg_bytes(bytes)) ||
-            _fbx_error("$what image \"$(img.name)\" is not a PNG, JPEG or TGA image (Diff3D decodes no other kind)")
+            _fbx_error("$what image \"$(img.name)\" is not a PNG, JPEG, TGA or TIFF image (Diff3D decodes no other kind)")
         _fmt_rethrow_as_argument(() -> _decode_image_bytes(bytes, img.name), "FBX: $what image \"$(img.name)\"")
     end
     return data, source
 end
+
+# A classic TIFF header: "II*\0" (little-endian) or "MM\0*" (big-endian).
+_fbx_is_tiff_bytes(b::Vector{UInt8}) =
+    length(b) >= 4 && ((b[1] == 0x49 && b[2] == 0x49 && b[3] == 0x2a && b[4] == 0x00) ||
+                       (b[1] == 0x4d && b[2] == 0x4d && b[3] == 0x00 && b[4] == 0x2a))
 
 # The Diff3D texture for a material slot, built once per Texture node.
 function _fbx_texture(st::_FBXState, t::_FBXTexture)
@@ -1446,6 +1434,7 @@ function _fbx_texture(st::_FBXState, t::_FBXTexture)
     end
     generate_mipmaps!(tex)
     st.texture_source[tex] = source
+    st.texture_names[tex] = t.name
     t.built = tex
     return tex
 end
@@ -1459,6 +1448,7 @@ function _fbx_env_texture(st::_FBXState, t::_FBXTexture)
     cube = _fmt_with_context(() -> equirectangular_to_cubemap(tex; size=size(tex.data, 1)), "FBX: texture $(t.id) as an environment map")
     st.texture_source[cube] = st.texture_source[tex]
     st.env_source[cube] = tex
+    st.texture_names[cube] = t.name
     t.cube = cube
     return cube
 end
@@ -1505,6 +1495,10 @@ function _fbx_finite_value(v, what::String)
     return x
 end
 
+# The node's attrName, "" when it has none (three.js names an object
+# undefined then, or keeps its default "").
+_fbx_attr_name(node::_FBXObj) = (a = _fbx_get(node, "attrName"); a isa String ? a : "")
+
 _fbx_ptype(node, key) = (p = _fbx_get(node, key); p isa _FBXObj ? _fbx_get(p, "type") : nothing)
 
 # parseMaterials, parseMaterial and parseParameters (FBXLoader.js:502-750).
@@ -1534,6 +1528,7 @@ function _fbx_parse_materials(st::_FBXState, textures)
     out = Dict{Int64,Any}()
     for (id, node, kind, slots, alpha) in nodes
         out[id] = _fbx_build_material(st, id, node, kind, slots, alpha)
+        st.material_name[id] = _fbx_attr_name(node)   # material.name = materialNode.attrName (563)
     end
     return out
 end
@@ -1562,8 +1557,12 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
         opacity = has("Opacity") ? _fbx_parse_float_value(_fbx_pvalue(node, "Opacity"), "$what Opacity") : 1.0
     end
     transparent = opacity < 1.0 || alpha
-    # Opacity outside [0, 1] draws as its nearest bound in WebGL; Diff3D
-    # materials take only [0, 1].
+    # Diff3D materials take an opacity in [0, 1]. WebGL clamps the fragment
+    # alpha to [0, 1], so a clamped opacity draws the same, except above 1
+    # in a transparent material, whose alpha is opacity times the alpha
+    # map's (an opaque one draws with alpha 1, opaque_fragment).
+    (opacity > 1 && transparent) &&
+        _fbx_error("$what has the opacity $opacity, above 1, with an alpha map, which Diff3D's materials cannot draw")
     kw[:opacity] = clamp(opacity, 0.0, 1.0)
     kw[:transparent] = transparent
     has("ReflectionFactor") && (kw[:reflectivity] = _fbx_finite_value(_fbx_pvalue(node, "ReflectionFactor"), "$what ReflectionFactor"))
@@ -1575,12 +1574,18 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
             kw[:specular] = color_of("SpecularColor")
         end
     end
+    lambert_envmap = kind === :lambert && any(s -> first(s) === :envmap, slots)
     for (slot, t) in slots
         if slot === :envmap
             kw[:envmap] = _fbx_env_texture(st, t)
+        elseif kind === :lambert && slot === :specular_map
+            # MeshLambertMaterial reads specularMap only to scale the
+            # environment reflection (envmap_fragment); its lighting
+            # (RE_Direct_Lambert) ignores it. Without an envMap it has no
+            # effect and is dropped.
+            lambert_envmap &&
+                _fbx_error("$what is a Lambert material with a specular map and an environment map, which Diff3D's MeshLambertMaterial cannot draw")
         else
-            kind === :lambert && slot === :specular_map &&
-                _fbx_error("$what is a Lambert material with a specular map, which Diff3D's MeshLambertMaterial cannot draw")
             kw[slot] = _fbx_texture(st, t)
         end
     end
@@ -2093,6 +2098,7 @@ mutable struct _FBXGeometry
     skin_indices::Vector{NTuple{4,Int}}
     skin_weights::Vector{NTuple{4,Float64}}
     morph_names::Vector{String}
+    all_same_material::Int    # an AllSame material layer's 0-based index, or -1
 end
 
 # A LayerElement (parseNormals, parseUVs, parseVertexColors and
@@ -2158,7 +2164,7 @@ function _fbx_color_layer(node, what::String)
     end
     b = l.buffer
     @inbounds for i in eachindex(b)
-        (i - 1) % 4 < 3 && (b[i] = _fbx_srgb_to_linear(b[i]))
+        (i - 1) % 4 < 3 && (b[i] = _threejs_srgb_to_linear(b[i]))
     end
     return l
 end
@@ -2546,6 +2552,8 @@ function _fbx_mesh_geometry(st::_FBXState, id::Int64, node::_FBXObj, deformers)
     positions = _fbx_transform_positions!(_fbx_f32!(b.vertex, "$what positions"), transform, what)
     nv = length(positions) ÷ 3
     geo = BufferGeometry(positions, Float64[], Float64[], collect(1:nv), nv, nv ÷ 3)
+    # if ( geoNode.attrName ) geo.name = geoNode.attrName (1801)
+    st.geometry_names[geo] = _fbx_attr_name(node)
     isempty(b.colors) || set_attribute!(geo, :color, _fbx_f32!(b.colors, "$what colours"), 3)
     skin_indices = NTuple{4,Int}[]
     skin_weights = NTuple{4,Float64}[]
@@ -2576,8 +2584,15 @@ function _fbx_mesh_geometry(st::_FBXState, id::Int64, node::_FBXObj, deformers)
         end
         isempty(mi) || push!(geo.groups, (start ÷ 3 + 1, (length(mi) - start) ÷ 3, mi[end]))
     end
+    all_same = -1
+    if mat !== nothing && mat.mapping == 4 && !isempty(mat.buffer)
+        # Negative indices fall back to 0, as genBuffers does (2110-2115);
+        # three.js never reads this one, so another value is not an error.
+        v = mat.buffer[1]
+        all_same = !isinteger(v) ? -1 : v < 0 ? 0 : v < 2^31 ? Int(v) : -1
+    end
     names = _fbx_add_morph_targets!(st, geo, node, morphs, transform, what)
-    return _FBXGeometry(geo, skeleton, skin_indices, skin_weights, names)
+    return _FBXGeometry(geo, skeleton, skin_indices, skin_weights, names, all_same)
 end
 
 # addMorphTargets and genMorphGeometry (FBXLoader.js:2370-2446). The deltas
@@ -2648,7 +2663,7 @@ function _fbx_nurbs_geometry(id::Int64, node::_FBXObj)
     end
     pos = _fbx_f32!(flat, "$what points")
     return _FBXGeometry(BufferGeometry(pos, Float64[], Float64[], Int[], length(points), 0), nothing,
-                        NTuple{4,Int}[], NTuple{4,Float64}[], String[])
+                        NTuple{4,Int}[], NTuple{4,Float64}[], String[], -1)
 end
 
 # GeometryParser.parse (FBXLoader.js:1699-1728): every Geometry, in key
@@ -2660,6 +2675,8 @@ function _fbx_parse_geometries(st::_FBXState, deformers)
         type = _fbx_get(node, "attrType")
         out[id] = type == "Mesh" ? _fbx_mesh_geometry(st, id, node, deformers) :
                   type == "NurbsCurve" ? _fbx_nurbs_geometry(id, node) : nothing
+        # parseNurbsGeometry names no geometry.
+        type == "NurbsCurve" && (st.geometry_names[out[id].geometry] = "")
     end
     return out
 end
@@ -2668,9 +2685,9 @@ end
 
 # MeshPhongMaterial({ color: 0xcccccc }) and LineBasicMaterial({ color:
 # 0x3300ff }) through ColorManagement (sRGB hex to linear).
-_fbx_hex_color(h::Integer) = Color3(_fbx_srgb_to_linear(((h >> 16) & 255) / 255),
-                                    _fbx_srgb_to_linear(((h >> 8) & 255) / 255),
-                                    _fbx_srgb_to_linear((h & 255) / 255))
+_fbx_hex_color(h::Integer) = Color3(_threejs_srgb_to_linear(((h >> 16) & 255) / 255),
+                                    _threejs_srgb_to_linear(((h >> 8) & 255) / 255),
+                                    _threejs_srgb_to_linear((h & 255) / 255))
 
 function _fbx_mesh_object(st::_FBXState, g::_FBXGeometry, geo::BufferGeometry, material, range)
     names = g.morph_names
@@ -2708,11 +2725,15 @@ function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_
     g = nothing
     found = false
     materials = Any[]
+    names = String[]
     for child in conn.children
         if haskey(geometry_map, child.id)
             g = geometry_map[child.id]; found = true
         end
-        haskey(material_map, child.id) && push!(materials, material_map[child.id])
+        if haskey(material_map, child.id)
+            push!(materials, material_map[child.id])
+            push!(names, st.material_name[child.id])
+        end
     end
     g === nothing && _fbx_error(found ? "$what uses a geometry three.js does not build (a Shape, or one with no model)" :
                                         "$what has no geometry")
@@ -2720,7 +2741,10 @@ function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_
     # A material array only when several materials are connected (1394-1410);
     # the default material the groups may add below joins that array only.
     is_array = length(materials) > 1
-    isempty(materials) && push!(materials, MeshPhongMaterial(; color=_fbx_hex_color(0xcccccc)))
+    if isempty(materials)
+        push!(materials, MeshPhongMaterial(; color=_fbx_hex_color(0xcccccc)))
+        push!(names, "__DEFAULT")              # Loader.DEFAULT_MATERIAL_NAME
+    end
     if has_attribute(geo, :color)
         foreach(m -> push!(st.vertex_colors, m), materials)
     end
@@ -2732,7 +2756,7 @@ function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_
                 default = true
             end
         end
-        default && push!(materials, MeshPhongMaterial())
+        default && (push!(materials, MeshPhongMaterial()); push!(names, ""))
     end
     g.skeleton === nothing || _fbx_normalize_skin_weights!(g, what)
     if is_array && !isempty(geo.groups)
@@ -2741,11 +2765,20 @@ function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_
         for (s, c, m) in geo.groups
             range = (3s - 2):(3(s + c - 1))
             part = _dae_geometry_part(geo, range, true)
-            add!(holder, _fbx_mesh_object(st, g, part, materials[m + 1], range))
+            st.geometry_names[part] = st.geometry_names[geo]
+            obj = _fbx_mesh_object(st, g, part, materials[m + 1], range)
+            st.material_names[obj] = names[m + 1]
+            add!(holder, obj)
         end
         return holder
     end
-    return _fbx_mesh_object(st, g, geo, materials[1], nothing)
+    # A material array without groups: FBX draws the whole mesh with the
+    # AllSame layer's material (three.js draws nothing); otherwise the
+    # first material.
+    k = is_array && 0 <= g.all_same_material < length(materials) ? g.all_same_material + 1 : 1
+    obj = _fbx_mesh_object(st, g, geo, materials[k], nothing)
+    st.material_names[obj] = names[k]
+    return obj
 end
 
 # createCurve (FBXLoader.js:1466-1484).
@@ -2755,7 +2788,9 @@ function _fbx_create_curve(st::_FBXState, conn::_FBXConn, geometry_map, what)
         haskey(geometry_map, child.id) && (g = geometry_map[child.id])
     end
     g === nothing && _fbx_error("$what has no geometry")
-    return LineObject(g.geometry, LineBasicMaterial(; color=_fbx_hex_color(0x3300ff), linewidth=1.0); name="")
+    line = LineObject(g.geometry, LineBasicMaterial(; color=_fbx_hex_color(0x3300ff), linewidth=1.0); name="")
+    st.material_names[line] = "__DEFAULT"     # Loader.DEFAULT_MATERIAL_NAME (1478)
+    return line
 end
 
 # material.vertexColors = true (createMesh, 1412-1420) changes the shared
@@ -2788,12 +2823,28 @@ return, as three.js r186 `FBXLoader.parse` does:
 - `user_data`: the `userData` three.js leaves on objects: `"originalName"`
   (the model name before sanitising) for every model and
   `"unitScaleFactor"` (GlobalSettings `UnitScaleFactor`, not applied) for
-  `scene`.
+  `scene`;
+- `material_names`: the `name` of the material each [`Mesh`](@ref),
+  [`SkinnedMesh`](@ref) and line is drawn with (the FBX material's name,
+  `"__DEFAULT"` for three.js's default materials, `""` for the material
+  added for out-of-range group indices);
+- `texture_names`: the `name` of each [`Texture`](@ref) and environment
+  [`CubeTexture`](@ref) (the FBX texture's name);
+- `geometry_names`: the `name` of each mesh's and line's
+  [`BufferGeometry`](@ref) (the FBX mesh geometry's name, which every part of
+  a multi-material mesh has; `""` for a NURBS curve).
+
+Diff3D materials, textures and geometries have no `name` field, so the
+names three.js sets on them are kept here; a name the file does not give
+is `""`.
 """
 struct FBXAsset
     scene::AbstractObject3D
     animations::Vector{AnimationClip}
     user_data::IdDict{AbstractObject3D,Dict{String,Any}}
+    material_names::IdDict{AbstractObject3D,String}
+    texture_names::IdDict{Any,String}
+    geometry_names::IdDict{BufferGeometry,String}
 end
 
 # parseScene (FBXLoader.js:902-1045).
@@ -2867,7 +2918,7 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
     for (light, pos) in targets
         light.target = mat4_transform_point(root_matrix, pos)
     end
-    return FBXAsset(root, animations, st.user_data)
+    return FBXAsset(root, animations, st.user_data, st.material_names, st.texture_names, st.geometry_names)
 end
 
 # FBXTreeParser.parse (FBXLoader.js:202-216): the asset and the parser state.
@@ -2878,7 +2929,8 @@ function _fbx_build_state(tree::_FBXObj, base_path::String)
                    IdDict{AbstractObject3D,Int64}(), IdDict{AbstractObject3D,_FBXTransformData}(),
                    IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}(),
                    Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[],
-                   IdDict{Any,String}(), IdDict{Any,Texture}())
+                   IdDict{Any,String}(), IdDict{Any,Texture}(), Dict{Int64,String}(),
+                   IdDict{AbstractObject3D,String}(), IdDict{Any,String}(), IdDict{BufferGeometry,String}())
     _fbx_parse_connections!(st)
     images = _fbx_parse_images(st)
     textures = _fbx_parse_textures(st, images)
@@ -2902,11 +2954,22 @@ A mesh drawn with several materials becomes a [`Group`](@ref) holding one
 mesh per material group, where three.js uses one mesh with a material
 array. Images embedded in the file (`Video` `Content`) are decoded directly.
 External images are read from `base_path` joined with the file name three.js
-uses: the part after the last backslash. Diff3D decodes PNG, JPEG and TGA
-images. An environment map (`ReflectionColor`) is converted from
+uses: the part after the last backslash. Diff3D decodes PNG, JPEG, TGA and
+TIFF images. An environment map (`ReflectionColor`) is converted from
 equirectangular to a [`CubeTexture`](@ref) whose faces are the image height,
 as WebGLRenderer does. Skinned meshes are bound with bone inverses taken
 from the clusters' `TransformLink`, at the mesh's world matrix.
+
+Model transforms follow three.js `generateTransform`, including a
+`RotationOrder` outside 0-6 (three.js's undefined order: ZYX for the model,
+XYZ for its rotation tracks). Both libraries decompose the transform into
+position, rotation and scale, so neither keeps the shear of a model with
+`InheritType` 0 or 2 under a non-uniformly scaled, rotated parent; there
+the two differ slightly, as three.js keeps the non-unit quaternion
+`Matrix4.decompose` gives and Diff3D an Euler rotation. A mesh
+with several materials but no draw groups (an `AllSame` material layer) is
+drawn with the layer's material, as FBX defines it; three.js draws nothing.
+A binary file may end without the null record that closes its node list.
 
 Each animation stack becomes an [`AnimationClip`](@ref) built from the
 stack's first layer. Translation and scale become `KeyframeTrack`s,
@@ -2920,13 +2983,17 @@ read. Two cases differ from three.js:
 - A rotation span of 180 degrees or more keeps its end key, which three.js
   drops.
 
-Material, texture and geometry names are not kept, because Diff3D's
-materials, textures and geometries have no name.
+Material, texture and geometry names are kept in the asset's
+`material_names`, `texture_names` and `geometry_names`.
 
 Throws `ArgumentError` for a file that is malformed or truncated. It also
 throws for anything three.js would build with undefined or NaN values, and
 for anything Diff3D cannot draw. Examples: a texture whose image is missing
-or in another format, and a Lambert material with a specular map.
+or in another format, a Lambert material with both a specular map and an
+environment map, and an opacity above 1 with an alpha map. A Lambert
+material's specular map without an environment map has no effect in
+three.js and is dropped; an opacity outside [0, 1] otherwise draws as its
+nearest bound, as in WebGL.
 """
 function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".")
     tree = _fbx_parse_tree(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))   # read only, not copied

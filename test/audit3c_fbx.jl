@@ -2938,8 +2938,6 @@ end
     @test fbx_scene_rejects(one(FNodeT[FModel(1, "A", "Null")], FNodeT[FC("OO", 1, 1)]))
     # three.js: TypeError reading 'parents' of a model without connections (916).
     @test fbx_scene_rejects(one(FNodeT[FModel(1, "A", "Null"), FModel(2, "B", "Null")], FNodeT[FC("OO", 1, 0)]))
-    # Diff3D-only: getEulerOrder(9) is undefined and three.js falls back to XYZ (4606).
-    @test fbx_scene_rejects(one(FNodeT[FModel(1, "A", "Null", FE("RotationOrder", 9), FV("Lcl Rotation", 1, 2, 3))], FNodeT[FC("OO", 1, 0)]))
     # three.js: TypeError, no Connections records (parseConnections 226-228).
     @test fbx_scene_rejects(one(FNodeT[], FNodeT[]))
     # three.js: TypeError, the look-at target is not a model (1526).
@@ -3118,8 +3116,13 @@ end
     @test rejects(fbx_textured([FNode("RelativeFilename", "missing.png")]))
     @test rejects(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", "@@not base64@@")]))
     @test rejects(fbx_bad_material(FMat(200, "M", "phong"), FNodeT[FTex(300, "T", "t.png")], FNodeT[FC("OP", 300, 200, "DiffuseColor")]))
-    # Diff3D-only: MeshLambertMaterial has no specular map in Diff3D.
-    @test rejects(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))], "SpecularColor"; shading="lambert"))
+    # Diff3D-only: MeshLambertMaterial has no specular map in Diff3D, which
+    # matters only with an environment map (see the review testset below).
+    @test rejects(fbx_bad_material(FMat(200, "M", "lambert"),
+                                   FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))),
+                                          FTex(300, "T", "t.png"), FTex(301, "E", "t.png")],
+                                   FNodeT[FC("OO", 400, 300), FC("OO", 400, 301), FC("OP", 300, 200, "SpecularColor"),
+                                          FC("OP", 301, 200, "ReflectionColor")]))
     # Diff3D-only: three.js puts NaN in texture.repeat (435).
     @test rejects(fbx_bad_material(FMat(200, "M", "phong"),
                                    FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))),
@@ -3247,9 +3250,9 @@ end
     # within the 176 bytes after a top-level node ends three.js's node loop
     # early (endOfContent, 3815-3835), and three.js returns the nodes before
     # the cut (2 such prefixes of the cube file, 4 of the material file and 7 of the animation file, under
-    # Node); Diff3D-only: the null record that closes the node list is
-    # missing there, which is an error. A cut in the footer, after that null
-    # record, loads.
+    # Node); Diff3D-only: the bytes left there are neither the null record
+    # that closes the node list nor a footer, which is an error. A cut in
+    # the footer, after that null record, loads.
     for scene in (fbx_cube_scene(), fbx_material_scene(), fbx_anim_scene())
         b = fbx_binary(scene)
         @test all(L -> fbx_scene_rejects_in(b[1:L], dir), 0:(length(b) - 190))
@@ -3318,5 +3321,152 @@ end
         t4 = minimum(@elapsed(Diff3D.parse_fbx(b4)) for _ in 1:3)
         @test m4 / m1 < 6
         @test t4 / t1 < 10
+    end
+end
+
+# ---- review fixes ----
+# Oracle: three.js r186 FBXLoader.parse under Node 26 on the bytes these
+# fixtures produce (scene graph, materials and tracks compared to 1e-12).
+# The single top-level model A is the returned scene (parseScene 1029-1033); B is its child.
+fbx_review_locals(a) = [Diff3D.compute_local_matrix(o).e for o in (a.scene, only(get_children(a.scene)))]
+fbx_review_quats(a) = [(q.x, q.y, q.z, q.w) for q in only(a.animations).tracks[1].values]
+function fbx_review_rotation_scene(order)
+    p = order isa Integer ? FE("RotationOrder", order) : FP("RotationOrder", "enum", "", "", order)
+    fbx_file(FNodeT[FModel(1, "A", "Null", FV("Lcl Rotation", 10, 20, 30), p, FV("Lcl Translation", 1, 2, 3)),
+                    FModel(2, "B", "Null", FV("Lcl Rotation", -40, 15, 70), p),
+                    FStack(500, "Take"), FLayerA(501, "Base"),
+                    FCurveNode(110, "R", FD("d|X", 0), FD("d|Y", 0), FD("d|Z", 0)),
+                    FCurve(111, [0, 0.5, 1], [10, 40, 100]), FCurve(112, [0, 0.5, 1], [20, -60, 5]),
+                    FCurve(113, [0, 0.5, 1], [30, 35, 0])],
+             FNodeT[FC("OO", 1, 0), FC("OO", 2, 1), FC("OO", 501, 500), FC("OO", 110, 501), FC("OP", 110, 1, "Lcl Rotation"),
+                    FC("OP", 111, 110, "d|X"), FC("OP", 112, 110, "d|Y"), FC("OP", 113, 110, "d|Z")])
+end
+# An uncompressed 8-bit RGB TIFF (TIFF 6.0 baseline), rows top first.
+function fbx_review_tiff(px::Array{UInt8,3}; le::Bool=true)
+    h, w, _ = size(px)
+    u16(v) = le ? UInt8[v & 0xff, v >> 8] : UInt8[v >> 8, v & 0xff]
+    u32(v) = le ? UInt8[(v >> (8k)) & 0xff for k in 0:3] : UInt8[(v >> (8k)) & 0xff for k in 3:-1:0]
+    data = UInt8[px[y, x, c] for y in 1:h for x in 1:w for c in 1:3]
+    ifd = 8 + length(data) + isodd(length(data))
+    bps_at = ifd + 2 + 9 * 12 + 4
+    out = vcat(le ? b"II" : b"MM", u16(42), u32(ifd), data, zeros(UInt8, isodd(length(data))))
+    entry(tag, typ, n, v) = vcat(u16(tag), u16(typ), u32(n), typ == 3 && n == 1 ? vcat(u16(v), u16(0)) : u32(v))
+    append!(out, u16(9))
+    for e in (entry(256, 3, 1, w), entry(257, 3, 1, h), entry(258, 3, 3, bps_at), entry(259, 3, 1, 1), entry(262, 3, 1, 2),
+              entry(273, 4, 1, 8), entry(277, 3, 1, 3), entry(278, 3, 1, h), entry(279, 4, 1, length(data)))
+        append!(out, e)
+    end
+    append!(out, u32(0), u16(8), u16(8), u16(8))
+    return out
+end
+
+@testset "FBX RotationOrder outside 0-6 reads as three.js's undefined order" begin
+    # RotationOrder outside 0-6 is getEulerOrder's undefined (4585-4608):
+    # the model takes ZYX (eulerOrder || defaultEulerOrder, 4501) and the
+    # rotation track Euler's default XYZ (euler.set(..., undefined), 3135);
+    # three.js gave exactly these for 9, -1 and 1.5.
+    parse(o) = Diff3D.parse_fbx(fbx_binary(fbx_review_rotation_scene(o)))
+    zyx, xyz, spheric = parse(0), parse(5), parse(6)
+    @test fbx_review_locals(zyx) != fbx_review_locals(xyz) && fbx_review_quats(zyx) != fbx_review_quats(xyz)
+    @test fbx_review_locals(spheric) == fbx_review_locals(zyx) && fbx_review_quats(spheric) == fbx_review_quats(zyx)
+    for o in (9, -1, 1.5)
+        a = parse(o)
+        @test fbx_review_locals(a) == fbx_review_locals(zyx)
+        @test fbx_review_quats(a) == fbx_review_quats(xyz)
+    end
+end
+
+@testset "FBX binary files may end without the null record or the footer" begin
+    # A binary file whose node list ends without its null record, with or
+    # without the footer after it, loads as three.js loads it; three stray
+    # bytes there are a cut record (Diff3D-only: an error; three.js skips them).
+    scene = fbx_file(FNodeT[FModel(1, "A", "Null", FV("Lcl Translation", 1, 2, 3)), FModel(2, "B", "Null", FV("Lcl Rotation", 0, 45, 0))],
+                     FNodeT[FC("OO", 1, 0), FC("OO", 2, 1)];
+                     extra=FNodeT[FNode("Takes"; children=FNodeT[FNode("Current", "x"^300)])])
+    for v in (7400, 7500)
+        full = fbx_binary(scene; version=v)
+        nodes = Vector{UInt8}(codeunits("Kaydara FBX Binary  \0\x1a\0")); append!(nodes, le(UInt32(v)))
+        foreach(n -> write_node!(nodes, n, v >= 7500), scene)
+        L, head = length(nodes), v >= 7500 ? 25 : 13
+        @test full[1:L] == nodes && all(iszero, full[(L + 1):(L + head)])
+        want = fbx_review_locals(Diff3D.parse_fbx(full))
+        @test fbx_review_locals(Diff3D.parse_fbx(nodes)) == want
+        @test fbx_review_locals(Diff3D.parse_fbx(vcat(nodes, full[(L + head + 1):end]))) == want
+        @test fbx_scene_rejects(vcat(nodes, UInt8[1, 2, 3]))
+    end
+end
+
+@testset "FBX TIFF images decode" begin
+    # TIFF images decode through TIFFLoader's decoder (load_tiff), in either
+    # byte order: 8-bit samples v read as v / 255, alpha 1.
+    px = UInt8[(37x + 53y + 91c) % 256 for y in 1:3, x in 1:5, c in 1:3]
+    for le_ in (true, false)
+        tif = fbx_review_tiff(px; le=le_)
+        @test Diff3D._decode_tiff(tif) == cat(px ./ 255, ones(3, 5); dims=3)
+        a = Diff3D.parse_fbx(fbx_binary(fbx_textured([FNode("RelativeFilename", "t.tif"), FNode("Content", FRaw(tif))]; filename="t.tif")))
+        m = get_children(a.scene)[1].material
+        @test m.map.data == cat(px ./ 255, ones(3, 5); dims=3)
+        @test a.texture_names[m.map] == "T"
+    end
+end
+
+@testset "FBX material, texture and geometry names match three.js" begin
+    # material.name, texture.name and geo.name as three.js sets them (563,
+    # 417, 1801), in binary and ASCII.
+    dir = mktempdir()
+    write(joinpath(dir, "ext.png"), FBX_EXTERNAL_PNG)
+    for bytes in (fbx_binary(fbx_material_scene()), fbx_ascii(fbx_material_scene()))
+        a = Diff3D.parse_fbx(bytes; base_path=dir)
+        cube, plane = get_children(a.scene)
+        parts = get_children(cube)
+        @test [a.material_names[p] for p in parts] == ["Phong", "Lambert", "Other", "Phong"]
+        @test a.material_names[plane] == "Lambert"
+        @test all(p -> a.geometry_names[p.geometry] == "CubeGeo", parts) && a.geometry_names[plane.geometry] == "Plane"
+        phong, lambert, other = (p.material for p in parts[1:3])
+        @test [a.texture_names[phong.map], a.texture_names[phong.bump_map], a.texture_names[phong.emissive_map],
+               a.texture_names[lambert.envmap], a.texture_names[other.map]] == ["Diffuse", "Height", "Spec", "Env", "Diffuse"]
+    end
+    # The default materials (Loader.DEFAULT_MATERIAL_NAME, 1405 and 1478) and a NURBS curve's geometry.
+    a = Diff3D.parse_fbx(fbx_binary(fbx_file(FNodeT[FModel(1, "M", "Mesh"),
+        FGeo(10, "G", FA("Vertices", Float64[0, 0, 0, 1, 0, 0, 0, 1, 0]), FA("PolygonVertexIndex", Int32[0, 1, ~2]))],
+        FNodeT[FC("OO", 1, 0), FC("OO", 10, 1)])))
+    @test a.material_names[get_children(a.scene)[1]] == "__DEFAULT" && a.geometry_names[get_children(a.scene)[1].geometry] == "G"
+    a = Diff3D.parse_fbx(fbx_binary(fbx_nurbs_scene()))
+    lines = [o for o in get_children(a.scene) if o isa LineObject]
+    @test !isempty(lines) && all(l -> a.material_names[l] == "__DEFAULT" && a.geometry_names[l.geometry] == "", lines)
+end
+
+@testset "FBX Lambert specular maps, opacity outside [0, 1] and AllSame material layers" begin
+    # A Lambert specular map has no effect without an environment map: the
+    # Lambert shader reads specularMap only in envmap_fragment, and
+    # RE_Direct_Lambert ignores it. Diff3D drops it there.
+    png = FBX_EMBEDDED_PNG
+    m = get_children(Diff3D.parse_fbx(fbx_binary(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))],
+                                                               "SpecularColor"; shading="lambert"))).scene)[1].material
+    @test m isa MeshLambertMaterial && m.map === nothing
+
+    # Opacity outside [0, 1] draws as its nearest bound: 1.5 is opaque
+    # (transparent false; opaque_fragment writes alpha 1) and -0.5 is
+    # transparent with alpha clamped to 0. Above 1 with an alpha map the
+    # alpha is their product, which Diff3D cannot draw.
+    op(x) = get_children(Diff3D.parse_fbx(fbx_binary(fbx_bad_material(FMat(200, "M", "phong", FD("Opacity", x))))).scene)[1].material
+    @test op(1.5).opacity == 1 && !op(1.5).transparent
+    @test op(-0.5).opacity == 0 && op(-0.5).transparent
+    @test fbx_scene_rejects(fbx_binary(fbx_bad_material(FMat(200, "M", "phong", FD("Opacity", 1.5)),
+        FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))), FTex(300, "T", "t.png")],
+        FNodeT[FC("OO", 400, 300), FC("OP", 300, 200, "TransparentColor")])))
+
+    # Several materials and an AllSame material layer: no draw groups, so
+    # three.js draws nothing; Diff3D draws the layer's material, as FBX
+    # defines it, or the first one for an index out of range.
+    allsame(idx) = fbx_file(FNodeT[FModel(1, "M", "Mesh"),
+        FGeo(10, "G", FA("Vertices", Float64[0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), FA("PolygonVertexIndex", Int32[0, 1, 2, ~3]),
+             FLayer("LayerElementMaterial", 0, "AllSame", "IndexToDirect", FA("Materials", Int32[idx]))),
+        FMat(200, "First", "phong"), FMat(201, "Second", "lambert")],
+        FNodeT[FC("OO", 1, 0), FC("OO", 10, 1), FC("OO", 200, 1), FC("OO", 201, 1)])
+    for (idx, kind, name) in ((1, MeshLambertMaterial, "Second"), (0, MeshPhongMaterial, "First"), (7, MeshPhongMaterial, "First"))
+        a = Diff3D.parse_fbx(fbx_binary(allsame(idx)))
+        mesh = get_children(a.scene)[1]
+        @test mesh isa Mesh && mesh.material isa kind && a.material_names[mesh] == name
     end
 end
