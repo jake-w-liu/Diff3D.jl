@@ -403,7 +403,8 @@ export
     meshopt_decode_index_sequence, meshopt_decode_gltf_buffer, load_ktx, KTXLoader,
     ColladaJoint, ColladaKinematics, collada_joint_value, collada_set_joint_value!,
     parse_kmz, load_kmz, KMZLoader, parse_lwo, load_lwo, LWOLoader, LWOAsset,
-    parse_fbx, load_fbx, FBXLoader, FBXAsset,
+    parse_fbx, load_fbx, FBXLoader, FBXAsset, parse_usd, load_usd, USDLoader,
+    USDZLoader, USDAsset, save_usdz,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,

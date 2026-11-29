@@ -247,6 +247,9 @@ TrefoilKnot
 TrefoilPolynomialKnot
 Triangle
 TubeGeometry
+USDAsset
+USDLoader
+USDZLoader
 UltraHDRLoader
 VOXLoader
 VOXMesh
@@ -668,6 +671,7 @@ load_tga
 load_tiff
 load_ttf
 load_ultrahdr
+load_usd
 load_vox
 load_vtk
 load_wav
@@ -866,6 +870,7 @@ parse_lwo
 parse_md2
 parse_mdd
 parse_pdb
+parse_usd
 parse_vox
 parse_vtk
 parse_xyz
@@ -996,6 +1001,7 @@ save_ppm
 save_ppm_binary
 save_stl_ascii
 save_stl_binary
+save_usdz
 save_webgl_html
 scale_geometry!
 scene_triangle_count
