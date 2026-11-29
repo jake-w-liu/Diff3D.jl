@@ -2112,15 +2112,7 @@ end
 
 # The shared zip reader labels its errors "3MF: "; an AMF archive reports
 # them as its own.
-function _amf_relabel(f)
-    try
-        return f()
-    catch err
-        err isa ArgumentError && startswith(err.msg, "$_TMF_CONTEXT: ") &&
-            _amf_error(err.msg[(ncodeunits(_TMF_CONTEXT) + 3):end])
-        rethrow()
-    end
-end
+_amf_relabel(f) = _zip_relabel(f, "AMF")
 
 # Keys an empty JavaScript object already has through Object.prototype: as an
 # AMF id or unit they make AMFLoader read a function or the prototype instead

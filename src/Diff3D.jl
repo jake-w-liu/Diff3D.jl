@@ -95,6 +95,7 @@ include("loaders_extra.jl")
 include("loaders_formats.jl")
 include("loaders_mesh_formats.jl")
 include("loaders_image_formats.jl")
+include("loaders_scene_formats.jl")
 
 # ========================== Utilities and modifiers ==========================
 include("utils_extra.jl")
