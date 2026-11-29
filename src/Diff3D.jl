@@ -431,7 +431,7 @@ export
     earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes,
 
     # Materials and rendering
-    MaterialBlending, material_blending,
+    MaterialBlending, material_blending, MaterialState, material_state,
 
     # Animation events, collision and noise
     mixer_add_event_listener!, mixer_remove_event_listener!,

@@ -153,6 +153,7 @@ Mat2
 Mat3
 Mat4
 MaterialBlending
+MaterialState
 Mesh
 MeshBasicMaterial
 MeshDepthMaterial
@@ -824,6 +825,7 @@ material_depth_test
 material_depth_write
 material_opacity
 material_side
+material_state
 material_transparent
 material_wireframe
 merge_attributes
