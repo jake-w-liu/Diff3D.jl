@@ -365,6 +365,85 @@ function _xml_check_namespaces!(doc::_XMLDoc, scope::_XMLScope, node::Int, depth
     return nothing
 end
 
+# Reserve the node and attribute arrays for the counts the markup suggests, so
+# that a large document (a 3MF mesh of one element per vertex) fills them
+# without the repeated copying of amortised growth. A scan of tags: a node per
+# `<` that does not start an end tag, a text node per tag-closing `>` that text
+# follows, an attribute per `=` inside a tag outside quotes; comments and CDATA
+# sections are skipped (a CDATA section is one text node). Markup characters in
+# text or attribute values therefore count nothing. The counts are estimates
+# (malformed markup can mislead them); a wrong one only changes how often push!
+# grows an array, never the parse.
+function _xml_reserve!(doc::_XMLDoc, bytes::AbstractVector{UInt8})
+    n = length(bytes)
+    nodes = 1
+    attrs = 0
+    in_tag = false
+    quote_byte = 0x00
+    i = 1
+    @inbounds while i <= n
+        b = bytes[i]
+        if in_tag
+            if quote_byte != 0x00
+                b == quote_byte && (quote_byte = 0x00)
+            elseif b == UInt8('"') || b == UInt8('\'')
+                quote_byte = b
+            elseif b == UInt8('=')
+                attrs += 1
+            elseif b == UInt8('>')
+                in_tag = false
+                nodes += (i < n && bytes[i + 1] != UInt8('<'))
+            end
+        elseif b == UInt8('<')
+            if _xml_reserve_at(bytes, i, "<!--")
+                i = _xml_reserve_skip(bytes, i + 4, "-->")
+                continue
+            elseif _xml_reserve_at(bytes, i, "<![CDATA[")
+                nodes += 1
+                i = _xml_reserve_skip(bytes, i + 9, "]]>")
+                continue
+            end
+            in_tag = true
+            nodes += (i == n || bytes[i + 1] != UInt8('/'))
+        end
+        i += 1
+    end
+    # Bound the reservation by the input: real documents have well over 8
+    # bytes per node and per attribute (a 3MF vertex line is about 40 bytes
+    # for 2 nodes and 3 attributes), while markup the parser rejects at once
+    # (`<a ====...`, `<><><>...`) would otherwise reserve 30 to 50 times its
+    # size. A capped count only lets push! grow the arrays as before.
+    nodes = min(nodes, n ÷ 8 + 1)
+    attrs = min(attrs, n ÷ 8)
+    for v in (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
+              doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity)
+        sizehint!(v, nodes)
+    end
+    for v in (doc.attr_name, doc.attr_vfirst, doc.attr_vlast, doc.attr_entity)
+        sizehint!(v, attrs)
+    end
+    return doc
+end
+
+# Whether the ASCII string `s` occurs in `bytes` at index `i`.
+@inline function _xml_reserve_at(bytes::AbstractVector{UInt8}, i::Int, s::String)
+    i + ncodeunits(s) - 1 <= length(bytes) || return false
+    @inbounds for k in 1:ncodeunits(s)
+        bytes[i + k - 1] == codeunit(s, k) || return false
+    end
+    return true
+end
+
+# The index after the first `close` at or after `i`, or past the end.
+function _xml_reserve_skip(bytes::AbstractVector{UInt8}, i::Int, close::String)
+    n = length(bytes)
+    while i <= n
+        _xml_reserve_at(bytes, i, close) && return i + ncodeunits(close)
+        i += 1
+    end
+    return n + 1
+end
+
 function _xml_parse(text::AbstractString, context::AbstractString)
     src = String(text)
     # TextDecoder (and the decoding a browser applies to a fetched document)
@@ -375,6 +454,7 @@ function _xml_parse(text::AbstractString, context::AbstractString)
     doc = _XMLDoc(src, UInt8[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], Int[],
                   Int[], Int[], Bool[], Int[], Int[], Int[], Bool[], String[],
                   Dict{String,Int}(), 0, Dict{Tuple{Int,Int},String}())
+    _xml_reserve!(doc, bytes)
     i = 1
     # UTF-8 byte order mark
     n >= 3 && bytes[1] == 0xef && bytes[2] == 0xbb && bytes[3] == 0xbf && (i = 4)
@@ -757,7 +837,8 @@ function _xml_select_pair(doc::_XMLDoc, node::Int, a::AbstractString, b::Abstrac
     found = _xml_descendants(doc, node, b; local_name=true)
     aid = _xml_id(doc, a)
     aid == 0 && return Int[]
-    return filter(c -> _xml_has_ancestor(doc, c, aid), found)
+    # In place: `found` is this call's own vector (one Int per 3MF vertex).
+    return filter!(c -> _xml_has_ancestor(doc, c, aid), found)
 end
 
 function _xml_select_first(doc::_XMLDoc, node::Int, name::AbstractString)
@@ -3639,6 +3720,7 @@ mutable struct _DAEState
     # An image URL to its bytes, or nothing when it is not there; when this is
     # nothing images are files under base_path.
     image_bytes::Union{Nothing,Function}
+    missing::Union{Nothing,_MissingTextures}   # missing_textures=:skip records, or nothing
 end
 
 function _dae_count!(st::_DAEState, n::Int)
@@ -4484,7 +4566,9 @@ end
 
 # getTextureLoader (ColladaComposer.js:1139-1159) and TextureLoader/TGALoader
 # load: the image file is read and decoded when the material is built.
-function _dae_load_image(st::_DAEState, image::String)
+# With missing_textures=:skip an image that is not there is nothing (three.js's
+# TextureLoader fails and the texture stays empty), recorded for `slot`.
+function _dae_load_image(st::_DAEState, image::String, slot::Symbol)
     # The loader's LoadingManager is handed the URL itself (KMZLoader's URL
     # modifier); a file is looked up under base_path.
     path = st.image_bytes === nothing ? joinpath(st.base_path, _dae_uri_path(image)) : image
@@ -4493,6 +4577,10 @@ function _dae_load_image(st::_DAEState, image::String)
     dot = findlast('.', image)
     extension = dot === nothing ? "" : lowercase(image[nextind(image, dot):end])
     bytes = if st.image_bytes === nothing
+        if !isfile(path) && st.missing !== nothing
+            _record_missing_texture!(st.missing, slot, image, path)
+            return nothing
+        end
         isfile(path) || _dae_error("image \"$image\" was not found at $path")
         try
             read(path)
@@ -4502,6 +4590,10 @@ function _dae_load_image(st::_DAEState, image::String)
         end
     else
         found = st.image_bytes(image)
+        if found === nothing && st.missing !== nothing
+            _record_missing_texture!(st.missing, slot, image, image)
+            return nothing
+        end
         found === nothing && _dae_error("image \"$image\" is not in the archive")
         found
     end
@@ -4520,7 +4612,7 @@ end
 
 # getTexture inside buildMaterial (ColladaComposer.js:1189-1261).
 function _dae_texture(st::_DAEState, effect::_DAEEffect, ref::_DAETexRef, colorspace::Symbol,
-                      label::String)
+                      label::String, slot::Symbol)
     image = if haskey(effect.samplers, ref.id)
         source = effect.samplers[ref.id]
         surface_id = source === nothing ? "undefined" : source
@@ -4533,7 +4625,8 @@ function _dae_texture(st::_DAEState, effect::_DAEEffect, ref::_DAETexRef, colors
         _dae_get_image(st, ref.id)
     end
     image === nothing && return nothing
-    data = _dae_load_image(st, image)
+    data = _dae_load_image(st, image, slot)
+    data === nothing && return nothing
     technique = ref.technique
     wrap_s, wrap_t = :repeat, :repeat
     offset = Vec2(0.0, 0.0)
@@ -4575,27 +4668,27 @@ function _dae_build_material(st::_DAEState, key::String, material::_DAEMaterial)
     emissive = Color3(0.0, 0.0, 0.0)
     shininess = 30.0
     map = specular_map = normal_map = light_map = emissive_map = nothing
-    tex(ref, colorspace) = _dae_texture(st, effect, ref, colorspace, label)
+    tex(ref, colorspace, slot) = _dae_texture(st, effect, ref, colorspace, label, slot)
     raw(values, what) = (length(values) >= 3 && all(isfinite, view(values, 1:3))) ?
         Color3(values[1], values[2], values[3]) : _dae_error("$label $what needs three finite colour components")
     for k in _dae_keys(params)
         p = params.dict[k]
         if k == "diffuse"
             p.color === nothing || (color = raw(p.color, "diffuse"))
-            p.texture === nothing || (map = tex(p.texture, :srgb))
+            p.texture === nothing || (map = tex(p.texture, :srgb, :map))
         elseif k == "specular"
             (p.color !== nothing && kind == :phong) && (specular = raw(p.color, "specular"))
             # Diff3D's Lambert and Basic materials have no specular map.
-            p.texture === nothing || (specular_map = tex(p.texture, :linear))
+            p.texture === nothing || (specular_map = tex(p.texture, :linear, :specular_map))
         elseif k == "bump"
-            p.texture === nothing || (normal_map = tex(p.texture, :linear))
+            p.texture === nothing || (normal_map = tex(p.texture, :linear, :normal_map))
         elseif k == "ambient"
-            p.texture === nothing || (light_map = tex(p.texture, :srgb))
+            p.texture === nothing || (light_map = tex(p.texture, :srgb, :light_map))
         elseif k == "shininess"
             (_dae_truthy(p.float) && kind == :phong) && (shininess = p.float)
         elseif k == "emission"
             (p.color !== nothing && kind != :basic) && (emissive = raw(p.color, "emission"))
-            p.texture === nothing || (emissive_map = tex(p.texture, :srgb))
+            p.texture === nothing || (emissive_map = tex(p.texture, :srgb, :emissive_map))
         end
     end
     # ColorManagement.colorSpaceToWorking(..., SRGBColorSpace) on every colour
@@ -5917,18 +6010,23 @@ What [`parse_collada`](@ref) and [`load_collada`](@ref) return, as three.js
   animation when the document has animations but no clips;
 - `kinematics`: a [`ColladaKinematics`](@ref) when the document has a
   `<kinematics_model>` and an `<instance_kinematics_scene>` (three.js
-  `kinematics`), otherwise `nothing` (three.js returns an empty object).
+  `kinematics`), otherwise `nothing` (three.js returns an empty object);
+- `missing_textures`: the [`MissingTexture`](@ref) records of the images
+  left out under `missing_textures=:skip` (empty otherwise).
 
-`ColladaAsset(scene, animations)` makes an asset without kinematics.
+`ColladaAsset(scene, animations)` makes an asset without kinematics, and
+`ColladaAsset(scene, animations, kinematics)` one without missing textures.
 """
 struct ColladaAsset
     scene::AbstractObject3D
     animations::Vector{AnimationClip}
     kinematics::Union{Nothing,ColladaKinematics}
+    missing_textures::Vector{MissingTexture}
 end
-# Untyped, as the two-field default constructor was: the arguments are
-# converted to the field types.
+# Untyped, as the two- and three-field default constructors were: the
+# arguments are converted to the field types.
 ColladaAsset(scene, animations) = ColladaAsset(scene, animations, nothing)
+ColladaAsset(scene, animations, kinematics) = ColladaAsset(scene, animations, kinematics, MissingTexture[])
 
 function _dae_binding(asset::ColladaAsset, joint::Union{AbstractString,Integer})
     kinematics = asset.kinematics
@@ -6031,7 +6129,7 @@ function collada_set_joint_value!(asset::ColladaAsset, joint::Union{AbstractStri
 end
 
 """
-    parse_collada(text; base_path=".") -> ColladaAsset
+    parse_collada(text; base_path=".", missing_textures=:error, missing_texture_report=nothing) -> ColladaAsset
 
 Read a COLLADA (`.dae`) document as three.js r186 `ColladaLoader.parse`
 does, returning a [`ColladaAsset`](@ref). Read, in three.js's order and with
@@ -6093,7 +6191,17 @@ levels or more than 250000 objects. Other differences from three.js:
   are not kept; a whole-value track three.js gives `InterpolateBezier` is
   linear; opacities are clamped to [0, 1];
 - a skinned geometry under `instance_geometry` is a [`Mesh`](@ref); images
-  that cannot be found or decoded raise instead of leaving an empty texture.
+  that cannot be decoded raise instead of leaving an empty texture, and so do
+  image files that do not exist, unless `missing_textures=:skip`.
+
+With `missing_textures=:skip` an image file that does not exist (for a KMZ
+model, an image that is not in the archive) leaves its material slot (`map`,
+`specular_map`, `normal_map`, `light_map` or `emissive_map`) empty, as three.js
+ends up with a texture whose image failed to load, and is recorded as a
+[`MissingTexture`](@ref) in the asset's `missing_textures` (and appended to
+`missing_texture_report` when that is a vector). The default,
+`missing_textures=:error`, raises an `ArgumentError`; any other value raises
+one too.
 
 Kinematics are read as three.js reads them: `library_joints`,
 `library_kinematics_models` (`<joint>` and `<instance_joint>` with
@@ -6119,11 +6227,15 @@ Whole-value `BEZIER` translate and scale tracks keep their parsed
 Diff3D has no Bezier keyframe interpolant (three.js uses
 `InterpolateBezier`).
 """
-parse_collada(text::AbstractString; base_path::AbstractString=".") =
-    _parse_collada(text, String(base_path), nothing)
+function parse_collada(text::AbstractString; base_path::AbstractString=".", missing_textures=:error,
+                       missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
+    return _parse_collada(text, String(base_path), nothing, missing)
+end
 
 # parse_collada with images read through `image_bytes` (see _DAEState).
-function _parse_collada(text::AbstractString, base_path::String, image_bytes::Union{Nothing,Function})
+function _parse_collada(text::AbstractString, base_path::String, image_bytes::Union{Nothing,Function},
+                        missing::Union{Nothing,_MissingTextures}=nothing)
     if isempty(text)
         return ColladaAsset(Scene(; name=""), AnimationClip[])
     end
@@ -6140,7 +6252,7 @@ function _parse_collada(text::AbstractString, base_path::String, image_bytes::Un
                    _DAEObj{Vector{_DAEBindJointAxis}}(),
                    0, 0, AnimationClip[], _DAEObj{_DAEObj{_DAEChannels}}(),
                    Dict{String,Dict{String,Group}}(), nothing, Dict{String,Array{Float64,3}}(),
-                   0, 0, 0, image_bytes)
+                   0, 0, 0, image_bytes, missing)
     # parseAsset (ColladaParser.js:205-232).
     asset = _xml_first_child_element(doc, root, "asset")
     asset == 0 && _dae_error("the document has no <asset> element")
@@ -6207,18 +6319,21 @@ function _parse_collada(text::AbstractString, base_path::String, image_bytes::Un
     scene = visual.build
     up_axis == "Z_UP" && (scene.rotation = Euler(-π / 2, 0.0, 0.0))
     scene.scale = scene.scale * unit
-    return ColladaAsset(scene, st.clip_list, kinematics)
+    return ColladaAsset(scene, st.clip_list, kinematics, _missing_textures_list(missing))
 end
 
 """
-    load_collada(path) -> ColladaAsset
+    load_collada(path; missing_textures=:error, missing_texture_report=nothing) -> ColladaAsset
 
 Read the COLLADA file at `path` with [`parse_collada`](@ref), resolving
 images against the file's directory (three.js `LoaderUtils.extractUrlBase`).
+The keywords are those of `parse_collada`.
 """
-function load_collada(path::AbstractString)
+function load_collada(path::AbstractString; missing_textures=:error,
+                      missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
     text = read(path, String)
-    return parse_collada(text; base_path=dirname(abspath(path)))
+    return parse_collada(text; base_path=dirname(abspath(path)), missing_textures=missing_textures,
+                         missing_texture_report=missing_texture_report)
 end
 
 # ------------------------- three.js-named loaders -------------------------
@@ -6242,11 +6357,11 @@ Load a `.3mf` file with [`load_3mf`](@ref), matching three.js
 ThreeMFLoader(path::AbstractString) = load_3mf(path)
 
 """
-    ColladaLoader(path) -> ColladaAsset
+    ColladaLoader(path; kwargs...) -> ColladaAsset
 
-Load a `.dae` file with [`load_collada`](@ref), matching three.js
+Load a `.dae` file with [`load_collada`](@ref) (taking its keywords), matching three.js
 `ColladaLoader` naming; images resolve against the file's directory, as
 `ColladaLoader.load` resolves them against the URL's base, and the result
 holds the `scene` and `animations` three.js returns.
 """
-ColladaLoader(path::AbstractString) = load_collada(path)
+ColladaLoader(path::AbstractString; kwargs...) = load_collada(path; kwargs...)
