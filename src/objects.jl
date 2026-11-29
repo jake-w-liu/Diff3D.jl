@@ -249,8 +249,11 @@ end
 # Field layout before `render_order` was added (three.js default 0).
 LineSegments(args::Vararg{Any,12}) = LineSegments(args..., 0.0)
 
+# The morph defaults are empty tuples: `collect` makes the object's own vectors,
+# so an empty-vector default would only be an extra allocation (helpers build a
+# LineSegments each, under the suite's allocation bounds).
 function LineSegments(geometry, material; name="LineSegments",
-                      morph_target_influences=Float64[], morph_target_names=String[])
+                      morph_target_influences=(), morph_target_names=())
     LineSegments(Vec3(), Euler(), Vec3(1.0,1.0,1.0), nothing, AbstractObject3D[],
                  true, name, _next_id(), geometry, material,
                  collect(Float64, morph_target_influences),

@@ -4895,6 +4895,8 @@ function _shape_triangulate(outer::Vector{Vec2{Float64}},
 end
 
 const _NO_SHAPE_HOLES = Vector{Vec2{Float64}}[]
+# Never mutated: the cap list of a closed extrusion sweep, which has no caps.
+const _NO_CAP_TRIANGLES = NTuple{3,Int}[]
 
 function _shape_clean_holes(holes)
     isempty(holes) && return _NO_SHAPE_HOLES
@@ -5169,7 +5171,8 @@ function _extrude_sweep_geometry(outer, holes, path::Vector{Vec3{Float64}}, clos
     shape, ranges = _extrude_loops(outer, holes)
     shape_normals = isempty(holes) ? _extrude_shape_vertex_normals(shape) :
         reduce(vcat, (_extrude_shape_vertex_normals(shape[r]) for r in ranges))
-    cap_triangles = closed ? NTuple{3,Int}[] : _shape_triangulate(outer, holes)
+    # A closed sweep has no caps; the shared empty list is only iterated.
+    cap_triangles = closed ? _NO_CAP_TRIANGLES : _shape_triangulate(outer, holes)
     np = length(shape)
     nr = length(path)
     segments = closed ? nr : nr - 1
