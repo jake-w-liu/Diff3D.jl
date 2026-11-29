@@ -4763,7 +4763,23 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   let glErrorFrames=0, glErrorTotal=0, lastGlError=0, nextGlErrorDrainMs=0;
   function checkGlErrors(where){ let first=0; for(let i=0;i<GL_ERROR_DRAIN_LIMIT;i++){ const e=gl.getError(); if(e===gl.NO_ERROR) break; if(e===gl.CONTEXT_LOST_WEBGL) continue; glErrorTotal++; lastGlError=e; if(!first){ first=e; glErrorFrames++; } diagReport("gl:"+where+":"+e,(GL_ERROR_NAMES[e]||("0x"+e.toString(16)))+" reported after "+where+"; the view may be incomplete or blank."); } return first; }
   // Extension objects belong to one context; initGLResources fetches them again from a restored one.
-  gl.getExtension("OES_standard_derivatives");
+  let derivativesExt=gl.getExtension("OES_standard_derivatives");
+  // Without OES_standard_derivatives (a WebGL 1 context may lack it) the fragment shaders compile
+  // with dFdx, dFdy and fwidth defined as zero (fwidth as 1e-4, so the toon step stays a
+  // smoothstep with distinct edges): geometryRoughness becomes 0, and the features that cannot
+  // work without screen derivatives fall back, with one console warning: flat shading to the
+  // interpolated normal, bump maps and tangent-less normal maps to the unperturbed normal, and
+  // alpha hashing to the material's alpha test.
+  const NO_DERIVATIVES_GLSL="#define dFdx(x) ((x)*0.0)\\n#define dFdy(x) ((x)*0.0)\\n#define fwidth(x) (abs(x)*0.0+1e-4)";
+  function derivativeShader(src){ return derivativesExt?src:src.split("#extension GL_OES_standard_derivatives : enable").join(NO_DERIVATIVES_GLSL); }
+  let derivativeWarningShown=false;
+  function warnMissingDerivatives(){
+    if(derivativesExt||derivativeWarningShown) return;
+    const needs=DATA.cases.some(c=>(c.objects||[]).some(o=>o.flatShading||o.alphaHash||o.bumpScale!=null||(o.normalTexture&&!o.hasTangents)||o.clearcoatNormalTexture));
+    if(!needs) return;
+    derivativeWarningShown=true;
+    console.warn("Diff3D viewer: this WebGL context lacks OES_standard_derivatives; flat shading, bump maps, normal maps without tangents and alpha hashing fall back to smooth, unperturbed and alpha-tested shading.");
+  }
   let instancingExt=gl.getExtension("ANGLE_instanced_arrays");
   let anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
   let maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
@@ -5020,6 +5036,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function shaderStageReport(stage,s,source){ const compiled=gl.getShaderParameter(s,gl.COMPILE_STATUS)===true, log=(gl.getShaderInfoLog(s)||"").trim(); if(compiled&&log==="") return ""; const line=/ERROR: 0:(\\d+)/.exec(log), token=/'([^']+)'/.exec(log); return stage+" shader "+(compiled?"log":"did not compile")+": "+(log||"(empty log)")+(line?"\\n"+shaderSourceExcerpt(source,Number(line[1]),token?token[1]:""):""); }
   function attributeLocationSize(type){ return type===gl.FLOAT_MAT4?4:(type===gl.FLOAT_MAT3?3:(type===gl.FLOAT_MAT2?2:1)); }
   function program(vs,fs){
+    fs=derivativeShader(fs);
     const p=gl.createProgram(), v=gl.createShader(gl.VERTEX_SHADER), f=gl.createShader(gl.FRAGMENT_SHADER);
     if(!p||!v||!f) throw contextLostError("program creation");
     gl.shaderSource(v,vs); gl.compileShader(v); gl.shaderSource(f,fs); gl.compileShader(f);
@@ -5523,7 +5540,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // Every GPU resource comes from here, at start-up and after a restore: extensions, the attribute
   // tracker, programs, shared textures, and each object's and light's GPU half.
   function initGLResources(){
-    gl.getExtension("OES_standard_derivatives");
+    derivativesExt=gl.getExtension("OES_standard_derivatives");
+    warnMissingDerivatives();
     instancingExt=gl.getExtension("ANGLE_instanced_arrays");
     anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
     maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
@@ -5905,7 +5923,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     uniform1f(p,"uOpaque",transparent||o.materialType==="depth"?0:1,REQUIRED);
     if(o.mode==="triangles"){
       uniform1i(p,"uUseTangents",o.hasTangents?1:0);
-      uniform1f(p,"uFlatShading",o.flatShading?1:0);
+      uniform1f(p,"uFlatShading",o.flatShading&&derivativesExt?1:0);
       uniform1i(p,"uMaterialMode",o.materialType==="normal"?1:(o.materialType==="depth"?2:(o.materialType==="toon"?3:(o.materialType==="matcap"?4:(o.materialType==="basic"?5:(o.materialType==="lambert"?6:(o.materialType==="phong"?7:0)))))));
       uniform1f(p,"uDepthNear",o.depthNear==null?0.1:o.depthNear);
       uniform1f(p,"uDepthFar",o.depthFar==null?100:o.depthFar);
@@ -5918,8 +5936,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
       uniform1f(p,"uUseLightMap",o.lightTex?1:0);
       uniform1f(p,"uUseRoughnessMap",o.roughnessTex?1:0);
       uniform1f(p,"uUseMetalnessMap",o.metalnessTex?1:0);
-      uniform1f(p,"uUseNormalMap",o.normalTex?1:0);
-      uniform1f(p,"uUseClearcoatNormalMap",o.clearcoatNormalTex?1:0);
+      uniform1f(p,"uUseNormalMap",o.normalTex&&(derivativesExt||o.hasTangents&&o.bumpScale==null)?1:0);
+      uniform1f(p,"uUseClearcoatNormalMap",o.clearcoatNormalTex&&(derivativesExt||o.hasTangents&&o.normalTex)?1:0);
       uniform1f(p,"uUseMatcapMap",o.matcapTex?1:0);
       uniform1f(p,"uUseGradientMap",o.gradientTex?1:0);
       uniform1f(p,"uUsePhysicalScalarMap",o.physicalScalarTex?1:0);
@@ -6416,7 +6434,7 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
         "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
     "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
-        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash&&derivativesExt?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null||!derivativesExt?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
     "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
         "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
     "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>

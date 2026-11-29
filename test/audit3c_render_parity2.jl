@@ -255,3 +255,31 @@ _rp2_geometry_roughness(x; k=0.5, pixel=0.1) = pixel * k / (1 + (k * x)^2)^1.5
     # render_msaa! (4 samples) against three.js MSAA went from 42/255 to 28/255, the rest
     # being silhouette and triangle-edge coverage.
 end
+
+@testset "exported viewer runs without OES_standard_derivatives" begin
+    scene = Scene()
+    add!(scene, Mesh(SphereGeometry(), MeshStandardMaterial()))
+    page = _rp2_page([WebGLExportCase("d", "D", "", scene)])
+    # Without the extension the fragment shaders drop the directive and define the derivative
+    # functions as zero (WebGL 1 compiles dFdx/dFdy/fwidth only with GL_OES_standard_derivatives).
+    @test occursin("let derivativesExt=gl.getExtension(\"OES_standard_derivatives\");", page)
+    @test occursin("derivativesExt=gl.getExtension(\"OES_standard_derivatives\");\n    warnMissingDerivatives();", page)
+    @test occursin("const NO_DERIVATIVES_GLSL=\"#define dFdx(x) ((x)*0.0)\\n#define dFdy(x) ((x)*0.0)\\n#define fwidth(x) (abs(x)*0.0+1e-4)\";", page)
+    @test occursin("function program(vs,fs){\n    fs=derivativeShader(fs);", page)
+    # Flat shading, tangent-less normal maps and bump maps fall back instead of producing
+    # NaN normals from zero derivatives.
+    @test occursin("uniform1f(p,\"uFlatShading\",o.flatShading&&derivativesExt?1:0);", page)
+    @test occursin("uniform1f(p,\"uUseNormalMap\",o.normalTex&&(derivativesExt||o.hasTangents&&o.bumpScale==null)?1:0);", page)
+    @test occursin("console.warn(\"Diff3D viewer: this WebGL context lacks OES_standard_derivatives;", page)
+    # Alpha hashing and bump maps (the material-feature group) fall back too.
+    hashed = Scene()
+    add!(hashed, Mesh(SphereGeometry(), MeshStandardMaterial(opacity=0.5, alpha_hash=true)))
+    @test occursin("uniform1f(p,\"uAlphaHash\",o.alphaHash&&derivativesExt?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null||!derivativesExt?0:1);",
+                   _rp2_page([WebGLExportCase("h", "H", "", hashed)]))
+    # Headless Chromium with getExtension("OES_standard_derivatives") returning null: the 2.1
+    # page failed to link its mesh program ('dFdx' : no matching overloaded function) for every
+    # scene; now smooth, toon and tangent-normal-mapped spheres render (within 12/255, 15/255
+    # and 2/255 of the page with the extension; the difference is geometryRoughness and the
+    # toon step's smoothing), and flat, bump, tangent-less normal-map and alpha-hash scenes
+    # render their fallback with one console warning.
+end
