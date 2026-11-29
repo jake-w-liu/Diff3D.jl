@@ -6996,6 +6996,7 @@ function _validate_keyframe_values(kind::AbstractString, times::Vector{Float64},
 end
 
 @inline _finite_keyframe_value(value::Real) = isfinite(value)
+@inline _finite_keyframe_value(::AbstractString) = true
 @inline _finite_keyframe_value(value::Vec3) =
     isfinite(value.x) && isfinite(value.y) && isfinite(value.z)
 @inline _finite_keyframe_value(value::Quaternion) =
@@ -7031,52 +7032,130 @@ function _validate_morph_value_widths(kind::AbstractString, values::Vector{Vecto
     return nothing
 end
 
+# Bezier tangents (three.js KeyframeTrack `settings.inTangents` /
+# `settings.outTangents`, read by BezierInterpolant): for N keys of `stride`
+# numbers each, N * stride (time, value) control-point pairs, key by key and
+# component by component. The times are absolute. Only `:bezier` tracks carry
+# them (three.js falls back to linear without them; Diff3D requires them).
+function _validate_bezier_tangents(kind::AbstractString, interpolation::Symbol,
+                                   n_keys::Int, stride::Int,
+                                   in_tangents::Vector{Float64},
+                                   out_tangents::Vector{Float64})
+    if interpolation !== :bezier
+        (isempty(in_tangents) && isempty(out_tangents)) || throw(ArgumentError(
+            "$kind tangents are read only by :bezier interpolation, not :$interpolation"))
+        return nothing
+    end
+    expected = 2 * stride * n_keys
+    (length(in_tangents) == expected && length(out_tangents) == expected) ||
+        throw(ArgumentError("$kind :bezier interpolation needs in_tangents and " *
+                            "out_tangents of 2 * $stride * $n_keys = $expected numbers " *
+                            "((time, value) per component and key), got " *
+                            "$(length(in_tangents)) and $(length(out_tangents))"))
+    _validate_finite_keyframe_values(kind, in_tangents)
+    _validate_finite_keyframe_values(kind, out_tangents)
+    return nothing
+end
+
 # Scalar/Vec3 property track. `interpolation` selects the sampling mode:
 #   :linear (default) — piecewise linear, byte-identical to the original path.
 #   :step             — hold the previous keyframe value until the next key.
 #   :cubic            — Catmull-Rom spline through the keyframes.
+#   :bezier           — three.js InterpolateBezier with per-key tangents.
+"""
+    KeyframeTrack(target, property, times, values; interpolation=:linear,
+                  in_tangents=Float64[], out_tangents=Float64[])
+    KeyframeTrack(target, property, times, values, interpolation[, in_tangents, out_tangents])
+
+Keyframe track of `Vec3` values for a vector, colour, Euler-angle or
+two-component property of `target` (three.js `VectorKeyframeTrack` /
+`ColorKeyframeTrack`); `property` is a `Symbol` or a three.js-style property
+path such as `"material.color"` or `"map.offset"`. `interpolation` is
+`:linear`, `:step` (three.js InterpolateDiscrete), `:cubic`
+(InterpolateSmooth) or `:bezier` (InterpolateBezier).
+
+A `:bezier` track needs the Bezier control points in the layout of three.js
+`track.settings`: `in_tangents` and `out_tangents` each hold one absolute
+`(time, value)` pair per component and key, key by key (`2 * 3 * length(times)`
+numbers). Between keys `i` and `i + 1` each component follows the cubic Bezier
+curve through the key values with the out tangent of key `i` and the in tangent
+of key `i + 1` as inner control points, evaluated like three.js
+`BezierInterpolant` (the curve parameter at the sample time solved with at
+most 8 clamped Newton steps); before the first key and from the last key on
+the end values hold. Tangents with another interpolation throw
+`ArgumentError`.
+"""
 struct KeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
     property::Symbol                 # e.g. :position, :scale
     times::Vector{Float64}
     values::Vector{Vec3{Float64}}
-    interpolation::Symbol            # :linear | :step | :cubic
+    interpolation::Symbol            # :linear | :step | :cubic | :bezier
+    # Bezier control points (see _validate_bezier_tangents); empty unless :bezier.
+    in_tangents::Vector{Float64}
+    out_tangents::Vector{Float64}
 
     function KeyframeTrack(target::AbstractObject3D, property::Symbol,
                            times::Vector{Float64}, values::Vector{Vec3{Float64}},
-                           interpolation::Symbol)
-        interpolation in (:linear, :step, :cubic) ||
+                           interpolation::Symbol,
+                           in_tangents::Vector{Float64}=Float64[],
+                           out_tangents::Vector{Float64}=Float64[])
+        interpolation in (:linear, :step, :cubic, :bezier) ||
             throw(ArgumentError("unsupported keyframe interpolation: $interpolation"))
         _validate_keyframe_values("KeyframeTrack", times, values)
         _validate_finite_keyframe_values("KeyframeTrack", values)
-        new(target, property, times, values, interpolation)
+        _validate_bezier_tangents("KeyframeTrack", interpolation, length(times), 3,
+                                  in_tangents, out_tangents)
+        new(target, property, times, values, interpolation, in_tangents, out_tangents)
     end
 end
 
+"""
+    NumberKeyframeTrack(target, property, times, values; interpolation=:linear,
+                        component=0, in_tangents=Float64[], out_tangents=Float64[])
+    NumberKeyframeTrack(target, property_path, times, values; interpolation=:linear, ...)
+
+Keyframe track of numbers for a scalar property of `target`, or for one
+component of a vector, colour, quaternion or morph-influence property
+(`component`, or a path such as `"position[x]"`, `"morphTargetInfluences[smile]"`);
+three.js `NumberKeyframeTrack`. A track on a `Bool` property selects like a
+three.js `BooleanKeyframeTrack` when mixed. `interpolation` is `:linear`,
+`:step`, `:cubic` or `:bezier`; a `:bezier` track takes `in_tangents` and
+`out_tangents` of one `(time, value)` pair per key (see
+[`KeyframeTrack`](@ref)).
+"""
 struct NumberKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
     property::Symbol
     component::Int                    # 0 writes the scalar property; 1-based for x/y/z/w or arrays
     times::Vector{Float64}
     values::Vector{Float64}
-    interpolation::Symbol             # :linear | :step | :cubic
+    interpolation::Symbol             # :linear | :step | :cubic | :bezier
     # Morph target name of a `morphTargetInfluences[name]` path ("" otherwise).
     # Each node the track drives resolves it in its own `morph_target_names`,
     # as three.js PropertyBinding.bind looks it up in each bound object's
     # morphTargetDictionary; `component` is the index on the first node that
     # names it.
     morph_name::String
+    # Bezier control points (see _validate_bezier_tangents); empty unless :bezier.
+    in_tangents::Vector{Float64}
+    out_tangents::Vector{Float64}
 
     function NumberKeyframeTrack(target::AbstractObject3D, property::Symbol,
                                  component::Int, times::Vector{Float64},
                                  values::Vector{Float64}, interpolation::Symbol,
-                                 morph_name::String="")
-        interpolation in (:linear, :step, :cubic) ||
+                                 morph_name::String="",
+                                 in_tangents::Vector{Float64}=Float64[],
+                                 out_tangents::Vector{Float64}=Float64[])
+        interpolation in (:linear, :step, :cubic, :bezier) ||
             throw(ArgumentError("unsupported number keyframe interpolation: $interpolation"))
         component >= 0 || throw(ArgumentError("animation component index must be non-negative"))
         _validate_keyframe_values("NumberKeyframeTrack", times, values)
         _validate_finite_keyframe_values("NumberKeyframeTrack", values)
-        new(target, property, component, times, values, interpolation, morph_name)
+        _validate_bezier_tangents("NumberKeyframeTrack", interpolation, length(times), 1,
+                                  in_tangents, out_tangents)
+        new(target, property, component, times, values, interpolation, morph_name,
+            in_tangents, out_tangents)
     end
 end
 
@@ -7362,40 +7441,53 @@ end
 
 # Backward-compatible four-argument constructor: the original positional call
 # `KeyframeTrack(target, property, times, values)` keeps working and defaults to
-# linear; `interpolation=:cubic` selects the spline mode.
+# linear; `interpolation=:cubic` selects the spline mode and `:bezier` (with
+# `in_tangents`/`out_tangents`) three.js InterpolateBezier.
 KeyframeTrack(target::AbstractObject3D, property::Symbol,
               times::Vector{Float64}, values::Vector{Vec3{Float64}};
-              interpolation::Symbol=:linear) =
-    interpolation in (:linear, :step, :cubic) ?
-        KeyframeTrack(target, property, times, values, interpolation) :
+              interpolation::Symbol=:linear,
+              in_tangents::AbstractVector{<:Real}=Float64[],
+              out_tangents::AbstractVector{<:Real}=Float64[]) =
+    interpolation in (:linear, :step, :cubic, :bezier) ?
+        KeyframeTrack(target, property, times, values, interpolation,
+                      collect(Float64, in_tangents), collect(Float64, out_tangents)) :
         throw(ArgumentError("unsupported keyframe interpolation: $interpolation"))
 
 KeyframeTrack(target::AbstractObject3D, property_path::AbstractString,
               times::Vector{Float64}, values::Vector{Vec3{Float64}};
-              interpolation::Symbol=:linear) =
+              interpolation::Symbol=:linear,
+              in_tangents::AbstractVector{<:Real}=Float64[],
+              out_tangents::AbstractVector{<:Real}=Float64[]) =
     KeyframeTrack(target,
                   _parse_animation_whole_property_path(target, property_path,
                                                        "KeyframeTrack"),
-                  times, values; interpolation=interpolation)
+                  times, values; interpolation=interpolation,
+                  in_tangents=in_tangents, out_tangents=out_tangents)
 
 function NumberKeyframeTrack(target::AbstractObject3D, property::Symbol,
                              times::Vector{Float64}, values::Vector{Float64};
-                             interpolation::Symbol=:linear, component::Int=0)
-    interpolation in (:linear, :step, :cubic) ||
+                             interpolation::Symbol=:linear, component::Int=0,
+                             in_tangents::AbstractVector{<:Real}=Float64[],
+                             out_tangents::AbstractVector{<:Real}=Float64[])
+    interpolation in (:linear, :step, :cubic, :bezier) ||
         throw(ArgumentError("unsupported number keyframe interpolation: $interpolation"))
     component >= 0 || throw(ArgumentError("animation component index must be non-negative"))
-    NumberKeyframeTrack(target, property, component, times, values, interpolation)
+    NumberKeyframeTrack(target, property, component, times, values, interpolation, "",
+                        collect(Float64, in_tangents), collect(Float64, out_tangents))
 end
 
 function NumberKeyframeTrack(target::AbstractObject3D, property_path::AbstractString,
                              times::Vector{Float64}, values::Vector{Float64};
-                             interpolation::Symbol=:linear)
-    interpolation in (:linear, :step, :cubic) ||
+                             interpolation::Symbol=:linear,
+                             in_tangents::AbstractVector{<:Real}=Float64[],
+                             out_tangents::AbstractVector{<:Real}=Float64[])
+    interpolation in (:linear, :step, :cubic, :bezier) ||
         throw(ArgumentError("unsupported number keyframe interpolation: $interpolation"))
     property, component, morph_name =
         _parse_animation_property_path_named(target, property_path)
     NumberKeyframeTrack(target, property, component, times, values, interpolation,
-                        morph_name)
+                        morph_name, collect(Float64, in_tangents),
+                        collect(Float64, out_tangents))
 end
 
 # Dedicated rotation track: quaternion keyframes interpolated with slerp between
@@ -7412,6 +7504,14 @@ struct QuaternionKeyframeTrack <: AbstractKeyframeTrack
                                      times::Vector{Float64},
                                      values::Vector{Quaternion{Float64}},
                                      interpolation::Symbol)
+        # three.js would run its component-wise BezierInterpolant on a
+        # quaternion track and write the unnormalized result to
+        # object.quaternion (a scaled rotation matrix), which an Euler
+        # rotation cannot hold.
+        interpolation === :bezier && throw(ArgumentError(
+            "QuaternionKeyframeTrack does not support :bezier interpolation: three.js " *
+            "interpolates quaternion components without normalizing, which a Diff3D " *
+            "rotation cannot store"))
         interpolation in (:slerp, :step) ||
             throw(ArgumentError("unsupported quaternion keyframe interpolation: $interpolation"))
         _validate_keyframe_values("QuaternionKeyframeTrack", times, values)
@@ -7435,46 +7535,188 @@ QuaternionKeyframeTrack(target::AbstractObject3D, property_path::AbstractString,
                                                                  "QuaternionKeyframeTrack"),
                             times, values; interpolation=interpolation)
 
+"""
+    MorphWeightsKeyframeTrack(target, property, times, values; interpolation=:linear,
+                              in_tangents=Float64[], out_tangents=Float64[])
+
+Keyframe track of whole morph-influence vectors (three.js GLTFLoader's
+`NumberKeyframeTrack` on `morphTargetInfluences`, one weight per morph target
+and key); on a parent it drives every descendant with influences.
+`interpolation` is `:linear`, `:step` or `:bezier`; a `:bezier` track takes
+`in_tangents`/`out_tangents` of one `(time, value)` pair per weight and key
+(see [`KeyframeTrack`](@ref)).
+"""
 struct MorphWeightsKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
     property::Symbol
     times::Vector{Float64}
     values::Vector{Vector{Float64}}
-    interpolation::Symbol
+    interpolation::Symbol             # :linear | :step | :bezier
+    # Bezier control points (see _validate_bezier_tangents, one pair per
+    # weight and key); empty unless :bezier.
+    in_tangents::Vector{Float64}
+    out_tangents::Vector{Float64}
 
     function MorphWeightsKeyframeTrack(target::AbstractObject3D, property::Symbol,
                                        times::Vector{Float64},
                                        values::Vector{Vector{Float64}},
-                                       interpolation::Symbol)
-        interpolation in (:linear, :step) ||
+                                       interpolation::Symbol,
+                                       in_tangents::Vector{Float64}=Float64[],
+                                       out_tangents::Vector{Float64}=Float64[])
+        interpolation in (:linear, :step, :bezier) ||
             throw(ArgumentError("unsupported morph-weight interpolation: $interpolation"))
         _validate_keyframe_values("MorphWeightsKeyframeTrack", times, values)
         _validate_morph_value_widths("MorphWeightsKeyframeTrack", values)
         _validate_finite_keyframe_values("MorphWeightsKeyframeTrack", values)
-        new(target, property, times, values, interpolation)
+        _validate_bezier_tangents("MorphWeightsKeyframeTrack", interpolation, length(times),
+                                  isempty(values) ? 0 : length(values[1]),
+                                  in_tangents, out_tangents)
+        new(target, property, times, values, interpolation, in_tangents, out_tangents)
     end
 end
 
 function MorphWeightsKeyframeTrack(target::AbstractObject3D, property::Symbol,
                                    times::Vector{Float64},
                                    values::Vector{Vector{Float64}};
-                                   interpolation::Symbol=:linear)
-    interpolation in (:linear, :step) ||
+                                   interpolation::Symbol=:linear,
+                                   in_tangents::AbstractVector{<:Real}=Float64[],
+                                   out_tangents::AbstractVector{<:Real}=Float64[])
+    interpolation in (:linear, :step, :bezier) ||
         throw(ArgumentError("unsupported morph-weight interpolation: $interpolation"))
     MorphWeightsKeyframeTrack(target, property, times,
                               [collect(Float64, v) for v in values],
-                              interpolation)
+                              interpolation, collect(Float64, in_tangents),
+                              collect(Float64, out_tangents))
 end
 
 function MorphWeightsKeyframeTrack(target::AbstractObject3D, property_path::AbstractString,
                                    times::Vector{Float64},
                                    values::Vector{Vector{Float64}};
-                                   interpolation::Symbol=:linear)
+                                   interpolation::Symbol=:linear,
+                                   in_tangents::AbstractVector{<:Real}=Float64[],
+                                   out_tangents::AbstractVector{<:Real}=Float64[])
     property = _parse_animation_whole_property_path(target, property_path,
                                                     "MorphWeightsKeyframeTrack")
     return MorphWeightsKeyframeTrack(target, property, times, values;
-                                     interpolation=interpolation)
+                                     interpolation=interpolation,
+                                     in_tangents=in_tangents, out_tangents=out_tangents)
 end
+
+# three.js BooleanKeyframeTrack / StringKeyframeTrack (src/animation/tracks/):
+# ValueTypeName 'bool' / 'string', ValueBufferType Array, DefaultInterpolation
+# InterpolateDiscrete and no linear or smooth interpolant.
+function _discrete_track_property(target::AbstractObject3D, property, kind::String,
+                                  accepts, what::String)
+    p = property isa Symbol ? property :
+        _parse_animation_whole_property_path(target, property, kind)
+    accepts(_original_property_value(target, p)) || throw(ArgumentError(
+        "$kind needs a $what property; $(repr(property)) of the target is " *
+        "$(typeof(_original_property_value(target, p)))"))
+    return p
+end
+
+function _discrete_track_interpolation(kind::String, interpolation::Symbol)
+    interpolation === :step && return :step
+    throw(ArgumentError("$kind supports only :step (InterpolateDiscrete) interpolation, " *
+                        "not :$interpolation"))
+end
+
+"""
+    BooleanKeyframeTrack(target, property, times, values::Vector{Bool}; interpolation=:step)
+
+Keyframe track of `Bool` values for a `Bool` property of `target`, its
+material or a material texture (for example `:visible`, `"material.transparent"`,
+`"map.matrixAutoUpdate"`); three.js `BooleanKeyframeTrack`. It holds each key's
+value until the next key (`:step`, three.js InterpolateDiscrete, the only
+interpolation: `:linear`, `:cubic` and `:bezier` throw `ArgumentError`, where
+three.js warns and keeps InterpolateDiscrete). A property that is not `Bool`
+throws `ArgumentError`.
+
+Mixers select instead of blending, like three.js PropertyMixer's `bool` and
+`string` types (`_select`): an action's value replaces the value accumulated
+so far when its weight is at least the weight accumulated before it, and the
+original value comes back unless the actions' total weight exceeds 0.5 (a
+total of exactly 0.5 keeps the original). Additive actions select too: while
+one plays, the result is its value if its weight is at least 0.5 and the
+original value otherwise, whatever the normal actions chose (three.js r186
+`accumulateAdditive` and `apply`); [`clip_make_additive`](@ref) leaves these
+tracks unchanged, as AnimationUtils.makeClipAdditive does.
+
+`save_webgl_html` plays the track on `visible`, `transparent`, `depth_test`,
+`depth_write`, `size_attenuation` and a texture's `matrix_auto_update`, and
+throws `ArgumentError` for any other property, which the web player would
+not apply; `save_gltf` throws `ArgumentError` (glTF cannot animate a boolean;
+three.js GLTFExporter skips the track with a warning).
+"""
+struct BooleanKeyframeTrack <: AbstractKeyframeTrack
+    target::AbstractObject3D
+    property::Symbol
+    times::Vector{Float64}
+    values::Vector{Bool}
+    interpolation::Symbol             # always :step
+
+    function BooleanKeyframeTrack(target::AbstractObject3D, property::Symbol,
+                                  times::Vector{Float64}, values::Vector{Bool},
+                                  interpolation::Symbol)
+        _discrete_track_interpolation("BooleanKeyframeTrack", interpolation)
+        _validate_keyframe_values("BooleanKeyframeTrack", times, values)
+        new(target, _discrete_track_property(target, property, "BooleanKeyframeTrack",
+                                             v -> v isa Bool, "Bool"),
+            times, values, :step)
+    end
+end
+
+BooleanKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractString},
+                     times::AbstractVector{<:Real}, values::AbstractVector{Bool};
+                     interpolation::Symbol=:step) =
+    BooleanKeyframeTrack(target,
+                         property isa Symbol ? property :
+                         _discrete_track_property(target, property, "BooleanKeyframeTrack",
+                                                  v -> v isa Bool, "Bool"),
+                         collect(Float64, times), collect(Bool, values), interpolation)
+
+"""
+    StringKeyframeTrack(target, property, times, values::Vector{String}; interpolation=:step)
+
+Keyframe track of strings for a string property of `target` (in Diff3D an
+object's `:name`); three.js `StringKeyframeTrack`. Like
+[`BooleanKeyframeTrack`](@ref) it holds each key's value until the next key
+(`:step` only) and is mixed by selection, with the same weight rules. A
+property that does not hold a string throws `ArgumentError`; three.js
+enumerations such as `material.side` are numbers there and Symbols in Diff3D,
+so they take no string track. `save_webgl_html` and `save_gltf` throw
+`ArgumentError` for a string track (no string property is drawn; three.js
+GLTFExporter skips the track with a warning).
+"""
+struct StringKeyframeTrack <: AbstractKeyframeTrack
+    target::AbstractObject3D
+    property::Symbol
+    times::Vector{Float64}
+    values::Vector{String}
+    interpolation::Symbol             # always :step
+
+    function StringKeyframeTrack(target::AbstractObject3D, property::Symbol,
+                                 times::Vector{Float64}, values::Vector{String},
+                                 interpolation::Symbol)
+        _discrete_track_interpolation("StringKeyframeTrack", interpolation)
+        _validate_keyframe_values("StringKeyframeTrack", times, values)
+        new(target, _discrete_track_property(target, property, "StringKeyframeTrack",
+                                             v -> v isa AbstractString, "string"),
+            times, values, :step)
+    end
+end
+
+StringKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractString},
+                    times::AbstractVector{<:Real}, values::AbstractVector{<:AbstractString};
+                    interpolation::Symbol=:step) =
+    StringKeyframeTrack(target,
+                        property isa Symbol ? property :
+                        _discrete_track_property(target, property, "StringKeyframeTrack",
+                                                 v -> v isa AbstractString, "string"),
+                        collect(Float64, times), String[String(v) for v in values],
+                        interpolation)
+
+const _DiscreteTrack = Union{BooleanKeyframeTrack,StringKeyframeTrack}
 
 struct CubicSplineKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
@@ -7694,8 +7936,103 @@ function _linear_track_sample(times::AbstractVector, values::AbstractVector, t)
     return _lerp_value(values[lo], values[hi], α)
 end
 
+# three.js BezierInterpolant (src/math/interpolants/BezierInterpolant.js),
+# in its operation order: cubicBezier, cubicBezierSlope and
+# solveBezierParameter (at most 8 Newton steps from the linear guess, each
+# clamped to [0, 1], stopping once |error| or |slope| is below 1e-10).
+@inline function _cubic_bezier(s, p0, p1, p2, p3)
+    k = 1 - s
+    return k * k * k * p0 + 3 * k * k * s * p1 + 3 * k * s * s * p2 + s * s * s * p3
+end
+
+@inline function _cubic_bezier_slope(s, p0, p1, p2, p3)
+    k = 1 - s
+    return 3 * k * k * (p1 - p0) + 6 * k * s * (p2 - p1) + 3 * s * s * (p3 - p2)
+end
+
+@inline function _solve_bezier_parameter(x, x0, x1, x2, x3)
+    s = (x - x0) / (x3 - x0)
+    for _ in 1:8
+        err = _cubic_bezier(s, x0, x1, x2, x3) - x
+        abs(err) < 1e-10 && break
+        slope = _cubic_bezier_slope(s, x0, x1, x2, x3)
+        abs(slope) < 1e-10 && break
+        s = max(0.0, min(1.0, s - err / slope))   # Math.max(0, Math.min(1, ...))
+    end
+    return s
+end
+
+# Component `c` (1-based) of a Bezier key interval [lo, lo + 1] at time `t`,
+# for a track of `stride` numbers per key (BezierInterpolant.interpolate_):
+# the out tangent of key `lo` and the in tangent of key `lo + 1`.
+@inline function _bezier_component(in_tangents::AbstractVector,
+                                   out_tangents::AbstractVector, stride::Int,
+                                   lo::Int, c::Int, t0, t, t1, v0, v1)
+    o0 = (lo - 1) * 2 * stride + 2 * (c - 1)
+    o1 = lo * 2 * stride + 2 * (c - 1)
+    # Bounds-checked: the tangent vectors are mutable fields of the track.
+    c0x = out_tangents[o0 + 1]
+    c0y = out_tangents[o0 + 2]
+    c1x = in_tangents[o1 + 1]
+    c1y = in_tangents[o1 + 2]
+    s = _solve_bezier_parameter(t, t0, c0x, c1x, t1)
+    return _cubic_bezier(s, v0, c0y, c1y, v1)
+end
+
+# The key interval of a Bezier sample (Interpolant.evaluate): the first value
+# before the first key, the last from the last key on (index 0 and n + 1),
+# otherwise the key at or before `t`. At the first key three.js still
+# interpolates (s = 0), so only times before it copy the first value.
+@inline function _bezier_interval(times::Vector{Float64}, t)
+    n = length(times)
+    t < times[1] && return 0
+    t >= times[n] && return n + 1
+    return searchsortedlast(times, t)
+end
+
+function _bezier_track_value(tr::KeyframeTrack, t)
+    times = tr.times
+    lo = _bezier_interval(times, t)
+    lo == 0 && return tr.values[1]
+    lo > length(times) && return tr.values[end]
+    t0 = times[lo]; t1 = times[lo + 1]
+    p = tr.values[lo]; q = tr.values[lo + 1]
+    ins = tr.in_tangents; outs = tr.out_tangents
+    return Vec3(_bezier_component(ins, outs, 3, lo, 1, t0, t, t1, p.x, q.x),
+                _bezier_component(ins, outs, 3, lo, 2, t0, t, t1, p.y, q.y),
+                _bezier_component(ins, outs, 3, lo, 3, t0, t, t1, p.z, q.z))
+end
+
+function _bezier_track_value(tr::NumberKeyframeTrack, t)
+    times = tr.times
+    lo = _bezier_interval(times, t)
+    lo == 0 && return tr.values[1]
+    lo > length(times) && return tr.values[end]
+    return _bezier_component(tr.in_tangents, tr.out_tangents, 1, lo, 1, times[lo], t,
+                             times[lo + 1], tr.values[lo], tr.values[lo + 1])
+end
+
+# Bezier morph weights into `out` (resized to the track width).
+function _bezier_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTrack, t)
+    times = tr.times
+    values = tr.values
+    lo = _bezier_interval(times, t)
+    lo == 0 && return _copy_morph_weights!(out, values[1])
+    lo > length(times) && return _copy_morph_weights!(out, values[end])
+    p = values[lo]; q = values[lo + 1]
+    w = length(p)
+    resize!(out, w)
+    t0 = times[lo]; t1 = times[lo + 1]
+    for c in 1:w
+        out[c] = _bezier_component(tr.in_tangents, tr.out_tangents, w, lo, c, t0, t, t1,
+                                   p[c], q[c])
+    end
+    return out
+end
+
 # Sample a single track value at absolute time `t` according to its mode.
 function _track_value(tr::KeyframeTrack, t)
+    tr.interpolation === :bezier && return _bezier_track_value(tr, t)
     if tr.interpolation === :cubic
         return _cubic_interpolant_sample(tr.times, tr.values, t)
     elseif tr.interpolation === :step
@@ -7710,6 +8047,7 @@ function _track_value(tr::KeyframeTrack, t)
 end
 
 function _track_value(tr::NumberKeyframeTrack, t)
+    tr.interpolation === :bezier && return _bezier_track_value(tr, t)
     if tr.interpolation === :cubic
         return _cubic_interpolant_sample(tr.times, tr.values, t)
     elseif tr.interpolation === :step
@@ -7721,6 +8059,15 @@ function _track_value(tr::NumberKeyframeTrack, t)
     else
         return _linear_track_sample(tr.times, tr.values, t)
     end
+end
+
+# DiscreteInterpolant (DiscreteInterpolant.js) through Interpolant.evaluate:
+# the first value before the first key, else the key at or before `t`.
+function _track_value(tr::_DiscreteTrack, t)
+    times = tr.times
+    t < times[1] && return tr.values[1]
+    t >= times[end] && return tr.values[end]
+    return tr.values[searchsortedlast(times, t)]
 end
 
 function _track_value(tr::CubicSplineKeyframeTrack, t)
@@ -7795,6 +8142,15 @@ function _track_value(tr::MorphWeightsKeyframeTrack, t)
     values = tr.values
     n = length(times)
     n == 0 && error("cannot sample an empty MorphWeightsKeyframeTrack")
+    if tr.interpolation === :bezier
+        lo = _bezier_interval(times, t)
+        lo == 0 && return copy(values[1])
+        lo > n && return copy(values[n])
+        p = values[lo]; q = values[lo + 1]
+        return [_bezier_component(tr.in_tangents, tr.out_tangents, length(p), lo, c,
+                                  times[lo], t, times[lo + 1], p[c], q[c])
+                for c in eachindex(p)]
+    end
     t <= times[1] && return copy(values[1])
     t >= times[n] && return copy(values[n])
     lo = searchsortedlast(times, t)
@@ -7842,6 +8198,7 @@ function _sample_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTr
     values = tr.values
     n = length(times)
     n == 0 && error("cannot sample an empty MorphWeightsKeyframeTrack")
+    tr.interpolation === :bezier && return _bezier_morph_weights!(out, tr, t)
     t <= times[1] && return _copy_morph_weights!(out, values[1])
     t >= times[n] && return _copy_morph_weights!(out, values[n])
     lo = searchsortedlast(times, t)
@@ -7903,6 +8260,624 @@ function sample_track(track::AbstractKeyframeTrack, t)
     isnan(t) && throw(ArgumentError("sample_track: query time t must not be NaN"))
     return _track_value(track, t)
 end
+
+# ---- Public interpolants (three.js Interpolant and its subclasses) --------
+
+"""
+    AbstractInterpolant
+
+Supertype of the three.js-style interpolants [`DiscreteInterpolant`](@ref),
+[`LinearInterpolant`](@ref), [`CubicInterpolant`](@ref),
+[`QuaternionLinearInterpolant`](@ref) and [`BezierInterpolant`](@ref)
+(three.js `Interpolant`). Each holds flat `parameter_positions` (the key
+times), flat `sample_values` (`value_size` numbers per key, key by key), the
+`result_buffer` that [`interpolant_evaluate`](@ref) fills and returns, and
+`cached_index`, the 0-based upper key index of the interval found by the last
+evaluation (three.js `_cachedIndex`), from which the next search starts.
+
+An interpolant is stateful: every evaluation writes its `result_buffer` and
+its cached interval. One instance must therefore not be evaluated from
+several tasks or threads at once; give each task its own interpolant (they
+may share the key vectors, which evaluation only reads).
+"""
+abstract type AbstractInterpolant end
+
+function _interpolant_check(kind::String, positions::AbstractVector, values::AbstractVector,
+                            value_size::Integer, result::AbstractVector;
+                            numeric_result::Bool=true)
+    value_size >= 1 || throw(ArgumentError("$kind value_size must be at least 1"))
+    isempty(positions) && throw(ArgumentError("$kind needs at least one parameter position"))
+    length(values) == value_size * length(positions) || throw(ArgumentError(
+        "$kind needs value_size ($value_size) sample values per parameter position " *
+        "($(length(positions)) positions, $(length(values)) values)"))
+    length(result) >= value_size || throw(ArgumentError(
+        "$kind result_buffer needs at least value_size ($value_size) entries"))
+    firstindex(result) == 1 || throw(ArgumentError("$kind result_buffer must be indexed from 1"))
+    # An interpolated value is not an integer in general; an integer buffer
+    # would throw InexactError on the first fractional result.
+    numeric_result && eltype(result) <: Integer && throw(ArgumentError(
+        "$kind result_buffer must hold non-integer numbers, not $(eltype(result))"))
+    return nothing
+end
+
+# Default result buffer element type of an interpolating interpolant: the
+# value type, made floating for integer key values (three.js would truncate
+# into an integer typed array).
+_interpolant_result_eltype(::Type{V}) where {V} = V <: Integer ? float(V) : V
+
+const _INTERPOLANT_DOC_ARGS = """
+`parameter_positions` are the key times in increasing order and
+`sample_values` the flat key values, `value_size` per key; `result_buffer`
+(default: a new vector of the value type, a floating type for integer
+values, of length `value_size`) receives each result. The vectors are used,
+not copied, as in three.js. A `value_size` below 1, no positions, a value
+count other than `value_size * length(parameter_positions)`, a short result
+buffer, one not indexed from 1 or (except for `DiscreteInterpolant`) one of
+integers throws `ArgumentError`, as does an evaluation after the vectors were
+resized out of step with each other."""
+
+"""
+    DiscreteInterpolant(parameter_positions, sample_values, value_size[, result_buffer])
+
+Step interpolant (three.js `DiscreteInterpolant`): the values of the key at
+or before the evaluation time, the first key's before it. The values may be
+of any type (numbers, `Bool`s, strings). $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct DiscreteInterpolant{P<:Real,V,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function DiscreteInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                                 result::R=similar(values, value_size)) where {P<:Real,V,R<:AbstractVector}
+        _interpolant_check("DiscreteInterpolant", positions, values, value_size, result;
+                           numeric_result=false)
+        new{P,V,R}(positions, values, Int(value_size), result, 0)
+    end
+end
+
+"""
+    LinearInterpolant(parameter_positions, sample_values, value_size[, result_buffer])
+
+Linear interpolant (three.js `LinearInterpolant`): between keys `k` and
+`k + 1` each component is `v_k * (1 - w) + v_{k+1} * w` with
+`w = (t - t_k) / (t_{k+1} - t_k)`, in three.js's operation order; outside the
+keys the end values. $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct LinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function LinearInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                               result::R=similar(values, _interpolant_result_eltype(V), value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+        _interpolant_check("LinearInterpolant", positions, values, value_size, result)
+        new{P,V,R}(positions, values, Int(value_size), result, 0)
+    end
+end
+
+"""
+    CubicInterpolant(parameter_positions, sample_values, value_size[, result_buffer];
+                     ending_start=:zero_curvature, ending_end=:zero_curvature)
+
+Cubic Hermite interpolant with Catmull-Rom style tangents from the
+neighbouring keys (three.js `CubicInterpolant`, `InterpolateSmooth`).
+`ending_start`/`ending_end` (three.js `settings.endingStart`/`endingEnd`)
+choose how the first and last intervals extend the curve:
+`:zero_curvature` (ZeroCurvatureEnding, a natural spline), `:zero_slope`
+(ZeroSlopeEnding) or `:wrap_around` (WrapAroundEnding, the other end of the
+keys); they are mutable fields and, as in three.js, are read only when an
+evaluation enters a different key interval. $_INTERPOLANT_DOC_ARGS Another
+ending throws `ArgumentError`.
+"""
+mutable struct CubicInterpolant{P<:Real,V<:Real,R<:AbstractVector,W} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+    ending_start::Symbol
+    ending_end::Symbol
+    weight_prev::W
+    offset_prev::Int
+    weight_next::W
+    offset_next::Int
+
+    function CubicInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                              result::R=similar(values, _interpolant_result_eltype(V), value_size);
+                              ending_start::Symbol=:zero_curvature,
+                              ending_end::Symbol=:zero_curvature) where {P<:Real,V<:Real,R<:AbstractVector}
+        _interpolant_check("CubicInterpolant", positions, values, value_size, result)
+        _check_cubic_ending(ending_start)
+        _check_cubic_ending(ending_end)
+        W = typeof(zero(P) / oneunit(P))
+        # three.js starts the weights and offsets at -0.
+        new{P,V,R,W}(positions, values, Int(value_size), result, 0, ending_start, ending_end,
+                     -zero(W), 0, -zero(W), 0)
+    end
+end
+
+_check_cubic_ending(e::Symbol) =
+    e in (:zero_curvature, :zero_slope, :wrap_around) ? nothing : throw(ArgumentError(
+        "CubicInterpolant ending must be :zero_curvature, :zero_slope or :wrap_around, not :$e"))
+
+"""
+    QuaternionLinearInterpolant(parameter_positions, sample_values, value_size=4[, result_buffer])
+
+Spherical linear interpolant of unit quaternions stored `x, y, z, w` per key
+(three.js `QuaternionLinearInterpolant`, through `Quaternion.slerpFlat`).
+three.js writes every quadruple of a longer value to the same four result
+entries, so Diff3D takes only `value_size == 4` (`ArgumentError` otherwise).
+The operations are three.js's, but `acos` and `sin` are Julia's, so a result
+can differ from a JavaScript engine's (whose `Math.acos`/`Math.sin` are
+implementation-defined) in the last bit. $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct QuaternionLinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+
+    function QuaternionLinearInterpolant(positions::Vector{P}, values::Vector{V},
+                                         value_size::Integer=4,
+                                         result::R=similar(values, _interpolant_result_eltype(V), value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+        value_size == 4 || throw(ArgumentError(
+            "QuaternionLinearInterpolant value_size must be 4, not $value_size"))
+        _interpolant_check("QuaternionLinearInterpolant", positions, values, value_size, result)
+        new{P,V,R}(positions, values, 4, result, 0)
+    end
+end
+
+"""
+    BezierInterpolant(parameter_positions, sample_values, value_size[, result_buffer];
+                      in_tangents, out_tangents)
+
+Cubic Bezier interpolant (three.js `BezierInterpolant`, `InterpolateBezier`):
+the tangents are the interpolant's three.js `inTangents`/`outTangents` (which
+`KeyframeTrack` copies from `track.settings`), one absolute
+`(time, value)` pair per component and key (`2 * value_size` numbers per
+key). Between keys `k` and `k + 1` each component follows the Bezier curve
+with the out tangent of key `k` and the in tangent of key `k + 1` as inner
+control points; its parameter at the evaluation time is solved with at most
+8 clamped Newton steps, as three.js does. three.js falls back to linear
+interpolation without tangents; Diff3D requires them (real vectors of finite
+numbers, the right length; used, not copied, when both are `Vector`s of one
+element type) and throws `ArgumentError` otherwise. $_INTERPOLANT_DOC_ARGS
+"""
+mutable struct BezierInterpolant{P<:Real,V<:Real,R<:AbstractVector,T<:Real} <: AbstractInterpolant
+    parameter_positions::Vector{P}
+    sample_values::Vector{V}
+    value_size::Int
+    result_buffer::R
+    cached_index::Int
+    in_tangents::Vector{T}
+    out_tangents::Vector{T}
+
+    function BezierInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
+                               result::R=similar(values, _interpolant_result_eltype(V), value_size);
+                               in_tangents::Union{Nothing,AbstractVector{<:Real}}=nothing,
+                               out_tangents::Union{Nothing,AbstractVector{<:Real}}=nothing) where {P<:Real,V<:Real,R<:AbstractVector}
+        _interpolant_check("BezierInterpolant", positions, values, value_size, result)
+        (in_tangents === nothing || out_tangents === nothing) && throw(ArgumentError(
+            "BezierInterpolant needs in_tangents and out_tangents (three.js inTangents/outTangents)"))
+        T = promote_type(eltype(in_tangents), eltype(out_tangents))
+        in_tangents = convert(Vector{T}, in_tangents)
+        out_tangents = convert(Vector{T}, out_tangents)
+        n = 2 * value_size * length(positions)
+        length(in_tangents) == n && length(out_tangents) == n || throw(ArgumentError(
+            "BezierInterpolant needs $n in and out tangent numbers (2 per value)"))
+        all(isfinite, in_tangents) && all(isfinite, out_tangents) ||
+            throw(ArgumentError("BezierInterpolant tangents must be finite"))
+        new{P,V,R,T}(positions, values, Int(value_size), result, 0, in_tangents, out_tangents)
+    end
+end
+
+# The vectors evaluation indexes still have the lengths the constructor
+# checked (they are the caller's and may have been resized since): O(1), so
+# that evaluation never reads outside them.
+_interpolant_extra_ok(::AbstractInterpolant, ::Int) = true
+_interpolant_extra_ok(it::BezierInterpolant, n::Int) =
+    length(it.in_tangents) >= n && length(it.out_tangents) >= n
+
+@noinline _throw_interpolant_resized(it::AbstractInterpolant) = throw(ArgumentError(
+    "interpolant_evaluate: the $(nameof(typeof(it))) vectors no longer match: " *
+    "$(length(it.parameter_positions)) positions, $(length(it.sample_values)) values, " *
+    "value_size $(it.value_size), result_buffer of $(length(it.result_buffer))"))
+
+@inline function _check_interpolant_lengths(it::AbstractInterpolant)
+    n = length(it.parameter_positions)
+    s = it.value_size
+    (n >= 1 && s >= 1 && length(it.sample_values) >= s * n && length(it.result_buffer) >= s &&
+     (!(it isa QuaternionLinearInterpolant) || s == 4) &&
+     _interpolant_extra_ok(it, 2 * s * n)) || _throw_interpolant_resized(it)
+    return nothing
+end
+
+# Interpolant.copySampleValue_: the values of key `index` (0-based).
+function _interpolant_copy!(it::AbstractInterpolant, index::Int)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset = index * stride
+    @inbounds for i in 1:stride
+        result[i] = values[offset + i]
+    end
+    return result
+end
+
+# parameterPositions[i] (0-based) with JavaScript's undefined outside the array.
+@inline _interpolant_position(pp::Vector, i::Int) =
+    (0 <= i < length(pp)) ? (true, @inbounds pp[i + 1]) : (false, zero(eltype(pp)))
+
+"""
+    interpolant_evaluate(interpolant, t) -> result_buffer
+
+The interpolated values at `t` in the interpolant's `result_buffer` (three.js
+`Interpolant.evaluate`). The key interval is searched from the one the last
+evaluation found (`cached_index`): forward and backward by up to two keys,
+else by binary search on the side of `t`, so evaluating at increasing or
+decreasing times costs O(1) per call; before the first key the first values
+and from the last key on the last values are copied. The search, its
+boundary cases and each interpolant's arithmetic follow three.js r186
+operation for operation. Evaluation allocates nothing. It writes the
+interpolant's state, so one interpolant must not be evaluated from several
+tasks at once (see [`AbstractInterpolant`](@ref)). Throws `ArgumentError` if
+the interpolant's vectors were resized so that they no longer hold
+`value_size` values per position.
+"""
+function interpolant_evaluate(it::AbstractInterpolant, t::Real)
+    _check_interpolant_lengths(it)
+    pp = it.parameter_positions
+    n = length(pp)
+    i1 = it.cached_index
+    t1d, t1 = _interpolant_position(pp, i1)
+    t0d, t0 = _interpolant_position(pp, i1 - 1)
+    # 0: no interval yet, 1: found by a linear scan (seek), 2: binary search.
+    found = 0
+    right = 0
+    if !(t1d && t < t1)                                   # forward_scan
+        give_up_at = i1 + 2
+        while true
+            if !t1d
+                t0d && t < t0 && break                    # break forward_scan
+                i1 = n                                    # after end
+                it.cached_index = i1
+                return _interpolant_copy!(it, i1 - 1)
+            end
+            if i1 == give_up_at
+                right = n
+                found = 2
+                break
+            end
+            t0d, t0 = true, t1
+            i1 += 1
+            t1d, t1 = _interpolant_position(pp, i1)
+            if t1d && t < t1
+                found = 1
+                break
+            end
+        end
+    end
+    if found == 0
+        if !(t0d && t >= t0)                              # backward scan
+            t1gd, t1g = _interpolant_position(pp, 1)      # looping?
+            if t1gd && t < t1g
+                i1 = 2
+                t0d, t0 = true, t1g
+            end
+            give_up_at = i1 - 2
+            while true
+                if !t0d                                   # before start
+                    it.cached_index = 0
+                    return _interpolant_copy!(it, 0)
+                end
+                if i1 == give_up_at
+                    right = i1
+                    i1 = 0
+                    found = 2
+                    break
+                end
+                t1d, t1 = t0d, t0
+                i1 -= 1
+                t0d, t0 = _interpolant_position(pp, i1 - 1)
+                if t0d && t >= t0
+                    found = 1
+                    break
+                end
+            end
+        else
+            return _interpolant_interpolate!(it, i1, t0, t, t1)   # the interval is valid
+        end
+    end
+    if found == 2                                         # binary search
+        while i1 < right
+            mid = (i1 + right) >>> 1
+            if t < @inbounds pp[mid + 1]
+                right = mid
+            else
+                i1 = mid + 1
+            end
+        end
+        t1d, t1 = _interpolant_position(pp, i1)
+        t0d, t0 = _interpolant_position(pp, i1 - 1)
+        if !t0d
+            it.cached_index = 0
+            return _interpolant_copy!(it, 0)
+        end
+        if !t1d
+            i1 = n
+            it.cached_index = i1
+            return _interpolant_copy!(it, i1 - 1)
+        end
+    end
+    it.cached_index = i1
+    _interpolant_interval_changed!(it, i1, t0, t1)
+    return _interpolant_interpolate!(it, i1, t0, t, t1)
+end
+
+_interpolant_interval_changed!(::AbstractInterpolant, i1, t0, t1) = nothing
+
+# CubicInterpolant.intervalChanged_.
+function _interpolant_interval_changed!(it::CubicInterpolant, i1::Int, t0, t1)
+    pp = it.parameter_positions
+    i_prev = i1 - 2
+    i_next = i1 + 1
+    prev_d, t_prev = _interpolant_position(pp, i_prev)
+    next_d, t_next = _interpolant_position(pp, i_next)
+    if !prev_d
+        if it.ending_start === :zero_slope              # f'(t0) = 0
+            i_prev = i1
+            t_prev = 2 * t0 - t1
+        elseif it.ending_start === :wrap_around         # the other end of the curve
+            i_prev = length(pp) - 2
+            t_prev = t0 + pp[i_prev + 1] - pp[i_prev + 2]
+        else                                            # f''(t0) = 0, a natural spline
+            i_prev = i1
+            t_prev = t1
+        end
+    end
+    if !next_d
+        if it.ending_end === :zero_slope                # f'(tN) = 0
+            i_next = i1
+            t_next = 2 * t1 - t0
+        elseif it.ending_end === :wrap_around
+            i_next = 1
+            t_next = t1 + pp[2] - pp[1]
+        else                                            # f''(tN) = 0
+            i_next = i1 - 1
+            t_next = t0
+        end
+    end
+    half_dt = (t1 - t0) * 0.5
+    stride = it.value_size
+    it.weight_prev = half_dt / (t0 - t_prev)
+    it.weight_next = half_dt / (t_next - t1)
+    it.offset_prev = i_prev * stride
+    it.offset_next = i_next * stride
+    return nothing
+end
+
+# DiscreteInterpolant.interpolate_.
+_interpolant_interpolate!(it::DiscreteInterpolant, i1::Int, t0, t, t1) =
+    _interpolant_copy!(it, i1 - 1)
+
+# LinearInterpolant.interpolate_.
+function _interpolant_interpolate!(it::LinearInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset1 = i1 * stride
+    offset0 = offset1 - stride
+    weight1 = (t - t0) / (t1 - t0)
+    weight0 = 1 - weight1
+    @inbounds for i in 1:stride
+        result[i] = values[offset0 + i] * weight0 + values[offset1 + i] * weight1
+    end
+    return result
+end
+
+# CubicInterpolant.interpolate_.
+function _interpolant_interpolate!(it::CubicInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    o1 = i1 * stride
+    o0 = o1 - stride
+    oP = it.offset_prev
+    oN = it.offset_next
+    wP = it.weight_prev
+    wN = it.weight_next
+    p = (t - t0) / (t1 - t0)
+    pp = p * p
+    ppp = pp * p
+    sP = -wP * ppp + 2 * wP * pp - wP * p
+    s0 = (1 + wP) * ppp + (-1.5 - 2 * wP) * pp + (-0.5 + wP) * p + 1
+    s1 = (-1 - wN) * ppp + (1.5 + wN) * pp + 0.5 * p
+    sN = wN * ppp - wN * pp
+    # Bounds-checked: the offsets are mutable state from an earlier interval.
+    for i in 1:stride
+        result[i] = sP * values[oP + i] + s0 * values[o0 + i] + s1 * values[o1 + i] +
+                    sN * values[oN + i]
+    end
+    return result
+end
+
+# QuaternionLinearInterpolant.interpolate_ through Quaternion.slerpFlat.
+function _interpolant_interpolate!(it::QuaternionLinearInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    v = it.sample_values
+    alpha = (t - t0) / (t1 - t0)
+    o1 = i1 * 4
+    o0 = o1 - 4
+    @inbounds begin
+        x0 = v[o0 + 1]; y0 = v[o0 + 2]; z0 = v[o0 + 3]; w0 = v[o0 + 4]
+        x1 = v[o1 + 1]; y1 = v[o1 + 2]; z1 = v[o1 + 3]; w1 = v[o1 + 4]
+    end
+    s = 1 - alpha
+    tt = alpha
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1
+        dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        if dot < 0
+            x1 = -x1; y1 = -y1; z1 = -z1; w1 = -w1
+            dot = -dot
+        end
+        if dot < 0.9995
+            theta = acos(dot)
+            sn = sin(theta)
+            s = sin(s * theta) / sn
+            tt = sin(tt * theta) / sn
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+        else
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+            f = 1 / sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+            x0 *= f; y0 *= f; z0 *= f; w0 *= f
+        end
+    end
+    @inbounds begin
+        result[1] = x0; result[2] = y0; result[3] = z0; result[4] = w0
+    end
+    return result
+end
+
+# BezierInterpolant.interpolate_.
+function _interpolant_interpolate!(it::BezierInterpolant, i1::Int, t0, t, t1)
+    result = it.result_buffer
+    values = it.sample_values
+    stride = it.value_size
+    offset1 = i1 * stride
+    offset0 = offset1 - stride
+    @inbounds for i in 1:stride
+        result[i] = _bezier_component(it.in_tangents, it.out_tangents, stride, i1, i, t0, t,
+                                      t1, values[offset0 + i], values[offset1 + i])
+    end
+    return result
+end
+
+# Flat key values of a track, value_size numbers per key.
+_track_flat_values(values::Vector{Float64}) = copy(values)
+_track_flat_values(values::Vector{Vec3{Float64}}) = Float64[c for v in values for c in (v.x, v.y, v.z)]
+_track_flat_values(values::Vector{Quaternion{Float64}}) =
+    Float64[c for q in values for c in (q.x, q.y, q.z, q.w)]
+_track_flat_values(values::Vector{Vector{Float64}}) = Float64[c for v in values for c in v]
+_track_flat_values(values::Union{Vector{Bool},Vector{String}}) = copy(values)
+
+"""
+    track_create_interpolant(track[, result_buffer]) -> AbstractInterpolant
+
+The interpolant three.js `KeyframeTrack.createInterpolant` makes for
+`track`'s interpolation: [`DiscreteInterpolant`](@ref) for `:step` (and for
+every `BooleanKeyframeTrack` and `StringKeyframeTrack`),
+[`LinearInterpolant`](@ref) for `:linear`, [`CubicInterpolant`](@ref) with
+zero-curvature endings for `:cubic`, [`QuaternionLinearInterpolant`](@ref)
+for a `QuaternionKeyframeTrack`'s `:slerp` and [`BezierInterpolant`](@ref)
+with the track's tangents for `:bezier`, over the track's times and values
+flattened to [`track_value_size`](@ref) numbers per key. Unlike three.js,
+whose interpolant reads the track's own arrays, the interpolant holds copies:
+later edits of the track do not reach it. The glTF cubic-spline tracks (whose
+interpolant three.js's GLTFLoader defines, not the core) throw
+`ArgumentError`; [`sample_track`](@ref) samples them.
+"""
+function track_create_interpolant(tr::AbstractKeyframeTrack, result::Union{Nothing,AbstractVector}=nothing)
+    tr isa _CubicSplineTrack && throw(ArgumentError(
+        "track_create_interpolant: glTF cubic-spline tracks ($(nameof(typeof(tr)))) have no " *
+        "core three.js interpolant; use sample_track"))
+    times = copy(tr.times)
+    values = _track_flat_values(tr.values)
+    size = length(values) ÷ length(times)
+    buffer = result === nothing ? similar(values, size) : result
+    mode = tr.interpolation
+    mode === :step && return DiscreteInterpolant(times, values, size, buffer)
+    mode === :linear && return LinearInterpolant(times, values, size, buffer)
+    mode === :cubic && return CubicInterpolant(times, values, size, buffer)
+    mode === :slerp && return QuaternionLinearInterpolant(times, values, size, buffer)
+    mode === :bezier && return BezierInterpolant(times, values, size, buffer;
+                                                 in_tangents=copy(tr.in_tangents),
+                                                 out_tangents=copy(tr.out_tangents))
+    throw(ArgumentError("track_create_interpolant: unsupported interpolation :$mode"))
+end
+
+# ---- PropertyBinding's static helpers ----------------------------------------
+
+"""
+    parse_track_name(name) -> NamedTuple
+
+The parts of a three.js track name (three.js `PropertyBinding.parseTrackName`,
+with its regular expression): `(node_name, object_name, object_index,
+property_name, property_index)`, each a `String` or `nothing` where three.js
+gives `undefined`. A node name ending in `.material`, `.materials`, `.bones`
+or `.map` gives that suffix as the object name, as three.js's allow-list
+does (so `"arm.bones[hand].position"` is node `"arm"`, object `"bones"`,
+index `"hand"`, property `"position"`). A name the expression does not match
+throws `ArgumentError` (three.js throws an Error).
+"""
+function parse_track_name(name::AbstractString)
+    m = match(_TRACK_NAME_RE, name)
+    m === nothing && throw(ArgumentError("parse_track_name: cannot parse track name $(repr(name))"))
+    s(x) = x === nothing ? nothing : String(x)
+    node, object, object_index, property, property_index = s.(m.captures[2:6])
+    if node !== nothing
+        dot = findlast('.', node)
+        if dot !== nothing
+            suffix = node[nextind(node, dot):end]
+            if suffix in _TRACK_OBJECT_NAMES
+                node = node[1:prevind(node, dot)]
+                object = suffix
+            end
+        end
+    end
+    return (node_name=node, object_name=object, object_index=object_index,
+            property_name=property, property_index=property_index)
+end
+
+# JavaScript's \s: the ASCII whitespace, NBSP, the Unicode space separators,
+# the line and paragraph separators and the BOM (ECMA-262 WhiteSpace and
+# LineTerminator).
+_js_whitespace(c::Char) =
+    c in ('\t', '\n', '\v', '\f', '\r', ' ', ' ', ' ', ' ', ' ',
+          ' ', ' ', '　', '﻿') || (' ' <= c <= ' ')
+
+"""
+    sanitize_node_name(name) -> String
+
+`name` made usable as the node part of a track name (three.js
+`PropertyBinding.sanitizeNodeName`): JavaScript whitespace becomes `_` and the
+reserved characters `[`, `]`, `.`, `:` and `/` are removed.
+"""
+function sanitize_node_name(name::AbstractString)
+    io = IOBuffer()
+    for c in name
+        if _js_whitespace(c)
+            write(io, '_')
+        elseif !(c in ('[', ']', '.', ':', '/'))
+            write(io, c)
+        end
+    end
+    return String(take!(io))
+end
+
+"""
+    find_node(root, node_name) -> object or nothing
+
+The object a track's node name addresses under `root` (three.js
+`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."` or
+`root`'s name; else the bone of that name in a `SkinnedMesh` root's
+skeleton; else the first object of that name in a depth-first, pre-order
+walk of `root`'s descendants; else `nothing`. Diff3D objects have no uuid,
+so three.js's uuid matches have no counterpart.
+"""
+find_node(root::AbstractObject3D, node_name::Union{Nothing,AbstractString}) =
+    node_name === nothing ? root : _find_track_node(root, String(node_name))
 
 """
     AnimationClip(name, duration, tracks; loop=:repeat, repetitions=-1,
@@ -8025,18 +9000,47 @@ end
 # ---- Track and clip utilities (three.js KeyframeTrack / AnimationClip /
 # AnimationUtils) ----------------------------------------------------------
 
+# Numbers per key of a track's Bezier tangents (half the pairs' length).
+_bezier_stride(::KeyframeTrack) = 3
+_bezier_stride(::NumberKeyframeTrack) = 1
+_bezier_stride(tr::MorphWeightsKeyframeTrack) = isempty(tr.values) ? 0 : length(tr.values[1])
+
+# The (time, value) tangent pairs of the keys `idx`, key by key. Diff3D keeps
+# a key's tangents with the key wherever keys are dropped (three.js r186
+# KeyframeTrack.trim, optimize and AnimationUtils.subclip slice only times
+# and values, leaving the tangents of other keys in place).
+function _tangent_subset(tangents::Vector{Float64}, idx, stride::Int)
+    isempty(tangents) && return Float64[]
+    width = 2 * stride
+    out = Vector{Float64}(undef, width * length(idx))
+    for (j, i) in enumerate(idx)
+        copyto!(out, (j - 1) * width + 1, tangents, (i - 1) * width + 1, width)
+    end
+    return out
+end
+
 # The track with only the keys `idx` (new key vectors; targets are shared).
 _track_subset(tr::KeyframeTrack, idx) =
-    KeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], tr.interpolation)
+    KeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], tr.interpolation,
+                  _tangent_subset(tr.in_tangents, idx, 3),
+                  _tangent_subset(tr.out_tangents, idx, 3))
 _track_subset(tr::NumberKeyframeTrack, idx) =
     NumberKeyframeTrack(tr.target, tr.property, tr.component, tr.times[idx],
-                        tr.values[idx], tr.interpolation, tr.morph_name)
+                        tr.values[idx], tr.interpolation, tr.morph_name,
+                        _tangent_subset(tr.in_tangents, idx, 1),
+                        _tangent_subset(tr.out_tangents, idx, 1))
 _track_subset(tr::QuaternionKeyframeTrack, idx) =
     QuaternionKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx],
                             tr.interpolation)
 _track_subset(tr::MorphWeightsKeyframeTrack, idx) =
     MorphWeightsKeyframeTrack(tr.target, tr.property, tr.times[idx],
-                              [copy(v) for v in tr.values[idx]], tr.interpolation)
+                              [copy(v) for v in tr.values[idx]], tr.interpolation,
+                              _tangent_subset(tr.in_tangents, idx, _bezier_stride(tr)),
+                              _tangent_subset(tr.out_tangents, idx, _bezier_stride(tr)))
+_track_subset(tr::BooleanKeyframeTrack, idx) =
+    BooleanKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], :step)
+_track_subset(tr::StringKeyframeTrack, idx) =
+    StringKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], :step)
 _track_subset(tr::CubicSplineKeyframeTrack, idx) =
     CubicSplineKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx],
                              tr.in_tangents[idx], tr.out_tangents[idx])
@@ -8053,6 +9057,7 @@ _track_subset(tr::CubicSplineMorphWeightsKeyframeTrack, idx) =
 # Whether keys i and j hold the same value, compared like three.js
 # KeyframeTrack.optimize (`!==` on every stored number, tangents included).
 _key_equal(a::Real, b::Real) = a == b
+_key_equal(a::AbstractString, b::AbstractString) = a == b
 _key_equal(a::Vec3, b::Vec3) = a.x == b.x && a.y == b.y && a.z == b.z
 _key_equal(a::Quaternion, b::Quaternion) =
     a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
@@ -8061,18 +9066,39 @@ _key_equal(a::AbstractVector, b::AbstractVector) =
 _track_keys_equal(tr::AbstractKeyframeTrack, i::Int, j::Int) =
     all(keys -> _key_equal(keys[i], keys[j]), _track_key_vectors(tr))
 
-_track_smooth(tr::Union{KeyframeTrack,NumberKeyframeTrack}) = tr.interpolation === :cubic
+# Tracks whose every key shapes the curve, so track_optimize keeps them all:
+# three.js keeps every key of an InterpolateSmooth track; a :bezier key also
+# carries the tangents of the neighbouring segments (three.js r186 optimize
+# drops Bezier keys by value alone and leaves their tangents behind).
+_track_smooth(tr::Union{KeyframeTrack,NumberKeyframeTrack}) =
+    tr.interpolation === :cubic || tr.interpolation === :bezier
+_track_smooth(tr::MorphWeightsKeyframeTrack) = tr.interpolation === :bezier
 _track_smooth(::AbstractKeyframeTrack) = false
 
+_has_bezier_tangents(tr::Union{KeyframeTrack,NumberKeyframeTrack,MorphWeightsKeyframeTrack}) =
+    tr.interpolation === :bezier
+_has_bezier_tangents(::AbstractKeyframeTrack) = false
+
 # Key times must stay finite and strictly increasing; a change that breaks
-# that is rejected before any key moves.
+# that is rejected before any key moves. `tangent_time` maps the time of a
+# Bezier control point the same way (its pairs hold absolute times).
 function _set_track_times!(tr::AbstractKeyframeTrack, times::Vector{Float64},
-                           label::String)
+                           label::String, tangent_time=nothing)
     try
         _validate_keyframe_times(label, times)
     catch err
         err isa ArgumentError || rethrow()
         throw(ArgumentError("$label: the new key times must be finite and strictly increasing"))
+    end
+    if tangent_time !== nothing && _has_bezier_tangents(tr)
+        ins = tr.in_tangents
+        outs = tr.out_tangents
+        new_in = [isodd(i) ? tangent_time(ins[i]) : ins[i] for i in eachindex(ins)]
+        new_out = [isodd(i) ? tangent_time(outs[i]) : outs[i] for i in eachindex(outs)]
+        (all(isfinite, new_in) && all(isfinite, new_out)) || throw(ArgumentError(
+            "$label: the new Bezier tangent times must be finite"))
+        copyto!(ins, new_in)
+        copyto!(outs, new_out)
     end
     copyto!(tr.times, times)
     return tr
@@ -8083,14 +9109,15 @@ end
 
 Add `time_offset` seconds to every key time of `track`, in place (three.js
 `KeyframeTrack.shift`). Like three.js it changes the time vector itself, so
-tracks that share that vector move together. Throws `ArgumentError`, leaving
-the track unchanged, if the shifted times are not finite and strictly
-increasing.
+tracks that share that vector move together. The control-point times of a
+`:bezier` track move with the keys (three.js r186 leaves them, which bends
+the shifted curve). Throws `ArgumentError`, leaving the track unchanged, if
+the shifted times are not finite and strictly increasing.
 """
 function track_shift!(tr::AbstractKeyframeTrack, time_offset::Real)
     offset = _checked_control_scalar(time_offset, "track_shift! time_offset")
     offset == 0.0 && return tr
-    return _set_track_times!(tr, tr.times .+ offset, "track_shift!")
+    return _set_track_times!(tr, tr.times .+ offset, "track_shift!", x -> x + offset)
 end
 
 """
@@ -8098,15 +9125,16 @@ end
 
 Multiply every key time of `track` by `time_scale`, in place (three.js
 `KeyframeTrack.scale`); the values, and the tangents of cubic-spline tracks,
-are unchanged, as in three.js. `time_scale` must be positive (Diff3D keys
-stay strictly increasing); otherwise, or if a time overflows, an
-`ArgumentError` is thrown and the track is unchanged.
+are unchanged, as in three.js, and the control-point times of a `:bezier`
+track are scaled too (three.js `scaleTangentTimes`). `time_scale` must be
+positive (Diff3D keys stay strictly increasing); otherwise, or if a time
+overflows, an `ArgumentError` is thrown and the track is unchanged.
 """
 function track_scale!(tr::AbstractKeyframeTrack, time_scale::Real)
     scale = _checked_control_scalar(time_scale, "track_scale! time_scale")
     scale > 0.0 || throw(ArgumentError("track_scale! time_scale must be positive"))
     scale == 1.0 && return tr
-    return _set_track_times!(tr, tr.times .* scale, "track_scale!")
+    return _set_track_times!(tr, tr.times .* scale, "track_scale!", x -> x * scale)
 end
 
 """
@@ -8143,7 +9171,10 @@ end
 
 Copy of `track` without the interior keys that equal both neighbours
 (three.js `KeyframeTrack.optimize`). `:cubic` tracks keep every key, since
-their neighbours shape the curve. The first and last keys always remain.
+their neighbours shape the curve, and so do `:bezier` tracks, whose keys
+carry the tangents of the neighbouring segments (three.js r186 drops Bezier
+keys by value and leaves their tangents behind). The first and last keys
+always remain.
 Returns `track` itself when no key is removed.
 """
 function track_optimize(tr::AbstractKeyframeTrack)
@@ -8169,7 +9200,8 @@ _track_key_vectors(tr::_CubicSplineTrack) = (tr.values, tr.in_tangents, tr.out_t
 
 Whether `track` is still a valid track after in-place edits of its vectors,
 like three.js `KeyframeTrack.validate`: it has keys, one value (and tangent)
-per key, and its times are in increasing order. Diff3D tracks are stricter
+per key, and its times are in increasing order; a `:bezier` track also needs
+finite tangent pairs for every component of every key. Diff3D tracks are stricter
 than three.js here, as their constructors are: times and values must be
 finite (three.js only rejects NaN) and two keys may not share a time.
 """
@@ -8185,6 +9217,12 @@ function track_validate(tr::AbstractKeyframeTrack)
         for v in keys
             _finite_keyframe_value(v) || return false
         end
+    end
+    if _has_bezier_tangents(tr)
+        expected = 2 * _bezier_stride(tr) * length(times)
+        length(tr.in_tangents) == expected && length(tr.out_tangents) == expected ||
+            return false
+        (all(isfinite, tr.in_tangents) && all(isfinite, tr.out_tangents)) || return false
     end
     return true
 end
@@ -8289,6 +9327,8 @@ _additive_value_type(::Union{QuaternionKeyframeTrack,CubicSplineQuaternionKeyfra
     :quaternion
 _additive_value_type(::Union{MorphWeightsKeyframeTrack,CubicSplineMorphWeightsKeyframeTrack}) =
     :number
+_additive_value_type(::BooleanKeyframeTrack) = :bool
+_additive_value_type(::StringKeyframeTrack) = :string
 _additive_value_type(tr::NumberKeyframeTrack) =
     tr.component == 0 && _original_property_value(tr.target, tr.property) isa Bool ?
         :bool : :number
@@ -8330,20 +9370,45 @@ _additive_quaternion(r::Quaternion, q::Quaternion) = Quaternion{Float64}(
     r.z * q.w + r.w * q.z + r.x * q.y - r.y * q.x,
     r.w * q.w - r.x * q.x - r.y * q.y - r.z * q.z)
 
+# Bezier control-point values move with the keys: component `c` of every
+# pair's value loses `ref(c)` (three.js r186 makeClipAdditive subtracts only
+# from the key values, which reshapes the curve between them).
+function _tangents_minus_reference(tangents::Vector{Float64}, stride::Int, ref)
+    isempty(tangents) && return Float64[]
+    out = copy(tangents)
+    for i in 2:2:length(out)
+        c = ((i ÷ 2) - 1) % stride + 1
+        out[i] -= ref(c)
+    end
+    return out
+end
+
+_vec3_component(v::Vec3, c::Int) = c == 1 ? v.x : c == 2 ? v.y : v.z
+
 _track_minus_reference(tr::KeyframeTrack, ref) =
     KeyframeTrack(tr.target, tr.property, copy(tr.times), [v - ref for v in tr.values],
-                  tr.interpolation)
+                  tr.interpolation,
+                  _tangents_minus_reference(tr.in_tangents, 3, c -> _vec3_component(ref, c)),
+                  _tangents_minus_reference(tr.out_tangents, 3, c -> _vec3_component(ref, c)))
 _track_minus_reference(tr::CubicSplineKeyframeTrack, ref) =
     CubicSplineKeyframeTrack(tr.target, tr.property, copy(tr.times),
                              [v - ref for v in tr.values], copy(tr.in_tangents),
                              copy(tr.out_tangents))
 _track_minus_reference(tr::NumberKeyframeTrack, ref) =
     NumberKeyframeTrack(tr.target, tr.property, tr.component, copy(tr.times),
-                        [v - ref for v in tr.values], tr.interpolation, tr.morph_name)
+                        [v - ref for v in tr.values], tr.interpolation, tr.morph_name,
+                        _tangents_minus_reference(tr.in_tangents, 1, _ -> ref),
+                        _tangents_minus_reference(tr.out_tangents, 1, _ -> ref))
 _track_minus_reference(tr::MorphWeightsKeyframeTrack, ref) =
     MorphWeightsKeyframeTrack(tr.target, tr.property, copy(tr.times),
                               [_morph_minus_reference(v, ref) for v in tr.values],
-                              tr.interpolation)
+                              tr.interpolation,
+                              _tangents_minus_reference(
+                                  tr.in_tangents, _bezier_stride(tr),
+                                  c -> c <= length(ref) ? ref[c] : 0.0),
+                              _tangents_minus_reference(
+                                  tr.out_tangents, _bezier_stride(tr),
+                                  c -> c <= length(ref) ? ref[c] : 0.0))
 _track_minus_reference(tr::CubicSplineMorphWeightsKeyframeTrack, ref) =
     CubicSplineMorphWeightsKeyframeTrack(tr.target, tr.property, copy(tr.times),
                                          [_morph_minus_reference(v, ref) for v in tr.values],
@@ -8377,7 +9442,10 @@ component, and the same kind of value) holds its values relative to the
 match's value at frame `reference_frame` (time `reference_frame / fps`, with
 `fps <= 0` meaning 30). Vector, number and morph-weight keys subtract the
 reference; quaternion keys are multiplied by its normalized conjugate
-(`conj(ref) * q`; cubic-spline tangents are kept, as in three.js). Tracks
+(`conj(ref) * q`; cubic-spline tangents are kept, as in three.js). The
+control-point values of a `:bezier` track subtract the reference like its
+keys, so the curve keeps its shape (three.js r186 subtracts it from the keys
+only). Tracks
 that drive a `Bool` property are left as they are. The result has
 `blend_mode = :additive`; `clip` is not changed (three.js changes the clip
 in place).
@@ -8395,7 +9463,7 @@ function clip_make_additive(clip::AnimationClip, reference_frame::Real=0,
         # reference reads each reference track as edited so far.
         ref_track = same ? tracks[i] : reference_clip.tracks[i]
         value_type = _additive_value_type(ref_track)
-        value_type === :bool && continue
+        (value_type === :bool || value_type === :string) && continue
         k = findfirst(tr -> _same_additive_track_name(tr, ref_track) &&
                             _additive_value_type(tr) === value_type, tracks)
         k === nothing && continue
@@ -8647,6 +9715,9 @@ mutable struct _AnimationBinding
     original_rotation::Any
     # Vector tracks bound here: their keyframe vectors must not be written.
     vector_tracks::Vector{AbstractKeyframeTrack}
+    # The six regions of a string binding (three.js PropertyMixer's Array
+    # buffer for 'string'); empty for numeric bindings.
+    strings::Vector{String}
 end
 
 # Weight and time-scale ramps: three.js LinearInterpolant over two
@@ -8895,9 +9966,11 @@ end
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
 # the clip-local time by the scaled `delta` and return the clip time to
 # sample, dispatching the 'finished' (:776, :829) and 'loop' (:855)
-# events. A zero-length repeating clip samples time 0 and
-# dispatches nothing (three.js divides by the zero duration there; see
-# mixer_add_event_listener!).
+# events. A zero-length repeating clip with finite repetitions finishes on its
+# first non-zero step at time 0, as three.js's wrap does (time / duration is
+# infinite, so the pending repetitions are negative); with unlimited
+# repetitions three.js reaches NaN times, and Diff3D samples time 0 and
+# dispatches nothing (see mixer_add_event_listener!).
 function _update_action_time!(mixer::_ActionStepper, delta::Float64)
     duration = mixer.clip.duration
     loop = _animation_loop_mode(mixer.loop)
@@ -8938,6 +10011,14 @@ function _update_action_time!(mixer::_ActionStepper, delta::Float64)
         end
     end
     if duration <= 0.0
+        if repetitions >= 0
+            # AnimationAction.js:815-829 with loopDelta = +-Infinity: finish
+            # at time 0, keeping _loopCount as it was.
+            _finish_action!(mixer)
+            _set_action_local_time!(mixer, 0.0)
+            _dispatch_action_finished!(mixer, delta > 0.0 ? 1 : -1)
+            return 0.0
+        end
         mixer.loop_count = loop_count
         _set_action_local_time!(mixer, 0.0)
         return 0.0
@@ -8997,7 +10078,9 @@ function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
         clamp_when_finished || return nothing
         return x >= d ? d : 0.0
     end
-    d <= 0.0 && return 0.0
+    # A zero-length clip with finite repetitions finishes on the first frame
+    # (time 0, the loop count unchanged); with unlimited ones it stays at 0.
+    d <= 0.0 && return repetitions >= 0 && !clamp_when_finished ? nothing : 0.0
     time = x
     loop_count = x > 0.0 ? 0 : -1
     if time >= d || time < 0.0
@@ -9429,6 +10512,16 @@ end
     return Expr(:block, stmts..., :(return false))
 end
 
+# A string key: the target's own field (an object's name), else a material's.
+function _write_track_value!(target, property::Symbol, v::String)
+    if hasproperty(target, property)
+        setproperty!(target, property, v)
+    elseif !_write_material_track_value!(target, property, v)
+        setproperty!(target, property, v)
+    end
+    return target
+end
+
 function _write_track_value!(target, property::Symbol, v::Float64)
     _set_scalar_track_field!(target, property, v) && return target
     if hasproperty(target, property)
@@ -9583,6 +10676,11 @@ end
 _apply_track!(target, tr::AbstractKeyframeTrack, mixer::AnimationMixer) =
     _write_track_value!(target, tr.property, _mixer_track_value(tr, mixer))
 
+# A Bool key is written through the scalar writer, which stores `v >= 0.5`
+# into a Bool field of the target, its material or a texture.
+_apply_track!(target, tr::BooleanKeyframeTrack, mixer::AnimationMixer) =
+    _write_track_value!(target, tr.property, _track_value(tr, mixer.sample_time) ? 1.0 : 0.0)
+
 function _apply_track!(target, tr::NumberKeyframeTrack, mixer::AnimationMixer)
     if tr.property === :morph_target_influences && tr.component != 0
         _write_morph_component_track_tree!(target, tr, mixer) ||
@@ -9710,6 +10808,14 @@ function _track_original(target, tr::NumberKeyframeTrack)
                                tr.component)
 end
 
+_track_original(target, tr::BooleanKeyframeTrack) =
+    _original_scalar(_original_property_value(target, tr.property))
+
+function _track_original(target, tr::StringKeyframeTrack)
+    value = _original_property_value(target, tr.property)
+    return value isa AbstractString ? String(value) : nothing
+end
+
 function _track_original(target, tr::Union{QuaternionKeyframeTrack,
                                           CubicSplineQuaternionKeyframeTrack})
     _rotation_track_property(tr.property) &&
@@ -9751,6 +10857,11 @@ function _restore_track_original!(target, tr::NumberKeyframeTrack, orig)
     end
     return nothing
 end
+
+_restore_track_original!(target, tr::BooleanKeyframeTrack, orig) =
+    (_write_track_value!(target, tr.property, orig::Float64); nothing)
+_restore_track_original!(target, tr::StringKeyframeTrack, orig) =
+    (_write_track_value!(target, tr.property, orig::String); nothing)
 
 function _restore_track_original!(target, tr::Union{QuaternionKeyframeTrack,
                                                    CubicSplineQuaternionKeyframeTrack},
@@ -9961,6 +11072,7 @@ const _BINDING_COMPONENT = 5     # number track on one component of a property
 const _BINDING_MORPH = 6         # one morph influence of one node
 const _BINDING_QUATERNION = 7    # quaternion track
 const _BINDING_VECTOR = 8        # whole influence vector of one node
+const _BINDING_STRING = 9        # string track (three.js 'string'); values in `strings`
 
 @noinline _throw_unreadable_binding(property::Symbol) = throw(ArgumentError(
     "animation property $property cannot be read for blending"))
@@ -9990,6 +11102,10 @@ function _binding_get!(node, b::_AnimationBinding)
         v = _original_scalar(_original_property_value(node, property))
         v === nothing && _throw_unreadable_binding(property)
         buf[o + 1] = v
+    elseif kind == _BINDING_STRING
+        v = _original_property_value(node, property)
+        v isa AbstractString || _throw_unreadable_binding(property)
+        b.strings[o + 1] = String(v)
     elseif kind == _BINDING_COMPONENT
         value = property === :quaternion ? _target_rotation_quaternion(node) :
             _original_property_value(node, property)
@@ -10040,6 +11156,8 @@ function _binding_set!(node, b::_AnimationBinding)
         _write_track_value!(node, property, buf[o + 1])
     elseif kind == _BINDING_COMPONENT
         _write_track_value!(node, property, b.component, buf[o + 1])
+    elseif kind == _BINDING_STRING
+        _write_track_value!(node, property, b.strings[o + 1])
     elseif kind == _BINDING_MORPH
         _write_morph_component_value!(getproperty(node, :morph_target_influences),
                                       b.component, buf[o + 1])
@@ -10159,6 +11277,8 @@ end
     s = b.stride
     if b.kind == _BINDING_QUATERNION
         _slerp_flat!(buf, dst, dst, src, t)
+    elseif b.kind == _BINDING_STRING
+        t >= 0.5 && (b.strings[dst + 1] = b.strings[src + 1])
     elseif b.kind == _BINDING_BOOL
         if t >= 0.5
             @inbounds for i in 1:s
@@ -10184,6 +11304,8 @@ end
         work = 5 * s
         _multiply_quaternions_flat!(buf, work, dst, src)
         _slerp_flat!(buf, dst, dst, work, t)
+    elseif b.kind == _BINDING_STRING
+        t >= 0.5 && (b.strings[dst + 1] = b.strings[src + 1])
     elseif b.kind == _BINDING_BOOL
         if t >= 0.5
             @inbounds for i in 1:s
@@ -10208,6 +11330,8 @@ function _binding_set_additive_identity!(b::_AnimationBinding)
         for i in 1:s
             buf[add + i] = buf[3 * s + i]
         end
+    elseif b.kind == _BINDING_STRING
+        b.strings[add + 1] = b.strings[3 * s + 1]
     else
         for i in 1:s
             buf[add + i] = 0.0
@@ -10227,6 +11351,7 @@ function _binding_accumulate!(b::_AnimationBinding, accu_index::Int, weight::Flo
         @inbounds for i in 1:s
             buf[offset + i] = buf[i]
         end
+        b.kind == _BINDING_STRING && (b.strings[offset + 1] = b.strings[1])
         current = weight
     else
         current += weight
@@ -10257,6 +11382,14 @@ function _binding_apply!(b::_AnimationBinding, accu_index::Int)
     b.cumulative_weight_additive = 0.0
     weight < 1 && _binding_mix!(b, offset, 3 * s, 1 - weight)
     weight_additive > 0 && _binding_mix_additive!(b, offset, 4 * s, 1.0)
+    if b.kind == _BINDING_STRING
+        strings = b.strings
+        if strings[2] != strings[3]
+            b.apply_offset = offset
+            _binding_set!(b.node, b)
+        end
+        return nothing
+    end
     @inbounds for i in (s + 1):(2 * s)
         if buf[i] != buf[i + s]
             if weight == 0 && !(weight_additive > 0)
@@ -10283,6 +11416,11 @@ function _binding_save_original!(b::_AnimationBinding)
     _binding_get!(b.node, b)
     @inbounds for i in s:(orig - 1)
         buf[i + 1] = buf[orig + i % s + 1]
+    end
+    if b.kind == _BINDING_STRING
+        for i in 2:3
+            b.strings[i] = b.strings[orig + 1]
+        end
     end
     _binding_set_additive_identity!(b)
     b.cumulative_weight = 0.0
@@ -10331,6 +11469,11 @@ function _track_binding_specs(tr::NumberKeyframeTrack)
     end
     return _BindingSpec[(target, tr.property, tr.component, _BINDING_COMPONENT, 1)]
 end
+
+_track_binding_specs(tr::BooleanKeyframeTrack) =
+    _BindingSpec[(tr.target, tr.property, 0, _BINDING_BOOL, 1)]
+_track_binding_specs(tr::StringKeyframeTrack) =
+    _BindingSpec[(tr.target, tr.property, 0, _BINDING_STRING, 1)]
 
 _track_binding_specs(tr::Union{QuaternionKeyframeTrack,CubicSplineQuaternionKeyframeTrack}) =
     _BindingSpec[(tr.target, tr.property, 0, _BINDING_QUATERNION, 4)]
@@ -10381,7 +11524,8 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
                 node, property, component, kind, stride = spec
                 b = _AnimationBinding(node, property, component, kind, stride,
                                       zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
-                                      nothing, AbstractKeyframeTrack[])
+                                      nothing, AbstractKeyframeTrack[],
+                                      kind == _BINDING_STRING ? fill("", 6) : String[])
                 _binding_get!(node, b)
                 push!(added, b)
             end
@@ -10728,6 +11872,22 @@ function _action_sample!(tr::Union{QuaternionKeyframeTrack,CubicSplineQuaternion
         buf[2] = q.y
         buf[3] = q.z
         buf[4] = q.w
+    end
+    return nothing
+end
+
+function _action_sample!(tr::BooleanKeyframeTrack, action::_MixerAction)
+    v = _track_value(tr, action.sample_time) ? 1.0 : 0.0
+    @inbounds for b in action.track_bindings[action.track_index]
+        b.buffer[1] = v
+    end
+    return nothing
+end
+
+function _action_sample!(tr::StringKeyframeTrack, action::_MixerAction)
+    v = _track_value(tr, action.sample_time)
+    @inbounds for b in action.track_bindings[action.track_index]
+        b.strings[1] = v
     end
     return nothing
 end
@@ -11145,11 +12305,13 @@ action's time steps, before any property of that update is written:
   action wraps and keeps running; `loop_delta` is the signed number of
   wraps of that step, `floor(time / duration)`, as a `Float64`.
 
-A zero-length `:repeat` or `:pingpong` clip dispatches no events: Diff3D
-keeps such an action running at clip time 0, where three.js divides by the
-zero duration (with finite `repetitions` it dispatches `:finished` and
-disables the action on its first step; with unlimited ones it dispatches
-one `:loop` with an infinite `loop_delta` and a `NaN` time). Listeners run in
+A zero-length `:repeat` or `:pingpong` clip with finite `repetitions`
+finishes on its first non-zero step at clip time 0 and dispatches
+`:finished`, as three.js's division by the zero duration makes it do
+(disabled, or paused with `clamp_when_finished`). With unlimited
+repetitions it dispatches no events and keeps running at clip time 0, where
+three.js dispatches one `:loop` with an infinite `loop_delta` and goes on
+with a `NaN` time. Listeners run in
 the order they were added, on a copy of the list taken when the event is
 dispatched. A listener may play, stop or change actions; the changes take
 effect as in three.js (an action stopped by its own `:finished` listener
