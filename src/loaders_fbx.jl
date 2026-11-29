@@ -1606,6 +1606,7 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
             tex === nothing || (kw[slot] = tex)
         end
     end
+    kw[:name] = _fbx_attr_name(node)        # material.name = name (FBXLoader.js:563)
     return _fmt_with_context("FBX: $what") do
         kind === :lambert ? MeshLambertMaterial(; kw...) : MeshPhongMaterial(; kw...)
     end
@@ -2759,7 +2760,7 @@ function _fbx_create_mesh(st::_FBXState, conn::_FBXConn, geometry_map, material_
     # the default material the groups may add below joins that array only.
     is_array = length(materials) > 1
     if isempty(materials)
-        push!(materials, MeshPhongMaterial(; color=_fbx_hex_color(0xcccccc)))
+        push!(materials, MeshPhongMaterial(; color=_fbx_hex_color(0xcccccc), name="__DEFAULT"))
         push!(names, "__DEFAULT")              # Loader.DEFAULT_MATERIAL_NAME
     end
     if has_attribute(geo, :color)
@@ -2805,7 +2806,8 @@ function _fbx_create_curve(st::_FBXState, conn::_FBXConn, geometry_map, what)
         haskey(geometry_map, child.id) && (g = geometry_map[child.id])
     end
     g === nothing && _fbx_error("$what has no geometry")
-    line = LineObject(g.geometry, LineBasicMaterial(; color=_fbx_hex_color(0x3300ff), linewidth=1.0); name="")
+    line = LineObject(g.geometry, LineBasicMaterial(; color=_fbx_hex_color(0x3300ff), linewidth=1.0,
+                                                    name="__DEFAULT"); name="")
     st.material_names[line] = "__DEFAULT"     # Loader.DEFAULT_MATERIAL_NAME (1478)
     return line
 end

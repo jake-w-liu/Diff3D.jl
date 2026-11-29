@@ -1418,11 +1418,17 @@ function _collect_skinned_meshes!(out::Vector{SkinnedMesh}, obj::AbstractObject3
     return nothing
 end
 
+# A drawable whose material is invisible draws nothing and casts no shadow
+# (MaterialState.visible; WebGLRenderer.projectObject, WebGLShadowMap.renderObject).
+@inline _object_material_visible(obj) =
+    !hasfield(typeof(obj), :material) || _material_visible(getfield(obj, :material))
+
 function _append_skinned_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D,
                                         skinned::Vector{SkinnedMesh}; layer_mask=nothing)
     empty!(skinned)
     _collect_skinned_meshes!(skinned, scene)
     _filter_object_layers!(skinned, nothing, layer_mask)
+    filter!(_object_material_visible, skinned)
     for sm in skinned
         push!(meshes, _skinned_render_mesh(sm))
     end
@@ -1438,6 +1444,7 @@ function _append_skinned_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObj
     empty!(skinned)
     _collect_skinned_meshes!(skinned, scene)
     _filter_object_layers!(skinned, nothing, layer_mask)
+    filter!(_object_material_visible, skinned)
     length(proxies) > length(skinned) && resize!(proxies, length(skinned))
     for i in eachindex(skinned)
         sm = skinned[i]
