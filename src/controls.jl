@@ -8736,6 +8736,78 @@ function track_create_interpolant(tr::AbstractKeyframeTrack, result::Union{Nothi
     throw(ArgumentError("track_create_interpolant: unsupported interpolation :$mode"))
 end
 
+# ---- PropertyBinding's static helpers ----------------------------------------
+
+"""
+    parse_track_name(name) -> NamedTuple
+
+The parts of a three.js track name (three.js `PropertyBinding.parseTrackName`,
+with its regular expression): `(node_name, object_name, object_index,
+property_name, property_index)`, each a `String` or `nothing` where three.js
+gives `undefined`. A node name ending in `.material`, `.materials`, `.bones`
+or `.map` gives that suffix as the object name, as three.js's allow-list
+does (so `"arm.bones[hand].position"` is node `"arm"`, object `"bones"`,
+index `"hand"`, property `"position"`). A name the expression does not match
+throws `ArgumentError` (three.js throws an Error).
+"""
+function parse_track_name(name::AbstractString)
+    m = match(_TRACK_NAME_RE, name)
+    m === nothing && throw(ArgumentError("parse_track_name: cannot parse track name $(repr(name))"))
+    s(x) = x === nothing ? nothing : String(x)
+    node, object, object_index, property, property_index = s.(m.captures[2:6])
+    if node !== nothing
+        dot = findlast('.', node)
+        if dot !== nothing
+            suffix = node[nextind(node, dot):end]
+            if suffix in _TRACK_OBJECT_NAMES
+                node = node[1:prevind(node, dot)]
+                object = suffix
+            end
+        end
+    end
+    return (node_name=node, object_name=object, object_index=object_index,
+            property_name=property, property_index=property_index)
+end
+
+# JavaScript's \s: the ASCII whitespace, NBSP, the Unicode space separators,
+# the line and paragraph separators and the BOM (ECMA-262 WhiteSpace and
+# LineTerminator).
+_js_whitespace(c::Char) =
+    c in ('\t', '\n', '\v', '\f', '\r', ' ', ' ', ' ', ' ', ' ',
+          ' ', ' ', '　', '﻿') || (' ' <= c <= ' ')
+
+"""
+    sanitize_node_name(name) -> String
+
+`name` made usable as the node part of a track name (three.js
+`PropertyBinding.sanitizeNodeName`): JavaScript whitespace becomes `_` and the
+reserved characters `[`, `]`, `.`, `:` and `/` are removed.
+"""
+function sanitize_node_name(name::AbstractString)
+    io = IOBuffer()
+    for c in name
+        if _js_whitespace(c)
+            write(io, '_')
+        elseif !(c in ('[', ']', '.', ':', '/'))
+            write(io, c)
+        end
+    end
+    return String(take!(io))
+end
+
+"""
+    find_node(root, node_name) -> object or nothing
+
+The object a track's node name addresses under `root` (three.js
+`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."` or
+`root`'s name; else the bone of that name in a `SkinnedMesh` root's
+skeleton; else the first object of that name in a depth-first, pre-order
+walk of `root`'s descendants; else `nothing`. Diff3D objects have no uuid,
+so three.js's uuid matches have no counterpart.
+"""
+find_node(root::AbstractObject3D, node_name::Union{Nothing,AbstractString}) =
+    node_name === nothing ? root : _find_track_node(root, String(node_name))
+
 """
     AnimationClip(name, duration, tracks; loop=:repeat, repetitions=-1,
                   clamp_when_finished=false, time_scale=1.0, blend_mode=:normal)

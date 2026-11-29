@@ -679,3 +679,55 @@ end
                                   [Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0)])
     @test_throws ArgumentError Diff3D.track_create_interpolant(cs)
 end
+
+# ---------------------------------------------------------------------------------------
+# 4. PropertyBinding's static helpers
+# ---------------------------------------------------------------------------------------
+
+@testset "parse_track_name, sanitize_node_name and find_node match three.js PropertyBinding" begin
+    # three.js r186 PropertyBinding.parseTrackName (PropertyBinding.js:209-254):
+    # [nodeName, objectName, objectIndex, propertyName, propertyIndex], undefined as
+    # nothing, or "error" where it throws.
+    cases = [
+        "obj.position" => ("obj", nothing, nothing, "position", nothing),
+        ".position" => (nothing, nothing, nothing, "position", nothing),
+        "position" => "error",
+        "a.b.c.position" => ("a.b.c", nothing, nothing, "position", nothing),
+        "dir/sub:node.material[2].color[r]" => ("node", "material", "2", "color", "r"),
+        "arm.bones[hand].quaternion" => ("arm", "bones", "hand", "quaternion", nothing),
+        "mesh.map.offset" => ("mesh", "map", nothing, "offset", nothing),
+        "node.with.dots.material.opacity" => ("node.with.dots", "material", nothing, "opacity", nothing),
+        "x.morphTargetInfluences[smile]" => ("x", nothing, nothing, "morphTargetInfluences", "smile"),
+        "x.prop[]" => "error",
+        "a b.c" => ("a b", nothing, nothing, "c", nothing),
+        "n.materials[1].opacity" => ("n", "materials", "1", "opacity", nothing),
+        "été.scale[x]" => ("été", nothing, nothing, "scale", "x"),
+        "a.material" => ("a", nothing, nothing, "material", nothing),
+        "root.custom[3].value[0]" => ("root", "custom", "3", "value", "0"),
+        "a..b" => ("a.", nothing, nothing, "b", nothing),
+        "a.b[c].d[e[f]]" => ("a", "b", "c", "d", "e[f]"),
+    ]
+    for (name, want) in cases
+        if want == "error"
+            @test_throws ArgumentError Diff3D.parse_track_name(name)
+        else
+            @test Tuple(Diff3D.parse_track_name(name)) == want
+        end
+    end
+    # PropertyBinding.sanitizeNodeName (PropertyBinding.js:185-189): JavaScript \s.
+    @test Diff3D.sanitize_node_name.(["Arm L.001", "a b", "x[1]/y:z", " tab\tend", "plain",
+                                      "line sep﻿"]) ==
+          ["Arm_L001", "a_b", "x1yz", "_tab_end", "plain", "line_sep_"]
+    # PropertyBinding.findNode (PropertyBinding.js:266-322) on root -> [A -> [dup1, X ->
+    # [dup2]], dup3]: "dup" is dup1 (pre-order), the root for "", "." and its name.
+    root = Group(); root.name = "root"
+    A = Group(); A.name = "A"; add!(root, A)
+    d1 = Group(); d1.name = "dup"; add!(A, d1)
+    X = Group(); X.name = "X"; add!(A, X)
+    d2 = Group(); d2.name = "dup"; add!(X, d2)
+    d3 = Group(); d3.name = "dup"; add!(root, d3)
+    found = [Diff3D.find_node(root, n) for n in ("dup", "root", "", ".", "X", "missing", "A")]
+    @test found[1] === d1 && found[2] === root && found[3] === root && found[4] === root
+    @test found[5] === X && found[6] === nothing && found[7] === A
+    @test Diff3D.find_node(root, nothing) === root
+end
