@@ -3957,6 +3957,8 @@ _web_track_json_sizehint(tr::KeyframeTrack) =
 _web_track_json_sizehint(tr::NumberKeyframeTrack) =
     _web_track_json_sizehint(tr, length(tr.values), length(tr.in_tangents),
                              length(tr.out_tangents))
+_web_track_json_sizehint(tr::BooleanKeyframeTrack) =
+    _web_track_json_sizehint(tr, length(tr.values))
 _web_track_json_sizehint(tr::QuaternionKeyframeTrack) =
     _web_track_json_sizehint(tr, _web_sizehint_mul(4, length(tr.values)))
 
@@ -4054,6 +4056,32 @@ function _web_write_track_json(io::IO, tr::NumberKeyframeTrack, num_buf::Vector{
     write(io, '}')
     return nothing
 end
+
+# A Bool track plays as the step number track of its 0/1 values, which the
+# player already applies to Bool properties (`visible` and the material and
+# texture switches) with the mixers' `>= 0.5` reading.
+function _web_write_track_json(io::IO, tr::BooleanKeyframeTrack, num_buf::Vector{UInt8})
+    write(io, "{\"target\":")
+    _web_print_int(io, tr.target.id)
+    write(io, ",\"property\":")
+    _js_write_str(io, _web_track_property_name(tr))
+    write(io, ",\"component\":0,\"kind\":\"number\",\"times\":")
+    _js_write_array(io, tr.times, num_buf)
+    write(io, ",\"values\":[")
+    for (i, v) in enumerate(tr.values)
+        i > 1 && write(io, ',')
+        write(io, v ? '1' : '0')
+    end
+    write(io, "],\"interpolation\":\"step\"}")
+    return nothing
+end
+
+# No string property changes what the player draws, so a string track cannot
+# be played there.
+@noinline _web_throw_string_track() = throw(ArgumentError(
+    "save_webgl_html: the web player cannot play a StringKeyframeTrack (no string property is drawn)"))
+_web_track_json_sizehint(::StringKeyframeTrack) = _web_throw_string_track()
+_web_write_track_json(::IO, ::StringKeyframeTrack, ::Vector{UInt8}) = _web_throw_string_track()
 
 function _web_write_track_json(io::IO, tr::QuaternionKeyframeTrack, num_buf::Vector{UInt8})
     write(io, "{\"target\":")

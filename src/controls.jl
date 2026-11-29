@@ -6996,6 +6996,7 @@ function _validate_keyframe_values(kind::AbstractString, times::Vector{Float64},
 end
 
 @inline _finite_keyframe_value(value::Real) = isfinite(value)
+@inline _finite_keyframe_value(::AbstractString) = true
 @inline _finite_keyframe_value(value::Vec3) =
     isfinite(value.x) && isfinite(value.y) && isfinite(value.z)
 @inline _finite_keyframe_value(value::Quaternion) =
@@ -7601,6 +7602,105 @@ function MorphWeightsKeyframeTrack(target::AbstractObject3D, property_path::Abst
                                      in_tangents=in_tangents, out_tangents=out_tangents)
 end
 
+# three.js BooleanKeyframeTrack / StringKeyframeTrack (src/animation/tracks/):
+# ValueTypeName 'bool' / 'string', ValueBufferType Array, DefaultInterpolation
+# InterpolateDiscrete and no linear or smooth interpolant.
+function _discrete_track_property(target::AbstractObject3D, property, kind::String,
+                                  accepts, what::String)
+    p = property isa Symbol ? property :
+        _parse_animation_whole_property_path(target, property, kind)
+    accepts(_original_property_value(target, p)) || throw(ArgumentError(
+        "$kind needs a $what property; $(repr(property)) of the target is " *
+        "$(typeof(_original_property_value(target, p)))"))
+    return p
+end
+
+function _discrete_track_interpolation(kind::String, interpolation::Symbol)
+    interpolation === :step && return :step
+    throw(ArgumentError("$kind supports only :step (InterpolateDiscrete) interpolation, " *
+                        "not :$interpolation"))
+end
+
+"""
+    BooleanKeyframeTrack(target, property, times, values::Vector{Bool}; interpolation=:step)
+
+Keyframe track of `Bool` values for a `Bool` property of `target`, its
+material or a material texture (for example `:visible`, `"material.transparent"`,
+`"map.matrixAutoUpdate"`); three.js `BooleanKeyframeTrack`. It holds each key's
+value until the next key (`:step`, three.js InterpolateDiscrete, the only
+interpolation: `:linear`, `:cubic` and `:bezier` throw `ArgumentError`).
+Mixers blend it like three.js PropertyMixer's `bool` type: the value of the
+action with the larger accumulated weight wins (a weight of at least 0.5 against
+the original value). A property that is not `Bool` throws `ArgumentError`.
+"""
+struct BooleanKeyframeTrack <: AbstractKeyframeTrack
+    target::AbstractObject3D
+    property::Symbol
+    times::Vector{Float64}
+    values::Vector{Bool}
+    interpolation::Symbol             # always :step
+
+    function BooleanKeyframeTrack(target::AbstractObject3D, property::Symbol,
+                                  times::Vector{Float64}, values::Vector{Bool},
+                                  interpolation::Symbol)
+        _discrete_track_interpolation("BooleanKeyframeTrack", interpolation)
+        _validate_keyframe_values("BooleanKeyframeTrack", times, values)
+        new(target, _discrete_track_property(target, property, "BooleanKeyframeTrack",
+                                             v -> v isa Bool, "Bool"),
+            times, values, :step)
+    end
+end
+
+BooleanKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractString},
+                     times::AbstractVector{<:Real}, values::AbstractVector{Bool};
+                     interpolation::Symbol=:step) =
+    BooleanKeyframeTrack(target,
+                         property isa Symbol ? property :
+                         _discrete_track_property(target, property, "BooleanKeyframeTrack",
+                                                  v -> v isa Bool, "Bool"),
+                         collect(Float64, times), collect(Bool, values), interpolation)
+
+"""
+    StringKeyframeTrack(target, property, times, values::Vector{String}; interpolation=:step)
+
+Keyframe track of strings for a string property of `target` (in Diff3D an
+object's `:name`); three.js `StringKeyframeTrack`. Like
+[`BooleanKeyframeTrack`](@ref) it holds each key's value until the next key
+(`:step` only) and blends by selection in the mixers. A property that does not
+hold a string throws `ArgumentError`; three.js enumerations such as
+`material.side` are numbers there and Symbols in Diff3D, so they take no
+string track.
+"""
+struct StringKeyframeTrack <: AbstractKeyframeTrack
+    target::AbstractObject3D
+    property::Symbol
+    times::Vector{Float64}
+    values::Vector{String}
+    interpolation::Symbol             # always :step
+
+    function StringKeyframeTrack(target::AbstractObject3D, property::Symbol,
+                                 times::Vector{Float64}, values::Vector{String},
+                                 interpolation::Symbol)
+        _discrete_track_interpolation("StringKeyframeTrack", interpolation)
+        _validate_keyframe_values("StringKeyframeTrack", times, values)
+        new(target, _discrete_track_property(target, property, "StringKeyframeTrack",
+                                             v -> v isa AbstractString, "string"),
+            times, values, :step)
+    end
+end
+
+StringKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractString},
+                    times::AbstractVector{<:Real}, values::AbstractVector{<:AbstractString};
+                    interpolation::Symbol=:step) =
+    StringKeyframeTrack(target,
+                        property isa Symbol ? property :
+                        _discrete_track_property(target, property, "StringKeyframeTrack",
+                                                 v -> v isa AbstractString, "string"),
+                        collect(Float64, times), String[String(v) for v in values],
+                        interpolation)
+
+const _DiscreteTrack = Union{BooleanKeyframeTrack,StringKeyframeTrack}
+
 struct CubicSplineKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
     property::Symbol
@@ -7943,6 +8043,15 @@ function _track_value(tr::NumberKeyframeTrack, t)
     else
         return _linear_track_sample(tr.times, tr.values, t)
     end
+end
+
+# DiscreteInterpolant (DiscreteInterpolant.js) through Interpolant.evaluate:
+# the first value before the first key, else the key at or before `t`.
+function _track_value(tr::_DiscreteTrack, t)
+    times = tr.times
+    t < times[1] && return tr.values[1]
+    t >= times[end] && return tr.values[end]
+    return tr.values[searchsortedlast(times, t)]
 end
 
 function _track_value(tr::CubicSplineKeyframeTrack, t)
@@ -8294,6 +8403,10 @@ _track_subset(tr::MorphWeightsKeyframeTrack, idx) =
                               [copy(v) for v in tr.values[idx]], tr.interpolation,
                               _tangent_subset(tr.in_tangents, idx, _bezier_stride(tr)),
                               _tangent_subset(tr.out_tangents, idx, _bezier_stride(tr)))
+_track_subset(tr::BooleanKeyframeTrack, idx) =
+    BooleanKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], :step)
+_track_subset(tr::StringKeyframeTrack, idx) =
+    StringKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx], :step)
 _track_subset(tr::CubicSplineKeyframeTrack, idx) =
     CubicSplineKeyframeTrack(tr.target, tr.property, tr.times[idx], tr.values[idx],
                              tr.in_tangents[idx], tr.out_tangents[idx])
@@ -8310,6 +8423,7 @@ _track_subset(tr::CubicSplineMorphWeightsKeyframeTrack, idx) =
 # Whether keys i and j hold the same value, compared like three.js
 # KeyframeTrack.optimize (`!==` on every stored number, tangents included).
 _key_equal(a::Real, b::Real) = a == b
+_key_equal(a::AbstractString, b::AbstractString) = a == b
 _key_equal(a::Vec3, b::Vec3) = a.x == b.x && a.y == b.y && a.z == b.z
 _key_equal(a::Quaternion, b::Quaternion) =
     a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
@@ -8579,6 +8693,8 @@ _additive_value_type(::Union{QuaternionKeyframeTrack,CubicSplineQuaternionKeyfra
     :quaternion
 _additive_value_type(::Union{MorphWeightsKeyframeTrack,CubicSplineMorphWeightsKeyframeTrack}) =
     :number
+_additive_value_type(::BooleanKeyframeTrack) = :bool
+_additive_value_type(::StringKeyframeTrack) = :string
 _additive_value_type(tr::NumberKeyframeTrack) =
     tr.component == 0 && _original_property_value(tr.target, tr.property) isa Bool ?
         :bool : :number
@@ -8713,7 +8829,7 @@ function clip_make_additive(clip::AnimationClip, reference_frame::Real=0,
         # reference reads each reference track as edited so far.
         ref_track = same ? tracks[i] : reference_clip.tracks[i]
         value_type = _additive_value_type(ref_track)
-        value_type === :bool && continue
+        (value_type === :bool || value_type === :string) && continue
         k = findfirst(tr -> _same_additive_track_name(tr, ref_track) &&
                             _additive_value_type(tr) === value_type, tracks)
         k === nothing && continue
@@ -8965,6 +9081,9 @@ mutable struct _AnimationBinding
     original_rotation::Any
     # Vector tracks bound here: their keyframe vectors must not be written.
     vector_tracks::Vector{AbstractKeyframeTrack}
+    # The six regions of a string binding (three.js PropertyMixer's Array
+    # buffer for 'string'); empty for numeric bindings.
+    strings::Vector{String}
 end
 
 # Weight and time-scale ramps: three.js LinearInterpolant over two
@@ -9747,6 +9866,16 @@ end
     return Expr(:block, stmts..., :(return false))
 end
 
+# A string key: the target's own field (an object's name), else a material's.
+function _write_track_value!(target, property::Symbol, v::String)
+    if hasproperty(target, property)
+        setproperty!(target, property, v)
+    elseif !_write_material_track_value!(target, property, v)
+        setproperty!(target, property, v)
+    end
+    return target
+end
+
 function _write_track_value!(target, property::Symbol, v::Float64)
     _set_scalar_track_field!(target, property, v) && return target
     if hasproperty(target, property)
@@ -9901,6 +10030,11 @@ end
 _apply_track!(target, tr::AbstractKeyframeTrack, mixer::AnimationMixer) =
     _write_track_value!(target, tr.property, _mixer_track_value(tr, mixer))
 
+# A Bool key is written through the scalar writer, which stores `v >= 0.5`
+# into a Bool field of the target, its material or a texture.
+_apply_track!(target, tr::BooleanKeyframeTrack, mixer::AnimationMixer) =
+    _write_track_value!(target, tr.property, _track_value(tr, mixer.sample_time) ? 1.0 : 0.0)
+
 function _apply_track!(target, tr::NumberKeyframeTrack, mixer::AnimationMixer)
     if tr.property === :morph_target_influences && tr.component != 0
         _write_morph_component_track_tree!(target, tr, mixer) ||
@@ -10028,6 +10162,14 @@ function _track_original(target, tr::NumberKeyframeTrack)
                                tr.component)
 end
 
+_track_original(target, tr::BooleanKeyframeTrack) =
+    _original_scalar(_original_property_value(target, tr.property))
+
+function _track_original(target, tr::StringKeyframeTrack)
+    value = _original_property_value(target, tr.property)
+    return value isa AbstractString ? String(value) : nothing
+end
+
 function _track_original(target, tr::Union{QuaternionKeyframeTrack,
                                           CubicSplineQuaternionKeyframeTrack})
     _rotation_track_property(tr.property) &&
@@ -10069,6 +10211,11 @@ function _restore_track_original!(target, tr::NumberKeyframeTrack, orig)
     end
     return nothing
 end
+
+_restore_track_original!(target, tr::BooleanKeyframeTrack, orig) =
+    (_write_track_value!(target, tr.property, orig::Float64); nothing)
+_restore_track_original!(target, tr::StringKeyframeTrack, orig) =
+    (_write_track_value!(target, tr.property, orig::String); nothing)
 
 function _restore_track_original!(target, tr::Union{QuaternionKeyframeTrack,
                                                    CubicSplineQuaternionKeyframeTrack},
@@ -10279,6 +10426,7 @@ const _BINDING_COMPONENT = 5     # number track on one component of a property
 const _BINDING_MORPH = 6         # one morph influence of one node
 const _BINDING_QUATERNION = 7    # quaternion track
 const _BINDING_VECTOR = 8        # whole influence vector of one node
+const _BINDING_STRING = 9        # string track (three.js 'string'); values in `strings`
 
 @noinline _throw_unreadable_binding(property::Symbol) = throw(ArgumentError(
     "animation property $property cannot be read for blending"))
@@ -10308,6 +10456,10 @@ function _binding_get!(node, b::_AnimationBinding)
         v = _original_scalar(_original_property_value(node, property))
         v === nothing && _throw_unreadable_binding(property)
         buf[o + 1] = v
+    elseif kind == _BINDING_STRING
+        v = _original_property_value(node, property)
+        v isa AbstractString || _throw_unreadable_binding(property)
+        b.strings[o + 1] = String(v)
     elseif kind == _BINDING_COMPONENT
         value = property === :quaternion ? _target_rotation_quaternion(node) :
             _original_property_value(node, property)
@@ -10358,6 +10510,8 @@ function _binding_set!(node, b::_AnimationBinding)
         _write_track_value!(node, property, buf[o + 1])
     elseif kind == _BINDING_COMPONENT
         _write_track_value!(node, property, b.component, buf[o + 1])
+    elseif kind == _BINDING_STRING
+        _write_track_value!(node, property, b.strings[o + 1])
     elseif kind == _BINDING_MORPH
         _write_morph_component_value!(getproperty(node, :morph_target_influences),
                                       b.component, buf[o + 1])
@@ -10477,6 +10631,8 @@ end
     s = b.stride
     if b.kind == _BINDING_QUATERNION
         _slerp_flat!(buf, dst, dst, src, t)
+    elseif b.kind == _BINDING_STRING
+        t >= 0.5 && (b.strings[dst + 1] = b.strings[src + 1])
     elseif b.kind == _BINDING_BOOL
         if t >= 0.5
             @inbounds for i in 1:s
@@ -10502,6 +10658,8 @@ end
         work = 5 * s
         _multiply_quaternions_flat!(buf, work, dst, src)
         _slerp_flat!(buf, dst, dst, work, t)
+    elseif b.kind == _BINDING_STRING
+        t >= 0.5 && (b.strings[dst + 1] = b.strings[src + 1])
     elseif b.kind == _BINDING_BOOL
         if t >= 0.5
             @inbounds for i in 1:s
@@ -10526,6 +10684,8 @@ function _binding_set_additive_identity!(b::_AnimationBinding)
         for i in 1:s
             buf[add + i] = buf[3 * s + i]
         end
+    elseif b.kind == _BINDING_STRING
+        b.strings[add + 1] = b.strings[3 * s + 1]
     else
         for i in 1:s
             buf[add + i] = 0.0
@@ -10545,6 +10705,7 @@ function _binding_accumulate!(b::_AnimationBinding, accu_index::Int, weight::Flo
         @inbounds for i in 1:s
             buf[offset + i] = buf[i]
         end
+        b.kind == _BINDING_STRING && (b.strings[offset + 1] = b.strings[1])
         current = weight
     else
         current += weight
@@ -10575,6 +10736,14 @@ function _binding_apply!(b::_AnimationBinding, accu_index::Int)
     b.cumulative_weight_additive = 0.0
     weight < 1 && _binding_mix!(b, offset, 3 * s, 1 - weight)
     weight_additive > 0 && _binding_mix_additive!(b, offset, 4 * s, 1.0)
+    if b.kind == _BINDING_STRING
+        strings = b.strings
+        if strings[2] != strings[3]
+            b.apply_offset = offset
+            _binding_set!(b.node, b)
+        end
+        return nothing
+    end
     @inbounds for i in (s + 1):(2 * s)
         if buf[i] != buf[i + s]
             if weight == 0 && !(weight_additive > 0)
@@ -10601,6 +10770,11 @@ function _binding_save_original!(b::_AnimationBinding)
     _binding_get!(b.node, b)
     @inbounds for i in s:(orig - 1)
         buf[i + 1] = buf[orig + i % s + 1]
+    end
+    if b.kind == _BINDING_STRING
+        for i in 2:3
+            b.strings[i] = b.strings[orig + 1]
+        end
     end
     _binding_set_additive_identity!(b)
     b.cumulative_weight = 0.0
@@ -10649,6 +10823,11 @@ function _track_binding_specs(tr::NumberKeyframeTrack)
     end
     return _BindingSpec[(target, tr.property, tr.component, _BINDING_COMPONENT, 1)]
 end
+
+_track_binding_specs(tr::BooleanKeyframeTrack) =
+    _BindingSpec[(tr.target, tr.property, 0, _BINDING_BOOL, 1)]
+_track_binding_specs(tr::StringKeyframeTrack) =
+    _BindingSpec[(tr.target, tr.property, 0, _BINDING_STRING, 1)]
 
 _track_binding_specs(tr::Union{QuaternionKeyframeTrack,CubicSplineQuaternionKeyframeTrack}) =
     _BindingSpec[(tr.target, tr.property, 0, _BINDING_QUATERNION, 4)]
@@ -10699,7 +10878,8 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
                 node, property, component, kind, stride = spec
                 b = _AnimationBinding(node, property, component, kind, stride,
                                       zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
-                                      nothing, AbstractKeyframeTrack[])
+                                      nothing, AbstractKeyframeTrack[],
+                                      kind == _BINDING_STRING ? fill("", 6) : String[])
                 _binding_get!(node, b)
                 push!(added, b)
             end
@@ -11046,6 +11226,22 @@ function _action_sample!(tr::Union{QuaternionKeyframeTrack,CubicSplineQuaternion
         buf[2] = q.y
         buf[3] = q.z
         buf[4] = q.w
+    end
+    return nothing
+end
+
+function _action_sample!(tr::BooleanKeyframeTrack, action::_MixerAction)
+    v = _track_value(tr, action.sample_time) ? 1.0 : 0.0
+    @inbounds for b in action.track_bindings[action.track_index]
+        b.buffer[1] = v
+    end
+    return nothing
+end
+
+function _action_sample!(tr::StringKeyframeTrack, action::_MixerAction)
+    v = _track_value(tr, action.sample_time)
+    @inbounds for b in action.track_bindings[action.track_index]
+        b.strings[1] = v
     end
     return nothing
 end

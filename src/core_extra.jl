@@ -1234,12 +1234,14 @@ Numbers per keyframe (three.js `KeyframeTrack.getValueSize`, the length of
 `values` over the length of `times` in three.js's flat storage): 3 for a
 `KeyframeTrack`, 1 for a `NumberKeyframeTrack`, 4 for a
 `QuaternionKeyframeTrack`, the morph-target count for a
-`MorphWeightsKeyframeTrack`, and three times those for the cubic-spline
+`MorphWeightsKeyframeTrack`, 1 for a `BooleanKeyframeTrack` and a
+`StringKeyframeTrack`, and three times those for the cubic-spline
 tracks, which three.js's GLTFLoader stores as in-tangent, value, out-tangent
 triplets.
 """
 track_value_size(::KeyframeTrack) = 3
 track_value_size(::NumberKeyframeTrack) = 1
+track_value_size(::_DiscreteTrack) = 1
 track_value_size(::QuaternionKeyframeTrack) = 4
 track_value_size(tr::MorphWeightsKeyframeTrack) = length(tr.values[1])
 track_value_size(::CubicSplineKeyframeTrack) = 9
@@ -1411,15 +1413,20 @@ _track_json_numbers(values::Vector{Vec3{Float64}}) =
 _track_json_numbers(values::Vector{Quaternion{Float64}}) =
     Any[c for q in values for c in (q.x, q.y, q.z, q.w)]
 _track_json_numbers(values::Vector{Vector{Float64}}) = Any[c for v in values for c in v]
+_track_json_numbers(values::Union{Vector{Bool},Vector{String}}) = Any[v for v in values]
 
 function _track_json_type(tr::AbstractKeyframeTrack)
     tr isa QuaternionKeyframeTrack && return "quaternion"
+    tr isa BooleanKeyframeTrack && return "bool"
+    tr isa StringKeyframeTrack && return "string"
     tr isa Union{NumberKeyframeTrack,MorphWeightsKeyframeTrack} && return "number"
     return _original_property_value(tr.target, tr.property) isa Color3 ? "color" : "vector"
 end
 
 # The interpolation code KeyframeTrack.toJSON writes (only when it differs
-# from the track type's DefaultInterpolation, InterpolateLinear for these).
+# from the track type's DefaultInterpolation: InterpolateDiscrete for bool and
+# string tracks, InterpolateLinear for the others).
+_track_json_interpolation(::_DiscreteTrack) = nothing
 function _track_json_interpolation(tr::AbstractKeyframeTrack)
     mode = tr.interpolation
     mode === :step && return _INTERPOLATE_DISCRETE
@@ -1450,8 +1457,10 @@ The three.js JSON object of `track` (three.js `KeyframeTrack.toJSON`):
 flat `times` and `values`, `type` (`"vector"`, `"color"` for a colour
 property, `"number"` for a `NumberKeyframeTrack` and for a
 `MorphWeightsKeyframeTrack`, whose keys hold one weight per morph target as in
-three.js's GLTFLoader, or `"quaternion"`), and `interpolation` only when it is
-not linear (`2300` InterpolateDiscrete for `:step`, `2302` InterpolateSmooth
+three.js's GLTFLoader, `"quaternion"`, or `"bool"` and `"string"`, whose values
+are JSON booleans and strings), and `interpolation` only when it is
+not the type's default (never for bool and string tracks, which are always
+InterpolateDiscrete; otherwise `2300` InterpolateDiscrete for `:step`, `2302` InterpolateSmooth
 for `:cubic`, `2303` InterpolateBezier for `:bezier`, whose tangent pairs go
 under `settings` as `inTangents` and `outTangents`). A target with an empty name, or the target `root` when that
 keyword is given, gets an empty node name (e.g. `".quaternion"`), which
@@ -1538,6 +1547,23 @@ function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale
     path = _track_json_diff3d_path(parsed)
     times = _track_json_number_list(json, "times")
     time_scale == 1.0 || (times .*= time_scale)
+    if type in ("bool", "boolean", "string")
+        # BooleanKeyframeTrack and StringKeyframeTrack take no interpolation
+        # argument (their constructors drop it: always InterpolateDiscrete),
+        # and nothing reads tangents on them.
+        has_tangents && _throw_track_json("Bezier tangents (\"settings\") on a $type track")
+        haskey(json, "values") && json["values"] isa AbstractVector ||
+            _throw_track_json("\"values\" must be an array")
+        raw = json["values"]
+        length(raw) == length(times) && !isempty(times) ||
+            _throw_track_json("a $type track needs one value per key")
+        if type == "string"
+            all(v -> v isa AbstractString, raw) || _throw_track_json("\"values\" must hold strings")
+            return StringKeyframeTrack(node, path, times, String[String(v) for v in raw])
+        end
+        all(v -> v isa Bool, raw) || _throw_track_json("\"values\" must hold booleans")
+        return BooleanKeyframeTrack(node, path, times, Bool[v for v in raw])
+    end
     values = _track_json_number_list(json, "values")
     n = length(times)
     n > 0 || _throw_track_json("a track needs at least one keyframe")
@@ -1608,8 +1634,6 @@ function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale
                  for i in 1:n]
         return QuaternionKeyframeTrack(node, path, times, quats;
                                        interpolation=_track_json_mode(code, :quaternion))
-    elseif type in ("bool", "boolean", "string")
-        _throw_track_json("Diff3D has no $type keyframe tracks")
     end
     _throw_track_json("unsupported track type $(repr(json["type"]))")
 end
@@ -1627,13 +1651,16 @@ or a `MorphWeightsKeyframeTrack` on a whole `morphTargetInfluences` array;
 `vector` and `color` tracks become `KeyframeTrack`s (two values per key, as
 `track_to_json` writes them, only for a two-component property such as a
 texture offset; the third component is zero); `quaternion` tracks become
-`QuaternionKeyframeTrack`s. Missing `interpolation` is linear (slerp for a
+`QuaternionKeyframeTrack`s; `bool`/`boolean` and `string` tracks become
+`BooleanKeyframeTrack`s and `StringKeyframeTrack`s (JSON booleans and strings,
+one per key), which are discrete whatever `interpolation` says, as three.js's
+constructors ignore it. Missing `interpolation` is linear (slerp for a
 quaternion), `2300` is `:step`, `2302` is `:cubic` (number and vector tracks),
 `2303` is `:bezier` (number, vector and morph-weight tracks), whose tangents
 come from `settings.inTangents`/`settings.outTangents` (two numbers per
 value; required, and their times are scaled with the keys by a clip's `fps`).
-The `keys` form, `settings` on a track that is not InterpolateBezier, `bool`
-and `string` tracks, unknown nodes and property paths raise `ArgumentError`.
+The `keys` form, `settings` on a track that is not InterpolateBezier, unknown
+nodes and property paths raise `ArgumentError`.
 """
 track_from_json(json::AbstractDict, root::AbstractObject3D) = _track_from_json(json, root, 1.0)
 

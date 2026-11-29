@@ -346,3 +346,178 @@ end
         @test [[Float64.(v) for v in frame] for frame in r] == expected
     end
 end
+
+# ---------------------------------------------------------------------------------------
+# 2. BooleanKeyframeTrack and StringKeyframeTrack
+# ---------------------------------------------------------------------------------------
+
+function _ds_scene()
+    root = Group(); root.name = "root"
+    box = Mesh(BoxGeometry(), MeshBasicMaterial()); box.name = "box"; add!(root, box)
+    return root, box
+end
+
+_ds_state(box) = Any[box.visible, box.material.transparent, box.name]
+
+_ds_clips(box) = (
+    AnimationClip("a", 1.5, AbstractKeyframeTrack[
+        Diff3D.BooleanKeyframeTrack(box, :visible, [0, 0.5, 1.2], [true, false, true]),
+        Diff3D.BooleanKeyframeTrack(box, "material.transparent", [0, 0.3], [false, true]),
+        Diff3D.StringKeyframeTrack(box, :name, [0, 0.7], ["box", "renamed"])]),
+    AnimationClip("b", 1.0, AbstractKeyframeTrack[
+        Diff3D.BooleanKeyframeTrack(box, :visible, [0, 0.4], [false, true]),
+        Diff3D.StringKeyframeTrack(box, :name, [0, 0.6], ["other", "box"])]))
+
+const _DS_DTS = [0, 0.2, 0.25, 0.3, 0.4, 0.35, 0.5, 0.45]
+
+@testset "Boolean and String tracks are discrete tracks of Bool and string properties" begin
+    _, box = _ds_scene()
+    vis = Diff3D.BooleanKeyframeTrack(box, :visible, [0.0, 0.5, 1.0], [true, false, true])
+    name = Diff3D.StringKeyframeTrack(box, :name, [0.0, 0.5], ["a", "b"])
+    # DefaultInterpolation InterpolateDiscrete (BooleanKeyframeTrack.js:51,
+    # StringKeyframeTrack.js:51): DiscreteInterpolant holds a key until the next.
+    @test vis.interpolation === :step && name.interpolation === :step
+    @test [sample_track(vis, t) for t in (-1.0, 0.0, 0.49, 0.5, 0.99, 1.0, 2.0)] ==
+          [true, true, true, false, false, true, true]
+    @test [sample_track(name, t) for t in (-1.0, 0.0, 0.5, 2.0)] == ["a", "a", "b", "b"]
+    @test Diff3D.BooleanKeyframeTrack(box, "material.transparent", [0.0], [true]).property === :transparent
+    @test track_value_size(vis) == 1 && track_value_size(name) == 1
+    # InterpolantFactoryMethodLinear/Smooth are undefined (BooleanKeyframeTrack.js:52-53,
+    # StringKeyframeTrack.js:52-53), so no other interpolation exists.
+    for mode in (:linear, :cubic, :bezier)
+        @test_throws ArgumentError Diff3D.BooleanKeyframeTrack(box, :visible, [0.0], [true];
+                                                               interpolation=mode)
+        @test_throws ArgumentError Diff3D.StringKeyframeTrack(box, :name, [0.0], ["x"];
+                                                              interpolation=mode)
+    end
+    # The value type must match the property (PropertyBinding writes the value as is).
+    @test_throws ArgumentError Diff3D.BooleanKeyframeTrack(box, :position, [0.0], [true])
+    @test_throws ArgumentError Diff3D.StringKeyframeTrack(box, :visible, [0.0], ["x"])
+    @test_throws ArgumentError Diff3D.BooleanKeyframeTrack(box, :visible, [0.0, 0.0], [true, false])
+    # Utilities: clone, trim, optimize (equal neighbours go), shift and validate.
+    c = clone(vis)
+    @test c.values == vis.values && c.values !== vis.values
+    @test track_trim(vis, 0.25, 0.75).times == [0.5]
+    flat = Diff3D.BooleanKeyframeTrack(box, :visible, [0.0, 1.0, 2.0, 3.0], [true, true, true, false])
+    @test track_optimize(flat).times == [0.0, 2.0, 3.0]
+    # (KeyframeTrack.optimize keeps a key that differs from either neighbour.)
+    s = Diff3D.StringKeyframeTrack(box, :name, [0.0, 1.0, 2.0, 3.0], ["a", "a", "a", "b"])
+    @test track_optimize(s).times == [0.0, 2.0, 3.0]
+    track_shift!(s, 1.0)
+    @test s.times == [1.0, 2.0, 3.0, 4.0] && track_validate(s)
+    # makeClipAdditive skips bool and string tracks (AnimationUtils.js:277).
+    clip = AnimationClip("c", AbstractKeyframeTrack[vis, name,
+                         NumberKeyframeTrack(box, "position[x]", [0.0, 1.0], [1.0, 3.0])])
+    add = clip_make_additive(clip)
+    @test add.tracks[1] === vis && add.tracks[2] === name
+    @test add.tracks[3].values == [0.0, 2.0]
+    @test clip_subclip(clip, "s", 15, 30, 30).tracks[1].values == [false]
+end
+
+@testset "Boolean and String tracks mix like three.js PropertyMixer _select" begin
+    # three.js r186: AnimationMixer.update after each dt of _DS_DTS, state
+    # [visible, material.transparent, name]; PropertyMixer selects 'bool' and 'string'
+    # (PropertyMixer.js:62-68, _select :324).
+    single = Any[Any[true, false, "box"], Any[true, false, "box"], Any[true, true, "box"],
+                 Any[false, true, "renamed"], Any[false, true, "renamed"], Any[true, false, "box"],
+                 Any[false, true, "box"], Any[false, true, "renamed"]]
+    _, box = _ds_scene()
+    a, _ = _ds_clips(box)
+    m = AnimationMixer(a)
+    @test [(mixer_update!(m, dt); _ds_state(box)) for dt in _DS_DTS] == single
+    # Two actions at weights 0.4 and 0.7 (the heavier one wins; alone, the 0.4 action
+    # loses to the original), then each stopped: stopping the last restores the original
+    # values (_deactivateAction -> restoreOriginalState).
+    multi = Any[Any[false, false, "other"], Any[false, false, "other"], Any[true, false, "other"],
+                Any[true, false, "box"], Any[false, false, "other"], Any[true, false, "other"],
+                Any[true, false, "box"], Any[true, false, "other"], Any[true, false, "box"],
+                Any[true, false, "box"]]
+    _, box = _ds_scene()
+    a, b = _ds_clips(box)
+    mm = Diff3D.AnimationActionMixer()
+    aa = Diff3D.mixer_clip_action(mm, a); bb = Diff3D.mixer_clip_action(mm, b)
+    Diff3D.action_set_effective_weight!(aa, 0.4); Diff3D.action_set_effective_weight!(bb, 0.7)
+    Diff3D.action_play!(aa); Diff3D.action_play!(bb)
+    got = [(mixer_update!(mm, dt); _ds_state(box)) for dt in _DS_DTS]
+    Diff3D.action_stop!(bb); mixer_update!(mm, 0.1); push!(got, _ds_state(box))
+    Diff3D.action_stop!(aa); mixer_update!(mm, 0.1); push!(got, _ds_state(box))
+    @test got == multi
+    if Base.JLOptions().opt_level > 0
+        # Object properties (a material property replaces the material when its value
+        # changes, as the existing number tracks on it do).
+        _, box = _ds_scene()
+        a, b = _ds_clips(box)
+        c = AnimationClip("c", 1.5, AbstractKeyframeTrack[a.tracks[1], a.tracks[3]])
+        m1 = AnimationMixer(c)
+        _ac_frames!(m1, 100)
+        @test (@allocated _ac_frames!(m1, 100)) == 0
+        m2 = Diff3D.AnimationActionMixer()
+        Diff3D.action_play!(Diff3D.mixer_clip_action(m2, c))
+        Diff3D.action_play!(Diff3D.mixer_clip_action(m2, b))
+        _ac_frames!(m2, 100)
+        @test (@allocated _ac_frames!(m2, 100)) == 0
+    end
+end
+
+@testset "Boolean and String tracks in three.js clip JSON, glTF export and the web player" begin
+    root, box = _ds_scene()
+    a, _ = _ds_clips(box)
+    # three.js r186 AnimationClip.toJSON of the same clip: type 'bool'/'string'
+    # (BooleanKeyframeTrack.js:35, StringKeyframeTrack.js:35), no interpolation (it is
+    # the DefaultInterpolation, KeyframeTrack.js:92), values as JSON booleans and strings.
+    three = Diff3D._json_parse("""{"tracks":[
+        {"name":"box.visible","times":[0,0.5,1.2],"values":[true,false,true],"type":"bool"},
+        {"name":"box.material.transparent","times":[0,0.3],"values":[false,true],"type":"bool"},
+        {"name":"box.name","times":[0,0.7],"values":["box","renamed"],"type":"string"}]}""")
+    json = clip_to_json(a; root=root, uuid="u")
+    @test json["tracks"] == three["tracks"]
+    # AnimationClip.parse (AnimationClip.js:439-445) of that JSON gives the same tracks,
+    # and the constructors drop an interpolation code (BooleanKeyframeTrack.js:21).
+    r2, box2 = _ds_scene()
+    back = clip_from_json(Dict{String,Any}("name" => "a", "duration" => 1.5, "tracks" => three["tracks"]), r2)
+    @test [typeof(t) for t in back.tracks] ==
+          [Diff3D.BooleanKeyframeTrack, Diff3D.BooleanKeyframeTrack, Diff3D.StringKeyframeTrack]
+    @test all(t.target === box2 for t in back.tracks)
+    @test [t.values for t in back.tracks] == [t.values for t in a.tracks]
+    odd = Dict{String,Any}("name" => "box.visible", "type" => "boolean", "times" => Any[0, 1],
+                           "values" => Any[true, false], "interpolation" => 2301)
+    @test track_from_json(odd, r2).interpolation === :step
+    for bad in (Dict{String,Any}("name" => "box.visible", "type" => "bool", "times" => Any[0], "values" => Any[1]),
+                Dict{String,Any}("name" => "box.name", "type" => "string", "times" => Any[0, 1], "values" => Any["a"]),
+                Dict{String,Any}("name" => "box.visible", "type" => "bool", "times" => Any[0], "values" => Any[true],
+                                 "settings" => Dict{String,Any}("inTangents" => Any[0, 0], "outTangents" => Any[0, 0])))
+        @test_throws ArgumentError track_from_json(bad, r2)
+    end
+    # glTF animates translation, rotation, scale and weights only; three.js
+    # GLTFExporter skips other tracks with a warning (GLTFExporter.js:2320-2338),
+    # Diff3D raises as for number tracks on other properties.
+    scene = Scene(); add!(scene, root)
+    for tr in a.tracks
+        @test_throws ArgumentError save_gltf(tempname() * ".gltf", scene;
+                                             animations=[AnimationClip("x", AbstractKeyframeTrack[tr])])
+    end
+    # The web player plays a Bool track as the step number track of its 0/1 values (the
+    # page is the same as for that number track, and in headless Chromium the box of such
+    # a page was hidden at every sampled animTime mod 2 in [0, 1) and drawn in [1, 2)).
+    # A string track changes nothing the player draws and raises.
+    vis = a.tracks[1]
+    num = NumberKeyframeTrack(box, :visible, [0.0, 0.5, 1.2], [1.0, 0.0, 1.0]; interpolation=:step)
+    @test Diff3D._web_clip_json(AnimationClip("v", 1.5, AbstractKeyframeTrack[vis])) ==
+          Diff3D._web_clip_json(AnimationClip("v", 1.5, AbstractKeyframeTrack[num]))
+    @test_throws ArgumentError Diff3D._web_clip_json(AnimationClip("n", 1.5, AbstractKeyframeTrack[a.tracks[3]]))
+    cam = PerspectiveCamera()
+    @test_throws ArgumentError save_webgl_html(tempname() * ".html",
+        [WebGLExportCase("c", "C", "", scene; camera=cam, animations=[a])]; chrome=false)
+    html = _ac_viewer_html()
+    clip = AnimationClip("v", 1.5, AbstractKeyframeTrack[vis])
+    ts = collect(range(0.0, 3.0; length=31))
+    expected = [sample_track(vis, Diff3D._animation_loop_time(t, clip.duration, clip.loop, clip.repetitions,
+                                                               clip.clamp_when_finished)) ? 1.0 : 0.0 for t in ts]
+    body = """
+    const clip=$(Diff3D._web_clip_json(clip)), ts=[$(join(repr.(ts), ","))];
+    console.log(JSON.stringify(ts.map(t=>sampleTrack(clip.tracks[0],clipTime(clip,t),cubicEndings(clip,t))[0])));
+    """
+    r = _ac_node_json(html, ["hermite3", "catmull3", "hermiteN", "catmullN", "cubicInterpolant", "slerp",
+                             "sampleTrack", "clipTime", "cubicEndings"], body)
+    r === nothing || @test Float64.(r) == expected
+end
