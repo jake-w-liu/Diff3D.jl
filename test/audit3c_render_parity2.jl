@@ -256,6 +256,100 @@ _rp2_geometry_roughness(x; k=0.5, pixel=0.1) = pixel * k / (1 + (k * x)^2)^1.5
     # being silhouette and triangle-edge coverage.
 end
 
+# A ray-traced oracle for geometryRoughness under perspective: the plane z = 0 with vertex
+# normals (k*x, 0, 1)/sqrt(1 + k^2) at x = +-1 interpolates n = (k*x, 0, 1)/sqrt(1 + k^2),
+# so N(x) = normalize(k*x, 0, 1) at the point where the ray through window position
+# (wx, wy) (pixels, y down) meets the plane. A camera that looks at the plane obliquely
+# makes x a projective function of (wx, wy); the derivative of the view-space N is taken
+# by central differences of that ray-plane construction (lights_physical_fragment.glsl.js:7-8).
+function _rp2_oblique_normal(camera, wx, wy, W, H; k=0.6)
+    view = view_matrix(camera)
+    inv_view = Diff3D.mat4_inverse(view)
+    t = tan(camera.fov / 2)
+    ndc_x = 2 * wx / W - 1
+    ndc_y = 1 - 2 * wy / H
+    d = Diff3D.mat4_transform_direction(inv_view, Vec3(ndc_x * t * camera.aspect, ndc_y * t, -1.0))
+    o = camera.position
+    s = -o.z / d.z
+    x = o.x + s * d.x
+    N = normalize(Vec3(k * x, 0.0, 1.0))
+    return Diff3D.mat4_transform_direction(view, N), Vec3(x, o.y + s * d.y, 0.0)
+end
+
+@testset "CPU geometryRoughness follows the perspective-correct normal" begin
+    k = 0.6
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    for i in 1:geo.n_vertices
+        p = get_vertex(geo, i)
+        geo.normals[3i-2:3i] .= (k * p.x, 0.0, 1.0) ./ sqrt(1 + k^2)
+    end
+    material = MeshStandardMaterial(color=Color3(0.7, 0.6, 0.5), roughness=0.06, metalness=0.3)
+    scene = Scene()
+    light = DirectionalLight(position=Vec3(0.2, 0.4, 1.0), intensity=0.3)
+    add!(scene, light)
+    add!(scene, Mesh(geo, material))
+    camera = PerspectiveCamera(fov=0.7, aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(1.4, 0.3, 1.6)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    W = H = 24
+    rt = RenderTarget(W, H)
+    render!(rt, scene, camera; shading=:smooth)
+    checked = 0
+    for (row, col) in ((12, 12), (8, 15), (16, 9), (11, 6))
+        wx, wy = col - 0.5, row - 0.5
+        N, p = _rp2_oblique_normal(camera, wx, wy, W, H; k=k)
+        (abs(p.x) < 0.9 && abs(p.y) < 0.9) || continue
+        h = 1e-4
+        dx = (_rp2_oblique_normal(camera, wx + h, wy, W, H; k=k)[1] -
+              _rp2_oblique_normal(camera, wx - h, wy, W, H; k=k)[1]) / (2h)
+        dy = (_rp2_oblique_normal(camera, wx, wy + h, W, H; k=k)[1] -
+              _rp2_oblique_normal(camera, wx, wy - h, W, H; k=k)[1]) / (2h)
+        g = max(abs(dx.x), abs(dy.x), abs(dx.y), abs(dy.y), abs(dx.z), abs(dy.z))
+        @test g > 0.01
+        wn = normalize(Vec3(k * p.x, 0.0, 1.0))
+        expected = shade_face(wn, normalize(camera.position - p), p,
+                              MeshStandardMaterial(color=material.color,
+                                                   roughness=material.roughness + g,
+                                                   metalness=material.metalness),
+                              AbstractLight[light])
+        @test rt.color[row, col, :] ≈ [expected.r, expected.g, expected.b] rtol = 1e-6
+        checked += 1
+    end
+    @test checked == 4
+end
+
+function _rp2_wrap_allocations(target, scale)
+    Diff3D._render_msaa_target(target, scale)
+    return @allocated Diff3D._render_msaa_target(target, scale)
+end
+
+@testset "geometryRoughness adds no per-frame allocation" begin
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.3, 0.4, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    bytes = Dict{Symbol,Vector{Int}}()
+    for (name, material) in ((:phong, MeshPhongMaterial()),
+                             (:standard, MeshStandardMaterial(roughness=0.1)),
+                             (:physical, MeshPhysicalMaterial(roughness=0.1, clearcoat=1.0)))
+        scene = Scene()
+        add!(scene, DirectionalLight(position=Vec3(1.0, 1.0, 1.0)))
+        mesh = Mesh(SphereGeometry(width_segments=12, height_segments=8), material)
+        mesh.flat_shading = false
+        add!(scene, mesh)
+        bytes[name] = [_rp2_msaa_allocations(scene, camera, nothing),
+                       _rp2_msaa_allocations(scene, camera, RenderCache())]
+    end
+    # The curved Standard and Physical spheres take the geometryRoughness path and Phong does
+    # not; the supersampled target's view state is shared (uncached) or cache-owned, so the
+    # per-call bytes agree.
+    @test bytes[:standard] == bytes[:phong] && bytes[:physical] == bytes[:phong]
+    # Wrapping the uncached supersampled target with its pixel scale allocates nothing
+    # (a first review measured 208 bytes per uncached render_msaa! call for a new state).
+    target = RenderTarget(8, 8)
+    @test _rp2_wrap_allocations(target, 2) == 0 && _rp2_wrap_allocations(target, 3) == 0
+    @test Diff3D._render_msaa_target(target, 3).view_state.pixel_scale == 3.0
+end
+
 @testset "exported viewer runs without OES_standard_derivatives" begin
     scene = Scene()
     add!(scene, Mesh(SphereGeometry(), MeshStandardMaterial()))

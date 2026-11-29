@@ -2359,25 +2359,32 @@ end
 # N, is added to the roughness after its 0.0525 floor, clamped to 1. The smooth rasterizers
 # differentiate N = n/|n| analytically, with n = a0·wn1 + a1·wn2 + a2·wn3 the
 # perspective-correct interpolation of the vertex normals: one pixel step moves the weights
-# by da_k = g_k - a_k·(g_0 + g_1 + g_2), with g_k the step of b_k·iw_k over iw, so
+# by da_k = (c_k - a_k·(c_0 + c_1 + c_2))/iw, with c_k = (db_k/dx)·iw_k the step of
+# b_k·iw_k (constant over the triangle), so
 # dn = da_1·(wn2 - wn1) + da_2·(wn3 - wn1) is exactly zero when the vertex normals agree
-# (flat and constant-normal surfaces keep their roughness bit for bit).
-@inline function _geometry_roughness(wn1::Vec3, wn2::Vec3, wn3::Vec3, a0, a1, a2,
-                                     gx0, gx1, gx2, gy0, gy1, gy2, camera_view::Mat4)
-    d21 = wn2 - wn1
-    d31 = wn3 - wn1
-    gx = gx0 + gx1 + gx2
-    gy = gy0 + gy1 + gy2
-    dnx = d21 * (gx1 - a1 * gx) + d31 * (gx2 - a2 * gx)
-    dny = d21 * (gy1 - a1 * gy) + d31 * (gy2 - a2 * gy)
-    n = wn1 * a0 + wn2 * a1 + wn3 * a2
-    l = sqrt(dot(n, n))
-    (l > 0 && isfinite(l)) || return zero(l)
-    N = n / l
-    dNx = mat4_transform_direction(camera_view, (dnx - N * dot(N, dnx)) / l)
-    dNy = mat4_transform_direction(camera_view, (dny - N * dot(N, dny)) / l)
-    g = max(max(abs(dNx.x), abs(dNy.x)), max(abs(dNx.y), abs(dNy.y)),
-            max(abs(dNx.z), abs(dNy.z)))
+# (flat and constant-normal surfaces keep their roughness bit for bit), and
+# dN = (q - N·(N·q))/(iw·|n|) with q = iw·dn. `_geometry_roughness_seed` forms the
+# per-triangle constants once; `_geometry_roughness` evaluates one pixel from the
+# interpolated normal `n`, its unit form `N` and the perspective weights a1, a2 and iw.
+@inline function _geometry_roughness_seed(wn1::Vec3, wn2::Vec3, wn3::Vec3, iw1, iw2, iw3,
+                                          db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy)
+    c1x = db1_dx * iw2; c2x = db2_dx * iw3
+    c1y = db1_dy * iw2; c2y = db2_dy * iw3
+    return (wn2 - wn1, wn3 - wn1, c1x, c2x, db0_dx * iw1 + c1x + c2x,
+            c1y, c2y, db0_dy * iw1 + c1y + c2y)
+end
+
+@inline function _geometry_roughness(seed, n::Vec3, N::Vec3, a1, a2, iw,
+                                     camera_view::Mat4)
+    d21, d31, c1x, c2x, cx, c1y, c2y, cy = seed
+    s = iw * dot(n, N)                     # iw·|n|
+    (s > 0 && isfinite(s)) || return zero(s)
+    qx = d21 * (c1x - a1 * cx) + d31 * (c2x - a2 * cx)
+    qy = d21 * (c1y - a1 * cy) + d31 * (c2y - a2 * cy)
+    tx = mat4_transform_direction(camera_view, qx - N * dot(N, qx))
+    ty = mat4_transform_direction(camera_view, qy - N * dot(N, qy))
+    g = max(max(abs(tx.x), abs(ty.x)), max(abs(tx.y), abs(ty.y)),
+            max(abs(tx.z), abs(ty.z))) / s
     return isfinite(g) ? g : zero(g)
 end
 

@@ -607,21 +607,33 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     return cache
 end
 
+# The cached supersampled target owns its view state (only the pixel scale changes
+# between calls), so `render_msaa!` with a cache allocates nothing per frame.
 function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int,
                                     pixel_scale::Int=1)
     target = cache.msaa_target
     if target === nothing || target.width != width || target.height != height ||
        target.view_state === nothing
-        target = _render_msaa_target(RenderTarget(width, height), pixel_scale)
+        target = _render_msaa_target(RenderTarget(width, height),
+                                     _RenderViewState(nothing, Mat4(), 0.0, 1.0))
         cache.msaa_target = target
     end
     target.view_state.pixel_scale = Float64(pixel_scale)
     return target
 end
 
-_render_msaa_target(target::RenderTarget{T}, pixel_scale::Int) where {T} =
-    RenderTarget{T}(target.width, target.height, target.color, target.depth,
-                    _RenderViewState(nothing, Mat4(), 0.0, Float64(pixel_scale)))
+# View states carrying only a supersampling factor of 2-8 (`samples` up to 64), shared
+# by uncached `render_msaa!` calls so they allocate no state. Never mutated: the cached
+# target above owns its own.
+const _PIXEL_SCALE_STATES = Tuple(_RenderViewState(nothing, Mat4(), 0.0, Float64(k))
+                                  for k in 1:8)
+
+_render_msaa_target(target::RenderTarget, pixel_scale::Int) =
+    _render_msaa_target(target, 1 <= pixel_scale <= length(_PIXEL_SCALE_STATES) ?
+                        _PIXEL_SCALE_STATES[pixel_scale] :
+                        _RenderViewState(nothing, Mat4(), 0.0, Float64(pixel_scale)))
+_render_msaa_target(target::RenderTarget{T}, state::_RenderViewState) where {T} =
+    RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 
 @inline _instanced_geometry(mesh::InstancedMesh)::BufferGeometry = mesh.geometry
 @inline _instanced_material(mesh::InstancedMesh)::AbstractMaterial = mesh.material

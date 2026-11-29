@@ -73,7 +73,9 @@ end
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
-    unfogged = iszero(state.inv_log_far) && state.pixel_scale == 1.0 ? nothing :
+    # Only MeshDepthMaterial and MeshNormalMaterial draw fogless, and neither reads the
+    # pixel scale (geometryRoughness), so a target without log depth needs no state.
+    unfogged = iszero(state.inv_log_far) ? nothing :
         _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
 end
@@ -792,6 +794,8 @@ end
     # The mapped shading forms these pixels take do not validate the material per pixel.
     geometry_rough && _validate_material_parameters(material)
     pixel_scale = _render_pixel_scale(rt.view_state)
+    geometry_seed = _geometry_roughness_seed(wn1, wn2, wn3, iw1, iw2, iw3, db0_dx, db1_dx,
+                                             db2_dx, db0_dy, db1_dy, db2_dy)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -821,16 +825,14 @@ end
                         a0*wp1.z + a1*wp2.z + a2*wp3.z)
             has_clip && (_clip_keep(clipping_planes, wp) || continue)
             (!has_uv_maps && alpha_base < alpha_test) && continue
-            wn = normalize(Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
-                                a0*wn1.y + a1*wn2.y + a2*wn3.y,
-                                a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
-                 normal_sign
+            n_interp = Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
+                            a0*wn1.y + a1*wn2.y + a2*wn3.y,
+                            a0*wn1.z + a1*wn2.z + a2*wn3.z)
+            n_unit = normalize(n_interp)
+            wn = n_unit * normal_sign
             geo_g = geometry_rough ?
-                Float64(_geometry_roughness(
-                    wn1, wn2, wn3, a0, a1, a2,
-                    db0_dx * iw1 / iw, db1_dx * iw2 / iw, db2_dx * iw3 / iw,
-                    db0_dy * iw1 / iw, db1_dy * iw2 / iw, db2_dy * iw3 / iw,
-                    camera_view)) * pixel_scale : 0.0
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a1, a2, iw,
+                                            camera_view)) * pixel_scale : 0.0
             vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                         a0*vc1.g + a1*vc2.g + a2*vc3.g,
                         a0*vc1.b + a1*vc2.b + a2*vc3.b)
@@ -1302,6 +1304,8 @@ end
               _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
     db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
               _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    geometry_seed = _geometry_roughness_seed(wn1, wn2, wn3, iw1, iw2, iw3, db0_dx, db1_dx,
+                                             db2_dx, db0_dy, db1_dy, db2_dy)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1329,17 +1333,15 @@ end
                       a0*wp1.y + a1*wp2.y + a2*wp3.y,
                       a0*wp1.z + a1*wp2.z + a2*wp3.z)
             has_clip && (_clip_keep(clipping_planes, wp) || continue)
-            wn = normalize(Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
-                                a0*wn1.y + a1*wn2.y + a2*wn3.y,
-                                a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
-                 normal_sign
+            n_interp = Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
+                            a0*wn1.y + a1*wn2.y + a2*wn3.y,
+                            a0*wn1.z + a1*wn2.z + a2*wn3.z)
+            n_unit = normalize(n_interp)
+            wn = n_unit * normal_sign
             vd = _direction_between(wp, cam_pos)
             geo_g = geometry_rough ?
-                Float64(_geometry_roughness(
-                    wn1, wn2, wn3, a0, a1, a2,
-                    db0_dx * iw1 / iw, db1_dx * iw2 / iw, db2_dx * iw3 / iw,
-                    db0_dy * iw1 / iw, db1_dy * iw2 / iw, db2_dy * iw3 / iw,
-                    camera_view)) * pixel_scale : 0.0
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a1, a2, iw,
+                                            camera_view)) * pixel_scale : 0.0
             if material isa MeshDepthMaterial
                 col = _depth_material_fragment_color(
                     material, fragment_view_depth, orthographic)
