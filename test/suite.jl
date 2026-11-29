@@ -15980,14 +15980,18 @@ end
             mixer_set_time!(mixer, 0.5)
             @test target.position.x ≈ 1.0
             @test target.position.y ≈ 0.0
-            @test target.rotation.y ≈ pi/4 atol=1e-9
+            # The rotation keys are stored as Float32 and kept as decoded, as
+            # three.js GLTFLoader keeps them (it does not re-normalise keys):
+            # three.js r186 samples this rotation as 0.7853981563084851.
+            @test target.rotation.y ≈ 0.7853981563084851 atol=1e-12
             @test target.scale.x ≈ 1.0
             mixer_set_time!(mixer, 1.5)
             @test target.position.x ≈ 3.0
             @test target.scale.x ≈ 2.0
             p = mat4_transform_point(compute_world_matrix(target), Vec3(1.0,0.0,0.0))
-            @test p.x ≈ target.position.x - sqrt(2.0) atol=1e-9
-            @test p.z ≈ -sqrt(2.0) atol=1e-9
+            # Float32 keys leave the quaternion non-unit by about 1e-8.
+            @test p.x ≈ target.position.x - sqrt(2.0) atol=5e-8
+            @test p.z ≈ -sqrt(2.0) atol=5e-8
         end
 
         @testset "load_gltf_asset STEP rotation animation" begin
@@ -29003,10 +29007,10 @@ end
     mktempdir() do directory
         for (format, metadata) in Diff3D._KTX2_VKFORMATS
             channels, kind, expected_colorspace = metadata
-            component_bytes = Diff3D._ktx2_comp_bytes(kind)
+            # Packed formats (122, 123) store a pixel in one 32-bit word.
             path = joinpath(directory, "format-$format.ktx2")
             write(path, metadata_ktx2(
-                format, zeros(UInt8, channels * component_bytes)))
+                format, zeros(UInt8, Diff3D._ktx2_pixel_bytes(channels, kind))))
 
             texture = TextureLoader(path)
             @test texture.colorspace === expected_colorspace
@@ -30115,17 +30119,26 @@ end
     material = MeshDepthMaterial(
         near=1.0, far=9.0, side=:double)
     no_depth_lights = AbstractLight[]
+    # Orthographic cameras map view depth linearly: (5 - 1) / (9 - 1) = 0.5.
     expected_mid = Diff3D._depth_material_color(material, 0.5)
+    # Perspective cameras write three.js window depth,
+    # far (d - near) / ((far - near) d) = 9 * 4 / (8 * 5) = 0.9 at view depth 5.
+    expected_perspective = Diff3D._depth_material_color(material, 0.9)
     centered_colors = Color3{Float64}[]
     off_axis_colors = Color3{Float64}[]
     Diff3D._shade_depth_faces!(
         centered_colors, geometry,
-        mat4_translation(0.0, 0.0, -5.0), material)
+        mat4_translation(0.0, 0.0, -5.0), material, false)
     Diff3D._shade_depth_faces!(
         off_axis_colors, geometry,
-        mat4_translation(3.0, 0.0, -5.0), material)
-    @test centered_colors == fill(expected_mid, geometry.n_faces)
+        mat4_translation(3.0, 0.0, -5.0), material, false)
+    @test centered_colors == fill(expected_perspective, geometry.n_faces)
     @test off_axis_colors == centered_colors
+    orthographic_colors = Color3{Float64}[]
+    Diff3D._shade_depth_faces!(
+        orthographic_colors, geometry,
+        mat4_translation(3.0, 0.0, -5.0), material, true)
+    @test orthographic_colors == fill(expected_mid, geometry.n_faces)
 
     public_centered = shade_mesh_faces(
         geometry, mat4_translation(0.0, 0.0, -5.0),
@@ -30181,7 +30194,9 @@ end
 
     for shading in (:flat, :smooth)
         target = depth_render(material, shading)
-        @test target.color[24, 24, 1] ≈ 0.5 atol=2.0e-2
+        # Perspective window depth 0.9 at view depth 5 (see above); the basic
+        # packing shows 1 - depth.
+        @test target.color[24, 24, 1] ≈ 0.1 atol=2.0e-2
     end
 
     flat_slanted = depth_render(
@@ -30191,7 +30206,9 @@ end
     flat_values = unique(round.(flat_slanted.color[:, :, 1]; digits=6))
     smooth_values = unique(round.(smooth_slanted.color[:, :, 1]; digits=6))
     @test length(smooth_values) > length(flat_values)
-    @test maximum(smooth_values) - minimum(filter(>(0.0), smooth_values)) > 0.1
+    # Window depth is compressed far from the near plane, so the slanted
+    # plane spans less of the range than it did with linear view depth.
+    @test maximum(smooth_values) - minimum(filter(>(0.0), smooth_values)) > 0.05
 
     orthographic = OrthographicCamera(
         left=-3.0, right=3.0, top=3.0, bottom=-3.0,
@@ -30210,7 +30227,7 @@ end
             near=1.0, far=9.0, depth_packing=packing,
             side=:double)
         packed_target = depth_render(packed, :smooth)
-        expected = Diff3D._depth_material_color(packed, 0.5)
+        expected = Diff3D._depth_material_color(packed, 0.9)
         actual = packed_target.color[24, 24, :]
         @test actual[1] ≈ expected.r atol=2.0e-2
         @test actual[2] ≈ expected.g atol=2.0e-2
@@ -30251,7 +30268,7 @@ end
 
     @test_opt_alloc 256 Diff3D._shade_depth_faces!(
         centered_colors, geometry,
-        mat4_translation(0.0, 0.0, -5.0), material)
+        mat4_translation(0.0, 0.0, -5.0), material, false)
 end
 
 @testset "fresh audit round 254 fixes" begin
@@ -30678,8 +30695,10 @@ end
         ktx2_contract_fixture(depth=1))
     @test_throws "texture arrays (layerCount=1) are not supported" Diff3D._decode_ktx2(
         ktx2_contract_fixture(layers=1))
-    @test_throws "mipmapped textures (levelCount=2) are not supported" Diff3D._decode_ktx2(
-        ktx2_contract_fixture(levels=2))
+    # A mip chain loads (Diff3D 2.1; three.js KTX2Loader reads every level):
+    # the base level, and both levels with _decode_ktx2_levels.
+    @test size(Diff3D._decode_ktx2(ktx2_contract_fixture(levels=2))) == (2, 2, 1)
+    @test size.(Diff3D._decode_ktx2_levels(ktx2_contract_fixture(levels=2))) == [(2, 2, 1), (1, 1, 1)]
     @test_throws "typeSize 2 does not match vkFormat 9 component size 1" Diff3D._decode_ktx2(
         ktx2_contract_fixture(type_size=2))
     @test_throws "uncompressedByteLength 2 does not match byteLength 1" Diff3D._decode_ktx2(
@@ -34311,3 +34330,5 @@ include("audit3c_usd.jl")
 include("deepdebug_real_files.jl")
 include("audit3c_core_data.jl")
 include("deepdebug_cpu_pipeline.jl")
+include("audit3c_animation_complete.jl")
+include("deepdebug_loader_fixes.jl")

@@ -389,7 +389,11 @@ export
     action_set_effective_time_scale!, action_effective_time_scale,
     action_set_duration!, action_sync_with!, action_fade_in!, action_fade_out!,
     action_stop_fading!, action_cross_fade_from!, action_cross_fade_to!,
-    action_warp!, action_stop_warping!, action_halt!,
+    action_warp!, action_stop_warping!, action_halt!, BooleanKeyframeTrack,
+    StringKeyframeTrack, AbstractInterpolant, DiscreteInterpolant,
+    LinearInterpolant, CubicInterpolant, QuaternionLinearInterpolant,
+    BezierInterpolant, interpolant_evaluate, track_create_interpolant,
+    parse_track_name, sanitize_node_name, find_node,
 
     # Loaders and exporters
     save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
@@ -405,7 +409,7 @@ export
     ColladaJoint, ColladaKinematics, collada_joint_value, collada_set_joint_value!,
     parse_kmz, load_kmz, KMZLoader, parse_lwo, load_lwo, LWOLoader, LWOAsset,
     parse_fbx, load_fbx, FBXLoader, FBXAsset, parse_usd, load_usd, USDLoader,
-    USDZLoader, USDAsset, save_usdz,
+    USDZLoader, USDAsset, save_usdz, MissingTexture,
 
     # Scene graph, color and math
     clone, color_from_hex, color_hex, color_hex_string, color_from_hsl, color_hsl,

@@ -2379,7 +2379,10 @@ What [`parse_usd`](@ref) and [`load_usd`](@ref) return, as three.js r186
   (`"isSkelRoot"`, a camera's `"fStop"`, `"usdProjection"`,
   `"verticalApertureOffset"` and `"focusDistance"`, a texture's `"scale"` and
   `"bias"`);
-- `warnings`: what three.js reports with `console.warn` and continues past.
+- `warnings`: what three.js reports with `console.warn` and continues past;
+- `missing_textures`: a [`MissingTexture`](@ref) for each texture that was
+  not found (in the archive, or on disk next to a standalone layer) and so
+  left its material slot empty, as three.js leaves it.
 """
 struct USDAsset
     scene::Group
@@ -2387,7 +2390,11 @@ struct USDAsset
     skeleton::Union{Nothing,Skeleton}
     user_data::IdDict{Any,Dict{String,Any}}
     warnings::Vector{String}
+    missing_textures::Vector{MissingTexture}
 end
+# The five-field constructor of Diff3D 2.0, without missing textures.
+USDAsset(scene, animations, skeleton, user_data, warnings) =
+    USDAsset(scene, animations, skeleton, user_data, warnings, MissingTexture[])
 
 # State shared by a layer and the layers it references.
 mutable struct _USDShared
@@ -2401,6 +2408,7 @@ mutable struct _USDShared
     zip::Union{Nothing,_ZipArchive}
     user_data::IdDict{Any,Dict{String,Any}}
     warnings::Vector{String}
+    missing::Union{Nothing,_MissingTextures}  # textures not found (nothing: raise, missing_textures=:error)
 end
 
 # Referenced layers composed per load, and nesting of layers and prims.
@@ -3623,7 +3631,7 @@ function _uc_preview_surface!(c::_USDComposer, m::Dict{Symbol,Any}, sp::String)
         spec = c.specs[sp * "." * attr]
         if spec isa _USDObj && _uc_nonempty(spec["fields"]["connectionPaths"])
             cp = spec["fields"]["connectionPaths"][1]
-            tex = cp isa String ? _uc_texture_from_connection(c, cp) : nothing
+            tex = cp isa String ? _uc_texture_from_connection(c, cp, prop) : nothing
             if tex !== nothing
                 tex.colorspace = colorspace
                 m[prop] = tex
@@ -3707,7 +3715,7 @@ end
 
 # ---- textures (USDComposer.js:3702-3973) ----
 
-function _uc_texture_from_connection(c::_USDComposer, conn::String)
+function _uc_texture_from_connection(c::_USDComposer, conn::String, slot::Symbol)
     sp = String(split(conn, '.')[1])
     spec = c.specs[sp]
     spec isa _USDObj || return nothing
@@ -3746,7 +3754,7 @@ function _uc_texture_from_connection(c::_USDComposer, conn::String)
     _usd_truthy(scale) && (key *= ":s" * _usd_js_string(scale))
     _usd_truthy(bias) && (key *= ":b" * _usd_js_string(bias))
     haskey(c.texture_cache, key) && return c.texture_cache[key]
-    tex = _uc_load_texture(c, file, attrs, transform)
+    tex = _uc_load_texture(c, file, attrs, transform, slot)
     if tex !== nothing
         u = _uc_user!(c, tex)
         _usd_truthy(scale) && (u["scale"] = scale)
@@ -3763,7 +3771,7 @@ end
 
 _uc_wrap(v) = v == "mirror" ? :mirror : v == "clamp" ? :clamp : :repeat
 
-function _uc_load_texture(c::_USDComposer, file::String, tattrs, xattrs)
+function _uc_load_texture(c::_USDComposer, file::String, tattrs, xattrs, slot::Symbol)
     clean = file
     startswith(clean, "@") && (clean = clean[2:end])
     endswith(clean, "@") && (clean = clean[1:prevind(clean, ncodeunits(clean))])
@@ -3779,7 +3787,10 @@ function _uc_load_texture(c::_USDComposer, file::String, tattrs, xattrs)
     # the resolved URL, USDComposer.js:3866).
     data = _uc_asset(c, resolved)
     data === nothing || return _uc_texture_from_data(c, data, resolved, tattrs, xattrs)
+    missing = c.shared.missing
+    missing === nothing && _usd_error("texture \"$clean\" was not found at $resolved")
     _uc_warn!(c, "texture not found: $clean")
+    _record_missing_texture!(missing, slot, clean, resolved)
     return nothing
 end
 
@@ -4297,11 +4308,12 @@ function _usd_compose_root(specs::_USDObj, shared::_USDShared, base::String, roo
     push!(shared.stack, root_name)
     c = _USDComposer(specs, shared, Dict{String,String}(), base)
     group, animations, skeleton = _uc_compose(c)
-    return USDAsset(group, animations, skeleton, shared.user_data, shared.warnings)
+    return USDAsset(group, animations, skeleton, shared.user_data, shared.warnings,
+                    _missing_textures_list(shared.missing))
 end
 
 """
-    parse_usd(bytes; base_path="") -> USDAsset
+    parse_usd(bytes; base_path="", missing_textures=:skip, missing_texture_report=nothing) -> USDAsset
 
 Compose a USD layer (`.usda` text, `.usdc` crate, or `.usdz` archive, told
 apart by content as three.js r186 `USDLoader.parse` does) into a
@@ -4311,6 +4323,17 @@ standalone layer reads nothing from the disk (its references to other
 files are not composed and its textures are reported missing). For an
 archive they resolve inside it, against the directory of its first entry
 (the root layer), and the disk is never read.
+
+A texture that is not found leaves its material slot empty, as in three.js,
+with a warning and a [`MissingTexture`](@ref) in the asset's
+`missing_textures` (also appended to `missing_texture_report` when that is a
+`Vector{MissingTexture}`). Unlike the other scene loaders, whose default is
+`missing_textures=:error`, the default here is `missing_textures=:skip`: this
+loader reports what three.js's `USDLoader` warns about in `warnings` and
+continues (a texture that does not decode is skipped with a warning too), and
+a missing texture follows that rule. `missing_textures=:error` raises an
+`ArgumentError` for a texture that is not found instead; any other value
+raises an `ArgumentError` too.
 
 Read as three.js r186 reads them: prims in layer order with active variant
 selections; references and payloads to layers of the archive (a single
@@ -4361,10 +4384,13 @@ Not read: OpenPBR surfaces (a warning is recorded), `!resetXformStack!`
 layer (`</Path>` without an asset), blend shapes, instancing and
 subdivision (three.js r186 does not compose them either).
 """
-function parse_usd(bytes::AbstractVector{UInt8}; base_path::AbstractString="")
+function parse_usd(bytes::AbstractVector{UInt8}; base_path::AbstractString="", missing_textures=:skip,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     data = Vector{UInt8}(bytes)
     shared = _USDShared(Dict{String,Any}(), String[], !isempty(base_path), String[], 0, 0,
-                        Ref(_TMF_MAX_INFLATED), nothing, IdDict{Any,Dict{String,Any}}(), String[])
+                        Ref(_TMF_MAX_INFLATED), nothing, IdDict{Any,Dict{String,Any}}(), String[],
+                        missing)
     if length(data) >= 2 && data[1] == 0x50 && data[2] == 0x4b && !_usd_is_crate(data)
         shared.disk = false
         zip = _usd_zip(() -> _zip_archive(data))
@@ -4393,33 +4419,36 @@ function parse_usd(bytes::AbstractVector{UInt8}; base_path::AbstractString="")
 end
 
 """
-    load_usd(path) -> USDAsset
+    load_usd(path; missing_textures=:skip, missing_texture_report=nothing) -> USDAsset
 
 Read a `.usda`, `.usdc`, `.usd` or `.usdz` file with [`parse_usd`](@ref);
 references and textures of a standalone layer resolve against the file's
-directory, as `USDLoader.load` resolves them against the URL's base.
+directory, as `USDLoader.load` resolves them against the URL's base. The
+keywords are those of `parse_usd`.
 """
-function load_usd(path::AbstractString)
+function load_usd(path::AbstractString; missing_textures=:skip,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
     dir = dirname(abspath(path))
-    return parse_usd(read(path); base_path=dir * "/")
+    return parse_usd(read(path); base_path=dir * "/", missing_textures=missing_textures,
+                     missing_texture_report=missing_texture_report)
 end
 
 """
-    USDLoader(path) -> USDAsset
+    USDLoader(path; kwargs...) -> USDAsset
 
-Load a USD file with [`load_usd`](@ref), matching three.js `USDLoader`
-naming.
+Load a USD file with [`load_usd`](@ref) (taking its keywords), matching
+three.js `USDLoader` naming.
 """
-USDLoader(path::AbstractString) = load_usd(path)
+USDLoader(path::AbstractString; kwargs...) = load_usd(path; kwargs...)
 
 """
-    USDZLoader(path) -> USDAsset
+    USDZLoader(path; kwargs...) -> USDAsset
 
-Load a USD file with [`load_usd`](@ref) under the name of three.js
+Load a USD file with [`load_usd`](@ref) (taking its keywords) under the name of three.js
 `USDZLoader`, the deprecated alias of [`USDLoader`](@ref) (USDZLoader.js,
 deprecated in r179); it reads `.usdz` archives and standalone layers alike.
 """
-USDZLoader(path::AbstractString) = load_usd(path)
+USDZLoader(path::AbstractString; kwargs...) = load_usd(path; kwargs...)
 
 # ============================== USDZ export ==============================
 # USDZExporter.js: a scene as a USDA root layer, one USDA layer per
