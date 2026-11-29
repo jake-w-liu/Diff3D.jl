@@ -744,3 +744,449 @@ end
     # decode, a material and an index node each), not 64.
     @test _lm_allocations(Diff3D.parse_kmz, large) < 10 * _lm_allocations(Diff3D.parse_kmz, small)
 end
+
+# ---------------------------------------------------------------- LWO
+# Oracle: three.js r186 examples/jsm/loaders/LWOLoader.js (with lwo/IFFParser.js,
+# LWO2Parser.js and LWO3Parser.js) in the same headless Chromium:
+# `new LWOLoader().parse(buffer, "", "model")` on the files built below, with
+# TextureLoader.load replaced by one that records the URL it is given.
+
+_lw_u16(x) = UInt8[(x >> 8) & 0xff, x & 0xff]
+_lw_u32(x) = UInt8[(x >> 24) & 0xff, (x >> 16) & 0xff, (x >> 8) & 0xff, x & 0xff]
+# Bytes of strings, byte vectors and generators of them, in order.
+_lw_append!(out, p::AbstractString) = append!(out, codeunits(p))
+_lw_append!(out, p::AbstractVector{UInt8}) = append!(out, p)
+_lw_append!(out, p) = (foreach(q -> _lw_append!(out, q), p); out)
+_lw_cat(parts...) = (out = UInt8[]; foreach(p -> _lw_append!(out, p), parts); out)
+_lw_f(xs...) = _lw_cat((_lw_u32(reinterpret(UInt32, Float32(x))) for x in xs))
+_lw_d(xs...) = _lw_cat((reverse(reinterpret(UInt8, [Float64(x)])) for x in xs))
+_lw_s(s) = (b = vcat(Vector{UInt8}(s), 0x00); isodd(length(b)) ? push!(b, 0x00) : b)
+_lw_vx(i) = i < 0xff00 ? _lw_u16(i) : UInt8[0xff, (i >> 16) & 0xff, (i >> 8) & 0xff, i & 0xff]
+# A chunk with a 4-byte length, an LWO2 surface sub-chunk with a 2-byte one,
+# and a FORM.
+_lw_ck(id, parts...) = (b = _lw_cat(parts...); _lw_cat(id, _lw_u32(length(b)), b))
+_lw_sub(id, parts...) = (b = _lw_cat(parts...); _lw_cat(id, _lw_u16(length(b)), b))
+_lw_form(type, parts...) = (b = _lw_cat(type, parts...); _lw_cat("FORM", _lw_u32(length(b)), b))
+_lw_layr(n, name; pivot=(0, 0, 0), parent=nothing) =
+    _lw_ck("LAYR", _lw_u16(n), _lw_u16(0), _lw_f(pivot...), _lw_s(name), parent === nothing ? UInt8[] : _lw_u16(parent))
+_lw_pnts(pts) = _lw_ck("PNTS", (_lw_f(p...) for p in pts))
+_lw_pols(polys; type="FACE") = _lw_ck("POLS", type, (_lw_cat(_lw_u16(length(p)), (_lw_vx(i) for i in p)) for p in polys))
+_lw_ptag(tags) = _lw_ck("PTAG", "SURF", (_lw_cat(_lw_vx(k - 1), _lw_u16(t)) for (k, t) in enumerate(tags)))
+_lw_tags(names) = _lw_ck("TAGS", (_lw_s(t) for t in names))
+_lw_vmap(type, dim, name, entries) =
+    _lw_ck("VMAP", type, _lw_u16(dim), _lw_s(name), (_lw_cat(_lw_vx(i), _lw_f(v...)) for (i, v) in entries))
+_lw_vmad(type, dim, name, entries) =
+    _lw_ck("VMAD", type, _lw_u16(dim), _lw_s(name), (_lw_cat(_lw_vx(i), _lw_vx(p), _lw_f(v...)) for (i, p, v) in entries))
+
+# LWO2: three layers (polygons, then lines and points layers parented below
+# it), UV and morph vertex maps, skipped VMAD and RGB maps, and two surfaces.
+const _LW2_POINTS = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0.5), (2, 1, 1), (1.5, 2, 0.25)]
+_lw2_surf(name, subs...) = _lw_ck("SURF", _lw_s(name), _lw_s(""), subs...)
+_lw2_value(id, x) = _lw_sub(id, _lw_f(x), _lw_u16(0))
+function _lw_lwo2(; layers=true)
+    surfaces = (_lw2_surf("Red", _lw_sub("COLR", _lw_f(0.8, 0.2, 0.1), _lw_u16(0)), _lw2_value("DIFF", 0.9),
+                          _lw2_value("SPEC", 0.5), _lw2_value("GLOS", 0.4), _lw_sub("SIDE", _lw_u16(3)),
+                          _lw_sub("SMAN", _lw_f(1.0))),
+                _lw2_surf("Blue", _lw_sub("COLR", _lw_f(0.1, 0.2, 0.9), _lw_u16(0)), _lw2_value("LUMI", 0.3),
+                          _lw2_value("REFL", 0.25), _lw_sub("SIDE", _lw_u16(2)), _lw2_value("TRAN", 0.5),
+                          _lw_sub("VCOL", _lw_f(1.0), _lw_u16(0), "RGB ", _lw_s("c")), _lw_sub("XTRA", "ab")))
+    layers || return _lw_form("LWO2", _lw_tags(["Red", "Blue"]), surfaces...)
+    return _lw_form("LWO2",
+        _lw_tags(["Red", "Blue", "Unused"]),
+        _lw_layr(0, ""; pivot=(1, 2, 3)),
+        _lw_pnts(_LW2_POINTS),
+        _lw_ck("BBOX", _lw_f(0, 0, 0, 2, 2, 1)),
+        _lw_pols([[0, 1, 2, 3], [1, 4, 5], [0, 1, 4, 5, 6], [2, 3, 6], [3, 6, 5]]),
+        _lw_ptag([0, 1, 0, 2, 1]),
+        _lw_vmap("TXUV", 2, "uv", [(0, (0, 0)), (1, (1, 0)), (2, (1, 1)), (3, (0, 1)), (6, (0.5, 0.75))]),
+        _lw_vmap("TXUV", 2, "uv2", [(4, (0.25, 0.5))]),
+        _lw_vmad("TXUV", 2, "uvd", [(0, 0, (0.5, 0.5))]),
+        _lw_vmap("RGB ", 3, "col", [(0, (1, 0, 0))]),
+        _lw_vmap("MORF", 3, "bend", [(1, (0, 0.5, 0)), (4, (0.25, 0, 1))]),
+        _lw_vmap("SPOT", 3, "abs", [(2, (3, 3, 3))]),
+        _lw_layr(1, "child"; parent=0),
+        _lw_pnts([(0, 0, 0), (1, 1, 1), (2, 0, 1), (3, 1, 0)]),
+        _lw_pols([[0, 1], [1, 2], [2, 3]]),
+        _lw_ptag([0, 0, 1]),
+        _lw_layr(2, ""; pivot=(0.5, 0, 0), parent=1),
+        _lw_pnts([(0, 0, 0), (1, 0, 0), (0, 1, 0)]),
+        _lw_pols([[0], [1], [2]]),
+        _lw_ptag([1, 1, 1]),
+        surfaces...)
+end
+
+# LWO3: node surfaces. A node (NTAG) has a name (NRNM), a reference name
+# (NNME) and attributes (ATTR) of entries (ENTR) holding values (VALU).
+_lw3_valu(type, payload...) = _lw_form("VALU", zeros(UInt8, 8), _lw_s(type), payload...)
+_lw3_num(x) = _lw3_valu("vparam", zeros(UInt8, 24), _lw_d(x))
+_lw3_vec(x...) = _lw3_valu("vparam3", zeros(UInt8, 24), _lw_d(x...))
+_lw3_entr(name, value, extra...) = _lw_form("ENTR", _lw_ck("NAME", _lw_s(name)), value, extra...)
+_lw3_node(name, ref, parts...) = _lw_form("NTAG", _lw_ck("NRNM", _lw_s(name)), _lw_ck("NNME", _lw_s(ref)), parts...)
+_lw3_attr(entries...) = _lw_form("ATTR", entries...)
+# connections: (node, input, input node) triples
+_lw3_ncon(links...) = _lw_form("NCON", (_lw_cat(_lw_ck("INME", _lw_s(n)), _lw_ck("IINN", _lw_s(src)), _lw_ck("IINM", _lw_s(input)))
+                                        for (n, input, src) in links))
+_lw3_surf(name, parts...) = _lw_form("SURF", zeros(UInt8, 8), _lw_s(name), _lw_s(""), parts...)
+_lw3_ibmp(x) = _lw_form("IBMP", zeros(UInt8, 48), _lw_f(x), zeros(UInt8, 2))
+function _lw_lwo3()
+    mat = _lw3_surf("Mat", _lw_ck("SIDE", _lw_u16(3)), _lw_ck("SMAN", _lw_f(1.0)),
+        _lw_form("NODS", _lw_form("NNDS",
+            _lw3_node("Principled BSDF", "Principled BSDF (1)", _lw3_attr(
+                _lw3_entr("Color", _lw3_vec(0.5, 0.6, 0.7)), _lw3_entr("Roughness", _lw3_num(0.4)),
+                _lw3_entr("Metallic", _lw3_num(0.2)), _lw3_entr("Luminous", _lw3_num(0.5)),
+                _lw3_entr("Luminous Color", _lw3_vec(1, 0.5, 0)), _lw3_entr("Sides", _lw3_valu("int", _lw_u32(2))))),
+            _lw3_node("Image", "Image (1)", _lw_ck("IUTL", _lw_u32(1)), _lw_ck("IVTL", _lw_u32(2)),
+                      _lw_form("CLIP", "FORM", zeros(UInt8, 16), _lw_s("tex/a.png"))),
+            _lw3_node("Image", "Image (2)", _lw_ck("FNAM", _lw_s("tex/n.png")), _lw3_ibmp(0.75)),
+            _lw3_node("Surface", "Surface")),
+            _lw3_ncon(("Surface", "Material", "Principled BSDF (1)"), ("Principled BSDF (1)", "Color", "Image (1)"),
+                      ("Principled BSDF (1)", "Normal", "Image (2)"))))
+    glass = _lw3_surf("Glass",
+        _lw_form("NODS", _lw_form("NNDS",
+            _lw3_node("Principled BSDF", "Principled BSDF (2)", _lw_ck("FNAM", _lw_s("tex/env.png")), _lw3_attr(
+                _lw3_entr("Color", _lw3_vec(0.9, 0.9, 1)), _lw3_entr("Clearcoat", _lw3_num(0.5)),
+                _lw3_entr("Clearcoat Gloss", _lw3_num(0.8)), _lw3_entr("Roughness", _lw3_num(0.1)),
+                _lw3_entr("Transparency", _lw3_num(0.25)), _lw3_entr("Reflection", _lw3_num(0.3)),
+                _lw3_entr("Refraction Index", _lw3_num(1.4))))),
+            _lw3_ncon(("Surface", "Material", "Principled BSDF (2)"))))
+    imap = _lw_form("IMAP", zeros(UInt8, 10), _lw_ck("IMAG", _lw_vx(1)), _lw_ck("WRAP", _lw_u16(1), _lw_u16(2)))
+    plastic = _lw3_surf("Plastic", _lw_ck("SIDE", _lw_u16(1)),
+        _lw_form("NODS", _lw_form("NNDS",
+            _lw3_node("Standard", "Standard (1)", _lw3_attr(
+                _lw3_entr("Color", _lw3_vec(0.2, 0.4, 0.6), imap), _lw3_entr("Diffuse", _lw3_num(0.8)),
+                _lw3_entr("Specular", _lw3_num(0.6)), _lw3_entr("Glossiness", _lw3_num(0.5)),
+                _lw3_entr("Color Highlight", _lw3_num(0.5)), _lw3_entr("Luminosity", _lw3_num(0.2)),
+                _lw3_entr("Bump Height", _lw3_num(2)), _lw3_entr("Refraction Index", _lw3_num(1.5)),
+                _lw3_entr("Reflection", _lw3_num(0.1))))),
+            _lw3_ncon(("Surface", "Material", "Standard (1)"))))
+    cube = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    return _lw_form("LWO3",
+        _lw_tags(["Mat", "Glass", "Plastic"]),
+        _lw_form("CLIP", _lw_u32(0), _lw_u32(0), _lw_u32(1), _lw_form("STIL", zeros(UInt8, 8), _lw_s("tex/p.png"))),
+        _lw_layr(0, "body"),
+        _lw_pnts(cube),
+        _lw_pols([[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]]),
+        _lw_ptag([0, 0, 1, 1, 2, 2]),
+        _lw_vmap("TXUV", 2, "UVMap", [(0, (0, 0)), (1, (1, 0)), (2, (1, 1)), (3, (0, 1))]),
+        _lw_layr(1, ""; pivot=(0, 1, 0), parent=0),
+        _lw_pnts([(0, 2, 0), (1, 2, 0), (0, 3, 0)]),
+        _lw_pols([[0, 1, 2]]),
+        _lw_ptag([0]),
+        mat, glass, plastic)
+end
+const _LW_TEXTURES = ("tex/a.png", "tex/n.png", "tex/p.png")
+
+# Hostile and edge-case files: where three.js builds, its result is in
+# _LW_ORACLE; where it throws, the error is noted next to the case.
+function _lw_cases()
+    tri(; tags=["A"], ptag=[0], pols=[[0, 1, 2]], pts=[(0, 0, 0), (1, 0, 0), (0, 1, 0)], surf=true, extra=UInt8[],
+        layr=_lw_layr(0, "L")) =
+        _lw_form("LWO2", _lw_tags(tags), layr, _lw_pnts(pts), _lw_pols(pols), ptag === nothing ? UInt8[] : _lw_ptag(ptag),
+                 extra, surf ? _lw2_surf("A", _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0))) : UInt8[])
+    l3(nodes, links...) = _lw_form("LWO3", _lw3_surf("S", _lw_form("NODS", _lw_form("NNDS", nodes...), _lw3_ncon(links...))))
+    standard(entries...) = _lw3_node("Standard", "Standard (1)", _lw3_attr(_lw3_entr("Color", _lw3_vec(1, 0, 0)), entries...))
+    l2 = _lw_lwo2()
+    return Dict(
+        # three.js builds these (results in _LW_ORACLE)
+        "order" => _lw_form("LWO2", _lw_tags(["B", "2", "1"]), _lw_layr(0, "L"),
+                            _lw_pnts([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)]),
+                            _lw_pols([[0, 1, 2], [1, 3, 2], [0, 2, 1]]), _lw_ptag([0, 1, 2]),
+                            _lw2_surf("B", _lw_sub("COLR", _lw_f(0, 0, 1), _lw_u16(0))),
+                            _lw2_surf("2", _lw_sub("COLR", _lw_f(0, 1, 0), _lw_u16(0))),
+                            _lw2_surf("1", _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0)))),
+        "dupsurf" => _lw_form("LWO2", _lw_tags(["A"]), _lw2_surf("A", _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0))),
+                              _lw2_surf("Z", _lw_sub("COLR", _lw_f(0, 0, 1), _lw_u16(0))),
+                              _lw2_surf("A", _lw_sub("COLR", _lw_f(0, 1, 0), _lw_u16(0)))),
+        "proto_tag" => tri(tags=["constructor", "A"]),
+        "proto_tag2" => tri(tags=["A", "toString"], ptag=[0, 1], pols=[[0, 1, 2], [0, 2, 1]]),
+        "lines_odd" => tri(pols=[[0, 1], [2]], ptag=[0, 0]),
+        "points_odd" => tri(pols=[[0], [1], [2], [0, 1]], ptag=[0, 0, 0, 0]),
+        "uvout" => tri(extra=_lw_vmap("TXUV", 2, "uv", [(1, (0.5, 0.5)), (7, (1, 1))])),
+        "morphout" => tri(extra=_lw_vmap("MORF", 3, "m", [(1, (0.5, 0.5, 0.5)), (7, (1, 1, 1))])),
+        "layer_utf" => _lw_form("LWO2", _lw_tags(["A"]), _lw_ck("LAYR", _lw_u16(3), _lw_u16(0), _lw_f(0, 0, 0), _lw_s("é\xff")),
+                                _lw_pnts([(0, 0, 0), (1, 0, 0), (0, 1, 0)]), _lw_pols([[0, 1, 2]]), _lw_ptag([0]), _lw2_surf("A")),
+        "side9" => _lw_form("LWO2", _lw2_surf("A", _lw_sub("SIDE", _lw_u16(9)))),
+        "smooth_neg" => _lw_form("LWO2", _lw2_surf("A", _lw_sub("SMAN", _lw_f(-1)))),
+        "selfparent" => _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_pnts([(0, 0, 0), (1, 0, 0), (0, 1, 0)]),
+                                 _lw_pols([[0, 1, 2]]), _lw_ptag([0]),
+                                 _lw_layr(0, "M"; parent=0), _lw_pnts([(0, 0, 0), (1, 0, 0), (0, 1, 0)]),
+                                 _lw_pols([[0, 1, 2]]), _lw_ptag([0])),
+        "pnts16" => _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_ck("PNTS", _lw_f(1, 2, 3, 4)), _lw_f(5, 6),
+                             _lw_pols([[0, 1, 0]]), _lw_ptag([0])),
+        "mesh_nosurf" => tri(surf=false),
+        "transp" => _lw_form("LWO2", _lw2_surf("A", _lw2_value("TRAN", 0.5))),
+        # three.js throws on these
+        "notform" => Vector{UInt8}("XXXX\0\0\0\4LWO2"),                  # reading 'materials' of undefined
+        "lwob" => _lw_form("LWOB", _lw_tags(["A"])),                     # reading 'materials' of undefined
+        "trunc" => l2[1:end-7],                                          # Invalid typed array length
+        "trunc_mid" => l2[1:300],                                        # Invalid typed array length
+        "emptytags" => _lw_form("LWO2", _lw_ck("TAGS")),                 # reading 'split' of undefined
+        "noptag" => tri(ptag=nothing),                                   # reading '0' of undefined
+        "ptag_first" => _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_ptag([0])),   # setting 'materialIndices'
+        "nopols" => _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_pnts([(0, 0, 0)])),  # reading 'points'
+        "badparent" => tri(layr=_lw_layr(0, "L"; parent=5)),             # reading 'add' of undefined
+        "layer_emoji" => tri(layr=_lw_ck("LAYR", _lw_u16(3), _lw_u16(0), _lw_f(0, 0, 0), _lw_s("\U1F600"))),  # reading 'add'
+        "noterm" => _lw_form("LWO2", _lw_ck("LAYR", _lw_u16(0), _lw_u16(0), _lw_f(0, 0, 0), "abc")),  # Invalid typed array length: -37
+        "proto_surf" => _lw_form("LWO2", _lw2_surf("__proto__", _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0)))),  # reading 'side'
+        "unknownform" => _lw_form("LWO2", _lw_cat("FORM", _lw_u32(5000), "ZZZZ")),   # Invalid typed array length: -4
+        "lines_nosurf" => tri(pols=[[0, 1], [1, 2]], ptag=[0, 0], surf=false),       # reading 'color' of undefined
+        "l3_noncon" => _lw_form("LWO3", _lw3_surf("S", _lw_form("NODS"))),         # reading 'forEach' of undefined
+        "l3_nofile" => l3((standard(), _lw3_node("Image", "Image (1)", _lw_ck("IUTL", _lw_u32(1)))),
+                          ("Surface", "Material", "Standard (1)"), ("Standard (1)", "Color", "Image (1)")),  # reading 'map'
+        "l3_nomatnode" => l3((standard(),), ("Surface", "Material", "Missing (1)")),   # reading 'attributes'
+        "l3_nomaterial" => l3((standard(),), ("Surface", "Other", "Standard (1)")),    # reading 'Color'
+        "l3_undefattr" => l3((_lw3_node("Standard", "Standard (1)", _lw3_attr(_lw_ck("ZZZZ"), _lw3_entr("Color", _lw3_vec(1, 0, 0)))),),
+                             ("Surface", "Material", "Standard (1)")),               # reading 'maps' of undefined
+        # three.js builds NaN or undefined data from these
+        "badindex" => tri(pols=[[0, 1, 9]]),
+        "nan" => tri(pts=[(NaN, 0, 0), (1, 0, 0), (0, 1, 0)]),
+        "mixed" => tri(pols=[[0, 1, 2], [0, 1]], ptag=[0, 0]),
+        "l3_wrap7" => l3((standard(), _lw3_node("Image", "Image (1)", _lw_ck("FNAM", _lw_s("a.png")), _lw_ck("IUTL", _lw_u32(7)))),
+                         ("Surface", "Material", "Standard (1)"), ("Standard (1)", "Color", "Image (1)")),
+        "l3_text" => l3((standard(_lw3_entr("Specular", _lw3_valu("int", _lw_u32(1))), _lw3_entr("Glossiness", _lw3_valu("text"))),),
+                        ("Surface", "Material", "Standard (1)")),
+        # an opacity of -0.5, which Diff3D's materials refuse
+        "l3_opacity" => l3((standard(_lw3_entr("Transparency", _lw3_num(1.5))),), ("Surface", "Material", "Standard (1)")),
+    )
+end
+
+const _LW_SIDES = Dict(0 => :front, 1 => :back, 2 => :double)
+const _LW_COMBINE = Dict(0 => :multiply, 1 => :mix, 2 => :add)
+const _LW_WRAPS = Dict(1000 => :repeat, 1001 => :clamp, 1002 => :mirror)
+_lw_near(a, b) = abs(a - b) <= 1e-6 * max(1, abs(b))
+_lw_near(a::AbstractVector, b::AbstractVector) = length(a) == length(b) && all(_lw_near.(a, b))
+
+function _lw_test_material(m, j)
+    j == "undefined" && return @test m === nothing
+    @test string(nameof(typeof(m))) == j["type"]
+    hasproperty(m, :side) && @test m.side == _LW_SIDES[j["side"]]
+    for (k, f) in (("color", :color), ("emissive", :emissive), ("specular", :specular))
+        haskey(j, k) && hasproperty(m, f) && @test _lw_near([getfield(m, f).r, getfield(m, f).g, getfield(m, f).b], Float64.(j[k]))
+    end
+    for (k, f) in (("emissiveIntensity", :emissive_intensity), ("shininess", :shininess), ("opacity", :opacity),
+                   ("roughness", :roughness), ("metalness", :metalness), ("clearcoat", :clearcoat),
+                   ("clearcoatRoughness", :clearcoat_roughness), ("ior", :ior), ("bumpScale", :bump_scale), ("size", :size))
+        haskey(j, k) && hasproperty(m, f) && @test _lw_near(getfield(m, f), j[k])
+    end
+    if m isa Diff3D.MeshPhongMaterial
+        @test _lw_near(m.reflectivity, j["reflectivity"])
+        @test _lw_near(m.refraction_ratio, j["refractionRatio"])
+        @test m.combine == _LW_COMBINE[j["combine"]]
+    end
+    hasproperty(m, :transparent) && @test m.transparent == j["transparent"]
+    if haskey(j, "normalScale") && hasproperty(m, :normal_scale)
+        ns = m.normal_scale
+        @test _lw_near(ns isa Real ? [ns, ns] : [ns.x, ns.y], Float64.(j["normalScale"]))
+    end
+    for (k, f) in (("map", :map), ("normalMap", :normal_map), ("roughnessMap", :roughness_map),
+                   ("metalnessMap", :metalness_map), ("specularMap", :specular_map), ("emissiveMap", :emissive_map),
+                   ("alphaMap", :alpha_map), ("bumpMap", :bump_map), ("aoMap", :ao_map))
+        hasproperty(m, f) || continue
+        t = getfield(m, f)
+        haskey(j, k) || (@test t === nothing; continue)
+        @test (t.wrap_s, t.wrap_t) == (_LW_WRAPS[j[k]["wrapS"]], _LW_WRAPS[j[k]["wrapT"]])
+        @test t.colorspace == (j[k]["colorSpace"] == "srgb" ? :srgb : :linear)
+        @test size(t.data) == (2, 2, 3)
+    end
+end
+
+# A three.js object against a Diff3D one: one material, or a Group holding
+# one object per material slot (what three.js draws with that slot's groups)
+# before the child layers.
+function _lw_test_object(o, j, pivots)
+    @test o.name == j["name"]
+    mats = j["material"]
+    type = j["type"] == "Points" ? "PointsObject" : j["type"]
+    elem = type == "LineSegments" ? 2 : type == "PointsObject" ? 1 : 3
+    defined = mats isa Vector ? findall(!=("undefined"), mats) : [1]
+    idx = Int.(j["index"])
+    # (three.js also computes normals for lines and points, NaN where their
+    # index does not form triangles; Diff3D gives them none)
+    # (a UV for a point past the last extends three.js's uv array, with NaN
+    # in the gap, past the vertices it draws; Diff3D drops it)
+    P = Float64.(j["position"])
+    U = Float64.(j["uv"][1:2 * (length(P) ÷ 3)])
+    N = type == "Mesh" ? Float64.(j["normal"]) : Float64[]
+    whole = !(mats isa Vector) || length(defined) == 1
+    parts = Any[]
+    if whole
+        push!(parts, (o, idx, mats isa Vector ? mats[defined[1]] : mats))
+    else
+        @test o isa Diff3D.Group
+        k = 0
+        for slot in defined
+            entries = Int[]
+            for g in j["groups"]
+                (s, c, mi) = Int.(g)
+                mi == slot - 1 || continue
+                a, b = max(s, 0), min(length(idx), s + c)
+                n = b - a - (b - a) % elem
+                n > 0 && append!(entries, idx[a+1:a+n])
+            end
+            isempty(entries) && continue
+            k += 1
+            push!(parts, (o.children[k], entries, mats[slot]))
+        end
+    end
+    for (g, entries, jm) in parts
+        @test string(nameof(typeof(g))) == type
+        _lw_test_material(g.material, jm)
+        g isa Diff3D.Mesh && @test g.flat_shading == jm["flatShading"]
+        geo = g.geometry
+        if type == "Mesh" && whole
+            used, ids = collect(0:length(P) ÷ 3 - 1), entries .+ 1
+        elseif type == "Mesh"
+            used, ids, seen = Int[], Int[], Dict{Int,Int}()
+            for v in entries
+                haskey(seen, v) || (push!(used, v); seen[v] = length(used))
+                push!(ids, seen[v])
+            end
+        else
+            used, ids = type == "LineSegments" && isodd(length(entries)) ? entries[1:end-1] : entries, Int[]
+        end
+        pick(A, w) = reduce(vcat, [A[w*v+1:w*v+w] for v in used]; init=Float64[])
+        @test _lw_near(geo.positions, pick(P, 3))
+        type == "Mesh" ? (@test _lw_near(geo.normals, pick(N, 3))) : (@test isempty(geo.normals))
+        @test _lw_near(geo.uvs, pick(U, 2))
+        @test geo.indices == ids
+        @test length(j["morph"]) == (isempty(j["morph"]) ? 0 : length(g.morph_target_names))
+        for (k, m) in enumerate(j["morph"])
+            @test g.morph_target_names[k] == m["name"]
+            @test _lw_near(geo.attributes[Symbol("morphPosition", k - 1)].data .+ geo.positions, pick(Float64.(m["array"]), 3))
+        end
+    end
+    p = get(pivots, o, nothing)
+    j["pivot"] === nothing ? (@test p === nothing) : (@test _lw_near([p.x, p.y, p.z], Float64.(j["pivot"])))
+    kids = whole ? o.children : o.children[length(parts)+1:end]
+    @test length(kids) == length(j["children"])
+    for (c, jc) in zip(kids, j["children"])
+        _lw_test_object(c, jc, pivots)
+    end
+end
+
+function _lw_with_textures(f)
+    mktempdir() do dir
+        mkpath(joinpath(dir, "tex"))
+        for t in _LW_TEXTURES
+            Diff3D.save_png(joinpath(dir, t), fill(0.5, 2, 2, 3))
+        end
+        f(dir)
+    end
+end
+
+# three.js results for the files three.js builds: per file its materials and,
+# per top-level mesh (with its children), the type, name, pivot, material(s),
+# position, normal, uv, index, groups and morph attributes.
+const _LW_ORACLE = Diff3D._json_parse(raw"""{"lwo2":{"materials":[{"type":"MeshPhongMaterial","name":"Red","side":2,"flatShading":false,"color":[0.7199999916553494,0.17999999791383736,0.08999999895691868],"emissive":[0,0,0],"specular":[0.5,0.5,0.5],"emissiveIntensity":1,"shininess":118.43047762637609,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"Blue","side":0,"flatShading":true,"color":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"emissive":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":0.30000001192092896,"shininess":30,"opacity":1,"transparent":false,"reflectivity":0.25,"combine":2,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"model_layer_0","pivot":[-1,2,3],"material":[{"type":"MeshPhongMaterial","name":"Red","side":2,"flatShading":false,"color":[0.7199999916553494,0.17999999791383736,0.08999999895691868],"emissive":[0,0,0],"specular":[0.5,0.5,0.5],"emissiveIntensity":1,"shininess":118.43047762637609,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"Blue","side":0,"flatShading":true,"color":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"emissive":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":0.30000001192092896,"shininess":30,"opacity":1,"transparent":false,"reflectivity":0.25,"combine":2,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"Red","side":2,"flatShading":false,"color":[0.7199999916553494,0.17999999791383736,0.08999999895691868],"emissive":[0,0,0],"specular":[0.5,0.5,0.5],"emissiveIntensity":1,"shininess":118.43047762637609,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},"undefined"],"children":[{"type":"LineSegments","name":"child","pivot":null,"material":[{"type":"LineBasicMaterial","name":"","side":0,"color":[0.7199999916553494,0.17999999791383736,0.08999999895691868],"opacity":1,"transparent":false},{"type":"LineBasicMaterial","name":"","side":0,"color":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"opacity":1,"transparent":false}],"children":[{"type":"Points","name":"model_layer_2","pivot":[-0.5,0,0],"material":{"type":"PointsMaterial","name":"","side":0,"color":[0.10000000149011612,0.20000000298023224,0.8999999761581421],"opacity":1,"transparent":false,"size":0.1},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}],"position":[0,0,0,-1,1,1,-2,0,1,-3,1,0],"normal":[0,0,0,0,0,0,0,0,0,0,0,0],"uv":[0,0,0,0,0,0,0,0],"index":[0,1,1,2,2,3],"groups":[[0,4,0],[4,2,1]],"morph":[]}],"position":[0,0,0,-1,0,0,-1,1,0,0,1,0,-2,0,0.5,-2,1,1,-1.5,2,0.25],"normal":[-0.32624974846839905,0.07249994575977325,-0.9424992799758911,-0.2182178944349289,0.4364357888698578,-0.8728715777397156,0,-0.24253562092781067,-0.9701424837112427,0.423999160528183,0.31799936294555664,0.847998321056366,-0.26726123690605164,0.5345224738121033,-0.8017837405204773,-0.41758498549461365,0.3579300045967102,-0.8351699709892273,-0.8017837405204773,-0.26726123690605164,0.5345224738121033],"uv":[0,0,1,0,1,1,0,1,0.25,0.5,0,0,0.5,0.75],"index":[0,1,2,0,2,3,1,4,5,0,1,4,0,4,5,0,5,6,2,3,6,3,6,5],"groups":[[0,6,0],[6,3,1],[9,9,2],[18,3,3],[21,3,1]],"morph":[{"name":"bend","array":[0,0,0,-1,0.5,0,-1,1,0,0,1,0,-1.75,0,-0.5,-2,1,1,-1.5,2,0.25]},{"name":"abs","array":[0,0,0,-1,0,0,3,3,-3,0,1,0,-2,0,0.5,-2,1,1,-1.5,2,0.25]}]}]},"lwo3":{"materials":[{"type":"MeshStandardMaterial","name":"Mat","side":2,"flatShading":false,"color":[1,1,1],"emissive":[1,0.5,0],"emissiveIntensity":0.5,"opacity":1,"transparent":false,"roughness":0.4,"metalness":0.2,"bumpScale":1,"normalScale":[0.75,0.75],"map":{"url":"tex/a.png","wrapS":1000,"wrapT":1002,"colorSpace":"srgb","mapping":300},"normalMap":{"url":"tex/n.png","wrapS":1001,"wrapT":1001,"colorSpace":"","mapping":300}},{"type":"MeshPhysicalMaterial","name":"Glass","side":1,"flatShading":true,"color":[0.9,0.9,1],"emissive":[0,0,0],"emissiveIntensity":1,"opacity":1,"transparent":true,"roughness":0.1,"metalness":0,"clearcoat":0.5,"clearcoatRoughness":0.09999999999999998,"ior":1.5,"reflectivity":0.5,"bumpScale":1,"normalScale":[1,1],"envMap":{"url":"tex/env.png","wrapS":1001,"wrapT":1001,"colorSpace":"","mapping":304}},{"type":"MeshPhongMaterial","name":"Plastic","side":1,"flatShading":true,"color":[0.8,0.8,0.8],"emissive":[0.21586050010324417,0.21586050010324417,0.21586050010324417],"specular":[0.54,0.54,0.54],"emissiveIntensity":0.2,"shininess":263,"opacity":1,"transparent":false,"reflectivity":0.1,"combine":2,"refractionRatio":0.6533333333333333,"bumpScale":0.2,"normalScale":[1,1],"map":{"url":"tex/p.png","wrapS":1000,"wrapT":1002,"colorSpace":"srgb","mapping":300}}],"meshes":[{"type":"Mesh","name":"body","pivot":null,"material":[{"type":"MeshStandardMaterial","name":"Mat","side":2,"flatShading":false,"color":[1,1,1],"emissive":[1,0.5,0],"emissiveIntensity":0.5,"opacity":1,"transparent":false,"roughness":0.4,"metalness":0.2,"bumpScale":1,"normalScale":[0.75,0.75],"map":{"url":"tex/a.png","wrapS":1000,"wrapT":1002,"colorSpace":"srgb","mapping":300},"normalMap":{"url":"tex/n.png","wrapS":1001,"wrapT":1001,"colorSpace":"","mapping":300}},{"type":"MeshPhysicalMaterial","name":"Glass","side":1,"flatShading":true,"color":[0.9,0.9,1],"emissive":[0,0,0],"emissiveIntensity":1,"opacity":1,"transparent":true,"roughness":0.1,"metalness":0,"clearcoat":0.5,"clearcoatRoughness":0.09999999999999998,"ior":1.5,"reflectivity":0.5,"bumpScale":1,"normalScale":[1,1],"envMap":{"url":"tex/env.png","wrapS":1001,"wrapT":1001,"colorSpace":"","mapping":304}},{"type":"MeshPhongMaterial","name":"Plastic","side":1,"flatShading":true,"color":[0.8,0.8,0.8],"emissive":[0.21586050010324417,0.21586050010324417,0.21586050010324417],"specular":[0.54,0.54,0.54],"emissiveIntensity":0.2,"shininess":263,"opacity":1,"transparent":false,"reflectivity":0.1,"combine":2,"refractionRatio":0.6533333333333333,"bumpScale":0.2,"normalScale":[1,1],"map":{"url":"tex/p.png","wrapS":1000,"wrapT":1002,"colorSpace":"srgb","mapping":300}}],"children":[{"type":"Mesh","name":"model_layer_1","pivot":[0,1,0],"material":{"type":"MeshStandardMaterial","name":"Mat","side":2,"flatShading":false,"color":[1,1,1],"emissive":[1,0.5,0],"emissiveIntensity":0.5,"opacity":1,"transparent":false,"roughness":0.4,"metalness":0.2,"bumpScale":1,"normalScale":[0.75,0.75],"map":{"url":"tex/a.png","wrapS":1000,"wrapT":1002,"colorSpace":"srgb","mapping":300},"normalMap":{"url":"tex/n.png","wrapS":1001,"wrapT":1001,"colorSpace":"","mapping":300}},"children":[],"position":[0,2,0,-1,2,0,0,3,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}],"position":[0,0,0,-1,0,0,-1,1,0,0,1,0,0,0,1,-1,0,1,-1,1,1,0,1,1],"normal":[-0.3333333432674408,0.6666666865348816,0.6666666865348816,0.8164966106414795,0.40824830532073975,0.40824830532073975,0.3333333432674408,-0.6666666865348816,0.6666666865348816,-0.8164966106414795,-0.40824830532073975,0.40824830532073975,-0.6666666865348816,0.3333333432674408,-0.6666666865348816,0.40824830532073975,0.8164966106414795,-0.40824830532073975,0.6666666865348816,-0.3333333432674408,-0.6666666865348816,-0.40824830532073975,-0.8164966106414795,-0.40824830532073975],"uv":[0,0,1,0,1,1,0,1,0,0,0,0,0,0,0,0],"index":[0,3,2,0,2,1,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7],"groups":[[0,12,0],[12,12,1],[24,12,2]],"morph":[]}]},"order":{"materials":[{"type":"MeshPhongMaterial","name":"1","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"2","side":1,"flatShading":true,"color":[0,1,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"B","side":1,"flatShading":true,"color":[0,0,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":[{"type":"MeshPhongMaterial","name":"B","side":1,"flatShading":true,"color":[0,0,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"2","side":1,"flatShading":true,"color":[0,1,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"1","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"children":[],"position":[0,0,0,-1,0,0,0,1,0,-1,1,0],"normal":[0,0,0,0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0,0,0],"index":[0,1,2,1,3,2,0,2,1],"groups":[[0,3,0],[3,3,1],[6,3,2]],"morph":[]}]},"dupsurf":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[0,1,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},{"type":"MeshPhongMaterial","name":"Z","side":1,"flatShading":true,"color":[0,0,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[]},"proto_tag":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":["undefined"],"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}]},"proto_tag2":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,0,0,0,0,0,0,0],"uv":[0,0,0,0,0,0],"index":[0,1,2,0,2,1],"groups":[[0,3,0],[3,3,null]],"morph":[]}]},"lines_odd":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"LineSegments","name":"L","pivot":null,"material":{"type":"LineBasicMaterial","name":"","side":0,"color":[1,0,0],"opacity":1,"transparent":false},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}]},"points_odd":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Points","name":"L","pivot":null,"material":{"type":"PointsMaterial","name":"","side":0,"color":[1,0,0],"opacity":1,"transparent":false,"size":0.1},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":["NaN","NaN","NaN","NaN","NaN","NaN",0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2,0,1],"groups":[],"morph":[]}]},"uvout":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0.5,0.5,0,0,"NaN","NaN","NaN","NaN","NaN","NaN","NaN","NaN",1,1],"index":[0,1,2],"groups":[],"morph":[]}]},"morphout":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,0,0],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[{"name":"m","array":[0,0,0,-0.5,0.5,-0.5,0,1,0]}]}]},"layer_utf":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,1,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[{"type":"Mesh","name":"\u00e9\ufffd","pivot":null,"material":{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,1,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]},"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}]},"side9":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":0,"flatShading":true,"color":[1,1,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[]},"smooth_neg":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,1,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[]},"selfparent":{"materials":[],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":["undefined"],"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}]},"pnts16":{"materials":[],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":["undefined"],"children":[],"position":[-1,2,3,-4,5,6],"normal":[0,0,0,0,0,0],"uv":[0,0,0,0],"index":[0,1,0],"groups":[],"morph":[]}]},"mesh_nosurf":{"materials":[],"meshes":[{"type":"Mesh","name":"L","pivot":null,"material":["undefined"],"children":[],"position":[0,0,0,-1,0,0,0,1,0],"normal":[0,0,-1,0,0,-1,0,0,-1],"uv":[0,0,0,0,0,0],"index":[0,1,2],"groups":[],"morph":[]}]},"transp":{"materials":[{"type":"MeshPhongMaterial","name":"A","side":1,"flatShading":true,"color":[1,1,1],"emissive":[0,0,0],"specular":[0.005605391621829108,0.005605391621829108,0.005605391621829108],"emissiveIntensity":1,"shininess":30,"opacity":1,"transparent":false,"reflectivity":1,"combine":0,"refractionRatio":0.98,"bumpScale":1,"normalScale":[1,1]}],"meshes":[]}}""")
+
+@testset "LWO files load as LWOLoader loads them" begin
+    _lw_with_textures() do dir
+        fixtures = merge(Dict("lwo2" => _lw_lwo2(), "lwo3" => _lw_lwo3()), _lw_cases())
+        for (name, j) in _LW_ORACLE
+            asset = Diff3D.parse_lwo(fixtures[name]; base_path=dir * "/", model_name="model")
+            @test asset isa Diff3D.LWOAsset
+            @test length(asset.materials) == length(j["materials"])
+            @test asset.material_names == [m["name"] for m in j["materials"]]
+            for (m, jm) in zip(asset.materials, j["materials"])
+                _lw_test_material(m, jm)
+            end
+            @test length(asset.meshes) == length(j["meshes"])
+            for (o, jo) in zip(asset.meshes, j["meshes"])
+                _lw_test_object(o, jo, asset.pivots)
+            end
+        end
+        # 65284 points: point indices from 0xFF00 take four bytes
+        big = _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_pnts([(k, 0, k % 3) for k in 0:65283]),
+                       _lw_pols([[0, 65282, 65283]]), _lw_ptag([0]), _lw2_surf("A"))
+        mesh = only(Diff3D.parse_lwo(big).meshes)
+        @test mesh.geometry.indices == [1, 65283, 65284]       # three.js: [0, 65282, 65283]
+        @test mesh.geometry.positions[3*65282+1:end] == [-65282.0, 0.0, 2.0, -65283.0, 0.0, 0.0]
+        # load_lwo and LWOLoader: the texture path and model name from the URL
+        mkpath(joinpath(dir, "Objects"))
+        file = joinpath(dir, "Objects", "m.lwo")
+        write(file, _lw_lwo3())
+        for asset in (Diff3D.load_lwo(file), Diff3D.LWOLoader(file))
+            @test asset.meshes[1].children[end].name == "Objects/m_layer_1"
+            @test size(asset.materials[1].map.data) == (2, 2, 3)
+        end
+        mkpath(joinpath(dir, "sub"))
+        cp(file, joinpath(dir, "sub", "m.lwo"))
+        @test_throws "was not found" Diff3D.load_lwo(joinpath(dir, "sub", "m.lwo"))   # textures resolve against sub/
+    end
+    # LWOLoader.load: the path before "Objects" (or "./") and the model name.
+    for (url, (path, model)) in ("models/lwo/Objects/LWO3/Demo.lwo" => ("models/lwo/", "Objects/LWO3/Demo"),
+                                 "a/b.c.lwo" => ("./", "a/b"), "x./y./z.lwo" => ("./", "z"), "Objects/a.lwo" => ("", "o"),
+                                 "ObjectsObjects/q.lwo" => ("", "o"), "m/Objects/n/Objects/k.v.lwo" => ("m/", "Objects/n/Objects/k"),
+                                 "aaa" => ("./", "aaa"), "dir/model" => ("./", "dir/model"), "" => ("./", ""), "a/./b.lwo" => ("./", "b"))
+        @test Diff3D._lwo_url_parts(url) == (path, model)
+    end
+end
+
+@testset "LWO input three.js throws on raises ArgumentError" begin
+    cases = _lw_cases()
+    messages = [
+        "notform" => "does not start with a FORM", "lwob" => "not LWO2 or LWO3", "trunc" => "runs past the end",
+        "trunc_mid" => "runs past the end", "emptytags" => "TAGS chunk is empty", "noptag" => "no PTAG SURF",
+        "ptag_first" => "sets \"materialIndices\" on undefined", "nopols" => "reads \"points\" of undefined",
+        "badparent" => "parent layer 5", "layer_emoji" => "refers to point 0 of 0", "noterm" => "no terminating zero",
+        "proto_surf" => "Object.prototype key", "unknownform" => "does not fit in the file",
+        "lines_nosurf" => "surface that is not defined", "l3_noncon" => "no node inputs",
+        "l3_nofile" => "without a file name", "l3_nomatnode" => "reads \"attributes\" of undefined",
+        "l3_nomaterial" => "reads \"Color\" of undefined", "l3_undefattr" => "reads \"maps\" of undefined",
+        "badindex" => "refers to point 9 of 3", "nan" => "not a finite number", "mixed" => "not a multiple of three",
+        "l3_wrap7" => "wrapping mode 7", "l3_text" => "Glossiness is undefined", "l3_opacity" => "opacity",
+    ]
+    for (name, message) in messages
+        @test_throws message Diff3D.parse_lwo(cases[name])
+        @test_throws ArgumentError Diff3D.parse_lwo(cases[name])
+    end
+    # A missing texture (three.js warns and leaves the texture empty).
+    @test_throws "tex/a.png\" was not found" Diff3D.parse_lwo(_lw_lwo3(); base_path=mktempdir() * "/")
+    # Counts larger than the data are refused before anything is allocated.
+    huge = _lw_form("LWO3", _lw_cat("PNTS", _lw_u32(0xfffffff0), _lw_f(1, 2, 3)))
+    @test_throws "runs past the end" Diff3D.parse_lwo(huge)
+    @test @allocated(try Diff3D.parse_lwo(huge) catch end) < 1 << 20
+    # Many one-point morph maps, each a copy of the layer's points: the built
+    # geometry is bounded before it is allocated.
+    morphs = _lw_form("LWO2", _lw_tags(["A"]), _lw_layr(0, "L"), _lw_pnts([(k, 0, 0) for k in 0:99_999]),
+                      _lw_pols([[0, 1, 2]]), _lw_ptag([0]), (_lw_vmap("MORF", 3, "m$k", [(0, (1, 1, 1))]) for k in 1:500))
+    @test_throws "would hold more than" Diff3D.parse_lwo(morphs)
+    @test @allocated(try Diff3D.parse_lwo(morphs) catch end) < 64 << 20
+    # Mutation fuzzes: edits, truncations, insertions and deletions, and
+    # overwrites that keep the chunk layout.
+    _lw_with_textures() do dir
+        parse(b) = Diff3D.parse_lwo(b; base_path=dir * "/")
+        seeds = [_lw_lwo2(), _lw_lwo3()]
+        @test _lm_fuzz(parse, seeds, 1500, 20261133; alphabet=UInt8[0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x41])
+        rng = _LMRng(UInt64(20261134))
+        ok = true
+        for _ in 1:1500
+            b = copy(seeds[_lm_rand(rng, 1:2)])
+            for _ in 1:_lm_rand(rng, 1:3)
+                b[_lm_rand(rng, 1:length(b))] = _lm_rand(rng, [0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x41, _lm_rand(rng, UInt8)])
+            end
+            ok &= _lm_returns_or_argument_error(parse, b)
+        end
+        @test ok
+    end
+end
+
+@testset "LWO reading is linear in the file" begin
+    function grid(n)
+        pts = [(i, j, 0.25 * ((i + j) % 4)) for j in 0:n-1 for i in 0:n-1]
+        quads = [[j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i] for j in 0:n-2 for i in 0:n-2]
+        tags = [isodd(j) ? 1 : 0 for j in 0:n-2 for i in 0:n-2]
+        return _lw_form("LWO2", _lw_tags(["A", "B"]), _lw_layr(0, "grid"), _lw_pnts(pts), _lw_pols(quads), _lw_ptag(tags),
+                        _lw_vmap("TXUV", 2, "uv", [(k, (k / n^2, 0.5)) for k in 0:n^2-1]),
+                        _lw_vmap("MORF", 3, "m", [(k, (0, 0, 0.1)) for k in 0:n^2-1]),
+                        _lw2_surf("A", _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0))),
+                        _lw2_surf("B", _lw_sub("COLR", _lw_f(0, 0, 1), _lw_u16(0))))
+    end
+    small, large = grid(30), grid(240)
+    group = only(Diff3D.parse_lwo(large).meshes)
+    # rows alternate A, B: slots A, B and (a return to slot 0 is a new slot) A
+    @test [length(c.geometry.indices) for c in group.children] == [239 * 6, 119 * 239 * 6, 119 * 239 * 6]
+    # 64 times the points: buffers grow, the number of allocations does not.
+    @test _lm_allocations(Diff3D.parse_lwo, large) < 2 * _lm_allocations(Diff3D.parse_lwo, small)
+    @test @allocated(Diff3D.parse_lwo(large)) < 80 * @allocated(Diff3D.parse_lwo(small))
+end
