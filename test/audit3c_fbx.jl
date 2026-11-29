@@ -3310,17 +3310,24 @@ end
                         FC("OP", 101, 100, "d|X"), FC("OP", 102, 100, "d|Y")])
     end
     # Four times the content: a grid of 2n x 2n quads, or 4n models, bones or
-    # keys. Allocation is deterministic; time, on a shared machine, gets a
-    # loose bound (linear is 4, quadratic 16).
+    # keys. Allocation is deterministic (linear is 4, quadratic 16).
     for (small, large) in ((fbx_large_scene(40), fbx_large_scene(80)), (flat(500), flat(2000)),
                            (bones(150), bones(600)), (keys(1000), keys(4000)))
         b1, b4 = fbx_binary(small), fbx_binary(large)
         Diff3D.parse_fbx(b1); Diff3D.parse_fbx(b4)
         m1, m4 = (@allocated Diff3D.parse_fbx(b1)), (@allocated Diff3D.parse_fbx(b4))
-        t1 = minimum(@elapsed(Diff3D.parse_fbx(b1)) for _ in 1:3)
-        t4 = minimum(@elapsed(Diff3D.parse_fbx(b4)) for _ in 1:3)
         @test m4 / m1 < 6
-        @test t4 / t1 < 10
+    end
+    # Sixteen times the content for the time check, so that linear (16) and
+    # quadratic (256) growth stay apart on a loaded machine: a ratio of 10 at
+    # four times the content was within timing noise of the linear 4.
+    for (small, large) in ((fbx_large_scene(30), fbx_large_scene(120)), (flat(250), flat(4000)),
+                           (bones(75), bones(1200)), (keys(500), keys(8000)))
+        b1, b16 = fbx_binary(small), fbx_binary(large)
+        Diff3D.parse_fbx(b1); Diff3D.parse_fbx(b16)
+        t1 = minimum(@elapsed(Diff3D.parse_fbx(b1)) for _ in 1:7)
+        t16 = minimum(@elapsed(Diff3D.parse_fbx(b16)) for _ in 1:5)
+        @test t16 / t1 < 80
     end
 end
 
