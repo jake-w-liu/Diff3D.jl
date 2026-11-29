@@ -6518,7 +6518,7 @@ function _web_material_state_renders_default(mat)
            s.polygon_offset == d.polygon_offset &&
            (!s.polygon_offset || (s.polygon_offset_factor == 0 && s.polygon_offset_units == 0)) &&
            s.shadow_side === d.shadow_side && s.clip_intersection == d.clip_intersection &&
-           s.clip_shadows == d.clip_shadows && s.dithering == d.dithering && s.fog == d.fog
+           s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog
 end
 
 # The material state the viewer applies per draw (`_WEB_MATERIAL_STATE_REWRITES`),
@@ -6540,7 +6540,7 @@ function _web_write_material_state(io::IO, mat, num_buf)
     end
     write(io, ",\"toneMapped\":", s.tone_mapped ? "true" : "false")
     write(io, ",\"fog\":", s.fog && !(mat isa Union{MeshNormalMaterial,MeshDepthMaterial}) ? "true" : "false")
-    write(io, ",\"dithering\":", s.dithering ? "true" : "false")
+    write(io, ",\"dithering\":", _material_dithers(mat) ? "true" : "false")
     if s.shadow_side !== nothing
         write(io, ",\"shadowSide\":")
         _js_write_str(io, String(s.shadow_side))
@@ -6596,7 +6596,7 @@ const _WEB_MATERIAL_STATE_REWRITES = (
     "  function draw(o,state,light,clip,fg,tm){" =>
         "  // A clipIntersection material's planes follow the renderer planes in the uniform array.\n" *
         "  function clipIntersectFrom(o,clip,objClip){ const s=o.materialState; return s&&s.clipIntersection&&objClip.count-clip.count>1?clip.count:objClip.count; }\n" *
-        "  function applyMaterialState(p,o){ const s=o.materialState; uniform1f(p,\"uMatToneMapped\",s&&s.toneMapped===false?0:1); uniform1f(p,\"uMatFog\",s&&s.fog===false?0:1); uniform1f(p,\"uMatDither\",s&&s.dithering?1:0); if(!s) return; gl.depthFunc(s.depthFunc); if(s.colorWrite===false) gl.colorMask(false,false,false,false); if(s.polygonOffset&&o.mode===\"triangles\"){ gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(s.polygonOffset[0],s.polygonOffset[1]); } }\n" *
+        "  function applyMaterialState(p,o){ const s=o.materialState; uniform1f(p,\"uMatToneMapped\",s&&s.toneMapped===false?0:1); uniform1f(p,\"uMatFog\",s&&s.fog===false?0:1); uniform1f(p,\"uMatDither\",s&&s.dithering?1:0); if(!s) return; gl.depthFunc(s.depthFunc); if(s.colorWrite===false) gl.colorMask(false,false,false,false); if(s.polygonOffset&&(o.mode===\"triangles\"||o.mode===\"sprite\")){ gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(s.polygonOffset[0],s.polygonOffset[1]); } }\n" *
         "  function resetMaterialState(o){ if(!o.materialState) return; gl.depthFunc(gl.LEQUAL); gl.colorMask(true,true,true,true); gl.disable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(0,0); }\n" *
         "  function applyShadowSide(o){ const s=o.materialState; if(!(s&&s.shadowSide)) return applySide(o); const view=Object.create(o); view.side=s.shadowSide; applySide(view); }\n" *
         "  function shadowClipping(o,clip){ const s=o.materialState; return s&&s.clipShadows===false?clip:objectClipping(o,clip); }\n" *

@@ -672,6 +672,7 @@ function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String,
             set_map!(:specular_map, sub)
         end
     end
+    kw[:name] = name                          # material.name (TDSLoader.js:267)
     material = try
         MeshPhongMaterial(; kw...)
     catch err

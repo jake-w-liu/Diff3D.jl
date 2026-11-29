@@ -800,8 +800,9 @@ end
 # blend equation, so a material whose blending is not NormalBlending is rejected
 # instead of being drawn as if it were opaque.
 # The soft image blends every face by its soft depth weight; it has no depth
-# buffer for a depth function or polygon offset, no colour mask, no dithered
-# output, and clips by convex polygon clipping, which forms a union of planes.
+# buffer for a depth function or polygon offset, no colour buffer for a colour
+# mask, and takes one colour per face, which has no per-pixel dither shift.
+# `visible`, `fog` (the soft image has no fog) and `clip_intersection` apply.
 function _soft_check_material_state(material::AbstractMaterial)
     state = material_state(material)
     state.depth_func === :lequal ||
@@ -810,10 +811,8 @@ function _soft_check_material_state(material::AbstractMaterial)
         throw(ArgumentError("soft_render_scene has no depth buffer and cannot apply polygon_offset; use render!"))
     state.color_write ||
         throw(ArgumentError("soft_render_scene cannot apply color_write=false; use render!"))
-    state.dithering &&
+    _material_dithers(material) &&
         throw(ArgumentError("soft_render_scene cannot apply dithering; use render!"))
-    state.clip_intersection && length(material_clipping_planes(material)) > 1 &&
-        throw(ArgumentError("soft_render_scene clips by a union of planes and cannot apply clip_intersection; use render!"))
     return nothing
 end
 
@@ -1394,6 +1393,7 @@ end
     material_planes = material_clipping_planes(material)
     planes = (material_planes isa Vector{Plane{Float64}} ? material_planes :
               _material_clipping_planes(material_planes))::Vector{Plane{Float64}}
+    intersection = _material_clip_intersection(material) && length(planes) > 1
     extra_offset = vertex_offset + geo.n_vertices
     # Polygon buffers for clipped faces, shared by the faces of this mesh.
     poly = isempty(planes) ? _SOFT_NO_POLYGON : Vector{Vec3{Float64}}(undef, length(planes) + 3)
@@ -1409,7 +1409,15 @@ end
                 ortho_dir) != mirrored
             (side === :front ? !front_facing : front_facing) && continue
         end
-        if !isempty(planes)
+        if intersection
+            extra_offset, face_offset = _soft_append_intersection_clipped_face!(
+                vertices, faces, colors, planes, poly, next,
+                vertices[vertex_offset+i1], vertices[vertex_offset+i2],
+                vertices[vertex_offset+i3],
+                (i1+vertex_offset,i2+vertex_offset,i3+vertex_offset),
+                face_colors[face], extra_offset, face_offset)
+            continue
+        elseif !isempty(planes)
             extra_offset, face_offset = _soft_append_clipped_face!(
                 vertices, faces, colors, planes, poly, next,
                 vertices[vertex_offset+i1], vertices[vertex_offset+i2],
@@ -1440,8 +1448,15 @@ const _SOFT_NO_POLYGON = Vec3{Float64}[]
 # whose material has `k` clipping planes. The caller passes the plane count
 # rather than the material: the scene loop sees an abstract material, and a
 # dynamically dispatched tuple result would be heap-allocated per mesh.
-@inline function _soft_clip_bounds(k::Int, n_faces::Int)
+@inline function _soft_clip_bounds(k::Int, n_faces::Int, intersection::Bool=false)
     iszero(k) && return 0, n_faces
+    # clip_intersection (k > 1): piece j of `_soft_append_intersection_clipped_face!`
+    # is clipped by j planes, so it has at most j + 3 vertices and j + 1 triangles.
+    intersection && k > 1 &&
+        return _geometry_checked_mul(n_faces, 3k + (k * (k + 1)) ÷ 2,
+                                     "soft_render_scene clipped vertex count"),
+               _geometry_checked_mul(n_faces, (k * (k + 3)) ÷ 2,
+                                     "soft_render_scene clipped face count")
     return _geometry_checked_mul(n_faces, k + 3, "soft_render_scene clipped vertex count"),
            _geometry_checked_mul(n_faces, k + 1, "soft_render_scene clipped face count")
 end
@@ -1493,6 +1508,64 @@ function _soft_append_clipped_face!(vertices, faces, colors, planes, poly, next,
     return base + n, face_offset
 end
 
+# MaterialState.clip_intersection: a point is kept when it is inside ANY of the
+# k planes (clipping_planes_fragment.glsl.js discards only outside all). That
+# region is not convex, so the face is split into the disjoint convex pieces
+# P_j = {inside plane j, outside planes 1..j-1}, j = 1..k, each clipped by
+# Sutherland-Hodgman as in `_soft_append_clipped_face!` and appended as a fan.
+function _soft_append_intersection_clipped_face!(vertices, faces, colors, planes, poly,
+                                                 next, w1::Vec3, w2::Vec3, w3::Vec3,
+                                                 indices::NTuple{3,Int}, color,
+                                                 extra_offset::Int, face_offset::Int)
+    for pl in planes
+        if plane_distance_to_point(pl, w1) >= 0 && plane_distance_to_point(pl, w2) >= 0 &&
+           plane_distance_to_point(pl, w3) >= 0
+            face_offset += 1
+            faces[face_offset] = indices
+            colors[face_offset] = color
+            return extra_offset, face_offset
+        end
+    end
+    for j in eachindex(planes)
+        poly[1] = w1; poly[2] = w2; poly[3] = w3
+        n = 3
+        for i in 1:j
+            pl = planes[i]
+            # Planes before j keep their outside (sign -1), plane j its inside.
+            sgn = i == j ? 1.0 : -1.0
+            m = 0
+            for k in 1:n
+                a = poly[k]
+                b = poly[k == n ? 1 : k + 1]
+                da = sgn * plane_distance_to_point(pl, a)
+                db = sgn * plane_distance_to_point(pl, b)
+                if da >= 0
+                    m += 1; next[m] = a
+                end
+                if (da >= 0) != (db >= 0)
+                    t = da / (da - db)
+                    m += 1; next[m] = a + (b - a) * t
+                end
+            end
+            poly, next = next, poly
+            n = m
+            n < 3 && break
+        end
+        n < 3 && continue
+        base = extra_offset
+        for k in 1:n
+            vertices[base+k] = poly[k]
+        end
+        for k in 2:n-1
+            face_offset += 1
+            faces[face_offset] = (base+1, base+k, base+k+1)
+            colors[face_offset] = color
+        end
+        extra_offset = base + n
+    end
+    return extra_offset, face_offset
+end
+
 function _soft_append_instances!(vertices, faces, colors, face_colors,
                                   object::InstancedMesh, base::Mat4{Float64},
                                   materials::Vector{M},
@@ -1522,15 +1595,20 @@ transformed winding as seen from the camera, flipped for a mirrored object
 matrix) are dropped, and a mesh whose opacity is below its `alpha_test` (with
 no texture alpha) is skipped, as `render!` draws nothing for it. Material
 `clipping_planes` clip each face geometrically to the kept region (plane
-distance >= 0 for every plane, where `render!` discards fragments), so the
-extracted triangles cover exactly the pixels `render!` keeps. A material that
+distance >= 0 for every plane, where `render!` discards fragments; with the
+material's `clip_intersection`, distance >= 0 for some plane, extracted as
+convex pieces), so the extracted triangles cover exactly the pixels `render!`
+keeps. A material with `visible=false` draws nothing. A material that
 `render!` would draw some other way raises an `ArgumentError`: `wireframe`
 (lines), `alpha_test` against texture alpha (per-fragment discard), a
 `transparent` material with opacity below 1 or texture alpha (the soft image
 is a coverage-and-depth softmax with no blend over the surfaces behind;
 scaling a face's coverage by its opacity would not blend either, since in the
 sharp limit the nearest covering face takes the pixel whatever its weight),
-`alpha_hash`, a bump map, and blending other than `:normal`. A `transparent`
+`alpha_hash`, a bump map, blending other than `:normal`, and the per-fragment
+[`MaterialState`](@ref) operations the soft image has no buffer for (a
+`depth_func` other than `:lequal`, `polygon_offset`, `color_write=false` and
+`dithering`). A `transparent`
 material with opacity 1 and no texture alpha blends to the same image as an
 opaque one and is drawn.
 Scene extraction uses `Float64` geometry and colors. For derivatives with
@@ -1610,7 +1688,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         isempty(selected) && continue
         _soft_material_draws_opaque(mesh.material, geo) || continue
         extra_vertices, mesh_faces = _soft_clip_bounds(
-            length(material_clipping_planes(mesh.material))::Int, length(selected))
+            length(material_clipping_planes(mesh.material))::Int, length(selected),
+            _material_clip_intersection(mesh.material))
         total_vertices = _geometry_checked_add(
             total_vertices, _geometry_checked_add(geo.n_vertices, extra_vertices,
                                                   "soft_render_scene vertex count"),
@@ -1629,7 +1708,8 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
         (isempty(selected) || iszero(count)) && continue
         _soft_material_draws_opaque(_instanced_material(object), geo) || continue
         extra_vertices, instance_faces = _soft_clip_bounds(
-            length(material_clipping_planes(_instanced_material(object)))::Int, length(selected))
+            length(material_clipping_planes(_instanced_material(object)))::Int, length(selected),
+            _material_clip_intersection(_instanced_material(object)))
         vertices = _geometry_checked_mul(
             _geometry_checked_add(geo.n_vertices, extra_vertices, "soft_render_scene instance vertex count"),
             count,"soft_render_scene instance vertex count")

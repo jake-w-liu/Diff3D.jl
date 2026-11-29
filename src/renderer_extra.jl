@@ -345,6 +345,8 @@ function render_aa(scene::Scene, camera::AbstractCamera, width::Int, height::Int
     big_w = _render_checked_mul(width, ss, "render_aa supersampled width")
     big_h = _render_checked_mul(height, ss, "render_aa supersampled height")
     rt = RenderTarget(big_w, big_h)
+    # Dithering and the polygon offset slope follow the output pixels.
+    _object_tree_has_per_pixel_state(scene) && (rt = _supersampled_target(rt, ss))
     render!(rt, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth)
     return downsample(rt.color, ss)
@@ -373,17 +375,16 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     # scale by the supersampling factor; a GPU forms them per pixel.
     _object_tree_has_bump(scene) && throw(ArgumentError(
         "render_msaa! supersamples and cannot reproduce the per-pixel derivatives of bump_map or alpha_hash; use render!"))
-    # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
-    # the pixel's gl_FragCoord and the polygon offset's slope term is per pixel,
-    # neither of which a supersampled frame reproduces.
-    _object_tree_has_per_pixel_state(scene) && throw(ArgumentError(
-        "render_msaa! supersamples and cannot reproduce per-pixel dithering or a polygon_offset_factor; use render!"))
     big_w = _render_checked_mul(
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
         rt.height, ss, "render_msaa! supersampled height")
     big = cache === nothing ? RenderTarget(big_w, big_h) :
           _render_cache_msaa_target!(cache, big_w, big_h)
+    # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
+    # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
+    # the supersampled frame takes both from the output pixel.
+    _object_tree_has_per_pixel_state(scene) && (big = _supersampled_target(big, ss))
     render!(big, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth,
             cache=cache === nothing ? nothing : cache)
@@ -394,7 +395,8 @@ end
 
 @noinline function _material_per_pixel_state(material::AbstractMaterial)
     state = material_state(material)
-    return state.dithering || (state.polygon_offset && state.polygon_offset_factor != 0)
+    return _material_dithers(material) ||
+           (state.polygon_offset && state.polygon_offset_factor != 0)
 end
 
 function _object_tree_has_per_pixel_state(object)
@@ -513,11 +515,14 @@ struct _TiledFlatDraw
     fogless::Bool
     # The material's depth function, colour mask, dithering and polygon offset.
     ops::_FragmentOps
+    # MaterialState.clip_intersection with more than one plane: `planes` clip
+    # only where a fragment is outside all of them.
+    clip_intersection::Bool
 end
 
 _TiledFlatDraw() = _TiledFlatDraw(1, 1, 0, _TILED_PLAIN_DRAW, true, true, 0.0, 1.0,
                                   _NO_PLANES, nothing, nothing, false,
-                                  _DEFAULT_FRAGMENT_OPS)
+                                  _DEFAULT_FRAGMENT_OPS, false)
 
 """
 Reusable scratch buffers for the flat opaque path, so repeated frames allocate a
@@ -1374,10 +1379,25 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
     # Material clipping planes discard fragments per pixel, as `render!` does
     # (three.js material.clippingPlanes); the plain loop below has no plane test.
     planes = material_clipping_planes(mat)
-    _check_pooled_clip_intersection(mat, planes)
     if _has_render_fog(rt.view_state) || !isempty(planes) ||
        _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
+        # MaterialState.clip_intersection: several material planes clip only
+        # where a fragment is outside all of them.
+        if _material_clip_intersection(mat) && length(planes) > 1
+            return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj,
+                                        view, near, cam_pos,
+                                        tri, clipped, sx, sy, sz; colorbuf=colorbuf,
+                                        clipping_planes=_CombinedClippingPlanes(
+                                            _NO_PLANES, planes, true),
+                                        log_depth=!iszero(inv_log_far),
+                                        inv_log_far=inv_log_far,
+                                        xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
+                                        ortho_dir=ortho_dir,
+                                        flat_attr_tri=flat_attr_tri,
+                                        flat_attr_clipped=flat_attr_clipped,
+                                        flat_iw=flat_iw)
+        end
         return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj, view,
                                     near, cam_pos,
                                     tri, clipped, sx, sy, sz; colorbuf=colorbuf,
@@ -2601,8 +2621,8 @@ end
     max_y = min(ceil(Int,  clamp(max(s1y, s2y, s3y), 1.0, fH)), H, yhi)
     (min_x <= max_x && min_y <= max_y) || return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     has_tex = tex !== nothing
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
@@ -2619,6 +2639,7 @@ end
             stamp !== nothing && stamp[py, px] == stamp_id && continue
             z = b0 * z1 + b1 * z2 + b2 * z3
             (_inside_near_clip(z) && _inside_far_clip(z)) || continue
+            z = _offset_depth(z, zoff)
             (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             a0 = b0; a1 = b1; a2 = b2
             if has_clip || needs_uv || has_fog
@@ -3738,9 +3759,11 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     mode = use_fragment_alpha ? _TILED_ALPHA_DRAW :
            generic ? _TILED_WORLD_DRAW : _TILED_PLAIN_DRAW
     first = mode === _TILED_PLAIN_DRAW ? length(tris) + 1 : length(attr_tris) + 1
+    clip_intersection = _material_clip_intersection(mat) && length(planes) > 1
     empty_draw = _TiledFlatDraw(worker, first, first - 1, mode, depth_test,
                                 depth_write, alpha_test, alpha_base, planes,
-                                alpha_albedo_map, alpha_alpha_map, fogless, ops)
+                                alpha_albedo_map, alpha_alpha_map, fogless, ops,
+                                clip_intersection)
     use_fragment_alpha || alpha_base >= alpha_test || return empty_draw
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     attr_tri = scratch.smooth_tri
@@ -3833,22 +3856,12 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     last = mode === _TILED_PLAIN_DRAW ? length(tris) : length(attr_tris)
     return _TiledFlatDraw(worker, first, last, mode, depth_test, depth_write,
                           alpha_test, alpha_base, planes, alpha_albedo_map,
-                          alpha_alpha_map, fogless, ops)
-end
-
-# render_pooled! and render_tiled! keep a material's planes as the plain
-# vector their union test reads; an intersection of several planes is drawn by
-# render!.
-@noinline function _check_pooled_clip_intersection(mat::AbstractMaterial, planes)
-    _material_clip_intersection(mat) && length(planes) > 1 &&
-        throw(ArgumentError("render_pooled! and render_tiled! clip by the union of a material's clipping_planes and cannot apply clip_intersection; use render!"))
-    return nothing
+                          alpha_alpha_map, fogless, ops, clip_intersection)
 end
 
 # A material's clipping planes as the concrete vector a draw record stores.
 @inline function _tiled_planes(mat::AbstractMaterial)
     planes = material_clipping_planes(mat)
-    _check_pooled_clip_intersection(mat, planes)
     planes isa Vector{Plane{Float64}} && return planes
     return _material_clipping_planes(planes)
 end
@@ -3876,7 +3889,19 @@ function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
         return nothing
     end
     attr_tris = owner.tiled_attr_tris
-    planes = draw.planes
+    draw.clip_intersection &&
+        return _replay_tiled_attr_draw!(rt, draw, attr_tris,
+                                        _CombinedClippingPlanes(_NO_PLANES, draw.planes, true),
+                                        ylo, yhi, xhi, depth_test, depth_write)
+    return _replay_tiled_attr_draw!(rt, draw, attr_tris, draw.planes, ylo, yhi, xhi,
+                                    depth_test, depth_write)
+end
+
+# The world-position and alpha-tested records of one draw, clipped by `planes`
+# (the material planes as a union, or a `_CombinedClippingPlanes` intersection).
+function _replay_tiled_attr_draw!(rt::RenderTarget, draw::_TiledFlatDraw, attr_tris,
+                                  planes, ylo::Int, yhi::Int, xhi::Int,
+                                  depth_test::Bool, depth_write::Bool)
     if draw.mode === _TILED_WORLD_DRAW
         @inbounds for index in draw.first:draw.last
             a = attr_tris[index]

@@ -323,9 +323,12 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
   (WebGLRenderer.projectObject and WebGLShadowMap.renderObject skip it);
   raycasting does not read it, as in three.js.
 - `tone_mapped`: whether the browser export's tone mapping applies to this
-  material's fragments (three.js `toneMapped`, WebGLPrograms.js:179). The CPU
-  renderers write linear colour and apply no tone mapping, so it has no effect
-  there; [`tone_map`](@ref) is a whole-image post-process.
+  material's fragments (three.js `toneMapped`, WebGLPrograms.js:179). three.js
+  tone-maps per material only when drawing to the screen; the CPU renderers
+  draw to a `RenderTarget`, where three.js applies no tone mapping either
+  (WebGLPrograms.js:181), and [`tone_map`](@ref) and [`output_pass`](@ref)
+  tone-map the whole image as three.js's `OutputPass` does, whatever the
+  materials' `toneMapped`.
 - `color_write`: `false` keeps the colour buffer unchanged while depth is still
   tested and written (`gl.colorMask`).
 - `depth_func`: the depth comparison, one of `:never`, `:always`, `:less`,
@@ -333,10 +336,14 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
   `:greater` and `:notequal`, comparing the fragment depth with the stored one.
 - `polygon_offset`, `polygon_offset_factor`, `polygon_offset_units`: the GL
   polygon offset `factor·DZ + r·units` added to every fragment depth of a
-  filled triangle (not lines or points), with `DZ` the triangle's largest
-  window-space depth slope per pixel and `r = 2^-24`, the smallest resolvable
-  window-depth difference of the 24-bit depth buffer three.js's WebGL context
-  requests; the CPU depth buffers use the same `r`.
+  filled triangle or sprite (not lines or points, as `POLYGON_OFFSET_FILL`),
+  with `DZ` the triangle's largest window-space depth slope per output pixel
+  and `r = 2^-24`, the smallest resolvable window-depth difference of the
+  24-bit depth buffer three.js's WebGL context requests; the CPU depth buffers
+  use the same `r`. The offset depth is clamped to the depth range, and the
+  far-plane clip uses the depth before the offset. Under `logarithmic_depth`
+  with a perspective camera the offset has no effect, as in three.js, whose
+  logarithmic depth writes `gl_FragDepth`.
 - `shadow_side`: which faces the shadow pass rasterizes, `:front`, `:back`,
   `:double` or `nothing`. `nothing` keeps Diff3D's shadow pass, which draws
   every face of a caster (three.js draws the side opposite `side` instead).
@@ -347,7 +354,14 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
   caster. Diff3D's shadow pass has always applied them, so the default is
   `true` (three.js: `false`).
 - `dithering`: adds three.js's dithering shift (dithering_pars_fragment.glsl.js:
-  `±0.5/255` in output-encoded colour, chosen by a hash of `gl_FragCoord`).
+  `±0.5/255` in output-encoded colour, chosen by the hash `rand(gl_FragCoord.xy)`
+  of common.glsl.js, evaluated in `Float32` with an accurate `sin`). Which
+  pixel gets which shift depends on the GPU's `sin`, whose precision GLSL does
+  not specify (SwiftShader's differs by up to 2e-4, which the hash amplifies
+  past 1), so only the amplitude and the uniform distribution of the shift
+  match a given browser. It has no effect on `LineDashedMaterial`,
+  `PointsMaterial`, `SpriteMaterial`, `MeshNormalMaterial` and
+  `MeshDepthMaterial`, whose three.js shaders have no dithering.
 - `fog`: `false` keeps the scene fog off this material. `MeshNormalMaterial` and
   `MeshDepthMaterial` have no fog in three.js and always store `false`.
 """
@@ -377,8 +391,13 @@ struct MaterialState
             throw(ArgumentError("depth_func must be one of $(join(_DEPTH_FUNCS, ", "))"))
         shadow_side === nothing || shadow_side in _SHADOW_SIDES ||
             throw(ArgumentError("shadow_side must be nothing or one of :front, :back, :double"))
-        factor = _validated_material_finite(polygon_offset_factor, :polygon_offset_factor)
-        units = _validated_material_finite(polygon_offset_units, :polygon_offset_units)
+        polygon_offset_factor isa Real ||
+            throw(ArgumentError("polygon_offset_factor must be a finite real number"))
+        polygon_offset_units isa Real ||
+            throw(ArgumentError("polygon_offset_units must be a finite real number"))
+        # `+ 0.0` stores -0.0 as 0.0, so `==` and `hash` agree.
+        factor = _validated_material_finite(polygon_offset_factor, :polygon_offset_factor) + 0.0
+        units = _validated_material_finite(polygon_offset_units, :polygon_offset_units) + 0.0
         return new(String(name), visible, tone_mapped, color_write, depth_func,
                    polygon_offset, factor, units, shadow_side, clip_intersection,
                    clip_shadows, dithering, fog)
@@ -429,9 +448,11 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
                                   polygon_offset_units, shadow_side,
                                   clip_intersection, clip_shadows, dithering, fog)
     fog isa Bool || _throw_material_state_bool(:fog)
-    if name == "" && visible === true && tone_mapped === true && color_write === true &&
+    if name isa AbstractString && isempty(name) && visible === true &&
+       tone_mapped === true && color_write === true &&
        depth_func === :lequal && polygon_offset === false &&
-       polygon_offset_factor == 0 && polygon_offset_units == 0 &&
+       polygon_offset_factor isa Real && iszero(polygon_offset_factor) &&
+       polygon_offset_units isa Real && iszero(polygon_offset_units) &&
        shadow_side === nothing && clip_intersection === false &&
        clip_shadows === true && dithering === false
         return fog ? _DEFAULT_MATERIAL_STATE : _NO_FOG_MATERIAL_STATE
@@ -469,19 +490,20 @@ material_state(m::AbstractMaterial) =
 @noinline _material_clip_intersection(m::AbstractMaterial) =
     material_state(m).clip_intersection
 
-# Rebuild `new` (a copy of `old` made through a keyword constructor that does
-# not forward the base state) with `old`'s state.
-# `hasproperty` for a material, whose properties are its fields (no material
-# type overloads getproperty or propertynames). Base scans the `propertynames`
-# tuple, which past its 32-element tuple limit is not folded and allocates a
-# copy on every call from a dynamic site; the unrolled test does not, so the
-# `state` field adds no per-call cost to the larger materials.
+# `hasproperty` for a Diff3D material, whose properties are its fields (none of
+# these types overloads getproperty or propertynames). Base scans the
+# `propertynames` tuple, which past its 32-element tuple limit is not folded and
+# allocates a copy on every call from a dynamic site; the unrolled test does
+# not, so the `state` field adds no per-call cost to the larger materials. The
+# method is defined for the package's own material types only (end of this
+# file), so a user material type keeps Base's propertynames-based answer.
 @generated function _material_field_check(m::AbstractMaterial, name::Symbol)
     checks = [:(name === $(QuoteNode(field)) && return true) for field in fieldnames(m)]
     return Expr(:block, checks..., :(return false))
 end
-Base.hasproperty(m::AbstractMaterial, name::Symbol) = _material_field_check(m, name)
 
+# Rebuild `new` (a copy of `old` made through a keyword constructor that does
+# not forward the base state) with `old`'s state.
 @inline function _carry_material_state(new::M, old::M) where {M<:AbstractMaterial}
     hasfield(M, :state) || return new
     state = getfield(old, :state)::MaterialState
@@ -2365,3 +2387,20 @@ function ShaderMaterial(; vertex_shader="", fragment_shader="", uniforms=Dict{St
                    _validated_material_side(side),
                    depth_test, depth_write)
 end
+
+Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
+                          MeshPhongMaterial,MeshStandardMaterial,MeshNormalMaterial,
+                          LineBasicMaterial,LineDashedMaterial,PointsMaterial,
+                          MeshPhysicalMaterial,MeshToonMaterial,MeshMatcapMaterial,
+                          MeshDepthMaterial,ShaderMaterial},
+                 name::Symbol) = _material_field_check(m, name)
+
+# Whether the material's three.js shader includes dithering_fragment: the
+# basic (also LineBasicMaterial), lambert, phong, standard/physical, toon and
+# matcap shaders do; the dashed-line, points, sprite, normal and depth shaders
+# do not (ShaderLib/*.glsl.js), so `dithering` has no effect on those materials.
+_material_shader_dithers(::AbstractMaterial) = true
+_material_shader_dithers(::Union{LineDashedMaterial,PointsMaterial,SpriteMaterial,
+                                 MeshNormalMaterial,MeshDepthMaterial}) = false
+@noinline _material_dithers(m::AbstractMaterial) =
+    material_state(m).dithering && _material_shader_dithers(m)

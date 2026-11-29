@@ -4754,8 +4754,9 @@ function _mtl_flush!(mats::Dict{String,MeshPhongMaterial}, st::_MTLState, dir::S
     texture(line, label, colorspace, slot) =
         isempty(line) ? nothing : _mtl_texture(dir, line, label, colorspace, missing, slot)
     alpha_map = texture(st.map_d, "map_d", :linear, :alpha_map)
+    # MTLLoader createMaterial_: `params = { name: materialName, ... }`.
     mats[st.name] = MeshPhongMaterial(
-        color=_mtl_linear_color(st.kd),
+        name=st.name, color=_mtl_linear_color(st.kd),
         specular=st.ks === nothing ? _MTL_DEFAULT_SPECULAR : _mtl_linear_color(st.ks),
         emissive=_mtl_linear_color(st.ke), shininess=st.ns, opacity=opacity,
         # MTLLoader sets transparent for map_d whether or not its image loads.
@@ -4937,7 +4938,10 @@ function load_obj_scene(path::String; missing_textures=:error,
     # the library lacks), so OBJLoader's own defaults and its vertexColors
     # flag apply only when there is no library.
     has_lib = !isempty(materials)
-    library_material(mtl) = get(() -> MeshPhongMaterial(), materials, mtl)
+    # MaterialCreator.create of a name the library lacks: a MeshPhongMaterial
+    # named after it (MTLLoader createMaterial_); OBJLoader's own defaults take
+    # the usemtl name (`material.name = sourceMaterial.name`).
+    library_material(mtl) = get(() -> MeshPhongMaterial(name=mtl), materials, mtl)
     nothing_emitted = geo.n_faces == 0 && isempty(rec.line_vertices) &&
                       isempty(rec.point_vertices)
     if nothing_emitted
@@ -4956,7 +4960,7 @@ function load_obj_scene(path::String; missing_textures=:error,
         # One child per material of the object, in first-use order.
         for (mtl, tris) in tri_buckets[k]
             material = has_lib ? library_material(mtl) :
-                       MeshPhongMaterial(vertex_colors=has_colors)
+                       MeshPhongMaterial(vertex_colors=has_colors, name=mtl)
             add!(root, Mesh(_obj_triangle_subset(geo, tris), material; name=name))
         end
         for (mtl, segs) in seg_buckets[k]
@@ -4969,17 +4973,19 @@ function load_obj_scene(path::String; missing_textures=:error,
             # Material properties (Material.prototype.copy) and colour.
             line_mat = if has_lib
                 lib = library_material(mtl)
-                LineBasicMaterial(color=lib.color, opacity=lib.opacity,
-                                  depth_test=lib.depth_test, depth_write=lib.depth_write)
+                _with_material_state(
+                    LineBasicMaterial(color=lib.color, opacity=lib.opacity,
+                                      depth_test=lib.depth_test, depth_write=lib.depth_write),
+                    material_state(lib))
             else
-                LineBasicMaterial()
+                LineBasicMaterial(name=mtl)
             end
             add!(root, LineSegments(_obj_vertex_subset(rec.verts, sel), line_mat; name=name))
         end
         for (mtl, pts) in pt_buckets[k]
             sel = rec.point_vertices[pts]
             add!(root, _obj_points_object(rec, sel, has_lib ? library_material(mtl) : nothing,
-                                          name))
+                                          name, mtl))
         end
     end
     return root
@@ -5012,22 +5018,24 @@ function _obj_vertex_subset(verts::Vector{Float64}, sel::Vector{Int})
 end
 
 # `lib` is the library material, or nothing for OBJLoader's default material.
-function _obj_points_object(rec, sel::Vector{Int}, lib, name::String)
+function _obj_points_object(rec, sel::Vector{Int}, lib, name::String, mtl::String="")
     g = _obj_vertex_subset(rec.verts, sel)
     if lib === nothing
         # OBJLoader.js: PointsMaterial({size: 1, sizeAttenuation: false}) with
         # vertexColors when the points have colours.
         colored = !isempty(rec.colors) && all(v -> !isnan(rec.colors[3v - 2]), sel)
         colored && set_attribute!(g, :color, _obj_vertex_subset(rec.colors, sel).positions, 3)
-        mat = PointsMaterial(size=1.0, size_attenuation=false)
+        mat = PointsMaterial(size=1.0, size_attenuation=false, name=mtl)
     else
         # OBJLoader.js: PointsMaterial({size: 10, sizeAttenuation: false}) given
         # the library material's Material properties, colour and map; its
         # vertexColors stays off, so vertex colours are not attached.
-        mat = PointsMaterial(color=lib.color, size=10.0, size_attenuation=false,
-                             opacity=lib.opacity, transparent=lib.transparent,
-                             map=lib.map, alpha_test=lib.alpha_test,
-                             depth_test=lib.depth_test, depth_write=lib.depth_write)
+        mat = _with_material_state(
+            PointsMaterial(color=lib.color, size=10.0, size_attenuation=false,
+                           opacity=lib.opacity, transparent=lib.transparent,
+                           map=lib.map, alpha_test=lib.alpha_test,
+                           depth_test=lib.depth_test, depth_write=lib.depth_write),
+            material_state(lib))
     end
     return PointsObject(g, mat; name=name)
 end

@@ -7,7 +7,10 @@
 # apply (WebGLState.setMaterial): the depth comparison (index into
 # `_DEPTH_FUNCS` minus one; 3 is LessEqualDepth), the colour mask, three.js
 # dithering and the polygon offset. `offset_units` is already `r·units` with
-# `r = 2^-24` in window depth.
+# `r = 2^-24` in window depth. `sample_scale` is the supersampling factor of
+# the target (`render_msaa!`, `render_aa`): a GPU runs the fragment shader once
+# per output pixel, so dithering hashes the output pixel's gl_FragCoord and the
+# polygon offset's slope is per output pixel.
 struct _FragmentOps
     depth_func::UInt8
     color_write::Bool
@@ -15,7 +18,12 @@ struct _FragmentOps
     polygon_offset::Bool
     offset_factor::Float64
     offset_units::Float64
+    sample_scale::Int
 end
+_FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+             offset_units) =
+    _FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+                 offset_units, 1)
 
 const _DEPTH_FUNC_LEQUAL = 0x03
 const _DEFAULT_FRAGMENT_OPS = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0)
@@ -23,9 +31,10 @@ const _DEFAULT_FRAGMENT_OPS = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, fals
 # buffer (WebGLRenderer `depth: true`), whose r is 2^-24 (GL ES 3.0 §3.6.5).
 const _POLYGON_OFFSET_R = 2.0^-24
 
-function _material_fragment_ops(state::MaterialState)
+function _material_fragment_ops(state::MaterialState, dithers::Bool=true)
     func = UInt8(findfirst(==(state.depth_func), _DEPTH_FUNCS)::Int - 1)
-    return _FragmentOps(func, state.color_write, state.dithering, state.polygon_offset,
+    return _FragmentOps(func, state.color_write, state.dithering && dithers,
+                        state.polygon_offset,
                         state.polygon_offset ? state.polygon_offset_factor : 0.0,
                         state.polygon_offset ? state.polygon_offset_units * _POLYGON_OFFSET_R : 0.0)
 end
@@ -88,8 +97,21 @@ end
                                     inv_log_far::Float64=0.0) where {T}
     model === nothing && iszero(inv_log_far) && return target
     model === nothing || _validate_fog(model)
-    state = _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far)
+    # A supersampled target (`_supersampled_target`) keeps its fragment scale.
+    prior = target.view_state
+    state = prior isa _RenderViewState{_FragmentOps} ?
+        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far, prior.ops) :
+        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far)
     return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
+end
+
+# `target`, a frame `scale`× the output resolution in each direction, marked so
+# that dithering and the polygon offset slope follow the output pixels
+# (`_FragmentOps.sample_scale`).
+function _supersampled_target(target::RenderTarget{T}, scale::Int) where {T}
+    ops = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0, scale)
+    return RenderTarget{T}(target.width, target.height, target.color, target.depth,
+                           _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops))
 end
 
 @inline _has_render_fog(::Nothing) = false
@@ -119,10 +141,17 @@ end
 @noinline _material_has_fragment_ops(mat::AbstractMaterial) =
     !_default_fragment_ops(_material_ops(mat))
 @inline _material_has_fragment_ops(_) = false
-@inline _material_ops(mat::AbstractMaterial) = _material_fragment_ops(material_state(mat))
+@inline _material_ops(mat::AbstractMaterial) =
+    _material_fragment_ops(material_state(mat), _material_shader_dithers(mat))
 
 function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
     state = rt.view_state
+    # The target's supersampling factor applies to the material's operations.
+    scale = _fragment_ops(state).sample_scale
+    scale == ops.sample_scale ||
+        (ops = _FragmentOps(ops.depth_func, ops.color_write, ops.dithering,
+                            ops.polygon_offset, ops.offset_factor, ops.offset_units,
+                            scale))
     new_state = state === nothing ?
         _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
         _RenderViewState(state.model, state.view, state.inv_log_far, ops)
@@ -131,25 +160,32 @@ end
 
 # GL polygon offset (GL ES 3.0 §3.6.5) for one filled triangle: every fragment
 # depth moves by `factor·DZ + r·units` in window depth, with DZ the largest
-# window-space depth slope per pixel. The CPU depth is NDC z (window depth
-# `(z + 1)/2`) unless it is the logarithmic encoding, which is already a [0, 1]
-# window value; a constant per triangle, the offset is added to its vertices.
-@inline function _polygon_offset_depths(state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+# window-space depth slope per pixel, and the result is clamped to the depth
+# range (window [0, 1], NDC [-1, 1]) after the far-plane clip, which tests the
+# depth without the offset. The CPU depth is NDC z (window depth `(z + 1)/2`),
+# so the returned offset, constant per triangle, is twice the window offset.
+# On a supersampled target the slope per output pixel is `sample_scale` times
+# the slope per sample. With the logarithmic depth encoding (perspective
+# cameras) three.js writes gl_FragDepth in logdepthbuf_fragment.glsl.js, which
+# replaces the offset rasterized depth, so the offset has no effect there.
+@inline function _polygon_offset(state, s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3)
     ops = _fragment_ops(state)
-    ops.polygon_offset || return z1, z2, z3
+    ops.polygon_offset || return 0.0
+    state !== nothing && !iszero(state.inv_log_far) && return 0.0
     area = (s2x - s1x) * (s3y - s1y) - (s3x - s1x) * (s2y - s1y)
-    (isfinite(area) && !iszero(area)) || return z1, z2, z3
+    (isfinite(area) && !iszero(area)) || return 0.0
     dzdx = ((z2 - z1) * (s3y - s1y) - (z3 - z1) * (s2y - s1y)) / area
     dzdy = ((z3 - z1) * (s2x - s1x) - (z2 - z1) * (s3x - s1x)) / area
-    log_encoded = state !== nothing && !iszero(state.inv_log_far)
-    scale = log_encoded ? 1.0 : 2.0   # NDC z spans twice the window range
-    # dz/dx and dz/dy are in the stored encoding; DZ in window units is that
-    # over `scale`, and the window offset maps back by `scale`.
-    offset = ops.offset_factor * max(abs(dzdx), abs(dzdy)) + scale * ops.offset_units
-    isfinite(offset) || return z1, z2, z3
-    return z1 + offset, z2 + offset, z3 + offset
+    # dz/dx and dz/dy are NDC slopes (twice the window slopes), so the slope
+    # term needs no rescaling and the units term doubles.
+    offset = ops.offset_factor * ops.sample_scale * max(abs(dzdx), abs(dzdy)) +
+             2.0 * ops.offset_units
+    isfinite(offset) || return 0.0
+    return Float64(offset)
 end
+
+@inline _offset_depth(z, offset::Float64) =
+    iszero(offset) ? z : clamp(z + offset, -one(z), one(z))
 
 # three.js dithering (dithering_pars_fragment.glsl.js) on an output colour: the
 # hash `rand(gl_FragCoord.xy)` (common.glsl.js) in single precision, as the GPU
@@ -172,8 +208,15 @@ end
                   srgb_to_linear(linear_to_srgb(c.b) + shift))
 end
 
-@inline _fragment_color(ops::_FragmentOps, c::Color3, px::Int, py::Int, height::Int) =
-    ops.dithering ? _dither_color(c, px, py, height) : c
+# On a supersampled target every sample of an output pixel takes that pixel's
+# gl_FragCoord (the GPU shades once per pixel under multisampling).
+@inline function _fragment_color(ops::_FragmentOps, c::Color3, px::Int, py::Int,
+                                 height::Int)
+    ops.dithering || return c
+    s = ops.sample_scale
+    s == 1 && return _dither_color(c, px, py, height)
+    return _dither_color(c, (px - 1) ÷ s + 1, (py - 1) ÷ s + 1, height ÷ s)
+end
 
 # `rt` without its fog model, keeping its depth encoding.
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
@@ -462,8 +505,8 @@ end
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     # Skip triangles with non-finite screen coords, and clamp extreme-but-finite
     # extents into the buffer (in float) before the Int conversion, so an
     # off-screen/degenerate vertex contributes nothing instead of an InexactError.
@@ -492,6 +535,7 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
+                z = _offset_depth(z, zoff)
                 if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     if has_clip || has_alpha || has_fog
                         # Perspective-correct world position (weight by 1/w).
@@ -540,8 +584,8 @@ end
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -566,6 +610,7 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
+                z = _offset_depth(z, zoff)
                 if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     iw = w0*iw1 + w1*iw2 + w2*iw3
                     a0 = w0*iw1/iw; a1 = w1*iw2/iw; a2 = w2*iw3/iw
@@ -784,8 +829,8 @@ end
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -889,6 +934,7 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
+            z = _offset_depth(z, zoff)
             (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             frag_alpha = alpha_base
             # Perspective-correct interpolation: weight by 1/w.
@@ -1296,8 +1342,8 @@ end
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -1330,6 +1376,7 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
+            z = _offset_depth(z, zoff)
             (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             alpha_base < alpha_test && continue
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
@@ -3854,8 +3901,8 @@ end
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
     ops = _fragment_ops(rt.view_state)
-    z1, z2, z3 = _polygon_offset_depths(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
-                                        s3x, s3y, z3)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -3904,6 +3951,7 @@ end
                 end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
+                z = _offset_depth(z, zoff)
                 if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     ops.color_write && _blend_pixel!(rt, py, px,
                         _fragment_color(ops, fragment_color, px, py, H), frag_alpha, blending)

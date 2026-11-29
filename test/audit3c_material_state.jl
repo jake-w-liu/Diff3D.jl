@@ -135,19 +135,50 @@ end
             @test tiled.color == reference.color
         end
     end
-    # A supersampled frame cannot reproduce per-pixel dithering or the slope
-    # term of a polygon offset; the depth function and colour mask still apply.
     msaa = RenderTarget(64, 64)
     render_msaa!(msaa, _ms_scene("depthfunc"), camera; samples=4)
     @test _ms_pixel(msaa, 32, 32) == (0, 255, 0)
-    dither_scene = Scene()
-    _ms_quad!(dither_scene, 1.0, 1.0, _MS_WHITE; dithering=true)
-    @test_throws ArgumentError render_msaa!(RenderTarget(8, 8), dither_scene, camera)
-    @test_throws ArgumentError render_msaa!(RenderTarget(8, 8), _ms_scene("offset_tilt"), camera)
-    # Pooled and tiled clip by the union of a material's planes.
-    @test_throws ArgumentError render_pooled!(RenderTarget(8, 8), _ms_scene("clipint"),
-                                              camera, RenderCache())
-    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), _ms_scene("clipint"), camera)
+    # A supersampled frame resolves to the canvas the browser draws, so the
+    # dither hash takes the output pixel's gl_FragCoord and the polygon-offset
+    # slope is per output pixel (GL ES 3.0 §3.6.5 on the multisampled canvas):
+    # in a covered interior every sample matches render!. The grey sits on an
+    # 8-bit rounding boundary, so the resolve's floating-point average may flip
+    # a rare pixel by one level; a per-sample dither would disagree on about
+    # half of them.
+    grey = srgb_to_linear(0.5)
+    dither_scene = Scene(background=Color3(0.0, 0.0, 0.0))
+    _ms_quad!(dither_scene, 3.0, 3.0, Color3(grey, grey, grey); dithering=true)
+    single = RenderTarget(32, 32)
+    render!(single, dither_scene, camera)
+    reference = [_ms_pixel(single, r, c) for r in 1:32, c in 1:32]
+    function agrees(pixels)
+        all(i -> all(abs.(pixels[i] .- reference[i]) .<= 1), eachindex(pixels)) &&
+            count(i -> pixels[i] == reference[i], eachindex(pixels)) >= 1000
+    end
+    for (samples, cache) in ((4, nothing), (9, RenderCache()))
+        rt = RenderTarget(32, 32)
+        render_msaa!(rt, dither_scene, camera; samples=samples, cache=cache)
+        @test agrees([_ms_pixel(rt, r, c) for r in 1:32, c in 1:32])
+    end
+    aa = Diff3D.render_aa(dither_scene, camera, 32, 32; ss=3)
+    @test agrees([Tuple(_ms_srgb8(aa[r, c, k]) for k in 1:3) for r in 1:32, c in 1:32])
+    tilt = RenderTarget(64, 64)
+    render_msaa!(tilt, _ms_scene("offset_tilt"), camera; samples=4)
+    for (pixel, expected) in _MS_ORACLES[findfirst(o -> o[1] == "offset_tilt", _MS_ORACLES)][2]
+        @test _ms_pixel(tilt, pixel...) == expected
+    end
+    # Pooled and tiled clip by the intersection of a material's planes
+    # (clipping_planes_fragment.glsl.js:58-71), like render!.
+    clip_reference = RenderTarget(48, 48)
+    render!(clip_reference, _ms_scene("clipint"), camera)
+    pooled = RenderTarget(48, 48)
+    render_pooled!(pooled, _ms_scene("clipint"), camera, RenderCache())
+    @test pooled.color == clip_reference.color
+    for tiles in (1, 3, 4), cache in (nothing, [RenderCache() for _ in 1:max(Threads.nthreads(), 1)])
+        tiled = RenderTarget(48, 48)
+        render_tiled!(tiled, _ms_scene("clipint"), camera; tiles=tiles, cache=cache)
+        @test tiled.color == clip_reference.color
+    end
     # soft_render_scene has no depth buffer, colour mask or dithering.
     for kw in ((depth_func=:greater,), (polygon_offset=true,), (color_write=false,),
                (dithering=true,))
@@ -155,7 +186,15 @@ end
         _ms_quad!(scene, 1.0, 1.0, _MS_WHITE; kw...)
         @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
     end
-    @test_throws ArgumentError soft_render_scene(_ms_scene("clipint"), camera, 8, 8)
+    # ... but it clips by the intersection of the planes: only the lower-left
+    # quadrant is discarded.
+    soft = soft_render_scene(_ms_scene("clipint"), camera, 64, 64; sigma=1e-4)
+    for (pixel, expected) in _MS_ORACLES[findfirst(o -> o[1] == "clipint", _MS_ORACLES)][2]
+        @test (soft[pixel..., 1] > 0.25) == (expected[1] > 128)
+    end
+    hard = RenderTarget(64, 64)
+    render!(hard, _ms_scene("clipint"), camera)
+    @test count(i -> (soft[i] > 0.25) != (hard.color[i] > 0.5), eachindex(hard.color)) == 0
     # An invisible material draws nothing in the soft renderer either.
     hidden = Scene()
     _ms_quad!(hidden, 1.0, 1.0, _MS_WHITE; visible=false)
@@ -316,5 +355,135 @@ end
         scene = Scene()
         add!(scene, Mesh(BoxGeometry(), MeshStandardMaterial(depth_func=:always)))
         @test_throws ArgumentError Diff3D.save_gltf(joinpath(dir, "state.glb"), scene)
+    end
+end
+
+# Shaders without the dithering_fragment chunk (ShaderLib: linedashed,
+# points, sprite, meshnormal, depth) ignore material.dithering; meshbasic
+# (also drawn for LineBasicMaterial) has it.
+@testset "dithering only where three.js shaders dither" begin
+    camera = _ms_camera()
+    grey = srgb_to_linear(0.5)
+    render(scene) = (rt = RenderTarget(24, 24); render!(rt, scene, camera); rt.color)
+    for M in (MeshNormalMaterial, MeshDepthMaterial)
+        images = map((false, true)) do dithering
+            scene = Scene(background=Color3(0.0, 0.0, 0.0))
+            add!(scene, Mesh(SphereGeometry(radius=1.0), M(dithering=dithering)))
+            render(scene)
+        end
+        @test images[1] == images[2]
+    end
+    g = BufferGeometry([-0.5, 0.0, 0.0, 0.5, 0.2, 0.0, 0.0, -0.4, 0.0],
+                       Float64[], Float64[], Int[], 3, 0)
+    for (O, M, dithers) in ((PointsObject, PointsMaterial, false),
+                            (LineObject, LineDashedMaterial, false),
+                            (LineObject, LineBasicMaterial, true))
+        kw = M === PointsMaterial ? (size=3.0, size_attenuation=false) :
+             M === LineDashedMaterial ? (dash_size=10.0, gap_size=0.0) : NamedTuple()
+        images = map((false, true)) do dithering
+            scene = Scene(background=Color3(0.0, 0.0, 0.0))
+            add!(scene, O(g, M(; color=Color3(grey, grey, grey), dithering=dithering, kw...)))
+            render(scene)
+        end
+        @test count(>(0), images[1]) > 30
+        @test (images[1] != images[2]) == dithers
+    end
+    sprite_images = map((false, true)) do dithering
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, Sprite(SpriteMaterial(color=Color3(grey, grey, grey), dithering=dithering)))
+        render(scene)
+    end
+    @test count(>(0), sprite_images[1]) > 30
+    @test sprite_images[1] == sprite_images[2]
+end
+
+# three.js r186 in Chromium: a lone quad pushed past the far plane by
+# polygonOffsetUnits is still drawn (the offset depth is clamped to the depth
+# range, GL ES 3.0 §3.6.5, after clipping), and with logarithmicDepthBuffer a
+# perspective draw ignores the offset (logdepthbuf_fragment.glsl.js writes
+# gl_FragDepth) while an orthographic one keeps it.
+@testset "polygon offset clamping and logarithmic depth" begin
+    function lone(camera, units)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        _ms_quad!(scene, 1.0, 1.0, _MS_GREEN; polygon_offset=true, polygon_offset_units=units)
+        rt = RenderTarget(64, 64)
+        render!(rt, scene, camera)
+        return _ms_pixel(rt, 32, 32)
+    end
+    near_far = PerspectiveCamera(fov=pi / 4, aspect=1.0, near=0.1, far=10.0)
+    near_far.position = Vec3(0.0, 0.0, 3.0)
+    ortho = OrthographicCamera(left=-1.0, right=1.0, bottom=-1.0, top=1.0, near=0.1, far=10.0)
+    ortho.position = Vec3(0.0, 0.0, 3.0)
+    @test lone(near_far, 2.0e6) == (0, 255, 0)
+    @test lone(ortho, 1.4e7) == (0, 255, 0)
+    @test lone(ortho, -1.4e7) == (0, 255, 0)
+    function decal(camera, factor, units, func)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        _ms_quad!(scene, 1.6, 1.6, _MS_RED)
+        _ms_quad!(scene, 1.0, 1.0, _MS_GREEN; order=1.0, depth_func=func, polygon_offset=true,
+                  polygon_offset_factor=factor, polygon_offset_units=units)
+        rt = RenderTarget(64, 64)
+        render!(rt, scene, camera; logarithmic_depth=true)
+        return _ms_pixel(rt, 32, 32)
+    end
+    for (camera, pulled, pushed) in ((_ms_camera(), (255, 0, 0), (0, 255, 0)),
+                                     (ortho, (0, 255, 0), (255, 0, 0)))
+        @test decal(camera, -1.0, -4.0, :less) == pulled
+        @test decal(camera, 1.0, 4.0, :lequal) == pushed
+    end
+end
+
+# Loaders name their materials as three.js r186 does.
+_ms_chunk(id, parts...) = (body = reduce(vcat, [collect(UInt8, p) for p in parts]; init=UInt8[]);
+                           vcat(reinterpret(UInt8, [htol(UInt16(id))]),
+                                reinterpret(UInt8, [htol(UInt32(6 + length(body)))]), body))
+_ms_cstr(s) = UInt8[codeunits(s)..., 0x00]
+
+@testset "loaders set material names (three.js r186)" begin
+    mktempdir() do dir
+        # MTLLoader createMaterial_ `params.name`; a usemtl the library lacks
+        # gets a default material of that name; OBJLoader's own defaults take
+        # the usemtl name (OBJLoader.js `material.name = sourceMaterial.name`).
+        write(joinpath(dir, "m.mtl"), "newmtl Brass\nKd 0.8 0.6 0.2\n")
+        write(joinpath(dir, "a.obj"), "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\n" *
+                                      "usemtl Brass\nf 1 2 3\nusemtl Absent\nf 2 4 3\nl 1 4\n")
+        @test Diff3D.material_state(load_mtl(joinpath(dir, "m.mtl"))["Brass"]).name == "Brass"
+        names = [Diff3D.material_state(o.material).name for o in load_obj_scene(joinpath(dir, "a.obj")).children]
+        # The line takes the active usemtl material, copied onto a
+        # LineBasicMaterial with its name (Material.prototype.copy).
+        @test names == ["Brass", "Absent", "Absent"]
+        write(joinpath(dir, "b.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Plain\nf 1 2 3\n")
+        @test Diff3D.material_state(only(load_obj_scene(joinpath(dir, "b.obj")).children).material).name == "Plain"
+        # ColladaComposer.js:1185 `material.name = data.name || ''`.
+        dae = """<?xml version="1.0"?>
+        <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+        <asset><unit meter="1"/><up_axis>Y_UP</up_axis></asset>
+        <library_effects><effect id="fx"><profile_COMMON><technique sid="common"><lambert/></technique></profile_COMMON></effect></library_effects>
+        <library_materials><material id="m" name="Steel"><instance_effect url="#fx"/></material></library_materials>
+        <library_geometries><geometry id="g"><mesh>
+        <source id="p"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array><technique_common><accessor source="#pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles material="mat" count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+        </mesh></geometry></library_geometries>
+        <library_visual_scenes><visual_scene id="vs">
+        <node id="n" name="tri"><instance_geometry url="#g"><bind_material><technique_common><instance_material symbol="mat" target="#m"/></technique_common></bind_material></instance_geometry></node>
+        </visual_scene></library_visual_scenes>
+        <scene><instance_visual_scene url="#vs"/></scene>
+        </COLLADA>"""
+        meshes = Mesh[]
+        traverse(parse_collada(dae).scene, o -> o isa Mesh && push!(meshes, o))
+        @test Diff3D.material_state(only(meshes).material).name == "Steel"
+        # FBXLoader.js:563 `material.name = name`.
+        fbx = "; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\n" *
+              "Objects:  {\n\tGeometry: 10, \"Geometry::G\", \"Mesh\" {\n\t\tVertices: *9 {\n\t\t\ta: 0,0,0,1,0,0,0,1,0\n\t\t}\n" *
+              "\t\tPolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}\n\t}\n\tModel: 20, \"Model::Tri\", \"Mesh\" {\n\t}\n" *
+              "\tMaterial: 30, \"Material::Copper\", \"\" {\n\t\tShadingModel: \"phong\"\n\t}\n}\n" *
+              "Connections:  {\n\tC: \"OO\",20,0\n\tC: \"OO\",10,20\n\tC: \"OO\",30,20\n}\n"
+        meshes = Mesh[]
+        traverse(parse_fbx(Vector{UInt8}(fbx)).scene, o -> o isa Mesh && push!(meshes, o))
+        @test Diff3D.material_state(only(meshes).material).name == "Copper"
+        # TDSLoader.js:267 `material.name = next.readString()`.
+        tds = _ms_chunk(0x4D4D, _ms_chunk(0x3D3D, _ms_chunk(0xAFFF, _ms_chunk(0xA000, _ms_cstr("Tin")))))
+        @test Diff3D.material_state(parse_3ds(tds, dir).materials["Tin"]).name == "Tin"
     end
 end
