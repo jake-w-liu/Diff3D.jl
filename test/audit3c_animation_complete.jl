@@ -731,3 +731,105 @@ end
     @test found[5] === X && found[6] === nothing && found[7] === A
     @test Diff3D.find_node(root, nothing) === root
 end
+
+# ---------------------------------------------------------------------------------------
+# 6. Zero-length clips
+# ---------------------------------------------------------------------------------------
+
+# three.js r186, a 0 s clip with NumberKeyframeTrack ".position[x]" [0] -> [5] on an
+# object at x = 1, after each mixer.update(dt): [x, enabled, paused, isRunning(), time,
+# events]. With finite repetitions the wrap divides by the zero duration, the pending
+# repetitions are -Infinity and the action finishes at time 0 (AnimationAction.js:800-829).
+const _ZL_CASES = [
+    ((:repeat, 3, false, 1.0), [0, 0.1, 0.1, 0.1],
+     Any[Any[5.0, true, false, true, 0.0, Any[]], Any[1.0, false, false, false, 0.0, Any[Any["finished", 1]]],
+         Any[1.0, false, false, false, 0.0, Any[]], Any[1.0, false, false, false, 0.0, Any[]]]),
+    ((:pingpong, 2, true, 1.0), [0.1, 0.1, 0.1],
+     Any[Any[5.0, true, true, false, 0.0, Any[Any["finished", 1]]], Any[5.0, true, true, false, 0.0, Any[]],
+         Any[5.0, true, true, false, 0.0, Any[]]]),
+    ((:repeat, 0, false, 1.0), [0.1, 0.1],
+     Any[Any[1.0, false, false, false, 0.0, Any[Any["finished", 1]]], Any[1.0, false, false, false, 0.0, Any[]]]),
+    ((:repeat, 3, true, -1.0), [0.1, 0.1],
+     Any[Any[5.0, true, true, false, 0.0, Any[Any["finished", -1]]], Any[5.0, true, true, false, 0.0, Any[]]]),
+    ((:once, 1, false, 1.0), [0.1, 0.1],
+     Any[Any[1.0, false, false, false, 0.0, Any[Any["finished", 1]]], Any[1.0, false, false, false, 0.0, Any[]]]),
+]
+
+function _zl_clip(obj, loop, reps, clamp, ts)
+    return AnimationClip("z", 0.0, AbstractKeyframeTrack[NumberKeyframeTrack(obj, "position[x]", [0.0], [5.0])];
+                         loop=loop, repetitions=reps, clamp_when_finished=clamp, time_scale=ts)
+end
+
+@testset "zero-length clips with finite repetitions finish on the first update as in three.js" begin
+    for ((loop, reps, clamp, ts), dts, want) in _ZL_CASES
+        obj = Group(); obj.position = Vec3(1.0, 0.0, 0.0)
+        m = Diff3D.AnimationActionMixer()
+        events = Any[]
+        Diff3D.mixer_add_event_listener!(m, :finished, e -> push!(events, Any["finished", e.direction]))
+        Diff3D.mixer_add_event_listener!(m, :loop, e -> push!(events, Any["loop", e.loop_delta]))
+        a = Diff3D.mixer_clip_action(m, _zl_clip(obj, :repeat, -1, false, 1.0))
+        Diff3D.action_set_loop!(a, loop, reps)
+        a.clamp_when_finished = clamp
+        a.time_scale = ts
+        Diff3D.action_play!(a)
+        got = map(dts) do dt
+            empty!(events)
+            mixer_update!(m, dt)
+            Any[obj.position.x, a.enabled, a.paused, Diff3D.action_is_running(a), a.time, copy(events)]
+        end
+        @test got == want
+        # The single-clip mixer and the web player's closed form agree: the original
+        # value once the action finishes unclamped (nothing), clip time 0 otherwise.
+        obj2 = Group(); obj2.position = Vec3(1.0, 0.0, 0.0)
+        s = AnimationMixer(_zl_clip(obj2, loop, reps, clamp, ts))
+        @test [(mixer_update!(s, dt); obj2.position.x) for dt in dts] == [w[1] for w in want]
+        closed = [Diff3D._animation_loop_time(ts * t, 0.0, loop, reps, clamp) for t in cumsum(dts)]
+        @test [c === nothing ? 1.0 : 5.0 for c in closed] == [w[1] for w in want]
+    end
+    # Unlimited repetitions keep the clip at time 0 without events (three.js goes on
+    # with NaN times; see mixer_add_event_listener!).
+    obj = Group()
+    m = Diff3D.AnimationActionMixer()
+    n = Ref(0)
+    Diff3D.mixer_add_event_listener!(m, :finished, e -> (n[] += 1))
+    Diff3D.mixer_add_event_listener!(m, :loop, e -> (n[] += 1))
+    a = Diff3D.action_play!(Diff3D.mixer_clip_action(m, _zl_clip(obj, :repeat, -1, false, 1.0)))
+    for _ in 1:3
+        mixer_update!(m, 0.1)
+    end
+    @test obj.position.x == 5.0 && Diff3D.action_is_running(a) && n[] == 0
+    @test Diff3D._animation_loop_time(0.3, 0.0, :repeat, -1, false) == 0.0
+end
+
+@testset "the web player finishes zero-length clips like the mixers, and only pages that have one change" begin
+    obj = Group()
+    plain = _ac_viewer_html()
+    full = _ac_viewer_html(; zero_length_clips=true)
+    for (needle, replacement) in Diff3D._WEB_ZERO_LENGTH_CLIP_REWRITES
+        @test count(needle, plain) == 1
+        @test !occursin(replacement, plain) && occursin(replacement, full)
+    end
+    scene = Scene(); add!(scene, obj)
+    cam = PerspectiveCamera()
+    feats(clip) = Diff3D._web_cases_viewer_features([WebGLExportCase("c", "C", "", scene; camera=cam,
+                                                                      animations=[clip])])
+    @test feats(_zl_clip(obj, :repeat, 3, false, 1.0)).zero_length_clips
+    @test !feats(_zl_clip(obj, :repeat, -1, false, 1.0)).zero_length_clips
+    @test !feats(_zl_clip(obj, :once, 1, false, 1.0)).zero_length_clips
+    data = Diff3D._web_case_json(WebGLExportCase("c", "C", "", scene; camera=cam,
+                                                 animations=[_zl_clip(obj, :pingpong, 2, true, 1.0)]))
+    @test Diff3D._web_data_viewer_features("{\"cases\":[" * data * "]}").zero_length_clips
+    # clipTime against _animation_loop_time (null where it gives nothing).
+    ts = [-0.5, 0.0, 0.1, 1.0, 7.5]
+    for (loop, reps, clamp) in ((:repeat, 3, false), (:pingpong, 2, true), (:repeat, 0, false),
+                                (:repeat, -1, false), (:once, 1, true))
+        clip = _zl_clip(obj, loop, reps, clamp, 1.0)
+        want = [Diff3D._animation_loop_time(t, 0.0, loop, reps, clamp) for t in ts]
+        body = """
+        const clip=$(Diff3D._web_clip_json(clip)), ts=[$(join(repr.(ts), ","))];
+        console.log(JSON.stringify(ts.map(t=>clipTime(clip,t))));
+        """
+        r = _ac_node_json(full, ["clipTime"], body)
+        r === nothing || @test [x === nothing ? nothing : Float64(x) for x in r] == want
+    end
+end

@@ -9895,9 +9895,11 @@ end
 # three.js AnimationAction._updateTime (AnimationAction.js:724-880): advance
 # the clip-local time by the scaled `delta` and return the clip time to
 # sample, dispatching the 'finished' (:776, :829) and 'loop' (:855)
-# events. A zero-length repeating clip samples time 0 and
-# dispatches nothing (three.js divides by the zero duration there; see
-# mixer_add_event_listener!).
+# events. A zero-length repeating clip with finite repetitions finishes on its
+# first non-zero step at time 0, as three.js's wrap does (time / duration is
+# infinite, so the pending repetitions are negative); with unlimited
+# repetitions three.js reaches NaN times, and Diff3D samples time 0 and
+# dispatches nothing (see mixer_add_event_listener!).
 function _update_action_time!(mixer::_ActionStepper, delta::Float64)
     duration = mixer.clip.duration
     loop = _animation_loop_mode(mixer.loop)
@@ -9938,6 +9940,14 @@ function _update_action_time!(mixer::_ActionStepper, delta::Float64)
         end
     end
     if duration <= 0.0
+        if repetitions >= 0
+            # AnimationAction.js:815-829 with loopDelta = +-Infinity: finish
+            # at time 0, keeping _loopCount as it was.
+            _finish_action!(mixer)
+            _set_action_local_time!(mixer, 0.0)
+            _dispatch_action_finished!(mixer, delta > 0.0 ? 1 : -1)
+            return 0.0
+        end
         mixer.loop_count = loop_count
         _set_action_local_time!(mixer, 0.0)
         return 0.0
@@ -9997,7 +10007,9 @@ function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
         clamp_when_finished || return nothing
         return x >= d ? d : 0.0
     end
-    d <= 0.0 && return 0.0
+    # A zero-length clip with finite repetitions finishes on the first frame
+    # (time 0, the loop count unchanged); with unlimited ones it stays at 0.
+    d <= 0.0 && return repetitions >= 0 && !clamp_when_finished ? nothing : 0.0
     time = x
     loop_count = x > 0.0 ? 0 : -1
     if time >= d || time < 0.0
@@ -12222,11 +12234,13 @@ action's time steps, before any property of that update is written:
   action wraps and keeps running; `loop_delta` is the signed number of
   wraps of that step, `floor(time / duration)`, as a `Float64`.
 
-A zero-length `:repeat` or `:pingpong` clip dispatches no events: Diff3D
-keeps such an action running at clip time 0, where three.js divides by the
-zero duration (with finite `repetitions` it dispatches `:finished` and
-disables the action on its first step; with unlimited ones it dispatches
-one `:loop` with an infinite `loop_delta` and a `NaN` time). Listeners run in
+A zero-length `:repeat` or `:pingpong` clip with finite `repetitions`
+finishes on its first non-zero step at clip time 0 and dispatches
+`:finished`, as three.js's division by the zero duration makes it do
+(disabled, or paused with `clamp_when_finished`). With unlimited
+repetitions it dispatches no events and keeps running at clip time 0, where
+three.js dispatches one `:loop` with an infinite `loop_delta` and goes on
+with a `NaN` time. Listeners run in
 the order they were added, on a copy of the list taken when the event is
 dispatched. A listener may play, stop or change actions; the changes take
 effect as in three.js (an action stopped by its own `:finished` listener

@@ -6394,6 +6394,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     get(viewer_features, :bezier_tracks, false) &&
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
+    get(viewer_features, :zero_length_clips, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6699,8 +6701,16 @@ const _WEB_BEZIER_TRACK_REWRITES = (
         "if(tr.interpolation===\"step\") return tr.values.slice(i*stride,i*stride+stride); if(tr.interpolation===\"bezier\") return bezierSample(tr,stride,i,t);",
 )
 
+# A zero-length clip with finite repetitions finishes on its first frame
+# (AnimationAction._updateTime; _animation_loop_time): disabled, or held at time
+# 0 when clamped.
+const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
+    "if(d<=0) return 0; let time=x" => "if(d<=0) return reps>=0&&!clamp?null:0; let time=x",
+)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
-                                 srgb_textures=false, dfg_lut=false, bezier_tracks=false)
+                                 srgb_textures=false, dfg_lut=false, bezier_tracks=false,
+                                 zero_length_clips=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
@@ -6716,12 +6726,15 @@ end
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
     camera_offsets = false
-    bezier = false
+    bezier = zero_length = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         camera_offsets |= _web_camera_has_offset(case.camera)
-        for clip in case.animations, track in clip.tracks
-            bezier |= _web_bezier_track(track)
+        for clip in case.animations
+            zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
+            for track in clip.tracks
+                bezier |= _web_bezier_track(track)
+            end
         end
     end
     srgb = any(tex -> tex.colorspace === :srgb ||
@@ -6729,8 +6742,12 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            bezier_tracks=bezier)
+            bezier_tracks=bezier, zero_length_clips=zero_length)
 end
+
+_web_zero_length_finite_clip(duration, loop, repetitions) =
+    duration isa Real && duration <= 0 && loop != :once && loop != "once" &&
+    repetitions isa Real && repetitions >= 0
 
 _web_bezier_track(tr::Union{KeyframeTrack,NumberKeyframeTrack,MorphWeightsKeyframeTrack}) =
     tr.interpolation === :bezier
@@ -6787,7 +6804,7 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = bezier = false
+    probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6810,6 +6827,9 @@ function _web_data_viewer_features(data_json::AbstractString)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
+            zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
+                                                        get(clip, "loop", "repeat"),
+                                                        get(clip, "repetitions", -1))
             for track in _web_json_list(clip, "tracks")
                 track isa AbstractDict && get(track, "interpolation", nothing) == "bezier" &&
                     (bezier = true)
@@ -6817,7 +6837,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         end
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
-            srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier)
+            srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
+            zero_length_clips=zero_length)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
