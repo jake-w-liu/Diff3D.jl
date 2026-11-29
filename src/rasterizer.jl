@@ -2095,6 +2095,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     _filter_object_layers!(primitives, primitive_worlds, layer_mask)
+    _prepare_scene_environment!(instanced, scene, "render!")
     cache === nothing || _prepare_instanced_material_states!(cache.instanced_materials, instanced)
     if cache === nothing
         _prepare_morph_render_meshes!(meshes)
@@ -2107,6 +2108,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                               cache.morph_positions; layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes, scene)
+    _prepare_scene_environment!(meshes, scene, "render!")
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -3022,6 +3024,87 @@ end
 function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
     _check_alpha_hash_undeformed(scene)
     return _prepare_displaced_render_meshes!(meshes)
+end
+
+# ------------------------- Scene environment -------------------------
+# WebGLRenderer.js:2205-2210 and :2736-2740 (setProgram :2377-2380): a
+# MeshStandardMaterial (and so MeshPhysicalMaterial) without an envMap is
+# shaded with scene.environment, its envMapIntensity uniform set to
+# scene.environmentIntensity and its envMapRotation to
+# scene.environmentRotation. The renderers draw such a material as a copy whose
+# `envmap` and `env_map_intensity` hold those values, through render proxies
+# like the displaced meshes above.
+
+# The environment a scene hands to materials: `nothing`, its CubeTexture, or a
+# `_RotatedEnvironmentMap` when the rotation is not zero.
+function _scene_render_environment(scene::Scene)
+    environment = _scene_environment(scene)
+    environment === nothing && return nothing
+    rotation = _scene_environment_rotation(scene)
+    _scene_default_rotation(rotation) && return environment::CubeTexture
+    return _RotatedEnvironmentMap(environment::CubeTexture, rotation)
+end
+
+# A copy of `material` with `envmap` and `env_map_intensity` replaced. The
+# scene rotation replaces the material's own envMapRotation (WebGLRenderer.js:
+# 2210), so a material type with an `env_map_rotation` field gets zero there
+# and the rotation travels in `environment`.
+@generated function _material_with_environment(material::M, environment,
+                                               intensity::Float64) where {M<:AbstractMaterial}
+    args = map(fieldnames(M)) do name
+        name === :envmap ? :environment :
+        name === :env_map_intensity ? :intensity :
+        name === :env_map_rotation ? :(Euler()) :
+        :(getfield(material, $(QuoteNode(name))))
+    end
+    return :(M($(args...)))
+end
+
+@noinline _throw_classic_scene_environment(material, label::String) = throw(ArgumentError(
+    "$label: $(nameof(typeof(material))) without an envmap in a scene with an environment " *
+    "is lit by three.js r186 through a prefiltered (PMREM) irradiance lookup that Diff3D " *
+    "does not implement; give the material its own envmap or clear scene.environment"))
+
+_scene_environment_material(material, environment, intensity::Float64, label::String) =
+    material
+function _scene_environment_material(material::Union{MeshStandardMaterial,MeshPhysicalMaterial},
+                                     environment, intensity::Float64, label::String)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, environment, intensity)
+end
+function _scene_environment_material(material::Union{MeshLambertMaterial,MeshPhongMaterial},
+                                     environment, intensity::Float64, label::String)
+    material.envmap === nothing && _throw_classic_scene_environment(material, label)
+    return material
+end
+
+# A render proxy of `object` drawn with `material`: the same node state
+# (identity, transform, flags, layers, Object3D state) without children.
+@generated function _with_object_material(object::T, material) where {T<:AbstractObject3D}
+    args = map(fieldnames(T)) do name
+        name === :material ? :material :
+        name === :children ? :(AbstractObject3D[]) :
+        :(getfield(object, $(QuoteNode(name))))
+    end
+    return :(T($(args...)))
+end
+
+# Replace the drawables whose material takes the scene environment by render
+# proxies. A scene without an environment returns at once, allocation free.
+# `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
+function _prepare_scene_environment!(objects::AbstractVector, scene::Scene,
+                                     label::String)
+    _scene_environment(scene) === nothing && return objects
+    environment = _scene_render_environment(scene)
+    intensity = _scene_environment_intensity(scene)
+    for i in eachindex(objects)
+        object = objects[i]
+        material = object.material
+        material isa AbstractMaterial || continue
+        replaced = _scene_environment_material(material, environment, intensity, label)
+        replaced === material || (objects[i] = _with_object_material(object, replaced))
+    end
+    return objects
 end
 
 # The InstancedMesh material is untyped. A dynamic call with this many

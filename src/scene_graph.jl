@@ -38,6 +38,19 @@ _Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP,
 # positional field list.
 const _OBJECT3D_FIELD_DEFAULTS = (nothing,)
 
+# three.js Scene state that Diff3D scenes did not have before 2.1 (Scene.js:
+# `environment`, `environmentIntensity`, `environmentRotation`). Like
+# `_Object3DState` it lives out of line and is created on first assignment.
+# `environment` is a `CubeTexture` or `nothing` (typed `Any`: textures load
+# after the scene graph; the setter validates it).
+mutable struct _SceneState
+    environment::Any
+    environment_intensity::Float64
+    environment_rotation::Euler{Float64}
+end
+
+_SceneState() = _SceneState(nothing, 1.0, Euler())
+
 mutable struct Object3D <: AbstractObject3D
     position::Vec3{Float64}
     rotation::Euler{Float64}
@@ -356,7 +369,14 @@ mutable struct Scene <: AbstractObject3D
     # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
+    # three.js Scene state added in 2.1 (`environment`, `environment_intensity`,
+    # `environment_rotation`), out of line like `_object3d` and read and set
+    # as properties.
+    @atomic _scene::Union{Nothing,_SceneState}
 end
+
+# Field layout before the out-of-line Scene state was added (three.js defaults).
+Scene(args::Vararg{Any,13}) = Scene(args..., nothing)
 
 # Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
 # `animations`, `up`) was added (three.js defaults).
@@ -367,14 +387,28 @@ Scene(args::Vararg{Any,12}) = Scene(args..., _OBJECT3D_FIELD_DEFAULTS...)
 Scene(args::Vararg{Any,10}) = Scene(args..., 0.0, Layers())
 Scene(args::Vararg{Any,11}) = Scene(args..., Layers())
 
-function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene")
+function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene",
+               environment=nothing, environment_intensity=1.0,
+               environment_rotation=Euler())
     fog === nothing || fog isa AbstractFog ||
         throw(ArgumentError("Scene fog must be nothing, Fog, or FogExp2"))
     _validate_fog(fog)
-    Scene(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
-          nothing, AbstractObject3D[], true, name, _next_id(),
-          _validated_scene_color(background, "Scene background"), fog)
+    scene = Scene(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
+                  nothing, AbstractObject3D[], true, name, _next_id(),
+                  _validated_scene_color(background, "Scene background"), fog)
+    environment === nothing || (scene.environment = environment)
+    _scene_default_intensity(environment_intensity) ||
+        (scene.environment_intensity = environment_intensity)
+    _scene_default_rotation(environment_rotation) ||
+        (scene.environment_rotation = environment_rotation)
+    return scene
 end
+
+# A keyword equal to the three.js default leaves the out-of-line state uncreated.
+_scene_default_intensity(value) = value isa Real && !(value isa Bool) && value == 1
+_scene_default_rotation(value) =
+    value isa Euler && iszero(value.x) && iszero(value.y) && iszero(value.z) &&
+    value.order === :XYZ
 
 get_position(o::Scene) = o.position
 get_rotation(o::Scene) = o.rotation
@@ -383,6 +417,133 @@ get_children(o::Scene) = o.children
 get_parent(o::Scene) = o.parent
 is_visible(o::Scene) = o.visible
 set_parent!(o::Scene, p) = (o.parent = p)
+
+# ------------------------- Scene state -------------------------
+
+# Scene properties held in `_SceneState` (three.js Scene.js).
+const _SCENE_STATE_PROPERTIES = (:environment, :environment_intensity, :environment_rotation)
+
+@inline _scene_state_property(name::Symbol) =
+    name === :environment || name === :environment_intensity ||
+    name === :environment_rotation
+
+@inline _scene_state(scene::Scene) = getfield(scene, :_scene)::Union{Nothing,_SceneState}
+
+function _scene_state!(scene::Scene)
+    current = @atomic scene._scene
+    current === nothing || return current
+    fresh = _SceneState()
+    old, ok = @atomicreplace scene._scene nothing => fresh
+    return ok ? fresh : old::_SceneState
+end
+
+Base.propertynames(scene::Scene, private::Bool=false) =
+    (_object3d_propertynames(Scene)..., _SCENE_STATE_PROPERTIES...)
+
+@inline function Base.getproperty(scene::Scene, name::Symbol)
+    _scene_state_property(name) && return _scene_property(scene, name)
+    _object3d_state_property(scene, name) && return _object3d_property(scene, name)
+    return getfield(scene, name)
+end
+
+@inline function Base.setproperty!(scene::Scene, name::Symbol, value)
+    _scene_state_property(name) && return _set_scene_property!(scene, name, value)
+    _object3d_state_property(scene, name) && return _set_object3d_property!(scene, name, value)
+    return setfield!(scene, name, convert(fieldtype(Scene, name), value))
+end
+
+@inline function _scene_property(scene::Scene, name::Symbol)
+    name === :environment && return _scene_environment(scene)
+    name === :environment_intensity && return _scene_environment_intensity(scene)
+    return _scene_environment_rotation(scene)
+end
+
+function _set_scene_property!(scene::Scene, name::Symbol, value)
+    if name === :environment
+        environment = _validated_scene_environment(value)
+        (environment === nothing && _scene_state(scene) === nothing) && return value
+        _scene_state!(scene).environment = environment
+    elseif name === :environment_intensity
+        _scene_state!(scene).environment_intensity =
+            _validated_scene_intensity(value, "Scene environment_intensity")
+    else
+        _scene_state!(scene).environment_rotation =
+            _validated_scene_rotation(value, "Scene environment_rotation")
+    end
+    return value
+end
+
+@noinline _throw_scene_environment() = throw(ArgumentError(
+    "Scene environment must be a CubeTexture or nothing (convert an equirectangular " *
+    "Texture with equirectangular_to_cubemap)"))
+
+function _validated_scene_environment(value)
+    value === nothing && return nothing
+    value isa CubeTexture || _throw_scene_environment()
+    return value
+end
+
+function _validated_scene_intensity(value, label::String)
+    (value isa Real && !(value isa Bool)) ||
+        throw(ArgumentError("$label must be a finite real number"))
+    intensity = Float64(value)
+    isfinite(intensity) || throw(ArgumentError("$label must be a finite real number"))
+    return intensity
+end
+
+const _SCENE_EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
+
+function _validated_scene_rotation(value, label::String)
+    value isa Euler ||
+        throw(ArgumentError("$label must be an Euler with finite angles"))
+    rotation = Euler(Float64(value.x), Float64(value.y), Float64(value.z), value.order)
+    (isfinite(rotation.x) && isfinite(rotation.y) && isfinite(rotation.z)) ||
+        throw(ArgumentError("$label must be an Euler with finite angles"))
+    rotation.order in _SCENE_EULER_ORDERS ||
+        throw(ArgumentError("$label order must be one of $(_SCENE_EULER_ORDERS); got $(repr(rotation.order))"))
+    return rotation
+end
+
+# The scene's environment map (three.js `Scene.environment`), read and set as
+# `scene.environment`; the Scene docstring describes how renderers use it.
+function _scene_environment(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? nothing : state.environment
+end
+
+@inline function _scene_environment_intensity(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 1.0 : state.environment_intensity
+end
+
+@inline function _scene_environment_rotation(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? Euler() : state.environment_rotation
+end
+
+# Object3D.copy, then the Scene part of three.js Scene.copy.
+function _copy_object3d_state!(dest::Scene, source::Scene)
+    invoke(_copy_object3d_state!, Tuple{AbstractObject3D,AbstractObject3D}, dest, source)
+    return _copy_scene_state!(dest, source)
+end
+
+# three.js Scene.copy (Scene.js): a source environment is cloned into the
+# destination (a destination keeps its own when the source has none), and the
+# intensity and rotation are copied.
+function _copy_scene_state!(dest::Scene, source::Scene)
+    from = _scene_state(source)
+    (from === nothing && _scene_state(dest) === nothing) && return dest
+    to = _scene_state!(dest)
+    if from === nothing
+        to.environment_intensity = 1.0
+        to.environment_rotation = Euler()
+        return dest
+    end
+    from.environment === nothing || (to.environment = clone(from.environment))
+    to.environment_intensity = from.environment_intensity
+    to.environment_rotation = from.environment_rotation
+    return dest
+end
 
 # ========================== Group ==========================
 

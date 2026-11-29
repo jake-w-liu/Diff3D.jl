@@ -1750,7 +1750,7 @@ end
 # identity (three.js copy keeps `this.id`, `this.uuid`, `this.parent` and the
 # children it already has). `_copy_object3d_state!` copies the out-of-line
 # Object3D state, keeping the destination's uuid.
-const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id, :_object3d)
+const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id, :_object3d, :_scene)
 
 # Per-object vectors three.js copies (Mesh.js:114-118 slices
 # morphTargetInfluences; InstancedMesh.js:186-189 copies instanceMatrix and
@@ -1862,7 +1862,7 @@ end
         name === :parent ? :nothing :
         name === :children ? :(AbstractObject3D[]) :
         name === :id ? :(_next_id()) :
-        name === :_object3d ? :nothing :
+        (name === :_object3d || name === :_scene) ? :nothing :
         :(_object_clone_shell_value(source, $(QuoteNode(name)), getfield(source, $index)))
     end
     return :(T($(args...)))

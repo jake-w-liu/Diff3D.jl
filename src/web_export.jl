@@ -810,8 +810,14 @@ _web_material_glossiness_packed(mat) =
     _web_material_glossiness_texture(mat) === _web_material_specular_color_texture(mat)
 _web_material_anisotropy_texture(mat) =
     hasproperty(mat, :anisotropy_map) && getproperty(mat, :anisotropy_map) isa Texture ? getproperty(mat, :anisotropy_map) : nothing
-_web_material_env_texture(mat) =
-    hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa CubeTexture ? getproperty(mat, :envmap) : nothing
+function _web_material_env_texture(mat)
+    hasproperty(mat, :envmap) || return nothing
+    env = getproperty(mat, :envmap)
+    env isa CubeTexture && return env
+    # A rotated scene environment (`_prepare_scene_environment!`).
+    env isa _RotatedEnvironmentMap && return env.cube
+    return nothing
+end
 function _web_material_clipping_planes(mat)
     hasproperty(mat, :clipping_planes) || return _NO_PLANES
     planes = getproperty(mat, :clipping_planes)
@@ -3286,6 +3292,13 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, ",\"envTexture\":")
     _web_write_env_or_ref_json(io, _web_material_env_texture(mat), num_buf,
                                env_texture_registry)
+    if hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa _RotatedEnvironmentMap
+        # three.js envMapRotation (WebGLMaterials.js:245): the transpose of the
+        # rotation, column-major as uniformMatrix3fv reads it (the rows of R).
+        r = getproperty(mat, :envmap).rotation
+        write(io, ",\"envRotation\":")
+        _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
+    end
     write(io, ",\"emissive\":")
     _js_write_color(io, _web_material_emissive_color(mat), num_buf)
     write(io, ",\"emissiveIntensity\":")
@@ -3613,6 +3626,9 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
     ancestor_ids = Int[]
     ancestor_visibility = Bool[]
     lod_path = Tuple{Int,Int}[]
+    # three.js Scene.environment (WebGLRenderer.js:2205-2210, :2736-2740).
+    environment = root isa Scene ? _scene_render_environment(root) : nothing
+    environment_intensity = root isa Scene ? _scene_environment_intensity(root) : 1.0
     function visit(obj::AbstractObject3D, parent_world::Mat4, managed_visibility::Bool=false,
                    ancestor_forced::Bool=false)
         obj_visible = managed_visibility || is_visible(obj)
@@ -3644,7 +3660,8 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
             return
         end
         emit_drawable(drawable, drawable_world; kwargs...) =
-            emit(drawable, drawable_world; kwargs..., parent_world=parent_world)
+            emit(_web_environment_drawable(drawable, environment, environment_intensity),
+                 drawable_world; kwargs..., parent_world=parent_world)
         if obj isa Mesh || obj isa SkinnedMesh
             if material_wireframe(obj.material)
                 emit_drawable(obj, world; mode="lines", wireframe=true,
@@ -3808,6 +3825,18 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
     end
     visit(root, _render_parent_world(root))
     return nothing
+end
+
+# The drawable as the viewer draws it under the scene environment: a render
+# proxy whose Standard/Physical material carries the environment, as the CPU
+# renderers' `_prepare_scene_environment!` builds.
+function _web_environment_drawable(drawable, environment, intensity::Float64)
+    environment === nothing && return drawable
+    hasproperty(drawable, :material) || return drawable
+    material = getproperty(drawable, :material)
+    material isa AbstractMaterial || return drawable
+    replaced = _scene_environment_material(material, environment, intensity, "WebGL export")
+    return replaced === material ? drawable : _with_object_material(drawable, replaced)
 end
 
 function _web_collect_drawables(root::AbstractObject3D,
@@ -6456,6 +6485,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
     get(viewer_features, :zero_length_clips, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
+    get(viewer_features, :environment_rotation, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_ENVIRONMENT_ROTATION_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6884,7 +6915,23 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
 
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
-                                 zero_length_clips=false)
+                                 zero_length_clips=false, environment_rotation=false)
+
+# Scene.environmentRotation (WebGLMaterials.js:245, envmap_physical_pars_fragment
+# `envMapRotation * reflectVec`): every environment lookup of the mesh program
+# goes along `uEnvRotation * dir`, the transpose of the rotation each drawable
+# carries as `envRotation` (identity without one). The wrapper is defined after
+# envColor and the preprocessor renames the later calls, so the definition the
+# other rewrite groups match stays as it is. Only exports with a rotated scene
+# environment get it.
+const _WEB_ENVIRONMENT_ROTATION_REWRITES = (
+    "  float rectWeight(int i){ return i==1?0.8888889:0.5555556; }" =>
+        "  uniform mat3 uEnvRotation; vec3 envColorRotated(vec3 dir,float rough){ return envColor(uEnvRotation*dir,rough); }\n" *
+        "#define envColor envColorRotated\n" *
+        "  float rectWeight(int i){ return i==1?0.8888889:0.5555556; }",
+    "uniform1f(p,\"uUseEnvCubeMap\",o.envCubeTex?1:0);" =>
+        "uniform1f(p,\"uUseEnvCubeMap\",o.envCubeTex?1:0); uniformMat3(p,\"uEnvRotation\",o.envRotation||(o.envRotation=[1,0,0,0,1,0,0,0,1]));",
+)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
@@ -6900,9 +6947,10 @@ end
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
     camera_offsets = false
-    bezier = zero_length = false
+    bezier = zero_length = environment_rotation = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
+        environment_rotation |= _scene_render_environment(case.scene) isa _RotatedEnvironmentMap
         camera_offsets |= _web_camera_has_offset(case.camera)
         for clip in case.animations
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
@@ -6916,7 +6964,8 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            bezier_tracks=bezier, zero_length_clips=zero_length)
+            bezier_tracks=bezier, zero_length_clips=zero_length,
+            environment_rotation=environment_rotation)
 end
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
@@ -6979,6 +7028,7 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
+    environment_rotation = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6998,6 +7048,7 @@ function _web_data_viewer_features(data_json::AbstractString)
         for obj in _web_json_list(case, "objects")
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
+            obj isa AbstractDict && haskey(obj, "envRotation") && (environment_rotation = true)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
@@ -7012,7 +7063,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length)
+            zero_length_clips=zero_length, environment_rotation=environment_rotation)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

@@ -73,10 +73,32 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     manage hierarchy.
     """,
     :Scene => """
-        Scene(; background=Color3(0,0,0), fog=nothing, name="Scene")
+        Scene(; background=Color3(0,0,0), fog=nothing, name="Scene",
+              environment=nothing, environment_intensity=1.0,
+              environment_rotation=Euler())
 
     Root render container. Stores children plus background and optional `Fog` or
     `FogExp2` configuration.
+
+    `scene.environment` (three.js `Scene.environment`, a [`CubeTexture`](@ref) or
+    `nothing`) is the environment map of every `MeshStandardMaterial` and
+    `MeshPhysicalMaterial` whose `envmap` is `nothing`: such a material is shaded
+    exactly as if its `envmap` were the scene environment and its
+    `env_map_intensity` were `scene.environment_intensity` (three.js
+    `environmentIntensity`, finite, default 1), with every environment lookup
+    taken along directions rotated by the inverse of `scene.environment_rotation`
+    (three.js `environmentRotation`, an [`Euler`](@ref), default zero), as
+    WebGLRenderer does (WebGLRenderer.js:2205-2210, :2736-2740;
+    WebGLMaterials.js:245). A material with its own `envmap` ignores all three.
+    `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!`,
+    `soft_render_scene` and `save_webgl_html` honour them. three.js r186 also
+    lights a `MeshLambertMaterial` or `MeshPhongMaterial` without an `envmap`
+    from the scene environment, through a prefiltered (PMREM) irradiance lookup
+    Diff3D does not implement; those paths raise an `ArgumentError` for such a
+    drawable rather than leave the light out. Convert an equirectangular map with
+    [`equirectangular_to_cubemap`](@ref) before assigning it. `copy!` and `clone`
+    copy the intensity and rotation and a clone of the environment, as three.js
+    `Scene.copy` does.
     """,
     :Group => """
         Group(; name="Group")

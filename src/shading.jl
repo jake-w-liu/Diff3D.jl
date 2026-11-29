@@ -1904,6 +1904,41 @@ function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
            env_c.b * Fb * spec_scale)
 end
 
+# A scene environment looked up along rotated directions (three.js
+# Scene.environmentRotation). three.js uploads envMapRotation as the transpose
+# of makeRotationFromEuler (WebGLMaterials.js:245) and samples
+# `envMapRotation * reflectVec`. `rotation` holds the rotation R of
+# `mat4_rotation_from_euler` column by column, so the lookup direction
+# R^T v has the dot products of v with those columns as its components.
+# Renderers put it in a material's `envmap` only for a non-zero rotation, so
+# an unrotated environment samples exactly as the material's own map would.
+struct _RotatedEnvironmentMap
+    cube::CubeTexture
+    rotation::NTuple{9,Float64}
+end
+
+function _RotatedEnvironmentMap(cube::CubeTexture, rotation::Euler)
+    m = mat4_rotation_from_euler(rotation)
+    columns = ntuple(i -> mat4_get(m, (i - 1) % 3 + 1, (i - 1) ÷ 3 + 1), 9)
+    return _RotatedEnvironmentMap(cube, columns)
+end
+
+@inline function _environment_lookup(env::_RotatedEnvironmentMap, v::Vec3)
+    r = env.rotation
+    return Vec3(r[1] * v.x + r[2] * v.y + r[3] * v.z,
+                r[4] * v.x + r[5] * v.y + r[6] * v.z,
+                r[7] * v.x + r[8] * v.y + r[9] * v.z)
+end
+
+# A rotation is orthonormal, so rotating the normal and the view direction
+# rotates the reflection vector and keeps N·V (the Fresnel term) unchanged.
+function _envmap_reflection(env::_RotatedEnvironmentMap, normal::Vec3, view_dir::Vec3,
+                            albedo::Color3, metalness, roughness)
+    return _envmap_reflection(env.cube, _environment_lookup(env, normal),
+                              _environment_lookup(env, view_dir), albedo, metalness,
+                              roughness)
+end
+
 # The material's environment cube map (MeshStandard/Physical and, combined by
 # `_classic_env_combine`, MeshBasic/Lambert/Phong).
 @inline _envmap_field(m) = hasfield(typeof(m), :envmap) ? getfield(m, :envmap) : nothing
