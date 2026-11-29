@@ -2645,8 +2645,54 @@ function _uc_vec3(v, what::AbstractString)
     return (_uc_num(v, 0, what), _uc_num(v, 1, what), _uc_num(v, 2, what))
 end
 
+# Matrix4.decompose, except where a scale is zero (or too small to divide
+# by): three.js r186 then gives unit scale and no rotation (Matrix4.js:1079),
+# which shows a prim USD collapses (a zero scale is how USD hides one). Here
+# the scale keeps its zero and the rotation comes from the other columns.
+function _uc_decompose(m::Mat4)
+    e = m.e
+    cols = ((e[1], e[2], e[3]), (e[5], e[6], e[7]), (e[9], e[10], e[11]))
+    n = map(c -> sqrt(c[1]^2 + c[2]^2 + c[3]^2), cols)
+    good = map(x -> x > 0 && isfinite(1 / x), n)
+    all(good) && return mat4_decompose(m)
+    pos = Vec3(e[13], e[14], e[15])
+    unit(v) = (l = sqrt(v[1]^2 + v[2]^2 + v[3]^2); (v[1] / l, v[2] / l, v[3] / l))
+    dot3(a, b) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    cross3(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
+    r = Any[nothing, nothing, nothing]
+    for i in 1:3
+        good[i] || continue
+        v = unit(cols[i])
+        # Orthogonalize against the columns already kept; a column parallel to
+        # one of them adds no direction.
+        for j in 1:(i - 1)
+            r[j] === nothing && continue
+            d = dot3(v, r[j])
+            v = (v[1] - d * r[j][1], v[2] - d * r[j][2], v[3] - d * r[j][3])
+        end
+        l = sqrt(dot3(v, v))
+        l > 1e-12 && (r[i] = (v[1] / l, v[2] / l, v[3] / l))
+    end
+    kept = findall(x -> x !== nothing, r)
+    if isempty(kept)
+        return pos, Quaternion(0.0, 0.0, 0.0, 1.0), Vec3(n...)
+    elseif length(kept) == 1
+        # Any direction perpendicular to the one kept: the axis least along it.
+        a = r[kept[1]]
+        k = argmin(abs.(a))
+        ax = ntuple(t -> t == k ? 1.0 : 0.0, 3)
+        d = dot3(ax, a)
+        r[mod1(kept[1] + 1, 3)] = unit((ax[1] - d * a[1], ax[2] - d * a[2], ax[3] - d * a[3]))
+    end
+    # The last axis completes a right-handed frame: r1 = r2 × r3, r2 = r3 × r1, r3 = r1 × r2.
+    i = findfirst(x -> x === nothing, r)
+    r[i] = cross3(r[mod1(i + 1, 3)], r[mod1(i + 2, 3)])
+    rot = Mat4((r[1]..., 0.0, r[2]..., 0.0, r[3]..., 0.0, 0.0, 0.0, 0.0, 1.0))
+    return pos, quat_from_rotation_matrix(rot), Vec3(n...)
+end
+
 function _uc_set_trs!(obj, m::Mat4, scale_values)
-    pos, q, s = mat4_decompose(m)
+    pos, q, s = _uc_decompose(m)
     if scale_values !== nothing && count(<(0), scale_values) == 3
         s = Vec3(scale_values...)
         q = Quaternion(q.x, -q.y, q.z, -q.w)
@@ -4098,7 +4144,7 @@ function _uc_build_animations(c::_USDComposer, root, skeleton)
             for k in 1:length(times)
                 m = values[k]
                 (_uc_isarr(m) && length(m) >= 16) || continue
-                pos, q, s = mat4_decompose(_uc_mat_from_usd(m))
+                pos, q, s = _uc_decompose(_uc_mat_from_usd(m))
                 push!(kt, _uc_num(times, k - 1, "time") / c.fps)
                 append!(pv, (pos.x, pos.y, pos.z))
                 append!(qv, (q.x, q.y, q.z, q.w))
@@ -4344,9 +4390,16 @@ end
 _uz_error(msg::AbstractString) = throw(ArgumentError("save_usdz: " * msg))
 _uz_id!(d::IdDict{Any,Int}, x) = get!(d, x, length(d))
 _uz_get(x, f::Symbol, default=nothing) = hasfield(typeof(x), f) ? getfield(x, f) : default
-_uz_num(x::Real) = _usd_num_string(Float64(x))
-_uz_p7(x::Real) = _usd_precision7(Float64(x))
-_uz_p7f(x::Real) = _usd_precision7(Float64(Float32(x)))   # a Float32Array value
+# Values as three.js writes them: Number::toString, toPrecision(7), and
+# toPrecision(7) of the Float32Array value. USDA has no literal for a value
+# that is not finite, so one (an overflow to Float32 included) is an error.
+function _uz_finite(x::Float64)
+    isfinite(x) || _uz_error("the scene holds a value that is not finite ($x), which USDA cannot hold")
+    return x
+end
+_uz_num(x::Real) = _usd_num_string(_uz_finite(Float64(x)))
+_uz_p7(x::Real) = _usd_precision7(_uz_finite(Float64(x)))
+_uz_p7f(x::Real) = _usd_precision7(_uz_finite(Float64(Float32(x))))
 
 # getName (USDZExporter.js:351).
 function _uz_name!(w::_UZExport, obj)
@@ -4385,8 +4438,8 @@ function _uz_quaternion(obj)
 end
 
 function _uz_check_transform(obj)
-    p, s = get_position(obj), get_scale(obj)
-    all(isfinite, (p.x, p.y, p.z, s.x, s.y, s.z)) ||
+    p, s, r = get_position(obj), get_scale(obj), get_rotation(obj)
+    all(isfinite, (p.x, p.y, p.z, s.x, s.y, s.z, r.x, r.y, r.z)) ||
         _uz_error("$(nameof(typeof(obj))) $(repr(_uz_get(obj, :name, ""))) has a transform that is not finite")
 end
 
@@ -4895,9 +4948,11 @@ material vector references a geometry layer that is written (three.js leaves
 the reference dangling); a camera aimed by its `target` is written with that
 aim; entries are dated 1980-01-01 rather than the time of export. As in three.js, double-sided materials
 are written single-sided and negative scales as they are (USDZ supports
-neither). Raises `ArgumentError` for transforms, positions or images that
-are not finite, geometry indices outside the vertices, a mesh without a
-material, or a camera whose target is its position.
+neither). Raises `ArgumentError` for a value to be written that is not
+finite (a transform, vertex attribute, material or camera value, or a
+vertex attribute past the Float32 range USDZ stores), an image holding NaN,
+geometry indices outside the vertices, a mesh without a material, a camera
+whose target is its position, or options out of range.
 """
 function save_usdz(path::AbstractString, scene::AbstractObject3D;
                    animations::AbstractVector{AnimationClip}=AnimationClip[],

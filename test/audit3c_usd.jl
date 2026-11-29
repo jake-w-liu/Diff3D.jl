@@ -2802,6 +2802,12 @@ end
     @test_throws ArgumentError save(mesh(g))
     m = mesh(quad()); m.scale = Diff3D.Vec3(1.0, Inf, 1.0)
     @test_throws ArgumentError save(m)
+    m = mesh(quad()); m.rotation = Diff3D.Euler(NaN, 0.0, 0.0, :XYZ)
+    @test_throws ArgumentError save(m)
+    g = quad(); g.positions[1] = 1e39          # past Float32, which USDZ points hold
+    @test_throws ArgumentError save(mesh(g))
+    g = quad(); append!(g.uvs, [0, 0, 1, 0, 0, Inf])
+    @test_throws ArgumentError save(mesh(g))
     @test_throws ArgumentError save(Diff3D.Mesh(quad(), Diff3D.AbstractMaterial[]; name="E"))
     img = zeros(2, 2, 4); img[1] = NaN
     @test_throws ArgumentError save(Diff3D.Mesh(quad(), Diff3D.MeshStandardMaterial(map=Diff3D.Texture(img)); name="T"))
@@ -2844,4 +2850,115 @@ end
         @test tl < 12 * ts + 0.05
         @test 3.5 * ns < nl < 4.5 * ns
     end
+end
+
+@testset "USD composer keeps the zero scales three.js Matrix4.decompose drops" begin
+    # three.js r186 Matrix4.decompose gives unit scale and no rotation for a
+    # matrix of zero determinant (src/math/Matrix4.js:1079), so a prim USD
+    # hides with a zero scale shows at full size; here the zero is kept and
+    # the rotation comes from the other axes, reproducing the matrix.
+    a = _usdt_parse("""#usda 1.0
+    def Xform "S" {
+        float3 xformOp:translate = (1, 2, 3)
+        float xformOp:rotateX = 30
+        float3 xformOp:scale = (2, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX", "xformOp:scale"]
+    }
+    def Xform "M" {
+        matrix4d xformOp:transform = ( (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 3, 0), (4, 5, 6, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+    def Xform "Z" {
+        float3 xformOp:scale = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+    """)
+    s = _usdt_find(a.scene, "S")
+    @test isapprox(_usdt_v(s.scale), [2, 0, 1]; atol=1e-12) && _usdt_v(s.position) == [1, 2, 3]
+    @test _usdt_qeq(s, [sin(pi / 12), 0, 0, cos(pi / 12)])
+    m = _usdt_find(a.scene, "M")
+    @test isapprox(_usdt_v(m.scale), [0, 0, 3]; atol=1e-12) && _usdt_v(m.position) == [4, 5, 6]
+    @test isapprox(collect(Diff3D.compute_local_matrix(m).e),
+                   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 4, 5, 6, 1]; atol=1e-12)
+    @test _usdt_v(_usdt_find(a.scene, "Z").scale) == [0, 0, 0]
+    # A zero scale written by save_usdz loads back as zero.
+    o = Diff3D.Object3D(name="Hide")
+    o.scale = Diff3D.Vec3(1.0, 0.0, 1.0)
+    o.rotation = Diff3D.Euler(0.5, 0.3, 0.0, :XYZ)
+    b = mktempdir() do dir
+        Diff3D.save_usdz(joinpath(dir, "h.usdz"), o)
+        read(joinpath(dir, "h.usdz"))
+    end
+    h = _usdt_find(Diff3D.parse_usd(b).scene, "Hide")
+    @test isapprox(collect(Diff3D.compute_local_matrix(h).e), collect(Diff3D.compute_local_matrix(o).e); atol=1e-12)
+end
+
+@testset "USDZ export and reload survive mutation fuzz" begin
+    # Archives written by save_usdz, mutated as bytes and as model.usda text
+    # re-zipped, load or raise ArgumentError; scenes given hostile values
+    # export or raise ArgumentError, and what they write loads.
+    archives = [first(_usdt_xexport(c)) for c in ("basic", "multimat", "textures", "anim", "many")]
+    alphabet = vcat(Vector{UInt8}(codeunits("0123456789-.e()[]{}<>@/\",=: \n\tainfdefXformMesh")), UInt8[0x00, 0x50, 0x4b, 0xff])
+    r = _UsdtRng(0x5eed)
+    bad = Any[]
+    for i in 1:300
+        a = archives[_usdt_next!(r, length(archives))]
+        m = if isodd(i)
+            _usdt_mutate(r, a, alphabet)
+        else
+            z = Diff3D._zip_archive(a)
+            entries = Pair{String,Vector{UInt8}}[n => Diff3D._zip_read(z, n, Ref(1 << 30)) for n in z.names]
+            texts = findall(e -> endswith(e.first, ".usda"), entries)
+            k = texts[_usdt_next!(r, length(texts))]
+            entries[k] = entries[k].first => _usdt_mutate(r, entries[k].second, alphabet)
+            _usdt_zip(entries)
+        end
+        o = _usdt_outcome(() -> Diff3D.parse_usd(m))
+        o in (:ok, :argerr) || push!(bad, o)
+    end
+    @test isempty(bad)
+    hostile = (NaN, Inf, -Inf, -0.0, 0.0, 1e39, -1e-320, 1e21, 1e-7, -3.0)
+    bad = Any[]
+    unloadable = Any[]
+    outcomes = Dict(:ok => 0, :argerr => 0)
+    cases = ["basic", "multimat", "textures", "anim", "many"]
+    mktempdir() do dir
+        for i in 1:150
+            spec = _USDT_XCASES[cases[_usdt_next!(r, length(cases))]]
+            scene, clips, byname = _usdt_xbuild(spec)
+            objs = collect(values(byname))
+            for _ in 1:_usdt_next!(r, 3)
+                o = objs[_usdt_next!(r, length(objs))]
+                v = hostile[_usdt_next!(r, length(hostile))]
+                k = _usdt_next!(r, 6)
+                if k == 1
+                    o.position = Diff3D.Vec3(v, 0.0, 0.0)
+                elseif k == 2
+                    o.scale = Diff3D.Vec3(1.0, v, 1.0)
+                elseif k == 3
+                    o.rotation = Diff3D.Euler(v, 0.0, 0.0, :XYZ)
+                elseif k == 4 && o isa Diff3D.Mesh
+                    g = o.geometry
+                    g.positions[_usdt_next!(r, length(g.positions))] = v
+                    isempty(g.uvs) || (g.uvs[_usdt_next!(r, length(g.uvs))] = v)
+                elseif k == 5 && o isa Diff3D.Mesh
+                    g = o.geometry
+                    g.indices[_usdt_next!(r, length(g.indices))] = (-1, 0, 10^6, typemax(Int))[_usdt_next!(r, 4)]
+                elseif k == 6 && o isa Diff3D.Mesh
+                    mat = o.material isa AbstractVector ? o.material[1] : o.material
+                    mat.map === nothing || (mat.map.data[_usdt_next!(r, length(mat.map.data))] = v)
+                end
+            end
+            p = joinpath(dir, "f.usdz")
+            o = _usdt_outcome(() -> Diff3D.save_usdz(p, scene; animations=clips, max_texture_size=(1, 2, 1024)[_usdt_next!(r, 3)]))
+            if o in (:ok, :argerr)
+                outcomes[o] += 1
+                o === :ok && (lo = _usdt_outcome(() -> Diff3D.parse_usd(read(p)))) !== :ok && push!(unloadable, (i, lo))
+            else
+                push!(bad, o)
+            end
+        end
+    end
+    @test isempty(bad) && isempty(unloadable)
+    @test outcomes[:ok] > 0 && outcomes[:argerr] > 0
 end
