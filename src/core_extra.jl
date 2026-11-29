@@ -1526,6 +1526,43 @@ function _track_json_mode(code, family::Symbol)
     _throw_track_json("unknown interpolation code $code")
 end
 
+# The "times" and "values" of a track JSON in the "keys" form
+# (AnimationClip.js:464-471, AnimationUtils.flattenJSON at AnimationUtils.js:99-170):
+# keys without a "value" are skipped; when the first value is an array every
+# value's elements are appended, otherwise the values themselves. three.js
+# writes them into the JSON; Diff3D leaves `json` as it is. A key that is not
+# an object is skipped as three.js skips it; a null key, a null or object
+# value, an array value among plain ones (or the reverse) and a value without
+# a numeric "time" raise, where three.js throws a TypeError or builds NaN or
+# garbage keys.
+function _track_json_flatten_keys(json::AbstractDict)
+    keys = get(json, "keys", nothing)
+    keys isa AbstractVector ||
+        _throw_track_json("a track needs \"times\" and \"values\", or a \"keys\" array")
+    times = Any[]
+    values = Any[]
+    array_form = nothing
+    for key in keys
+        key === nothing && _throw_track_json("a key in \"keys\" is null")
+        key isa AbstractDict && haskey(key, "value") || continue
+        value = key["value"]
+        (value === nothing || value isa AbstractDict) &&
+            _throw_track_json("a key's \"value\" must be a number, boolean, string or array")
+        array_form === nothing && (array_form = value isa AbstractVector)
+        (value isa AbstractVector) == array_form || _throw_track_json(
+            "the keys mix array values with single values")
+        time = get(key, "time", nothing)
+        time isa Real && !(time isa Bool) ||
+            _throw_track_json("every key with a \"value\" needs a numeric \"time\"")
+        push!(times, time)
+        array_form ? append!(values, value) : push!(values, value)
+    end
+    flat = Dict{String,Any}(json)
+    flat["times"] = times
+    flat["values"] = values
+    return flat
+end
+
 # The NamedKeyframeTrack of a three.js track JSON object
 # (AnimationClip.parseKeyframeTrack), its times scaled by `time_scale`.
 function _named_track_from_json(json::AbstractDict, time_scale::Float64)
@@ -1537,8 +1574,8 @@ function _named_track_from_json(json::AbstractDict, time_scale::Float64)
         err isa ArgumentError || rethrow()
         _throw_track_json("unsupported track type $(repr(json["type"]))")
     end
-    haskey(json, "times") || _throw_track_json(
-        "the \"keys\" form is not supported; give \"times\" and \"values\"")
+    # AnimationClip.parseKeyframeTrack reads "keys" only without "times".
+    haskey(json, "times") || (json = _track_json_flatten_keys(json))
     settings = get(json, "settings", nothing)
     has_tangents = settings isa AbstractDict &&
         (haskey(settings, "inTangents") || haskey(settings, "outTangents"))
@@ -1643,7 +1680,15 @@ quaternion), `2300` is `:step`, `2302` is `:cubic` (number and vector tracks),
 `2303` is `:bezier` (number, vector and morph-weight tracks), whose tangents
 come from `settings.inTangents`/`settings.outTangents` (two numbers per
 value; required, and their times are scaled with the keys by a clip's `fps`).
-The `keys` form, `settings` on a track that is not InterpolateBezier, and,
+Without `times`, the track's `keys` give its times and values, as
+`AnimationUtils.flattenJSON` reads them: each key with a `value` adds its
+`time` and its value (the elements of an array value), keys without a `value`
+are skipped, and other `keys` entries that are not objects are ignored; the
+JSON itself is left unchanged. A null key, a value that is null or an object,
+keys mixing array and single values, a value without a numeric `time` and a
+track with neither `times` nor `keys` raise `ArgumentError` (three.js throws a
+`TypeError` or builds NaN keys). `settings` on a track that is not
+InterpolateBezier, and,
 with `root`, a name that does not bind (see [`clip_bind`](@ref)) raise
 `ArgumentError`.
 """

@@ -847,3 +847,63 @@ end
         @test length(only(only(load_glb_asset(glb).animations).tracks).times) == 31
     end
 end
+
+# ---- The "keys" form of three.js track JSON ---------------------------------
+
+# A clip at 4 fps whose tracks use the keys form (keys without a value are skipped,
+# AnimationUtils.flattenJSON at AnimationUtils.js:99-170), and one track with both
+# "times" and "keys", whose keys three.js ignores (AnimationClip.js:464).
+const _KEYS_CLIP = """{"name": "k", "fps": 4, "duration": -1, "tracks": [
+ {"name": "arm.position", "type": "vector", "keys": [{"time": 0}, {"time": 1, "value": [1, 2, 3]}, {"time": 2}, {"time": 4, "value": [4, 5, 6]}, {"time": 6, "value": [0, 0.5, 0.25]}]},
+ {"name": ".opacity", "type": "number", "keys": [{"time": 0, "value": 0.5}, {"time": 2, "value": 1}, {"time": 3}, {"time": 8, "value": 0.25}], "interpolation": 2300},
+ {"name": ".visible", "type": "bool", "keys": [{"time": 0, "value": true}, {"time": 4, "value": false}]},
+ {"name": ".name", "type": "string", "keys": [{"time": 1, "value": "a"}, {"time": 5, "value": "bc"}]},
+ {"name": ".quaternion", "type": "quaternion", "keys": [{"time": 0, "value": [0, 0, 0, 1]}, {"time": 4, "value": [0, 0.6, 0, 0.8]}]},
+ {"name": ".scale", "type": "vector", "interpolation": 2303, "keys": [{"time": 0, "value": [1, 1, 1]}, {"time": 4, "value": [2, 3, 4]}],
+  "settings": {"inTangents": [0, 1, 0, 1, 0, 1, 2, 2, 3, 3, 3, 4], "outTangents": [1, 1, 1, 1, 1, 1, 4, 2, 4, 3, 4, 4]}},
+ {"name": ".position", "type": "vector", "times": [0, 4], "values": [0, 0, 0, 1, 1, 1], "keys": [{"time": 9, "value": [9, 9, 9]}]}
+]}"""
+
+# three.js r186 AnimationClip.parse of _KEYS_CLIP under node: per track its name,
+# interpolation, times, values (Float32) and Bezier tangents; duration 2.
+const _KEYS_THREE = [
+    ("arm.position", :linear, [0.25, 1, 1.5], [1, 2, 3, 4, 5, 6, 0, 0.5, 0.25]),
+    (".opacity", :step, [0, 0.5, 2], [0.5, 1, 0.25]),
+    (".visible", :step, [0, 1], [true, false]),
+    (".name", :step, [0.25, 1.25], ["a", "bc"]),
+    (".quaternion", :slerp, [0, 1], [0, 0, 0, 1, 0, 0.6000000238418579, 0, 0.800000011920929]),
+    (".scale", :bezier, [0, 1], [1, 1, 1, 2, 3, 4]),
+    (".position", :linear, [0, 1], [0, 0, 0, 1, 1, 1])]
+
+@testset "clip_from_json reads the keys form as AnimationClip.parse does" begin
+    json = Diff3D._json_parse(_KEYS_CLIP)
+    before = deepcopy(json)
+    clip = Diff3D.clip_from_json(json)
+    @test json == before          # three.js writes times and values into the JSON; Diff3D does not
+    @test clip.duration == 2
+    for (tr, (name, mode, times, values)) in zip(clip.tracks, _KEYS_THREE)
+        @test tr.name == name && tr.interpolation === mode
+        @test isapprox(tr.times, times; atol=1e-12)
+        @test values isa Vector{<:Union{Bool,String}} ? tr.values == values :
+              isapprox(tr.values, values; atol=1e-7)
+    end
+    scale = clip.tracks[6]
+    @test scale.in_tangents ≈ [0, 1, 0, 1, 0, 1, 0.5, 2, 0.75, 3, 0.75, 4]
+    @test scale.out_tangents ≈ [0.25, 1, 0.25, 1, 0.25, 1, 1, 2, 1, 3, 1, 4]
+    # Bound against a root, as with "times" and "values".
+    root = Group(); arm = Group(); arm.name = "arm"; add!(root, arm)
+    bound = Diff3D.track_from_json(json["tracks"][1], root)
+    @test bound.target === arm && bound.times == [1.0, 4.0, 6.0]
+    track(keys) = Dict{String,Any}("name" => ".position", "type" => "vector", "keys" => keys)
+    key(t, v) = Dict{String,Any}("time" => t, "value" => v)
+    # Entries that are not objects are skipped, as key["value"] is undefined on them.
+    @test Diff3D.track_from_json(track(Any[1, key(0.0, Any[1, 2, 3])])).times == [0.0]
+    # Keys with no value at all give no keyframes; a null key, null or object values,
+    # mixed array and single values, a value without a time and no keys at all raise.
+    for keys in (Any[Dict{String,Any}("time" => 0.0)], Any[nothing], Any[key(0.0, nothing)],
+                 Any[key(0.0, Dict{String,Any}())], Any[key(0.0, Any[1, 2, 3]), key(1.0, 4)],
+                 Any[Dict{String,Any}("value" => Any[1, 2, 3])], "keys")
+        @test_throws ArgumentError Diff3D.track_from_json(track(keys))
+    end
+    @test_throws ArgumentError Diff3D.track_from_json(Dict{String,Any}("name" => ".position", "type" => "vector"))
+end
