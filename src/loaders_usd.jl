@@ -136,33 +136,80 @@ _usd_js_string(v::AbstractVector) = join((x === nothing || x isa _USDUndefined ?
 # Number::toString(x) (ECMA-262 6.1.6.1.20): the shortest round-trip digits,
 # in decimal notation for exponents -7 < n <= 21 and exponent notation
 # otherwise.
-function _usd_num_string(x::Float64)
-    isnan(x) && return "NaN"
-    x == 0 && return "0"
-    isinf(x) && return x > 0 ? "Infinity" : "-Infinity"
-    x < 0 && return "-" * _usd_num_string(-x)
+#
+# The writers below put the characters straight into an IO, with `buf` (at
+# least 24 bytes) as digit scratch space, so the exporter's millions of
+# numbers allocate nothing each.
+
+# The shortest round-trip digits of a finite x > 0 in buf[1:k], without
+# trailing zeros, and n with x = 0.d1...dk * 10^n (ECMA-262 k and n).
+function _usd_shortest_digits!(buf::Vector{UInt8}, x::Float64)
     m, e = Base.Ryu.reduce_shortest(x)
-    digits = string(m)
-    # Drop trailing zeros so `digits` is the shortest digit string s with
-    # x = s * 10^(n - k).
-    k = ncodeunits(digits)
-    while k > 1 && codeunit(digits, k) == UInt8('0')
-        k -= 1
+    while m % 10 == 0          # m > 0 for x > 0
+        m = div(m, 10)
         e += 1
     end
-    digits = digits[1:k]
-    n = e + k
-    if k <= n <= 21
-        return digits * "0"^(n - k)
-    elseif 0 < n <= 21
-        return digits[1:n] * "." * digits[(n + 1):end]
-    elseif -6 < n <= 0
-        return "0." * "0"^(-n) * digits
+    k = ndigits(m)
+    for i in k:-1:1
+        @inbounds buf[i] = UInt8('0') + (m % 10) % UInt8
+        m = div(m, 10)
     end
-    exponent = n - 1
-    sign = exponent >= 0 ? "+" : "-"
-    k == 1 && return digits * "e" * sign * string(abs(exponent))
-    return digits[1:1] * "." * digits[2:end] * "e" * sign * string(abs(exponent))
+    return k, e + k
+end
+
+@inline _usd_write_zeros(io::IO, n::Int) = for _ in 1:n; write(io, UInt8('0')); end
+@inline _usd_write_bytes(io::IO, buf::Vector{UInt8}, a::Int, b::Int) = for i in a:b; write(io, @inbounds buf[i]); end
+
+# A non-negative integer in decimal.
+function _usd_write_uint(io::IO, v::Integer, buf::Vector{UInt8})
+    v == 0 && return (write(io, UInt8('0')); nothing)
+    k = 0
+    while v > 0
+        k += 1
+        @inbounds buf[k] = UInt8('0') + (v % 10) % UInt8
+        v = div(v, 10)
+    end
+    for i in k:-1:1
+        write(io, @inbounds buf[i])
+    end
+    return nothing
+end
+
+function _usd_write_int(io::IO, v::Int, buf::Vector{UInt8})
+    v < 0 && (write(io, UInt8('-')); return _usd_write_uint(io, -Int128(v), buf))
+    return _usd_write_uint(io, v, buf)
+end
+
+function _usd_write_num(io::IO, x::Float64, buf::Vector{UInt8})
+    isnan(x) && return (print(io, "NaN"); nothing)
+    x == 0 && return (write(io, UInt8('0')); nothing)
+    isinf(x) && return (print(io, x > 0 ? "Infinity" : "-Infinity"); nothing)
+    x < 0 && (write(io, UInt8('-')); x = -x)
+    k, n = _usd_shortest_digits!(buf, x)
+    if k <= n <= 21
+        _usd_write_bytes(io, buf, 1, k)
+        _usd_write_zeros(io, n - k)
+    elseif 0 < n <= 21
+        _usd_write_bytes(io, buf, 1, n)
+        write(io, UInt8('.'))
+        _usd_write_bytes(io, buf, n + 1, k)
+    elseif -6 < n <= 0
+        write(io, UInt8('0'), UInt8('.'))
+        _usd_write_zeros(io, -n)
+        _usd_write_bytes(io, buf, 1, k)
+    else
+        write(io, @inbounds buf[1])
+        k > 1 && (write(io, UInt8('.')); _usd_write_bytes(io, buf, 2, k))
+        write(io, UInt8('e'), n - 1 >= 0 ? UInt8('+') : UInt8('-'))
+        _usd_write_uint(io, abs(n - 1), buf)
+    end
+    return nothing
+end
+
+function _usd_num_string(x::Float64)
+    io = IOBuffer()
+    _usd_write_num(io, x, Vector{UInt8}(undef, 24))
+    return String(take!(io))
 end
 _usd_num_string(x::Real) = _usd_num_string(Float64(x))
 
@@ -1286,8 +1333,9 @@ function _usda_emit_props!(specs::_USDObj, prim_fields::_USDObj, props::Vector{_
             samples["times"] = _USDNums(copy(ts.times))
             vals = Any[]
             for v in ts.values
-                v isa _UsdaNone && _usda_value_error(prop, "value blocks in timeSamples are not supported")
-                push!(vals, _usda_convert(prop, v, src))
+                # A `None` sample blocks the value at that time, as the
+                # crate's ValueBlock does; the composer leaves it out.
+                push!(vals, v isa _UsdaNone ? _USD_UNDEF : _usda_convert(prop, v, src))
             end
             samples["values"] = _usd_compact_array(vals)
             fields["timeSamples"] = samples
@@ -1668,7 +1716,6 @@ end
 # (int8/int16/int32 for 32-bit integers, int16/int32/int64 for 64-bit ones).
 function _usdc_decode_ints(::Type{T}, enc::Vector{UInt8}, n::Int, what::AbstractString) where {T}
     W = sizeof(T)
-    S = W == 4 ? (Int8, Int16, Int32) : (Int16, Int32, Int64)
     out = Vector{T}(undef, n)
     n == 0 && return out
     ncodes = (2n + 7) >> 3
@@ -1678,20 +1725,29 @@ function _usdc_decode_ints(::Type{T}, enc::Vector{UInt8}, n::Int, what::Abstract
     vints = W + ncodes
     prev = zero(signed(T))
     len = length(enc)
+    # Delta widths for codes 1-3: W/4, W/2 and W bytes; each branch has a
+    # fixed type so the loop compiles without dispatch.
     @inbounds for i in 1:n
         code = (enc[codes + ((i - 1) >> 2) + 1] >> (2 * ((i - 1) & 3))) & 0x03
-        if code == 0
-            delta = common
+        delta = if code == 0
+            common
+        elseif code == 1
+            W == 4 ? _usdc_delta(Int8, T, enc, vints, len, what) : _usdc_delta(Int16, T, enc, vints, len, what)
+        elseif code == 2
+            W == 4 ? _usdc_delta(Int16, T, enc, vints, len, what) : _usdc_delta(Int32, T, enc, vints, len, what)
         else
-            D = S[code]
-            vints + sizeof(D) <= len || _usdc_error("$what integer deltas are truncated")
-            delta = signed(T)(reinterpret(D, _usdc_load(unsigned(D), enc, vints)))
-            vints += sizeof(D)
+            W == 4 ? _usdc_delta(Int32, T, enc, vints, len, what) : _usdc_delta(Int64, T, enc, vints, len, what)
         end
+        code == 0 || (vints += code == 1 ? W >> 2 : code == 2 ? W >> 1 : W)
         prev += delta
         out[i] = reinterpret(T, prev)
     end
     return out
+end
+
+@inline function _usdc_delta(::Type{D}, ::Type{T}, enc::Vector{UInt8}, at::Int, len::Int, what::AbstractString) where {D,T}
+    at + sizeof(D) <= len || _usdc_error("$what integer deltas are truncated")
+    return signed(T)(reinterpret(D, _usdc_load(unsigned(D), enc, at)))
 end
 
 # A compressed integer array of n items stored as u64 size + buffer at `o`;
@@ -2694,8 +2750,21 @@ end
 function _uc_set_trs!(obj, m::Mat4, scale_values)
     pos, q, s = _uc_decompose(m)
     if scale_values !== nothing && count(<(0), scale_values) == 3
-        s = Vec3(scale_values...)
-        q = Quaternion(q.x, -q.y, q.z, -q.w)
+        # Keep an all-negative scale negative (USDComposer.js:316, so scale
+        # tracks keep their sign) and turn the rotation by the half turn that
+        # moves the decomposition's signs there: R' = R * diag(r) with
+        # r = s ./ s' a half turn about the one axis where it is +1, so
+        # R' * diag(s') is still the composed matrix. three.js instead keeps
+        # the authored values and negates quaternion y and w, which for the
+        # half turn about x its decompose returns changes nothing, leaving
+        # the matrix mirrored on the other two axes.
+        r = (s.x < 0 ? 1 : -1, s.y < 0 ? 1 : -1, s.z < 0 ? 1 : -1)
+        if count(<(0), r) == 2
+            k = findfirst(>(0), r)
+            half = k == 1 ? Quaternion(1.0, 0.0, 0.0, 0.0) : k == 2 ? Quaternion(0.0, 1.0, 0.0, 0.0) : Quaternion(0.0, 0.0, 1.0, 0.0)
+            q = quat_multiply(q, half)
+            s = Vec3(-abs(s.x), -abs(s.y), -abs(s.z))
+        end
     end
     all(isfinite, (pos.x, pos.y, pos.z, s.x, s.y, s.z, q.x, q.y, q.z, q.w)) ||
         _usd_error("the transform of $(obj.name) is not finite")
@@ -3220,7 +3289,15 @@ function _uc_primvar_items(data, size::Int, idx_raw, tri, pattern, face, npoints
                            has_tri::Bool, what::AbstractString; prefer_face_varying::Bool=false)
     n = _uc_len(data) ÷ size
     if _uc_nonempty(idx_raw) && has_tri
-        return [_uc_index(idx_raw, p, what * ":indices") for p in pattern]
+        # three.js reads an index array per face-vertex (USDComposer.js:1770);
+        # one with an index per point, per face or a single index is the
+        # vertex, uniform or constant primvar USD makes it (Reality Composer
+        # Pro writes constant `primvars:st` this way).
+        ni = _uc_len(idx_raw)
+        at = ni == nfv ? pattern : ni == npoints ? tri : (ni == nfaces && nfaces > 0) ? face :
+             ni == 1 ? zeros(Int, length(pattern)) :
+             _usd_error("$what:indices has $ni items for $npoints points, $nfv face-vertices and $nfaces faces")
+        return [_uc_index(idx_raw, p, what * ":indices") for p in at]
     end
     vertex = n == npoints && !isempty(tri)
     fvar = has_tri && n == nfv
@@ -3277,6 +3354,16 @@ function _uc_top_weights(idx::Vector{Float64}, w::Vector{Float64}, es::Int, nv::
                 sw[i + 1] = (0.0, 0.0, 0.0, 0.0)
             end
         end
+    end
+    # SkinnedMesh needs weights summing to one; three.js keeps up to four
+    # weights as authored, so they are scaled as SkinnedMesh.normalizeSkinWeights
+    # does (by the sum of magnitudes; a vertex with no weight binds fully to
+    # its first influence), the convention of the other loaders here.
+    for i in 1:nv
+        w4 = sw[i]
+        total = abs(w4[1]) + abs(w4[2]) + abs(w4[3]) + abs(w4[4])
+        scale = 1 / total
+        sw[i] = scale != Inf ? w4 .* scale : (1.0, 0.0, 0.0, 0.0)
     end
     return [(a + 1, b + 1, c + 1, d + 1) for (a, b, c, d) in si], sw
 end
@@ -3353,9 +3440,9 @@ function _uc_geometry(c::_USDComposer, attrs::_USDObj, subsets::Vector{Any}, ski
             end
         end
     end
-    corners = Int[]
-    for t in order
-        append!(corners, (3t - 2, 3t - 1, 3t))
+    corners = Vector{Int}(undef, 3 * length(order))
+    for (k, t) in enumerate(order)
+        corners[3k - 2], corners[3k - 1], corners[3k] = 3t - 2, 3t - 1, 3t
     end
     ctri = tri[corners]
     cpat = pattern[corners]
@@ -3404,7 +3491,15 @@ end
 
 # ---- materials (USDComposer.js:2844-3301) ----
 
-_uc_color(v) = Color3(_dae_srgb(_uc_num(v, 0, "color")), _dae_srgb(_uc_num(v, 1, "color")), _dae_srgb(_uc_num(v, 2, "color")))
+# A color3f value as the linear working colour. USD colour attributes are
+# linear Rec.709 unless they name another colour space (OpenUSD colour user
+# guide, the default `lin_rec709_scene`; UsdPreviewSurface's sourceColorSpace
+# applies to texture files only), and three.js's own USDZExporter writes the
+# linear `color.r` (USDZExporter.js:1159). three.js's loader instead reads
+# UsdPreviewSurface and displayColor colours as sRGB (USDComposer.js:1333,
+# 3110, 3123, 3138, 3152, 3231, 3244, 3325, 3338, 3385), which is the one
+# deviation from it here.
+_uc_color(v) = Color3(_uc_num(v, 0, "color"), _uc_num(v, 1, "color"), _uc_num(v, 2, "color"))
 
 function _uc_binding_spec(c::_USDComposer, prim::String)
     haskey(c.binding_cache, prim) && return c.binding_cache[prim]
@@ -4054,7 +4149,12 @@ function _uc_samples(c::_USDComposer, path::String)
     values = ts["values"]
     (_uc_isarr(times) && _uc_isarr(values)) || return nothing
     length(values) >= length(times) || _usd_error("$path has fewer time sample values than times")
-    return times, values
+    # A blocked sample (`None`, a crate ValueBlock) has no value to key, so it
+    # is left out (three.js keys it as NaN).
+    keep = [k for k in 1:length(times) if _usd_defined(values[k])]
+    length(keep) == length(times) && return times, values
+    _uc_warn!(c, "$path has $(length(times) - length(keep)) blocked time samples; they are left out of the animation")
+    return Float64[_uc_num(times, k - 1, "time") for k in keep], Any[values[k] for k in keep]
 end
 
 function _uc_build_animations(c::_USDComposer, root, skeleton)
@@ -4206,7 +4306,7 @@ Read as three.js r186 reads them: prims in layer order with active variant
 selections; references and payloads to layers of the archive (a single
 referenced mesh merges into an `Xform` prim); `xformOpOrder` with translate,
 scale, rotateX/Y/Z, rotateXYZ (and the other five axis orders), orient and
-transform ops and `!invert!`; `upAxis` and `metersPerUnit` on the root;
+transform ops, with or without a `:suffix`, and `!invert!`; `upAxis` and `metersPerUnit` on the root;
 `Mesh` prims triangulated as three.js does (quads split 0-1-2 / 0-2-3,
 larger polygons and `primvars:arnold:polygon_holes` ear-clipped in the plane
 of their Newell normal) into non-indexed [`BufferGeometry`](@ref) with
@@ -4226,9 +4326,30 @@ differences are listed in the Diff3D USD loader notes (USDA parsed by the
 text grammar, crate values three.js mis-decodes, xformOps ignored without
 `xformOpOrder`, standalone references read from the disk, uniform and
 constant primvars expanded, faces outside every subset drawn with the mesh
-material, reference cycles rejected). Not read: OpenPBR surfaces (a warning
-is recorded), `!resetXformStack!`, blend shapes, instancing and subdivision
-(three.js r186 does not compose them either).
+material, reference cycles rejected). Also unlike three.js:
+
+- Colours (`diffuseColor`, `emissiveColor`, `specularColor`, a texture's
+  `scale` standing in for one, `displayColor`) are read as the linear values
+  USD authors them in (Rec.709 linear is USD's default colour space), where
+  three.js converts them from sRGB (USDComposer.js:1333, 3110-3385). The
+  exporter writes linear values too, as three.js's does, so a scene written
+  by [`save_usdz`](@ref) reads back with its colours unchanged.
+- An indexed primvar whose index array has one entry per point, per face or
+  a single entry is read as vertex, uniform or constant data (three.js reads
+  every index array per face-vertex).
+- A blocked time sample (`None`, a crate ValueBlock) is left out of the
+  animation with a warning (three.js keys it as NaN).
+- Skin weights are normalised as `SkinnedMesh.normalizeSkinWeights` does (a
+  vertex without weight binds fully to its first joint); three.js keeps up
+  to four authored weights as they are.
+- An all-negative scale op keeps its signs with a rotation that reproduces
+  the composed matrix (three.js's sign fix, USDComposer.js:316, mirrors the
+  other two axes).
+
+Not read: OpenPBR surfaces (a warning is recorded), `!resetXformStack!`
+(the parent transform still applies), references to a prim of the same
+layer (`</Path>` without an asset), blend shapes, instancing and
+subdivision (three.js r186 does not compose them either).
 """
 function parse_usd(bytes::AbstractVector{UInt8}; base_path::AbstractString="")
     data = Vector{UInt8}(bytes)
@@ -4295,18 +4416,72 @@ USDZLoader(path::AbstractString) = load_usd(path)
 # single-material geometry and PNG textures, in a stored zip whose entries
 # start on 64-byte boundaries.
 
-# Number.prototype.toPrecision(7) for the many vertex values: printf rounds
-# to nearest, which is JavaScript's choice except at an exact tie (the eighth
-# significant digit a 5 with nothing after it), done exactly instead.
+# Number.prototype.toPrecision(7) for the many vertex values, written to io;
+# returns the value the written string denotes (Number(x.toPrecision(7))).
+# Ryu's exponent form rounds the exact binary value to nearest, which is
+# JavaScript's rule except at an exact tie, where JavaScript takes the larger
+# digits. An exact tie is a value of exactly eight significant digits ending
+# in 5, whose shortest round-trip form is then those eight digits (any other
+# value within half an ulp differs from it in the 16th digit), so only those
+# values take the exact path.
+const _USD_POW10 = (1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22)
+
+function _usd_write_p7(io::IO, x::Float64, buf::Vector{UInt8})
+    if !(isfinite(x) && x != 0)
+        s = _usd_to_precision(x, 7)
+        print(io, s)
+        return x == 0 ? 0.0 : x
+    end
+    ax = abs(x)
+    k, _ = _usd_shortest_digits!(buf, ax)
+    if k == 8 && @inbounds(buf[8]) == UInt8('5')
+        s = _usd_to_precision(x, 7)
+        print(io, s)
+        return parse(Float64, s)
+    end
+    p = Base.Ryu.writeexp(buf, 1, ax, 6)        # d.dddddde±XX
+    e = 0
+    for i in 11:(p - 1)
+        e = 10e + Int(@inbounds(buf[i]) - UInt8('0'))
+    end
+    @inbounds(buf[10]) == UInt8('-') && (e = -e)
+    m = Int(buf[1] - UInt8('0'))
+    for i in 3:8
+        m = 10m + Int(@inbounds(buf[i]) - UInt8('0'))
+    end
+    x < 0 && write(io, UInt8('-'))
+    # Number.prototype.toPrecision steps 10-11 (digits d1...d7, exponent e).
+    digit(i) = @inbounds buf[i == 1 ? 1 : i + 1]
+    if e < -6 || e >= 7
+        write(io, digit(1), UInt8('.'))
+        for i in 2:7; write(io, digit(i)); end
+        write(io, UInt8('e'), e >= 0 ? UInt8('+') : UInt8('-'))
+        _usd_write_uint(io, abs(e), buf)
+    elseif e >= 0
+        for i in 1:(e + 1); write(io, digit(i)); end
+        if e < 6
+            write(io, UInt8('.'))
+            for i in (e + 2):7; write(io, digit(i)); end
+        end
+    else
+        write(io, UInt8('0'), UInt8('.'))
+        _usd_write_zeros(io, -(e + 1))
+        for i in 1:7; write(io, digit(i)); end
+    end
+    # The decimal m * 10^(e - 6) as a double: one correctly rounded product
+    # or quotient while the power of ten is exact (Clinger's fast path).
+    q = e - 6
+    v = 0 <= q <= 22 ? m * _USD_POW10[q + 1] :
+        -22 <= q < 0 ? m / _USD_POW10[-q + 1] :
+        parse(Float64, string(m) * "e" * string(q))
+    return x < 0 ? -v : v
+end
+
 function _usd_precision7(x::Float64)
-    (isfinite(x) && x != 0) || return _usd_to_precision(x, 7)
-    s8 = @sprintf("%.7e", abs(x))
-    codeunit(s8, 9) == UInt8('5') && return _usd_to_precision(x, 7)
-    s = @sprintf("%.6e", abs(x))
-    digits = s[1:1] * s[3:8]
-    e = parse(Int, s[10:end])
-    out = _usd_precision_format(digits, e, 7)
-    return x < 0 ? "-" * out : out
+    io = IOBuffer()
+    _usd_write_p7(io, x, Vector{UInt8}(undef, 24))
+    return String(take!(io))
 end
 
 # USDNode (USDZExporter.js:13): a prim with metadata, properties and children.
@@ -4321,39 +4496,77 @@ _UZNode(name::String, type::String="") = _UZNode(name, type, Pair{String,Any}[],
 _uz_meta!(n::_UZNode, key::String, value) = push!(n.metadata, key => value)
 _uz_prop!(n::_UZNode, p::String, meta::Vector{String}=String[]) = push!(n.properties, (p, meta))
 
-# USDNode.toString (USDZExporter.js:43).
-function _uz_string(n::_UZNode, indent::Int=0)
-    pad = "\t"^indent
-    meta = String[]
-    for (key, value) in n.metadata
-        if value isa Vector{String}
-            lines = ["$key = {"]
-            for line in value
-                push!(lines, "$pad\t\t$line")
+# USDNode.toString (USDZExporter.js:43), written to io: the metadata lines,
+# the properties (a newline inside one indented to the property), then the
+# children, separated by blank lines.
+_uz_pad(io::IO, n::Int) = for _ in 1:n; write(io, UInt8('\t')); end
+
+function _uz_write_node(io::IO, n::_UZNode, indent::Int=0)
+    _uz_pad(io, indent)
+    write(io, "def ")
+    isempty(n.type) || (write(io, n.type); write(io, UInt8(' ')))
+    write(io, UInt8('"'), n.name, UInt8('"'))
+    if !isempty(n.metadata)
+        write(io, " (\n")
+        for (i, (key, value)) in enumerate(n.metadata)
+            i > 1 && write(io, UInt8('\n'))
+            _uz_pad(io, indent + 1)
+            write(io, key, " = ")
+            if value isa Vector{String}
+                write(io, UInt8('{'))
+                for line in value
+                    write(io, UInt8('\n'))
+                    _uz_pad(io, indent + 2)
+                    write(io, line)
+                end
+                write(io, UInt8('\n'))
+                _uz_pad(io, indent + 1)
+                write(io, UInt8('}'))
+            else
+                print(io, value)
             end
-            push!(lines, "$pad\t}")
-            push!(meta, join(lines, "\n"))
-        else
-            push!(meta, "$key = $value")
         end
+        write(io, UInt8('\n'))
+        _uz_pad(io, indent)
+        write(io, UInt8(')'))
     end
-    metastr = isempty(meta) ? "" : " (\n" * join(("$pad\t$l" for l in meta), "\n") * "\n$pad)"
-    props = String[]
+    write(io, UInt8('\n'))
+    _uz_pad(io, indent)
+    write(io, "{\n")
+    first = true
     for (p, m) in n.properties
-        property = replace(p, "\n" => "\n" * pad * "\t")
-        metadata = isempty(m) ? "" : " (\n" * join(("$pad\t\t$x" for x in m), "\n") * "\n$pad\t)"
-        push!(props, "$pad\t$property$metadata")
-    end
-    body = copy(props)
-    if !isempty(n.children)
-        isempty(props) || push!(body, "")
-        for (i, c) in enumerate(n.children)
-            push!(body, _uz_string(c, indent + 1))
-            i < length(n.children) && push!(body, "")
+        first || write(io, UInt8('\n'))
+        first = false
+        _uz_pad(io, indent + 1)
+        for c in codeunits(p)
+            write(io, c)
+            c == UInt8('\n') && _uz_pad(io, indent + 1)
+        end
+        if !isempty(m)
+            write(io, " (")
+            for x in m
+                write(io, UInt8('\n'))
+                _uz_pad(io, indent + 2)
+                write(io, x)
+            end
+            write(io, UInt8('\n'))
+            _uz_pad(io, indent + 1)
+            write(io, UInt8(')'))
         end
     end
-    type = isempty(n.type) ? "" : n.type * " "
-    return "$(pad)def $type\"$(n.name)\"$metastr\n$pad{\n$(join(body, "\n"))\n$pad}"
+    if !isempty(n.children)
+        isempty(n.properties) || write(io, UInt8('\n'))
+        for (i, c) in enumerate(n.children)
+            first || write(io, UInt8('\n'))
+            first = false
+            _uz_write_node(io, c, indent + 1)
+            i < length(n.children) && write(io, UInt8('\n'))
+        end
+    end
+    write(io, UInt8('\n'))
+    _uz_pad(io, indent)
+    write(io, UInt8('}'))
+    return nothing
 end
 
 const _UZ_CREATOR = "Diff3D USDZ exporter"
@@ -4385,6 +4598,7 @@ mutable struct _UZExport
     quick_look::Bool
     max_texture_size::Int
     fps::Float64
+    digits::Vector{UInt8}                            # number-writer scratch
 end
 
 _uz_error(msg::AbstractString) = throw(ArgumentError("save_usdz: " * msg))
@@ -4490,26 +4704,54 @@ end
 
 # ---- geometry (buildMeshNode, USDZExporter.js:780) ----
 
-function _uz_vec3_list(data::Vector{Float64}, n::Int, what::String)
-    isempty(data) && return join(fill("(0, 0, 0)", n), ", ")   # three.js: "Normals missing."
-    length(data) % 3 == 0 || _uz_error("the geometry's $what has $(length(data)) values, not three per vertex")
-    io = IOBuffer()
-    for i in 0:(length(data) ÷ 3 - 1)
-        i > 0 && print(io, ", ")
-        print(io, "(", _uz_p7f(data[3i + 1]), ", ", _uz_p7f(data[3i + 2]), ", ", _uz_p7f(data[3i + 3]), ")")
+# toPrecision(7) of the Float32 value, as the Float32Array holds it.
+function _uz_write_p7f(io::IO, x::Float64, buf::Vector{UInt8})
+    return _usd_write_p7(io, _uz_finite(Float64(Float32(x))), buf)
+end
+
+const _UZ_SEP = codeunits(", ")
+
+# buildVector3Array, written to io between `head` and "]".
+function _uz_vec3_prop(head::String, data::AbstractVector{<:Real}, n::Int, what::String, buf::Vector{UInt8})
+    io = IOBuffer(sizehint=ncodeunits(head) + 32 * max(n, 1))
+    write(io, head)
+    if isempty(data)                                            # three.js: "Normals missing."
+        for i in 1:n
+            i > 1 && write(io, _UZ_SEP)
+            write(io, "(0, 0, 0)")
+        end
+    else
+        length(data) % 3 == 0 || _uz_error("the geometry's $what has $(length(data)) values, not three per vertex")
+        for i in 0:(length(data) ÷ 3 - 1)
+            i > 0 && write(io, _UZ_SEP)
+            write(io, UInt8('('))
+            _uz_write_p7f(io, Float64(data[3i + 1]), buf); write(io, _UZ_SEP)
+            _uz_write_p7f(io, Float64(data[3i + 2]), buf); write(io, _UZ_SEP)
+            _uz_write_p7f(io, Float64(data[3i + 3]), buf)
+            write(io, UInt8(')'))
+        end
     end
+    write(io, UInt8(']'))
     return String(take!(io))
 end
 
-# buildVector2Array: v is written as 1 - Number(v.toPrecision(7)).
-function _uz_vec2_list(data::Vector{Float64}, what::String)
+# buildVector2Array: v is written as 1 - Number(v.toPrecision(7)), by
+# Number::toString.
+function _uz_vec2_prop(head::String, data::AbstractVector{<:Real}, what::String, buf::Vector{UInt8})
     length(data) % 2 == 0 || _uz_error("the geometry's $what has $(length(data)) values, not two per vertex")
-    io = IOBuffer()
+    io = IOBuffer(sizehint=ncodeunits(head) + 24 * length(data))
+    write(io, head)
     for i in 0:(length(data) ÷ 2 - 1)
-        i > 0 && print(io, ", ")
-        v = 1 - parse(Float64, _uz_p7f(data[2i + 2]))
-        print(io, "(", _uz_p7f(data[2i + 1]), ", ", _uz_num(v), ")")
+        i > 0 && write(io, _UZ_SEP)
+        write(io, UInt8('('))
+        _uz_write_p7f(io, Float64(data[2i + 1]), buf)
+        write(io, _UZ_SEP)
+        # The y digits go to a scratch stream: only their value is written.
+        v = 1 - _usd_write_p7(devnull, _uz_finite(Float64(Float32(data[2i + 2]))), buf)
+        _usd_write_num(io, v, buf)
+        write(io, UInt8(')'))
     end
+    write(io, UInt8(']'))
     return String(take!(io))
 end
 
@@ -4528,24 +4770,43 @@ end
 
 function _uz_mesh_node(w::_UZExport, g::BufferGeometry, materials=nothing)
     nv = _uz_check_geometry(g)
+    buf = w.digits
     node = _UZNode("Geometry", "Mesh")
-    nt = length(g.indices) ÷ 3
-    _uz_prop!(node, "int[] faceVertexCounts = [$(join(fill("3", nt), ", "))]")
-    _uz_prop!(node, "int[] faceVertexIndices = [$(join((i - 1 for i in g.indices), ", "))]")
-    _uz_prop!(node, "normal3f[] normals = [$(_uz_vec3_list(g.normals, nv, "normals"))]", ["interpolation = \"vertex\""])
-    _uz_prop!(node, "point3f[] points = [$(_uz_vec3_list(g.positions, nv, "positions"))]")
-    isempty(g.uvs) || _uz_prop!(node, "texCoord2f[] primvars:st = [$(_uz_vec2_list(g.uvs, "uvs"))]", ["interpolation = \"vertex\""])
+    # A geometry without indices is a triangle list of its vertices
+    # (buildMeshVertexCount / buildMeshVertexIndices, USDZExporter.js:871-911).
+    indexed = !isempty(g.indices)
+    indexed || nv % 3 == 0 || _uz_error("the geometry has no indices and $nv vertices, not three per triangle")
+    nt = indexed ? length(g.indices) ÷ 3 : nv ÷ 3
+    io = IOBuffer(sizehint=32 + 3nt)
+    write(io, "int[] faceVertexCounts = [")
+    for i in 1:nt
+        i > 1 && write(io, _UZ_SEP)
+        write(io, UInt8('3'))
+    end
+    write(io, UInt8(']'))
+    _uz_prop!(node, String(take!(io)))
+    io = IOBuffer(sizehint=32 + 8 * 3nt)
+    write(io, "int[] faceVertexIndices = [")
+    for k in 1:(3nt)
+        k > 1 && write(io, _UZ_SEP)
+        _usd_write_int(io, indexed ? g.indices[k] - 1 : k - 1, buf)
+    end
+    write(io, UInt8(']'))
+    _uz_prop!(node, String(take!(io)))
+    _uz_prop!(node, _uz_vec3_prop("normal3f[] normals = [", g.normals, nv, "normals", buf), ["interpolation = \"vertex\""])
+    _uz_prop!(node, _uz_vec3_prop("point3f[] points = [", g.positions, nv, "positions", buf))
+    isempty(g.uvs) || _uz_prop!(node, _uz_vec2_prop("texCoord2f[] primvars:st = [", g.uvs, "uvs", buf), ["interpolation = \"vertex\""])
     if haskey(g.attributes, :uv2)
         a = g.attributes[:uv2]
         a.item_size == 2 || _uz_error("the geometry's :uv2 attribute has item size $(a.item_size), not 2")
-        _uz_prop!(node, "texCoord2f[] primvars:st1 = [$(_uz_vec2_list(Vector{Float64}(a.data), ":uv2"))]", ["interpolation = \"vertex\""])
+        _uz_prop!(node, _uz_vec2_prop("texCoord2f[] primvars:st1 = [", a.data, ":uv2", buf), ["interpolation = \"vertex\""])
     end
     if haskey(g.attributes, :color)
         a = g.attributes[:color]
         a.item_size >= 3 || _uz_error("the geometry's :color attribute has item size $(a.item_size)")
-        d = Vector{Float64}(a.data)
+        d = a.data
         rgb = a.item_size == 3 ? d : Float64[d[a.item_size * i + j] for i in 0:(length(d) ÷ a.item_size - 1) for j in 1:3]
-        _uz_prop!(node, "color3f[] primvars:displayColor = [$(_uz_vec3_list(rgb, nv, ":color"))]", ["interpolation = \"vertex\""])
+        _uz_prop!(node, _uz_vec3_prop("color3f[] primvars:displayColor = [", rgb, nv, ":color", buf), ["interpolation = \"vertex\""])
     end
     _uz_prop!(node, "uniform token subdivisionScheme = \"none\"")
     if materials !== nothing
@@ -4595,7 +4856,10 @@ function _uz_node!(w::_UZExport, obj, parent::_UZNode)
             if !(file in w.file_names)
                 geo = _UZNode("Geometry")
                 push!(geo.children, _uz_mesh_node(w, g))
-                _uz_add_file!(w, file, Vector{UInt8}(codeunits(_uz_header() * "\n" * _uz_string(geo))))
+                io = IOBuffer()
+                write(io, _uz_header(), UInt8('\n'))
+                _uz_write_node(io, geo)
+                _uz_add_file!(w, file, take!(io))
             end
             _uz_meta!(n, "prepend references", "@./$file@</Geometry>")
             _uz_meta!(n, "prepend apiSchemas", "[\"MaterialBindingAPI\"]")
@@ -4845,7 +5109,9 @@ end
 # 1980-01-01, so equal scenes give equal bytes (three.js stamps the time of
 # export).
 function _uz_zip(files::Vector{Pair{String,Vector{UInt8}}})
-    io = IOBuffer()
+    # Each entry costs its data, two headers with its name and at most 127
+    # padding bytes.
+    io = IOBuffer(sizehint=sum((length(d) + 2 * ncodeunits(n) + 256 for (n, d) in files); init=64))
     central = IOBuffer()
     le16(x) = write(io, htol(UInt16(x)))
     le32(x) = write(io, htol(UInt32(x)))
@@ -4925,14 +5191,18 @@ single-material mesh (a multi-material mesh holds its geometry inline with a
 The scene's own transform is written unless it is a [`Scene`](@ref); a
 `Scene` contributes its children. Meshes write positions, normals, `uvs` as
 `primvars:st` (v flipped), the `:uv2` attribute as `primvars:st1`, the
-`:color` attribute as `primvars:displayColor`, and triangle indices;
+`:color` attribute as `primvars:displayColor`, and triangle indices (a
+geometry without indices as a list of its vertices' triangles);
 materials write colour, emissive (with `emissive_intensity`), roughness,
 metalness, opacity, alpha test, and for [`MeshPhysicalMaterial`](@ref)
 clearcoat, clearcoat roughness and ior, with the map, emissive, normal,
 ambient occlusion, roughness, metalness, alpha, clearcoat and clearcoat
 roughness maps as `UsdUVTexture` shaders (texture offset, repeat, rotation
 and wrap modes through `UsdTransform2d`; `quick_look_compatible` applies
-three.js's QuickLook correction). Hidden objects are left out unless
+three.js's QuickLook correction). Colours are written as the linear values
+the materials hold, as three.js writes them (USD's default colour space);
+[`parse_usd`](@ref) reads them back unchanged, while three.js's USDLoader
+reads them as sRGB and so darkens them on a round trip. Hidden objects are left out unless
 `only_visible=false`; `include_anchoring_properties` writes the AR anchoring
 type and plane alignment on the scene prim. Animated channels are
 `KeyframeTrack`s of `:position` and `:scale` and `QuaternionKeyframeTrack`s of
@@ -4972,7 +5242,8 @@ function save_usdz(path::AbstractString, scene::AbstractObject3D;
     w = _UZExport(Pair{String,Vector{UInt8}}[], Set{String}(), Set{String}(), Any[], IdDict{Any,Int}(),
                   IdDict{Any,Int}(), IdDict{Any,Int}(), IdDict{Any,Int}(), Pair{String,Any}[],
                   _uz_tracks(scene, animations), String(anchoring_type), String(plane_anchoring_alignment),
-                  include_anchoring_properties, only_visible, quick_look_compatible, Int(max_texture_size), fps)
+                  include_anchoring_properties, only_visible, quick_look_compatible, Int(max_texture_size), fps,
+                  Vector{UInt8}(undef, 32))
     root = _UZNode("Root", "Xform")
     scenes = _UZNode("Scenes", "Scope")
     _uz_meta!(scenes, "kind", "\"sceneLibrary\"")
@@ -4998,8 +5269,12 @@ function save_usdz(path::AbstractString, scene::AbstractObject3D;
     end
     time_range = isempty(w.tracks) ? nothing :
         (fps, maximum((Float64(c.duration) for c in animations); init=0.0) * fps)
-    model = _uz_header(time_range) * "\n" * _uz_string(root) * "\n\n" * _uz_string(mats)
-    files = Pair{String,Vector{UInt8}}["model.usda" => Vector{UInt8}(codeunits(model))]
+    io = IOBuffer()
+    write(io, _uz_header(time_range), UInt8('\n'))
+    _uz_write_node(io, root)
+    write(io, "\n\n")
+    _uz_write_node(io, mats)
+    files = Pair{String,Vector{UInt8}}["model.usda" => take!(io)]
     append!(files, w.files)
     for (id, tex) in w.textures
         push!(files, "textures/Texture_$id.png" => _uz_texture_png(tex, w.max_texture_size))

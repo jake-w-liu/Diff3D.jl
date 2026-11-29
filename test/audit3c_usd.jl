@@ -1348,13 +1348,15 @@ end
     @test g.uvs[13:18] ≈ [0.4000000059604645, 0.800000011920929, 0.20000000298023224, 0.800000011920929,
                           0.20000000298023224, 0.20000000298023224]
     @test _usdt_v(poly.position) ≈ [0, 0, 1]
-    # The bound material: UsdPreviewSurface inputs, colours from sRGB
-    # (_applyPreviewSurface 3081); displayColor applies only to a white
-    # material (_buildMesh 1291).
+    # The bound material: UsdPreviewSurface inputs (_applyPreviewSurface
+    # 3081); displayColor applies only to a white material (_buildMesh 1291).
+    # Colours are the authored linear values: USD colour attributes are linear
+    # Rec.709 by default, where three.js converts them from sRGB
+    # (USDComposer.js:3110, 3138; it would give 0.6038, 0.0100, 0.0100).
     red = poly.material
     @test red isa Diff3D.MeshPhysicalMaterial
-    @test _usdt_rgb(red.color) ≈ [0.6038273388475408, 0.01002282557165656, 0.01002282557165656]
-    @test _usdt_rgb(red.emissive) ≈ [0.01002282557165656, 0.033104766565152086, 0.07323895587043372]
+    @test _usdt_rgb(red.color) ≈ [0.8, 0.1, 0.1]
+    @test _usdt_rgb(red.emissive) ≈ [0.1, 0.2, 0.3]
     @test (red.roughness, red.metalness, red.clearcoat, red.clearcoat_roughness) == (0.25, 0.75, 0.5, 0.125)
     @test red.ior ≈ 1.33 atol=1e-6
     @test !red.transparent && red.opacity == 1
@@ -1369,7 +1371,8 @@ end
     @test split.material isa Vector && length(split.material) == 2
     glass = split.material[2]
     @test glass.transparent && glass.opacity ≈ 0.4
-    @test _usdt_rgb(glass.specular_color) ≈ [0.7874122893910657, 0.6038273388475408, 0.4479884124320571]
+    # Linear as authored (three.js, from sRGB at USDComposer.js:3231: 0.7874, 0.6038, 0.4480).
+    @test _usdt_rgb(glass.specular_color) ≈ [0.9, 0.8, 0.7]
     @test glass.roughness == 1 && glass.metalness == 0 && glass.ior == 1.5
     # rotateZ then the inverse of rotateX (!invert!).
     @test _usdt_qeq(split, [0.2391176183943345, 0.09904576054128761, 0.3696438106143861, 0.8923991008325227])
@@ -1406,10 +1409,14 @@ end
         @test _usdt_rgb(m.material.color) ≈ _usdt_rgb(red.color)
     end
     @test _usdt_v(_usdt_find(scene, "Box").position) == [5, 0, 0]
-    # Three negative scales keep their signs (applyTransform 162).
+    # Three negative scales keep their signs (applyTransform 162), with the
+    # rotation that reproduces the authored diag(-1, -2, -3): the identity
+    # here. three.js keeps the half turn about x its decompose returns
+    # (quaternion [1, 0, 0, 0], USDComposer.js:326), which composes to
+    # diag(-1, 2, 3).
     mirror = _usdt_find(scene, "Mirror")
     @test _usdt_v(mirror.scale) ≈ [-1, -2, -3]
-    @test _usdt_qeq(mirror, [1, 0, 0, 0])
+    @test _usdt_qeq(mirror, [0, 0, 0, 1])
     @test isempty(a.animations) && a.skeleton === nothing && isempty(a.warnings)
 
     # _USDT_S2: skeleton, skinning, animation clips, primvar indices and
@@ -1481,7 +1488,8 @@ end
     wheel = _usdt_find(a.scene, "WheelRef")
     @test wheel isa Diff3D.Mesh && wheel.geometry.positions ≈ [0, 0, 0, 1, 0, 0, 0, 1, 0]
     @test _usdt_v(wheel.position) ≈ [0, 0, 4]
-    @test _usdt_rgb(wheel.material.color) ≈ [0.033104766565152086, 0.13286832154414627, 0.31854677811435356]
+    # Linear as authored (three.js: 0.0331, 0.1329, 0.3185 from sRGB, USDComposer.js:3110).
+    @test _usdt_rgb(wheel.material.color) ≈ [0.2, 0.4, 0.6]
     # `./parts/box.usd` (a text layer named .usd) without a prim path: its
     # one root mesh, with the referencing prim's xformOpOrder.
     crate = _usdt_find(a.scene, "Crate")
@@ -1497,7 +1505,8 @@ end
     # scale replaces the colour, wrap modes, UsdTransform2d through a st1
     # reader, an opacity connection with a threshold gives alphaTest.
     card = _usdt_find(a.scene, "Card").material
-    @test _usdt_rgb(card.color) ≈ [0.2140411404715882, 0.050876088164650994, 1]
+    # The scale, linear as authored (three.js: 0.2140, 0.0509, 1 from sRGB, USDComposer.js:3123).
+    @test _usdt_rgb(card.color) ≈ [0.5, 0.25, 1]
     @test card.alpha_test == 0.5 && !card.transparent && card.roughness == 1
     @test card.map isa Diff3D.Texture && size(card.map.data) == (2, 2, 4)
     @test (card.map.wrap_s, card.map.wrap_t, card.map.colorspace, card.map.tex_coord) == (:mirror, :clamp, :srgb, 0)
@@ -2961,4 +2970,131 @@ end
     end
     @test isempty(bad) && isempty(unloadable)
     @test outcomes[:ok] > 0 && outcomes[:argerr] > 0
+end
+
+# Review fixes: each oracle is three.js r186 under Node, USD's own rule, or a
+# derivation written out beside it.
+@testset "USD review: formatter, export geometry, colours, primvars, samples, skins, scales" begin
+    # Number::toString, toPrecision(7) and 1 - Number(x.toPrecision(7)) as
+    # V8 prints them (node -e on the same doubles): the shortest digits, the
+    # 1e21 and 1e-7 notation boundaries, denormals, -0 and exact ties, which
+    # toPrecision rounds up.
+    v8 = [(0.1 + 0.2, "0.30000000000000004", "0.3000000", "0.7"),
+          (1e21, "1e+21", "1.000000e+21", "-1e+21"),
+          (prevfloat(1e21), "999999999999999900000", "1.000000e+21", "-1e+21"),
+          (1e-7, "1e-7", "1.000000e-7", "0.9999999"),
+          (prevfloat(1e-7), "9.999999999999998e-8", "1.000000e-7", "0.9999999"),
+          (5e-324, "5e-324", "4.940656e-324", "1"),
+          (-0.0, "0", "0.000000", "1"),
+          (12345675.0, "12345675", "1.234568e+7", "-12345679"),
+          (1234567.5, "1234567.5", "1234568", "-1234567"),
+          (0.15625, "0.15625", "0.1562500", "0.84375"),
+          (9.9999995e-7, "9.9999995e-7", "9.999999e-7", "0.9999990000001"),
+          (123456.75, "123456.75", "123456.8", "-123455.8"),
+          (-2.5e-8, "-2.5e-8", "-2.500000e-8", "1.000000025"),
+          (1.2345675, "1.2345675", "1.234568", "-0.2345680000000001"),
+          (33333.335, "33333.335", "33333.33", "-33332.33"),
+          (1048575.5, "1048575.5", "1048576", "-1048575"),
+          (floatmax(), "1.7976931348623157e+308", "1.797693e+308", "-1.797693e+308")]
+    buf = Vector{UInt8}(undef, 32)
+    for (x, s, p7, flip) in v8
+        @test Diff3D._usd_num_string(x) == s
+        @test Diff3D._usd_precision7(x) == p7
+        @test Diff3D._usd_num_string(1 - Diff3D._usd_write_p7(devnull, x, buf)) == flip
+    end
+
+    # A geometry without indices is a triangle list of its vertices
+    # (buildMeshVertexCount / buildMeshVertexIndices, USDZExporter.js:871-911:
+    # three.js writes [3, 3] and [0, 1, 2, 3, 4, 5] for these six vertices).
+    pos = Float64[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]
+    flat = Diff3D.BufferGeometry(pos, Float64[], Float64[], Int[], 6, 2, Dict{Symbol,Diff3D.BufferAttribute}())
+    mat = Diff3D.MeshStandardMaterial(color=Diff3D.Color3(0.8, 0.1, 0.05), emissive=Diff3D.Color3(0.25, 0.5, 0.125))
+    s = Diff3D.Scene()
+    Diff3D.add!(s, Diff3D.Mesh(flat, mat; name="Flat"))
+    bytes = mktempdir() do dir
+        read(Diff3D.save_usdz(joinpath(dir, "f.usdz"), s))
+    end
+    layer = _usdt_xentry(bytes, "geometries/Geometry_0.usda")
+    @test occursin("int[] faceVertexCounts = [3, 3]\n", layer)
+    @test occursin("int[] faceVertexIndices = [0, 1, 2, 3, 4, 5]\n", layer)
+    @test_throws ArgumentError mktempdir() do dir
+        g = Diff3D.BufferGeometry(pos[1:15], Float64[], Float64[], Int[], 5, 1, Dict{Symbol,Diff3D.BufferAttribute}())
+        Diff3D.save_usdz(joinpath(dir, "g.usdz"), Diff3D.Mesh(g, mat))
+    end
+    # Colours round trip unchanged: written linear (USDZExporter.js:1159) and
+    # read linear, USD's default colour space (three.js reads them as sRGB).
+    back = Diff3D.parse_usd(bytes)
+    fm = _usdt_find(back.scene, "Flat")
+    @test fm.geometry.positions == pos
+    @test _usdt_rgb(fm.material.color) ≈ [0.8, 0.1, 0.05]
+    @test _usdt_rgb(fm.material.emissive) ≈ [0.25, 0.5, 0.125]
+    @test occursin("color3f inputs:diffuseColor = (0.8, 0.1, 0.05)", _usdt_xentry(bytes, "model.usda"))
+
+    # An index array per point, per face or with one entry is vertex, uniform
+    # or constant data: each reads the same corners as the face-varying
+    # primvar written out in full (Reality Composer Pro writes constant
+    # `primvars:st = [(0, 0)]` with `indices = [0]`, which three.js maps per
+    # face-vertex past the array's end).
+    quad(st) = """#usda 1.0
+        def Mesh "Q" {
+            int[] faceVertexCounts = [3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+            $st
+        }"""
+    uv(st) = _usdt_find(_usdt_parse(quad(st)).scene, "Q").geometry.uvs
+    @test uv("texCoord2f[] primvars:st = [(0.25, 0.75)] (interpolation = \"constant\")\nint[] primvars:st:indices = [0]") ==
+          uv("texCoord2f[] primvars:st = [" * join(fill("(0.25, 0.75)", 6), ", ") * "] (interpolation = \"faceVarying\")")
+    @test uv("texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (interpolation = \"vertex\")\nint[] primvars:st:indices = [3, 2, 1, 0]") ==
+          uv("texCoord2f[] primvars:st = [(0, 1), (1, 1), (1, 0), (0, 1), (1, 0), (0, 0)] (interpolation = \"faceVarying\")")
+    @test uv("texCoord2f[] primvars:st = [(0.5, 0), (0, 0.5)] (interpolation = \"uniform\")\nint[] primvars:st:indices = [1, 0]") ==
+          uv("texCoord2f[] primvars:st = [(0, 0.5), (0, 0.5), (0, 0.5), (0.5, 0), (0.5, 0), (0.5, 0)] (interpolation = \"faceVarying\")")
+    # Five indices fit no interpolation (4 points, 6 face-vertices, 2 faces).
+    @test_throws ArgumentError uv("texCoord2f[] primvars:st = [(0, 0)]\nint[] primvars:st:indices = [0, 0, 0, 0, 0]")
+
+    # A blocked sample (`None`) has no value: the key is left out with a
+    # warning (three.js keys NaN), and the value at time 0 still applies.
+    blocked = _usdt_parse("""#usda 1.0
+        def Xform "B" {
+            double3 xformOp:translate.timeSamples = { 0: (1, 1, 1), 10: None, 20: (2, 2, 2) }
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }""")
+    tr = only(only(blocked.animations).tracks)
+    @test tr.times == [0.0, Float64(Float32(20 / 24))]
+    @test [_usdt_v(v) for v in tr.values] == [[1, 1, 1], [2, 2, 2]]
+    @test _usdt_v(_usdt_find(blocked.scene, "B").position) == [1, 1, 1]
+    @test any(occursin("blocked time samples", w) for w in blocked.warnings)
+
+    # Skin weights normalised as SkinnedMesh.normalizeSkinWeights: (2, 2)
+    # becomes (0.5, 0.5); a vertex with no weight binds to its first joint.
+    rig = _usdt_parse("""#usda 1.0
+        def SkelRoot "R" {
+            def Skeleton "S" {
+                uniform token[] joints = ["a", "a/b"]
+                uniform matrix4d[] bindTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1)), ((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,1,0,1))]
+                uniform matrix4d[] restTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1)), ((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,1,0,1))]
+            }
+            def Mesh "M" (prepend apiSchemas = ["SkelBindingAPI"]) {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                int[] primvars:skel:jointIndices = [0, 1, 1, 0, 0, 1] (elementSize = 2 interpolation = "vertex")
+                float[] primvars:skel:jointWeights = [2, 2, 0, 0, 1, 0] (elementSize = 2 interpolation = "vertex")
+                rel skel:skeleton = </R/S>
+            }
+        }""")
+    sm = _usdt_find(rig.scene, "M")
+    @test sm isa Diff3D.SkinnedMesh
+    @test sm.skin_weights == [(0.5, 0.5, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)]
+    @test sm.skin_indices[2][1] == 2      # joint "a/b", 1-based
+
+    # An all-negative scale composes to the authored matrix diag(-1, -2, -3)
+    # (three.js's sign fix gives diag(-1, 2, 3), USDComposer.js:316-333).
+    neg = _usdt_find(_usdt_parse("""#usda 1.0
+        def Xform "N" { float3 xformOp:scale = (-1, -2, -3)
+            uniform token[] xformOpOrder = ["xformOp:scale"] }""").scene, "N")
+    @test _usdt_v(neg.scale) == [-1, -2, -3]
+    r = Diff3D.quat_from_euler(neg.rotation.x, neg.rotation.y, neg.rotation.z; order=neg.rotation.order)
+    m = Diff3D.quat_to_mat4(r) * Diff3D._uc_scale_mat(-1.0, -2.0, -3.0)
+    @test isapprox(collect(m.e), [-1, 0, 0, 0, 0, -2, 0, 0, 0, 0, -3, 0, 0, 0, 0, 1]; atol=1e-12)
 end
