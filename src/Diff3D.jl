@@ -389,7 +389,11 @@ export
     action_set_effective_time_scale!, action_effective_time_scale,
     action_set_duration!, action_sync_with!, action_fade_in!, action_fade_out!,
     action_stop_fading!, action_cross_fade_from!, action_cross_fade_to!,
-    action_warp!, action_stop_warping!, action_halt!,
+    action_warp!, action_stop_warping!, action_halt!, BooleanKeyframeTrack,
+    StringKeyframeTrack, AbstractInterpolant, DiscreteInterpolant,
+    LinearInterpolant, CubicInterpolant, QuaternionLinearInterpolant,
+    BezierInterpolant, interpolant_evaluate, track_create_interpolant,
+    parse_track_name, sanitize_node_name, find_node,
 
     # Loaders and exporters
     save_glb, load_tga, TGALoader, load_pcd, load_dds, DDSLoader, parse_vtk,
