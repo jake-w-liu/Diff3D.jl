@@ -372,7 +372,8 @@ end
     # that row (headless Chrome).
     html = _audit3b_viewer_html()
     @test occursin("vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n;", html)
-    @test occursin("uniform1f(p,\"uFlatShading\",o.flatShading?1:0);", html)
+    # (Without OES_standard_derivatives the viewer falls back to the interpolated normal.)
+    @test occursin("uniform1f(p,\"uFlatShading\",o.flatShading&&derivativesExt?1:0);", html)
     mktempdir() do dir
         for (flat, expected) in ((true, true), (nothing, false), (false, false))
             scene = Scene()
