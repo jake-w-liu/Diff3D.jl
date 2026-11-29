@@ -3959,7 +3959,7 @@ _web_track_json_sizehint(tr::NumberKeyframeTrack) =
     _web_track_json_sizehint(tr, length(tr.values), length(tr.in_tangents),
                              length(tr.out_tangents))
 _web_track_json_sizehint(tr::BooleanKeyframeTrack) =
-    _web_track_json_sizehint(tr, length(tr.values))
+    (_web_check_bool_track(tr); _web_track_json_sizehint(tr, length(tr.values)))
 _web_track_json_sizehint(tr::QuaternionKeyframeTrack) =
     _web_track_json_sizehint(tr, _web_sizehint_mul(4, length(tr.values)))
 
@@ -4058,14 +4058,44 @@ function _web_write_track_json(io::IO, tr::NumberKeyframeTrack, num_buf::Vector{
     return nothing
 end
 
+# The Bool properties the player applies a track to: `visible` (applyAnimations),
+# the boolean renderable fields setRenderableAnim writes (`transparent`,
+# `depthTest`, `depthWrite` and the point and sprite size attenuation) and a
+# texture's `matrix_auto_update` (setTextureAnim, for the slots of the
+# player's textureAnimBindings). The player skips any other property, so a
+# BooleanKeyframeTrack on one (`cast_shadow`, `wireframe`, `vertex_colors`,
+# ...) is rejected instead of being silently dropped from the page.
+const _WEB_BOOL_TRACK_PROPERTIES = ("visible", "transparent", "depthTest", "depthWrite",
+                                    "pointSizeAttenuation", "spriteSizeAttenuation")
+const _WEB_TEXTURE_TRACK_PREFIXES = (
+    "clearcoat_normal_map_", "clearcoat_roughness_map_", "iridescence_thickness_map_",
+    "specular_intensity_map_", "specular_color_map_", "specular_map_", "glossiness_map_",
+    "sheen_roughness_map_", "sheen_color_map_", "transmission_map_", "thickness_map_",
+    "iridescence_map_", "anisotropy_map_", "emissive_map_", "roughness_map_", "metalness_map_",
+    "gradient_map_", "normal_map_", "alpha_map_", "light_map_", "ao_map_", "clearcoat_map_",
+    "matcap_", "map_")
+
+function _web_check_bool_track(tr::BooleanKeyframeTrack)
+    name = _web_track_property_name(tr)
+    name in _WEB_BOOL_TRACK_PROPERTIES && return name
+    suffix = "matrix_auto_update"
+    if endswith(name, suffix) &&
+       chop(name; tail=ncodeunits(suffix)) in _WEB_TEXTURE_TRACK_PREFIXES
+        return name
+    end
+    throw(ArgumentError("save_webgl_html: the web player cannot play a BooleanKeyframeTrack " *
+                        "on :$(tr.property); it animates visible, transparent, depth_test, " *
+                        "depth_write, size_attenuation and texture matrix_auto_update"))
+end
+
 # A Bool track plays as the step number track of its 0/1 values, which the
-# player already applies to Bool properties (`visible` and the material and
-# texture switches) with the mixers' `>= 0.5` reading.
+# player applies to the properties above with the mixers' `>= 0.5` reading.
 function _web_write_track_json(io::IO, tr::BooleanKeyframeTrack, num_buf::Vector{UInt8})
+    name = _web_check_bool_track(tr)
     write(io, "{\"target\":")
     _web_print_int(io, tr.target.id)
     write(io, ",\"property\":")
-    _js_write_str(io, _web_track_property_name(tr))
+    _js_write_str(io, name)
     write(io, ",\"component\":0,\"kind\":\"number\",\"times\":")
     _js_write_array(io, tr.times, num_buf)
     write(io, ",\"values\":[")

@@ -17045,6 +17045,7 @@ function _gltfx_merge_morph_tracks(w::_GLTFExportWriter, tracks)
         end
         track.interpolation === :cubic &&
             _gltfx_error("smooth (:cubic) morph influence tracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE")
+        track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
         k, count = _gltfx_morph_track_index(w, track)
         _gltfx_times(track.times)
         step = track.interpolation === :step
@@ -17081,6 +17082,14 @@ function _gltfx_merge_morph_tracks(w::_GLTFExportWriter, tracks)
                for t in out]
 end
 
+# three.js r186 GLTFExporter.processAnimation (GLTFExporter.js:2352-2374)
+# writes every track that is neither discrete nor a glTF cubic spline as
+# LINEAR with its key values, so a Bezier track's curve would silently become
+# a polyline; Diff3D raises instead, as it does for InterpolateSmooth.
+const _GLTFX_BEZIER_TRACK_MESSAGE =
+    "Bezier (:bezier) tracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE " *
+    "(three.js GLTFExporter writes them as LINEAR, dropping the tangents)"
+
 # glTF animation path, sampler interpolation, output values and their
 # component count for one track.
 function _gltfx_track_output(w::_GLTFExportWriter, track)
@@ -17089,6 +17098,7 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
             _gltfx_error("KeyframeTrack property :$(track.property) cannot be exported")
         track.interpolation === :cubic &&
             _gltfx_error("smooth (:cubic) KeyframeTracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE")
+        track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
         return track.property === :position ? "translation" : "scale",
                track.interpolation === :step ? "STEP" : "LINEAR",
                _gltfx_flat(track.values, _gltfx_vec3), 3
@@ -17112,6 +17122,7 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
         count > 0 || _gltfx_error("a morph weights track targets an object without morph targets")
         _gltfx_check_weights(track.values, count)
         if track isa MorphWeightsKeyframeTrack
+            track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
             return "weights", track.interpolation === :step ? "STEP" : "LINEAR",
                    _gltfx_flat(track.values, identity), 1
         end
@@ -17121,6 +17132,8 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
                _gltfx_cubic(track.in_tangents, track.values, track.out_tangents, identity), 1
     elseif track isa NumberKeyframeTrack
         _gltfx_error("NumberKeyframeTrack property :$(track.property) cannot be exported; glTF animates translation, rotation, scale and morph weights")
+    elseif track isa Union{BooleanKeyframeTrack,StringKeyframeTrack}
+        _gltfx_error("$(nameof(typeof(track))) property :$(track.property) cannot be exported; glTF animates translation, rotation, scale and morph weights (three.js GLTFExporter skips the track with a warning)")
     end
     _gltfx_error("$(nameof(typeof(track))) cannot be exported")
 end
@@ -17304,6 +17317,10 @@ Exported:
   skins), and [`AnimationClip`](@ref)s with position, scale, rotation and
   morph-weight tracks (linear, step or cubic spline); scalar
   `morph_target_influences` tracks are merged per object as GLTFExporter does.
+  Smooth (`:cubic`) and Bezier (`:bezier`) tracks raise `ArgumentError`
+  (GLTFExporter writes them as LINEAR with the key values only), and so do
+  `BooleanKeyframeTrack`s and `StringKeyframeTrack`s (GLTFExporter skips
+  them with a warning).
 
 Anything else raises an `ArgumentError` instead of being dropped: other
 objects and lights, sprites, LODs, toon, normal and shader materials,

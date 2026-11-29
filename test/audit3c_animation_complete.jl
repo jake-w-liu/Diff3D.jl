@@ -833,3 +833,125 @@ end
         r === nothing || @test [x === nothing ? nothing : Float64(x) for x in r] == want
     end
 end
+
+# ---------------------------------------------------------------------------------------
+# 7. Review fixes
+# ---------------------------------------------------------------------------------------
+
+@testset "interpolants check their vectors on every evaluation instead of reading out of bounds" begin
+    # three.js reads past a typed array as undefined (NaN results); Julia must not read
+    # out of bounds, so a vector resized after construction raises before any read.
+    it = Diff3D.LinearInterpolant([0.0, 1.0], [0.0, 1.0], 1)
+    it.value_size = 5
+    @test_throws ArgumentError Diff3D.interpolant_evaluate(it, 0.5)
+    v = [0.0, 1.0, 2.0]
+    it = Diff3D.LinearInterpolant([0.0, 1.0, 2.0], v, 1)
+    resize!(v, 1)
+    @test_throws ArgumentError Diff3D.interpolant_evaluate(it, 1.5)
+    r = zeros(2)
+    it = Diff3D.LinearInterpolant([0.0, 1.0], [0.0, 1.0, 2.0, 3.0], 2, r)
+    resize!(r, 1)
+    @test_throws ArgumentError Diff3D.interpolant_evaluate(it, 0.5)
+    tin = [-0.5, 0.0, 0.5, 1.0]
+    it = Diff3D.BezierInterpolant([0.0, 1.0], [0.0, 1.0], 1; in_tangents=tin, out_tangents=copy(tin))
+    resize!(tin, 1)
+    @test_throws ArgumentError Diff3D.interpolant_evaluate(it, 0.5)
+    it = Diff3D.QuaternionLinearInterpolant([0.0, 1.0], [0.0, 0, 0, 1, 0, 0, 1, 0])
+    it.value_size = 1
+    @test_throws ArgumentError Diff3D.interpolant_evaluate(it, 0.5)
+    # A stale cubic offset cannot reach memory either (a BoundsError, not a crash).
+    it = Diff3D.CubicInterpolant([0.0, 1.0, 2.0], [0.0, 1.0, 2.0], 1)
+    Diff3D.interpolant_evaluate(it, 0.5)
+    it.offset_prev = 10^6
+    @test_throws BoundsError Diff3D.interpolant_evaluate(it, 0.6)
+    # A track whose tangents were shrunk after construction.
+    tr = NumberKeyframeTrack(Object3D(), :position, [0.0, 1.0], [0.0, 1.0]; component=1,
+                             interpolation=:bezier, in_tangents=[-0.5, 0.0, 0.5, 1.0],
+                             out_tangents=[0.5, 0.0, 1.5, 1.0])
+    resize!(tr.in_tangents, 1)
+    @test_throws BoundsError sample_track(tr, 0.5)
+end
+
+@testset "interpolants take integer values and missing or mixed Bezier tangents" begin
+    # three.js result buffers are float typed arrays of the values' kind
+    # (Interpolant.js:16, new sampleValues.constructor(sampleSize)): integer values
+    # interpolate to floats, and an integer result buffer is refused.
+    it = Diff3D.LinearInterpolant([0.0, 1.0], [0, 1], 1)
+    @test Diff3D.interpolant_evaluate(it, 0.5) == [0.5]
+    @test eltype(Diff3D.interpolant_evaluate(it, 0.5)) == Float64
+    @test Diff3D.interpolant_evaluate(Diff3D.CubicInterpolant([0.0, 1.0, 2.0], [0, 2, 0], 1), 1.0) == [2.0]
+    @test_throws ArgumentError Diff3D.LinearInterpolant([0.0], [1.0], 1, [0])
+    @test Diff3D.interpolant_evaluate(Diff3D.DiscreteInterpolant([0.0], [1], 1), 0.0) == [1]
+    # BezierInterpolant needs settings.inTangents/outTangents (BezierInterpolant.js:35).
+    @test_throws ArgumentError Diff3D.BezierInterpolant([0.0, 1.0], [1.0, 2.0], 1)
+    @test_throws ArgumentError Diff3D.BezierInterpolant([0.0, 1.0], [1.0, 2.0], 1; in_tangents=[0.0, 1, 1, 2])
+    a = Diff3D.BezierInterpolant([0.0, 1.0], [1.0, 2.0], 1; in_tangents=[0, 1, 1, 2], out_tangents=[0.0, 1, 1, 2])
+    b = Diff3D.BezierInterpolant([0.0, 1.0], [1.0, 2.0], 1; in_tangents=[0.0, 1, 1, 2], out_tangents=[0.0, 1, 1, 2])
+    @test Diff3D.interpolant_evaluate(a, 0.3) == Diff3D.interpolant_evaluate(b, 0.3)
+end
+
+@testset "track names reject JavaScript line terminators inside accessors as three.js does" begin
+    # PropertyBinding.js:95-108: the accessors are `(.+)` and JavaScript's `.` excludes
+    # \n, \r, U+2028 and U+2029; the pattern ends with `$`, which without the m flag
+    # matches only at the end. three.js r186 parseTrackName throws for each of these.
+    for name in ("a.position[x]\n", "a.position[\r]", "a.position[ ]", "a.p[x y]",
+                 "a.b[\n].p", "a.position[x]\r\n")
+        @test_throws ArgumentError Diff3D.parse_track_name(name)
+    end
+    # ...and parses these (nodeName, objectName, objectIndex, propertyName, propertyIndex).
+    r = Diff3D.parse_track_name("a.b[x].c\n")
+    @test (r.node_name, r.object_name, r.object_index, r.property_name, r.property_index) ==
+          ("a", "b", "x", "c\n", nothing)
+    r = Diff3D.parse_track_name("a.p[x‧y]")
+    @test (r.node_name, r.property_name, r.property_index) == ("a", "p", "x‧y")
+    r = Diff3D.parse_track_name("a.position\n")
+    @test (r.node_name, r.property_name) == ("a", "position\n")
+    r = Diff3D.parse_track_name("a.materials[2].color")
+    @test (r.object_name, r.object_index, r.property_name) == ("materials", "2", "color")
+end
+
+@testset "save_gltf raises for Bezier tracks instead of writing them as LINEAR" begin
+    # three.js r186 GLTFExporter.processAnimation (GLTFExporter.js:2352-2374) writes a
+    # Bezier track as LINEAR with its key values, dropping the curve.
+    geo = BoxGeometry()
+    set_attribute!(geo, :morphPosition0, zeros(3 * geo.n_vertices), 3)
+    mesh = Mesh(geo, MeshStandardMaterial(); name="m", morph_target_influences=[0.0],
+                morph_target_names=["lift"])
+    scene = Scene(); add!(scene, mesh)
+    tan = [-0.25, 0.0, 0.25, 1.0]
+    out = tempname() * ".gltf"
+    for tr in (KeyframeTrack(mesh, :position, [0.0, 1.0], [Vec3(), Vec3(1.0, 0, 0)]; interpolation=:bezier,
+                             in_tangents=[-0.25, 0, -0.25, 0, -0.25, 0, 0.75, 1, 0.75, 0, 0.75, 0],
+                             out_tangents=[0.25, 0, 0.25, 0, 0.25, 0, 1.25, 1, 1.25, 0, 1.25, 0]),
+               MorphWeightsKeyframeTrack(mesh, :morph_target_influences, [0.0, 1.0], [[0.0], [1.0]];
+                                         interpolation=:bezier, in_tangents=tan, out_tangents=tan .+ 0.5),
+               NumberKeyframeTrack(mesh, :morph_target_influences, [0.0, 1.0], [0.0, 1.0]; component=1,
+                                   interpolation=:bezier, in_tangents=tan, out_tangents=tan .+ 0.5))
+        @test_throws "save_gltf: Bezier (:bezier) tracks cannot be exported" save_gltf(
+            out, scene; animations=[AnimationClip("b", AbstractKeyframeTrack[tr])])
+    end
+    @test !isfile(out)
+    save_gltf(out, scene; animations=[AnimationClip("l", AbstractKeyframeTrack[
+        KeyframeTrack(mesh, :position, [0.0, 1.0], [Vec3(), Vec3(1.0, 0, 0)])])])
+    @test isfile(out)
+    rm(out; force=true)
+end
+
+@testset "the web player refuses Bool tracks on properties it does not apply" begin
+    # The player applies a Bool (0/1 step) track to visible, the renderable flags
+    # setRenderableAnim writes and texture matrix_auto_update; other properties were
+    # dropped from the page without a word.
+    box = Mesh(BoxGeometry(), MeshStandardMaterial(; map=DataTexture(ones(2, 2, 4))); name="box")
+    ok = AbstractKeyframeTrack[Diff3D.BooleanKeyframeTrack(box, :visible, [0.0, 1.0], [true, false]),
+                               Diff3D.BooleanKeyframeTrack(box, "material.transparent", [0.0], [true]),
+                               Diff3D.BooleanKeyframeTrack(box, "material.depth_test", [0.0], [false]),
+                               Diff3D.BooleanKeyframeTrack(box, "material.map_matrix_auto_update", [0.0], [false])]
+    for tr in ok
+        @test Diff3D._web_clip_json(AnimationClip("v", 1.0, AbstractKeyframeTrack[tr])) isa AbstractString
+    end
+    for tr in (Diff3D.BooleanKeyframeTrack(box, :cast_shadow, [0.0], [true]),
+               Diff3D.BooleanKeyframeTrack(box, "material.wireframe", [0.0], [true]))
+        @test_throws "the web player cannot play a BooleanKeyframeTrack" Diff3D._web_clip_json(
+            AnimationClip("v", 1.0, AbstractKeyframeTrack[tr]))
+    end
+end

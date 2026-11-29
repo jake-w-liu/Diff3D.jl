@@ -7628,10 +7628,25 @@ Keyframe track of `Bool` values for a `Bool` property of `target`, its
 material or a material texture (for example `:visible`, `"material.transparent"`,
 `"map.matrixAutoUpdate"`); three.js `BooleanKeyframeTrack`. It holds each key's
 value until the next key (`:step`, three.js InterpolateDiscrete, the only
-interpolation: `:linear`, `:cubic` and `:bezier` throw `ArgumentError`).
-Mixers blend it like three.js PropertyMixer's `bool` type: the value of the
-action with the larger accumulated weight wins (a weight of at least 0.5 against
-the original value). A property that is not `Bool` throws `ArgumentError`.
+interpolation: `:linear`, `:cubic` and `:bezier` throw `ArgumentError`, where
+three.js warns and keeps InterpolateDiscrete). A property that is not `Bool`
+throws `ArgumentError`.
+
+Mixers select instead of blending, like three.js PropertyMixer's `bool` and
+`string` types (`_select`): an action's value replaces the value accumulated
+so far when its weight is at least the weight accumulated before it, and the
+original value comes back unless the actions' total weight exceeds 0.5 (a
+total of exactly 0.5 keeps the original). Additive actions select too: while
+one plays, the result is its value if its weight is at least 0.5 and the
+original value otherwise, whatever the normal actions chose (three.js r186
+`accumulateAdditive` and `apply`); [`clip_make_additive`](@ref) leaves these
+tracks unchanged, as AnimationUtils.makeClipAdditive does.
+
+`save_webgl_html` plays the track on `visible`, `transparent`, `depth_test`,
+`depth_write`, `size_attenuation` and a texture's `matrix_auto_update`, and
+throws `ArgumentError` for any other property, which the web player would
+not apply; `save_gltf` throws `ArgumentError` (glTF cannot animate a boolean;
+three.js GLTFExporter skips the track with a warning).
 """
 struct BooleanKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
@@ -7666,10 +7681,12 @@ BooleanKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractSt
 Keyframe track of strings for a string property of `target` (in Diff3D an
 object's `:name`); three.js `StringKeyframeTrack`. Like
 [`BooleanKeyframeTrack`](@ref) it holds each key's value until the next key
-(`:step` only) and blends by selection in the mixers. A property that does not
-hold a string throws `ArgumentError`; three.js enumerations such as
-`material.side` are numbers there and Symbols in Diff3D, so they take no
-string track.
+(`:step` only) and is mixed by selection, with the same weight rules. A
+property that does not hold a string throws `ArgumentError`; three.js
+enumerations such as `material.side` are numbers there and Symbols in Diff3D,
+so they take no string track. `save_webgl_html` and `save_gltf` throw
+`ArgumentError` for a string track (no string property is drawn; three.js
+GLTFExporter skips the track with a warning).
 """
 struct StringKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
@@ -7953,12 +7970,11 @@ end
                                    lo::Int, c::Int, t0, t, t1, v0, v1)
     o0 = (lo - 1) * 2 * stride + 2 * (c - 1)
     o1 = lo * 2 * stride + 2 * (c - 1)
-    @inbounds begin
-        c0x = out_tangents[o0 + 1]
-        c0y = out_tangents[o0 + 2]
-        c1x = in_tangents[o1 + 1]
-        c1y = in_tangents[o1 + 2]
-    end
+    # Bounds-checked: the tangent vectors are mutable fields of the track.
+    c0x = out_tangents[o0 + 1]
+    c0y = out_tangents[o0 + 2]
+    c1x = in_tangents[o1 + 1]
+    c1y = in_tangents[o1 + 2]
     s = _solve_bezier_parameter(t, t0, c0x, c1x, t1)
     return _cubic_bezier(s, v0, c0y, c1y, v1)
 end
@@ -8007,7 +8023,7 @@ function _bezier_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTr
     w = length(p)
     resize!(out, w)
     t0 = times[lo]; t1 = times[lo + 1]
-    @inbounds for c in 1:w
+    for c in 1:w
         out[c] = _bezier_component(tr.in_tangents, tr.out_tangents, w, lo, c, t0, t, t1,
                                    p[c], q[c])
     end
@@ -8258,11 +8274,17 @@ times), flat `sample_values` (`value_size` numbers per key, key by key), the
 `result_buffer` that [`interpolant_evaluate`](@ref) fills and returns, and
 `cached_index`, the 0-based upper key index of the interval found by the last
 evaluation (three.js `_cachedIndex`), from which the next search starts.
+
+An interpolant is stateful: every evaluation writes its `result_buffer` and
+its cached interval. One instance must therefore not be evaluated from
+several tasks or threads at once; give each task its own interpolant (they
+may share the key vectors, which evaluation only reads).
 """
 abstract type AbstractInterpolant end
 
 function _interpolant_check(kind::String, positions::AbstractVector, values::AbstractVector,
-                            value_size::Integer, result::AbstractVector)
+                            value_size::Integer, result::AbstractVector;
+                            numeric_result::Bool=true)
     value_size >= 1 || throw(ArgumentError("$kind value_size must be at least 1"))
     isempty(positions) && throw(ArgumentError("$kind needs at least one parameter position"))
     length(values) == value_size * length(positions) || throw(ArgumentError(
@@ -8270,17 +8292,29 @@ function _interpolant_check(kind::String, positions::AbstractVector, values::Abs
         "($(length(positions)) positions, $(length(values)) values)"))
     length(result) >= value_size || throw(ArgumentError(
         "$kind result_buffer needs at least value_size ($value_size) entries"))
+    firstindex(result) == 1 || throw(ArgumentError("$kind result_buffer must be indexed from 1"))
+    # An interpolated value is not an integer in general; an integer buffer
+    # would throw InexactError on the first fractional result.
+    numeric_result && eltype(result) <: Integer && throw(ArgumentError(
+        "$kind result_buffer must hold non-integer numbers, not $(eltype(result))"))
     return nothing
 end
+
+# Default result buffer element type of an interpolating interpolant: the
+# value type, made floating for integer key values (three.js would truncate
+# into an integer typed array).
+_interpolant_result_eltype(::Type{V}) where {V} = V <: Integer ? float(V) : V
 
 const _INTERPOLANT_DOC_ARGS = """
 `parameter_positions` are the key times in increasing order and
 `sample_values` the flat key values, `value_size` per key; `result_buffer`
-(default: a new vector like `sample_values` of length `value_size`) receives
-each result. The vectors are used, not copied, as in three.js. A
-`value_size` below 1, no positions, a value count other than
-`value_size * length(parameter_positions)` or a short result buffer throws
-`ArgumentError`."""
+(default: a new vector of the value type, a floating type for integer
+values, of length `value_size`) receives each result. The vectors are used,
+not copied, as in three.js. A `value_size` below 1, no positions, a value
+count other than `value_size * length(parameter_positions)`, a short result
+buffer, one not indexed from 1 or (except for `DiscreteInterpolant`) one of
+integers throws `ArgumentError`, as does an evaluation after the vectors were
+resized out of step with each other."""
 
 """
     DiscreteInterpolant(parameter_positions, sample_values, value_size[, result_buffer])
@@ -8298,7 +8332,8 @@ mutable struct DiscreteInterpolant{P<:Real,V,R<:AbstractVector} <: AbstractInter
 
     function DiscreteInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
                                  result::R=similar(values, value_size)) where {P<:Real,V,R<:AbstractVector}
-        _interpolant_check("DiscreteInterpolant", positions, values, value_size, result)
+        _interpolant_check("DiscreteInterpolant", positions, values, value_size, result;
+                           numeric_result=false)
         new{P,V,R}(positions, values, Int(value_size), result, 0)
     end
 end
@@ -8319,7 +8354,7 @@ mutable struct LinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractI
     cached_index::Int
 
     function LinearInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
-                               result::R=similar(values, value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+                               result::R=similar(values, _interpolant_result_eltype(V), value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
         _interpolant_check("LinearInterpolant", positions, values, value_size, result)
         new{P,V,R}(positions, values, Int(value_size), result, 0)
     end
@@ -8353,7 +8388,7 @@ mutable struct CubicInterpolant{P<:Real,V<:Real,R<:AbstractVector,W} <: Abstract
     offset_next::Int
 
     function CubicInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
-                              result::R=similar(values, value_size);
+                              result::R=similar(values, _interpolant_result_eltype(V), value_size);
                               ending_start::Symbol=:zero_curvature,
                               ending_end::Symbol=:zero_curvature) where {P<:Real,V<:Real,R<:AbstractVector}
         _interpolant_check("CubicInterpolant", positions, values, value_size, result)
@@ -8377,7 +8412,9 @@ Spherical linear interpolant of unit quaternions stored `x, y, z, w` per key
 (three.js `QuaternionLinearInterpolant`, through `Quaternion.slerpFlat`).
 three.js writes every quadruple of a longer value to the same four result
 entries, so Diff3D takes only `value_size == 4` (`ArgumentError` otherwise).
-$_INTERPOLANT_DOC_ARGS
+The operations are three.js's, but `acos` and `sin` are Julia's, so a result
+can differ from a JavaScript engine's (whose `Math.acos`/`Math.sin` are
+implementation-defined) in the last bit. $_INTERPOLANT_DOC_ARGS
 """
 mutable struct QuaternionLinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <: AbstractInterpolant
     parameter_positions::Vector{P}
@@ -8388,7 +8425,7 @@ mutable struct QuaternionLinearInterpolant{P<:Real,V<:Real,R<:AbstractVector} <:
 
     function QuaternionLinearInterpolant(positions::Vector{P}, values::Vector{V},
                                          value_size::Integer=4,
-                                         result::R=similar(values, value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
+                                         result::R=similar(values, _interpolant_result_eltype(V), value_size)) where {P<:Real,V<:Real,R<:AbstractVector}
         value_size == 4 || throw(ArgumentError(
             "QuaternionLinearInterpolant value_size must be 4, not $value_size"))
         _interpolant_check("QuaternionLinearInterpolant", positions, values, value_size, result)
@@ -8408,8 +8445,9 @@ key). Between keys `k` and `k + 1` each component follows the Bezier curve
 with the out tangent of key `k` and the in tangent of key `k + 1` as inner
 control points; its parameter at the evaluation time is solved with at most
 8 clamped Newton steps, as three.js does. three.js falls back to linear
-interpolation without tangents; Diff3D requires them (finite, the right
-length) and throws `ArgumentError` otherwise. $_INTERPOLANT_DOC_ARGS
+interpolation without tangents; Diff3D requires them (real vectors of finite
+numbers, the right length; used, not copied, when both are `Vector`s of one
+element type) and throws `ArgumentError` otherwise. $_INTERPOLANT_DOC_ARGS
 """
 mutable struct BezierInterpolant{P<:Real,V<:Real,R<:AbstractVector,T<:Real} <: AbstractInterpolant
     parameter_positions::Vector{P}
@@ -8421,9 +8459,15 @@ mutable struct BezierInterpolant{P<:Real,V<:Real,R<:AbstractVector,T<:Real} <: A
     out_tangents::Vector{T}
 
     function BezierInterpolant(positions::Vector{P}, values::Vector{V}, value_size::Integer,
-                               result::R=similar(values, value_size);
-                               in_tangents::Vector{T}, out_tangents::Vector{T}) where {P<:Real,V<:Real,R<:AbstractVector,T<:Real}
+                               result::R=similar(values, _interpolant_result_eltype(V), value_size);
+                               in_tangents::Union{Nothing,AbstractVector{<:Real}}=nothing,
+                               out_tangents::Union{Nothing,AbstractVector{<:Real}}=nothing) where {P<:Real,V<:Real,R<:AbstractVector}
         _interpolant_check("BezierInterpolant", positions, values, value_size, result)
+        (in_tangents === nothing || out_tangents === nothing) && throw(ArgumentError(
+            "BezierInterpolant needs in_tangents and out_tangents (three.js inTangents/outTangents)"))
+        T = promote_type(eltype(in_tangents), eltype(out_tangents))
+        in_tangents = convert(Vector{T}, in_tangents)
+        out_tangents = convert(Vector{T}, out_tangents)
         n = 2 * value_size * length(positions)
         length(in_tangents) == n && length(out_tangents) == n || throw(ArgumentError(
             "BezierInterpolant needs $n in and out tangent numbers (2 per value)"))
@@ -8431,6 +8475,27 @@ mutable struct BezierInterpolant{P<:Real,V<:Real,R<:AbstractVector,T<:Real} <: A
             throw(ArgumentError("BezierInterpolant tangents must be finite"))
         new{P,V,R,T}(positions, values, Int(value_size), result, 0, in_tangents, out_tangents)
     end
+end
+
+# The vectors evaluation indexes still have the lengths the constructor
+# checked (they are the caller's and may have been resized since): O(1), so
+# that evaluation never reads outside them.
+_interpolant_extra_ok(::AbstractInterpolant, ::Int) = true
+_interpolant_extra_ok(it::BezierInterpolant, n::Int) =
+    length(it.in_tangents) >= n && length(it.out_tangents) >= n
+
+@noinline _throw_interpolant_resized(it::AbstractInterpolant) = throw(ArgumentError(
+    "interpolant_evaluate: the $(nameof(typeof(it))) vectors no longer match: " *
+    "$(length(it.parameter_positions)) positions, $(length(it.sample_values)) values, " *
+    "value_size $(it.value_size), result_buffer of $(length(it.result_buffer))"))
+
+@inline function _check_interpolant_lengths(it::AbstractInterpolant)
+    n = length(it.parameter_positions)
+    s = it.value_size
+    (n >= 1 && s >= 1 && length(it.sample_values) >= s * n && length(it.result_buffer) >= s &&
+     (!(it isa QuaternionLinearInterpolant) || s == 4) &&
+     _interpolant_extra_ok(it, 2 * s * n)) || _throw_interpolant_resized(it)
+    return nothing
 end
 
 # Interpolant.copySampleValue_: the values of key `index` (0-based).
@@ -8459,9 +8524,14 @@ else by binary search on the side of `t`, so evaluating at increasing or
 decreasing times costs O(1) per call; before the first key the first values
 and from the last key on the last values are copied. The search, its
 boundary cases and each interpolant's arithmetic follow three.js r186
-operation for operation. Evaluation allocates nothing.
+operation for operation. Evaluation allocates nothing. It writes the
+interpolant's state, so one interpolant must not be evaluated from several
+tasks at once (see [`AbstractInterpolant`](@ref)). Throws `ArgumentError` if
+the interpolant's vectors were resized so that they no longer hold
+`value_size` values per position.
 """
 function interpolant_evaluate(it::AbstractInterpolant, t::Real)
+    _check_interpolant_lengths(it)
     pp = it.parameter_positions
     n = length(pp)
     i1 = it.cached_index
@@ -8629,7 +8699,8 @@ function _interpolant_interpolate!(it::CubicInterpolant, i1::Int, t0, t, t1)
     s0 = (1 + wP) * ppp + (-1.5 - 2 * wP) * pp + (-0.5 + wP) * p + 1
     s1 = (-1 - wN) * ppp + (1.5 + wN) * pp + 0.5 * p
     sN = wN * ppp - wN * pp
-    @inbounds for i in 1:stride
+    # Bounds-checked: the offsets are mutable state from an earlier interval.
+    for i in 1:stride
         result[i] = sP * values[oP + i] + s0 * values[o0 + i] + s1 * values[o1 + i] +
                     sN * values[oN + i]
     end

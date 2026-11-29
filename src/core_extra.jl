@@ -1277,9 +1277,13 @@ const _ADDITIVE_BLEND_MODE = 2501
 
 # PropertyBinding.js: the track-name grammar (directory, node, object and
 # accessor, property and accessor; `[].:/` are reserved) and parseTrackName's
-# allowlist of object names that may follow the node name after a dot.
+# allowlist of object names that may follow the node name after a dot. The
+# accessors' `.+` is JavaScript's `.`, which excludes the line terminators
+# `\n`, `\r`, U+2028 and U+2029 (PCRE's excludes `\n` only), and the end is
+# `\z` because PCRE's `$` also matches before a final newline (Julia's
+# PCRE options take `\u` escapes).
 const _TRACK_NAME_RE =
-    r"^((?:[^\[\]\.:\/]+[\/:])*)([^\[\]:\/]+)?(?:\.([^\[\]\.:\/]+)(?:\[(.+)\])?)?\.([^\[\]\.:\/]+)(?:\[(.+)\])?$"
+    r"^((?:[^\[\]\.:\/]+[\/:])*)([^\[\]:\/]+)?(?:\.([^\[\]\.:\/]+)(?:\[([^\n\r\u2028\u2029]+)\])?)?\.([^\[\]\.:\/]+)(?:\[([^\n\r\u2028\u2029]+)\])?\z"
 const _TRACK_OBJECT_NAMES = ("material", "materials", "bones", "map")
 
 function _parse_three_track_name(name::AbstractString)
