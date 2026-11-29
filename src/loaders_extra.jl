@@ -15809,11 +15809,38 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                 obj.up = normalize(mat4_transform_direction(local_rotation,Vec3(0.0,1.0,0.0)))
             end
         end
+        # assignExtrasToUserData (GLTFLoader.js:2360-2376, called for nodes at
+        # :4433): object-valued node extras are merged into the user data.
+        extras = get(node, "extras", nothing)
+        extras isa AbstractDict && !isempty(extras) && merge!(object_user_data(obj), extras)
         node_objects[node_idx] = obj
     end
 
     for node_idx in 0:(length(get(gltf, "nodes", Any[])) - 1)
         create_node_object!(node_idx)
+    end
+    # GLTFLoader.js:4309-4329: a node whose extras hold `pivot` (the
+    # GLTFExporter pivot container) with children gets that pivot back, its
+    # position less the pivot, and its first child's position zeroed.
+    for node_idx in 0:(length(get(gltf, "nodes", Any[])) - 1)
+        node = gltf["nodes"][node_idx + 1]
+        extras = get(node, "extras", nothing)
+        extras isa AbstractDict && haskey(extras, "pivot") || continue
+        kids = get(node, "children", Any[])
+        kids isa AbstractVector && !isempty(kids) || continue
+        pivot = Vec3(_gltf_checked_number_tuple(extras["pivot"], 3, "node extras pivot")...)
+        container = node_objects[node_idx]
+        container isa Union{AbstractCamera, DirectionalLight, SpotLight} &&
+            error("glTF node pivot on a camera or light node is not supported")
+        container.pivot = pivot
+        container.position = container.position - pivot
+        delete!(object_user_data(container), "pivot")
+        first_child = node_objects[_gltf_checked_node_index(
+            kids[1], length(gltf["nodes"]), "child")]
+        offset = first_child.position
+        first_child.position = Vec3()
+        first_child isa Union{AbstractCamera, DirectionalLight, SpotLight} &&
+            (first_child.target = first_child.target - offset)
     end
 
     scene_linked_nodes = Set{Int}()
@@ -16147,6 +16174,13 @@ geometry is de-indexed so that every triangle has its own corners carrying the
 triangle's face normal.
 Use [`load_glb`](@ref) for binary `.glb` containers whose first buffer is stored
 in the GLB BIN chunk.
+
+Object-valued node `extras` are merged into the node's
+[`object_user_data`](@ref) (GLTFLoader `assignExtrasToUserData`), and a node
+whose extras hold a `pivot` and that has children (the GLTFExporter pivot
+container, see [`save_gltf`](@ref)) gets that `pivot`, its position less the
+pivot and its first child's position zeroed (GLTFLoader.js:4309-4329); such a
+container that is a camera or light node raises.
 
 Texture coordinate sets are geometry attributes named by their position, as
 the FBX loader names them: `TEXCOORD_0` is `geo.uvs`, `TEXCOORD_1` is `:uv2`
@@ -17255,11 +17289,15 @@ function _gltfx_node!(w::_GLTFExportWriter, obj)
     obj isa _GLTFX_NODE_OBJECTS ||
         _gltfx_error("$(nameof(typeof(obj))) objects cannot be exported; it writes groups, bones, meshes, lines, points, cameras and directional, point and spot lights")
     _validate_object_transform(obj)
+    pivot = _object_pivot(obj)
+    pivot === nothing || return _gltfx_pivot_node!(w, obj, pivot)
     node = Dict{String,Any}()
     push!(w.nodes, node)
     idx = length(w.nodes) - 1
     w.node_index[obj] = idx
     isempty(obj.name) || (node["name"] = obj.name)
+    extras = _gltfx_user_extras(obj)
+    extras === nothing || (node["extras"] = extras)
     p, r, s = obj.position, obj.rotation, obj.scale
     (p.x, p.y, p.z) == (0.0, 0.0, 0.0) || (node["translation"] = Float64[p.x, p.y, p.z])
     aimed = obj isa Union{AbstractCamera, DirectionalLight, SpotLight} && !obj.rotation_driven
@@ -17290,6 +17328,61 @@ function _gltfx_node!(w::_GLTFExportWriter, obj)
         push!(children, _gltfx_node!(w, child))
     end
     isempty(children) || (node["children"] = children)
+    return idx
+end
+
+# GLTFExporter._processNodeWithPivotAsync (GLTFExporter.js:2570-2685): a
+# container node holds position + pivot, the rotation and the scale, with
+# `extras.pivot` for GLTFLoader to rebuild the pivot (GLTFLoader.js:4309-4329);
+# its one child holds -pivot, the mesh or camera, and the object's children,
+# so container * child = T(position) T(pivot) R S T(-pivot). Animations
+# target the container. Node types whose glTF data three.js would attach to
+# the wrong one of the two nodes (skins, joints, instancing, lights), and
+# target-aimed cameras, are refused.
+function _gltfx_pivot_node!(w::_GLTFExportWriter, obj, pivot::Vec3{Float64})
+    kind = nameof(typeof(obj))
+    obj isa Union{SkinnedMesh, Bone, InstancedMesh, AbstractLight} &&
+        _gltfx_error("$kind with a pivot cannot be exported; glTF pivot containers hold meshes, lines, points, cameras and groups")
+    obj isa AbstractCamera && !obj.rotation_driven &&
+        _gltfx_error("$kind aimed by its target cannot have a pivot; set rotation_driven=true")
+    container = Dict{String,Any}()
+    push!(w.nodes, container)
+    idx = length(w.nodes) - 1
+    w.node_index[obj] = idx
+    isempty(obj.name) || (container["name"] = obj.name)
+    p, r, s = obj.position, obj.rotation, obj.scale
+    t = (p.x + pivot.x, p.y + pivot.y, p.z + pivot.z)
+    t == (0.0, 0.0, 0.0) || (container["translation"] = Float64[t...])
+    if (r.x, r.y, r.z) != (0.0, 0.0, 0.0)
+        q = quat_normalize(quat_from_euler(r.x, r.y, r.z; order=r.order))
+        container["rotation"] = Float64[q.x, q.y, q.z, q.w]
+    end
+    (s.x, s.y, s.z) == (1.0, 1.0, 1.0) || (container["scale"] = Float64[s.x, s.y, s.z])
+    # three.js then replaces these extras by the user data (serializeUserData),
+    # losing the pivot on reload; the user data is merged in here instead.
+    extras = _gltfx_user_extras(obj)
+    extras === nothing && (extras = Dict{String,Any}())
+    haskey(extras, "pivot") &&
+        _gltfx_error("$kind $(repr(obj.name)) has a pivot and a user_data entry \"pivot\"; its glTF pivot container stores the pivot under that extras key")
+    extras["pivot"] = Float64[pivot.x, pivot.y, pivot.z]
+    container["extras"] = extras
+    child = Dict{String,Any}()
+    (pivot.x, pivot.y, pivot.z) == (0.0, 0.0, 0.0) ||
+        (child["translation"] = Float64[-pivot.x, -pivot.y, -pivot.z])
+    if obj isa _GLTFX_PRIMITIVE_OBJECTS
+        child["mesh"] = _gltfx_mesh!(w, obj)
+    elseif obj isa AbstractCamera
+        child["camera"] = _gltfx_camera!(w, obj)
+    end
+    push!(w.nodes, child)
+    child_idx = length(w.nodes) - 1
+    children = Int[]
+    for grandchild in get_children(obj)
+        is_visible(grandchild) || continue
+        push!(children, _gltfx_node!(w, grandchild))
+    end
+    isempty(children) || (child["children"] = children)
+    container["children"] = Int[child_idx]
     return idx
 end
 
@@ -17511,6 +17604,9 @@ function _gltfx_animation(w::_GLTFExportWriter, clip::AnimationClip)
         node === nothing &&
             _gltfx_error("animation $(repr(clip.name)) targets an object that is not exported")
         path, interpolation, output, ncomp = _gltfx_track_output(w, track)
+        # The container of a pivoted node holds position + pivot and no mesh.
+        _object_pivot(track.target) !== nothing && path in ("translation", "weights") &&
+            _gltfx_error("animation $(repr(clip.name)) animates the $path of an object with a pivot, which its glTF pivot container cannot store")
         # glTF 2.0 §5.5: a node and path are animated by at most one channel.
         (node, path) in targeted &&
             _gltfx_error("animation $(repr(clip.name)) animates the $path of one object twice")
@@ -17530,6 +17626,37 @@ function _gltfx_animation(w::_GLTFExportWriter, clip::AnimationClip)
 end
 
 # ---- JSON and document ----
+
+# GLTFExporter.serializeUserData (GLTFExporter.js:772-806): a node's non-empty
+# user data becomes its `extras` (a new top-level dictionary; nested values
+# are written as they are). three.js drops user data JSON cannot hold with a
+# warning; here it raises.
+function _gltfx_user_extras(obj::AbstractObject3D)
+    state = _object3d_state(obj)
+    data = state === nothing ? nothing : (@atomic state.user_data)
+    (data === nothing || isempty(data)) && return nothing
+    _gltfx_check_json_data(data, obj)
+    return Dict{String,Any}(data)
+end
+
+function _gltfx_check_json_data(x, obj::AbstractObject3D)
+    x isa Union{Nothing,Bool,Integer,AbstractString} && return nothing
+    x isa AbstractFloat && isfinite(x) && return nothing
+    if x isa AbstractVector
+        foreach(v -> _gltfx_check_json_data(v, obj), x)
+        return nothing
+    elseif x isa AbstractDict
+        for (k, v) in x
+            k isa AbstractString ||
+                _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) has a $(typeof(k)) key; glTF extras (JSON) keys are strings")
+            _gltfx_check_json_data(v, obj)
+        end
+        return nothing
+    end
+    _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) holds a $(typeof(x)) value, which glTF extras (JSON) cannot store")
+end
+
+_gltfx_json(io::IO, ::Nothing) = print(io, "null")
 
 function _gltfx_json(io::IO, x::AbstractString)
     isvalid(x) || _gltfx_error("strings must be valid UTF-8")
@@ -17682,6 +17809,21 @@ Exported:
   (GLTFExporter writes them as LINEAR with the key values only), and so do
   `BooleanKeyframeTrack`s and `StringKeyframeTrack`s (GLTFExporter skips
   them with a warning).
+- Object3D state: a node's `pivot` as GLTFExporter's pivot container
+  (GLTFExporter.js:2570-2685: a node at `position + pivot` with the rotation,
+  scale, name and `extras.pivot`, whose one child at `-pivot` holds the mesh or
+  camera and the object's children; `load_gltf` and GLTFLoader rebuild the
+  pivot). Animations target the container, so rotation and scale tracks of a
+  pivoted node are written; its translation and morph-weight tracks raise
+  (the container holds `position + pivot` and no mesh), as do pivots on
+  skinned meshes, bones, instanced meshes, lights and target-aimed cameras,
+  whose glTF data three.js attaches to the wrong one of the two nodes. A
+  node's non-empty [`object_user_data`](@ref) is written as its `extras`
+  (GLTFExporter `serializeUserData`; [`load_gltf`](@ref) merges node extras
+  back into the user data as GLTFLoader does); values JSON cannot hold raise
+  instead of dropping the whole user data with a warning, and on a pivot
+  container the user data is merged with `extras.pivot` (three.js replaces the
+  pivot by the user data, losing it on reload).
 
 Anything else raises an `ArgumentError` instead of being dropped: other
 objects and lights, sprites, LODs, toon, normal and shader materials,

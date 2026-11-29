@@ -425,7 +425,8 @@ export
     triangle_interpolation, frustum_intersects_object, frustum_intersects_sprite,
     mat4_rotation_from_euler, mat4_rotation_from_quaternion, mat4_scale,
     mat4_premultiply, quat_random, quat_from_proper_euler, normalize_component,
-    denormalize_component,
+    denormalize_component, object_uuid, object_user_data, object_animations,
+    get_objects_by_property,
 
     # Geometry and fonts
     earcut_triangulate, load_ttf, TTFLoader, compute_morphed_attributes,

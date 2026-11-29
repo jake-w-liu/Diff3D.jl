@@ -271,7 +271,7 @@ without one (user-defined nodes), `object_layers` initializes persistent
 channel-0 state.
 """
 function object_layers(obj::AbstractObject3D)
-    hasproperty(obj, :layers) && return getfield(obj, :layers)
+    hasfield(typeof(obj), :layers) && return getfield(obj, :layers)
     lock(_OBJECT_LAYER_LOCK)
     try
         _OBJECT_LAYER_STORE_USED[] = true
@@ -284,7 +284,7 @@ function object_layers(obj::AbstractObject3D)
 end
 
 function _object_layer_mask(obj::AbstractObject3D)
-    hasproperty(obj, :layers) && return getfield(obj, :layers).mask
+    hasfield(typeof(obj), :layers) && return getfield(obj, :layers).mask
     _OBJECT_LAYER_STORE_USED[] || return _DEFAULT_OBJECT_LAYER_MASK
     lock(_OBJECT_LAYER_LOCK)
     try

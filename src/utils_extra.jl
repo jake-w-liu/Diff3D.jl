@@ -1480,8 +1480,9 @@ function Base.iterate(it::_AncestorTraversal, node::AbstractObject3D=it.object)
     return parent, parent
 end
 
-# Object3D.copy (Object3D.js:1546-1580) into a Group: the transform, name,
-# visibility, render order and layers; then a clone of each child.
+# Object3D.copy (Object3D.js:1605-1652) into a Group: the transform, name,
+# visibility, render order, layers, `up`, `pivot`, user data and animations
+# (the group keeps its uuid); then a clone of each child.
 function _group_copy_object!(group::Group, source::AbstractObject3D)
     group.name = source.name
     group.position = get_position(source)
@@ -1490,6 +1491,7 @@ function _group_copy_object!(group::Group, source::AbstractObject3D)
     group.visible = is_visible(source)
     hasproperty(source, :render_order) && (group.render_order = source.render_order)
     _copy_object_layers!(group, source)
+    _copy_object3d_state!(group, source)
     _copy_object_children!(group, source, true)
     return group
 end
@@ -1506,8 +1508,9 @@ A `Group` with one `Mesh` per instance (three.js
 `SceneUtils.createMeshesFromInstancedMesh`): each mesh shares the geometry
 and material and takes the decomposed instance matrix as its position,
 rotation and scale. As in three.js, the group then copies the instanced
-mesh's own transform, name, visibility, render order and layers and receives
-a clone of each of its children; instance colors are not carried over.
+mesh's own transform, name, visibility, render order, layers, `up`, `pivot`,
+user data and animations and receives a clone of each of its children;
+instance colors are not carried over.
 """
 function create_meshes_from_instanced_mesh(instanced::InstancedMesh)
     _validate_instanced_mesh(instanced, "create_meshes_from_instanced_mesh")
@@ -1535,7 +1538,8 @@ merged group then becomes an unindexed geometry holding its corners'
 positions, normals, UVs and named vertex attributes (morph targets are not
 carried, as three.js copies only `geometry.attributes`), drawn with
 `mesh.material[material_index + 1]`. The group copies the mesh's transform,
-name, visibility, render order and layers and a clone of each child. A mesh
+name, visibility, render order, layers, `up`, `pivot`, user data and
+animations and a clone of each child. A mesh
 with a single material is returned unchanged, as three.js does. A group whose
 material index has no material gets a new `MeshBasicMaterial()`, as three.js
 `new Mesh( geometry, undefined )` falls back to its default material.
