@@ -75,7 +75,8 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     :Scene => """
         Scene(; background=Color3(0,0,0), fog=nothing, name="Scene",
               environment=nothing, environment_intensity=1.0,
-              environment_rotation=Euler())
+              environment_rotation=Euler(), background_intensity=1.0,
+              background_blurriness=0.0, background_rotation=Euler())
 
     Root render container. Stores children plus background and optional `Fog` or
     `FogExp2` configuration.
@@ -99,6 +100,24 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     [`equirectangular_to_cubemap`](@ref) before assigning it. `copy!` and `clone`
     copy the intensity and rotation and a clone of the environment, as three.js
     `Scene.copy` does.
+
+    `scene.background` is a `Color3`, or a [`Texture`](@ref) or [`CubeTexture`](@ref)
+    drawn behind the scene as WebGLBackground does (assigning a colour removes a
+    texture background). A `CubeTexture` is seen along each pixel's camera ray, with
+    the lookup direction rotated by the inverse of `scene.background_rotation` (an
+    `Euler`) and, for `scene.background_blurriness` in `(0, 1]`, taken from a
+    prefiltered copy (`generate_pmrem` levels packed as the faces' mipmaps, sampled
+    at mip `blurriness * 4`). Like `scene.environment` and Diff3D's Standard
+    materials, the cube is not mirrored in X (three.js mirrors it). An orthographic
+    camera sees the camera-centred unit box three.js draws, with the clear colour
+    (black) around it. A `Texture` fills the viewport, sampled through its UV
+    transform. Both are scaled by `scene.background_intensity`, are not fogged,
+    neither depth-tested nor written to depth, and the frame under them is cleared to
+    black. `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!` and
+    `save_webgl_html` draw it (the viewer tone maps it only when the texture is not
+    sRGB, as three.js does); `soft_render_scene` raises an `ArgumentError` for a
+    texture background. `copy!` and `clone` copy a clone of the texture and the
+    intensity, blurriness and rotation.
     """,
     :Group => """
         Group(; name="Group")

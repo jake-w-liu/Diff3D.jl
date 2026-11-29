@@ -282,3 +282,221 @@ end
     add!(rotated, _se_sphere(_se_metal()))
     @test occursin("uniform mat3 uEnvRotation", _se_page(rotated))
 end
+
+# ------------------------- Texture backgrounds -------------------------
+
+# 4x4 linear cells (row 1 is the top of the image), as the three.js page's
+# canvas texture (NearestFilter, ClampToEdge).
+function _se_cells(; kwargs...)
+    data = zeros(4, 4, 3)
+    for r in 0:3, c in 0:3
+        data[r + 1, c + 1, :] .= (0.1 + 0.25c, 0.15 + 0.2r, isodd(r + c) ? 0.9 : 0.2)
+    end
+    return Texture(data; colorspace=:linear, filter=:nearest, wrap_s=:clamp, wrap_t=:clamp,
+                   kwargs...)
+end
+
+# Camera at the origin looking at the corner where +x, +y and -z meet.
+function _se_corner_camera()
+    camera = PerspectiveCamera(fov=deg2rad(45.0), aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, 0.0)
+    look_at!(camera, Vec3(1.0, 0.8, -1.0))
+    return camera
+end
+
+function _se_ortho_camera()
+    camera = OrthographicCamera(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1,
+                                far=100.0)
+    camera.position = Vec3(0.2, 0.1, 4.0)
+    look_at!(camera, Vec3(0.2, 0.1, 0.0))
+    return camera
+end
+
+# Pixels (row, column) of the 64x64 oracles.
+const _SE_BG_POINTS = ((6, 6), (6, 59), (59, 6), (59, 59), (21, 41), (41, 21), (33, 33))
+
+function _se_check_pixels(bytes, expected; tolerance=1)
+    for ((row, col), want) in zip(_SE_BG_POINTS, expected)
+        want === nothing && continue
+        got = (bytes[row, col, 1], bytes[row, col, 2], bytes[row, col, 3])
+        @test maximum(abs.(got .- want)) <= tolerance
+    end
+end
+
+function _se_bg_bytes(scene, camera)
+    target = RenderTarget(64, 64)
+    render!(target, scene, camera; shading=:smooth)
+    return Int.(render_to_rgb8(target))
+end
+
+@testset "Scene background texture properties follow three.js Scene" begin
+    scene = Scene()
+    # Scene.js: backgroundBlurriness 0, backgroundIntensity 1, backgroundRotation zero.
+    @test scene.background_intensity === 1.0
+    @test scene.background_blurriness === 0.0
+    @test scene.background_rotation == Euler()
+    @test all(name -> name in propertynames(scene),
+              (:background, :background_intensity, :background_blurriness,
+               :background_rotation))
+    @test getfield(scene, :_scene) === nothing
+    cells = _se_cells()
+    scene.background = cells
+    @test scene.background === cells
+    cube = _se_cube(2)
+    scene.background = cube
+    @test scene.background === cube
+    # A colour replaces the texture.
+    scene.background = Color3(0.1, 0.2, 0.3)
+    @test scene.background == Color3(0.1, 0.2, 0.3)
+    scene.background_intensity = 2
+    @test scene.background_intensity === 2.0
+    scene.background_blurriness = 0.25
+    @test scene.background_blurriness === 0.25
+    scene.background_rotation = Euler(0.0, 1.0, 0.0, :YXZ)
+    @test scene.background_rotation == Euler(0.0, 1.0, 0.0, :YXZ)
+    @test_throws ArgumentError (scene.background_blurriness = 1.5)
+    @test_throws ArgumentError (scene.background_blurriness = -0.1)
+    @test_throws ArgumentError (scene.background_blurriness = NaN)
+    @test_throws ArgumentError (scene.background_intensity = Inf)
+    @test_throws ArgumentError (scene.background_rotation = Euler(NaN, 0.0, 0.0))
+    @test_throws ArgumentError (scene.background = Texture(zeros(1, 1, 1)))
+    keyword = Scene(background=cube, background_intensity=0.5, background_blurriness=0.2,
+                    background_rotation=Euler(0.1, 0.0, 0.0))
+    @test keyword.background === cube
+    @test (keyword.background_intensity, keyword.background_blurriness) == (0.5, 0.2)
+    @test keyword.background_rotation == Euler(0.1, 0.0, 0.0)
+    @test getfield(Scene(background_intensity=1.0, background_blurriness=0.0), :_scene) ===
+          nothing
+    # Scene.js copy: background.clone(), intensity, blurriness and rotation copied.
+    copied = clone(keyword)
+    @test copied.background isa CubeTexture && copied.background !== cube
+    @test copied.background.faces[2].data == cube.faces[2].data
+    @test (copied.background_intensity, copied.background_blurriness) == (0.5, 0.2)
+    @test copied.background_rotation == Euler(0.1, 0.0, 0.0)
+    dest = Scene(background=cells)
+    copy!(dest, Scene(background=Color3(0.4, 0.5, 0.6)))
+    @test dest.background == Color3(0.4, 0.5, 0.6)
+end
+
+@testset "CPU texture backgrounds match three.js r186 pixels" begin
+    # background.glsl.js: the texture through its uv transform, times intensity.
+    _se_check_pixels(_se_bg_bytes(Scene(background=_se_cells(), background_intensity=0.7),
+                                  _se_camera()),
+                     ((18, 27, 36), (152, 27, 161), (18, 134, 161), (152, 134, 36),
+                      (107, 62, 161), (62, 98, 161), (107, 98, 36)))
+    shifted = _se_cells(repeat=Vec2(2.0, 1.0), offset=Vec2(0.25, 0.0), wrap_s=:repeat)
+    _se_check_pixels(_se_bg_bytes(Scene(background=shifted), _se_camera()),
+                     ((89, 38, 230), (26, 38, 51), (89, 191, 51), (26, 191, 230),
+                      (153, 89, 230), (217, 140, 230), (89, 140, 230)))
+    # backgroundCube.glsl.js: the cube along each pixel's ray. The three.js page
+    # swaps its +x and -x face images (three.js mirrors cube backgrounds in x);
+    # the centre pixel sits on the corner where three faces meet and is left
+    # out (183 of 4096 pixels on face seams differ by more than 8 levels: the
+    # GPU filters across faces).
+    _se_check_pixels(_se_bg_bytes(Scene(background=_se_cube()), _se_corner_camera()),
+                     ((51, 51, 255), (51, 51, 255), (255, 51, 255), (255, 51, 51),
+                      (255, 51, 51), (255, 51, 255), nothing))
+    rotated = Scene(background=_se_cube(), background_rotation=Euler(0.3, 0.9, 0.2),
+                    background_intensity=0.5)
+    _se_check_pixels(_se_bg_bytes(rotated, _se_corner_camera()), ntuple(_ -> (128, 26, 26), 7))
+    # An orthographic camera sees the camera-centred unit box (BoxGeometry(1,1,1))
+    # and the black clear colour around it.
+    _se_check_pixels(_se_bg_bytes(Scene(background=_se_cube()), _se_ortho_camera()),
+                     ((0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (255, 51, 255),
+                      (255, 51, 255), (255, 51, 255)))
+    # Meshes draw over it (depthTest/depthWrite false, drawn first).
+    behind = Scene(background=_se_cube())
+    add!(behind, _se_sphere(MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0))))
+    _se_check_pixels(_se_bg_bytes(behind, _se_camera()),
+                     ((255, 51, 255), (255, 51, 255), (255, 51, 255), (255, 51, 255),
+                      (255, 0, 0), (255, 0, 0), (255, 0, 0)))
+    # backgroundBlurriness 0.5: Diff3D prefilters with its own `generate_pmrem`
+    # (5 levels, sampled at mip 2), not three.js's PMREMGenerator, so the blur
+    # differs: worst 46 levels over the image, mean 13.5.
+    blurred = _se_bg_bytes(Scene(background=_se_cube(), background_blurriness=0.5),
+                           _se_corner_camera())
+    _se_check_pixels(blurred, ((138, 51, 250), (137, 51, 173), (252, 51, 242), (252, 51, 66),
+                               (175, 51, 161), (242, 51, 218), (224, 51, 165)); tolerance=46)
+    sharp = _se_bg_bytes(Scene(background=_se_cube()), _se_corner_camera())
+    @test count(!=(0), blurred .- sharp) > 1000
+end
+
+@testset "Every CPU path draws the texture background" begin
+    camera = _se_corner_camera()
+    for background in (_se_cells(), _se_cube(8))
+        scene = Scene(background=background)
+        reference = _se_path_colors(_SE_PATHS[1][2], scene, camera)
+        @test reference != zeros(size(reference))
+        for (name, path) in _SE_PATHS[2:end]
+            name == "render_msaa!" && continue
+            @test _se_path_colors(path, scene, camera) == reference ||
+                  (println("background mismatch on $name"); false)
+        end
+        # render_msaa! renders at the sample resolution and averages: away from
+        # cell and face edges it matches the single-sample image.
+        msaa = _se_path_colors(_SE_PATHS[4][2], scene, camera)
+        @test isapprox(msaa[4, 4, :], reference[4, 4, :]; atol=1e-12)
+    end
+    @test_throws ArgumentError soft_render_scene(Scene(background=_se_cells()), camera, 8, 8)
+end
+
+@testset "Texture backgrounds follow viewports and scissors" begin
+    width, height = 30, 20
+    for background in (_se_cells(), _se_cube(8))
+        scene = Scene(background=background)
+        left = _se_camera()
+        right = _se_corner_camera()
+        viewports = [(0, 0, 14, 20), (14, 3, 16, 12)]
+        target = RenderTarget(width, height)
+        render!(target, scene, ArrayCamera([left, right], viewports))
+        # Each view shows the background as a render of the viewport alone
+        # (WebGLRenderer draws the background per sub-camera viewport); the
+        # rest is the black clear colour.
+        for (camera, (x, y, w, h)) in zip((left, right), viewports)
+            tile = RenderTarget(w, h)
+            render!(tile, scene, camera)
+            @test isapprox(target.color[(y + 1):(y + h), (x + 1):(x + w), :], tile.color;
+                           atol=1e-9)
+        end
+        @test target.color[1, 20, :] == [0.0, 0.0, 0.0]
+        # The scissor box limits the background like any clear.
+        scissored = RenderTarget(width, height)
+        clear!(scissored, Color3(0.5, 0.5, 0.5))
+        render!(scissored, scene, _se_camera(); scissor=(2, 3, 5, 4), scissor_test=true)
+        @test scissored.color[1, 1, :] == [0.5, 0.5, 0.5]
+        full = RenderTarget(width, height)
+        render!(full, scene, _se_camera())
+        @test scissored.color[4:7, 3:7, :] == full.color[4:7, 3:7, :]
+    end
+end
+
+@testset "Viewer export draws the texture background" begin
+    plain = Scene(background=Color3(0.2, 0.3, 0.4))
+    json = _SE._web_case_json(WebGLExportCase("p", "P", "", plain; camera=_se_camera()))
+    @test !occursin("backgroundTexture", json)
+    @test !occursin("drawBackgroundTexture", _se_page(plain))
+    # Viewer vs three.js r186 (antialias on both): exact for the texture,
+    # rotated, orthographic and occluded cases; 43 levels at face seams (mean
+    # 0.15) for the corner cube; the blurred case differs as the CPU one does
+    # (worst 46, mean 13.5).
+    for (background, kind) in ((_se_cells(), "2d"), (_se_cube(2), "cube"))
+        scene = Scene(background=Color3(0.2, 0.3, 0.4))
+        scene.background = background
+        scene.background_intensity = 0.5
+        json = _SE._web_case_json(WebGLExportCase("t", "T", "", scene; camera=_se_camera()))
+        # WebGLBackground clears with the renderer's clear colour under a texture.
+        @test occursin("\"background\":[0,0,0]", json)
+        @test occursin("\"backgroundTexture\":{\"intensity\":0.5,\"kind\":\"$kind\"", json)
+        # Tone mapped only when the texture is not sRGB (WebGLBackground.js
+        # `toneMapped = getTransfer( colorSpace ) !== SRGBTransfer`).
+        @test occursin("\"toneMapped\":true", json)
+        @test occursin("drawBackgroundTexture(active.backgroundTexture", _se_page(scene))
+    end
+    srgb = Scene(background=Texture(fill(0.5, 2, 2, 3); colorspace=:srgb))
+    @test occursin("\"toneMapped\":false",
+                   _SE._web_case_json(WebGLExportCase("s", "S", "", srgb; camera=_se_camera())))
+    blurred = Scene(background=_se_cube(8), background_blurriness=0.5)
+    json = _SE._web_case_json(WebGLExportCase("b", "B", "", blurred; camera=_se_camera()))
+    @test occursin("\"lod\":2", json)
+    @test occursin("\"minFilter\":\"linear_mipmap_linear\"", json)
+end

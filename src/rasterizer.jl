@@ -2047,10 +2047,12 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
 
     # Clear: full frame normally, or only the scissor box under scissor testing.
     if use_scissor
-        clear_rect!(rt, scene.background, xlo, xhi, ylo, yhi)
+        clear_rect!(rt, _scene_clear_color(scene), xlo, xhi, ylo, yhi)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, viewport, xlo, xhi, ylo, yhi)
 
     # Orthographic cameras project along a constant direction, so back-face
     # culling must test against that direction (the camera's backward axis)
@@ -2854,9 +2856,9 @@ function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
         throw(ArgumentError("ArrayCamera cameras and viewports lengths must match"))
     outer_scissor = scissor_test && scissor !== nothing
     if outer_scissor
-        clear_rect!(rt, scene.background, _scissor_bounds(rt, scissor)...)
+        clear_rect!(rt, _scene_clear_color(scene), _scissor_bounds(rt, scissor)...)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
     for (subcamera, viewport) in zip(camera.cameras, camera.viewports)
         sx, sy, sw, sh = viewport
@@ -3092,6 +3094,164 @@ end
 # Replace the drawables whose material takes the scene environment by render
 # proxies. A scene without an environment returns at once, allocation free.
 # `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
+# ------------------------- Scene background textures -------------------------
+# WebGLBackground.js (r186). A CubeTexture background is a unit box centred on
+# the camera (BoxGeometry(1, 1, 1), BackSide, depthTest and depthWrite off,
+# gl_Position.z = w, so nothing clips it): each pixel shows the cube along the
+# box point it sees, rotated by backgroundRotation (`textureCube(envMap,
+# backgroundRotation * vWorldDirection)`, the transpose of
+# makeRotationFromEuler). With backgroundBlurriness > 0 the cube is
+# prefiltered (PMREM) and sampled at roughness = blurriness. A Texture
+# background is a full-viewport quad sampling the texture at the viewport
+# coordinates through the texture's UV transform (background.glsl.js). Both
+# multiply by backgroundIntensity; neither is fogged, depth-tested or writes
+# depth. The colour buffer is cleared first with the renderer's clear colour,
+# black, which only an orthographic camera can see around the small box.
+
+# Levels of the prefiltered background, as `generate_pmrem` builds by default.
+const _BACKGROUND_PMREM_LEVELS = 5
+
+# The prefiltered background is computed once per cube and its pixel content.
+const _BACKGROUND_BLUR_LOCK = ReentrantLock()
+const _BACKGROUND_BLUR_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,Texture},UInt64,CubeTexture}}()
+
+# FNV-1a over every texel bit pattern and the filters of the six faces, so an
+# edited face invalidates the cached prefilter.
+function _background_cube_content_key(cube::CubeTexture)
+    h = 0xcbf29ce484222325
+    for face in cube.faces
+        h = (h ⊻ UInt64(objectid(face.filter))) * 0x00000100000001b3
+        @inbounds for x in face.data
+            h = (h ⊻ reinterpret(UInt64, x)) * 0x00000100000001b3
+        end
+    end
+    return h
+end
+
+# A CubeTexture whose faces hold PMREM level 0 with the rougher levels as
+# their mip chain, so `sample_cube_lod(cube, dir, r * (levels - 1))` equals
+# `sample_pmrem(pmrem, dir, r)` and the browser export can upload it as a
+# mipmapped cube map.
+function _background_blur_cube(cube::CubeTexture)
+    key = _background_cube_content_key(cube)
+    cached = lock(_BACKGROUND_BLUR_LOCK) do
+        get(_BACKGROUND_BLUR_CACHE, cube.faces[1], nothing)
+    end
+    if cached !== nothing
+        faces, cached_key, blurred = cached
+        faces === cube.faces && cached_key == key && return blurred
+    end
+    pmrem = generate_pmrem(cube; levels=_BACKGROUND_PMREM_LEVELS)
+    blurred = CubeTexture(ntuple(face -> begin
+        base = pmrem.levels[1].faces[face]
+        Texture(copy(base.data); wrap_s=:clamp, wrap_t=:clamp, filter=:bilinear,
+                min_filter=:linear_mipmap_linear, colorspace=base.colorspace,
+                mipmaps=Array{Float64,3}[pmrem.levels[l].faces[face].data
+                                         for l in 2:length(pmrem.levels)])
+    end, 6))
+    lock(_BACKGROUND_BLUR_LOCK) do
+        _BACKGROUND_BLUR_CACHE[cube.faces[1]] = (cube.faces, key, blurred)
+    end
+    return blurred
+end
+
+# The colour the frame is cleared with: the background colour, or the
+# renderer's clear colour (black, WebGLBackground.js `setClear( clearColor )`)
+# under a texture background.
+@inline _scene_clear_color(scene::Scene) =
+    _scene_background_texture(scene) === nothing ? getfield(scene, :background) :
+    Color3(0.0, 0.0, 0.0)
+
+# Fill the scissor box [xlo:xhi, ylo:yhi] with the scene's texture background
+# for a view drawn with `proj` (which includes any viewport mapping) and
+# `view` into the pixel rectangle `viewport` (`nothing`: the whole target).
+function _fill_scene_background!(rt::RenderTarget, scene::Scene, proj::Mat4, view::Mat4,
+                                 camera_position::Vec3, orthographic::Bool, viewport,
+                                 xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    background = _scene_background_texture(scene)
+    background === nothing && return rt
+    (xhi < xlo || yhi < ylo) && return rt
+    return _fill_background_texture!(rt, background, scene, proj, view, camera_position,
+                                      orthographic, viewport, xlo, xhi, ylo, yhi)
+end
+
+@inline function _write_background_pixel!(rt::RenderTarget, px::Int, py::Int, c::Color3)
+    @inbounds begin
+        rt.color[py, px, 1] = c.r
+        rt.color[py, px, 2] = c.g
+        rt.color[py, px, 3] = c.b
+    end
+    return nothing
+end
+
+function _fill_background_texture!(rt::RenderTarget, tex::Texture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    vx, vy, vw, vh = viewport === nothing ? (0, 0, rt.width, rt.height) : viewport
+    # background.glsl.js: the PlaneGeometry(2, 2) quad at gl_Position = (xy, 1, 1)
+    # covers the viewport with uv (0, 0) at its bottom-left corner.
+    for py in ylo:yhi, px in xlo:xhi
+        u = (px - 0.5 - vx) / vw
+        v = 1.0 - (py - 0.5 - vy) / vh
+        (0.0 <= u <= 1.0 && 0.0 <= v <= 1.0) || continue
+        _write_background_pixel!(rt, px, py, sample_texture_linear(tex, u, v) * intensity)
+    end
+    return rt
+end
+
+function _fill_background_texture!(rt::RenderTarget, cube::CubeTexture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    blurriness = _scene_background_blurriness(scene)
+    rotation = _scene_background_rotation(scene)
+    source = blurriness > 0 ? _background_blur_cube(cube) : cube
+    lod = blurriness * (_BACKGROUND_PMREM_LEVELS - 1)
+    rotated = _scene_default_rotation(rotation) ? nothing :
+              _RotatedEnvironmentMap(cube, rotation)
+    inverse = mat4_inverse(proj * view)
+    forward = -_camera_backward_from_view(view)
+    W, H = rt.width, rt.height
+    for py in ylo:yhi, px in xlo:xhi
+        nx = 2.0 * (px - 0.5) / W - 1.0
+        ny = 1.0 - 2.0 * (py - 0.5) / H
+        q = mat4_transform_vec4(inverse, Vec4(nx, ny, -1.0, 1.0))
+        near_point = Vec3(q.x / q.w, q.y / q.w, q.z / q.w)
+        dir = orthographic ?
+            _background_box_exit(near_point - camera_position, forward) :
+            near_point - camera_position
+        dir === nothing && continue
+        rotated === nothing || (dir = _environment_lookup(rotated, dir))
+        c = blurriness > 0 ? sample_cube_lod(source, dir, lod) : sample_cube(source, dir)
+        _write_background_pixel!(rt, px, py, c * intensity)
+    end
+    return rt
+end
+
+# An orthographic view ray (origin `o` relative to the box centre, direction
+# `d`) and the camera-centred unit box: the point where the ray's line leaves
+# the box, which is the back face the BackSide box draws there, or `nothing`
+# where the line misses the box.
+function _background_box_exit(o::Vec3, d::Vec3)
+    t_enter = -Inf
+    t_exit = Inf
+    for (oc, dc) in ((o.x, d.x), (o.y, d.y), (o.z, d.z))
+        if dc == 0
+            abs(oc) <= 0.5 || return nothing
+        else
+            t1 = (-0.5 - oc) / dc
+            t2 = (0.5 - oc) / dc
+            t_enter = max(t_enter, min(t1, t2))
+            t_exit = min(t_exit, max(t1, t2))
+        end
+    end
+    t_enter <= t_exit || return nothing
+    return o + d * t_exit
+end
+
 function _prepare_scene_environment!(objects::AbstractVector, scene::Scene,
                                      label::String)
     _scene_environment(scene) === nothing && return objects

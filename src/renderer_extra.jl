@@ -1760,10 +1760,12 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                         cache::RenderCache; shading::Symbol=:flat,
                         logarithmic_depth::Bool=false)
     shading === :flat || throw(ArgumentError("render_pooled! supports only :flat shading"))
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
     view = view_matrix(camera)
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,
                             _camera_log_depth_factor(camera, logarithmic_depth))
@@ -4627,9 +4629,11 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         end
         cache
     end
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
+    _fill_scene_background!(rt, scene, proj, view_matrix(camera), camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     view = view_matrix(camera)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,

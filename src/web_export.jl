@@ -189,7 +189,7 @@ function _web_output_color_space_id(output_color_space::Symbol)
 end
 
 function _validate_webgl_export_case(case::WebGLExportCase)
-    _validated_scene_color(case.scene.background, "Scene background")
+    _validated_scene_color(getfield(case.scene, :background), "Scene background")
     _validate_fog(case.scene.fog)
     _web_case_vec3(case.target, "target")
     _web_case_positive(case.radius, "radius")
@@ -4482,7 +4482,8 @@ function _web_write_case_json_parts(io::IO, case::WebGLExportCase,
     write(io, ",\"subtitle\":")
     _js_write_str(io, case.subtitle)
     write(io, ",\"background\":")
-    _js_write_color(io, case.scene.background, num_buf)
+    _js_write_color(io, _scene_clear_color(case.scene), num_buf)
+    _web_write_background_texture_json(io, case.scene, num_buf)
     write(io, ",\"fog\":")
     write(io, _web_fog_json(case.scene.fog))
     write(io, ",\"target\":")
@@ -6487,6 +6488,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
     get(viewer_features, :environment_rotation, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ENVIRONMENT_ROTATION_REWRITES...))
+    get(viewer_features, :background_texture, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_BACKGROUND_TEXTURE_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6915,7 +6918,87 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
 
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
-                                 zero_length_clips=false, environment_rotation=false)
+                                 zero_length_clips=false, environment_rotation=false,
+                                 background_texture=false)
+
+# Scene texture backgrounds (WebGLBackground.js, backgroundCube.glsl.js,
+# background.glsl.js): after each view's clear, a full-viewport triangle draws
+# the case's `backgroundTexture` with depth test and depth writes off. A cube
+# is sampled along the camera ray through the pixel (for an orthographic
+# camera, where that ray's line leaves the camera-centred unit box, the back
+# face three.js's BackSide box shows; pixels the box misses keep the clear
+# colour) times `rotation`, at mip `lod` of the prefiltered cube when blurred;
+# a texture is sampled at the viewport coordinate through its UV transform.
+# Both are scaled by the intensity and tone mapped only when the texture is
+# not sRGB (material.toneMapped = getTransfer(colorSpace) !== SRGBTransfer).
+# Only exports with a texture background get these rewrites.
+const _WEB_BACKGROUND_TEXTURE_REWRITES = (
+    "  function initGLResources(){\n" =>
+        "  let backgroundProgram=null, backgroundQuad=null;\n" *
+        "  const BACKGROUND_VSH=\"attribute vec2 aPosition; varying vec2 vNdc; void main(){ vNdc=aPosition; gl_Position=vec4(aPosition,1.0,1.0); }\";\n" *
+        "  function backgroundFragmentShader(){ return (textureLodExt?\"#extension GL_EXT_shader_texture_lod : enable\\n\":\"\")+\"#ifdef GL_FRAGMENT_PRECISION_HIGH\\nprecision highp float;\\n#else\\nprecision mediump float;\\n#endif\\n\"+\n" *
+        "    \"varying vec2 vNdc; uniform float uKind, uOrtho, uIntensity, uLod, uSrgb, uToneMapped, uToneExposure; uniform int uToneMapping, uOutputColorSpace; uniform samplerCube uCube; uniform sampler2D uTex; uniform mat4 uInvPV; uniform vec3 uEye, uForward; uniform mat3 uRot, uUvTransform;\"+\n" *
+        "    \"vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); }\"+\n" *
+        "    \"vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; }\"+\n" *
+        "    \"vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); }\"+\n" *
+        "    \"void main(){ vec3 c; if(uKind<1.5){ vec4 q=uInvPV*vec4(vNdc,-1.0,1.0); vec3 o=q.xyz/q.w-uEye, d=o; if(uOrtho>0.5){ vec3 f=uForward+vec3(1e-9)*vec3(equal(uForward,vec3(0.0))); vec3 t1=(vec3(-0.5)-o)/f, t2=(vec3(0.5)-o)/f, lo=min(t1,t2), hi=max(t1,t2); float tin=max(max(lo.x,lo.y),lo.z), tout=min(min(hi.x,hi.y),hi.z); if(tin>tout) discard; d=o+f*tout; } d=uRot*d;\"+\n" *
+        "    (textureLodExt?\" c=textureCubeLodEXT(uCube,d,uLod).rgb;\":\" c=textureCube(uCube,d).rgb;\")+\n" *
+        "    \" } else { vec2 uv=(uUvTransform*vec3((vNdc+1.0)*0.5,1.0)).xy; c=texture2D(uTex,uv).rgb; } if(uSrgb>0.5) c=srgbToLinear(c); c*=uIntensity; if(uToneMapped>0.5) c=toneMap(c); gl_FragColor=vec4(outputColor(c),1.0); }\"; }\n" *
+        "  function drawBackgroundTexture(b,state,tm){\n" *
+        "    const cube=b.kind===\"cube\", ct=cube?makeCubeTexture(b.env):null, tex=cube?null:makeTexture(b.texture);\n" *
+        "    if(cube?!ct:!tex) return;\n" *
+        "    if(!backgroundProgram){ backgroundProgram=program(BACKGROUND_VSH,backgroundFragmentShader()); backgroundQuad=buf([-1,-1,3,-1,-1,3]); }\n" *
+        "    const p=backgroundProgram, v=state.view, ortho=!!(state.camera&&state.camera.type===\"orthographic\");\n" *
+        "    useProgram(p); setBlending(false); setDepthTest(false); setDepthMask(false);\n" *
+        "    initAttribs(); attrib(p,\"aPosition\",backgroundQuad,2); disableUnusedAttribs();\n" *
+        "    // The cube and 2D samplers stay on different units (WebGL rejects a draw whose samplers of\n" *
+        "    // two types share one).\n" *
+        "    uniform1i(p,\"uCube\",0); uniform1i(p,\"uTex\",1);\n" *
+        "    if(cube) bindTextureUnit(0,gl.TEXTURE_CUBE_MAP,ct.texture); else { bindTextureUnit(1,gl.TEXTURE_2D,tex); uniformTexMatrix(p,\"uUvTransform\",b.texture); }\n" *
+        "    uniform1f(p,\"uKind\",cube?1:2); uniform1f(p,\"uOrtho\",ortho?1:0); uniform1f(p,\"uIntensity\",b.intensity); uniform1f(p,\"uLod\",b.lod||0);\n" *
+        "    const srgbSource=cube?(b.env.faces[0]&&b.env.faces[0].colorspace):b.texture.colorspace; uniform1f(p,\"uSrgb\",srgbSource===\"srgb\"?1:0);\n" *
+        "    uniform1f(p,\"uToneMapped\",b.toneMapped?1:0); uniform1i(p,\"uToneMapping\",tm.mode); uniform1f(p,\"uToneExposure\",tm.exposure); uniform1i(p,\"uOutputColorSpace\",tm.output);\n" *
+        "    uniformMat4(p,\"uInvPV\",M4.inv(M4.mul(state.proj,v))); uniform3v(p,\"uEye\",state.eye); uniform3v(p,\"uForward\",[-v[2],-v[6],-v[10]]);\n" *
+        "    uniformMat3(p,\"uRot\",b.rotation||[1,0,0,0,1,0,0,0,1]);\n" *
+        "    gl.drawArrays(gl.TRIANGLES,0,3); setDepthMask(true); setDepthTest(true);\n" *
+        "  }\n" *
+        "  function initGLResources(){\n    backgroundProgram=null; backgroundQuad=null;\n",
+    "  function resetTextureUploads(c){\n" =>
+        "  function resetTextureUploads(c){\n" *
+        "    const bt=c.backgroundTexture; if(bt){ if(bt.env) delete bt.env.__webglCubeTexture; if(bt.texture) delete bt.texture.__webglTexture; }\n",
+    "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); currentDrawCamera=state.camera;" =>
+        "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); if(active.backgroundTexture) drawBackgroundTexture(active.backgroundTexture,state,tm); currentDrawCamera=state.camera;",
+)
+
+# The texture background of a case (`Scene.background` holding a Texture or
+# CubeTexture), written only when the scene has one.
+function _web_write_background_texture_json(io::IO, scene::Scene, num_buf::Vector{UInt8})
+    background = _scene_background_texture(scene)
+    background === nothing && return nothing
+    write(io, ",\"backgroundTexture\":{\"intensity\":")
+    _js_write_num(io, _scene_background_intensity(scene), num_buf)
+    if background isa CubeTexture
+        blurriness = _scene_background_blurriness(scene)
+        source = blurriness > 0 ? _background_blur_cube(background) : background
+        write(io, ",\"kind\":\"cube\",\"env\":")
+        _web_write_env_json(io, source, num_buf)
+        write(io, ",\"lod\":")
+        _js_write_num(io, blurriness * (_BACKGROUND_PMREM_LEVELS - 1), num_buf)
+        # backgroundRotation: the transpose of the rotation, column-major.
+        r = _RotatedEnvironmentMap(background, _scene_background_rotation(scene)).rotation
+        write(io, ",\"rotation\":")
+        _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
+        colorspace = background.faces[1].colorspace
+    else
+        write(io, ",\"kind\":\"2d\",\"texture\":")
+        _web_write_texture_json(io, background, num_buf)
+        colorspace = background.colorspace
+    end
+    write(io, ",\"toneMapped\":")
+    write(io, _texture_colorspace_symbol(colorspace) === :srgb ? "false" : "true")
+    write(io, '}')
+    return nothing
+end
 
 # Scene.environmentRotation (WebGLMaterials.js:245, envmap_physical_pars_fragment
 # `envMapRotation * reflectVec`): every environment lookup of the mesh program
@@ -6947,10 +7030,11 @@ end
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
     camera_offsets = false
-    bezier = zero_length = environment_rotation = false
+    bezier = zero_length = environment_rotation = background_texture = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         environment_rotation |= _scene_render_environment(case.scene) isa _RotatedEnvironmentMap
+        background_texture |= _scene_background_texture(case.scene) !== nothing
         camera_offsets |= _web_camera_has_offset(case.camera)
         for clip in case.animations
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
@@ -6965,7 +7049,7 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
             bezier_tracks=bezier, zero_length_clips=zero_length,
-            environment_rotation=environment_rotation)
+            environment_rotation=environment_rotation, background_texture=background_texture)
 end
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
@@ -7028,7 +7112,7 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
-    environment_rotation = false
+    environment_rotation = background_texture = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7050,6 +7134,9 @@ function _web_data_viewer_features(data_json::AbstractString)
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
             obj isa AbstractDict && haskey(obj, "envRotation") && (environment_rotation = true)
         end
+        if case isa AbstractDict && get(case, "backgroundTexture", nothing) isa AbstractDict
+            background_texture = true
+        end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
             zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
@@ -7063,7 +7150,8 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length, environment_rotation=environment_rotation)
+            zero_length_clips=zero_length, environment_rotation=environment_rotation,
+            background_texture=background_texture)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

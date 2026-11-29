@@ -39,17 +39,24 @@ _Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP,
 const _OBJECT3D_FIELD_DEFAULTS = (nothing,)
 
 # three.js Scene state that Diff3D scenes did not have before 2.1 (Scene.js:
-# `environment`, `environmentIntensity`, `environmentRotation`). Like
-# `_Object3DState` it lives out of line and is created on first assignment.
-# `environment` is a `CubeTexture` or `nothing` (typed `Any`: textures load
-# after the scene graph; the setter validates it).
+# `environment`, `environmentIntensity`, `environmentRotation`, a texture
+# `background`, `backgroundIntensity`, `backgroundBlurriness`,
+# `backgroundRotation`). Like `_Object3DState` it lives out of line and is
+# created on first assignment. `environment` is a `CubeTexture` or `nothing`
+# and `background_texture` a `Texture`, a `CubeTexture` or `nothing` (typed
+# `Any`: textures load after the scene graph; the setters validate them). A
+# colour background stays in the Scene's `background` field.
 mutable struct _SceneState
     environment::Any
     environment_intensity::Float64
     environment_rotation::Euler{Float64}
+    background_texture::Any
+    background_intensity::Float64
+    background_blurriness::Float64
+    background_rotation::Euler{Float64}
 end
 
-_SceneState() = _SceneState(nothing, 1.0, Euler())
+_SceneState() = _SceneState(nothing, 1.0, Euler(), nothing, 1.0, 0.0, Euler())
 
 mutable struct Object3D <: AbstractObject3D
     position::Vec3{Float64}
@@ -389,20 +396,33 @@ Scene(args::Vararg{Any,11}) = Scene(args..., Layers())
 
 function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene",
                environment=nothing, environment_intensity=1.0,
-               environment_rotation=Euler())
+               environment_rotation=Euler(), background_intensity=1.0,
+               background_blurriness=0.0, background_rotation=Euler())
     fog === nothing || fog isa AbstractFog ||
         throw(ArgumentError("Scene fog must be nothing, Fog, or FogExp2"))
     _validate_fog(fog)
+    textured = _scene_texture_background(background)
+    color = textured ? Color3(0.0, 0.0, 0.0) :
+            _validated_scene_color(background, "Scene background")
     scene = Scene(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
-                  nothing, AbstractObject3D[], true, name, _next_id(),
-                  _validated_scene_color(background, "Scene background"), fog)
+                  nothing, AbstractObject3D[], true, name, _next_id(), color, fog)
+    textured && (scene.background = background)
     environment === nothing || (scene.environment = environment)
     _scene_default_intensity(environment_intensity) ||
         (scene.environment_intensity = environment_intensity)
     _scene_default_rotation(environment_rotation) ||
         (scene.environment_rotation = environment_rotation)
+    _scene_default_intensity(background_intensity) ||
+        (scene.background_intensity = background_intensity)
+    (background_blurriness isa Real && !(background_blurriness isa Bool) &&
+     iszero(background_blurriness)) ||
+        (scene.background_blurriness = background_blurriness)
+    _scene_default_rotation(background_rotation) ||
+        (scene.background_rotation = background_rotation)
     return scene
 end
+
+_scene_texture_background(value) = value isa Texture || value isa CubeTexture
 
 # A keyword equal to the three.js default leaves the out-of-line state uncreated.
 _scene_default_intensity(value) = value isa Real && !(value isa Bool) && value == 1
@@ -421,11 +441,14 @@ set_parent!(o::Scene, p) = (o.parent = p)
 # ------------------------- Scene state -------------------------
 
 # Scene properties held in `_SceneState` (three.js Scene.js).
-const _SCENE_STATE_PROPERTIES = (:environment, :environment_intensity, :environment_rotation)
+const _SCENE_STATE_PROPERTIES = (:environment, :environment_intensity, :environment_rotation,
+                                 :background_intensity, :background_blurriness,
+                                 :background_rotation)
 
 @inline _scene_state_property(name::Symbol) =
     name === :environment || name === :environment_intensity ||
-    name === :environment_rotation
+    name === :environment_rotation || name === :background_intensity ||
+    name === :background_blurriness || name === :background_rotation
 
 @inline _scene_state(scene::Scene) = getfield(scene, :_scene)::Union{Nothing,_SceneState}
 
@@ -442,12 +465,14 @@ Base.propertynames(scene::Scene, private::Bool=false) =
 
 @inline function Base.getproperty(scene::Scene, name::Symbol)
     _scene_state_property(name) && return _scene_property(scene, name)
+    name === :background && return _scene_background(scene)
     _object3d_state_property(scene, name) && return _object3d_property(scene, name)
     return getfield(scene, name)
 end
 
 @inline function Base.setproperty!(scene::Scene, name::Symbol, value)
     _scene_state_property(name) && return _set_scene_property!(scene, name, value)
+    name === :background && return _set_scene_background!(scene, value)
     _object3d_state_property(scene, name) && return _set_object3d_property!(scene, name, value)
     return setfield!(scene, name, convert(fieldtype(Scene, name), value))
 end
@@ -455,7 +480,10 @@ end
 @inline function _scene_property(scene::Scene, name::Symbol)
     name === :environment && return _scene_environment(scene)
     name === :environment_intensity && return _scene_environment_intensity(scene)
-    return _scene_environment_rotation(scene)
+    name === :environment_rotation && return _scene_environment_rotation(scene)
+    name === :background_intensity && return _scene_background_intensity(scene)
+    name === :background_blurriness && return _scene_background_blurriness(scene)
+    return _scene_background_rotation(scene)
 end
 
 function _set_scene_property!(scene::Scene, name::Symbol, value)
@@ -466,11 +494,53 @@ function _set_scene_property!(scene::Scene, name::Symbol, value)
     elseif name === :environment_intensity
         _scene_state!(scene).environment_intensity =
             _validated_scene_intensity(value, "Scene environment_intensity")
-    else
+    elseif name === :environment_rotation
         _scene_state!(scene).environment_rotation =
             _validated_scene_rotation(value, "Scene environment_rotation")
+    elseif name === :background_intensity
+        _scene_state!(scene).background_intensity =
+            _validated_scene_intensity(value, "Scene background_intensity")
+    elseif name === :background_blurriness
+        blurriness = _validated_scene_intensity(value, "Scene background_blurriness")
+        0 <= blurriness <= 1 ||
+            throw(ArgumentError("Scene background_blurriness must be in [0, 1]"))
+        _scene_state!(scene).background_blurriness = blurriness
+    else
+        _scene_state!(scene).background_rotation =
+            _validated_scene_rotation(value, "Scene background_rotation")
     end
     return value
+end
+
+# `scene.background`: the texture background when one is set (three.js
+# `Scene.background` holding a Texture or CubeTexture), else the colour.
+function _scene_background(scene::Scene)
+    texture = _scene_background_texture(scene)
+    return texture === nothing ? getfield(scene, :background) : texture
+end
+
+# Assigning a Texture or CubeTexture sets the texture background; assigning a
+# colour sets the colour and removes any texture background.
+function _set_scene_background!(scene::Scene, value)
+    if _scene_texture_background(value)
+        _validated_scene_background_texture(value)
+        _scene_state!(scene).background_texture = value
+        return value
+    end
+    setfield!(scene, :background, convert(fieldtype(Scene, :background), value))
+    state = _scene_state(scene)
+    state === nothing || (state.background_texture = nothing)
+    return value
+end
+
+function _validated_scene_background_texture(texture)
+    faces = texture isa CubeTexture ? texture.faces : (texture,)
+    for face in faces
+        data = face.data
+        (size(data, 1) > 0 && size(data, 2) > 0 && size(data, 3) >= 3) ||
+            throw(ArgumentError("Scene background texture data must be non-empty with at least 3 channels"))
+    end
+    return texture
 end
 
 @noinline _throw_scene_environment() = throw(ArgumentError(
@@ -521,15 +591,36 @@ end
     return state === nothing ? Euler() : state.environment_rotation
 end
 
+@inline function _scene_background_texture(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? nothing : state.background_texture
+end
+
+@inline function _scene_background_intensity(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 1.0 : state.background_intensity
+end
+
+@inline function _scene_background_blurriness(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 0.0 : state.background_blurriness
+end
+
+@inline function _scene_background_rotation(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? Euler() : state.background_rotation
+end
+
 # Object3D.copy, then the Scene part of three.js Scene.copy.
 function _copy_object3d_state!(dest::Scene, source::Scene)
     invoke(_copy_object3d_state!, Tuple{AbstractObject3D,AbstractObject3D}, dest, source)
     return _copy_scene_state!(dest, source)
 end
 
-# three.js Scene.copy (Scene.js): a source environment is cloned into the
-# destination (a destination keeps its own when the source has none), and the
-# intensity and rotation are copied.
+# three.js Scene.copy (Scene.js): a source background and environment are
+# cloned into the destination (a destination keeps its own environment when
+# the source has none; the colour background field is copied with the other
+# fields), and the intensities, blurriness and rotations are copied.
 function _copy_scene_state!(dest::Scene, source::Scene)
     from = _scene_state(source)
     (from === nothing && _scene_state(dest) === nothing) && return dest
@@ -537,11 +628,20 @@ function _copy_scene_state!(dest::Scene, source::Scene)
     if from === nothing
         to.environment_intensity = 1.0
         to.environment_rotation = Euler()
+        to.background_texture = nothing
+        to.background_intensity = 1.0
+        to.background_blurriness = 0.0
+        to.background_rotation = Euler()
         return dest
     end
     from.environment === nothing || (to.environment = clone(from.environment))
     to.environment_intensity = from.environment_intensity
     to.environment_rotation = from.environment_rotation
+    to.background_texture = from.background_texture === nothing ? nothing :
+                            clone(from.background_texture)
+    to.background_intensity = from.background_intensity
+    to.background_blurriness = from.background_blurriness
+    to.background_rotation = from.background_rotation
     return dest
 end
 
