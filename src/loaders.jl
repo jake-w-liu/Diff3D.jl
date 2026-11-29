@@ -24,6 +24,63 @@ function _skip_utf8_bom!(io::IO)
     return io
 end
 
+# ---------------------- Missing external textures ----------------------
+# The scene loaders that read texture files (FBX, Collada, KMZ, LWO, 3DS, OBJ
+# with MTL, glTF, USD) take `missing_textures = :error | :skip`. three.js loads
+# the model when a texture file is not there and leaves that texture empty;
+# `:skip` does the same and records what it skipped.
+
+"""
+    MissingTexture(slot, reference, path)
+
+A texture a scene loader left out because its file does not exist, recorded
+when the loader is called with `missing_textures=:skip`. `slot` is the
+material field that was left empty (such as `:map` or `:normal_map`),
+`reference` the texture path as the model file writes it, and `path` the
+file Diff3D looked for (for an archive, the entry name it looked up).
+
+The loaders that return an asset ([`FBXAsset`](@ref), [`ColladaAsset`](@ref),
+[`LWOAsset`](@ref), [`GLTFAsset`](@ref), [`USDAsset`](@ref)) list these in
+the asset's `missing_textures` field. Every loader that reads texture files
+also accepts `missing_texture_report`, a `Vector{MissingTexture}` it appends
+the records to; that is the only report of the loaders that return a scene
+node, a geometry tuple or a material dictionary (`load_gltf`, `load_glb`,
+`load_obj_scene`, `load_obj_groups`, `load_mtl`, `load_3ds`). Each distinct
+`(slot, reference, path)` is recorded once.
+"""
+struct MissingTexture
+    slot::Symbol
+    reference::String
+    path::String
+end
+
+# The skipping context a loader threads through its texture reads: nothing
+# for `missing_textures=:error`.
+struct _MissingTextures
+    list::Vector{MissingTexture}                      # this load's records
+    report::Union{Nothing,Vector{MissingTexture}}     # the caller's vector
+end
+
+function _missing_textures_context(mode, report::Union{Nothing,Vector{MissingTexture}})
+    (mode === :error || mode === :skip) ||
+        throw(ArgumentError("missing_textures must be :error or :skip, got $(repr(mode))"))
+    mode === :error && return nothing
+    return _MissingTextures(MissingTexture[], report)
+end
+
+# The records of a load, for an asset's `missing_textures` field.
+_missing_textures_list(::Nothing) = MissingTexture[]
+_missing_textures_list(ctx::_MissingTextures) = ctx.list
+
+function _record_missing_texture!(ctx::_MissingTextures, slot::Symbol,
+                                  reference::AbstractString, path::AbstractString)
+    entry = MissingTexture(slot, String(reference), String(path))
+    entry in ctx.list && return nothing
+    push!(ctx.list, entry)
+    ctx.report === nothing || push!(ctx.report, entry)
+    return nothing
+end
+
 function _compute_vertex_normals_scaled!(
         acc::Vector{Float64}, geo::BufferGeometry, degenerate_normal::Vec3)
     fill!(acc, 0.0)
@@ -1166,7 +1223,8 @@ function _obj_primitive_vertices!(out::Vector{Int}, line::AbstractString, nverts
 end
 
 function _obj_load(path::String, groups::Bool,
-                   scene::Union{Nothing,_OBJSceneRecords}=nothing)
+                   scene::Union{Nothing,_OBJSceneRecords}=nothing,
+                   missing::Union{Nothing,_MissingTextures}=nothing)
     verts = Float64[]            # v
     file_uvs = Float64[]         # vt
     file_normals = Float64[]     # vn
@@ -1295,7 +1353,7 @@ function _obj_load(path::String, groups::Bool,
         elseif groups && tag == "mtllib"
             _obj_required_arg(parts, tag_state[2],
                               "OBJ mtllib requires a material library path")
-            _obj_load_mtllib!(materials, dir, _mtl_rest_of_line(line, tag))
+            _obj_load_mtllib!(materials, dir, _mtl_rest_of_line(line, tag), missing)
         elseif groups && tag == "usemtl"
             _obj_required_arg(parts, tag_state[2], "OBJ usemtl requires a material name")
             cur_mtl = String(_mtl_rest_of_line(line, tag))

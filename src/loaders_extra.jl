@@ -4556,15 +4556,22 @@ end
 _mtl_rest_of_line(line::AbstractString, tag::AbstractString) =
     strip(SubString(line, ncodeunits(tag) + 1))
 
+# The texture of a map statement, or nothing for a file that does not exist
+# under missing_textures=:skip (TextureLoader fails; the texture stays empty).
 function _mtl_texture(dir::String, line::AbstractString, label::String,
-                      colorspace::Symbol)
+                      colorspace::Symbol, missing::Union{Nothing,_MissingTextures}=nothing,
+                      slot::Symbol=:map)
     tokens = split(line)
     texpath = _mtl_texture_path(tokens)
     isempty(texpath) && error("MTL $label requires a texture path")
     scale = _mtl_texture_option(tokens, "-s", 1.0, label)
     offset = _mtl_texture_option(tokens, "-o", 0.0, label)
-    return TextureLoader(isabspath(texpath) ? texpath : joinpath(dir, texpath);
-                         colorspace=colorspace, repeat=scale, offset=offset)
+    file = isabspath(texpath) ? texpath : joinpath(dir, texpath)
+    if missing !== nothing && !isfile(file)
+        _record_missing_texture!(missing, slot, texpath, file)
+        return nothing
+    end
+    return TextureLoader(file; colorspace=colorspace, repeat=scale, offset=offset)
 end
 
 function _mtl_texture_option(tokens, option::String, default::Float64, label::String)
@@ -4635,28 +4642,30 @@ _MTLState(name::String) =
     _MTLState(name, Color3(1.0, 1.0, 1.0), nothing, Color3(0.0, 0.0, 0.0),
               30.0, 1.0, false, 0.0, false, false, "", "", "", "", "")
 
-function _mtl_flush!(mats::Dict{String,MeshPhongMaterial}, st::_MTLState, dir::String)
+function _mtl_flush!(mats::Dict{String,MeshPhongMaterial}, st::_MTLState, dir::String,
+                     missing::Union{Nothing,_MissingTextures}=nothing)
     isempty(st.name) && return mats
     opacity, translucent = _mtl_opacity(st.name, st.has_dissolve, st.dissolve,
                                         st.has_transmission, st.transmission,
                                         st.transmission_first)
-    texture(line, label, colorspace) =
-        isempty(line) ? nothing : _mtl_texture(dir, line, label, colorspace)
-    alpha_map = texture(st.map_d, "map_d", :linear)
+    texture(line, label, colorspace, slot) =
+        isempty(line) ? nothing : _mtl_texture(dir, line, label, colorspace, missing, slot)
+    alpha_map = texture(st.map_d, "map_d", :linear, :alpha_map)
     mats[st.name] = MeshPhongMaterial(
         color=_mtl_linear_color(st.kd),
         specular=st.ks === nothing ? _MTL_DEFAULT_SPECULAR : _mtl_linear_color(st.ks),
         emissive=_mtl_linear_color(st.ke), shininess=st.ns, opacity=opacity,
-        transparent=(translucent || alpha_map !== nothing),
-        map=texture(st.map_kd, "map_Kd", :srgb),
-        specular_map=texture(st.map_ks, "map_Ks", :linear),
-        emissive_map=texture(st.map_ke, "map_Ke", :srgb),
-        normal_map=texture(st.norm, "norm", :linear), alpha_map=alpha_map)
+        # MTLLoader sets transparent for map_d whether or not its image loads.
+        transparent=(translucent || !isempty(st.map_d)),
+        map=texture(st.map_kd, "map_Kd", :srgb, :map),
+        specular_map=texture(st.map_ks, "map_Ks", :linear, :specular_map),
+        emissive_map=texture(st.map_ke, "map_Ke", :srgb, :emissive_map),
+        normal_map=texture(st.norm, "norm", :linear, :normal_map), alpha_map=alpha_map)
     return mats
 end
 
 """
-    load_mtl(path) -> Dict{String, MeshPhongMaterial}
+    load_mtl(path; missing_textures=:error, missing_texture_report=nothing) -> Dict{String, MeshPhongMaterial}
 
 Parse a Wavefront .mtl file like three.js `MTLLoader`: keywords are
 case-insensitive and `newmtl` names are the rest of the line. Reads `Kd`
@@ -4672,8 +4681,21 @@ converts them. As in `MTLLoader`, the last statement of each kind wins, and
 only that map's texture is loaded; texture `-s` and `-o` options set the
 texture `repeat` and `offset`. Other statements, such as `Ka`, `illum`,
 `bump`, and `disp`, are ignored.
+
+A texture file that does not exist raises the error of [`TextureLoader`](@ref)
+reading it by default (`missing_textures=:error`). With
+`missing_textures=:skip` that map is left empty (as three.js ends up with a
+texture whose image failed to load; `map_d` still makes the material
+transparent, as in `MTLLoader`) and a [`MissingTexture`](@ref) is appended to
+`missing_texture_report` when that is a `Vector{MissingTexture}`. Any other
+`missing_textures` value raises an `ArgumentError`.
 """
-function load_mtl(path::String)
+function load_mtl(path::String; missing_textures=:error,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    return _load_mtl(path, _missing_textures_context(missing_textures, missing_texture_report))
+end
+
+function _load_mtl(path::String, missing::Union{Nothing,_MissingTextures})
     mats = Dict{String, MeshPhongMaterial}()
     sizehint!(mats, max(0, filesize(path) ÷ 80))
     dir = dirname(path)
@@ -4689,7 +4711,7 @@ function load_mtl(path::String)
             tag_state === nothing && continue
             tag = tag_state[1]
             if _mtl_key_is(tag, "newmtl")
-                _mtl_flush!(mats, st, dir)
+                _mtl_flush!(mats, st, dir, missing)
                 name = String(_mtl_rest_of_line(line, tag))
                 isempty(name) && error("MTL newmtl requires a material name")
                 st = _MTLState(name)
@@ -4726,7 +4748,7 @@ function load_mtl(path::String)
     finally
         close(io)
     end
-    _mtl_flush!(mats, st, dir)
+    _mtl_flush!(mats, st, dir, missing)
     return mats
 end
 
@@ -4739,30 +4761,35 @@ end
 
 # three.js reads the whole statement value as one library name; the OBJ format
 # also allows a space-separated list, used when no single file matches.
-function _obj_load_mtllib!(materials, dir::String, value::AbstractString)
+function _obj_load_mtllib!(materials, dir::String, value::AbstractString,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     whole = joinpath(dir, value)
     paths = isfile(whole) ? [whole] : [joinpath(dir, name) for name in split(value)]
     for mp in paths
         isfile(mp) || error("OBJ mtllib file $mp does not exist")
-        merge!(materials, load_mtl(mp))
+        merge!(materials, _load_mtl(mp, missing))
     end
     return materials
 end
 
 """
-    load_obj_groups(path) -> (geometry, face_material_names, materials)
+    load_obj_groups(path; missing_textures=:error, missing_texture_report=nothing) -> (geometry, face_material_names, materials)
 
 Like [`load_obj`](@ref), and producing the same geometry for the same file,
 but also returns, per triangle, the active `usemtl` name (`""` before the first
 one) and the material dictionary parsed from any referenced `mtllib`. As in
 three.js `OBJLoader`, `usemtl` and `mtllib` values are the rest of the line; an
 `mtllib` value naming no file is read as a space-separated library list. A
-referenced library that does not exist is an error.
+referenced library that does not exist is an error. `missing_textures` and
+`missing_texture_report` apply to the libraries' texture maps as in
+[`load_mtl`](@ref).
 """
-load_obj_groups(path::String) = _obj_load(path, true)
+load_obj_groups(path::String; missing_textures=:error,
+                missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+    _obj_load(path, true, nothing, _missing_textures_context(missing_textures, missing_texture_report))
 
 """
-    load_obj_scene(path) -> Group
+    load_obj_scene(path; missing_textures=:error, missing_texture_report=nothing) -> Group
 
 Load a Wavefront OBJ file as a scene, like three.js `OBJLoader.parse`: a
 [`Group`](@ref) with one child per `o`/`g` object that has geometry, named
@@ -4789,10 +4816,16 @@ where `OBJLoader` builds one mesh with geometry groups and a material array:
 Diff3D's renderers and exporters draw a mesh with a single material (a
 material vector is rejected), so the split is what keeps each material.
 Smoothing groups (`s`) are ignored.
+
+`missing_textures` and `missing_texture_report` apply to the libraries'
+texture maps as in [`load_mtl`](@ref): with `missing_textures=:skip` a map
+whose file does not exist is left empty and recorded in the report vector.
 """
-function load_obj_scene(path::String)
+function load_obj_scene(path::String; missing_textures=:error,
+                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     rec = _OBJSceneRecords()
-    geo, face_mtl, materials = _obj_load(path, true, rec)
+    geo, face_mtl, materials = _obj_load(path, true, rec, missing)
     root = Group(name="")
     nobj = length(rec.object_names)
     has_colors = has_attribute(geo, :color)
@@ -13292,7 +13325,10 @@ const _GLTF_COMP_SIZE = Dict("SCALAR"=>1, "VEC2"=>2, "VEC3"=>3, "VEC4"=>4,
 struct GLTFAsset
     scene::Scene
     animations::Vector{AnimationClip}
+    missing_textures::Vector{MissingTexture}
 end
+# The two-field constructor of Diff3D 2.0, without missing textures.
+GLTFAsset(scene, animations) = GLTFAsset(scene, animations, MissingTexture[])
 
 function _gltf_uri_without_query_fragment(uri::AbstractString)
     return String(split(split(uri, '#', limit=2)[1], '?', limit=2)[1])
@@ -14202,7 +14238,8 @@ function _decode_jpeg(bytes::AbstractVector{UInt8}; label::AbstractString="glTF 
 end
 
 function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:srgb,
-                       texture_cache=nothing)
+                       texture_cache=nothing, missing::Union{Nothing,_MissingTextures}=nothing,
+                       slot::Union{Symbol,Tuple{Vararg{Symbol}}}=:map)
     texinfo === nothing && return nothing
     textures = get(gltf, "textures", Any[])
     ti = _gltf_checked_index(_gltf_required(texinfo, "index", "textureInfo"),
@@ -14240,6 +14277,16 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
          offset.x, offset.y, scale.x, scale.y, rotation, tex_coord)
     if texture_cache !== nothing && haskey(texture_cache, cache_key)
         return texture_cache[cache_key]
+    end
+    if missing !== nothing && haskey(imgdef, "uri") && !startswith(String(imgdef["uri"]), "data:")
+        # missing_textures=:skip: GLTFLoader's image load fails, the texture
+        # is null and the material slot is not set (assignTexture).
+        uri = String(imgdef["uri"])
+        path = _gltf_external_resource_path(dir, uri)
+        if !isfile(path)
+            foreach(s -> _record_missing_texture!(missing, s, uri, path), slot isa Symbol ? (slot,) : slot)
+            return nothing
+        end
     end
     bytes, mime = _gltf_image_bytes_and_mime(gltf, buffers, dir, imgdef)
     data = _gltf_decode_image(bytes, mime)
@@ -14284,7 +14331,8 @@ function _gltf_material_ior(ext)
     return ior
 end
 
-function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
+function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
+                        missing::Union{Nothing,_MissingTextures}=nothing)
     # An omitted reference is decoded as an empty glTF material with the
     # format's schema defaults.
     m = if mi === nothing
@@ -14314,7 +14362,8 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
     depth_write = !transparent
     side = _gltf_checked_bool(get(m, "doubleSided", false), "doubleSided") ? :double : :front
     base_color_texture = _gltf_texture(gltf, buffers, dir, get(pbr, "baseColorTexture", nothing);
-                                       colorspace=:srgb, texture_cache=texture_cache)
+                                       colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:map)
     if haskey(extensions, "KHR_materials_unlit")
         return MeshBasicMaterial(color=Color3(bc[1], bc[2], bc[3]),
                                   opacity=opacity,
@@ -14347,10 +14396,12 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
             get(specgloss_ext, "glossinessFactor", 1.0), "glossinessFactor")
         diffuse_texture = _gltf_texture(gltf, buffers, dir,
                                         get(specgloss_ext, "diffuseTexture", nothing);
-                                        colorspace=:srgb, texture_cache=texture_cache)
+                                        colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:map)
         specgloss_texture = _gltf_texture(gltf, buffers, dir,
                                           get(specgloss_ext, "specularGlossinessTexture", nothing);
-                                          colorspace=:srgb, texture_cache=texture_cache)
+                                          colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=(:specular_map, :glossiness_map))
         specgloss_opacity = (alpha_mode == "BLEND" || alpha_mode == "MASK") ?
                             diffuse[4] : 1.0
         return MeshPhongMaterial(color=Color3(diffuse[1], diffuse[2], diffuse[3]),
@@ -14367,18 +14418,22 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                  specular_map=specgloss_texture,
                                  glossiness_map=specgloss_texture,
                                  normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                          colorspace=:linear, texture_cache=texture_cache),
+                                                          colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                                  normal_scale=normal_scale,
                                  ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                                      colorspace=:linear, texture_cache=texture_cache),
+                                                      colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                                  emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                            colorspace=:srgb, texture_cache=texture_cache),
+                                                            colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                                  emissive_intensity=emissive_strength,
                                  ao_map_intensity=ao_strength)
     end
     metallic_roughness_texture = _gltf_texture(gltf, buffers, dir,
                                                get(pbr, "metallicRoughnessTexture", nothing);
-                                               colorspace=:linear, texture_cache=texture_cache)
+                                               colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=(:roughness_map, :metalness_map))
     physical_extension_keys = ("KHR_materials_clearcoat",
                                "KHR_materials_transmission",
                                "KHR_materials_ior",
@@ -14434,14 +14489,17 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                      side=side,
                                      map=base_color_texture,
                                      normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                              colorspace=:linear, texture_cache=texture_cache),
+                                                              colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                                      normal_scale=normal_scale,
                                      roughness_map=metallic_roughness_texture,
                                     metalness_map=metallic_roughness_texture,
                                     ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                                         colorspace=:linear, texture_cache=texture_cache),
+                                                         colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                                     emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                               colorspace=:srgb, texture_cache=texture_cache),
+                                                               colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                                     emissive_intensity=emissive_strength,
                                     ao_map_intensity=ao_strength,
                                     clearcoat=_gltf_checked_finite_number(
@@ -14450,21 +14508,26 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                         get(clearcoat_ext, "clearcoatRoughnessFactor", 0.0),
                                         "clearcoatRoughnessFactor"),
                                     clearcoat_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatTexture", nothing);
-                                                                colorspace=:linear, texture_cache=texture_cache),
+                                                                colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_map),
                                     clearcoat_roughness_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatRoughnessTexture", nothing);
-                                                                          colorspace=:linear, texture_cache=texture_cache),
+                                                                          colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_roughness_map),
                                     clearcoat_normal_map=_gltf_texture(gltf, buffers, dir, clearcoat_normal_info;
-                                                                       colorspace=:linear, texture_cache=texture_cache),
+                                                                       colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_normal_map),
                                     clearcoat_normal_scale=clearcoat_normal_scale,
                                     transmission=_gltf_checked_finite_number(
                                         get(transmission_ext, "transmissionFactor", 0.0),
                                         "transmissionFactor"),
                                     transmission_map=_gltf_texture(gltf, buffers, dir, get(transmission_ext, "transmissionTexture", nothing);
-                                                                   colorspace=:linear, texture_cache=texture_cache),
+                                                                   colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:transmission_map),
                                     thickness=_gltf_checked_finite_number(
                                         get(volume_ext, "thicknessFactor", 0.0), "thicknessFactor"),
                                     thickness_map=_gltf_texture(gltf, buffers, dir, get(volume_ext, "thicknessTexture", nothing);
-                                                                colorspace=:linear, texture_cache=texture_cache),
+                                                                colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:thickness_map),
                                     attenuation_distance=_gltf_checked_finite_number(
                                         get(volume_ext, "attenuationDistance", 0.0),
                                         "attenuationDistance"),
@@ -14480,9 +14543,11 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                         get(sheen_ext, "sheenRoughnessFactor", 0.0),
                                         "sheenRoughnessFactor"),
                                     sheen_color_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenColorTexture", nothing);
-                                                                  colorspace=:srgb, texture_cache=texture_cache),
+                                                                  colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:sheen_color_map),
                                     sheen_roughness_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenRoughnessTexture", nothing);
-                                                                      colorspace=:linear, texture_cache=texture_cache),
+                                                                      colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:sheen_roughness_map),
                                     iridescence=_gltf_checked_finite_number(
                                         get(iridescence_ext, "iridescenceFactor", 0.0),
                                         "iridescenceFactor"),
@@ -14492,18 +14557,22 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                     iridescence_thickness=thickness_max,
                                     iridescence_thickness_min=thickness_min,
                                     iridescence_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceTexture", nothing);
-                                                                  colorspace=:linear, texture_cache=texture_cache),
+                                                                  colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:iridescence_map),
                                     iridescence_thickness_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceThicknessTexture", nothing);
-                                                                            colorspace=:linear, texture_cache=texture_cache),
+                                                                            colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:iridescence_thickness_map),
                                     specular_intensity=_gltf_checked_finite_number(
                                         get(specular_ext, "specularFactor", 1.0), "specularFactor"),
                                     specular_color=Color3(specular_color_factor[1],
                                                           specular_color_factor[2],
                                                           specular_color_factor[3]),
                                     specular_intensity_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularTexture", nothing);
-                                                                         colorspace=:linear, texture_cache=texture_cache),
+                                                                         colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:specular_intensity_map),
                                     specular_color_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularColorTexture", nothing);
-                                                                     colorspace=:srgb, texture_cache=texture_cache),
+                                                                     colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:specular_color_map),
                                     dispersion=_gltf_checked_finite_number(
                                         get(dispersion_ext, "dispersion", 0.0), "dispersion"),
                                     anisotropy=_gltf_checked_finite_number(
@@ -14513,7 +14582,8 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                         get(anisotropy_ext, "anisotropyRotation", 0.0),
                                         "anisotropyRotation"),
                                     anisotropy_map=_gltf_texture(gltf, buffers, dir, get(anisotropy_ext, "anisotropyTexture", nothing);
-                                                                 colorspace=:linear, texture_cache=texture_cache))
+                                                                 colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:anisotropy_map))
     end
     MeshStandardMaterial(color=Color3(bc[1], bc[2], bc[3]),
                          emissive=Color3(emissive[1], emissive[2], emissive[3]),
@@ -14528,14 +14598,17 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                           side=side,
                           map=base_color_texture,
                           normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                   colorspace=:linear, texture_cache=texture_cache),
+                                                   colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                           normal_scale=normal_scale,
                           roughness_map=metallic_roughness_texture,
                          metalness_map=metallic_roughness_texture,
                          ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                              colorspace=:linear, texture_cache=texture_cache),
+                                              colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                          emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                    colorspace=:srgb, texture_cache=texture_cache),
+                                                    colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                          emissive_intensity=emissive_strength,
                          ao_map_intensity=ao_strength)
 end
@@ -15233,7 +15306,8 @@ end
 # the BIN chunk is supplied as buffer 0). `buffers` must already contain the raw
 # bytes for every buffer referenced by the document.
 function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String="",
-                           custom_attributes::Bool=false)
+                           custom_attributes::Bool=false,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     _gltf_check_required_extensions(gltf)
     scene = Scene()
     node_count = length(get(gltf, "nodes", Any[]))
@@ -15256,7 +15330,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         if haskey(material_cache, material_key)
             return material_cache[material_key]
         end
-        mat = _gltf_material(gltf, buffers, dir, mi; texture_cache=texture_cache)
+        mat = _gltf_material(gltf, buffers, dir, mi; texture_cache=texture_cache, missing=missing)
         vertex_colors && (mat = _gltf_enable_vertex_colors(mat))
         material_cache[material_key] = mat
         return mat
@@ -15827,14 +15901,17 @@ function _gltf_animation_clips(gltf, buffers, node_objects)
     return clips
 end
 
-function _gltf_build_asset(gltf, buffers; dir::String="", custom_attributes::Bool=false)
+function _gltf_build_asset(gltf, buffers; dir::String="", custom_attributes::Bool=false,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     scene, node_objects = _gltf_build_scene(gltf, buffers; return_nodes=true, dir=dir,
-                                            custom_attributes=custom_attributes)
-    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects))
+                                            custom_attributes=custom_attributes, missing=missing)
+    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects),
+                     _missing_textures_list(missing))
 end
 
 """
-    load_gltf(path; custom_attributes=false) -> Scene
+    load_gltf(path; custom_attributes=false, missing_textures=:error,
+              missing_texture_report=nothing) -> Scene
 
 Load a text glTF 2.0 file into a `Scene`.
 
@@ -15854,31 +15931,47 @@ starting with `_`, such as the ones [`save_gltf`](@ref) writes for custom
 geometry attributes) are kept as geometry attributes under their lower-cased
 name, as three.js `GLTFLoader` keeps them (`_TEMPERATURE` becomes
 `:_temperature`). By default they are ignored.
+
+An external image file that does not exist raises the error reading it gives
+(a `SystemError`) by default (`missing_textures=:error`). With
+`missing_textures=:skip` the scene loads as `GLTFLoader` loads it after its
+"Couldn't load texture" error: every material slot using that image is left
+empty, and a [`MissingTexture`](@ref) per slot is appended to
+`missing_texture_report` when that is a `Vector{MissingTexture}`
+([`load_gltf_asset`](@ref) also lists them in the asset). Any other
+`missing_textures` value raises an `ArgumentError`.
 """
-function load_gltf(path::String; custom_attributes::Bool=false)
+function load_gltf(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 """
-    load_gltf_asset(path; custom_attributes=false) -> GLTFAsset
+    load_gltf_asset(path; custom_attributes=false, missing_textures=:error,
+                    missing_texture_report=nothing) -> GLTFAsset
 
 Load a glTF 2.0 file and return both the scene and parsed animation clips.
 Node `translation`, `rotation`, and `scale` channels are mapped to Diff3D.jl
 `KeyframeTrack` / `QuaternionKeyframeTrack` objects targeting the loaded scene
 nodes, and `weights` channels drive morph-target influences. Use
-[`load_glb_asset`](@ref) for binary `.glb` containers. `custom_attributes`
-is as for [`load_gltf`](@ref).
+[`load_glb_asset`](@ref) for binary `.glb` containers. The keywords are as
+for [`load_gltf`](@ref); the asset's `missing_textures` lists the
+[`MissingTexture`](@ref) records of the images left out under
+`missing_textures=:skip` (empty otherwise).
 """
-function load_gltf_asset(path::String; custom_attributes::Bool=false)
+function load_gltf_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 # Resolve one indexed glTF buffer definition in a GLB container. Only buffer 0
@@ -15956,29 +16049,36 @@ function _parse_glb(path::String)
 end
 
 """
-    load_glb(path; custom_attributes=false) -> Scene
+    load_glb(path; custom_attributes=false, missing_textures=:error,
+             missing_texture_report=nothing) -> Scene
 
 Load a binary glTF (`.glb`) container into a `Scene`. Parses the 12-byte header
 (magic `glTF`, version, total length) and the chunk list, extracts the JSON
 chunk (type `0x4E4F534A`) and the optional binary chunk (type `0x004E4942`),
 then reuses the glTF document logic. A buffer view without a `uri` reads from
 the embedded binary chunk (buffer 0). Mirrors [`load_gltf`](@ref) output,
-including its `custom_attributes` keyword.
+including its `custom_attributes`, `missing_textures` and
+`missing_texture_report` keywords.
 """
-function load_glb(path::String; custom_attributes::Bool=false)
+function load_glb(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 """
-    load_glb_asset(path; custom_attributes=false) -> GLTFAsset
+    load_glb_asset(path; custom_attributes=false, missing_textures=:error,
+                   missing_texture_report=nothing) -> GLTFAsset
 
 Load a binary glTF (`.glb`) and return both scene and animation clips, as
-[`load_gltf_asset`](@ref) does for `.gltf` files.
+[`load_gltf_asset`](@ref) does for `.gltf` files, with the same keywords.
 """
-function load_glb_asset(path::String; custom_attributes::Bool=false)
+function load_glb_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 # ============================ glTF export ============================
