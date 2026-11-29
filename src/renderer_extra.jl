@@ -1155,6 +1155,10 @@ function _collect_meshes_worlds_visit!(out::Vector{Mesh},
     return nothing
 end
 
+# Collects the drawables and their world matrices in one traversal. Returns
+# whether a Group that could be a collected drawable's nearest has a render
+# order other than 0 (`group_orders` of `_render_order_buckets`), so the
+# render-order keys need the walk to the nearest Group only then.
 function _collect_render_drawables_worlds_into!(meshes::Vector{Mesh},
                                                 mesh_worlds::Vector{Mat4{Float64}},
                                                 instanced::Vector{InstancedMesh},
@@ -1170,10 +1174,10 @@ function _collect_render_drawables_worlds_into!(meshes::Vector{Mesh},
     primitive_flags === nothing || _reset_render_primitive_flags!(primitive_flags)
     primitives === nothing || empty!(primitives)
     primitive_worlds === nothing || empty!(primitive_worlds)
-    _collect_render_drawables_worlds_visit!(meshes, mesh_worlds, instanced,
-                                            instanced_worlds, root, _render_parent_world(root),
-                                            primitive_flags, primitives, primitive_worlds)
-    return meshes
+    group_orders = _collect_render_drawables_worlds_visit!(
+        meshes, mesh_worlds, instanced, instanced_worlds, root, _render_parent_world(root),
+        primitive_flags, primitives, primitive_worlds)
+    return group_orders || _ancestor_group_order_nonzero(root)
 end
 
 @inline _is_render_primitive(obj::AbstractObject3D) =
@@ -1212,13 +1216,14 @@ function _collect_render_drawables_worlds_visit!(meshes::Vector{Mesh},
                                                  primitive_flags::Union{Nothing,_RenderPrimitiveFlags},
                                                  primitives::Union{Nothing,Vector{AbstractObject3D}},
                                                  primitive_worlds::Union{Nothing,Vector{Mat4{Float64}}})
-    is_visible(obj) || return nothing
+    is_visible(obj) || return false
     children = get_children(obj)
     _mark_render_primitive_flags!(primitive_flags, obj)
     primitive = primitives !== nothing && _is_render_primitive(obj)
     if !(obj isa Mesh) && !(obj isa InstancedMesh) && !primitive && isempty(children)
-        return nothing
+        return false
     end
+    group_orders = obj isa Group && !(obj.render_order == 0.0)
     world = parent_world * compute_local_matrix(obj)
     material_visible = _object_material_visible(obj)
     primitive &= material_visible
@@ -1239,58 +1244,58 @@ function _collect_render_drawables_worlds_visit!(meshes::Vector{Mesh},
     end
     @inbounds for child in children
         if child isa Mesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa InstancedMesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Group
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Object3D
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Scene
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineObject
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineSegments
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineLoop
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa PointsObject
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Sprite
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa SkinnedMesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif isempty(get_children(child))
             continue
         else
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         end
     end
-    return nothing
+    return group_orders
 end
 
 function _append_skinned_render_meshes_worlds!(meshes::Vector{Mesh},
@@ -1773,9 +1778,9 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
         _camera_backward_from_view(view) : nothing
     _reset_render_cache_scene_refs!(cache)
     _update_scene_lods!(scene, camera)
-    _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
-                                           cache.instanced, cache.instanced_worlds,
-                                           scene)
+    group_orders = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
+                                                          cache.instanced,
+                                                          cache.instanced_worlds, scene)
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(cache.meshes, cache.mesh_worlds, layer_mask)
     _filter_object_layers!(cache.instanced, cache.instanced_worlds, layer_mask)
@@ -1793,7 +1798,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
         # Ascending (group order, render order) as `render!` draws them, each
         # bucket front to back.
         order_count, order_keys = _render_order_buckets(cache.mesh_depths, cache.meshes,
-                                                        cache.instanced)
+                                                        cache.instanced, (), group_orders)
         for order_bucket in 1:order_count
             for i in eachindex(opaque_flat)
                 mesh = opaque_flat[i]
@@ -4552,7 +4557,8 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
                                              instanced_worlds::Vector{Mat4{Float64}},
                                              view::Mat4, frustum::Frustum,
                                              bounds_cache::Tuple{Vector{BufferGeometry},
-                                                                 Vector{BoundingSphere{Float64}}})
+                                                                 Vector{BoundingSphere{Float64}}},
+                                             group_orders::Bool=true)
     empty!(items)
     @inbounds for (instanced_slot, im) in pairs(instanced)
         _instanced_triangle_drawable(im) || continue
@@ -4567,7 +4573,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
             push!(items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 _TRANSPARENT_INSTANCED_WIREFRAME_ITEM, instanced_slot,
-                instance_index, im.id, _render_order_key(im)...))
+                instance_index, im.id, _render_order_key(im, true, group_orders)...))
         end
     end
     @inbounds for index in eachindex(meshes)
@@ -4581,7 +4587,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
                 mesh_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_WIREFRAME_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh)...))
+            _render_order_key(mesh, true, group_orders)...))
     end
     isempty(items) || _sort_transparent_items!(items)
     return items
@@ -4656,8 +4662,8 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         end
     end
     _update_scene_lods!(scene, camera)
-    _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
-                                           instanced_worlds, scene)
+    group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                                          instanced_worlds, scene)
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
@@ -4685,9 +4691,9 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     wireframe_items = _tiled_transparent_wireframe_items!(
         shared_cache.transparent_items, meshes, mesh_worlds, instanced,
         instanced_worlds, view, frustum_from_matrix(proj * view),
-        (shared_cache.bound_geometries, shared_cache.bounds))
+        (shared_cache.bound_geometries, shared_cache.bounds), group_orders)
     order_count, order_keys = _render_order_buckets(shared_cache.mesh_depths, meshes,
-                                                    instanced)
+                                                    instanced, (), group_orders)
     try
         _arm_light_world_cache!(lights)
         if active_tiles == 1 || cache === nothing

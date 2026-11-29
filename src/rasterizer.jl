@@ -2071,19 +2071,20 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         primitive_flags = _RenderPrimitiveFlags()
         primitives = AbstractObject3D[]
         primitive_worlds = Mat4{Float64}[]
-        _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
-                                               instanced_worlds, scene,
-                                               primitive_flags, primitives,
-                                               primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                                              instanced_worlds, scene,
+                                                              primitive_flags, primitives,
+                                                              primitive_worlds)
         lights = _collect_lights_into!(light_buffer, scene, layer_mask)
     else
         primitive_flags = cache.primitive_flags
-        meshes = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
-                                                        cache.instanced,
-                                                        cache.instanced_worlds,
-                                                        scene, primitive_flags,
-                                                        cache.primitives,
-                                                        cache.primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
+                                                              cache.instanced,
+                                                              cache.instanced_worlds,
+                                                              scene, primitive_flags,
+                                                              cache.primitives,
+                                                              cache.primitive_worlds)
+        meshes = cache.meshes
         mesh_worlds = cache.mesh_worlds
         instanced = cache.instanced
         instanced_worlds = cache.instanced_worlds
@@ -2237,7 +2238,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # is free again once the sorts above are done.
     order_count, order_keys = sort_objects ?
         _render_order_buckets(cache === nothing ? nothing : cache.mesh_depths,
-                              meshes, instanced, primitives) :
+                              meshes, instanced, primitives, group_orders) :
         (1, _DEFAULT_RENDER_ORDER_KEYS)
 
     # Concretely typed even for :flat frames, which never read them: union-typed
@@ -2392,7 +2393,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
             smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, W, H, log_depth,
             inv_log_far, ortho_dir, cache, frustum_cull, bounds_cache, sort_objects,
-            primitive_stamp, sprite_state)
+            primitive_stamp, sprite_state, group_orders)
 
     return original_target
 end
@@ -2426,7 +2427,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                                    smooth_instance_iw, clipping_planes, xlo, xhi, ylo,
                                    yhi, W, H, log_depth, inv_log_far, ortho_dir, cache,
                                    frustum_cull::Bool, bounds_cache, sort_objects,
-                                   primitive_stamp, sprite_state)
+                                   primitive_stamp, sprite_state, group_orders::Bool)
     # The view-projection and frustum are rebuilt here from the same matrices
     # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`).
     vp = proj * view
@@ -2445,7 +2446,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 transparent_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_MESH_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for (instanced_slot, im) in pairs(instanced)
         _instanced_in_transparent_pass(im) || continue
@@ -2468,7 +2469,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
             push!(transparent_items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 kind, instanced_slot,
-                instance_index, im.id, _render_order_key(im, sort_objects)...))
+                instance_index, im.id, _render_order_key(im, sort_objects, group_orders)...))
         end
     end
     @inbounds for index in eachindex(wireframe_meshes)
@@ -2480,7 +2481,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 wireframe_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_WIREFRAME_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for primitive_index in eachindex(primitives)
         object = primitives[primitive_index]
@@ -2489,25 +2490,32 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
         # matrix, the bounds cache and the order key for every primitive.
         if object isa Sprite
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineSegments
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineLoop
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa PointsObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa InstancedMesh
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         else
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         end
     end
     if !isempty(transparent_items)
@@ -2629,10 +2637,10 @@ end
 function _push_transparent_primitive!(transparent_items::Vector,
                                       object::AbstractObject3D, primitive_index::Int,
                                       base::Mat4{Float64}, view::Mat4, bounds_cache,
-                                      sort_objects::Bool)
+                                      sort_objects::Bool, group_orders::Bool)
     _render_primitive_blends(object) || return nothing
     center = _render_primitive_sort_center(object, bounds_cache)
-    group_order, render_order = _render_order_key(object, sort_objects)
+    group_order, render_order = _render_order_key(object, sort_objects, group_orders)
     if object isa InstancedMesh
         kind = _instanced_line_drawable(object) ?
                _TRANSPARENT_INSTANCED_LINE_ITEM :
