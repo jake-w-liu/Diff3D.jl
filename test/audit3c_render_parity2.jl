@@ -423,6 +423,9 @@ end
         @test _rp2_light_map_pixel(ao, :render; flat=flat) ≈ 0.4 .* lambertian rtol = 1e-9
         @test _rp2_light_map_pixel(lit, :render; lights=AbstractLight[light], flat=flat) ≈
               lambertian .+ [C.r, C.g, C.b] .* (0.7 / π) rtol = 1e-9
+        # A light map that is not a Texture is rejected, not silently dropped.
+        @test_throws ArgumentError _rp2_light_map_pixel(
+            MeshStandardMaterial(light_map=Color3(0.5, 0.5, 0.5)), :render; flat=flat)
     end
     # Headless Chromium against three.js r186 (a 40x24 sphere, 4x4 light map at intensity 1.7,
     # with and without a DirectionalLight, sRGB output, interior pixels): 2.1 was up to

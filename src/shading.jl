@@ -1825,7 +1825,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
         use_surface_color = use_vertex_colors || base_albedo_map
         # A lit material's light map joins the indirect irradiance (_with_light_map); the
         # aoMap direct split below keeps `lights`.
-        color = use_maps && light_map isa Texture && material isa LitMaterial ?
+        color = use_maps && light_map !== nothing && material isa LitMaterial ?
             _shade_mapped_lighting(
                 face_n, view_dir, center, material,
                 _with_light_map(lights, light_map, material, u, v, u2, v2uv), shadow_fn,
@@ -2763,6 +2763,10 @@ _DirectLightView(lights::_LightMapLights) = _DirectLightView(lights.lights)
 # lights plus its irradiance (sampled at the map's UV, default uv2 set as aoMap).
 @inline _with_light_map(lights, ::Nothing, material, u, v, u2, v2) = lights
 @inline _with_light_map(lights, light_map, material, u, v, u2, v2) = lights
+@inline _with_light_map(lights, ::Nothing, material::LitMaterial, u, v, u2, v2) = lights
+# A lit material's light map is honoured or rejected, never ignored.
+_with_light_map(lights, light_map, material::LitMaterial, u, v, u2, v2) =
+    throw(ArgumentError("light_map must be a Texture or nothing, got $(typeof(light_map))"))
 @inline function _with_light_map(lights, light_map::Texture, material::LitMaterial,
                                  u, v, u2, v2)
     tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
