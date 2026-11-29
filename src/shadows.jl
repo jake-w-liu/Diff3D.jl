@@ -148,6 +148,41 @@ _valid_shadow_box(box::Box3) =
 @inline _drawable_world(::Nothing, objects, index::Int) =
     compute_world_matrix(objects[index])
 
+# World matrices formed on demand and kept per node, for callers without a
+# traversal of their own (`compute_shadow_map`, the WebGL export's shadow
+# maps). Each is world(parent) * local, the product compute_world_matrix
+# forms, so the values are bit-identical while a deep hierarchy costs one
+# product per node instead of a walk to the root per drawable.
+struct _WorldMatrixMemo
+    worlds::IdDict{AbstractObject3D,Mat4{Float64}}
+end
+
+_WorldMatrixMemo() = _WorldMatrixMemo(IdDict{AbstractObject3D,Mat4{Float64}}())
+
+# `@nospecialize` keeps the call with an abstractly typed parent static, so the
+# returned matrix is not boxed.
+function _memo_world_matrix!(memo::_WorldMatrixMemo,
+                             @nospecialize(obj::AbstractObject3D))::Mat4{Float64}
+    cached = get(memo.worlds, obj, nothing)
+    cached === nothing || return cached
+    local_matrix = compute_local_matrix(obj)
+    parent = get_parent(obj)
+    world = parent === nothing ? local_matrix :
+            _memo_world_matrix!(memo, parent) * local_matrix
+    memo.worlds[obj] = world
+    return world
+end
+
+# Only ancestors are kept: a drawable's own matrix is formed from its parent's,
+# so a flat scene stores one matrix.
+@inline function _drawable_world(memo::_WorldMatrixMemo, objects, index::Int)
+    obj = objects[index]
+    local_matrix = compute_local_matrix(obj)
+    parent = get_parent(obj)
+    return parent === nothing ? local_matrix :
+           _memo_world_matrix!(memo, parent) * local_matrix
+end
+
 _scene_bounds(meshes, instanced) = _scene_bounds(meshes, nothing, instanced, nothing)
 
 # World-space bounding sphere of visible drawables. The public visibility query
@@ -1167,7 +1202,8 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
     _collect_shadow_primitives!(primitives, primitive_worlds, scene,
                                 _render_parent_world(scene))
     depth = Matrix{Float64}(undef, res, _shadow_depth_columns(light, res, cube))
-    return _compute_shadow_map_from_drawables(meshes, nothing, instanced, nothing, light,
+    worlds = _WorldMatrixMemo()
+    return _compute_shadow_map_from_drawables(meshes, worlds, instanced, worlds, light,
         depth; resolution=res, bias=bias, pcf_radius=pcf_radius,
         clipping_planes=clipping_planes, cube=cube, primitives=primitives,
         primitive_worlds=primitive_worlds)

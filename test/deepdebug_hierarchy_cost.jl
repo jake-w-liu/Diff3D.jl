@@ -123,3 +123,29 @@ end
         @test large_time / small_time < 64
     end
 end
+
+@testset "compute_shadow_map forms each world matrix once on a deep chain" begin
+    # The shadow maps of compute_shadow_map and the WebGL export walked every
+    # caster to the root, twice (bounds and raster): O(n * depth).
+    small_scene, small_light = _hier_scene(125; Material=MeshStandardMaterial, shadows=true)
+    large_scene, large_light = _hier_scene(2000; Material=MeshStandardMaterial, shadows=true)
+    small_time, large_time = _hier_min_times(
+        () -> compute_shadow_map(small_scene, small_light; resolution=16),
+        () -> compute_shadow_map(large_scene, large_light; resolution=16))
+    @test large_time / small_time < 64
+    # The memoised matrices are the products compute_world_matrix forms.
+    meshes = collect_meshes(large_scene)
+    memo = Diff3D._WorldMatrixMemo()
+    @test all(Diff3D._drawable_world(memo, meshes, index).e ===
+              compute_world_matrix(meshes[index]).e for index in (2000, 1, 977))
+    flat_scene, flat_light = _hier_scene(2000; chain=false, Material=MeshStandardMaterial,
+                                         shadows=true)
+    @test compute_shadow_map(large_scene, large_light; resolution=32).depth ==
+          Diff3D._compute_shadow_map_from_drawables(
+              collect_meshes(large_scene), nothing, InstancedMesh[], nothing, large_light,
+              Matrix{Float64}(undef, 32, 32); resolution=32).depth
+    @test compute_shadow_map(flat_scene, flat_light; resolution=32).depth ==
+          Diff3D._compute_shadow_map_from_drawables(
+              collect_meshes(flat_scene), nothing, InstancedMesh[], nothing, flat_light,
+              Matrix{Float64}(undef, 32, 32); resolution=32).depth
+end
