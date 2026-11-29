@@ -870,8 +870,7 @@ the `sh` term, which is not clamped (three.js adds `shGetIrradianceAt` to the
 fragment irradiance unclamped, so ringing of a band-limited probe can subtract
 light), scaled by `intensity`; it adds to the same ambient irradiance as
 [`AmbientLight`](@ref). `LightProbe(ambient)` is a uniform probe with
-`coeffs[1] = ambient`. The compact WebGL export supports only `coeffs` and
-rejects a probe with non-zero `sh`.
+`coeffs[1] = ambient`. The WebGL export evaluates both terms the same way.
 """
 mutable struct LightProbe <: AbstractLight
     position::Vec3{Float64}

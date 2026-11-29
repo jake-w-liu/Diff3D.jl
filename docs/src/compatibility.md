@@ -93,12 +93,13 @@ For tiled rendering, supply at least
 does not enlarge a caller-supplied cache vector.
 
 The browser export raises `ArgumentError` for scene content its viewer cannot
-represent rather than dropping it: `ShaderMaterial`, a `LightProbe` with
-second-order `sh` coefficients, shadow-casting lights with a non-default
-`shadow_intensity` or `shadow_normal_bias`, and cameras with a view offset or a
-film offset (including `StereoCamera` eyes). The WebGL 1 viewer decodes sRGB
-textures after filtering; the CPU renderers decode each texel first, as WebGL 2
-does.
+represent rather than dropping it: `ShaderMaterial`, a displacement map on a
+skinned or morphed mesh, a `normal_scale` whose two components differ, and
+additive animation clips. The viewer decodes sRGB textures before filtering,
+as the CPU renderers and WebGL 2 do, when the browser provides `EXT_sRGB`;
+without that extension it decodes after filtering. It requires
+`OES_standard_derivatives`, and its `tone_mapping=:aces` is the Narkowicz
+approximation (`tone_map_aces`), not three.js `ACESFilmicToneMapping`.
 
 CPU, soft, and browser images are not promised to be pixel-identical. Coverage,
 precision, lighting/material implementations, filtering, and antialiasing can
@@ -169,10 +170,9 @@ three.js r186 on purpose:
 
 ## Not implemented
 
-These three.js r186 features have no Diff3D counterpart yet: blending modes
-other than normal alpha blending and `premultipliedAlpha`; environment maps on
-the Basic, Lambert and Phong materials; bump and displacement maps;
-`alphaHash`; and lines and points as shadow casters. `save_gltf` and `save_glb`
+Lines and points as shadow casters have no Diff3D counterpart yet. `alphaHash`
+is implemented with a hash evaluated in `Float64`, so its per-pixel pattern
+differs from a GPU's. `save_gltf` and `save_glb`
 write what three.js `GLTFExporter` writes for the scene content Diff3D has and
 raise an `ArgumentError` for the rest (for example a `HemisphereLight`, which
 glTF cannot represent). WebGPU, TSL node materials, WebXR and audio playback
