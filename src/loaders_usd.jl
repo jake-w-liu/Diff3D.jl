@@ -4327,9 +4327,13 @@ archive they resolve inside it, against the directory of its first entry
 A texture that is not found leaves its material slot empty, as in three.js,
 with a warning and a [`MissingTexture`](@ref) in the asset's
 `missing_textures` (also appended to `missing_texture_report` when that is a
-`Vector{MissingTexture}`): the default here is `missing_textures=:skip`, which
-is what the USD loader has always done. `missing_textures=:error` raises an
-`ArgumentError` instead, and any other value raises one too.
+`Vector{MissingTexture}`). Unlike the other scene loaders, whose default is
+`missing_textures=:error`, the default here is `missing_textures=:skip`: this
+loader reports what three.js's `USDLoader` warns about in `warnings` and
+continues (a texture that does not decode is skipped with a warning too), and
+a missing texture follows that rule. `missing_textures=:error` raises an
+`ArgumentError` for a texture that is not found instead; any other value
+raises an `ArgumentError` too.
 
 Read as three.js r186 reads them: prims in layer order with active variant
 selections; references and payloads to layers of the archive (a single

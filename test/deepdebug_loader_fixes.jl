@@ -383,8 +383,8 @@ end
     mktempdir() do dir
         file = joinpath(dir, "m.usda")
         write(file, _ldf_usda("tex/gone.png"))
-        # USD has always left a texture that is not found out, with a warning:
-        # that stays the default; :error raises.
+        # USD leaves a texture that is not found out, with a warning, as its
+        # other problems: that is the default; :error raises.
         a = load_usd(file)
         m = _ldf_mesh(a.scene).material
         @test m.map === nothing
@@ -497,6 +497,18 @@ _ldf_same(a, b) = a === b || (isnan(a) && isnan(b))
         @test t2.colorspace === :srgb && length(t2.mipmaps) == 2
         # The authored levels are what a mipmapped sampler reads.
         @test sample_texture_lod(t2, 0.5, 0.5, 2) == Diff3D.Color3(200 / 255, 100 / 255, 50 / 255)
+        # KTX2Loader.js:1222-1224: an uncompressed chain samples the nearest
+        # texel of the nearest level; a filter keyword replaces that, and a
+        # single-level file keeps Diff3D 2.0's bilinear default.
+        @test (tex.filter, tex.min_filter, tex.mag_filter) === (:nearest, :nearest_mipmap_nearest, :nearest)
+        @test sample_texture_auto(tex, 0.3, 0.3, 1.0) == Diff3D.Color3(200 / 255, 100 / 255, 50 / 255)
+        @test (t2.filter, t2.min_filter) === (:bilinear, :nearest_mipmap_nearest)
+        @test TextureLoader(path; filter=:bilinear).mag_filter === Texture(levels[1]).mag_filter
+        single = joinpath(dir, "s.ktx2")
+        write(single, _ldf_ktx2(37, 1, w, h, [l0]))
+        s = TextureLoader(single)
+        @test isempty(s.mipmaps) && (s.filter, s.min_filter, s.mag_filter) ===
+            (Texture(levels[1]).filter, Texture(levels[1]).min_filter, Texture(levels[1]).mag_filter)
     end
     # ZLIB-supercompressed levels.
     z = _ldf_ktx2(37, 1, w, h, _ldf_zlib.([l0, l1, l2]); scheme=3, uncompressed=[32, 8, 4])
@@ -615,13 +627,46 @@ end
         @test geo.uvs == expect(0)
         @test get_attribute(geo, :uv2).data == expect(1)
         # GLTFLoader.js:2281-2284 and addPrimitiveAttributes store them as
-        # uv2, uv3, texcoord_4, texcoord_7; Diff3D's :uv2 is TEXCOORD_1
-        # (three.js uv1), so TEXCOORD_2 and TEXCOORD_3 are :uv3 and :uv4.
+        # uv2, uv3, texcoord_4, texcoord_7; Diff3D names the n-th set :uvn
+        # (its :uv2 is TEXCOORD_1, three.js uv1, as the FBX loader's third
+        # set is :uv3), so TEXCOORD_k is :uv<k+1>.
         @test get_attribute(geo, :uv3).data == expect(2)
         @test get_attribute(geo, :uv4).data == expect(3)
-        @test get_attribute(geo, :texcoord_4).data == expect(4)
-        @test get_attribute(geo, :texcoord_7).data == expect(7)
+        @test get_attribute(geo, :uv5).data == expect(4)
+        @test get_attribute(geo, :uv8).data == expect(7)
         @test get_attribute(geo, :uv3).item_size == 2
+        @test !has_attribute(geo, :texcoord_4) && !has_attribute(geo, :uv6)
+    end
+    # save_gltf writes the sets back under their semantics (GLTFExporter.js:
+    # 1906-1914 writes three.js uv2/uv3 as TEXCOORD_2/3 and keeps a
+    # TEXCOORD_n name), so the scene round-trips; a loaded scene with
+    # TEXCOORD_4 or later used to make save_gltf raise.
+    doc = _ldf_gltf_doc(arrays, Dict(
+        "meshes" => [Dict("primitives" => [Dict("attributes" => attrs, "mode" => 3)])],
+        "nodes" => [Dict("mesh" => 0)]))
+    root = _ldf_load_gltf_text(load_gltf, doc)
+    mktempdir() do dir
+        out = joinpath(dir, "rt.gltf")
+        save_gltf(out, root)
+        written = Diff3D._json_parse(read(out, String))
+        names = sort!(collect(keys(only(only(written["meshes"])["primitives"])["attributes"])))
+        @test names == ["POSITION", "TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3",
+                        "TEXCOORD_4", "TEXCOORD_7"]
+        found = Any[]
+        Diff3D.traverse(load_gltf(out), o -> hasproperty(o, :geometry) && push!(found, o))
+        geo = only(found).geometry
+        for (name, k) in ((:uv3, 2), (:uv4, 3), (:uv5, 4), (:uv8, 7))
+            @test get_attribute(geo, name).data == Float64.(uv(k))
+        end
+        # Any other attribute, and a :uv<n> without two components, is a
+        # custom attribute as before.
+        g = BufferGeometry(Float64.(pos), Float64[], Float64[], Int[], 3, 1)
+        set_attribute!(g, :uv3, Float64.(1:9), 3)
+        set_attribute!(g, :uvx, Float64.(1:6), 2)
+        s = Scene(); add!(s, Mesh(g, MeshBasicMaterial()))
+        save_gltf(out, s)
+        attrs2 = only(only(Diff3D._json_parse(read(out, String))["meshes"])["primitives"])["attributes"]
+        @test sort!(collect(keys(attrs2))) == ["POSITION", "_UV3", "_UVX"]
     end
     # A set that is not VEC2 is rejected as TEXCOORD_0 and TEXCOORD_1 are.
     bad = _ldf_gltf_doc([(pos, "VEC3"), (Float32.(1:9), "VEC3")], Dict(
@@ -758,4 +803,16 @@ end
     d = parse_once(odd)
     @test length(d.kind) == 3 && isempty(d.attr_name)
     @test length(Diff3D._xml_text(d, d.root)) == 200_000 + 100_000 + 8
+    # Markup the parser rejects at its first bytes reserves at most what a
+    # document of that size could need (8 bytes of input per node and per
+    # attribute): uncapped, these 2 MB documents reserved 25 to 55 times their size.
+    for hostile in ("<a " * "="^2_000_000 * ">", "<a>" * "<>"^1_000_000 * "</a>",
+                    "<a>" * "<>x"^700_000 * "</a>")
+        @test_throws ArgumentError parse_once(hostile)
+        bytes = @allocated try
+            parse_once(hostile)
+        catch
+        end
+        @test bytes < 16 * sizeof(hostile)
+    end
 end

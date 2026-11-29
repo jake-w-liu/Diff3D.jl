@@ -408,6 +408,13 @@ function _xml_reserve!(doc::_XMLDoc, bytes::AbstractVector{UInt8})
         end
         i += 1
     end
+    # Bound the reservation by the input: real documents have well over 8
+    # bytes per node and per attribute (a 3MF vertex line is about 40 bytes
+    # for 2 nodes and 3 attributes), while markup the parser rejects at once
+    # (`<a ====...`, `<><><>...`) would otherwise reserve 30 to 50 times its
+    # size. A capped count only lets push! grow the arrays as before.
+    nodes = min(nodes, n ÷ 8 + 1)
+    attrs = min(attrs, n ÷ 8)
     for v in (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
               doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity)
         sizehint!(v, nodes)

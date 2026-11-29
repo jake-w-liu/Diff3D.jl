@@ -1465,11 +1465,22 @@ PNG and JPEG textures default to sRGB. KTX2 textures infer linear or sRGB from
 their Vulkan format. Single-channel and two-channel KTX2 images are expanded
 to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
-overrides the default. A KTX2 mip chain becomes the texture's `mipmaps` (the
+overrides the default.
+
+A KTX2 mip chain (`levelCount` above 1) becomes the texture's `mipmaps` (the
 levels after the base, as three.js `KTX2Loader` gives them in
-`texture.mipmaps`), unless a `mipmaps` keyword is given; the filters stay
-the `Texture` defaults (three.js sets `NearestMipmapNearestFilter`), so pass
-a mipmapped `min_filter` to sample the levels.
+`texture.mipmaps`), unless a `mipmaps` keyword is given, and is sampled as
+`KTX2Loader` sets up an uncompressed texture: `min_filter=:nearest_mipmap_nearest`
+and `mag_filter=:nearest` (`filter=:nearest`), unless a `filter`, `min_filter`
+or `mag_filter` keyword is given, which then sets the filters as for
+[`Texture`](@ref). A single-level KTX2 texture keeps the `Texture` default
+bilinear filter of Diff3D 2.0, where `KTX2Loader` uses `NearestFilter`.
+The levels are read by [`sample_texture_lod`](@ref) and
+[`sample_texture_auto`](@ref); `render!` samples a 2D map at its base level,
+and [`save_webgl_html`](@ref) uploads the base level and lets WebGL generate
+the levels below it, so a minified texture whose authored levels are not 2x2
+averages of the level above looks different there than in three.js, which
+uploads the authored levels.
 """
 function TextureLoader(path::String; kwargs...)
     bytes = read(path)
@@ -1480,6 +1491,12 @@ function TextureLoader(path::String; kwargs...)
         levels = [_ktx2_texture_data(level, swizzle) for level in levels]
         mipmaps = levels[2:end]
         kw = haskey(kwargs, :mipmaps) ? kwargs : (; mipmaps=mipmaps, kwargs...)
+        # A mip chain is sampled as KTX2Loader sets it up for an uncompressed
+        # format (KTX2Loader.js:1222-1224): the nearest texel of the nearest
+        # level. Any filter keyword replaces all three.
+        if length(levels) > 1 && !any(k -> haskey(kwargs, k), (:filter, :min_filter, :mag_filter))
+            kw = (; filter=:nearest, min_filter=:nearest_mipmap_nearest, mag_filter=:nearest, kw...)
+        end
         if !haskey(kwargs, :colorspace)
             _, _, colorspace = _KTX2_VKFORMATS[_rd_le32(bytes, 13)]
             return Texture(levels[1]; colorspace=colorspace, kw...)
@@ -12523,7 +12540,29 @@ function _svg_parse(raw::AbstractString; curve_segments::Integer=16,
     return SVGDocument(width, height, paths)
 end
 
-"""Load common SVG path, primitive, bounded URL/basic-shape clip-path, and vector URL mask geometry into an `SVGDocument`."""
+"""
+    load_svg(path; curve_segments=16, circle_segments=32) -> SVGDocument
+
+Load common SVG path, primitive, bounded URL/basic-shape clip-path, and
+vector URL mask geometry into an `SVGDocument`.
+
+Paints are read as three.js `SVGLoader` (and the paths' consumers) read
+them: a paint server reference (`url(#gradient)`, `url(#pattern)`, with or
+without a fallback colour) paints white, the colour `SVGLoader` leaves when it
+skips it (SVGLoader.js:243-245), on fill and stroke alike; an unknown
+`stroke-linecap` is butt and an unknown `stroke-linejoin` is miter, the default
+branches of SVGLoader's cap and join code. Differences from `SVGLoader`:
+`currentColor`, `inherit`, `context-fill` and other values that are not a
+colour raise an error (SVGLoader warns and paints white); `miter-clip` joins
+raise an error; `clip-path` is applied and `<clipPath>` contents are not drawn
+(SVGLoader ignores `clip-path` and draws the contents as ordinary paths);
+lengths in a `style` attribute are read at full precision (SVGLoader reads the
+browser's style object, which keeps six significant digits); `rect`, `circle`,
+`ellipse` and `polygon` paths are marked closed (SVGLoader closes their points
+but leaves `autoClose` false); and curves and arcs are sampled into points
+here (`curve_segments`; `circle_segments` for circles and ellipses), where
+SVGLoader returns curves for the consumer to sample.
+"""
 load_svg(path::String; kwargs...) = _svg_parse(read(path, String); kwargs...)
 
 """Alias for [`load_svg`](@ref), matching three.js `SVGLoader` naming."""
@@ -15598,14 +15637,15 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         end
         # Texture coordinate sets after TEXCOORD_1. GLTFLoader keeps every
         # attribute, named by ATTRIBUTES or lower-cased (GLTFLoader.js:2277-2288,
-        # addPrimitiveAttributes): uv2, uv3, texcoord_4, ... Diff3D's :uv2 is
-        # already TEXCOORD_1 (three.js uv1), so TEXCOORD_2 and TEXCOORD_3 are
-        # :uv3 and :uv4 and the later sets keep three.js's lower-cased name.
+        # addPrimitiveAttributes): uv2, uv3, texcoord_4, ... Diff3D names the
+        # n-th set :uvn (geo.uvs, :uv2, ...), as the FBX loader does, so
+        # TEXCOORD_k is :uv<k+1>; save_gltf writes it back as TEXCOORD_k.
         for gltf_name in sort!([String(k) for k in keys(attrs)])
-            occursin(r"^TEXCOORD_\d+$", gltf_name) || continue
-            gltf_name in ("TEXCOORD_0", "TEXCOORD_1") && continue
-            local_name = gltf_name == "TEXCOORD_2" ? :uv3 :
-                         gltf_name == "TEXCOORD_3" ? :uv4 : Symbol(lowercase(gltf_name))
+            m = match(r"^TEXCOORD_(0|[1-9][0-9]{0,8})$", gltf_name)
+            m === nothing && continue
+            set_index = parse(Int, m.captures[1])
+            set_index <= 1 && continue
+            local_name = Symbol("uv", set_index + 1)
             attr_accessor = _gltf_checked_zero_based_index(
                 attrs[gltf_name], length(gltf["accessors"]), "$gltf_name accessor")
             _gltf_validate_attribute_format(
@@ -16068,15 +16108,22 @@ triangle's face normal.
 Use [`load_glb`](@ref) for binary `.glb` containers whose first buffer is stored
 in the GLB BIN chunk.
 
-Texture coordinate sets are geometry attributes: `TEXCOORD_0` is `geo.uvs`,
-`TEXCOORD_1` is `:uv2` (three.js `uv1`), `TEXCOORD_2` and `TEXCOORD_3` are
-`:uv3` and `:uv4` (three.js `uv2` and `uv3`), and later sets keep three.js's
-lower-cased name (`:texcoord_4`, ...). Diff3D's renderers, raycaster and web
-export read `geo.uvs` and `:uv2` (a texture with `texCoord` 1 samples `:uv2`);
-the later sets are kept as data that none of them reads, and a texture that
-selects one with `texCoord` is rejected. Animation rotation keys are kept as decoded, as three.js keeps them:
-a quantised key is not re-normalised, and the object rotation is the
-normalised interpolated quaternion.
+Texture coordinate sets are geometry attributes named by their position, as
+the FBX loader names them: `TEXCOORD_0` is `geo.uvs`, `TEXCOORD_1` is `:uv2`
+(three.js `uv1`), and `TEXCOORD_k` is `:uv<k+1>` (`TEXCOORD_2` is `:uv3`,
+three.js `uv2`; `TEXCOORD_3` is `:uv4`, three.js `uv3`; `TEXCOORD_4` is
+`:uv5`, three.js `texcoord_4`). [`save_gltf`](@ref) writes a two-component
+`:uv<n>` back as `TEXCOORD_<n-1>`. Diff3D's renderers, raycaster and web export
+read `geo.uvs` and `:uv2` (a texture with `texCoord` 1 samples `:uv2`); the
+later sets are kept as data that none of them reads, and a texture that
+selects one with `texCoord` is rejected.
+
+Animation rotation keys are kept as decoded, as three.js keeps them: a
+quantised key is not re-normalised, so the sampled rotation follows three.js
+`AnimationMixer`'s interpolation of those keys. The object rotation is the
+normalised interpolated quaternion, while three.js composes the object matrix
+from the quaternion as interpolated; for a key of length `1 + ε` the two
+matrices differ by about `2ε` (as they did when the keys were normalised).
 
 The scene tree keeps one object per glTF node and differs from `GLTFLoader`'s
 in shape and names: the root is a `Scene` (three.js: a `Group` named after the
@@ -16831,6 +16878,17 @@ const _GLTFX_VERTEX_COLOR_MATERIALS = Union{MeshStandardMaterial, MeshPhysicalMa
 # attribute whose upper-case name is one of these is not prefixed with `_`.
 const _GLTFX_SEMANTIC = r"^(POSITION|NORMAL|TANGENT|TEXCOORD_\d+|COLOR_\d+|JOINTS_\d+|WEIGHTS_\d+)$"
 
+# The glTF set index k of a two-component `:uv<k+1>` attribute with k >= 2
+# (load_gltf's name for TEXCOORD_k), or nothing for any other attribute, which
+# is then written as a custom attribute.
+function _gltfx_uv_set(name::Symbol, attr)
+    attr.item_size == 2 || return nothing
+    m = match(r"^uv([1-9][0-9]{0,8})$", String(name))
+    m === nothing && return nothing
+    n = parse(Int, m.captures[1])
+    return n >= 3 ? n - 1 : nothing
+end
+
 function _gltfx_mode(obj)
     if obj isa InstancedMesh
         return Dict(:triangles => 4, :points => 0, :lines => 1, :line_loop => 2,
@@ -16914,6 +16972,14 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
             attr.item_size == 2 || _gltfx_error("uv2 attribute must have 2 components")
             attrs["TEXCOORD_1"] = _gltfx_float_accessor!(w, attr.data, 2, "TEXCOORD_1";
                                                          target=34962)
+        elseif (uv_set = _gltfx_uv_set(name, attr)) !== nothing
+            # The n-th texture coordinate set :uv<n> (load_gltf's name for
+            # TEXCOORD_<n-1>), written under that semantic as GLTFExporter
+            # writes three.js uv2/uv3 (GLTFExporter.js:1906-1914).
+            gltf_name = "TEXCOORD_$uv_set"
+            haskey(attrs, gltf_name) &&
+                _gltfx_error("geometry attributes map to the same glTF attribute $gltf_name")
+            attrs[gltf_name] = _gltfx_float_accessor!(w, attr.data, 2, gltf_name; target=34962)
         elseif name === :tangent
             attr.item_size == 4 || _gltfx_error("tangent attribute must have 4 components")
             attrs["TANGENT"] = _gltfx_float_accessor!(w, attr.data, 4, "TANGENT"; target=34962)

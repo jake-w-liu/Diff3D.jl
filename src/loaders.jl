@@ -47,6 +47,16 @@ the records to; that is the only report of the loaders that return a scene
 node, a geometry tuple or a material dictionary (`load_gltf`, `load_glb`,
 `load_obj_scene`, `load_obj_groups`, `load_mtl`, `load_3ds`). Each distinct
 `(slot, reference, path)` is recorded once.
+
+The skipped slot is `nothing`, so the material draws without that map. This
+is what three.js `GLTFLoader` gives (a texture that fails to load is `null`
+and the slot is not set). The other three.js loaders read textures with
+`TextureLoader`, which keeps a `Texture` whose image never arrives in the
+slot; `WebGLRenderer` binds its 1x1 empty texture for it
+(WebGLTextures.js:553-586, WebGLState.js:411-442, 952), which samples as
+`(0, 0, 0, 0)`, so in three.js such a `map` draws the surface black, an
+`alpha_map` makes it fully transparent where transparency is enabled, and so
+on, where Diff3D draws the material as if the map were absent.
 """
 struct MissingTexture
     slot::Symbol

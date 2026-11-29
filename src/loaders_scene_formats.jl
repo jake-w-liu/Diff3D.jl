@@ -1555,6 +1555,8 @@ layers that would hold more than $_LWO_MAX_VALUES numbers in all.
 function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
                    model_name::AbstractString="undefined", missing_textures=:error,
                    missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    # Checked before the file is read, as the other loaders check it.
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     tree, lwo3 = _lwo_tree(Vector{UInt8}(data))
     textures = Dict{Float64,Any}()
     for t in _lw_get(tree, "textures")::Vector{Any}
@@ -1562,7 +1564,7 @@ function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
         index isa Real && (textures[Float64(index)] = _lw_get(t, "fileName"))
     end
     ctx = _LWOContext(String(base_path), textures, Dict{String,Array{Float64,3}}(), Ref(_LWO_MAX_VALUES),
-                      _missing_textures_context(missing_textures, missing_texture_report))
+                      missing)
     # MaterialParser.parse: one material per surface, in key order.
     surfaces = _lw_get(tree, "materials")
     materials = AbstractMaterial[]
