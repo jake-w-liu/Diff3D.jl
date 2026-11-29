@@ -239,13 +239,13 @@ end
     @test _b3_close((tile_direction.x, tile_direction.y, tile_direction.z),
                     (rc.ray.direction.x, rc.ray.direction.y, rc.ray.direction.z);
                     atol=1e-14)
-    # The browser viewer cannot represent off-axis projections; export
-    # rejects them instead of silently dropping the offset.
-    @test_throws ArgumentError WebGLExportCase("a", "A", "", Scene(); camera=tile)
-    @test_throws ArgumentError WebGLExportCase("a", "A", "", Scene(); camera=film)
+    # The browser viewer builds the same off-axis projections
+    # (test/deepdebug_viewer.jl), so export accepts them.
+    @test WebGLExportCase("a", "A", "", Scene(); camera=tile) isa WebGLExportCase
+    @test WebGLExportCase("a", "A", "", Scene(); camera=film) isa WebGLExportCase
     ortho = OrthographicCamera()
     Diff3D.set_view_offset!(ortho, 2, 2, 0, 0, 1, 1)
-    @test_throws ArgumentError WebGLExportCase("a", "A", "", Scene(); camera=ortho)
+    @test WebGLExportCase("a", "A", "", Scene(); camera=ortho) isa WebGLExportCase
     Diff3D.clear_view_offset!(ortho)
     @test WebGLExportCase("a", "A", "", Scene(); camera=ortho) isa WebGLExportCase
 end

@@ -118,8 +118,10 @@ _web_validate_camera(::Nothing) = nothing
 function _web_validate_camera(camera::PerspectiveCamera)
     _validated_perspective_params(camera.fov, camera.aspect, camera.near, camera.far)
     _validated_camera_zoom(camera.zoom)
+    # The viewer rebuilds the off-axis frustum from the exported view window and
+    # film offset; projection_matrix rejects one it cannot represent.
     (_camera_view_active(camera.view) || !iszero(camera.film_offset)) &&
-        throw(ArgumentError("WebGL export does not support PerspectiveCamera view offsets or film offsets"))
+        projection_matrix(camera)
     _web_validate_camera_vectors(camera, "PerspectiveCamera")
     return nothing
 end
@@ -128,8 +130,7 @@ function _web_validate_camera(camera::OrthographicCamera)
     _validated_orthographic_params(camera.left, camera.right, camera.bottom,
                                    camera.top, camera.near, camera.far)
     _validated_camera_zoom(camera.zoom)
-    _camera_view_active(camera.view) &&
-        throw(ArgumentError("WebGL export does not support OrthographicCamera view offsets"))
+    _camera_view_active(camera.view) && projection_matrix(camera)
     _web_validate_camera_vectors(camera, "OrthographicCamera")
     return nothing
 end
@@ -758,6 +759,10 @@ function _web_scalar_normal_scale(scale, name::Symbol)
         throw(ArgumentError("WebGL export supports $name with equal x and y components only, got $(scale)"))
     return scale.x
 end
+# A bump map is only active without a normal map (`_material_bump_active`), so the viewer
+# samples it through the normal-map slot; `bumpScale` in the JSON selects bump shading.
+_web_material_normal_slot_texture(mat) =
+    _material_bump_active(mat) ? _material_bump_map(mat) : _web_material_normal_texture(mat)
 _web_material_normal_scale(mat) =
     hasproperty(mat, :normal_scale) ?
     _web_scalar_normal_scale(
@@ -1028,6 +1033,20 @@ function _web_write_render_order(io::IO, object::AbstractObject3D, num_buf::Vect
     return nothing
 end
 
+# An enabled set_view_offset! window as [full_width, full_height, x, y, width, height];
+# nothing is written without one, so cameras without offsets export as before.
+function _web_write_camera_view_offset(io::IO, view, num_buf::Vector{UInt8})
+    _camera_view_active(view) || return nothing
+    write(io, ",\"viewOffset\":[")
+    for (i, value) in enumerate((view.full_width, view.full_height, view.offset_x,
+                                 view.offset_y, view.width, view.height))
+        i == 1 || write(io, ',')
+        _js_write_num(io, value, num_buf)
+    end
+    write(io, ']')
+    return nothing
+end
+
 function _web_write_camera_pose_fields(io::IO, camera, num_buf::Vector{UInt8})
     write(io, ",\"localTarget\":")
     _js_write_vec(io, camera.target, num_buf)
@@ -1071,6 +1090,13 @@ function _web_write_camera_json_validated(io::IO, camera, num_buf::Vector{UInt8}
         end
         write(io, ",\"zoom\":")
         _js_write_num(io, camera.zoom, num_buf)
+        _web_write_camera_view_offset(io, camera.view, num_buf)
+        if !iszero(camera.film_offset)
+            write(io, ",\"filmOffset\":")
+            _js_write_num(io, camera.film_offset, num_buf)
+            write(io, ",\"filmGauge\":")
+            _js_write_num(io, camera.film_gauge, num_buf)
+        end
         _web_write_layer_mask(io, camera, num_buf)
         _web_write_camera_pose_fields(io, camera, num_buf)
         write(io, '}')
@@ -1101,6 +1127,7 @@ function _web_write_camera_json_validated(io::IO, camera, num_buf::Vector{UInt8}
         _js_write_num(io, camera.far, num_buf)
         write(io, ",\"zoom\":")
         _js_write_num(io, camera.zoom, num_buf)
+        _web_write_camera_view_offset(io, camera.view, num_buf)
         _web_write_layer_mask(io, camera, num_buf)
         _web_write_camera_pose_fields(io, camera, num_buf)
         write(io, '}')
@@ -1247,8 +1274,16 @@ function _web_material_depth_packing_id(mat)
     p == "rg" && return 3
     return 0
 end
-_web_material_toon_steps(mat) =
-    hasproperty(mat, :gradient_steps) ? max(Float64(getproperty(mat, :gradient_steps)), 1.0) : 3.0
+# The viewer's toon banding without a gradient map: a positive step count is Diff3D's
+# ceil(dotNL * steps) / steps quantisation, 0 three.js's default two-tone gradient
+# (getGradientIrradiance, gradientmap_pars_fragment.glsl.js), which a `gradient_steps` of
+# `nothing` or 0 (no explicit step request) selects.
+function _web_material_toon_steps(mat)
+    hasproperty(mat, :gradient_steps) || return 3.0
+    steps = getproperty(mat, :gradient_steps)
+    (steps === nothing || iszero(steps)) && return 0.0
+    return max(Float64(steps), 1.0)
+end
 _web_material_sprite_rotation(mat) =
     hasproperty(mat, :rotation) ?
     _validated_material_sprite_rotation(getproperty(mat, :rotation)) : 0.0
@@ -1534,7 +1569,7 @@ function _web_register_material_textures!(registry::_WebTextureRegistry, mat)
     _web_register_texture!(registry, _web_material_light_texture(mat))
     _web_register_texture!(registry, _web_material_roughness_texture(mat))
     _web_register_texture!(registry, _web_material_metalness_texture(mat))
-    _web_register_texture!(registry, _web_material_normal_texture(mat))
+    _web_register_texture!(registry, _web_material_normal_slot_texture(mat))
     _web_register_texture!(registry, _web_material_matcap_texture(mat))
     _web_register_texture!(registry, _web_material_gradient_texture(mat))
     _web_register_texture!(registry, _web_material_clearcoat_texture(mat))
@@ -1662,12 +1697,6 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
                           clipping_planes=_NO_PLANES)
     (hasproperty(light, :cast_shadow) && getproperty(light, :cast_shadow)) || return "null"
     shadow_mode === :none && return "null"
-    # The viewer's shadow shaders take neither setting; refuse them rather than
-    # exporting a shadow that ignores them.
-    _light_shadow_intensity(light) == 1.0 ||
-        throw(ArgumentError("compact WebGL shadows support only shadow_intensity=1"))
-    _light_shadow_normal_bias(light) == 0.0 ||
-        throw(ArgumentError("compact WebGL shadows support only shadow_normal_bias=0"))
     # A point light casts in every direction: three.js PointLightShadow renders six cube faces
     # (WebGLShadowMap.js), as the CPU pass does (_point_shadow_cube). One precomputed 2D map
     # covers only the 90-degree frustum aimed at the scene centre, so a static point shadow
@@ -1693,6 +1722,7 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
                ",\"bias\":" * _js_num(bias) *
                ",\"pcfRadius\":" * string(pcf) *
                ",\"matrix\":" * _js_mat(Mat4()) *
+               _web_shadow_settings_json(light) *
                "}"
     end
     shadow_mode === :static || return "null"
@@ -1716,8 +1746,21 @@ function _web_shadow_json(scene::Scene, light::Union{DirectionalLight,PointLight
     _js_write_mat(io, sm.light_vp, num_buf)
     write(io, ",\"data\":")
     _web_write_shadow_depth_data(io, sm.depth)
+    write(io, _web_shadow_settings_json(light))
     write(io, '}')
     return String(take!(io))
+end
+
+# three.js LightShadow.intensity and normalBias (getShadow's mix(1, shadow, intensity) and
+# shadowmap_vertex.glsl.js's normal offset), written only when they differ from the defaults
+# 1 and 0 so exports without them keep their bytes.
+function _web_shadow_settings_json(light)
+    intensity = _light_shadow_intensity(light)
+    normal_bias = _light_shadow_normal_bias(light)
+    out = ""
+    intensity == 1.0 || (out *= ",\"intensity\":" * _js_num(intensity))
+    iszero(normal_bias) || (out *= ",\"normalBias\":" * _js_num(normal_bias))
+    return out
 end
 
 function _web_visible_or_forced(obj::AbstractObject3D, force_ids::Set{Int})
@@ -1994,11 +2037,6 @@ function _web_write_light_json(io::IO, light::LightProbe;
                                clipping_planes=_NO_PLANES,
                                num_buf::Vector{UInt8}=_web_num_buffer())
     _validate_light_object(light)
-    # The viewer evaluates only the order-1 `coeffs`; refuse SH9 rather than
-    # exporting a probe without its spherical-harmonic light.
-    _light_probe_has_sh(light) && any(c -> c.r != 0 || c.g != 0 || c.b != 0, light.sh) &&
-        throw(ArgumentError("compact WebGL export does not support LightProbe sh " *
-                            "(order-2 spherical harmonics); use coeffs"))
     _web_write_validated_light_common_json(io, "lightProbe", light, num_buf)
     write(io, ",\"position\":")
     _js_write_vec(io, _light_world_position(light), num_buf)
@@ -2009,6 +2047,17 @@ function _web_write_light_json(io::IO, light::LightProbe;
     end
     write(io, "],\"intensity\":")
     _js_write_num(io, light.intensity, num_buf)
+    # render! clamps each probe's order-1 term on its own (shading.jl _fill_color);
+    # one that is non-negative for every normal sums into the viewer's unclamped term.
+    _web_light_probe_order1_nonnegative(light) && write(io, ",\"order1NonNegative\":true")
+    if _light_probe_has_sh(light)
+        write(io, ",\"sh\":[")
+        for (i, coeff) in enumerate(light.sh)
+            i == 1 || write(io, ',')
+            _js_write_color(io, coeff, num_buf)
+        end
+        write(io, ']')
+    end
     _web_write_light_visibility_json(io, light, visibility_target_ids, visibility_values;
                                      visibility_extra_id=visibility_extra_id,
                                      visibility_extra_value=visibility_extra_value)
@@ -2017,6 +2066,14 @@ function _web_write_light_json(io::IO, light::LightProbe;
 end
 
 _web_write_light_json(io::IO, light::AbstractLight; kwargs...) = false
+
+# DC + d.n >= 0 for every unit normal n exactly when |d| <= DC, channel by channel.
+function _web_light_probe_order1_nonnegative(light::LightProbe)
+    dc, x, y, z = light.coeffs
+    return hypot(x.r, y.r, z.r) <= dc.r && hypot(x.g, y.g, z.g) <= dc.g &&
+           hypot(x.b, y.b, z.b) <= dc.b
+end
+
 _web_write_light_json(io::IO, light::AbstractLight, scene::Scene; kwargs...) =
     _web_write_light_json(io, light; kwargs...)
 
@@ -2354,11 +2411,36 @@ function _web_skin_json_sizehint(obj::SkinnedMesh, geo::BufferGeometry)
                              _web_byte_array_sizehint(n_index_nums))
 end
 
-function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8})
+# World matrices of `obj` and its ancestors, memoised in `worlds`: each is
+# world(parent) * local, the product compute_world_matrix forms, so the values are
+# bit-identical while a skeleton costs one matrix product per distinct ancestor
+# instead of one root walk per bone.
+function _web_memo_world_matrix!(worlds::IdDict{AbstractObject3D,Mat4{Float64}},
+                                 obj::AbstractObject3D)
+    cached = get(worlds, obj, nothing)
+    cached === nothing || return cached
+    chain = AbstractObject3D[]
+    node = obj
+    while node !== nothing && !haskey(worlds, node)
+        push!(chain, node)
+        node = get_parent(node)
+    end
+    world = node === nothing ? nothing : worlds[node]
+    for link in Iterators.reverse(chain)
+        local_matrix = compute_local_matrix(link)
+        world = world === nothing ? local_matrix : world * local_matrix
+        worlds[link] = world
+    end
+    return world
+end
+
+function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
+                              worlds::IdDict{AbstractObject3D,Mat4{Float64}}=
+                                  IdDict{AbstractObject3D,Mat4{Float64}}())
     rot = get_rotation(bone)
     parent = get_parent(bone)
     parent_id = parent === nothing ? 0 : parent.id
-    parent_matrix = parent === nothing ? Mat4() : compute_world_matrix(parent)
+    parent_matrix = parent === nothing ? Mat4() : _web_memo_world_matrix!(worlds, parent)
     write(io, "{\"id\":")
     _web_print_int(io, bone.id)
     write(io, ",\"name\":")
@@ -2366,7 +2448,7 @@ function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8})
     write(io, ",\"parentId\":")
     _web_print_int(io, parent_id)
     write(io, ",\"matrix\":")
-    _js_write_mat(io, compute_world_matrix(bone), num_buf)
+    _js_write_mat(io, _web_memo_world_matrix!(worlds, bone), num_buf)
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_matrix, num_buf)
     write(io, ",\"basePosition\":")
@@ -2399,9 +2481,10 @@ function _web_write_skin_json(io::IO, obj, geo::BufferGeometry, num_buf::Vector{
     write(io, ",\"weights\":")
     _js_write_skin_weights_array(io, obj.skin_weights, num_buf)
     write(io, ",\"bones\":[")
+    bone_worlds = IdDict{AbstractObject3D,Mat4{Float64}}()
     for (i, bone) in enumerate(obj.skeleton.bones)
         i == 1 || write(io, ',')
-        _web_write_bone_json(io, bone, num_buf)
+        _web_write_bone_json(io, bone, num_buf, bone_worlds)
     end
     write(io, "],\"bindInverses\":[")
     for i in eachindex(obj.skeleton.bones)
@@ -3125,7 +3208,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _web_write_texture_or_ref_json(io, _web_material_metalness_texture(mat), num_buf,
                                    texture_registry)
     write(io, ",\"normalTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_normal_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_material_normal_slot_texture(mat), num_buf,
                                    texture_registry)
     write(io, ",\"normalScale\":")
     _js_write_num(io, _web_material_normal_scale(mat), num_buf)
@@ -3190,8 +3273,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
-    _material_bump_active(mat) && throw(ArgumentError(
-        "WebGL export does not support bump_map; render bump-mapped materials with render!"))
+    if _material_bump_active(mat)
+        write(io, ",\"bumpScale\":")
+        _js_write_num(io, mat.bump_scale, num_buf)
+    end
     env_combine = _web_material_env_combine(mat)
     if env_combine != 0
         _validate_classic_env_fields(mat)
@@ -4338,10 +4423,10 @@ function _web_write_case_json(io::IO, case::WebGLExportCase)
 end
 
 function _web_light_caps(cases::AbstractVector{WebGLExportCase})
-    max_dir = max_point = max_spot = max_hemi = max_rect = 0
+    max_dir = max_point = max_spot = max_hemi = max_rect = max_probe = 0
     for case in cases
         force_ids = _web_case_animation_target_ids(case.animations)
-        dir = point = spot = hemi = rect = 0
+        dir = point = spot = hemi = rect = probe = 0
         traverse(case.scene, obj -> begin
             obj isa AbstractLight || return
             _web_visible_or_forced(obj, force_ids) || return
@@ -4355,6 +4440,9 @@ function _web_light_caps(cases::AbstractVector{WebGLExportCase})
                 hemi += 1
             elseif obj isa RectAreaLight
                 rect += 1
+            elseif obj isa LightProbe && !_web_light_probe_order1_nonnegative(obj)
+                # Each probe whose order-1 term can go negative takes its own clamp.
+                probe += 1
             end
         end)
         max_dir = max(max_dir, dir)
@@ -4362,9 +4450,10 @@ function _web_light_caps(cases::AbstractVector{WebGLExportCase})
         max_spot = max(max_spot, spot)
         max_hemi = max(max_hemi, hemi)
         max_rect = max(max_rect, rect)
+        max_probe = max(max_probe, probe)
     end
     return (dir=max(1, max_dir), point=max(1, max_point), spot=max(1, max_spot),
-            hemi=max(1, max_hemi), rect=max(1, max_rect))
+            hemi=max(1, max_hemi), rect=max(1, max_rect), probe=max(1, max_probe))
 end
 
 # Serialization emits one small write per number and separator. IOStream locks
@@ -4459,48 +4548,89 @@ function _web_write_data_json(io::IO, cases::AbstractVector{WebGLExportCase})
     return _web_write_data_json_validated(io, cases)
 end
 
+# Writes `text` with each needle's occurrences replaced, earliest match first (the first
+# needle in `rewrites` wins a tie). Each needle's next match is kept and searched again only
+# once the write position has passed it, so the cost is one pass over `text` per needle
+# rather than one per needle and replacement.
 function _web_write_rewritten(io::IO, text::AbstractString, rewrites)
     i = firstindex(text)
     stop = lastindex(text)
+    matches = Union{Nothing,UnitRange{Int}}[findnext(first(r), text, i) for r in rewrites]
     while i <= stop
-        best_range = nothing
-        best_replacement = nothing
-        for (needle, replacement) in rewrites
-            range = findnext(needle, text, i)
+        best = 0
+        for k in eachindex(matches)
+            range = matches[k]
             range === nothing && continue
-            if best_range === nothing || first(range) < first(best_range)
-                best_range = range
-                best_replacement = replacement
+            if first(range) < i
+                range = matches[k] = findnext(first(rewrites[k]), text, i)
+                range === nothing && continue
+            end
+            if best == 0 || first(range) < first(matches[best]::UnitRange{Int})
+                best = k
             end
         end
-        if best_range === nothing
+        if best == 0
             write(io, SubString(text, i, stop))
             break
         end
+        best_range = matches[best]::UnitRange{Int}
         if first(best_range) > i
             write(io, SubString(text, i, prevind(text, first(best_range))))
         end
-        if best_replacement isa Function
-            best_replacement(io)
+        replacement = last(rewrites[best])
+        if replacement isa Function
+            replacement(io)
         else
-            write(io, best_replacement)
+            write(io, replacement)
         end
         i = nextind(text, last(best_range))
     end
     return nothing
 end
 
+# three.js DFGLUTData.js, which Julia's `_DFG_LUT` holds, for the viewer's DFG texture: each
+# texel's x and y as 16-bit fixed point (high byte, low byte) in RGBA8, which WebGL 1 can
+# upload without float-texture extensions. The table's half floats lie in [0, 1].
+const _WEB_DFG_LUT_BYTES = let bytes = UInt8[]
+    for v in _DFG_LUT
+        q = round(Int, v * 65535)
+        push!(bytes, UInt8(q >> 8), UInt8(q & 0xff))
+    end
+    bytes
+end
+
+# The bytes in base64 (RFC 4648, padded), for the page's atob: 1368 characters where a
+# decimal list takes about 3.6 KB.
+const _WEB_DFG_LUT_BASE64 = let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+                                bytes = _WEB_DFG_LUT_BYTES, out = IOBuffer()
+    for i in 1:3:length(bytes)
+        n = min(3, length(bytes) - i + 1)
+        word = UInt32(bytes[i]) << 16
+        n > 1 && (word |= UInt32(bytes[i + 1]) << 8)
+        n > 2 && (word |= UInt32(bytes[i + 2]))
+        for k in 0:3
+            write(out, k <= n ? alphabet[Int((word >> (18 - 6k)) & 0x3f) + 1] : '=')
+        end
+    end
+    String(take!(out))
+end
+
 function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4),
                                extra_rewrites=(), chrome::Bool=true,
                                render_order::Bool=false,
-                               material_features::Bool=false)
+                               material_features::Bool=false,
+                               viewer_features=_WEB_NO_VIEWER_FEATURES)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
     max_spot = max(1, Int(light_caps.spot))
     max_hemi = max(1, Int(light_caps.hemi))
     max_rect = max(1, Int(light_caps.rect))
+    # Caps written before probes had one (2.0 callers) keep the other lights' default of 4.
+    max_probe = max(1, Int(get(light_caps, :probe, 4)))
+    probe_glsl = viewer_features.light_probes ? " const int MAX_PROBE=$max_probe;" : ""
+    probe_js = viewer_features.light_probes ? " const MAX_PROBE=$max_probe;" : ""
     html = """
 <!doctype html>
 <html lang="en">
@@ -4641,6 +4771,9 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   const M4 = {
     ident(){ return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; },
     mul(a,b){ const r=new Array(16); for(let c=0;c<4;c++) for(let row=0;row<4;row++) r[c*4+row]=a[row]*b[c*4]+a[4+row]*b[c*4+1]+a[8+row]*b[c*4+2]+a[12+row]*b[c*4+3]; return r; },
+    // mul written into r[off..off+15], for per-frame products without a temporary; r must not
+    // be a or b.
+    mulInto(r,off,a,b){ for(let c=0;c<4;c++) for(let row=0;row<4;row++) r[off+c*4+row]=a[row]*b[c*4]+a[4+row]*b[c*4+1]+a[8+row]*b[c*4+2]+a[12+row]*b[c*4+3]; return r; },
     translate(x,y,z){ return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]; },
     scale(x,y,z){ return [x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]; },
     quat(q){ const x=q[0],y=q[1],z=q[2],w=q[3], x2=x+x,y2=y+y,z2=z+z, xx=x*x2,xy=x*y2,xz=x*z2, yy=y*y2,yz=y*z2,zz=z*z2, wx=w*x2,wy=w*y2,wz=w*z2; return [1-(yy+zz),xy+wz,xz-wy,0, xy-wz,1-(xx+zz),yz+wx,0, xz+wy,yz-wx,1-(xx+yy),0, 0,0,0,1]; },
@@ -4737,15 +4870,24 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   float spotCone(float theta,float outerCos,float innerCos){ if(innerCos<=outerCos+0.00001) return theta>=outerCos?1.0:0.0; return smoothstep(outerCos,innerCos,theta); }
   bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }
   float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; }
-  vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return clamp(c,0.0,1.0); c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); }
-  vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; }
+  vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); }
+  vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); }
   vec4 packDepthToRGBA(float v){ if(v<=0.0) return vec4(0.0); if(v>=1.0) return vec4(1.0); float x=v*16777216.0; float vuf=floor(x); float af=x-vuf; x=vuf/256.0; vuf=floor(x); float bf=x-vuf; x=vuf/256.0; vuf=floor(x); float gf=x-vuf; return vec4(vuf/255.0,gf*(256.0/255.0),bf*(256.0/255.0),af); }
   vec3 packDepthToRGB(float v){ if(v<=0.0) return vec3(0.0); if(v>=1.0) return vec3(1.0); float x=v*65536.0; float vuf=floor(x); float bf=x-vuf; x=vuf/256.0; vuf=floor(x); float gf=x-vuf; return vec3(vuf/255.0,gf*(256.0/255.0),bf); }
   vec2 packDepthToRG(float v){ if(v<=0.0) return vec2(0.0); if(v>=1.0) return vec2(1.0); float x=v*256.0; float vuf=floor(x); float gf=x-vuf; return vec2(vuf/255.0,gf); }
   float viewZToPerspectiveDepth(float viewZ){ return clamp(((uDepthNear+viewZ)*uDepthFar)/((uDepthFar-uDepthNear)*viewZ),0.0,1.0); }
   float viewZToOrthographicDepth(float viewZ){ return clamp((-viewZ-uDepthNear)/(uDepthFar-uDepthNear),0.0,1.0); }
   vec4 depthColor(float viewZ){ float d=uDepthOrthographic==1?viewZToOrthographicDepth(viewZ):viewZToPerspectiveDepth(viewZ); if(uDepthPacking==1) return packDepthToRGBA(d); if(uDepthPacking==2) return vec4(packDepthToRGB(d),1.0); if(uDepthPacking==3) return vec4(packDepthToRG(d),0.0,1.0); return vec4(vec3(1.0-d),uOpacity); }
-  float toonBand(float d){ if(uMaterialMode!=3) return max(d,0.0); if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(d*.5+.5,0.0,1.0),0.0)).r; return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }
+  // getGradientIrradiance (gradientmap_pars_fragment.glsl.js): the gradient map at dotNL*0.5+0.5,
+  // or without one the fwidth-smoothed 0.7/1.0 step at 0.7; uToonSteps>0 is Diff3D's ceil banding.
+  float toonBand(float d){ if(uMaterialMode!=3) return max(d,0.0); float coord=d*.5+.5; if(uUseGradientMap>0.5) return texture2D(uGradientMap,vec2(clamp(d*.5+.5,0.0,1.0),0.0)).r; if(uToonSteps<0.5){ float fw=fwidth(coord)*0.5; return mix(0.7,1.0,smoothstep(0.7-fw,0.7+fw,coord)); } return ceil(clamp(max(d,0.0),0.0,1.0)*uToonSteps)/uToonSteps; }
+  // MeshNormalMaterial (meshnormal.glsl.js) writes the view-space normal packed as n*0.5+0.5
+  // with the material opacity, and has no fog_fragment or colorspace_fragment. The shading
+  // normal n is the world normal after the flat-shading, normal-map and back-face steps; the
+  // view matrix is a rotation, so uViewNormalMat*n is the normal three.js builds in view space;
+  // a degenerate (zero) normal packs to 0.5 grey, as render! and the 2.0 viewer write it.
+  // MeshDepthMaterial (depth.glsl.js:57-80) writes depthColor() as is: BasicDepthPacking carries
+  // the opacity in alpha, the RGBA packing a fourth depth byte, RGB and RG packings alpha 1.
   // normal_fragment_begin.glsl.js FLAT_SHADED: the face normal from screen-space derivatives
   // of the position, facing the viewer with no gl_FrontFacing flip.
   uniform float uFlatShading;
@@ -4774,8 +4916,9 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   float shadowFor(int kind, int index, vec3 p){ float sh=1.0; if(uShadowCount>0&&uShadowKind[0]==kind&&uShadowLightIndex[0]==index) sh*=uShadowMode[0]==1?pointShadowSample0(p):shadowSample0(p); if(uShadowCount>1&&uShadowKind[1]==kind&&uShadowLightIndex[1]==index) sh*=uShadowMode[1]==1?pointShadowSample1(p):shadowSample1(p); return sh; }
   // three.js r186 BRDFs (common.glsl.js, bsdfs.glsl.js, lights_physical_pars_fragment.glsl.js,
   // iridescence_fragment.glsl.js), which Julia's shading.jl evaluates for direct light. The
-  // split-sum DFG term is a fit of the r186 16x16 dfgLUT texture that Julia's _DFG_LUT holds:
-  // every texture unit of the physical program is in use. A least-squares polynomial in
+  // split-sum DFG term DFG() samples the r186 16x16 dfgLUT texture (Julia's _DFG_LUT) when the
+  // export has a physical material and the context a 17th texture unit for it; otherwise, with
+  // every unit of the physical program in use, DFGFit stands in: a least-squares polynomial in
   // (2 roughness - 1, 2 dotNV - 1) with exp2 grazing terms, evaluated over roughness in
   // [0.0525, 1] and dotNV in [0, 1], stays within 0.031 of the LUT's x, 0.028 of its y and
   // 0.057 of x + y; the analytic DFGApprox three.js used before is up to 0.45 off in x + y.
@@ -4820,20 +4963,20 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gDirectSpecular+=irradiance*F*(V_GGX_SmithCorrelated(gAlpha,dotNL,dotNV)*D_GGX(gAlpha,dotNH))*gMultiScatter;
     gDirectDiffuse+=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-F_Schlick(gSpecF0,gF90,dotVH));
   }
-  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 nc=clamp(n*.5+.5,0.0,1.0); nc=mix(nc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(nc),uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; vec4 dc=depthColor(vViewZ); dc.a=depthAlpha; gl_FragColor=dc; return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); mc=mix(mc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(mc)),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=mix(bc,uFogColor,fogFactor(viewDistance)); gl_FragColor=vec4(outputColor(toneMap(bc)),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(clamp(clearcoatRough,0.0525,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFGFit(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); vec3 irradiance=uAmbientColor+lightMapIrradiance;
+  vec2 DFG(float dotNV,float roughness){ return DFGFit(dotNV,roughness); }
+  void main(){ if(clipped(vWorld)) discard; vec2 uv=uvFor(uMapMatrix,uMapTexCoord); vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord); vec2 emissiveUv=uvFor(uEmissiveMatrix,uEmissiveTexCoord); vec2 aoUv=uvFor(uAoMatrix,uAoTexCoord); vec2 lightUv=uvFor(uLightMatrix,uLightTexCoord); vec2 roughnessUv=uvFor(uRoughnessMatrix,uRoughnessTexCoord); vec2 metalnessUv=uvFor(uMetalnessMatrix,uMetalnessTexCoord); vec2 normalUv=uvFor(uNormalMatrix,uNormalTexCoord); vec2 clearcoatNormalUv=uvFor(uClearcoatNormalMatrix,uClearcoatNormalTexCoord); vec2 clearcoatUv=uvFor(uClearcoatMatrix,uClearcoatTexCoord); vec2 clearcoatRoughnessUv=uvFor(uClearcoatRoughnessMatrix,uClearcoatRoughnessTexCoord); vec2 transmissionUv=uvFor(uTransmissionMatrix,uTransmissionTexCoord); vec2 sheenRoughnessUv=uvFor(uSheenRoughnessMatrix,uSheenRoughnessTexCoord); vec2 iridescenceUv=uvFor(uIridescenceMatrix,uIridescenceTexCoord); vec2 iridescenceThicknessUv=uvFor(uIridescenceThicknessMatrix,uIridescenceThicknessTexCoord); vec2 specularIntensityUv=uvFor(uSpecularIntensityMatrix,uSpecularIntensityTexCoord); vec2 thicknessUv=uvFor(uThicknessMatrix,uThicknessTexCoord); vec2 anisotropyUv=uvFor(uAnisotropyMatrix,uAnisotropyTexCoord); vec2 sheenColorUv=uvFor(uSheenColorMatrix,uSheenColorTexCoord); vec2 specularColorUv=uvFor(uSpecularColorMatrix,uSpecularColorTexCoord); vec3 n=uFlatShading>0.5?normalize(cross(dFdx(vWorld),dFdy(vWorld))):safeNormal(vNormal); if(uFlatShading<0.5&&!gl_FrontFacing)n=-n; vec3 geometryN=n; n=mappedNormal(n,normalUv); vec3 clearcoatN=mappedClearcoatNormal(geometryN,clearcoatNormalUv); float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){ vec3 vn=safeNormal(uViewNormalMat*n); gl_FragColor=vec4(vn*.5+.5,uOpacity); return; } if(uMaterialMode==2){ vec4 depthTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float depthAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float depthAlpha=uOpacity*depthTex.a*depthAlphaTex; if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; } vec3 v=normalize(uCamera-vWorld); if(uMaterialMode==4){ float f=max(dot(n,v),0.0); vec3 viewN=normalize(uViewNormalMat*n); vec3 viewDir=normalize(uViewNormalMat*v); vec3 matcapX=normalize(vec3(viewDir.z,0.0,-viewDir.x)); vec3 matcapY=cross(viewDir,matcapX); vec2 muv=clamp(vec2(dot(matcapX,viewN),dot(matcapY,viewN))*.495+vec2(.5),0.0,1.0); vec4 matcapTex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float matcapAlphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float matcapAlpha=uOpacity*matcapTex.a*matcapAlphaTex; if(matcapAlpha<uAlphaTest) discard; vec3 fallback=vec3(0.35+0.65*f); vec3 mc=uColor*vColor*matcapTex.rgb*mix(fallback,colorTex(uMatcapMap,muv,uMatcapColorSpace).rgb,uUseMatcapMap); gl_FragColor=vec4(fogOutput(mc,viewDistance),matcapAlpha); return; } float glossiness=clamp(uGlossiness*mix(1.0,texture2D(uSpecularColorMap,specularColorUv).a,uUseGlossinessMap),0.0,1.0); float phongShininess=max(2.0/max(pow(max(1.0-glossiness,0.0),4.0),0.0001)-2.0,0.0001); vec4 tex=mix(vec4(1.0),colorTex(uMap,uv,uMapColorSpace),uUseMap); float alphaTex=mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; float ambientOcclusion=uUseAoMap>0.5?(texture2D(uAoMap,aoUv).r-1.0)*uAoIntensity+1.0:1.0; vec3 lightMapIrradiance=uUseLightMap>0.5?texture2D(uLightMap,lightUv).rgb*uLightMapIntensity:vec3(0.0); if(uMaterialMode==5){ vec3 bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; gl_FragColor=vec4(fogOutput(bc,viewDistance),outAlpha); return; } vec3 emissiveTex=mix(vec3(1.0),colorTex(uEmissiveMap,emissiveUv,uEmissiveColorSpace).rgb,uUseEmissiveMap); float rough=clamp(uRoughness*mix(1.0,texture2D(uRoughnessMap,roughnessUv).g,uUseRoughnessMap),0.0525,1.0); vec3 geometryDxy=max(abs(uViewNormalMat*dFdx(geometryN)),abs(uViewNormalMat*dFdy(geometryN))); float geometryRoughness=uMaterialMode==0?max(max(geometryDxy.x,geometryDxy.y),geometryDxy.z):0.0; rough=min(rough+geometryRoughness,1.0); float metal=clamp(uMetalness*mix(1.0,texture2D(uMetalnessMap,metalnessUv).b,uUseMetalnessMap),0.0,1.0); float clearcoatMap=uUseClearcoatMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatUv).r; float clearcoatRoughMap=uUseClearcoatRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,clearcoatRoughnessUv).g; float transmissionMap=uUseTransmissionMap<0.5?1.0:texture2D(uPhysicalScalarMap,transmissionUv).b; float sheenRoughMap=uUseSheenRoughnessMap<0.5?1.0:texture2D(uPhysicalScalarMap,sheenRoughnessUv).a; float iridescenceMap=uUseIridescenceMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceUv).r; float iridThicknessMap=uUseIridescenceThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,iridescenceThicknessUv).g; float specIntensityMap=uUseSpecularIntensityMap<0.5?1.0:texture2D(uPhysicalScalar2Map,specularIntensityUv).b; float thicknessMap=uUseThicknessMap<0.5?1.0:texture2D(uPhysicalScalar2Map,thicknessUv).a; float anisotropyMap=uUseAnisotropyMap<0.5?1.0:texture2D(uPhysicalScalar2Map,anisotropyUv).a; float clearcoat=clamp(uClearcoat*clearcoatMap,0.0,1.0); float clearcoatRough=clamp(uClearcoatRoughness*clearcoatRoughMap,0.0,1.0); float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); vec3 sheenColor=uSheenColor*mix(vec3(1.0),colorTex(uSheenColorMap,sheenColorUv,uSheenColorSpace).rgb,uUseSheenColorMap); float sheenRough=clamp(uSheenRoughness*sheenRoughMap,0.0,1.0); float iridescence=clamp(uIridescence*iridescenceMap,0.0,1.0); float iridThickness=mix(uIridescenceThicknessMinimum,uIridescenceThickness,iridThicknessMap); float specIntensity=clamp(uSpecularIntensity*specIntensityMap,0.0,1.0); vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap); float anisotropy=clamp(uAnisotropy*anisotropyMap,0.0,1.0); rough=sqrt(mix(rough*rough,1.0,anisotropy*anisotropy)); bool physical=uMaterialMode==0; if(!physical){ metal=0.0; clearcoat=0.0; transmission=0.0; iridescence=0.0; } float ndv=sat(dot(n,v)); gDiffuse=physical?base*(1.0-metal):base; gSpecF0=physical?min(pow2((uIor-1.0)/(uIor+1.0))*specColor,vec3(1.0))*specIntensity:specColor; gF90=physical?mix(specIntensity,1.0,metal):1.0; gSpecBlended=mix(gSpecF0,base,metal); gAlpha=pow2(rough); gShininess=phongShininess; gSheenColor=physical?sheenColor*uSheen:vec3(0.0); gSheenRough=clamp(sheenRough,0.0001,1.0); gSheenAlbedoV=maxc(gSheenColor)>0.0?IBLSheenBRDF(ndv,gSheenRough):0.0; gClearcoat=clearcoat; gCoatAlpha=pow2(min(max(clearcoatRough,0.0525)+geometryRoughness,1.0)); gIridescence=iridThickness==0.0?0.0:iridescence; vec3 iridF0Dielectric=gSpecF0, iridF0Metallic=base; gIridFresnel=vec3(0.0); if(gIridescence>0.0){ vec3 fd=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,gSpecF0); vec3 fm=evalIridescence(1.0,uIridescenceIor,ndv,iridThickness,base); gIridFresnel=mix(fd,fm,metal); iridF0Dielectric=Schlick_to_F0(fd,1.0,ndv); iridF0Metallic=Schlick_to_F0(fm,1.0,ndv); } vec2 dfg=DFG(ndv,rough); gMultiScatter=1.0+gSpecBlended*(1.0/(dfg.x+dfg.y)-1.0); gDirectDiffuse=vec3(0.0); gDirectSpecular=vec3(0.0); gSheenDirect=vec3(0.0); gCoatDirect=vec3(0.0); vec3 irradiance=uAmbientColor+lightMapIrradiance;
     for(int i=0;i<MAX_HEMI;i++){ if(i>=uHemiCount) break; float h=clamp(dot(n,uHemiDir[i])*.5+.5,0.0,1.0); irradiance+=mix(uHemiGround[i],uHemiSky[i],h); }
     for(int i=0;i<MAX_DIR;i++){ if(i>=uDirCount) break; directLight(normalize(uDirLight[i]),uDirColor[i]*shadowFor(1,i,vWorld),n,v,clearcoatN); }
     for(int i=0;i<MAX_RECT;i++){ if(i>=uRectCount) break; float hx=max(uRectSize[i].x,0.0)*0.5; float hy=max(uRectSize[i].y,0.0)*0.5; float area=hx*hy; vec3 f=normalize(uRectForward[i]); for(int ix=0;ix<3;ix++){ for(int iy=0;iy<3;iy++){ float x=rectNode(ix), y=rectNode(iy); vec3 sp=uRectPos[i]+uRectU[i]*(hx*x)+uRectV[i]*(hy*y); vec3 lv=sp-vWorld; float dist2=max(dot(lv,lv),0.0001); vec3 l=lv*inversesqrt(dist2); float emit=max(dot(-l,f),0.0); directLight(l,uRectColor[i]*(area*rectWeight(ix)*rectWeight(iy)*emit/dist2),n,v,clearcoatN); } } }
     for(int i=0;i<MAX_POINT;i++){ if(i>=uPointCount) break; vec3 lv=uPointPos[i]-vWorld; float dist=length(lv); directLight(normalize(lv),uPointColor[i]*(attenuation(dist,uPointDistance[i],uPointDecay[i])*shadowFor(3,i,vWorld)),n,v,clearcoatN); }
     for(int i=0;i<MAX_SPOT;i++){ if(i>=uSpotCount) break; vec3 lv=uSpotPos[i]-vWorld; float dist=length(lv); float theta=dot(normalize(vWorld-uSpotPos[i]),normalize(uSpotDir[i])); directLight(normalize(lv),uSpotColor[i]*(attenuation(dist,uSpotDistance[i],uSpotDecay[i])*spotCone(theta,uSpotConeCos[i],uSpotPenumbraCos[i])*shadowFor(2,i,vWorld)),n,v,clearcoatN); }
-    vec3 indirectDiffuse=vec3(0.0), indirectSpecular=vec3(0.0), sheenIndirect=vec3(0.0), coatIndirect=vec3(0.0); if(!physical) indirectDiffuse=irradiance*gDiffuse*RECIPROCAL_PI; else {   vec3 radiance=uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n,pow2(rough*rough))),rough)*uEnvMapIntensity;   vec3 iblIrradiance=uUseEnvMap*PI_*envColor(n,1.0)*uEnvMapIntensity;   vec3 ssD=vec3(0.0), msD=vec3(0.0); computeMultiscattering(dfg,mix(gSpecF0,iridF0Dielectric,gIridescence),gF90,ssD,msD);   vec3 dif=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-ssD-msD);   float sheenComp=1.0-maxc(gSheenColor)*gSheenAlbedoV; if(maxc(gSheenColor)>0.0){ sheenIndirect+=irradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; dif*=sheenComp; }   indirectDiffuse+=dif;   vec3 ssM=vec3(0.0), msM=vec3(0.0); computeMultiscattering(dfg,mix(base,iridF0Metallic,gIridescence),gF90,ssM,msM);   vec3 ss=mix(ssD,ssM,metal), ms=mix(msD,msM,metal); vec3 cwi=iblIrradiance*RECIPROCAL_PI;   vec3 ispec=radiance*ss+ms*cwi; vec3 idif=gDiffuse*(vec3(1.0)-ssD-msD)*cwi;   if(maxc(gSheenColor)>0.0){ sheenIndirect+=iblIrradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; ispec*=sheenComp; idif*=sheenComp; }   indirectSpecular+=ispec; indirectDiffuse+=idif;   if(gClearcoat>0.0){ float ccRough=clamp(clearcoatRough,0.0525,1.0); float ccNV=sat(dot(clearcoatN,v)); vec2 ccDfg=DFGFit(ccNV,ccRough); coatIndirect+=uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN,pow2(ccRough*ccRough))),ccRough)*uEnvMapIntensity*(vec3(0.04)*ccDfg.x+ccDfg.y); }   indirectSpecular*=uUseEnvMap>0.5?computeSpecularOcclusion(ndv,ambientOcclusion,rough):1.0; } indirectDiffuse*=ambientOcclusion; coatIndirect*=ambientOcclusion; sheenIndirect*=ambientOcclusion; vec3 totalDiffuse=gDirectDiffuse+indirectDiffuse; vec3 totalSpecular=gDirectSpecular+indirectSpecular; float iorF0=pow((uIor-1.0)/(uIor+1.0),2.0); float dispersion=max(uDispersion,0.0); float halfSpread=max(uIor-1.0,0.0)*0.025*dispersion; vec3 dispersionIor=max(vec3(uIor-halfSpread,uIor,uIor+halfSpread),vec3(1.0)); vec3 dispersionF0=pow((dispersionIor-1.0)/(dispersionIor+1.0),vec3(2.0)); vec3 dispersionFresnel=dispersionF0+(vec3(1.0)-dispersionF0)*pow(1.0-ndv,5.0); if(transmission>0.0){ vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001))); vec3 behind=uUseEnvMap>0.5?envColor(-v,rough)*uEnvMapIntensity:irradiance*RECIPROCAL_PI; vec3 transmitted=behind*transmissionAtt*(vec3(1.0)-dispersionFresnel); totalDiffuse=mix(totalDiffuse,transmitted,transmission); } vec3 c=totalDiffuse+totalSpecular+uEmissive*emissiveTex*uEmissiveIntensity+gSheenDirect+sheenIndirect; if(gClearcoat>0.0){ vec3 Fcc=F_Schlick(vec3(0.04),1.0,sat(dot(clearcoatN,v))); c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),outAlpha); }`;
+    vec3 indirectDiffuse=vec3(0.0), indirectSpecular=vec3(0.0), sheenIndirect=vec3(0.0), coatIndirect=vec3(0.0); if(!physical) indirectDiffuse=irradiance*gDiffuse*RECIPROCAL_PI; else {   vec3 radiance=uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n,pow2(rough*rough))),rough)*uEnvMapIntensity;   vec3 iblIrradiance=uUseEnvMap*PI_*envColor(n,1.0)*uEnvMapIntensity;   vec3 ssD=vec3(0.0), msD=vec3(0.0); computeMultiscattering(dfg,mix(gSpecF0,iridF0Dielectric,gIridescence),gF90,ssD,msD);   vec3 dif=irradiance*gDiffuse*RECIPROCAL_PI*(vec3(1.0)-ssD-msD);   float sheenComp=1.0-maxc(gSheenColor)*gSheenAlbedoV; if(maxc(gSheenColor)>0.0){ sheenIndirect+=irradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; dif*=sheenComp; }   indirectDiffuse+=dif;   vec3 ssM=vec3(0.0), msM=vec3(0.0); computeMultiscattering(dfg,mix(base,iridF0Metallic,gIridescence),gF90,ssM,msM);   vec3 ss=mix(ssD,ssM,metal), ms=mix(msD,msM,metal); vec3 cwi=iblIrradiance*RECIPROCAL_PI;   vec3 ispec=radiance*ss+ms*cwi; vec3 idif=gDiffuse*(vec3(1.0)-ssD-msD)*cwi;   if(maxc(gSheenColor)>0.0){ sheenIndirect+=iblIrradiance*gSheenColor*gSheenAlbedoV*RECIPROCAL_PI; ispec*=sheenComp; idif*=sheenComp; }   indirectSpecular+=ispec; indirectDiffuse+=idif;   if(gClearcoat>0.0){ float ccRough=min(max(clearcoatRough,0.0525)+geometryRoughness,1.0); float ccNV=sat(dot(clearcoatN,v)); vec2 ccDfg=DFG(ccNV,ccRough); coatIndirect+=uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN,pow2(ccRough*ccRough))),ccRough)*uEnvMapIntensity*(vec3(0.04)*ccDfg.x+ccDfg.y); }   indirectSpecular*=uUseEnvMap>0.5?computeSpecularOcclusion(ndv,ambientOcclusion,rough):1.0; } indirectDiffuse*=ambientOcclusion; coatIndirect*=ambientOcclusion; sheenIndirect*=ambientOcclusion; vec3 totalDiffuse=gDirectDiffuse+indirectDiffuse; vec3 totalSpecular=gDirectSpecular+indirectSpecular; float iorF0=pow((uIor-1.0)/(uIor+1.0),2.0); float dispersion=max(uDispersion,0.0); float halfSpread=max(uIor-1.0,0.0)*0.025*dispersion; vec3 dispersionIor=max(vec3(uIor-halfSpread,uIor,uIor+halfSpread),vec3(1.0)); vec3 dispersionF0=pow((dispersionIor-1.0)/(dispersionIor+1.0),vec3(2.0)); vec3 dispersionFresnel=dispersionF0+(vec3(1.0)-dispersionF0)*pow(1.0-ndv,5.0); if(transmission>0.0){ vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001))); vec3 behind=uUseEnvMap>0.5?envColor(-v,rough)*uEnvMapIntensity:irradiance*RECIPROCAL_PI; vec3 transmitted=behind*transmissionAtt*(vec3(1.0)-dispersionFresnel); totalDiffuse=mix(totalDiffuse,transmitted,transmission); } vec3 c=totalDiffuse+totalSpecular+uEmissive*emissiveTex*uEmissiveIntensity+gSheenDirect+sheenIndirect; if(gClearcoat>0.0){ vec3 Fcc=F_Schlick(vec3(0.04),1.0,sat(dot(clearcoatN,v))); c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } gl_FragColor=vec4(fogOutput(c,max(-vViewZ,0.0)),outAlpha); }`;
   const FSH_EMISSIVE_VOLUME=FSH_EMISSIVE
     .replace("float transmission=clamp(uTransmission*transmissionMap,0.0,1.0);",
              "float transmission=clamp(uTransmission*transmissionMap,0.0,1.0); float thickness=max(uThickness*thicknessMap,0.0);")
     .replace("vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001)));",
              "float vol=step(0.000001,thickness)*step(0.000001,uAttenuationDistance); vec3 volAtt=mix(vec3(1.0),pow(max(uAttenuationColor,vec3(0.0)),vec3(thickness/max(ndv,0.001)/max(uAttenuationDistance,0.000001))),vol); vec3 transmissionAtt=pow(max(base,vec3(0.0)),vec3(1.0/max(ndv,0.001)))*volAtt;");
   const FSH_EMISSIVE_CORE=FSH_EMISSIVE_VOLUME
-    .replace(",uUsePhysicalScalarMap,uUsePhysicalScalar2Map,uUseSheenColorMap,uUseSpecularColorMap,uUseGlossinessMap,uUseThicknessMap,uUseAnisotropyMap","")
     .replace(",uPhysicalScalarMap,uPhysicalScalar2Map,uSheenColorMap,uSpecularColorMap","")
     .replace("vec3 mappedClearcoatNormal(vec3 n, vec2 uv){ if(uUseClearcoatNormalMap<0.5) return n; vec3 map=texture2D(uClearcoatNormalMap,uv).xyz*2.0-1.0; map.xy*=uClearcoatNormalScale; if(uUseTangents==1){ vec3 tr=vTangent.xyz-n*dot(n,vTangent.xyz); if(dot(tr,tr)>1e-8){ vec3 t=normalize(tr); vec3 b=normalize(cross(n,t)*vTangent.w); return normalize(mat3(t,b,n)*map); } } vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }",
              "vec3 mappedClearcoatNormal(vec3 n, vec2 uv){ return n; }")
@@ -4843,11 +4986,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
              "float glossiness=clamp(uGlossiness,0.0,1.0);");
   const CVSH=INSTANCING_GLSL+SKINNING_GLSL+`attribute vec3 aColor; attribute float aLineDistance; uniform mat4 uModel,uView,uProj; varying vec3 vWorld,vColor; varying float vLineDistance,vViewZ; void main(){ vec4 w=uModel*(instMatrix()*skinPosition(skinMatrix())); vWorld=w.xyz; vViewZ=(uView*w).z; vColor=aColor*instColor(); vLineDistance=aLineDistance; gl_Position=uProj*uView*w; }`;
   const CVSH_BONE_TEXTURE=boneTextureShader(CVSH);
-  const CFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; varying float vLineDistance; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uFogNear,uFogFar,uFogDensity,uToneExposure,uLineDashed,uDashSize,uGapSize,uDashScale; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return clamp(c,0.0,1.0); c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } void main(){ if(clipped(vWorld)) discard; if(uLineDashed>0.5){ float total=max(uDashSize+uGapSize,0.0001); if(mod(vLineDistance*max(uDashScale,0.0001),total)>uDashSize) discard; } vec3 c=uColor*vColor; c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),uOpacity); }`;
+  const CFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; varying float vLineDistance; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uFogNear,uFogFar,uFogDensity,uToneExposure,uLineDashed,uDashSize,uGapSize,uDashScale; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); } void main(){ if(clipped(vWorld)) discard; if(uLineDashed>0.5){ float total=max(uDashSize+uGapSize,0.0001); if(mod(vLineDistance*max(uDashScale,0.0001),total)>uDashSize) discard; } gl_FragColor=vec4(fogOutput(uColor*vColor,max(-vViewZ,0.0)),uOpacity); }`;
   const PVSH=INSTANCING_GLSL+`attribute vec3 aPosition; attribute vec3 aColor; uniform mat4 uModel,uView,uProj; uniform float uPointSize,uPointSizeAttenuation,uPointReferenceDistance; varying vec3 vWorld,vColor; varying float vViewZ; void main(){ vec4 w=uModel*(instMatrix()*vec4(aPosition,1.0)); vec4 viewPos=uView*w; vWorld=w.xyz; vViewZ=viewPos.z; vColor=aColor*instColor(); gl_Position=uProj*viewPos; float atten=uPointSizeAttenuation<0.5?1.0:uPointReferenceDistance/max(0.000001,-viewPos.z); gl_PointSize=max(1.0,uPointSize*atten); }`;
-  const PFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uUsePointMap,uUsePointAlphaMap,uPointAlphaTest,uFogNear,uFogFar,uFogDensity,uToneExposure; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace,uPointColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; uniform sampler2D uPointMap,uPointAlphaMap; uniform mat3 uPointMatrix,uPointAlphaMatrix; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); } vec4 colorTex(sampler2D tex, vec2 uv, int colorSpace){ vec4 c=texture2D(tex,uv); if(colorSpace==1) c.rgb=srgbToLinear(c.rgb); return c; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return clamp(c,0.0,1.0); c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } void main(){ if(clipped(vWorld)) discard; vec2 pointCoord=vec2(gl_PointCoord.x,1.0-gl_PointCoord.y); vec2 pointUv=(uPointMatrix*vec3(pointCoord,1.0)).xy; vec2 pointAlphaUv=(uPointAlphaMatrix*vec3(pointCoord,1.0)).xy; vec4 tex=mix(vec4(1.0),colorTex(uPointMap,pointUv,uPointColorSpace),uUsePointMap); float alphaTex=uUsePointAlphaMap<0.5?1.0:texture2D(uPointAlphaMap,pointAlphaUv).g; float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uPointAlphaTest) discard; vec3 c=mix(uColor*vColor*tex.rgb,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),outAlpha); }`;
+  const PFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uUsePointMap,uUsePointAlphaMap,uPointAlphaTest,uFogNear,uFogFar,uFogDensity,uToneExposure; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace,uPointColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; uniform sampler2D uPointMap,uPointAlphaMap; uniform mat3 uPointMatrix,uPointAlphaMatrix; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); } vec4 colorTex(sampler2D tex, vec2 uv, int colorSpace){ vec4 c=texture2D(tex,uv); if(colorSpace==1) c.rgb=srgbToLinear(c.rgb); return c; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); } void main(){ if(clipped(vWorld)) discard; vec2 pointCoord=vec2(gl_PointCoord.x,1.0-gl_PointCoord.y); vec2 pointUv=(uPointMatrix*vec3(pointCoord,1.0)).xy; vec2 pointAlphaUv=(uPointAlphaMatrix*vec3(pointCoord,1.0)).xy; vec4 tex=mix(vec4(1.0),colorTex(uPointMap,pointUv,uPointColorSpace),uUsePointMap); float alphaTex=uUsePointAlphaMap<0.5?1.0:texture2D(uPointAlphaMap,pointAlphaUv).g; float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uPointAlphaTest) discard; gl_FragColor=vec4(fogOutput(uColor*vColor*tex.rgb,max(-vViewZ,0.0)),outAlpha); }`;
   const SVSH=`attribute vec3 aPosition; attribute vec3 aColor; attribute vec2 aUv; uniform mat4 uModel,uView,uProj; uniform vec3 uCameraRight,uCameraUp; uniform vec2 uSpriteCenter; uniform float uSpriteRotation,uSpriteSizeAttenuation; varying vec3 vWorld,vColor; varying vec2 vUv; varying float vViewZ; void main(){ vec3 center=uModel[3].xyz; float sx=length(uModel[0].xyz); float sy=length(uModel[1].xyz); vec2 p=(aPosition.xy-uSpriteCenter)*vec2(sx,sy); float c=cos(uSpriteRotation), s=sin(uSpriteRotation); p=vec2(c*p.x-s*p.y,s*p.x+c*p.y); vec4 cv=uView*vec4(center,1.0); float atten=mix(max(0.0001,-cv.z),1.0,uSpriteSizeAttenuation); vec3 w=center+uCameraRight*p.x*atten+uCameraUp*p.y*atten; vWorld=w; vViewZ=(uView*vec4(w,1.0)).z; vColor=aColor; vUv=aUv; gl_Position=uProj*uView*vec4(w,1.0); }`;
-  const SFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; varying vec2 vUv; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uUseSpriteMap,uUseSpriteAlphaMap,uSpriteAlphaTest,uFogNear,uFogFar,uFogDensity,uToneExposure; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace,uSpriteColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; uniform sampler2D uSpriteMap,uSpriteAlphaMap; uniform mat3 uSpriteMatrix,uSpriteAlphaMatrix; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); } vec4 colorTex(sampler2D tex, vec2 uv, int colorSpace){ vec4 c=texture2D(tex,uv); if(colorSpace==1) c.rgb=srgbToLinear(c.rgb); return c; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return clamp(c,0.0,1.0); c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } void main(){ if(clipped(vWorld)) discard; vec2 spriteUv=(uSpriteMatrix*vec3(vUv,1.0)).xy; vec2 spriteAlphaUv=(uSpriteAlphaMatrix*vec3(vUv,1.0)).xy; vec4 tex=mix(vec4(1.0),colorTex(uSpriteMap,spriteUv,uSpriteColorSpace),uUseSpriteMap); float alphaTex=uUseSpriteAlphaMap<0.5?1.0:texture2D(uSpriteAlphaMap,spriteAlphaUv).g; float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uSpriteAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; vec3 c=mix(base,uFogColor,fogFactor(max(-vViewZ,0.0))); gl_FragColor=vec4(outputColor(toneMap(c)),outAlpha); }`;
+  const SFSH=FRAGMENT_PRECISION+`varying float vViewZ; const int MAX_CLIP=4; varying vec3 vWorld,vColor; varying vec2 vUv; uniform vec3 uColor,uCamera,uFogColor; uniform float uOpacity,uUseSpriteMap,uUseSpriteAlphaMap,uSpriteAlphaTest,uFogNear,uFogFar,uFogDensity,uToneExposure; uniform int uClipCount,uFogType,uToneMapping,uOutputColorSpace,uSpriteColorSpace; uniform vec4 uClipPlane[MAX_CLIP]; uniform sampler2D uSpriteMap,uSpriteAlphaMap; uniform mat3 uSpriteMatrix,uSpriteAlphaMatrix; bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; } float fogFactor(float d){ if(uFogType==1) return smoothstep(uFogNear,uFogFar,d); if(uFogType==2){ if(uFogDensity==0.0) return 0.0; float opticalDepth=max(d,0.0)*uFogDensity; return 1.0-exp(-opticalDepth*opticalDepth); } return 0.0; } vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); } vec4 colorTex(sampler2D tex, vec2 uv, int colorSpace){ vec4 c=texture2D(tex,uv); if(colorSpace==1) c.rgb=srgbToLinear(c.rgb); return c; } vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); } vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; } vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); } void main(){ if(clipped(vWorld)) discard; vec2 spriteUv=(uSpriteMatrix*vec3(vUv,1.0)).xy; vec2 spriteAlphaUv=(uSpriteAlphaMatrix*vec3(vUv,1.0)).xy; vec4 tex=mix(vec4(1.0),colorTex(uSpriteMap,spriteUv,uSpriteColorSpace),uUseSpriteMap); float alphaTex=uUseSpriteAlphaMap<0.5?1.0:texture2D(uSpriteAlphaMap,spriteAlphaUv).g; float outAlpha=uOpacity*tex.a*alphaTex; if(outAlpha<uSpriteAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb; gl_FragColor=vec4(fogOutput(base,max(-vViewZ,0.0)),outAlpha); }`;
   // Programs are linked and inspected once, as three.js WebGLProgram.js does: both stages are
   // compiled and attached, the program is linked, and LINK_STATUS is read once (:841-861, :879).
   // A failed link reports the program log and each stage's log with the failing source lines
@@ -4945,6 +5088,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // Marks a uniform the draw cannot do without. checkProgramInterfaces has proved it active in
   // every viewer program, so a miss here is a misspelt name or a program that check does not cover.
   const REQUIRED=true;
+  // A write through an element alias ("x[k]") leaves its base's cached copy stale. Filling the
+  // copy with NaN, which equals nothing, makes the base's next write upload every element while
+  // keeping its buffers, where dropping the copy reallocated them on every such write.
+  function staleUniform(b){ if(b.exact) b.exact.fill(NaN); }
   function writeUniform(p,name,kind,value,required){
     if(p===UNIFORM_RECORDER){ recordUniform(name,value); return; }
     const u=uniformEntry(p,name);
@@ -4952,7 +5099,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     if(u.kind!==kind){ if(!kind.types.includes(u.type)) throw new Error("uniform "+name+" has GL type 0x"+u.type.toString(16)+" and cannot be written as "+kind.label); u.kind=kind; }
     if(typeof value==="number"||typeof value==="boolean"){
       if(!kind.one) throw new Error("uniform "+name+" is a "+kind.label+" and was given a single number");
-      if(u.base){ u.base.value=undefined; u.base.exact=null; }
+      if(u.base){ u.base.value=undefined; staleUniform(u.base); }
       else if(u.value===value) return;
       kind.one(u.location,value); u.value=value; u.exact=null; return;
     }
@@ -4960,7 +5107,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     if(n<kind.width||n%kind.width!==0||(!u.array&&n!==kind.width)) throw new Error("uniform "+name+" needs "+(u.array?"whole ":"exactly one ")+kind.label+" ("+kind.width+" components), got "+n);
     let exact=u.exact, i=0;
     const reusable=!!exact&&exact.length===n&&u.valuesKind===kind;
-    if(u.base){ u.base.value=undefined; u.base.exact=null; }
+    if(u.base){ u.base.value=undefined; staleUniform(u.base); }
     else if(reusable){ while(i<n&&exact[i]===value[i]) i++; if(i===n) return; }
     if(!reusable){ exact=u.exact=new Array(n); u.values=kind.integer?new Int32Array(n):new Float32Array(n); u.valuesKind=kind; i=0; }
     const values=u.values;
@@ -5206,7 +5353,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function transformPoint(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13], m[2]*x+m[6]*y+m[10]*z+m[14]]; }
   function transformDir(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z, m[1]*x+m[5]*y+m[9]*z, m[2]*x+m[6]*y+m[10]*z]; }
   function boneTextureSize(count){ let size=Math.sqrt(Math.max(1,count)*4); size=Math.ceil(size/4)*4; return Math.max(size,4); }
-  function writeBoneTextureData(o,size,out){ out=out||new Float32Array(size*size*4); out.fill(0); if(!(o.skin&&o.skin.bones)) return out; for(let i=0;i<o.skin.bones.length;i++){ const m=M4.mul(o.skin.bones[i].matrix,o.skin.bindInverses[i]); const off=i*16; for(let j=0;j<16;j++) out[off+j]=m[j]; } return out; }
+  function writeBoneTextureData(o,size,out){ out=out||new Float32Array(size*size*4); out.fill(0); if(!(o.skin&&o.skin.bones)) return out; for(let i=0;i<o.skin.bones.length;i++){ M4.mulInto(out,i*16,o.skin.bones[i].matrix,o.skin.bindInverses[i]); } return out; }
   function makeBoneTexture(o){ const size=boneTextureSize(o.skin.bones.length), data=writeBoneTextureData(o,size); const tex=gl.createTexture(); gl.activeTexture(gl.TEXTURE13); gl.bindTexture(gl.TEXTURE_2D,tex); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false); gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,size,size,0,gl.RGBA,gl.FLOAT,data); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST); return {texture:tex,size:size,data:data}; }
   // Bones move only in applyAnimations, once per frame, so the texture is written once per frame.
   function updateBoneTexture(o){ const bt=o.boneTex; if(!bt||bt.frame===frameSerial) return; bt.frame=frameSerial; writeBoneTextureData(o,bt.size,bt.data); bindTextureUnit(boneTextureUnit,gl.TEXTURE_2D,bt.texture); selectTextureUnit(boneTextureUnit); gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,bt.size,bt.size,gl.RGBA,gl.FLOAT,bt.data); }
@@ -5440,8 +5587,14 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function morphUpload(o,key,values,buffer){ let a=o[key]; if(!a||a.length!==values.length) a=o[key]=new Float32Array(values.length); for(let i=0;i<values.length;i++) a[i]=values[i]; gl.bindBuffer(gl.ARRAY_BUFFER,buffer); gl.bufferSubData(gl.ARRAY_BUFFER,0,a); }
   function sameMorphWeights(a,b){ if(!a||!b||a.length!==b.length) return false; for(let i=0;i<a.length;i++) if(!Object.is(a[i],b[i])) return false; return true; }
   function updateMorph(o){ if(!(o.hasMorphTargets&&o.morphDirty)) return; o.morphDirty=false; if(o.morphedPositions&&sameMorphWeights(o.morphWeights,o.appliedMorphWeights)) return; const bp=o.basePositions, bn=o.baseNormals, bt=o.hasTangents?o.baseTangents:null, p=morphScratch(o,"morphPositionScratch",bp.length), n=morphScratch(o,"morphNormalScratch",bn.length), tan=bt?morphScratch(o,"morphTangentScratch",bt.length):null; for(let i=0;i<bp.length;i++) p[i]=bp[i]; for(let i=0;i<bn.length;i++) n[i]=bn[i]; if(tan) for(let i=0;i<bt.length;i++) tan[i]=bt[i]; const count=Math.max(o.morphTargets?o.morphTargets.length:0,o.baseMorphNormals?o.baseMorphNormals.length:0,o.baseMorphTangents?o.baseMorphTangents.length:0); for(let ti=0;ti<count;ti++){ const w=o.morphWeights[ti]||0, d=o.morphTargets?o.morphTargets[ti]:null, dn=o.baseMorphNormals?o.baseMorphNormals[ti]:null, dt=o.baseMorphTangents?o.baseMorphTangents[ti]:null; if(!w) continue; if(d) for(let i=0;i<Math.min(p.length,d.length);i++) p[i]+=d[i]*w; if(dn) for(let i=0;i<Math.min(n.length,dn.length);i++) n[i]+=dn[i]*w; if(tan&&dt) for(let vi=0;vi<tan.length/4;vi++){ tan[4*vi]+= (dt[3*vi]||0)*w; tan[4*vi+1]+= (dt[3*vi+1]||0)*w; tan[4*vi+2]+= (dt[3*vi+2]||0)*w; } } normalizeTriples(n,3); if(tan) normalizeTriples(tan,4); o.morphedPositions=p; o.morphedNormals=n; o.morphedTangents=tan; o.positions=p; o.normals=n; morphUpload(o,"morphPositionUpload",p,o.posBuf); morphUpload(o,"morphNormalUpload",n,o.nrmBuf); if(tan){ o.tangents=tan; morphUpload(o,"morphTangentUpload",tan,o.tanBuf); } const applied=o.appliedMorphWeights||(o.appliedMorphWeights=[]); applied.length=o.morphWeights.length; for(let i=0;i<applied.length;i++) applied[i]=o.morphWeights[i]; }
-  function skinMatrices(o){ const out=(o.boneMatrices||(o.boneMatrices=new Array(MAX_BONES*16))).fill(0); for(let i=0;i<MAX_BONES;i++){ out[i*16]=1; out[i*16+5]=1; out[i*16+10]=1; out[i*16+15]=1; } if(o.shaderSkin){ for(let i=0;i<o.skin.bones.length;i++){ const m=M4.mul(o.skin.bones[i].matrix,o.skin.bindInverses[i]); for(let j=0;j<16;j++) out[i*16+j]=m[j]; } } return out; }
-  function updateSkin(o){ if(!(o.skin&&o.skinDirty)) return; if(o.shaderSkin||o.textureSkin){ o.skinDirty=false; return; } const base=o.morphedPositions||o.basePositions, baseN=o.morphedNormals||o.baseNormals, baseT=o.morphedTangents||o.baseTangents, skin=o.skin, bind=o.bindMatrix||M4.ident(), bindInv=skinWorldPrefix(o), p=new Array(base.length).fill(0), n=new Array(baseN.length).fill(0), tan=o.hasTangents?new Array(baseT.length).fill(0):null, mats=skin.bones.map((b,i)=>M4.mul(M4.mul(bindInv,M4.mul(b.matrix,skin.bindInverses[i])),bind)),linear=new Array(16).fill(0),normalScratch=new Array(9).fill(0); linear[15]=1; for(let vi=0;vi<base.length/3;vi++){ linear.fill(0); linear[15]=1; let weightSum=0; const v=[base[3*vi],base[3*vi+1],base[3*vi+2]], vn=[baseN[3*vi]||0,baseN[3*vi+1]||0,baseN[3*vi+2]||0], vt=tan?[baseT[4*vi]??1,baseT[4*vi+1]||0,baseT[4*vi+2]||0]:null; if(tan) tan[4*vi+3]=baseT[4*vi+3]==null?1:baseT[4*vi+3]; for(let k=0;k<4;k++){ const w=skin.weights[4*vi+k]||0, bi=skin.indices[4*vi+k]||0; if(!w) continue; weightSum+=w; const m=mats[bi], q=transformPoint(m,v); for(let col=0;col<3;col++) for(let row=0;row<3;row++) linear[4*col+row]+=m[4*col+row]*w; p[3*vi]+=q[0]*w; p[3*vi+1]+=q[1]*w; p[3*vi+2]+=q[2]*w; if(tan){ const tq=transformDir(m,vt); tan[4*vi]+=tq[0]*w; tan[4*vi+1]+=tq[1]*w; tan[4*vi+2]+=tq[2]*w; } } if(weightSum>0&&weightSum!==1){ p[3*vi]/=weightSum; p[3*vi+1]/=weightSum; p[3*vi+2]/=weightSum; } const nm=M4.normal3(linear,normalScratch), nx=nm[0]*vn[0]+nm[3]*vn[1]+nm[6]*vn[2], ny=nm[1]*vn[0]+nm[4]*vn[1]+nm[7]*vn[2], nz=nm[2]*vn[0]+nm[5]*vn[1]+nm[8]*vn[2], nl=Math.hypot(nx,ny,nz); n[3*vi]=nl>0?nx/nl:0; n[3*vi+1]=nl>0?ny/nl:0; n[3*vi+2]=nl>0?nz/nl:0; if(tan){ tan[4*vi+3]*=M4.orientation3(linear); const tl=Math.hypot(tan[4*vi],tan[4*vi+1],tan[4*vi+2]); if(tl>1e-12){ tan[4*vi]/=tl; tan[4*vi+1]/=tl; tan[4*vi+2]/=tl; } else { tan[4*vi]=baseT[4*vi]??1; tan[4*vi+1]=baseT[4*vi+1]||0; tan[4*vi+2]=baseT[4*vi+2]||0; } } } o.positions=p; o.normals=n; gl.bindBuffer(gl.ARRAY_BUFFER,o.posBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,new Float32Array(p)); gl.bindBuffer(gl.ARRAY_BUFFER,o.nrmBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,new Float32Array(n)); if(tan){ o.tangents=tan; gl.bindBuffer(gl.ARRAY_BUFFER,o.tanBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,new Float32Array(tan)); } o.skinDirty=false; }
+  // The bone palette is a Float64Array: in a plain array every product stored by mulInto was
+  // boxed, about 12 KB a frame in the skin_world_animated fixture (CDP heap sampling).
+  function skinMatrices(o){ const out=(o.boneMatrices||(o.boneMatrices=new Float64Array(MAX_BONES*16))).fill(0); for(let i=0;i<MAX_BONES;i++){ out[i*16]=1; out[i*16+5]=1; out[i*16+10]=1; out[i*16+15]=1; } if(o.shaderSkin){ for(let i=0;i<o.skin.bones.length;i++){ M4.mulInto(out,i*16,o.skin.bones[i].matrix,o.skin.bindInverses[i]); } } return out; }
+  // CPU skinning keeps its output arrays, bone matrices and upload buffers on the object
+  // (skinScratch), so an animated frame allocates nothing per vertex or per bone; they are
+  // Float64Arrays, as a plain array boxes each double stored into it.
+  function skinScratch(o,np,nn,nt,nb){ let sc=o.skinScratch; if(!sc||sc.p.length!==np||sc.n.length!==nn||(nt&&(!sc.tan||sc.tan.length!==nt))||sc.mats.length!==nb){ sc=o.skinScratch={p:new Float64Array(np),n:new Float64Array(nn),tan:nt?new Float64Array(nt):null,mats:Array.from({length:nb},()=>new Float64Array(16)),t1:new Float64Array(16),t2:new Float64Array(16),linear:new Float64Array(16),normal:new Float64Array(9),p32:new Float32Array(np),n32:new Float32Array(nn),tan32:nt?new Float32Array(nt):null}; } return sc; }
+  function updateSkin(o){ if(!(o.skin&&o.skinDirty)) return; if(o.shaderSkin||o.textureSkin){ o.skinDirty=false; return; } const base=o.morphedPositions||o.basePositions, baseN=o.morphedNormals||o.baseNormals, baseT=o.morphedTangents||o.baseTangents, skin=o.skin, bind=o.bindMatrix||IDENTITY4, bindInv=skinWorldPrefix(o), sc=skinScratch(o,base.length,baseN.length,o.hasTangents?baseT.length:0,skin.bones.length), p=sc.p.fill(0), n=sc.n, tan=o.hasTangents?sc.tan.fill(0):null, mats=sc.mats, linear=sc.linear, normalScratch=sc.normal; for(let i=0;i<skin.bones.length;i++){ M4.mulInto(sc.t1,0,skin.bones[i].matrix,skin.bindInverses[i]); M4.mulInto(sc.t2,0,bindInv,sc.t1); M4.mulInto(mats[i],0,sc.t2,bind); } for(let vi=0;vi<base.length/3;vi++){ linear.fill(0); linear[15]=1; let weightSum=0; const vx=base[3*vi], vy=base[3*vi+1], vz=base[3*vi+2], vn0=baseN[3*vi]||0, vn1=baseN[3*vi+1]||0, vn2=baseN[3*vi+2]||0, vt0=tan?(baseT[4*vi]??1):0, vt1=tan?(baseT[4*vi+1]||0):0, vt2=tan?(baseT[4*vi+2]||0):0; if(tan) tan[4*vi+3]=baseT[4*vi+3]==null?1:baseT[4*vi+3]; for(let k=0;k<4;k++){ const w=skin.weights[4*vi+k]||0, bi=skin.indices[4*vi+k]||0; if(!w) continue; weightSum+=w; const m=mats[bi]; for(let col=0;col<3;col++) for(let row=0;row<3;row++) linear[4*col+row]+=m[4*col+row]*w; p[3*vi]+=(m[0]*vx+m[4]*vy+m[8]*vz+m[12])*w; p[3*vi+1]+=(m[1]*vx+m[5]*vy+m[9]*vz+m[13])*w; p[3*vi+2]+=(m[2]*vx+m[6]*vy+m[10]*vz+m[14])*w; if(tan){ tan[4*vi]+=(m[0]*vt0+m[4]*vt1+m[8]*vt2)*w; tan[4*vi+1]+=(m[1]*vt0+m[5]*vt1+m[9]*vt2)*w; tan[4*vi+2]+=(m[2]*vt0+m[6]*vt1+m[10]*vt2)*w; } } if(weightSum>0&&weightSum!==1){ p[3*vi]/=weightSum; p[3*vi+1]/=weightSum; p[3*vi+2]/=weightSum; } const nm=M4.normal3(linear,normalScratch), nx=nm[0]*vn0+nm[3]*vn1+nm[6]*vn2, ny=nm[1]*vn0+nm[4]*vn1+nm[7]*vn2, nz=nm[2]*vn0+nm[5]*vn1+nm[8]*vn2, nl=Math.hypot(nx,ny,nz); n[3*vi]=nl>0?nx/nl:0; n[3*vi+1]=nl>0?ny/nl:0; n[3*vi+2]=nl>0?nz/nl:0; if(tan){ tan[4*vi+3]*=M4.orientation3(linear); const tl=Math.hypot(tan[4*vi],tan[4*vi+1],tan[4*vi+2]); if(tl>1e-12){ tan[4*vi]/=tl; tan[4*vi+1]/=tl; tan[4*vi+2]/=tl; } else { tan[4*vi]=baseT[4*vi]??1; tan[4*vi+1]=baseT[4*vi+1]||0; tan[4*vi+2]=baseT[4*vi+2]||0; } } } o.positions=p; o.normals=n; sc.p32.set(p); sc.n32.set(n); gl.bindBuffer(gl.ARRAY_BUFFER,o.posBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,sc.p32); gl.bindBuffer(gl.ARRAY_BUFFER,o.nrmBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,sc.n32); if(tan){ o.tangents=tan; sc.tan32.set(tan); gl.bindBuffer(gl.ARRAY_BUFFER,o.tanBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,sc.tan32); } o.skinDirty=false; }
   function glossinessFromShininess(n){ return Math.max(0,Math.min(1,1-Math.pow(2/(Math.max(n,0.0001)+2),0.25))); }
   function shininessFromGlossiness(g){ const r=1-Math.max(0,Math.min(1,g)); return Math.max(2/Math.max(Math.pow(r,4),0.0001)-2,0.0001); }
   function assignComponent(dst,component,v){ if(component>0) dst[component-1]=v[0]; else for(let i=0;i<Math.min(dst.length,v.length);i++) dst[i]=v[i]; return dst; }
@@ -5545,15 +5698,25 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     }
   }
   function updateBoneGraph(c){ const graph=c.nodeMap||new Map(), bones=new Map(), state=new Map(); for(const o of c.objects) if(o.skin&&o.skin.bones) for(const b of o.skin.bones) bones.set(b.id,b); const resolve=b=>{ const st=state.get(b.id); if(st===2) return b.matrix; if(st===1) return b.baseMatrix; state.set(b.id,1); let parent=b.parentMatrix||M4.ident(); if(b.parentId){ if(bones.has(b.parentId)) parent=resolve(bones.get(b.parentId)); else if(graph.has(b.parentId)){ const p=graph.get(b.parentId); parent=p.transformMatrix||p.matrix; } } b.parentMatrix=parent; b.matrix=M4.mul(parent,M4.trs(b.animPos,b.animQuat,b.animScale)); state.set(b.id,2); return b.matrix; }; for(const b of bones.values()) resolve(b); }
-  function applyAnimations(c,t){ if(!c.materialAnimationMarked) markMaterialAnimation(c); if(c.camera) resetCameraAnim(c.camera); for(const l of c.lights||[]) resetLightAnim(l); for(const n of c.nodes||[]){ for(const state of n.visibilityStates||[]) state.visible=state.baseVisible; n.animPos=n.basePosition.slice(); n.animEuler=n.baseEuler.slice(); n.animScale=n.baseScale.slice(); n.animQuat=n.baseQuaternion.slice(); n.matrix=n.baseMatrix; } for(const o of c.objects){ o.animPos=o.basePosition.slice(); o.animEuler=o.baseEuler.slice(); o.animScale=o.baseScale.slice(); o.animQuat=o.baseQuaternion.slice(); o.matrix=o.baseMatrix; if(o.materialAnimated){ o.materialStamp=(o.materialStamp||0)+1; resetRenderableAnim(o); } else for(const s of o.visibilityStates) s.visible=s.baseVisible; if(o.hasMorphTargets){ o.morphWeights=o.baseMorphWeights.slice(); o.morphDirty=true; } if(o.skin){ o.skinDirty=true; for(const b of o.skin.bones){ b.animPos=b.basePosition.slice(); b.animEuler=b.baseEuler.slice(); b.animScale=b.baseScale.slice(); b.animQuat=b.baseQuaternion.slice(); b.matrix=b.baseMatrix; } } } for(const clip of c.animations){ const ct=clipTime(clip,t), ends=cubicEndings(clip,t); if(ct===null) continue; for(const tr of clip.tracks){ const v=sampleTrack(tr,ct,ends); if(v==null) continue; if(tr.property==="morph_target_influences"){ for(const o of (morphById.get(tr.target)||[])){ const k=tr.morphComponents?(tr.morphComponents[o.id]||0):(tr.component||0); if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice(); o.morphDirty=true; } continue; } const lights=lightById.get(tr.target)||[]; if(tr.property==="visible"){ for(const s of (visibilityById.get(tr.target)||[])) s.visible=v[0]>=.5; for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0); } } updateTransformGraph(c); updateBoneGraph(c); updateViewAndLightPoses(c); for(const o of c.objects){ updateMorph(o); updateSkin(o); } }
+  // The animated TRS arrays are only written in place (assignComponent) or replaced by fresh
+  // arrays (norm4, eulerToQuat), never shared with keyframe data, so a frame resets them by copy.
+  function copyInto(dst,src){ if(!dst||dst.length!==src.length) return src.slice(); for(let i=0;i<src.length;i++) dst[i]=src[i]; return dst; }
+  function applyAnimations(c,t){ if(!c.materialAnimationMarked) markMaterialAnimation(c); if(c.camera) resetCameraAnim(c.camera); for(const l of c.lights||[]) resetLightAnim(l); for(const n of c.nodes||[]){ for(const state of n.visibilityStates||[]) state.visible=state.baseVisible; n.animPos=copyInto(n.animPos,n.basePosition); n.animEuler=copyInto(n.animEuler,n.baseEuler); n.animScale=copyInto(n.animScale,n.baseScale); n.animQuat=copyInto(n.animQuat,n.baseQuaternion); n.matrix=n.baseMatrix; } for(const o of c.objects){ o.animPos=copyInto(o.animPos,o.basePosition); o.animEuler=copyInto(o.animEuler,o.baseEuler); o.animScale=copyInto(o.animScale,o.baseScale); o.animQuat=copyInto(o.animQuat,o.baseQuaternion); o.matrix=o.baseMatrix; if(o.materialAnimated){ o.materialStamp=(o.materialStamp||0)+1; resetRenderableAnim(o); } else for(const s of o.visibilityStates) s.visible=s.baseVisible; if(o.hasMorphTargets){ o.morphWeights=o.baseMorphWeights.slice(); o.morphDirty=true; } if(o.skin){ o.skinDirty=true; for(const b of o.skin.bones){ b.animPos=copyInto(b.animPos,b.basePosition); b.animEuler=copyInto(b.animEuler,b.baseEuler); b.animScale=copyInto(b.animScale,b.baseScale); b.animQuat=copyInto(b.animQuat,b.baseQuaternion); b.matrix=b.baseMatrix; } } } for(const clip of c.animations){ const ct=clipTime(clip,t), ends=cubicEndings(clip,t); if(ct===null) continue; for(const tr of clip.tracks){ const v=sampleTrack(tr,ct,ends); if(v==null) continue; if(tr.property==="morph_target_influences"){ for(const o of (morphById.get(tr.target)||[])){ const k=tr.morphComponents?(tr.morphComponents[o.id]||0):(tr.component||0); if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice(); o.morphDirty=true; } continue; } const lights=lightById.get(tr.target)||[]; if(tr.property==="visible"){ for(const s of (visibilityById.get(tr.target)||[])) s.visible=v[0]>=.5; for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0); } } updateTransformGraph(c); updateBoneGraph(c); updateViewAndLightPoses(c); for(const o of c.objects){ updateMorph(o); updateSkin(o); } }
   const MAX_DIR=4, MAX_POINT=4, MAX_SPOT=4, MAX_HEMI=4, MAX_RECT=4;
-  function padded3(items, limit, fn){ const out=new Array(limit*3).fill(0); for(let i=0;i<Math.min(limit,items.length);i++){ const v=fn(items[i]); out[i*3]=v[0]; out[i*3+1]=v[1]; out[i*3+2]=v[2]; } return out; }
-  function padded2(items, limit, fn){ const out=new Array(limit*2).fill(0); for(let i=0;i<Math.min(limit,items.length);i++){ const v=fn(items[i]); out[i*2]=v[0]; out[i*2+1]=v[1]; } return out; }
-  function padded1(items, limit, fn, fill=0){ const out=new Array(limit).fill(fill); for(let i=0;i<Math.min(limit,items.length);i++) out[i]=fn(items[i]); return out; }
+  // lighting() runs once per view, and its result is uploaded before the next call; the padded
+  // uniform arrays it builds come from lighting.pool, which it rewinds on entry, so the
+  // per-frame lighting allocates no arrays once the pool holds them.
+  function padded3(items, limit, fn){ const pool=lighting.pool||(lighting.pool={arrays:[],slot:0}), n=limit*3; let out=pool.arrays[pool.slot]; if(!out||out.length!==n) out=pool.arrays[pool.slot]=new Array(n); pool.slot++; out.fill(0); for(let i=0;i<Math.min(limit,items.length);i++){ const v=fn(items[i]); out[i*3]=v[0]; out[i*3+1]=v[1]; out[i*3+2]=v[2]; } return out; }
+  function padded2(items, limit, fn){ const pool=lighting.pool||(lighting.pool={arrays:[],slot:0}), n=limit*2; let out=pool.arrays[pool.slot]; if(!out||out.length!==n) out=pool.arrays[pool.slot]=new Array(n); pool.slot++; out.fill(0); for(let i=0;i<Math.min(limit,items.length);i++){ const v=fn(items[i]); out[i*2]=v[0]; out[i*2+1]=v[1]; } return out; }
+  function padded1(items, limit, fn, fill=0){ const pool=lighting.pool||(lighting.pool={arrays:[],slot:0}); let out=pool.arrays[pool.slot]; if(!out||out.length!==limit) out=pool.arrays[pool.slot]=new Array(limit); pool.slot++; out.fill(fill); for(let i=0;i<Math.min(limit,items.length);i++) out[i]=fn(items[i]); return out; }
   function clipping(c){ const planes=c.clippingPlanes||[], out=new Array(16).fill(0); for(let i=0;i<Math.min(4,planes.length);i++){ const p=planes[i]; out[i*4]=p[0]; out[i*4+1]=p[1]; out[i*4+2]=p[2]; out[i*4+3]=p[3]; } return {count:Math.min(4,planes.length), planes:out}; }
   function objectClipping(o,clip){ const locals=o.clippingPlanes; if(!locals||!locals.length||clip.count>=4) return clip; const planes=clip.planes.slice(); let count=clip.count; for(let i=0;i<locals.length&&count<4;i++,count++){ const p=locals[i], k=count*4; planes[k]=p[0]; planes[k+1]=p[1]; planes[k+2]=p[2]; planes[k+3]=p[3]; } return {count:count, planes:planes}; }
-  function fog(c){ const f=c.fog; if(!f) return {type:0,color:[0,0,0],near:1,far:1000,density:0}; return {type:f.type==="exp2"?2:1,color:f.color,near:f.near==null?1:f.near,far:f.far||1000,density:f.density||0}; }
-  function lighting(c,layerMask=null){ const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; const addShadow=(kind,index,l)=>{ if(l.shadowTexture&&shadows.length<shadowTextureSlots.length){ const pointMode=l.shadow&&l.shadow.type==="pointDynamic"; shadows.push({kind:kind,index:index,tex:l.shadowTexture,matrix:l.shadow.matrix,bias:l.shadow.bias==null?0.0015:l.shadow.bias,pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,texel:1/(l.shadow.size||64),mode:pointMode?1:0,pointPosition:l.position||[0,0,0],pointFar:l.shadow.far||1,pointMatrices:l.shadow.matrices||[]}); } }; for(const l of c.lights||[]){ if(!layerMatches(l,layerMask)) continue; if(l.visible===false||(l.visibilityStates||[]).some(s=>s.visible===false)) continue; const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)]; if(l.type==="ambient"){ amb[0]+=scaled[0]; amb[1]+=scaled[1]; amb[2]+=scaled[2]; } else if(l.type==="directional" && dirs.length<MAX_DIR){ const idx=dirs.length; dirs.push({color:scaled,direction:l.direction}); addShadow(1,idx,l); } else if(l.type==="rectArea" && rects.length<MAX_RECT){ rects.push({color:scaled,position:l.position,forward:l.forward,u:l.u,v:l.v,size:[l.width||0,l.height||0]}); } else if(l.type==="point" && points.length<MAX_POINT){ const idx=points.length; points.push({color:scaled,position:l.position,distance:l.distance||0,decay:l.decay==null?2:l.decay}); addShadow(3,idx,l); } else if(l.type==="spot" && spots.length<MAX_SPOT){ const idx=spots.length; spots.push({color:scaled,position:l.position,direction:l.direction,distance:l.distance||0,decay:l.decay==null?2:l.decay,coneCos:l.coneCos,penumbraCos:l.penumbraCos}); addShadow(2,idx,l); } else if(l.type==="hemisphere" && hemis.length<MAX_HEMI){ hemis.push({sky:scaled,ground:[l.groundColor[0]*(l.intensity||0),l.groundColor[1]*(l.intensity||0),l.groundColor[2]*(l.intensity||0)],direction:l.direction}); } } return {ambient:amb,dirCount:dirs.length,dirColor:padded3(dirs,MAX_DIR,l=>l.color),direction:padded3(dirs,MAX_DIR,l=>l.direction),shadows:shadows,rectCount:rects.length,rectColor:padded3(rects,MAX_RECT,l=>l.color),rectPosition:padded3(rects,MAX_RECT,l=>l.position),rectForward:padded3(rects,MAX_RECT,l=>l.forward),rectU:padded3(rects,MAX_RECT,l=>l.u),rectV:padded3(rects,MAX_RECT,l=>l.v),rectSize:padded2(rects,MAX_RECT,l=>l.size),pointCount:points.length,pointColor:padded3(points,MAX_POINT,l=>l.color),pointPosition:padded3(points,MAX_POINT,l=>l.position),pointDistance:padded1(points,MAX_POINT,l=>l.distance),pointDecay:padded1(points,MAX_POINT,l=>l.decay,2),spotCount:spots.length,spotColor:padded3(spots,MAX_SPOT,l=>l.color),spotPosition:padded3(spots,MAX_SPOT,l=>l.position),spotDirection:padded3(spots,MAX_SPOT,l=>l.direction),spotDistance:padded1(spots,MAX_SPOT,l=>l.distance),spotDecay:padded1(spots,MAX_SPOT,l=>l.decay,2),spotConeCos:padded1(spots,MAX_SPOT,l=>l.coneCos),spotPenumbraCos:padded1(spots,MAX_SPOT,l=>l.penumbraCos),hemiCount:hemis.length,hemiSky:padded3(hemis,MAX_HEMI,l=>l.sky),hemiGround:padded3(hemis,MAX_HEMI,l=>l.ground),hemiDir:padded3(hemis,MAX_HEMI,l=>l.direction)}; }
+  // three.js runs fog_fragment after tonemapping_fragment and colorspace_fragment in every
+  // ShaderLib shader, and uploads fogColor in the output colour space (WebGLMaterials.js:27,
+  // getUnlitUniformColorSpace), so fog blends the encoded colour with the encoded fog colour
+  // (fogOutput in the shaders). A case's fog never changes, so its uniforms are made once.
+  function fog(c){ if(c.fogUniforms) return c.fogUniforms; const f=c.fog; if(!f) return c.fogUniforms={type:0,color:[0,0,0],near:1,far:1000,density:0}; const k=f.color, srgb=(c.outputColorSpaceMode||0)===1; return c.fogUniforms={type:f.type==="exp2"?2:1,color:srgb?[linearToSrgb(k[0]),linearToSrgb(k[1]),linearToSrgb(k[2])]:k,near:f.near==null?1:f.near,far:f.far||1000,density:f.density||0}; }
+  function lighting(c,layerMask=null){ if(lighting.pool) lighting.pool.slot=0; const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; const addShadow=(kind,index,l)=>{ if(l.shadowTexture&&shadows.length<shadowTextureSlots.length){ const pointMode=l.shadow&&l.shadow.type==="pointDynamic"; shadows.push({kind:kind,index:index,tex:l.shadowTexture,matrix:l.shadow.matrix,bias:l.shadow.bias==null?0.0015:l.shadow.bias,pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,texel:1/(l.shadow.size||64),mode:pointMode?1:0,pointPosition:l.position||[0,0,0],pointFar:l.shadow.far||1,pointMatrices:l.shadow.matrices||[]}); } }; for(const l of c.lights||[]){ if(!layerMatches(l,layerMask)) continue; if(l.visible===false||(l.visibilityStates||[]).some(s=>s.visible===false)) continue; const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)]; if(l.type==="ambient"){ amb[0]+=scaled[0]; amb[1]+=scaled[1]; amb[2]+=scaled[2]; } else if(l.type==="directional" && dirs.length<MAX_DIR){ const idx=dirs.length; dirs.push({color:scaled,direction:l.direction}); addShadow(1,idx,l); } else if(l.type==="rectArea" && rects.length<MAX_RECT){ rects.push({color:scaled,position:l.position,forward:l.forward,u:l.u,v:l.v,size:[l.width||0,l.height||0]}); } else if(l.type==="point" && points.length<MAX_POINT){ const idx=points.length; points.push({color:scaled,position:l.position,distance:l.distance||0,decay:l.decay==null?2:l.decay}); addShadow(3,idx,l); } else if(l.type==="spot" && spots.length<MAX_SPOT){ const idx=spots.length; spots.push({color:scaled,position:l.position,direction:l.direction,distance:l.distance||0,decay:l.decay==null?2:l.decay,coneCos:l.coneCos,penumbraCos:l.penumbraCos}); addShadow(2,idx,l); } else if(l.type==="hemisphere" && hemis.length<MAX_HEMI){ hemis.push({sky:scaled,ground:[l.groundColor[0]*(l.intensity||0),l.groundColor[1]*(l.intensity||0),l.groundColor[2]*(l.intensity||0)],direction:l.direction}); } } return {ambient:amb,dirCount:dirs.length,dirColor:padded3(dirs,MAX_DIR,l=>l.color),direction:padded3(dirs,MAX_DIR,l=>l.direction),shadows:shadows,rectCount:rects.length,rectColor:padded3(rects,MAX_RECT,l=>l.color),rectPosition:padded3(rects,MAX_RECT,l=>l.position),rectForward:padded3(rects,MAX_RECT,l=>l.forward),rectU:padded3(rects,MAX_RECT,l=>l.u),rectV:padded3(rects,MAX_RECT,l=>l.v),rectSize:padded2(rects,MAX_RECT,l=>l.size),pointCount:points.length,pointColor:padded3(points,MAX_POINT,l=>l.color),pointPosition:padded3(points,MAX_POINT,l=>l.position),pointDistance:padded1(points,MAX_POINT,l=>l.distance),pointDecay:padded1(points,MAX_POINT,l=>l.decay,2),spotCount:spots.length,spotColor:padded3(spots,MAX_SPOT,l=>l.color),spotPosition:padded3(spots,MAX_SPOT,l=>l.position),spotDirection:padded3(spots,MAX_SPOT,l=>l.direction),spotDistance:padded1(spots,MAX_SPOT,l=>l.distance),spotDecay:padded1(spots,MAX_SPOT,l=>l.decay,2),spotConeCos:padded1(spots,MAX_SPOT,l=>l.coneCos),spotPenumbraCos:padded1(spots,MAX_SPOT,l=>l.penumbraCos),hemiCount:hemis.length,hemiSky:padded3(hemis,MAX_HEMI,l=>l.sky),hemiGround:padded3(hemis,MAX_HEMI,l=>l.ground),hemiDir:padded3(hemis,MAX_HEMI,l=>l.direction)}; }
   function uniform3v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC3,val,required); }
   function uniform2v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC2,val,required); }
   function uniform4v(p,name,val,required){ writeUniform(p,name,UNIFORM_VEC4,val,required); }
@@ -5661,6 +5824,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   }
   function webLineWidth(w){ const lo=Math.max(lineWidthRange[0]||1,0.000001), hi=Math.max(lineWidthRange[1]||lo,lo), x=Number.isFinite(w)?w:1; return Math.min(Math.max(x,lo),hi); }
   function tone(c){ return {mode:c.toneMappingMode||0, exposure:c.toneExposure==null?1:c.toneExposure, output:c.outputColorSpaceMode||0}; }
+  // three.js WebGLBackground.setClear (:239-243) converts the background colour from the linear
+  // working space to the output colour space (getUnlitUniformColorSpace, UniformsUtils.js:128-136)
+  // with ColorManagement LinearToSRGB (:211-215), and a clear colour is never tone-mapped.
+  function linearToSrgb(x){ return x<0.0031308?x*12.92:1.055*Math.pow(x,0.41666)-0.055; }
+  function backgroundClearColor(c){ if(c.clearColor) return c.clearColor; const b=c.background, srgb=(c.outputColorSpaceMode||0)===1; return c.clearColor=srgb?[linearToSrgb(b[0]),linearToSrgb(b[1]),linearToSrgb(b[2])]:[b[0],b[1],b[2]]; }
   function texCoord(t,def=0){ return t&&t.texCoord!=null?t.texCoord:def; }
   function textureColorSpace(t){ return t&&t.colorspace==="srgb"?1:0; }
   const IDENTITY3=Object.freeze([1,0,0,0,1,0,0,0,1]), IDENTITY4=Object.freeze(M4.ident()), ZERO_ENV_COLORS=Object.freeze(new Array(18).fill(0)), NO_SHADOWS=[], instanceNormalScratch=new Array(9);
@@ -6132,7 +6300,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // A view that covers the whole canvas clears all of it itself, so the frame clear is skipped.
   function coversCanvas(vp){ return !!vp&&vp[0]===0&&vp[1]===0&&vp[2]===canvas.width&&vp[3]===canvas.height; }
   function scheduleRender(){ if(renderScheduled) return; renderScheduled=true; requestAnimationFrame(render); }
-  function render(nowMs){ renderScheduled=false; if(contextLost||gl.isContextLost()){ contextLostFrames++; return; } let rendered=false, lost=false; const frameStartMs=performance.now(); try { if(needsGLRebuild){ initGLResources(); needsGLRebuild=false; } resize(); const now=(nowMs||performance.now())*.001, dt=Math.min(.08,Math.max(0,now-lastFrameTime)); lastFrameTime=now; if(!animPaused) animTime+=dt*animSpeed; frameSerial++; if(active.animations.length||!active.animationStateApplied){ applyAnimations(active,animTime); active.animationStateApplied=true; } const orbitCam=primaryCamera(active.camera); if(orbitCam) applyCameraOrbit(orbitCam); const eye=cameraEye(orbitCam), clip=clipping(active), fg=fog(active), tm=tone(active); visibleScratch.length=0; for(const o of active.objects) if(objectVisibleInCase(o,null)) visibleScratch.push(o); for(const o of visibleScratch) refreshObjectTextures(o); resetGLState(); gl.clearColor(active.background[0],active.background[1],active.background[2],1); let drawn=0; fillCameraViews(active.camera,viewScratch); if(!(viewScratch.length===1&&coversCanvas(viewScratch[0].viewport))) gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); for(const state of viewScratch){ const mask=cameraLayerMask(state.camera), lod=lodChoices(active,state.eye,state.camera,true); viewVisibleScratch.length=0; for(const o of visibleScratch) if(objectVisibleInCase(o,lod)&&layerMatches(o,mask)) viewVisibleScratch.push(o); resetGLState(); updateDynamicShadows(active,viewVisibleScratch,clip,mask); const light=lighting(active,mask); resetGLState(); gl.clearColor(active.background[0],active.background[1],active.background[2],1); drawn+=drawSceneView(state,viewVisibleScratch,light,clip,fg,tm); } currentDrawCamera=null; gl.disable(gl.SCISSOR_TEST); setDepthMask(true); setDepthTest(true); if(gl.isContextLost()){ lost=true; return; } const drawnMs=performance.now(); if(drawnMs>=nextGlErrorDrainMs){ if(drawnMs-frameStartMs<GL_ERROR_DRAIN_FRAME_BUDGET_MS){ checkGlErrors("frame"); const drainDoneMs=performance.now(); nextGlErrorDrainMs=drainDoneMs+Math.max(GL_ERROR_DRAIN_INTERVAL_MS,(drainDoneMs-drawnMs)*GL_ERROR_DRAIN_BACKOFF); } else nextGlErrorDrainMs=drawnMs+GL_ERROR_DRAIN_INTERVAL_MS; } stats.textContent=`\${drawn} draw items`; rendered=true; } catch(err){ if(gl.isContextLost()||(err&&err.contextLost)){ lost=true; return; } lastRenderError=(err&&err.message)?err.message:String(err); reportStartupError(err); throw err; } finally { if(rendered){ renderFailureCount=0; renderedFrames++; scheduleRender(); } else if(!lost&&++renderFailureCount<RENDER_FAILURE_LIMIT) scheduleRender(); } }
+  function render(nowMs){ renderScheduled=false; if(contextLost||gl.isContextLost()){ contextLostFrames++; return; } let rendered=false, lost=false; const frameStartMs=performance.now(); try { if(needsGLRebuild){ initGLResources(); needsGLRebuild=false; } resize(); const now=(nowMs||performance.now())*.001, dt=Math.min(.08,Math.max(0,now-lastFrameTime)); lastFrameTime=now; if(!animPaused) animTime+=dt*animSpeed; frameSerial++; if(active.animations.length||!active.animationStateApplied){ applyAnimations(active,animTime); active.animationStateApplied=true; } const orbitCam=primaryCamera(active.camera); if(orbitCam) applyCameraOrbit(orbitCam); const eye=cameraEye(orbitCam), clip=clipping(active), fg=fog(active), tm=tone(active); visibleScratch.length=0; for(const o of active.objects) if(objectVisibleInCase(o,null)) visibleScratch.push(o); for(const o of visibleScratch) refreshObjectTextures(o); resetGLState(); const bg=backgroundClearColor(active); gl.clearColor(bg[0],bg[1],bg[2],1); let drawn=0; fillCameraViews(active.camera,viewScratch); if(!(viewScratch.length===1&&coversCanvas(viewScratch[0].viewport))) gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); for(const state of viewScratch){ const mask=cameraLayerMask(state.camera), lod=lodChoices(active,state.eye,state.camera,true); viewVisibleScratch.length=0; for(const o of visibleScratch) if(objectVisibleInCase(o,lod)&&layerMatches(o,mask)) viewVisibleScratch.push(o); resetGLState(); updateDynamicShadows(active,viewVisibleScratch,clip,mask); const light=lighting(active,mask); resetGLState(); gl.clearColor(bg[0],bg[1],bg[2],1); drawn+=drawSceneView(state,viewVisibleScratch,light,clip,fg,tm); } currentDrawCamera=null; gl.disable(gl.SCISSOR_TEST); setDepthMask(true); setDepthTest(true); if(gl.isContextLost()){ lost=true; return; } const drawnMs=performance.now(); if(drawnMs>=nextGlErrorDrainMs){ if(drawnMs-frameStartMs<GL_ERROR_DRAIN_FRAME_BUDGET_MS){ checkGlErrors("frame"); const drainDoneMs=performance.now(); nextGlErrorDrainMs=drainDoneMs+Math.max(GL_ERROR_DRAIN_INTERVAL_MS,(drainDoneMs-drawnMs)*GL_ERROR_DRAIN_BACKOFF); } else nextGlErrorDrainMs=drawnMs+GL_ERROR_DRAIN_INTERVAL_MS; } stats.textContent=`\${drawn} draw items`; rendered=true; } catch(err){ if(gl.isContextLost()||(err&&err.contextLost)){ lost=true; return; } lastRenderError=(err&&err.message)?err.message:String(err); reportStartupError(err); throw err; } finally { if(rendered){ renderFailureCount=0; renderedFrames++; scheduleRender(); } else if(!lost&&++renderFailureCount<RENDER_FAILURE_LIMIT) scheduleRender(); } }
   canvas.addEventListener("contextmenu",e=>e.preventDefault());
   canvas.addEventListener("pointerdown",e=>{ canvas.focus(); dragging=true; pointers.set(e.pointerId,{x:e.clientX,y:e.clientY}); const ps=pointerList(); if(ps.length>=2){ pinchMode=true; dollyMode=false; pinchDist=pointerDistance(ps); pinchCenter=pointerCenter(ps); } else { pinchMode=false; dollyMode=e.button===1; panMode=e.button===2||e.shiftKey||e.ctrlKey||e.metaKey; lx=e.clientX; ly=e.clientY; } try{ canvas.setPointerCapture(e.pointerId); }catch(_){} });
   canvas.addEventListener("pointermove",e=>{ if(!dragging)return; if(pointers.has(e.pointerId)) pointers.set(e.pointerId,{x:e.clientX,y:e.clientY}); const ps=pointerList(); if(ps.length>=2){ const nd=pointerDistance(ps), nc=pointerCenter(ps); dist=clampOrbitDistance(dist*(pinchDist/nd)); panBy(nc[0]-pinchCenter[0],nc[1]-pinchCenter[1]); rememberCameraOrbitOffsets(); pinchDist=nd; pinchCenter=nc; return; } const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY; if(dollyMode) zoomBy(Math.exp(dy*.003)); else if(panMode) panBy(dx,dy); else { yaw+=dx*.008; pitch=wrapPi(pitch+dy*.006); rememberCameraOrbitOffsets(); } });
@@ -6157,31 +6325,27 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
 </html>
 """
     rewrites = (
-        "uniform vec3 uColor,uCamera,uAmbientColor,uEmissive,uFogColor;" =>
-            "uniform vec3 uColor,uCamera,uAmbientColor,uProbeCoeff[4],uEmissive,uFogColor;",
-        "vec3 diffuse=uAmbientColor; vec3 specular=vec3(0.0);" =>
-            "vec3 diffuse=uAmbientColor; diffuse+=max(uProbeCoeff[0]+uProbeCoeff[1]*n.x+uProbeCoeff[2]*n.y+uProbeCoeff[3]*n.z,vec3(0.0)); vec3 specular=vec3(0.0);",
-        "const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[];" =>
-            "const amb=[0,0,0], probe=[[0,0,0],[0,0,0],[0,0,0],[0,0,0]], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[];",
-        "const addShadow=(kind,index,l)=>{" =>
-            "const addProbe=(coeffs,intensity)=>{ if(!coeffs) return; for(let i=0;i<4;i++){ const c=coeffs[i]||[0,0,0]; probe[i][0]+=c[0]*(intensity||0); probe[i][1]+=c[1]*(intensity||0); probe[i][2]+=c[2]*(intensity||0); } }; const addShadow=(kind,index,l)=>{",
         "const scaled=[l.color?.[0]*(l.intensity||0),l.color?.[1]*(l.intensity||0),l.color?.[2]*(l.intensity||0)];" =>
             "const color=l.color||[1,1,1], scaled=[color[0]*(l.intensity||0),color[1]*(l.intensity||0),color[2]*(l.intensity||0)];",
-        "} else if(l.type===\"directional\" && dirs.length<MAX_DIR){" =>
-            "} else if(l.type===\"lightProbe\"){ addProbe(l.coeffs,l.intensity||0); } else if(l.type===\"directional\" && dirs.length<MAX_DIR){",
-        "return {ambient:amb,dirCount:" =>
-            "return {ambient:amb,probeCoeffs:probe.flat(),dirCount:",
-        "uniform3v(p,\"uAmbientColor\",light.ambient);" =>
-            "uniform3v(p,\"uAmbientColor\",light.ambient); uniform3v(p,\"uProbeCoeff[0]\",light.probeCoeffs||new Array(12).fill(0));",
         "const int MAX_DIR=4; const int MAX_POINT=4; const int MAX_SPOT=4; const int MAX_HEMI=4; const int MAX_RECT=4;" =>
-            "const int MAX_DIR=$max_dir; const int MAX_POINT=$max_point; const int MAX_SPOT=$max_spot; const int MAX_HEMI=$max_hemi; const int MAX_RECT=$max_rect;",
+            "const int MAX_DIR=$max_dir; const int MAX_POINT=$max_point; const int MAX_SPOT=$max_spot; const int MAX_HEMI=$max_hemi; const int MAX_RECT=$max_rect;$probe_glsl",
         "const MAX_DIR=4, MAX_POINT=4, MAX_SPOT=4, MAX_HEMI=4, MAX_RECT=4;" =>
-            "const MAX_DIR=$max_dir, MAX_POINT=$max_point, MAX_SPOT=$max_spot, MAX_HEMI=$max_hemi, MAX_RECT=$max_rect;",
+            "const MAX_DIR=$max_dir, MAX_POINT=$max_point, MAX_SPOT=$max_spot, MAX_HEMI=$max_hemi, MAX_RECT=$max_rect;$probe_js",
     )
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
     material_features &&
         (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
+    viewer_features.light_probes &&
+        (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
+    viewer_features.shadow_settings &&
+        (all_rewrites = (all_rewrites..., _WEB_SHADOW_SETTING_REWRITES...))
+    viewer_features.camera_offsets &&
+        (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
+    viewer_features.srgb_textures &&
+        (all_rewrites = (all_rewrites..., _WEB_SRGB_TEXTURE_REWRITES...))
+    viewer_features.dfg_lut &&
+        (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6200,7 +6364,7 @@ const _WEB_RENDER_ORDER_REWRITES = (
 )
 
 # Viewer code for the round-3 material features (MaterialBlending and
-# premultiplied_alpha, classic environment maps, alpha_hash), spliced in only
+# premultiplied_alpha, classic environment maps, alpha_hash, bump maps), spliced in only
 # when an exported drawable uses one (`_web_cases_have_material_features`), so
 # every other export keeps the 2.1 page byte for byte.
 const _WEB_MATERIAL_FEATURE_REWRITES = (
@@ -6213,15 +6377,17 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "  varying vec3 vNormal,vWorld,vColor; varying vec4 vTangent; varying vec2" =>
         "  varying vec3 vNormal,vWorld,vColor,vObjectPosition,vClassicReflect; varying vec4 vTangent; varying vec2",
     "uEnvColor[6];\n  uniform vec3" =>
-        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash;\n  uniform vec3",
+        "uEnvColor[6];\n  uniform float uEnvCombine,uReflectivity,uRefractionRatio,uEnvRefraction,uAlphaHash,uUseBumpMap,uBumpScale;\n  uniform vec3",
     "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  float rectNode(int" =>
         "dir.z>0.0?uEnvColor[4]:uEnvColor[5]; }\n  // envmap_fragment.glsl.js for MeshBasic/Lambert/Phong: the cube texel along the reflected or\n  // refracted view ray (x mirrored for a CubeTexture, WebGLMaterials.js:248-252) combined with\n  // the outgoing light by uEnvCombine (1 multiply, 2 mix, 3 add) and specularStrength*reflectivity.\n  // MeshBasic has no ENV_WORLDPOS (envmap_pars_fragment.glsl.js:6-10): its ray is the per-vertex\n  // vClassicReflect (envmap_vertex.glsl.js), interpolated and used unnormalized.\n  // alphahash_pars_fragment.glsl.js, verbatim: a hashed alpha threshold of the object-space position.\n  float hash2D(vec2 value){ return fract(1.0e4*sin(17.0*value.x+0.1*value.y)*(0.1+abs(sin(13.0*value.y+value.x)))); }\n  float hash3D(vec3 value){ return hash2D(vec2(hash2D(value.xy),value.z)); }\n  float getAlphaHashThreshold(vec3 position){ float maxDeriv=max(length(dFdx(position.xyz)),length(dFdy(position.xyz))); float pixScale=1.0/(0.05*maxDeriv); vec2 pixScales=vec2(exp2(floor(log2(pixScale))),exp2(ceil(log2(pixScale)))); vec2 alpha=vec2(hash3D(floor(pixScales.x*position.xyz)),hash3D(floor(pixScales.y*position.xyz))); float lerpFactor=fract(log2(pixScale)); float x=(1.0-lerpFactor)*alpha.x+lerpFactor*alpha.y; float a=min(lerpFactor,1.0-lerpFactor); vec3 cases=vec3(x*x/(2.0*a*(1.0-a)),(x-0.5*a)/(1.0-a),1.0-((1.0-x)*(1.0-x)/(2.0*a*(1.0-a)))); float threshold=(x<(1.0-a))?((x<a)?cases.x:cases.y):cases.z; return clamp(threshold,1.0e-6,1.0); }\n  vec3 classicEnvRay(vec3 c,vec3 d,float strength){ if(uEnvCombine<0.5) return c; vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0); float k=strength*uReflectivity; if(uEnvCombine<1.5) return mix(c,c*e,k); if(uEnvCombine<2.5) return mix(c,e,k); return c+e*k; }\n  vec3 classicEnv(vec3 c,vec3 n,vec3 v,float strength){ if(uEnvCombine<0.5) return c; vec3 i=-v; return classicEnvRay(c,uEnvRefraction>0.5?refract(i,n,uRefractionRatio):reflect(i,n),strength); }\n  float rectNode(int",
+    "vec3 mappedNormal(vec3 n, vec2 uv){ if(uUseNormalMap<0.5) return n;" =>
+        "// bumpmap_pars_fragment.glsl.js dHdxy_fwd and perturbNormalArb on the world position, which\n  // the view rotation carries to three.js's view-space form; the bump map is in the normal-map\n  // slot and its red channel is read raw. A zero position or normal footprint stays zero.\n  vec3 bumpNormal(vec3 n, vec2 uv){ vec2 dSTdx=dFdx(uv), dSTdy=dFdy(uv); float hll=uBumpScale*texture2D(uNormalMap,uv).x; float dBx=uBumpScale*texture2D(uNormalMap,uv+dSTdx).x-hll; float dBy=uBumpScale*texture2D(uNormalMap,uv+dSTdy).x-hll; vec3 sx=safeNormal(dFdx(vWorld)), sy=safeNormal(dFdy(vWorld)); vec3 r1=cross(sy,n), r2=cross(n,sx); float fDet=dot(sx,r1)*(gl_FrontFacing?1.0:-1.0); vec3 grad=sign(fDet)*(dBx*r1+dBy*r2); return safeNormal(abs(fDet)*n-grad); }\n  vec3 mappedNormal(vec3 n, vec2 uv){ if(uUseNormalMap<0.5) return n; if(uUseBumpMap>0.5) return bumpNormal(n,uv);",
     "if(outAlpha<uAlphaTest) discard; vec3 base=uColor*vColor*tex.rgb" =>
         "if(outAlpha<uAlphaTest) discard; if(uAlphaHash>0.5&&outAlpha<getAlphaHashThreshold(vObjectPosition)) discard; vec3 base=uColor*vColor*tex.rgb",
-    "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=mix(bc,uFogColor,fogFactor(viewDistance))" =>
-        "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=classicEnvRay(bc,vClassicReflect,1.0); bc=mix(bc,uFogColor,fogFactor(viewDistance))",
-    "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))" =>
-        "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=classicEnv(c,n,v,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0); c=mix(c,uFogColor,fogFactor(max(-vViewZ,0.0)))",
+    "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; gl_FragColor=vec4(fogOutput(bc,viewDistance)" =>
+        "bc=(uUseLightMap>0.5?lightMapIrradiance*RECIPROCAL_PI:vec3(1.0))*ambientOcclusion*base; bc=classicEnvRay(bc,vClassicReflect,1.0); gl_FragColor=vec4(fogOutput(bc,viewDistance)",
+    "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } gl_FragColor=vec4(fogOutput(c,max(-vViewZ,0.0))" =>
+        "c=c*(1.0-gClearcoat*Fcc)+(gCoatDirect+coatIndirect)*gClearcoat; } c=classicEnv(c,n,v,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0); gl_FragColor=vec4(fogOutput(c,max(-vViewZ,0.0))",
     "(opaque_fragment.glsl.js:2-4).\n  function opaqueOutput(source)" =>
         "(opaque_fragment.glsl.js:2-4).\n  // A premultipliedAlpha material then scales its colour by alpha\n  // (premultiplied_alpha_fragment.glsl.js), except sprites, normals and depth, whose three.js\n  // shaders have no such step; the exporter clears the flag for those.\n  function opaqueOutput(source)",
     "float uOpaque; void shadeFragment()" =>
@@ -6239,7 +6405,7 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
         "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
     "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
-        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
     "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
         "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
     "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>
@@ -6256,7 +6422,8 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
 _web_material_uses_features(mat) =
     mat isa AbstractMaterial &&
     (!_web_blending_is_default(material_blending(mat)) ||
-     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat))
+     _web_material_env_combine(mat) != 0 || _material_alpha_hash(mat) ||
+     _material_bump_active(mat))
 
 # Whether any node of an export case's scene, visible or not (including LOD
 # levels), carries a material that uses one of those features. Derived
@@ -6284,6 +6451,302 @@ function _web_node_has_material_features(node::AbstractObject3D)
     return false
 end
 
+# Viewer code for exports that use it, spliced in by `_web_write_webgl_html` as
+# `_WEB_MATERIAL_FEATURE_REWRITES` is, so an export without the feature keeps the
+# smaller page. `_web_cases_viewer_features` decides which groups an export needs.
+
+# LightProbe lighting (order-1 coeffs and SH9), for exports with a LightProbe.
+const _WEB_LIGHT_PROBE_REWRITES = (
+    # Irradiance at the world normal: Diff3D's order-1 coeffs, clamped per
+    # probe as render! does (the probes that cannot go negative sum unclamped in
+    # uProbeCoeff; each other one has its slot in uProbeSigned), plus
+    # three.js shGetIrradianceAt over the summed SH9 coefficients, unclamped
+    # (lights_pars_begin.glsl.js, WebGLLights.js:283).
+    "uniform vec3 uColor,uCamera,uAmbientColor,uEmissive,uFogColor;" =>
+        "uniform vec3 uColor,uCamera,uAmbientColor,uProbeCoeff[4],uProbeSigned[4*MAX_PROBE],uProbeSH[9],uEmissive,uFogColor; uniform int uProbeCount; " *
+        "vec3 probeIrradiance(vec3 n){ vec3 o1=uProbeCoeff[0]+uProbeCoeff[1]*n.x+uProbeCoeff[2]*n.y+uProbeCoeff[3]*n.z; " *
+        "for(int i=0;i<MAX_PROBE;i++){ if(i>=uProbeCount) break; o1+=max(uProbeSigned[4*i]+uProbeSigned[4*i+1]*n.x+uProbeSigned[4*i+2]*n.y+uProbeSigned[4*i+3]*n.z,vec3(0.0)); } " *
+        "return o1+uProbeSH[0]*0.886227+uProbeSH[1]*(2.0*0.511664*n.y)+uProbeSH[2]*(2.0*0.511664*n.z)+uProbeSH[3]*(2.0*0.511664*n.x)+uProbeSH[4]*(2.0*0.429043*n.x*n.y)+uProbeSH[5]*(2.0*0.429043*n.y*n.z)+uProbeSH[6]*(0.743125*n.z*n.z-0.247708)+uProbeSH[7]*(2.0*0.429043*n.x*n.z)+uProbeSH[8]*(0.429043*(n.x*n.x-n.y*n.y)); }",
+    "vec3 irradiance=uAmbientColor+lightMapIrradiance;" =>
+        "vec3 irradiance=uAmbientColor+lightMapIrradiance+probeIrradiance(n);",
+    "const amb=[0,0,0], dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[];" =>
+        "const amb=[0,0,0], probe=new Array(12).fill(0), probeSigned=new Array(12).fill(0), probeSH=new Array(27).fill(0), dirs=[], points=[], spots=[], hemis=[], rects=[], shadows=[]; let probeCount=0;",
+    "const addShadow=(kind,index,l)=>{" =>
+        "const addProbe=l=>{ if(!l.order1NonNegative&&probeCount>=MAX_PROBE) return; const k=l.intensity||0, order1=l.order1NonNegative?probe:probeSigned, off=l.order1NonNegative?0:12*probeCount++, coeffs=l.coeffs||[], sh=l.sh||[]; if(off>=order1.length) order1.push(0,0,0,0,0,0,0,0,0,0,0,0); for(let i=0;i<4;i++){ const c=coeffs[i]||ORIGIN3; for(let j=0;j<3;j++) order1[off+3*i+j]+=c[j]*k; } for(let i=0;i<sh.length&&i<9;i++) for(let j=0;j<3;j++) probeSH[3*i+j]+=sh[i][j]*k; }; const addShadow=(kind,index,l)=>{",
+    "} else if(l.type===\"directional\" && dirs.length<MAX_DIR){" =>
+        "} else if(l.type===\"lightProbe\"){ addProbe(l); } else if(l.type===\"directional\" && dirs.length<MAX_DIR){",
+    "return {ambient:amb,dirCount:" =>
+        "return {ambient:amb,probeCoeffs:probe.flat(),probeSigned:probeSigned,probeCount:probeCount,probeSH:probeSH,dirCount:",
+    "uniform3v(p,\"uAmbientColor\",light.ambient);" =>
+        "uniform3v(p,\"uAmbientColor\",light.ambient); uniform3v(p,\"uProbeCoeff[0]\",light.probeCoeffs); uniform3v(p,\"uProbeSigned[0]\",light.probeSigned); uniform1i(p,\"uProbeCount\",light.probeCount); uniform3v(p,\"uProbeSH[0]\",light.probeSH);",
+)
+
+# LightShadow intensity and normalBias, for exports with a shadow light whose
+# shadow_intensity is not 1 or whose shadow_normal_bias is not 0.
+const _WEB_SHADOW_SETTING_REWRITES = (
+    "uShadowPointFar[MAX_SHADOW];" =>
+        "uShadowPointFar[MAX_SHADOW],uShadowIntensity[MAX_SHADOW],uShadowNormalBias[MAX_SHADOW];",
+    "  float shadowFor(int kind, int index, vec3 p){ float sh=1.0; if(uShadowCount>0&&uShadowKind[0]==kind&&uShadowLightIndex[0]==index) sh*=uShadowMode[0]==1?pointShadowSample0(p):shadowSample0(p); if(uShadowCount>1&&uShadowKind[1]==kind&&uShadowLightIndex[1]==index) sh*=uShadowMode[1]==1?pointShadowSample1(p):shadowSample1(p); return sh; }\n" =>
+        "  // getShadow mixes the lit fraction toward 1 by the shadow intensity, and shadowmap_vertex\n" *
+            "  // looks the map up at the world position moved along the normal by normalBias; Diff3D's\n" *
+            "  // render! offsets along the shading normal (shadows.jl shadow_visibility), held in gShadowN.\n" *
+            "  vec3 gShadowN;\n" *
+            "  float shadowFor(int kind, int index, vec3 p){ float sh=1.0; if(uShadowCount>0&&uShadowKind[0]==kind&&uShadowLightIndex[0]==index){ vec3 q=p+gShadowN*uShadowNormalBias[0]; sh*=mix(1.0,uShadowMode[0]==1?pointShadowSample0(q):shadowSample0(q),uShadowIntensity[0]); } if(uShadowCount>1&&uShadowKind[1]==kind&&uShadowLightIndex[1]==index){ vec3 q=p+gShadowN*uShadowNormalBias[1]; sh*=mix(1.0,uShadowMode[1]==1?pointShadowSample1(q):shadowSample1(q),uShadowIntensity[1]); } return sh; }\n",
+    "gCoatDirect=vec3(0.0); " =>
+        "gCoatDirect=vec3(0.0); gShadowN=n; ",
+    "pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,texel:" =>
+        "pcfRadius:l.shadow.pcfRadius==null?0:l.shadow.pcfRadius,intensity:l.shadow.intensity==null?1:l.shadow.intensity,normalBias:l.shadow.normalBias||0,texel:",
+    "pcfRadius:shadowValues(shadows,\"pcfRadius\",1),texel:" =>
+        "pcfRadius:shadowValues(shadows,\"pcfRadius\",1),intensity:shadowValues(shadows,\"intensity\",1),normalBias:shadowValues(shadows,\"normalBias\",0),texel:",
+    "    uniform1fv(p,\"uShadowTexel[0]\",su.texel);" =>
+        "    uniform1fv(p,\"uShadowIntensity[0]\",su.intensity);\n" *
+            "    uniform1fv(p,\"uShadowNormalBias[0]\",su.normalBias);\n" *
+            "    uniform1fv(p,\"uShadowTexel[0]\",su.texel);",
+)
+
+# PerspectiveCamera view and film offsets and OrthographicCamera view offsets.
+const _WEB_CAMERA_OFFSET_REWRITES = (
+    "hy=(top-bottom)*.5*s; return M4.orthographic(" =>
+        "hy=(top-bottom)*.5*s; if(cam.viewOffset) return viewOffsetOrthographic(cam.viewOffset,left,right,bottom,top,s,near,far); return M4.orthographic(",
+    "zoomedFov=2*Math.atan(Math.tan(fov*.5)/camZoom);" =>
+        "zoomedFov=2*Math.atan(Math.tan(fov*.5)/camZoom); if(cam&&(cam.viewOffset||cam.filmOffset)) return offAxisPerspective(M4.perspective(zoomedFov,aspect,near,far),cam,fov,aspect,camZoom,near);",
+    "  function cameraViewState(cam,viewport){" =>
+        "  // PerspectiveCamera.updateProjectionMatrix (PerspectiveCamera.js:366-393) with a view offset\n" *
+            "  // or film offset, as Julia's projection_matrix builds it: the off-axis x/y terms of\n" *
+            "  // Matrix4.makePerspective (Matrix4.js:1140-1184) on the symmetric projection's depth terms.\n" *
+            "  function offAxisPerspective(proj,cam,fov,aspect,zoom,near){\n" *
+            "    let top=near*Math.tan(fov*.5)/zoom, height=2*top, width=aspect*height, left=-.5*width; const v=cam.viewOffset;\n" *
+            "    if(v){ left+=v[2]*width/v[0]; top-=v[3]*height/v[1]; width*=v[4]/v[0]; height*=v[5]/v[1]; }\n" *
+            "    if(cam.filmOffset) left+=near*cam.filmOffset/(cam.filmGauge*Math.min(aspect,1));\n" *
+            "    const right=left+width, bottom=top-height;\n" *
+            "    proj[0]=2*near/(right-left); proj[5]=2*near/(top-bottom); proj[8]=(right+left)/(right-left); proj[9]=(top+bottom)/(top-bottom);\n" *
+            "    return proj;\n" *
+            "  }\n" *
+            "  // OrthographicCamera.updateProjectionMatrix (OrthographicCamera.js:195-223) with a view\n" *
+            "  // offset; `s` is the inverse zoom, including the orbit controls' zoom.\n" *
+            "  function viewOffsetOrthographic(v,left,right,bottom,top,s,near,far){\n" *
+            "    const sw=(right-left)/v[0]*s, sh=(top-bottom)/v[1]*s, cx=(right+left)*.5, cy=(top+bottom)*.5, l=cx-(right-left)*.5*s+sw*v[2], t=cy+(top-bottom)*.5*s-sh*v[3];\n" *
+            "    return M4.orthographic(l,l+sw*v[4],t-sh*v[5],t,near,far);\n" *
+            "  }\n" *
+            "  function cameraViewState(cam,viewport){",
+)
+
+# EXT_sRGB uploads for sRGB colour textures.
+const _WEB_SRGB_TEXTURE_REWRITES = (
+    "  let maxTextureAnisotropy=" =>
+        "  let srgbExt=gl.getExtension(\"EXT_sRGB\");\n" *
+            "  let maxTextureAnisotropy=",
+    "  function uploadTextureData(t,tex){\n" *
+        "    if(!validTexturePayload(t)) throw new Error(\"Texture payload is invalid\");\n" =>
+        "  // A colour texture in sRGB is stored as EXT_sRGB SRGB_ALPHA_EXT when the context has the\n" *
+            "  // extension, so each texel is decoded before filtering, as three.js's SRGB8_ALPHA8 upload\n" *
+            "  // (WebGLUtils.js convert, WebGLTextures.js getInternalFormat) and render!'s CPU decode do.\n" *
+            "  // Without the extension an sRGB texture stays RGBA and is decoded in the shader after\n" *
+            "  // filtering (colorTex). Data slots (normal, bump, roughness, ...) always read the raw upload.\n" *
+            "  function srgbUpload(t){ return !!srgbExt&&!!t&&t.colorspace===\"srgb\"; }\n" *
+            "  function srgbToLinear(x){ return x<0.04045?x*0.0773993808:Math.pow(x*0.9478672986+0.0521327014,2.4); }\n" *
+            "  // EXT_sRGB cannot generateMipmap, so the mip chain of an sRGB texture is built here: each\n" *
+            "  // level the 2x2 box average of the one above in linear light, as generateMipmap does for\n" *
+            "  // three.js's SRGB8_ALPHA8 textures, re-encoded to sRGB bytes.\n" *
+            "  function uploadSrgbMipmaps(t){ let w=t.width, h=t.height, src=new Float32Array(w*h*4), level=0; const d=t.data; for(let i=0;i<w*h*4;i++) src[i]=(i&3)===3?d[i]/255:srgbToLinear(d[i]/255); while(w>1||h>1){ const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1), sx=w>1?2:1, sy=h>1?2:1, dst=new Float32Array(nw*nh*4), bytes=new Uint8Array(nw*nh*4); for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=src[4*((sy*y+dy)*w+sx*x+dx)+c]; const v=sum/(sx*sy), k=4*(y*nw+x)+c; dst[k]=v; bytes[k]=Math.round(255*Math.min(1,Math.max(0,c===3?v:linearToSrgb(v)))); } level++; gl.texImage2D(gl.TEXTURE_2D,level,srgbExt.SRGB_ALPHA_EXT,nw,nh,0,srgbExt.SRGB_ALPHA_EXT,gl.UNSIGNED_BYTE,bytes); src=dst; w=nw; h=nh; } }\n" *
+            "  function uploadTextureData(t,tex){\n" *
+            "    if(!validTexturePayload(t)) throw new Error(\"Texture payload is invalid\");\n" *
+            "    const srgb=tex===t.__webglSrgbTexture;\n",
+    "    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,t.width,t.height,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(t.data));" =>
+        "    const format=srgb?srgbExt.SRGB_ALPHA_EXT:gl.RGBA;\n" *
+            "    gl.texImage2D(gl.TEXTURE_2D,0,format,t.width,t.height,0,format,gl.UNSIGNED_BYTE,new Uint8Array(t.data));",
+    "if(pot&&usesMipmaps(minFilter)) gl.generateMipmap(gl.TEXTURE_2D);" =>
+        "if(pot&&usesMipmaps(minFilter)){ if(srgb) uploadSrgbMipmaps(t); else gl.generateMipmap(gl.TEXTURE_2D); }",
+    "  const cubeTargets=" =>
+        "  function makeColorTexture(t){\n" *
+            "    if(!srgbUpload(t)) return makeTexture(t);\n" *
+            "    if(t.__webglSrgbTexture) return t.__webglSrgbTexture;\n" *
+            "    const tex=gl.createTexture();\n" *
+            "    t.__webglSrgbTexture=tex;\n" *
+            "    try{ uploadTextureData(t,tex); }catch(err){ delete t.__webglSrgbTexture; gl.deleteTexture(tex); throw err; }\n" *
+            "    return tex;\n" *
+            "  }\n" *
+            "  const cubeTargets=",
+    "    if(t.__webglTexture) uploadTextureData(t,t.__webglTexture);\n" =>
+        "    if(t.__webglTexture) uploadTextureData(t,t.__webglTexture);\n" *
+            "    if(t.__webglSrgbTexture) uploadTextureData(t,t.__webglSrgbTexture);\n",
+    "    for(const e of (c.textures||[])) if(e&&e.texture) delete e.texture.__webglTexture;" =>
+        "    for(const e of (c.textures||[])) if(e&&e.texture){ delete e.texture.__webglTexture; delete e.texture.__webglSrgbTexture; }",
+    "for(const t of objectTextures(o)) delete t.__webglTexture; if(o.envTexture)" =>
+        "for(const t of objectTextures(o)){ delete t.__webglTexture; delete t.__webglSrgbTexture; } if(o.envTexture)",
+    "    maxTextureAnisotropy=anisotropyExt?" =>
+        "    srgbExt=gl.getExtension(\"EXT_sRGB\");\n" *
+            "    maxTextureAnisotropy=anisotropyExt?",
+    "  function textureColorSpace(t){ return t&&t.colorspace===\"srgb\"?1:0; }" =>
+        "  function textureColorSpace(t){ return t&&t.colorspace===\"srgb\"&&!srgbUpload(t)?1:0; }",
+    "o.tex=makeTexture(o.texture);" =>
+        "o.tex=makeColorTexture(o.texture);",
+    "o.emissiveTex=makeTexture(o.emissiveTexture);" =>
+        "o.emissiveTex=makeColorTexture(o.emissiveTexture);",
+    "o.matcapTex=makeTexture(o.matcapTexture);" =>
+        "o.matcapTex=makeColorTexture(o.matcapTexture);",
+    "o.sheenColorTex=physicalTexturesEnabled?makeTexture(o.sheenColorTexture)" =>
+        "o.sheenColorTex=physicalTexturesEnabled?makeColorTexture(o.sheenColorTexture)",
+    "o.specularColorTex=physicalTexturesEnabled?makeTexture(o.specularColorTexture)" =>
+        "o.specularColorTex=physicalTexturesEnabled?makeColorTexture(o.specularColorTexture)",
+)
+
+# The DFG lookup table, for exports with a physically based ("lit") material.
+const _WEB_DFG_LUT_REWRITES = (
+    "  const meshFragmentShaderCubeLod=" =>
+        "  // three.js r186 reads the split-sum DFG term from its 16x16 DFGLUTData texture\n" *
+            "  // (WebGLRenderer.js dfgLUT, LinearFilter). With a 17th texture unit the mesh program samples\n" *
+            "  // the same table, stored as 16-bit fixed point and filtered bilinearly in the shader with the\n" *
+            "  // clamp-to-edge texel centres of LinearFilter; with 16 units DFGFit stands in.\n" *
+            "  const DFG_LUT_RGBA=Uint8Array.from(atob(\"$(_WEB_DFG_LUT_BASE64)\"),c=>c.charCodeAt(0));\n" *
+            "  const dfgLutTextureUnit=16;\n" *
+            "  const dfgLutEnabled=physicalTexturesEnabled&&maxTextureUnits>dfgLutTextureUnit&&maxCombinedTextureUnits>dfgLutTextureUnit;\n" *
+            "  function dfgLutShader(src){ return dfgLutEnabled?src.replace(\"vec2 DFG(float dotNV,float roughness){ return DFGFit(dotNV,roughness); }\",\"uniform sampler2D uDfgLut; vec2 dfgTexel(vec2 i){ vec4 t=texture2D(uDfgLut,(i+0.5)/16.0); return vec2(dot(t.rg,vec2(0.99610894941634,0.0038910505836576)),dot(t.ba,vec2(0.99610894941634,0.0038910505836576))); } vec2 DFG(float dotNV,float roughness){ vec2 x=clamp(vec2(roughness,dotNV)*16.0-0.5,0.0,15.0); vec2 i=min(floor(x),14.0); vec2 f=x-i; return mix(mix(dfgTexel(i),dfgTexel(i+vec2(1.0,0.0)),f.x),mix(dfgTexel(i+vec2(0.0,1.0)),dfgTexel(i+vec2(1.0)),f.x),f.y); }\"):src; }\n" *
+            "  const meshFragmentShaderCubeLod=",
+    "  const meshFragmentShaderRuntime=cubeTexturesEnabled?" =>
+        "  const meshFragmentShaderRuntime=dfgLutShader(cubeTexturesEnabled?",
+    "\"vec3 envColor(vec3 dir,float rough){ \");\n" =>
+        "\"vec3 envColor(vec3 dir,float rough){ \"));\n",
+    "  let defaultEnvCubeTex=null;\n" =>
+        "  let defaultEnvCubeTex=null, dfgLutTex=null;\n" *
+            "  function makeDfgLutTexture(){\n" *
+            "    const tex=gl.createTexture();\n" *
+            "    gl.bindTexture(gl.TEXTURE_2D,tex);\n" *
+            "    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);\n" *
+            "    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,16,16,0,gl.RGBA,gl.UNSIGNED_BYTE,DFG_LUT_RGBA);\n" *
+            "    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);\n" *
+            "    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);\n" *
+            "    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);\n" *
+            "    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);\n" *
+            "    return tex;\n" *
+            "  }\n",
+    "    defaultEnvCubeTex=cubeTexturesEnabled?makeSolidCubeTexture():null;\n" =>
+        "    defaultEnvCubeTex=cubeTexturesEnabled?makeSolidCubeTexture():null;\n" *
+            "    dfgLutTex=dfgLutEnabled?makeDfgLutTexture():null;\n",
+    "      if(o.specularColorTex) uniform1i(p,\"uSpecularColorMap\",11);\n" =>
+        "      if(o.specularColorTex) uniform1i(p,\"uSpecularColorMap\",11);\n" *
+            "      if(dfgLutEnabled) uniform1i(p,\"uDfgLut\",dfgLutTextureUnit);\n",
+    "      bindShadowMaps(objShadows);\n" =>
+        "      bindShadowMaps(objShadows);\n" *
+            "      if(dfgLutEnabled) bindTextureUnit(dfgLutTextureUnit,gl.TEXTURE_2D,dfgLutTex);\n",
+)
+
+const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
+                                 srgb_textures=false, dfg_lut=false)
+
+mutable struct _WebViewerFeatureScan
+    light_probes::Bool
+    shadow_settings::Bool
+    dfg_lut::Bool
+    const textures::_WebTextureRegistry
+end
+
+# Which of the rewrite groups above an export needs. Like
+# `_web_cases_have_material_features`, the walk visits every node, visible or not,
+# including LOD levels, so it may include a group the page leaves unused but never
+# omits one whose data the export writes.
+function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
+    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
+    camera_offsets = false
+    for case in cases
+        _web_scan_viewer_features!(scan, case.scene)
+        camera_offsets |= _web_camera_has_offset(case.camera)
+    end
+    srgb = any(tex -> tex.colorspace === :srgb ||
+                      (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
+               scan.textures.textures)
+    return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
+            camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut)
+end
+
+function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
+    node isa LightProbe && (scan.light_probes = true)
+    if node isa Union{DirectionalLight,PointLight,SpotLight}
+        (_light_shadow_intensity(node) != 1.0 || !iszero(_light_shadow_normal_bias(node))) &&
+            (scan.shadow_settings = true)
+    end
+    if hasproperty(node, :material)
+        # Only "triangles" drawables run the mesh program (drawProgram); wireframes, lines,
+        # points and sprites have their own shaders without the DFG term.
+        mat = getproperty(node, :material)
+        triangles = (node isa Union{Mesh,SkinnedMesh} ||
+                     (node isa InstancedMesh && node.draw_mode === :triangles)) &&
+                    !(mat isa AbstractMaterial && material_wireframe(mat))
+        _web_scan_viewer_material!(scan, mat, triangles)
+    end
+    if node isa LOD
+        for level in node.levels
+            _web_scan_viewer_features!(scan, level.object)
+        end
+    end
+    for child in get_children(node)
+        _web_scan_viewer_features!(scan, child)
+    end
+    return nothing
+end
+
+function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles::Bool)
+    if mat isa AbstractVector
+        for m in mat
+            _web_scan_viewer_material!(scan, m, triangles)
+        end
+    elseif mat isa AbstractMaterial
+        triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        _web_register_material_textures!(scan.textures, mat)
+    end
+    return nothing
+end
+
+_web_camera_has_offset(::Nothing) = false
+_web_camera_has_offset(camera::PerspectiveCamera) =
+    _camera_view_active(camera.view) || !iszero(camera.film_offset)
+_web_camera_has_offset(camera::OrthographicCamera) = _camera_view_active(camera.view)
+_web_camera_has_offset(camera::ArrayCamera) = any(_web_camera_has_offset, camera.cameras)
+_web_camera_has_offset(camera) = false
+
+# The same groups read back from an export's data JSON, for `_webgl_html`: the page it
+# writes for the data of some cases equals `save_webgl_html`'s page for them unless the
+# scene walk above enabled a group whose data the export leaves out. The data holds one
+# literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
+function _web_data_viewer_features(data_json::AbstractString)
+    data = _json_parse(replace(data_json, "Infinity" => "0"))
+    probes = shadow_settings = offsets = srgb = dfg = false
+    cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
+    cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
+    for case in cases
+        case isa AbstractDict || continue
+        for light in _web_json_list(case, "lights")
+            light isa AbstractDict || continue
+            get(light, "type", nothing) == "lightProbe" && (probes = true)
+            shadow = get(light, "shadow", nothing)
+            shadow isa AbstractDict && (haskey(shadow, "intensity") || haskey(shadow, "normalBias")) &&
+                (shadow_settings = true)
+        end
+        offsets |= _web_json_camera_has_offset(get(case, "camera", nothing))
+        for entry in _web_json_list(case, "textures")
+            texture = entry isa AbstractDict ? get(entry, "texture", nothing) : nothing
+            texture isa AbstractDict && get(texture, "colorspace", nothing) == "srgb" && (srgb = true)
+        end
+        for obj in _web_json_list(case, "objects")
+            obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
+                get(obj, "materialType", nothing) == "lit" && (dfg = true)
+        end
+    end
+    return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
+            srgb_textures=srgb, dfg_lut=dfg)
+end
+
+function _web_json_list(dict::AbstractDict, key::String)
+    value = get(dict, key, nothing)
+    return value isa AbstractVector ? value : Any[]
+end
+
+function _web_json_camera_has_offset(camera)
+    camera isa AbstractDict || return false
+    (haskey(camera, "viewOffset") || haskey(camera, "filmOffset")) && return true
+    return any(_web_json_camera_has_offset, _web_json_list(camera, "cameras"))
+end
+
 # Whether any node of an exported scene has a non-zero (or NaN) render order.
 function _web_cases_have_render_order(cases::AbstractVector{WebGLExportCase})
     for case in cases
@@ -6301,9 +6764,10 @@ function _web_node_has_render_order(node::AbstractObject3D)
     return false
 end
 
-function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4), chrome::Bool=true)
+function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4), chrome::Bool=true,
+                     viewer_features=_web_data_viewer_features(data_json))
     io = IOBuffer(sizehint=170_000 + sizeof(data_json))
-    _web_write_webgl_html(io, data_json, title; light_caps, chrome)
+    _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features)
     return String(take!(io))
 end
 
@@ -6359,7 +6823,8 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
         _web_write_webgl_html(io, data_marker, title; light_caps, chrome,
                               extra_rewrites=(data_rewrite,),
                               render_order=_web_cases_have_render_order(cases),
-                              material_features=_web_cases_have_material_features(cases))
+                              material_features=_web_cases_have_material_features(cases),
+                              viewer_features=_web_cases_viewer_features(cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)
