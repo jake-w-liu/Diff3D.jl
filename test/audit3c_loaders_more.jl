@@ -486,12 +486,13 @@ end
         "beam 0 has a radius that is not a finite number" => _lm_one(_lm_lat("radius=\"1\"", _lm_beams([(0, 1, "r2=\"\"")]))),
         "sphere at vertex 1 has a radius" => _lm_one(_lm_lat("radius=\"1\" cap=\"butt\"", _lm_beams([(0, 1)]) * "<b2:balls><b2:ball vindex=\"1\"/></b2:balls>")),
         "beam 0 has length 0" => _lm_one(_lm_lat("radius=\"1\"", _lm_beams([(0, 0)]))),
-        # Infinity in three.js: a beam of length 1 whose midpoint is past
-        # floatmax; NaN in three.js: a length whose square overflows
-        "too large to represent" => _lm_3mf_model(
+        # Vertices past floatmax(Float32) are Infinity in meshData.vertices, a
+        # Float32Array (3MFLoader.js:554): three.js builds 144 vertices with
+        # Infinity and NaN positions for both lattices (checked in Chromium).
+        "beam 0 has length NaN" => _lm_3mf_model(
             "<object id=\"1\" type=\"model\"><mesh>" * _lm_vertices([("1e308", 0, 0), ("1e308", 1, 0)]) *
             _lm_lat("radius=\"1\"", _lm_beams([(0, 1)])) * "</mesh></object>", "<item objectid=\"1\"/>"),
-        "beam 0 has length Inf" => _lm_3mf_model(
+        "beam 0 has length NaN" => _lm_3mf_model(
             "<object id=\"1\" type=\"model\"><mesh>" * _lm_vertices([("1e308", 0, 0), ("1.5e308", 0, 0)]) *
             _lm_lat("radius=\"1\"", _lm_beams([(0, 1)])) * "</mesh></object>", "<item objectid=\"1\"/>"),
         # an absurd size: 161320 closed beams of 52 vertices each, refused
@@ -1189,4 +1190,74 @@ end
     # 64 times the points: buffers grow, the number of allocations does not.
     @test _lm_allocations(Diff3D.parse_lwo, large) < 2 * _lm_allocations(Diff3D.parse_lwo, small)
     @test @allocated(Diff3D.parse_lwo(large)) < 80 * @allocated(Diff3D.parse_lwo(small))
+end
+
+# ---- review regressions ----
+
+@testset "Collada setJointValue keeps the object's Euler order" begin
+    # Oracle: three.js r186 ColladaLoader in headless Chromium on this document,
+    # with every object's rotation reordered to ZYX (rotation.reorder) before
+    # kinematics.setJointValue('h', 37.5); H1.matrix.compose(position,
+    # quaternion, scale) afterwards.
+    dae = """<?xml version="1.0"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.5.0"><asset><unit meter="1"/><up_axis>Y_UP</up_axis></asset><library_kinematics_models><kinematics_model id="km"><technique_common><joint sid="h"><revolute sid="h_ax"><axis>0.6 0 0.8</axis><limits><min>-170</min><max>170</max></limits></revolute></joint></technique_common></kinematics_model></library_kinematics_models><library_visual_scenes><visual_scene id="vs" name="vs"><node id="h1" name="H1"><translate>1 0 0</translate><rotate>0 1 0 70</rotate><rotate sid="h_r">0.6 0 0.8 0</rotate><scale>2 2 2</scale></node></visual_scene></library_visual_scenes><scene><instance_visual_scene url="#vs"/><instance_kinematics_scene url="#ks"><bind_joint_axis target="h1/h_r"><axis><param>k_inst_h_axis0</param></axis></bind_joint_axis></instance_kinematics_scene></scene></COLLADA>"""
+    asset = Diff3D.parse_collada(dae)
+    h1 = only(_lm_named(asset.scene, "H1"))
+    r = Diff3D.get_rotation(h1)
+    h1.rotation = Diff3D.euler_from_quaternion(Diff3D.quat_from_euler(r.x, r.y, r.z; order=r.order), :ZYX)
+    Diff3D.collada_set_joint_value!(asset, "h", 37.5)
+    # Object3D's quaternion onChange sets the rotation in its own order.
+    @test Diff3D.get_rotation(h1).order == :ZYX
+    three = [0.7799902844208411, 0.9740182864139532, -1.5629790574221787, 0, 0.3533244732691728, 1.5867066805824703,
+             1.165128201694569, 0, 1.807422743244689, -0.7305137148104648, 0.44673564853910874, 0, 1, 0, 0, 1]
+    @test maximum(abs.(collect(Diff3D.compute_local_matrix(h1).e) .- three)) < 1e-12
+end
+
+@testset "ColladaAsset(scene, animations) converts as the two-field constructor did" begin
+    s = Scene(; name="s")
+    clip = AnimationClip("c", 1.0, Diff3D.KeyframeTrack[])
+    a = ColladaAsset(s, Any[clip])
+    @test a.scene === s && a.animations == [clip] && a.animations isa Vector{AnimationClip}
+    @test a.kinematics === nothing
+    @test ColladaAsset(s, AnimationClip[], nothing).kinematics === nothing
+end
+
+@testset "3MF beam lengths use the float32 vertices as ThreeMFLoader does" begin
+    # Oracle: three.js r186 ThreeMFLoader in headless Chromium. meshData.vertices
+    # is a Float32Array (3MFLoader.js:554), so the beam 0-1 is
+    # Float32(0.7) = 0.699999988 long, under minlength 0.7, and skipped; beam
+    # 0-2 (0.3) is skipped too, and only beam 0-3 is built: 144 vertices.
+    verts = _lm_vertices([(0.0, 0.0, 0.0), (0.7, 0.0, 0.0), (0.0, 0.3, 0.0), (0.0, 0.0, 1.1)])
+    model = _lm_3mf_model("<object id=\"1\" type=\"model\"><mesh>$verts<triangles/>" *
+                          _lm_lat("radius=\"0.05\" minlength=\"0.7\"", _lm_beams([(0, 1), (0, 2), (0, 3)])) *
+                          "</mesh></object>", "<item objectid=\"1\"/>")
+    meshes = _lm_meshes(Diff3D.parse_3mf(_lm_3mf(model)))
+    @test sum(m -> m.geometry.n_vertices, meshes) == 144
+end
+
+@testset "LWO reading allocates a small multiple of its result" begin
+    # The chunk arrays are sized by a counting pass instead of grown, and the
+    # layer's single object takes over its arrays: about 2.9 times the result
+    # buffers on Julia 1.10 and 1.13 (5.2 times before).
+    n = 240
+    pts = [(i, j, 0.25 * ((i + j) % 4)) for j in 0:n-1 for i in 0:n-1]
+    quads = [[j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i] for j in 0:n-2 for i in 0:n-2]
+    file(tags, names) = _lw_form("LWO2", _lw_tags(names), _lw_layr(0, "grid"), _lw_pnts(pts), _lw_pols(quads), _lw_ptag(tags),
+                                 _lw_vmap("TXUV", 2, "uv", [(k, (k / n^2, 0.5)) for k in 0:n^2-1]),
+                                 _lw_vmap("MORF", 3, "m", [(k, (0, 0, 0.1)) for k in 0:n^2-1]),
+                                 (_lw2_surf(s, _lw_sub("COLR", _lw_f(1, 0, 0), _lw_u16(0))) for s in names)...)
+    function result_bytes(asset)
+        total = 0
+        Diff3D.traverse(only(asset.meshes), o -> begin
+            o isa Diff3D.Mesh || return
+            g = o.geometry
+            total += sizeof(g.positions) + sizeof(g.normals) + sizeof(g.uvs) + sizeof(g.indices)
+            total += sum(a -> sizeof(a.data), values(g.attributes); init=0)
+        end)
+        return total
+    end
+    for data in (file([isodd(j) ? 1 : 0 for j in 0:n-2 for i in 0:n-2], ["A", "B"]), file(zeros(Int, (n - 1)^2), ["A"]))
+        asset = Diff3D.parse_lwo(data)
+        @test @allocated(Diff3D.parse_lwo(data)) < 3.75 * result_bytes(asset)
+    end
 end

@@ -2409,7 +2409,10 @@ end
 # (NaN geometry in three.js) raises.
 function _tmf_lattice_geometry(mesh::_TMFMesh, label::String)
     lat = mesh.lattice
-    v = mesh.vertices
+    # buildLatticeMesh reads the beam ends from meshData.vertices, a
+    # Float32Array (3MFLoader.js:554, 1303-1320): lengths (and so the
+    # minlength test), directions and centres use the float32 coordinates.
+    v = Float64.(Float32.(mesh.vertices))
     nb = length(lat.beams) ÷ 2
     keep = falses(nb)
     slot = Dict{Int,Int}()
@@ -2559,8 +2562,8 @@ function _tmf_lattice_geometry(mesh::_TMFMesh, label::String)
             j != 5 && (fk = _tmf_tri!(idx, fk, a, c, c + 1))
         end
     end
-    # Finite vertices and radii can still overflow here (a midpoint or a radius
-    # near floatmax), where three.js gives Infinity or NaN.
+    # A guard for arithmetic that overflows with finite (float32) vertices and
+    # radii, where three.js would give Infinity or NaN.
     (all(isfinite, pos) && all(isfinite, nrm)) ||
         _tmf_error("$label: the beam lattice has coordinates too large to represent")
     return BufferGeometry(pos, nrm, uv, idx, nverts, nfaces)
@@ -5923,8 +5926,9 @@ struct ColladaAsset
     animations::Vector{AnimationClip}
     kinematics::Union{Nothing,ColladaKinematics}
 end
-ColladaAsset(scene::AbstractObject3D, animations::Vector{AnimationClip}) =
-    ColladaAsset(scene, animations, nothing)
+# Untyped, as the two-field default constructor was: the arguments are
+# converted to the field types.
+ColladaAsset(scene, animations) = ColladaAsset(scene, animations, nothing)
 
 function _dae_binding(asset::ColladaAsset, joint::Union{AbstractString,Integer})
     kinematics = asset.kinematics
@@ -5964,9 +5968,18 @@ bound to the joint gets the product, in document order, of the transforms
 of its COLLADA node, where each transform whose `sid` contains `joint`
 becomes the joint's motion (a rotation by `value` degrees about the joint
 axis for a revolute joint, a translation by `value` times the axis for a
-prismatic one), decomposed into its position, rotation and scale. `joint`
-is a key as in [`collada_joint_value`](@ref), which returns `value`
-afterwards.
+prismatic one), decomposed into its position, rotation (in the object's
+Euler order) and scale. `joint` is a key as in
+[`collada_joint_value`](@ref), which returns `value` afterwards. Only that
+object's `position`, `rotation` and `scale` change.
+
+Where the product is not a rotation times a scale (a joint or `<rotate>`
+axis that is not unit length, or a non-uniform scale under a rotation),
+`Matrix4.decompose` gives three.js a quaternion that is not unit length,
+which it keeps and composes; Diff3D stores the rotation as Euler angles, a
+pure rotation, so the object's matrix then differs from three.js's by an
+amount that grows with the departure from a rotation (about `6e-8` for an
+axis of length 0.97). For a unit axis it matches three.js to rounding.
 
 Where three.js warns and changes nothing, an `ArgumentError` is raised: a
 joint that is not bound, a value outside the joint's limits, or a static
@@ -6002,13 +6015,14 @@ function collada_set_joint_value!(asset::ColladaAsset, joint::Union{AbstractStri
         end
     end
     # object.matrix.decompose(position, quaternion, scale), checked before
-    # anything is changed.
+    # anything is changed. Setting the quaternion updates the rotation in the
+    # object's own Euler order (Object3D's onChange: rotation.setFromQuaternion).
+    object = binding.object
     position, quaternion, scale = mat4_decompose(m)
-    rotation = euler_from_quaternion(quaternion)
+    rotation = euler_from_quaternion(quaternion, get_rotation(object).order)
     all(isfinite, (position.x, position.y, position.z, scale.x, scale.y, scale.z,
                    rotation.x, rotation.y, rotation.z)) ||
         _dae_error("joint \"$key\" value $v gives a transform that is not finite")
-    object = binding.object
     object.position = position
     object.rotation = rotation
     object.scale = scale

@@ -275,6 +275,45 @@ function _lwo_vx(r::_LWOReader)
     return first * 256 + _lwo_u8(r)
 end
 
+# The number of records a `while ( offset < finalOffset )` loop of a chunk
+# reads from the reader's offset, each `nvx` VX values and then `nbytes` more
+# bytes, without moving the reader; reading past the file raises as the loop
+# would. The loop then fills arrays of exactly that size.
+function _lwo_count_records(r::_LWOReader, final::Int, nvx::Int, nbytes::Int)
+    s = _LWOReader(r.b, r.off)
+    count = 0
+    while s.off < final
+        for _ in 1:nvx
+            # the VX's first byte, then one or three more
+            wide = _lwo_u8(s) == 255
+            s.off += wide ? 3 : 1
+        end
+        s.off += nbytes
+        _lwo_need(s, 0)
+        count += 1
+    end
+    return count
+end
+
+# The polygons and vertex indices of a POLS chunk (parsePolygonList's loop).
+function _lwo_count_polygons(r::_LWOReader, final::Int)
+    s = _LWOReader(r.b, r.off)
+    polygons = 0
+    indices = 0
+    while s.off < final
+        nv = _lwo_u16(s) & 1023
+        for _ in 1:nv
+            # the VX's first byte, then one or three more
+            wide = _lwo_u8(s) == 255
+            s.off += wide ? 3 : 1
+        end
+        _lwo_need(s, 0)
+        polygons += 1
+        indices += nv
+    end
+    return polygons, indices
+end
+
 # TextDecoder().decode: a leading byte order mark is dropped and malformed
 # UTF-8 becomes U+FFFD.
 function _lwo_decode(b::Vector{UInt8}, start::Int, len::Int)
@@ -524,14 +563,15 @@ function _lwo_vertex_map!(st::_LWOState, len::Int, discontinuous::Bool)
     name = _lwo_string(r)
     remaining = len - 6 - _lwo_string_offset(name)
     if type == "TXUV"
-        indices = Int[]
-        polys = Int[]
-        uvs = Float64[]
-        while r.off < final
-            push!(indices, _lwo_vx(r))
-            discontinuous && push!(polys, _lwo_vx(r))
-            push!(uvs, _lwo_f32(r))
-            push!(uvs, _lwo_f32(r))
+        n = _lwo_count_records(r, final, discontinuous ? 2 : 1, 8)
+        indices = Vector{Int}(undef, n)
+        polys = Vector{Int}(undef, discontinuous ? n : 0)
+        uvs = Vector{Float64}(undef, 2n)
+        for k in 1:n
+            indices[k] = _lwo_vx(r)
+            discontinuous && (polys[k] = _lwo_vx(r))
+            uvs[2k - 1] = _lwo_f32(r)
+            uvs[2k] = _lwo_f32(r)
         end
         key = discontinuous ? "discontinuousUVs" : "uvs"
         maps = _lw_get(st.layer, key)
@@ -540,13 +580,14 @@ function _lwo_vertex_map!(st::_LWOState, len::Int, discontinuous::Bool)
                                 _lw_obj("uvIndices" => indices, "uvs" => uvs)
         _lw_set!(maps, name, entry)
     elseif type == "MORF" || type == "SPOT"
-        indices = Int[]
-        points = Float64[]
-        while r.off < final
-            push!(indices, _lwo_vx(r))
-            push!(points, _lwo_f32(r))
-            push!(points, _lwo_f32(r))
-            push!(points, -_lwo_f32(r))         # "z -> -z to match three.js right handed coords"
+        n = _lwo_count_records(r, final, 1, 12)
+        indices = Vector{Int}(undef, n)
+        points = Vector{Float64}(undef, 3n)
+        for k in 1:n
+            indices[k] = _lwo_vx(r)
+            points[3k - 2] = _lwo_f32(r)
+            points[3k - 1] = _lwo_f32(r)
+            points[3k] = -_lwo_f32(r)           # "z -> -z to match three.js right handed coords"
         end
         targets = _lw_get(st.layer, "morphTargets")
         _lw_truthy(targets) || (targets = _lw_set!(st.layer, "morphTargets", _lw_obj()))
@@ -627,13 +668,16 @@ function _lwo_block!(st::_LWOState)
     elseif id == "POLS"
         final = r.off + len
         type = _lwo_id(r)
-        indices = Int[]
-        dims = Int[]
-        while r.off < final
+        npolygons, nindices = _lwo_count_polygons(r, final)
+        indices = Vector{Int}(undef, nindices)
+        dims = Vector{Int}(undef, npolygons)
+        k = 0
+        for p in 1:npolygons
             nv = _lwo_u16(r) & 1023             # the low ten bits; the six flag bits are ignored
-            push!(dims, nv)
+            dims[p] = nv
             for _ in 1:nv
-                push!(indices, _lwo_vx(r))
+                k += 1
+                indices[k] = _lwo_vx(r)
             end
         end
         # "assuming that all polys will be lines or points if the first is"
@@ -652,11 +696,12 @@ function _lwo_block!(st::_LWOState)
         final = r.off + len
         if _lwo_id(r) == "SURF"
             geometry = _lw_get(st.layer, "geometry")
-            pairs = Int[]
+            n = _lwo_count_records(r, final, 1, 2)
+            pairs = Vector{Int}(undef, 2n)
             _lw_set!(geometry, "materialIndices", pairs)
-            while r.off < final
-                push!(pairs, _lwo_vx(r))
-                push!(pairs, _lwo_u16(r))
+            for k in 1:n
+                pairs[2k - 1] = _lwo_vx(r)
+                pairs[2k] = _lwo_u16(r)
             end
         else
             r.off += len - 4                    # PART, SMGP, COLR are not read
@@ -1206,6 +1251,7 @@ function _lwo_part(pos::Vector{Float64}, nrm::Union{Nothing,Vector{Float64}}, uv
     idx = Int[]
     if indexed
         used = Int[]
+        sizehint!(used, min(length(entries), length(remap)))
         idx = Vector{Int}(undef, length(entries))
         for (k, v) in enumerate(entries)
             if remap[v + 1] == 0
@@ -1222,7 +1268,10 @@ function _lwo_part(pos::Vector{Float64}, nrm::Union{Nothing,Vector{Float64}}, uv
     geo = BufferGeometry(_lwo_gather(pos, used, 3), nrm === nothing ? Float64[] : _lwo_gather(nrm, used, 3),
                          _lwo_gather(uv, used, 2), idx, n, indexed ? length(idx) ÷ 3 : 0)
     for (k, m) in enumerate(morphs)
-        set_attribute!(geo, Symbol("morphPosition", k - 1), _lwo_gather(m, used, 3) .- geo.positions, 3)
+        # the morph's relative positions at the gathered vertices
+        delta = _lwo_gather(m, used, 3)
+        delta .-= geo.positions
+        set_attribute!(geo, Symbol("morphPosition", k - 1), delta, 3)
     end
     return geo
 end
@@ -1257,17 +1306,29 @@ function _lwo_layer_geometry(ctx::_LWOContext, tree::_LWObj, layer, label::Strin
     ctx.budget[] >= 0 || _lwo_error("the layers would hold more than $_LWO_MAX_VALUES numbers")
     pos::Vector{Float64} = n == 0 ? Float64[] : copy(points::Vector{Float64})
     all(isfinite, pos) || _lwo_error("$label has a point that is not a finite number")
-    # splitIndices: quads into two triangles, larger polygons fanned.
-    idx = Int[]
+    # splitIndices: quads into two triangles, larger polygons fanned. POLS
+    # stores exactly sum(dims) vertex indices.
+    nidx = 0
+    for dim in dims
+        nidx += dim < 4 ? dim : dim == 4 ? 6 : 3 * (dim - 2)
+    end
+    idx = Vector{Int}(undef, nidx)
     i = 0
+    j = 0
     for dim in dims
         if dim < 4
-            append!(idx, @view vi[(i + 1):(i + dim)])
+            for c in 1:dim
+                idx[j + c] = vi[i + c]
+            end
+            j += dim
         elseif dim == 4
-            push!(idx, vi[i + 1], vi[i + 2], vi[i + 3], vi[i + 1], vi[i + 3], vi[i + 4])
+            idx[j + 1], idx[j + 2], idx[j + 3] = vi[i + 1], vi[i + 2], vi[i + 3]
+            idx[j + 4], idx[j + 5], idx[j + 6] = vi[i + 1], vi[i + 3], vi[i + 4]
+            j += 6
         else
             for k in 1:(dim - 2)
-                push!(idx, vi[i + 1], vi[i + k + 1], vi[i + k + 2])
+                idx[j + 1], idx[j + 2], idx[j + 3] = vi[i + 1], vi[i + k + 1], vi[i + k + 2]
+                j += 3
             end
         end
         i += dim
@@ -1331,10 +1392,14 @@ function _lwo_object(g::_LWOLayerGeometry, entries, whole::Bool, material, flat:
     # LineSegments draws whole pairs of index entries.
     g.type == "lines" && isodd(length(entries)) && (entries = entries[1:(end - 1)])
     geo = if whole && mesh
-        out = BufferGeometry(g.positions, g.normals, g.uvs, g.indices .+ 1, length(g.positions) ÷ 3,
+        # The layer's one object takes over its arrays: the indices become
+        # 1-based and the absolute morph positions relative, in place.
+        g.indices .+= 1
+        out = BufferGeometry(g.positions, g.normals, g.uvs, g.indices, length(g.positions) ÷ 3,
                              length(g.indices) ÷ 3)
         for (k, m) in enumerate(g.morphs)
-            set_attribute!(out, Symbol("morphPosition", k - 1), m .- g.positions, 3)
+            m .-= g.positions
+            set_attribute!(out, Symbol("morphPosition", k - 1), m, 3)
         end
         out
     else
@@ -1379,9 +1444,14 @@ The result of [`parse_lwo`](@ref), as three.js `LWOLoader.parse` returns
 - `material_names::Vector{String}`: the surface name of each material
   (Diff3D materials have no name);
 - `pivots::IdDict{AbstractObject3D,Vec3{Float64}}`: the layer pivot that three.js
-  stores as `Object3D.pivot`, for each object whose pivot is not zero. Diff3D
-  objects have no pivot, so it is not applied to their transforms (at the
-  loaded identity transform it changes nothing).
+  stores as `Object3D.pivot` (the `LAYR` pivot with x negated), keyed by the
+  layer's object (the `Group` of a layer with several material slots), for
+  each layer whose pivot is not zero. three.js's `updateMatrix` then uses the
+  local matrix `T(position) * T(pivot) * R * S * T(-pivot)`; Diff3D objects
+  have no pivot, so it is not applied: their matrix is
+  `T(position) * R * S`. The two agree at the loaded identity rotation and
+  unit scale; to rotate or scale a layer about its pivot as three.js does,
+  set `position` to `position + pivot - R * S * pivot`.
 """
 struct LWOAsset
     meshes::Vector{AbstractObject3D}
@@ -1515,6 +1585,8 @@ function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
             for (k, m) in enumerate(slot_materials)
                 m === _LW_UNDEF && continue
                 entries = Int[]
+                # each group's count of entries, up to the whole index
+                sizehint!(entries, min(length(g.indices), sum(group -> max(group[2], 0), by_slot[k]; init=0)))
                 for (start, count, _) in by_slot[k]
                     _lwo_group_entries!(entries, g.indices, start, count, elem)
                 end
