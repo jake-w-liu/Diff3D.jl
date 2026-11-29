@@ -609,6 +609,7 @@ get_normal
 get_object_by_id
 get_object_by_name
 get_object_by_property
+get_objects_by_property
 get_parent
 get_point
 get_point_at
@@ -875,7 +876,10 @@ obb_intersects_plane
 obb_intersects_ray
 obb_intersects_sphere
 obb_size
+object_animations
 object_layers
+object_user_data
+object_uuid
 octree_add_triangle!
 octree_box_intersect
 octree_box_triangles

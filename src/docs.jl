@@ -209,7 +209,6 @@ const _API_FUNCTION_DOCS = Dict{Symbol,String}(
     :remove! => "Remove a child object from a parent scene-graph node if present.",
     :traverse => "Visit an object and its descendants in depth-first order.",
     :collect_meshes => "Collect visible mesh-like objects under a scene-graph root, skipping subtrees whose root has `visible == false`.",
-    :compute_local_matrix => "Return an object's local transform matrix from position, rotation, and scale.",
     :compute_world_matrix => "Return an object's world transform matrix by composing ancestor transforms.",
     :compute_world_matrices => "Build a cache of world matrices for a scene-graph subtree.",
     :projection_matrix => "Return the projection matrix for a camera.",
