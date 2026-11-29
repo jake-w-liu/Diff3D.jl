@@ -785,6 +785,7 @@ mutable struct _FBXState
     texture_names::IdDict{Any,String}               # each Texture or CubeTexture => texture.name
     geometry_names::IdDict{BufferGeometry,String}   # each geometry => geo.name
     missing::Union{Nothing,_MissingTextures}        # missing_textures=:skip records, or nothing
+    key_interpolation::Symbol                       # :linear (three.js) or :fbx
 end
 
 _fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
@@ -1664,9 +1665,18 @@ end
 # convertFBXTimeToSeconds (4419-4423): FBX time is in 1/46186158000 s.
 const _FBX_TICKS_PER_SECOND = 46186158000.0
 
+# Per key, the interpolation of the segment it starts (key_interpolation=:fbx):
+# mode, (right slope, next key's left slope) and their weights.
+struct _FBXCurveKeys
+    modes::Vector{Symbol}                  # :constant, :constant_next, :linear or :cubic
+    slopes::Vector{NTuple{2,Float64}}
+    weights::Vector{NTuple{2,Float64}}
+end
+
 struct _FBXCurve
     times::Vector{Float64}    # seconds
     values::Vector{Float64}
+    keys::Union{Nothing,_FBXCurveKeys}   # read only under key_interpolation=:fbx
 end
 
 struct _FBXCurveNode
@@ -1686,7 +1696,7 @@ end
 # KeyTime and KeyValueFloat of an AnimationCurve (parseAnimationCurves,
 # 2713-2764). Diff3D's tracks need increasing key times and finite values,
 # which three.js does not check.
-function _fbx_curve(id::Int64, node::_FBXObj)
+function _fbx_curve(id::Int64, node::_FBXObj, with_keys::Bool)
     what = "animation curve $id"
     kt = _fbx_array_of(node, "KeyTime", what)
     kv = _fbx_array_of(node, "KeyValueFloat", what)
@@ -1702,7 +1712,7 @@ function _fbx_curve(id::Int64, node::_FBXObj)
         values[i] = v
         i > 1 && times[i] <= times[i - 1] && _fbx_error("$what has key times that do not increase")
     end
-    return _FBXCurve(times, values)
+    return _FBXCurve(times, values, with_keys ? _fbx_curve_keys(node, length(times), what) : nothing)
 end
 
 # parseAnimationCurveNodes and parseAnimationCurves (2680-2764).
@@ -1716,7 +1726,7 @@ function _fbx_curve_nodes(st::_FBXState)
         nodes[id] = _FBXCurveNode(attr, Dict{String,_FBXCurve}())
     end
     for (id, node) in _fbx_object_entries(st, "AnimationCurve")
-        curve = _fbx_curve(id, node)
+        curve = _fbx_curve(id, node, st.key_interpolation === :fbx)
         conn = get(st.conns, id, nothing)
         conn === nothing && continue
         isempty(conn.parents) && continue
@@ -1975,18 +1985,278 @@ end
 # and writes "morphTargetInfluences[undefined]", which binds nothing, when
 # the mesh has no target of the channel's name (a channel named "" takes its
 # shape's name, 2427); that is an error here.
-function _fbx_morph_track(st::_FBXState, obj, node::_FBXCurveNode, name::String, what::String)
+function _fbx_morph_track(st::_FBXState, obj, node::_FBXCurveNode, name::String, what::String,
+                          keys::Bool=false)
     c = node.curves["morph"]
     holder = get(st.multi_material, obj, 0)
     mesh = holder > 0 ? get_children(obj)[1] : obj
     names = hasproperty(mesh, :morph_target_names) ? mesh.morph_target_names : String[]
     k = findlast(==(name), names)
     k === nothing && _fbx_error("$what animates the blend shape \"$name\", which its mesh does not have")
+    keys && return _fbx_keys_morph_track(obj, c, k, name, "$what morph track")
     values = [_fbx_f32v(v / 100) for v in c.values]
     # A Group standing for a multi-material mesh passes the weights to its
     # parts, which find the target by name.
     return _fbx_track(() -> NumberKeyframeTrack(obj, :morph_target_influences, k, _fbx_f32v.(c.times), values, :linear, name),
                       "$what morph track")
+end
+
+# ---- key_interpolation=:fbx: per-key interpolation (FbxAnimCurveDef) --------
+#
+# KeyAttrFlags, KeyAttrDataFloat and KeyAttrRefCount of an AnimationCurve hold
+# attribute sets, each applying to KeyAttrRefCount consecutive keys. A key's
+# flags choose the interpolation of the segment from it to the next key:
+# constant (0x2; with 0x100 the next key's value, eConstantNext), linear (0x4)
+# or cubic (0x8). Its four data numbers are the right slope at the key, the
+# left slope at the next key (value units per second), the two weights as
+# fractions of the segment packed into one 32-bit pattern (right weight in
+# the low 16 bits, next-left weight in the high 16 bits, in units of 1/10000)
+# and the TCB velocities, which are not read. Weights count only with the
+# weighted flags (0x1000000 right, 0x2000000 next-left); otherwise a cubic
+# segment's control points lie a third of the way in, the Hermite curve with
+# those slopes.
+const _FBX_KEY_CONSTANT = 0x00000002
+const _FBX_KEY_LINEAR = 0x00000004
+const _FBX_KEY_CUBIC = 0x00000008
+const _FBX_KEY_CONSTANT_NEXT = 0x00000100
+const _FBX_KEY_WEIGHTED_RIGHT = 0x01000000
+const _FBX_KEY_WEIGHTED_NEXT_LEFT = 0x02000000
+
+function _fbx_key_flags(x, what::String)
+    v = _fbx_number(x)
+    (v !== nothing && isinteger(v) && -2.0^31 <= v < 2.0^32) ||
+        _fbx_error("$what has a KeyAttrFlags entry that is not a 32-bit integer")
+    return v < 0 ? reinterpret(UInt32, Int32(v)) : UInt32(v)
+end
+
+# The packed weights: a binary file stores the 32-bit pattern as a Float32,
+# an ASCII file writes it as an integer.
+function _fbx_key_weights(x, what::String)
+    v = _fbx_number(x)
+    (v !== nothing && isfinite(v)) || _fbx_error("$what has KeyAttrDataFloat weights that are not a number")
+    bits = isinteger(v) && 0 <= v < 2.0^32 ? UInt32(v) : reinterpret(UInt32, Float32(v))
+    return (bits & 0xffff) / 10000, (bits >> 16) / 10000
+end
+
+# Each key's segment: mode (:constant, :constant_next, :linear or :cubic) and
+# Bezier control points relative to the segment (slopes and weights).
+function _fbx_curve_keys(node::_FBXObj, n::Int, what::String)
+    flags = _fbx_array_of(node, "KeyAttrFlags", what)
+    data = _fbx_array_of(node, "KeyAttrDataFloat", what)
+    refs = _fbx_array_of(node, "KeyAttrRefCount", what)
+    m = length(flags)
+    (length(refs) == m && length(data) == 4m) || _fbx_error(
+        "$what has $m KeyAttrFlags, $(length(refs)) KeyAttrRefCount and $(length(data)) " *
+        "KeyAttrDataFloat entries (4 per attribute)")
+    modes = Vector{Symbol}(undef, n)
+    slopes = Vector{NTuple{2,Float64}}(undef, n)
+    weights = Vector{NTuple{2,Float64}}(undef, n)
+    k = 0
+    for a in 1:m
+        r = _fbx_number(refs[a])
+        (r !== nothing && isinteger(r) && r >= 0) ||
+            _fbx_error("$what has a KeyAttrRefCount entry that is not a count")
+        f = _fbx_key_flags(flags[a], what)
+        mode = f & _FBX_KEY_CONSTANT != 0 ?
+                   (f & _FBX_KEY_CONSTANT_NEXT != 0 ? :constant_next : :constant) :
+               f & _FBX_KEY_CUBIC != 0 ? :cubic :
+               f & _FBX_KEY_LINEAR != 0 ? :linear :
+               _fbx_error("$what has a key attribute with no interpolation flag")
+        rs = _fbx_number(data[4a - 3])
+        ls = _fbx_number(data[4a - 2])
+        (rs !== nothing && ls !== nothing && isfinite(rs) && isfinite(ls)) ||
+            _fbx_error("$what has KeyAttrDataFloat slopes that are not finite numbers")
+        wr, wl = _fbx_key_weights(data[4a - 1], what)
+        f & _FBX_KEY_WEIGHTED_RIGHT == 0 && (wr = 1 / 3)
+        f & _FBX_KEY_WEIGHTED_NEXT_LEFT == 0 && (wl = 1 / 3)
+        for _ in 1:Int(r)
+            k += 1
+            k > n && _fbx_error("$what has KeyAttrRefCount entries for more than its $n keys")
+            modes[k] = mode
+            slopes[k] = (rs, ls)
+            weights[k] = (wr, wl)
+        end
+    end
+    k == n || _fbx_error("$what has KeyAttrRefCount entries for $k of its $n keys")
+    return _FBXCurveKeys(modes, slopes, weights)
+end
+
+const _FBXBezier = NTuple{4,NTuple{2,Float64}}   # P0..P3 as (time, value)
+
+# The cubic of the segment from key i of `c` to key i + 1: linear segments
+# have their control points on the chord, cubic ones along the slopes.
+function _fbx_segment(c::_FBXCurve, i::Int)
+    t0, t1 = c.times[i], c.times[i + 1]
+    v0, v1 = c.values[i], c.values[i + 1]
+    dt = t1 - t0
+    keys = c.keys::_FBXCurveKeys
+    if keys.modes[i] === :cubic
+        rs, ls = keys.slopes[i]
+        wr, wl = keys.weights[i]
+        return ((t0, v0), (t0 + wr * dt, v0 + rs * wr * dt), (t1 - wl * dt, v1 - ls * wl * dt), (t1, v1))
+    end
+    dv = v1 - v0
+    return ((t0, v0), (t0 + dt / 3, v0 + dv / 3), (t1 - dt / 3, v1 - dv / 3), (t1, v1))
+end
+
+_fbx_lerp2(a, b, s) = (a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s)
+_fbx_cubic(s, p0, p1, p2, p3) =
+    (1 - s)^3 * p0 + 3 * (1 - s)^2 * s * p1 + 3 * (1 - s) * s^2 * p2 + s^3 * p3
+
+# The parameter where the segment's time is `t`: its time is increasing in the
+# parameter for weights in [0, 1], so bisection finds it to rounding.
+function _fbx_solve(b::_FBXBezier, t::Float64)
+    lo, hi = 0.0, 1.0
+    for _ in 1:80
+        mid = (lo + hi) / 2
+        _fbx_cubic(mid, b[1][1], b[2][1], b[3][1], b[4][1]) < t ? (lo = mid) : (hi = mid)
+    end
+    return (lo + hi) / 2
+end
+
+# de Casteljau: the parts of `b` before and after parameter s.
+function _fbx_split(b::_FBXBezier, s::Float64)
+    p01 = _fbx_lerp2(b[1], b[2], s); p12 = _fbx_lerp2(b[2], b[3], s); p23 = _fbx_lerp2(b[3], b[4], s)
+    p012 = _fbx_lerp2(p01, p12, s); p123 = _fbx_lerp2(p12, p23, s)
+    p = _fbx_lerp2(p012, p123, s)
+    return (b[1], p01, p012, p), (p, p123, p23, b[4])
+end
+
+# The part of `b` between times a and b (inside its span), as a cubic.
+function _fbx_subcurve(bz::_FBXBezier, a::Float64, b::Float64)
+    if a > bz[1][1]
+        bz = _fbx_split(bz, _fbx_solve(bz, a))[2]
+        bz = (( a, bz[1][2]), bz[2], bz[3], bz[4])
+    end
+    if b < bz[4][1]
+        bz = _fbx_split(bz, _fbx_solve(bz, b))[1]
+        bz = (bz[1], bz[2], bz[3], (b, bz[4][2]))
+    end
+    return bz
+end
+
+# One axis of a curve node at the merged key times `times`: per key its value
+# and the (time, value) control points before and after it, so that a Bezier
+# track through them follows the axis's FBX curve exactly. An axis holds its
+# end values outside its keys and `initial` without a curve.
+function _fbx_axis_bezier(c::Union{Nothing,_FBXCurve}, times::Vector{Float64}, initial::Float64)
+    n = length(times)
+    values = Vector{Float64}(undef, n)
+    tin = Vector{NTuple{2,Float64}}(undef, n)
+    tout = Vector{NTuple{2,Float64}}(undef, n)
+    tin[1] = (times[1], 0.0)
+    tout[n] = (times[n], 0.0)
+    k = 1
+    for j in 1:(n - 1)
+        a, b = times[j], times[j + 1]
+        if c === nothing || b <= c.times[1] || a >= c.times[end]
+            v = c === nothing ? initial : b <= c.times[1] ? c.values[1] : c.values[end]
+            dt = b - a
+            seg = ((a, v), (a + dt / 3, v), (b - dt / 3, v), (b, v))
+        else
+            while c.times[k + 1] <= a
+                k += 1
+            end
+            seg = _fbx_subcurve(_fbx_segment(c, k), a, b)
+        end
+        values[j] = seg[1][2]
+        tout[j] = seg[2]
+        tin[j + 1] = seg[3]
+        values[j + 1] = seg[4][2]
+    end
+    n == 1 && (values[1] = c === nothing ? initial : c.values[1])
+    tin[1] = (times[1], values[1])
+    tout[n] = (times[n], values[n])
+    return values, tin, tout
+end
+
+# An axis's value at `t` under constant interpolation: the last key at or
+# before t, or the key after it for an eConstantNext key.
+function _fbx_axis_step(c::Union{Nothing,_FBXCurve}, t::Float64, initial::Float64)
+    c === nothing && return initial
+    t < c.times[1] && return c.values[1]
+    k = searchsortedlast(c.times, t)
+    keys = c.keys::_FBXCurveKeys
+    return k < length(c.times) && keys.modes[k] === :constant_next ? c.values[k + 1] : c.values[k]
+end
+
+# The interpolation the curves of one track take: :step when every segment is
+# constant, :bezier when none is; a mix cannot be one Diff3D track, whose keys
+# share their interpolation.
+function _fbx_keys_mode(curves, what::String)
+    constant = false
+    other = false
+    for c in curves
+        c === nothing && continue
+        keys = c.keys::_FBXCurveKeys
+        for i in 1:(length(c.times) - 1)
+            m = keys.modes[i]
+            m === :constant || m === :constant_next ? (constant = true) : (other = true)
+        end
+    end
+    constant && other && _fbx_error(
+        "$what mixes constant keys with linear or cubic ones, which key_interpolation=:fbx " *
+        "cannot build as one track (load without key_interpolation to interpolate every key linearly)")
+    return constant ? :step : :bezier
+end
+
+# generateVectorTrack under key_interpolation=:fbx.
+function _fbx_keys_vector_track(obj, curves, initial::Vec3{Float64}, property::Symbol, what::String)
+    times = _fbx_merged_times(curves)
+    cs = (get(curves, "x", nothing), get(curves, "y", nothing), get(curves, "z", nothing))
+    init = (initial.x, initial.y, initial.z)
+    label = "$what $property track"
+    if _fbx_keys_mode(cs, label) === :step
+        values = [Vec3(_fbx_axis_step(cs[1], t, init[1]), _fbx_axis_step(cs[2], t, init[2]),
+                       _fbx_axis_step(cs[3], t, init[3])) for t in times]
+        return _fbx_track(() -> KeyframeTrack(obj, property, times, values, :step), label)
+    end
+    axes = ntuple(a -> _fbx_axis_bezier(cs[a], times, init[a]), 3)
+    values = [Vec3(axes[1][1][i], axes[2][1][i], axes[3][1][i]) for i in eachindex(times)]
+    flat(k) = Float64[p for i in eachindex(times) for a in 1:3 for p in axes[a][k][i]]
+    return _fbx_track(() -> KeyframeTrack(obj, property, times, values, :bezier, flat(2), flat(3)), label)
+end
+
+# generateMorphTrack under key_interpolation=:fbx: the weights are percentages.
+function _fbx_keys_morph_track(obj, c::_FBXCurve, k::Int, name::String, label::String)
+    times = c.times
+    if _fbx_keys_mode((c,), label) === :step
+        values = [_fbx_axis_step(c, t, 0.0) / 100 for t in times]
+        return _fbx_track(() -> NumberKeyframeTrack(obj, :morph_target_influences, k, times, values,
+                                                    :step, name), label)
+    end
+    v, tin, tout = _fbx_axis_bezier(c, times, 0.0)
+    flat(ps) = Float64[x for p in ps for x in (p[1], p[2] / 100)]
+    return _fbx_track(() -> NumberKeyframeTrack(obj, :morph_target_influences, k, times, v ./ 100,
+                                                :bezier, name, flat(tin), flat(tout)), label)
+end
+
+# generateRotationTrack under key_interpolation=:fbx: constant keys give a
+# :step track of the quaternions at the merged key times; other keys are
+# built as by default (_fbx_rotation_track), since a Bezier track cannot carry
+# Euler curves composed with the pre- and post-rotations.
+function _fbx_keys_rotation_track(obj, curves, td::_FBXTransformData, what::String)
+    cs = (get(curves, "x", nothing), get(curves, "y", nothing), get(curves, "z", nothing))
+    label = "$what rotation track"
+    _fbx_keys_mode(cs, label) === :step || return _fbx_rotation_track(obj, curves, td, what)
+    times = _fbx_merged_times(curves)
+    isempty(times) && return nothing
+    order = td.euler_order === nothing ? :XYZ : td.euler_order
+    init = td.rotation === nothing ? Vec3(0.0, 0.0, 0.0) : td.rotation
+    init3 = (init.x, init.y, init.z)
+    rot(v) = quat_from_euler(_fbx_deg(v.x), _fbx_deg(v.y), _fbx_deg(v.z); order=:ZYX)
+    pre = td.pre_rotation === nothing ? nothing : rot(td.pre_rotation)
+    post = td.post_rotation === nothing ? nothing : quat_conjugate(rot(td.post_rotation))
+    quats = Quaternion{Float64}[]
+    for (i, t) in enumerate(times)
+        e = ntuple(a -> _fbx_deg(_fbx_axis_step(cs[a], t, init3[a])), 3)
+        q = quat_from_euler(e[1], e[2], e[3]; order=order)
+        pre === nothing || (q = _fbx_qmul(pre, q))
+        post === nothing || (q = _fbx_qmul(q, post))
+        i > 1 && quat_dot(quats[i - 1], q) < 0 && (q = _fbx_qneg(q))
+        push!(quats, q)
+    end
+    return _fbx_track(() -> QuaternionKeyframeTrack(obj, :rotation, times, quats, :step), label)
 end
 
 # generateTracks (3020-3061) for one layer entry.
@@ -1996,15 +2266,17 @@ function _fbx_layer_tracks!(tracks, st::_FBXState, index, e::_FBXLayerEntry)
     obj === nothing && _fbx_error("$what is animated but was not built")
     attr = e.node.attr
     curves = e.node.curves
+    keys = st.key_interpolation === :fbx
     if e.morph_name === nothing
         td = st.tdata[obj]
         p, _, s = mat4_decompose(compute_local_matrix(obj))
-        t = attr == "T" ? _fbx_vector_track(obj, curves, p, :position, what) :
-            attr == "R" ? _fbx_rotation_track(obj, curves, td, what) :
-            attr == "S" ? _fbx_vector_track(obj, curves, s, :scale, what) : nothing
+        vector = keys ? _fbx_keys_vector_track : _fbx_vector_track
+        t = attr == "T" ? vector(obj, curves, p, :position, what) :
+            attr == "R" ? (keys ? _fbx_keys_rotation_track : _fbx_rotation_track)(obj, curves, td, what) :
+            attr == "S" ? vector(obj, curves, s, :scale, what) : nothing
         attr == "DeformPercent" && _fbx_error("$what has a DeformPercent curve node with X, Y or Z curves")
     else
-        t = attr == "DeformPercent" ? _fbx_morph_track(st, obj, e.node, e.morph_name, what) : nothing
+        t = attr == "DeformPercent" ? _fbx_morph_track(st, obj, e.node, e.morph_name, what, keys) : nothing
     end
     t === nothing || push!(tracks, t)
     return tracks
@@ -2948,7 +3220,8 @@ end
 
 # FBXTreeParser.parse (FBXLoader.js:202-216): the asset and the parser state.
 function _fbx_build_state(tree::_FBXObj, base_path::String,
-                          missing::Union{Nothing,_MissingTextures}=nothing)
+                          missing::Union{Nothing,_MissingTextures}=nothing,
+                          key_interpolation::Symbol=:linear)
     objects = _fbx_get(tree, "Objects")
     objects isa _FBXObj || _fbx_error("the file has no Objects section")
     st = _FBXState(tree, objects, Dict{Int64,_FBXConn}(), base_path, Group(; name=""),
@@ -2957,7 +3230,7 @@ function _fbx_build_state(tree::_FBXObj, base_path::String,
                    Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[],
                    IdDict{Any,String}(), IdDict{Any,Texture}(), Dict{Int64,String}(),
                    IdDict{AbstractObject3D,String}(), IdDict{Any,String}(), IdDict{BufferGeometry,String}(),
-                   missing)
+                   missing, key_interpolation)
     _fbx_parse_connections!(st)
     images = _fbx_parse_images(st)
     textures = _fbx_parse_textures(st, images)
@@ -2967,11 +3240,19 @@ function _fbx_build_state(tree::_FBXObj, base_path::String,
     return _fbx_parse_scene(st, deformers, geometry_map, materials), st
 end
 
-_fbx_build(tree::_FBXObj, base_path::String, missing::Union{Nothing,_MissingTextures}=nothing) =
-    first(_fbx_build_state(tree, base_path, missing))
+_fbx_build(tree::_FBXObj, base_path::String, missing::Union{Nothing,_MissingTextures}=nothing,
+           key_interpolation::Symbol=:linear) =
+    first(_fbx_build_state(tree, base_path, missing, key_interpolation))
+
+function _fbx_key_interpolation(mode)
+    mode === :linear || mode === :fbx || throw(ArgumentError(
+        "FBX: key_interpolation must be :linear or :fbx, got $(repr(mode))"))
+    return mode
+end
 
 """
-    parse_fbx(bytes; base_path=".", missing_textures=:error, missing_texture_report=nothing) -> FBXAsset
+    parse_fbx(bytes; base_path=".", missing_textures=:error, missing_texture_report=nothing,
+              key_interpolation=:linear) -> FBXAsset
 
 Read an FBX file (binary, version 6400 or later, or ASCII, version 7000 or
 later) as three.js r186 `FBXLoader.parse` does, returning an
@@ -3002,14 +3283,37 @@ A binary file may end without the null record that closes its node list.
 Each animation stack becomes an [`AnimationClip`](@ref) built from the
 stack's first layer. Translation and scale become `KeyframeTrack`s,
 rotation becomes a `QuaternionKeyframeTrack`, and blend shape weights become
-`NumberKeyframeTrack`s. Each track targets its model. Keys interpolate
-linearly, as in three.js, and the file's per-key interpolation flags are not
-read. Two cases differ from three.js:
+`NumberKeyframeTrack`s. Each track targets its model. With the default
+`key_interpolation=:linear` keys interpolate linearly, as in three.js, and the
+file's per-key interpolation flags are not read. Two cases differ from
+three.js:
 
 - An axis with no key at a time where another axis has one is interpolated
   between its own keys. three.js holds its previous key instead.
 - A rotation span of 180 degrees or more keeps its end key, which three.js
   drops.
+
+With `key_interpolation=:fbx` the curves follow their keys' interpolation
+flags (`KeyAttrFlags`, with `KeyAttrDataFloat` and `KeyAttrRefCount`), as FBX
+evaluates them; three.js does not read them. A key's flags set the segment up
+to the next key: constant (`0x2`; with `0x100` the next key's value), linear
+(`0x4`) or cubic (`0x8`), whose curve leaves the key with its right slope and
+reaches the next key with its next-left slope (value units per second), its
+control points a third of the segment in, or at the stored weights with the
+weighted flags (`0x1000000` right, `0x2000000` next-left). TCB and auto
+tangents are taken as the slopes the file stores, and velocities are not read.
+Translation, scale and blend-shape tracks become `:bezier` tracks whose
+control points reproduce those curves, an axis's curve cut where another axis
+has a key; a track whose keys are all constant becomes `:step`, an
+`eConstantNext` key holding the next key's value from its own time on.
+Rotations, whose Euler curves are turned into quaternions with the pre- and
+post-rotations, become `:step` quaternion tracks when every key is constant
+and are otherwise built as by default, linear between the keys. Key times and
+values are kept as read, without the Float32 rounding three.js applies. A
+track that mixes constant keys with linear or cubic ones, a curve without the
+three key attribute arrays, attribute counts that do not cover its keys and a
+key with no interpolation flag raise `ArgumentError`; any other
+`key_interpolation` value raises one too.
 
 Material, texture and geometry names are kept in the asset's
 `material_names`, `texture_names` and `geometry_names`.
@@ -3034,23 +3338,27 @@ nearest bound, as in WebGL.
 """
 function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".",
                    missing_textures=:error,
-                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+                   key_interpolation=:linear)
     missing = _missing_textures_context(missing_textures, missing_texture_report)
+    keys = _fbx_key_interpolation(key_interpolation)
     tree = _fbx_parse_tree(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))   # read only, not copied
-    return _fbx_build(tree, String(base_path), missing)
+    return _fbx_build(tree, String(base_path), missing, keys)
 end
 
 """
-    load_fbx(path; missing_textures=:error, missing_texture_report=nothing) -> FBXAsset
+    load_fbx(path; missing_textures=:error, missing_texture_report=nothing,
+             key_interpolation=:linear) -> FBXAsset
 
 Read the FBX file at `path` with [`parse_fbx`](@ref), resolving external
 textures against the file's directory (three.js
 `LoaderUtils.extractUrlBase`). The keywords are those of `parse_fbx`.
 """
 load_fbx(path::AbstractString; missing_textures=:error,
-         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+         key_interpolation=:linear) =
     parse_fbx(read(path); base_path=dirname(abspath(path)), missing_textures=missing_textures,
-              missing_texture_report=missing_texture_report)
+              missing_texture_report=missing_texture_report, key_interpolation=key_interpolation)
 
 """
     FBXLoader(path; kwargs...) -> FBXAsset

@@ -649,3 +649,201 @@ end
         @test (@allocated _bind_frames!(mixer, 100)) == 0
     end
 end
+
+# ---- Bezier tracks in the loaders and the glTF exporter --------------------
+
+# One COLLADA <animation>: times, values (stride), interpolation names and tangent
+# sources of `tstride` numbers per key.
+function _bez_dae_anim(id, target, times, values, stride, interp, tin, tout, tstride)
+    src(sid, nums, s) = """<source id="$sid"><float_array id="$sid-a" count="$(length(nums))">$(join(nums, ' '))</float_array><technique_common><accessor source="#$sid-a" count="$(length(nums) ÷ s)" stride="$s">$(repeat("<param type=\"float\"/>", s))</accessor></technique_common></source>"""
+    names = """<source id="$id-i"><Name_array id="$id-i-a" count="$(length(interp))">$(join(interp, ' '))</Name_array><technique_common><accessor source="#$id-i-a" count="$(length(interp))" stride="1"><param name="INTERPOLATION" type="name"/></accessor></technique_common></source>"""
+    return """<animation id="$id">$(src("$id-t", times, 1))$(src("$id-v", values, stride))$names$(src("$id-in", tin, tstride))$(src("$id-out", tout, tstride))
+      <sampler id="$id-s"><input semantic="INPUT" source="#$id-t"/><input semantic="OUTPUT" source="#$id-v"/><input semantic="INTERPOLATION" source="#$id-i"/><input semantic="IN_TANGENT" source="#$id-in"/><input semantic="OUT_TANGENT" source="#$id-out"/></sampler>
+      <channel source="#$id-s" target="$target"/></animation>"""
+end
+
+# Whole-value BEZIER translate (tangent stride 6, so 2 * 3 numbers per key), a scale
+# whose keys mix BEZIER and LINEAR, a per-axis BEZIER translate and a whole-value
+# BEZIER translate with one tangent number per component (stride 3).
+const _BEZ_DAE = """<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+ <asset><unit name="meter" meter="1"/><up_axis>Y_UP</up_axis></asset>
+ <library_animations>
+  $(_bez_dae_anim("a1", "n/location", [0, 1, 2], [0, 0, 0, 2, 1, -1, 3, 4, 0], 3, fill("BEZIER", 3),
+                  [-0.3, 0, -0.3, 0, -0.3, 0, 0.6, 2.5, 0.7, 0, 0.5, -2, 1.6, 3, 1.7, 5, 1.5, 1],
+                  [0.2, 1, 0.4, -1, 0.3, 0, 1.3, 1, 1.2, 2, 1.4, -1, 2.3, 3, 2.3, 4, 2.3, 0], 6))
+  $(_bez_dae_anim("a2", "n/size", [0, 1, 2], [1, 1, 1, 2, 3, 1, 1, 1, 2], 3, ["BEZIER", "LINEAR", "BEZIER"],
+                  [0, 1, 0, 1, 0, 1, 0.5, 3, 0.5, 4, 0.5, 1, 1.5, 1, 1.5, 1, 1.5, 2],
+                  [0.5, 1, 0.5, 1, 0.5, 1, 1.5, 2, 1.5, 3, 1.5, 1, 2, 1, 2, 1, 2, 2], 6))
+  $(_bez_dae_anim("a3", "m/location.X", [0, 2], [0, 4], 1, fill("BEZIER", 2), [-0.5, 0, 1.2, 4], [0.8, 0, 2.5, 4], 2))
+  $(_bez_dae_anim("a4", "k/location", [0, 2], [0, 0, 0, 2, 2, 2], 3, fill("BEZIER", 2), [0, 0, 0, 2, 2, 2], [0, 0, 0, 2, 2, 2], 3))
+ </library_animations>
+ <library_visual_scenes><visual_scene id="vs">
+   <node id="n" name="n"><translate sid="location">0 0 0</translate><scale sid="size">1 1 1</scale></node>
+   <node id="m" name="m"><translate sid="location">0 1 0</translate></node>
+   <node id="k" name="k"><translate sid="location">0 0 0</translate></node>
+ </visual_scene></library_visual_scenes>
+ <scene><instance_visual_scene url="#vs"/></scene>
+</COLLADA>"""
+
+# three.js r186 ColladaLoader in headless Chromium, AnimationMixer.setTime(t): node n's
+# position and scale and node m's position (ColladaComposer.js:712-734 gives the
+# whole-value translate InterpolateBezier with the tangents as track.settings,
+# BezierInterpolant.js:50-75; the mixed scale and the per-axis translate are linear).
+const _BEZ_DAE_THREE = [
+    (0.15, [0.6705673601913227, -0.29141658924872393, -0.15605423431425355], [1.15, 1.3, 1.0], [0.3, 1.0, 0.0]),
+    (0.77, [2.0840524571328407, 0.27145268617747353, -1.2741708646581704], [1.77, 2.54, 1.0], [1.54, 1.0, 0.0]),
+    (1.3, [1.8095849436891704, 2.5334165034586054, -0.5894211285519448], [1.7, 2.4, 1.3], [2.6, 1.0, 0.0]),
+    (1.92, [2.9739850580032283, 4.1714010324871085, 0.14011907625438574], [1.08, 1.16, 1.92], [3.84, 1.0, 0.0])]
+
+_bez_xyz(v) = [v.x, v.y, v.z]
+
+@testset "load_collada builds whole-value BEZIER tracks as ColladaComposer does" begin
+    asset = Diff3D.parse_collada(_BEZ_DAE)
+    clip = only(asset.animations)
+    nodes = Dict(c.name => c for c in asset.scene.children)
+    tracks = Dict((t.target.name, t.property) => t for t in clip.tracks)
+    position = tracks[("n", :position)]
+    @test position.interpolation === :bezier
+    @test position.in_tangents == [-0.3, 0, -0.3, 0, -0.3, 0, 0.6, 2.5, 0.7, 0, 0.5, -2, 1.6, 3, 1.7, 5, 1.5, 1]
+    @test position.out_tangents == [0.2, 1, 0.4, -1, 0.3, 0, 1.3, 1, 1.2, 2, 1.4, -1, 2.3, 3, 2.3, 4, 2.3, 0]
+    @test tracks[("n", :scale)].interpolation === :linear
+    @test tracks[("m", :position)].interpolation === :linear
+    # Too few tangent numbers: three.js reads past them and samples NaN; Diff3D stays linear.
+    @test tracks[("k", :position)].interpolation === :linear
+    m = AnimationMixer(clip)
+    for (t, position, scale, mpos) in _BEZ_DAE_THREE
+        mixer_set_time!(m, t)
+        # three.js keeps the keys and tangents as Float32.
+        @test isapprox(_bez_xyz(nodes["n"].position), position; atol=1e-6)
+        @test isapprox(_bez_xyz(nodes["n"].scale), scale; atol=1e-6)
+        @test isapprox(_bez_xyz(nodes["m"].position), mpos; atol=1e-6)
+    end
+    mixer_set_time!(m, 1.0)
+    @test _bez_xyz(nodes["k"].position) == [1.0, 1.0, 1.0]
+end
+
+# A hand-built ASCII FBX: model 1 with a translation curve node whose X and Y curves
+# have the given keys and key attributes (KeyAttrFlags, KeyAttrDataFloat, KeyAttrRefCount).
+function _bez_fbx(x, y)
+    ticks(ts) = join((round(Int64, t * 46186158000) for t in ts), ",")
+    arr(name, a) = "\t\t$name: *$(length(a)) {\n\t\t\ta: $(join(a, ","))\n\t\t}\n"
+    curve(id, c) = "\tAnimationCurve: $id, \"AnimCurve::\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n" *
+        "\t\tKeyTime: *$(length(c.times)) {\n\t\t\ta: $(ticks(c.times))\n\t\t}\n" *
+        arr("KeyValueFloat", c.values) * arr("KeyAttrFlags", c.flags) *
+        arr("KeyAttrDataFloat", c.data) * arr("KeyAttrRefCount", c.refs) * "\t}\n"
+    return Vector{UInt8}(codeunits("""; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}
+Objects:  {
+	Model: 1, "Model::Mover", "Null" {
+		Version: 232
+		Properties70:  {
+		}
+	}
+	AnimationStack: 500, "AnimStack::Take 001", "" {
+	}
+	AnimationLayer: 501, "AnimLayer::Base", "" {
+	}
+	AnimationCurveNode: 100, "AnimCurveNode::T", "" {
+		Properties70:  {
+			P: "d|X", "Number", "", "A",0
+			P: "d|Y", "Number", "", "A",0
+		}
+	}
+$(curve(101, x))$(curve(102, y))}
+Connections:  {
+	C: "OO",1,0
+	C: "OO",501,500
+	C: "OO",100,501
+	C: "OP",100,1, "Lcl Translation"
+	C: "OP",101,100, "d|X"
+	C: "OP",102,100, "d|Y"
+}
+"""))
+end
+
+# FbxAnimCurveDef flags: constant 0x2 (eConstantNext 0x100), linear 0x4, cubic 0x8,
+# weighted right 0x1000000 and next-left 0x2000000; weights packed as
+# right | next-left << 16 in 1/10000 (3333 | 3333 << 16 = 218434821).
+const _BEZ_W = 218434821
+_bez_curve(times, values, flags, data, refs) = (; times, values, flags, data, refs)
+
+@testset "load_fbx key_interpolation=:fbx follows the FBX key flags" begin
+    # X: cubic 0 -> 1 leaving with slope 2, arriving with slope -1, then linear to 0.
+    # Y: cubic keys with zero slopes at 0, 0.5 and 2, so X's key at 1 cuts Y's segment.
+    x = _bez_curve([0, 1, 2], [0, 1, 0], [8, 4], [2, -1, _BEZ_W, 0, 0, 0, _BEZ_W, 0], [1, 2])
+    y = _bez_curve([0, 0.5, 2], [1, 3, 2], [8], [0, 0, _BEZ_W, 0], [3])
+    bytes = _bez_fbx(x, y)
+    # Default: linear keys, as three.js FBXLoader (which never reads the flags).
+    plain = only(only(Diff3D.parse_fbx(bytes).animations).tracks)
+    @test plain.interpolation === :linear && plain.times == [0, 0.5, 1, 2]
+    tr = only(only(Diff3D.parse_fbx(bytes; key_interpolation=:fbx).animations).tracks)
+    @test tr isa KeyframeTrack && tr.interpolation === :bezier && tr.times == [0, 0.5, 1, 2]
+    # FBX cubic segments without weights are cubic Hermite curves in u = (t - t0) / dt
+    # with the slopes times dt: X on [0, 1] is 2 h10(u) + h01(u) + h11(u) (with
+    # h10 = u^3 - 2u^2 + u, h01 = 3u^2 - 2u^3, h11 = u^3 - u^2); Y on [0.5, 2] is
+    # 3 - h01((t - 0.5) / 1.5); X on [1, 2] is linear.
+    for (t, ex, ey) in ((0.25, 0.484375, 2.0), (0.5, 0.875, 3.0), (0.75, 1.078125, 3 - 2 / 27),
+                        (1.0, 1.0, 3 - 7 / 27), (1.5, 0.5, 3 - 20 / 27))
+        v = sample_track(tr, t)
+        @test isapprox(v.x, ex; atol=1e-12) && isapprox(v.y, ey; atol=1e-12) && v.z == 0
+    end
+    # Weighted cubic: control points at the stored weights (right 0.5, next-left 0.25:
+    # 5000 | 2500 << 16), a Bezier in (time, value) solved for the time (values from a
+    # 200-step bisection of x(s) = t).
+    xw = _bez_curve([0, 1], [0, 1], [8 | 0x1000000 | 0x2000000], [2, -1, 5000 | 2500 << 16, 0], [2])
+    yw = _bez_curve([0, 1], [0, 0], [4], [0, 0, _BEZ_W, 0], [2])
+    w = only(only(Diff3D.parse_fbx(_bez_fbx(xw, yw); key_interpolation=:fbx).animations).tracks)
+    for (t, ex) in ((0.25, 0.4735698751136158), (0.5, 0.8611553605628024), (0.75, 1.0775729278358237))
+        @test isapprox(sample_track(w, t).x, ex; atol=1e-8)
+    end
+    # Every key constant: a :step track; an eConstantNext key holds the next key's value.
+    xc = _bez_curve([0, 1, 2], [0, 1, 4], [2, 2 | 0x100], [0, 0, 0, 0, 0, 0, 0, 0], [1, 2])
+    yc = _bez_curve([0, 1.5], [5, 6], [2], [0, 0, 0, 0], [2])
+    c = only(only(Diff3D.parse_fbx(_bez_fbx(xc, yc); key_interpolation=:fbx).animations).tracks)
+    @test c.interpolation === :step && c.times == [0, 1, 1.5, 2]
+    @test [_bez_xyz(v) for v in c.values] == [[0, 5, 0], [4, 5, 0], [4, 6, 0], [4, 6, 0]]
+    # Constant keys mixed with cubic ones in one track, attribute counts that do not
+    # cover the keys, a key without an interpolation flag and an unknown mode raise.
+    @test_throws ArgumentError Diff3D.parse_fbx(_bez_fbx(xc, y); key_interpolation=:fbx)
+    @test_throws ArgumentError Diff3D.parse_fbx(_bez_fbx(_bez_curve([0, 1], [0, 1], [4], [0, 0, 0, 0], [1]), y);
+                                                key_interpolation=:fbx)
+    @test_throws ArgumentError Diff3D.parse_fbx(_bez_fbx(_bez_curve([0, 1], [0, 1], [1], [0, 0, 0, 0], [2]), y);
+                                                key_interpolation=:fbx)
+    @test_throws ArgumentError Diff3D.parse_fbx(bytes; key_interpolation=:cubic)
+    # A binary file stores the packed weights as the Float32 with that bit pattern.
+    @test Diff3D._fbx_key_weights(Float64(reinterpret(Float32, UInt32(5000 | 2500 << 16))), "w") == (0.5, 0.25)
+    @test Diff3D._fbx_key_weights(Float64(_BEZ_W), "w") == (0.3333, 0.3333)
+end
+
+@testset "save_gltf bezier=:resample writes Bezier tracks as sampled linear keys" begin
+    mesh = Mesh(BoxGeometry(), MeshStandardMaterial())
+    scene = Scene(); add!(scene, mesh)
+    tr = KeyframeTrack(mesh, :position, [0.0, 0.1, 1.0], [Vec3(0.0, 0, 0), Vec3(1.0, 2, 0), Vec3(0.0, 1, 3)];
+                       interpolation=:bezier,
+                       in_tangents=[0, 0, 0, 0, 0, 0, 0.05, 1, 0.05, 2, 0.05, 0, 0.7, 0, 0.7, 1, 0.7, 3],
+                       out_tangents=[0.03, 0.5, 0.03, 0, 0.03, 0, 0.4, 1, 0.4, 2, 0.4, 0, 1, 0, 1, 1, 1, 3])
+    clip = AnimationClip("b", AbstractKeyframeTrack[tr])
+    mktempdir() do dir
+        path = joinpath(dir, "b.gltf")
+        # three.js r186 GLTFExporter writes such a track as LINEAR with the key values only
+        # (GLTFExporter.js:2352-2374); Diff3D raises by default.
+        @test_throws ArgumentError save_gltf(path, scene; animations=[clip])
+        @test_throws ArgumentError save_gltf(path, scene; animations=[clip], bezier=:linear)
+        save_gltf(path, scene; animations=[clip], bezier=:resample)
+        back = only(load_gltf_asset(path).animations)
+        out = only(back.tracks)
+        # ceil(0.1 * 30) = 3 and ceil(0.9 * 30) = 27 equal steps: 31 keys, the keys kept.
+        @test out.interpolation === :linear && length(out.times) == 31
+        @test isapprox(out.times[4], 0.1; atol=1e-7) && out.times[end] ≈ 1.0
+        # Float32 accessors in the file.
+        @test maximum(maximum(abs.(_bez_xyz(out.values[i]) .- _bez_xyz(sample_track(tr, out.times[i]))))
+                      for i in eachindex(out.times)) < 1e-5
+        glb = joinpath(dir, "b.glb")
+        save_glb(glb, scene; animations=[clip], bezier=:resample)
+        @test length(only(only(load_glb_asset(glb).animations).tracks).times) == 31
+    end
+end
