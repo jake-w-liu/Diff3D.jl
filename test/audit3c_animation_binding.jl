@@ -464,3 +464,188 @@ end
         @test (@allocated _bind_frames!(single, 100)) == 0
     end
 end
+
+# ---- AnimationObjectGroup (AnimationObjectGroup.js, PropertyBinding.Composite) -----
+
+# Four members m1..m4, each with a child "arm", as the oracle builds them.
+function _group_member(i)
+    g = Group(); g.name = "m$i"
+    g.position = Vec3(Float64(i), -Float64(i), 0.5i)
+    arm = Group(); arm.name = "arm"
+    arm.scale = Vec3(1.0 + i, 1.0, 1.0)
+    arm.rotation = Euler(0.0, 0.2i, 0.0)   # quaternion (0, sin 0.1i, 0, cos 0.1i)
+    add!(g, arm)
+    return g
+end
+
+_group_clip() = AnimationClip("g", AbstractKeyframeTrack[
+    Diff3D.NamedKeyframeTrack(".position", :vector, [0.0, 0.5, 1.0], [0, 0, 0, 1, 2, 3, -1, 0, 2]),
+    Diff3D.NamedKeyframeTrack("arm.quaternion", :quaternion, [0.0, 0.5, 1.0],
+                              [0, 0, 0, 1, 0, 0.6, 0, 0.8, 0.6, 0, 0, 0.8]),
+    Diff3D.NamedKeyframeTrack("arm.scale", :vector, [0.0, 0.5, 1.0], [1, 1, 1, 2, 2, 2, 0.5, 3, 1]),
+    Diff3D.NamedKeyframeTrack(".visible", :bool, [0.0, 0.5, 1.0], [true, false, true])])
+
+function _group_pose_error(members, expected)
+    err = 0.0
+    for (m, (position, visible, armq, arms)) in zip(members, expected)
+        m.visible == visible || return Inf
+        p = m.position
+        err = max(err, maximum(abs.([p.x, p.y, p.z] .- position)))
+        r = m.children[1].rotation
+        q = quat_from_euler(r.x, r.y, r.z; order=r.order)
+        qa = [q.x, q.y, q.z, q.w]
+        sum(qa .* armq) < 0 && (qa = -qa)
+        err = max(err, maximum(abs.(qa .- armq)))
+        s = m.children[1].scale
+        err = max(err, maximum(abs.([s.x, s.y, s.z] .- arms)))
+    end
+    return err
+end
+
+# three.js r186 under node: one action (weight 0.7) on AnimationObjectGroup(m1, m2, m3),
+# then add / remove / uncache between updates. Per step: label, stats (objects.total,
+# objects.inUse, bindingsPerObject), group._objects names, and per member m1..m4 its
+# position, visible, arm quaternion and arm scale.
+const _GROUP_THREE = [
+    ("created", (3, 3, 4), ["m1", "m2", "m3"], [
+        ([1.0, -1.0, 0.5], true, [0.0, 0.09983341664682815, 0.0, 0.9950041652780257], [2.0, 1.0, 1.0]),
+        ([2.0, -2.0, 1.0], true, [0.0, 0.19866933079506122, 0.0, 0.9800665778412416], [3.0, 1.0, 1.0]),
+        ([3.0, -3.0, 1.5], true, [0.0, 0.2955202066613396, 0.0, 0.955336489125606], [4.0, 1.0, 1.0]),
+        ([4.0, -4.0, 2.0], true, [0.0, 0.3894183423086505, 0.0, 0.9210609940028851], [5.0, 1.0, 1.0])]),
+    ("u1", (3, 3, 4), ["m1", "m2", "m3"], [
+        ([0.44000000000000006, -0.020000000000000073, 0.5700000000000001], true, [0.0, 0.1198020454008933, 0.0, 0.9927977991100516], [1.4400000000000002, 1.1400000000000001, 1.1400000000000001]),
+        ([0.44000000000000006, -0.020000000000000073, 0.5700000000000001], true, [0.0, 0.1198020454008933, 0.0, 0.9927977991100516], [1.4400000000000002, 1.1400000000000001, 1.1400000000000001]),
+        ([0.44000000000000006, -0.020000000000000073, 0.5700000000000001], true, [0.0, 0.1198020454008933, 0.0, 0.9927977991100516], [1.4400000000000002, 1.1400000000000001, 1.1400000000000001]),
+        ([4.0, -4.0, 2.0], true, [0.0, 0.3894183423086505, 0.0, 0.9210609940028851], [5.0, 1.0, 1.0])]),
+    ("u2", (3, 3, 4), ["m1", "m2", "m3"], [
+        ([0.65, 0.3999999999999999, 1.1999999999999997], true, [0.0, 0.2524635098891322, 0.0, 0.9676064193252132], [1.65, 1.3499999999999999, 1.3499999999999999]),
+        ([0.65, 0.3999999999999999, 1.1999999999999997], true, [0.0, 0.2524635098891322, 0.0, 0.9676064193252132], [1.65, 1.3499999999999999, 1.3499999999999999]),
+        ([0.65, 0.3999999999999999, 1.1999999999999997], true, [0.0, 0.2524635098891322, 0.0, 0.9676064193252132], [1.65, 1.3499999999999999, 1.3499999999999999]),
+        ([4.0, -4.0, 2.0], true, [0.0, 0.3894183423086505, 0.0, 0.9210609940028851], [5.0, 1.0, 1.0])]),
+    ("add m4", (4, 4, 4), ["m1", "m2", "m3", "m4"], [
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49]),
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49]),
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49]),
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49])]),
+    ("remove m1", (4, 3, 4), ["m1", "m2", "m3", "m4"], [
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63])]),
+    ("uncache m2", (3, 2, 4), ["m1", "m4", "m3"], [
+        ([0.79, 0.6799999999999998, 1.6199999999999997], true, [0.0, 0.33849362152086687, 0.0, 0.9409686927592626], [1.79, 1.49, 1.49]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([0.58, 0.6799999999999998, 2.0399999999999996], false, [0.14428106286983197, 0.3503990769113001, 0.0, 0.9254207032934549], [1.6849999999999998, 1.91, 1.49]),
+        ([0.58, 0.6799999999999998, 2.0399999999999996], false, [0.14428106286983197, 0.3503990769113001, 0.0, 0.9254207032934549], [1.6849999999999998, 1.91, 1.49])]),
+    ("add m1 back", (3, 3, 4), ["m1", "m4", "m3"], [
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], true, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07])]),
+    ("remove m3 m4, uncache m4", (2, 1, 4), ["m3", "m1"], [
+        ([0.30000000000000004, -0.30000000000000004, 0.15000000000000002], true, [0.0, 0.02999550020249567, 0.0, 0.9995500337489874], [1.3, 1.0, 1.0]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07])]),
+    ("stop", (2, 1, 4), ["m3", "m1"], [
+        ([1.0, -1.0, 0.5], true, [0.0, 0.09983341664682815, 0.0, 0.9950041652780257], [2.0, 1.0, 1.0]),
+        ([0.8599999999999999, 0.9599999999999997, 2.1799999999999997], false, [0.04884908468414369, 0.42705410366841157, 0.0, 0.9029056321395517], [1.895, 1.77, 1.63]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07]),
+        ([-0.2599999999999998, -0.15999999999999992, 1.62], false, [0.3995173449270066, 0.08086681422149036, 0.0, 0.9131519429555786], [1.0550000000000002, 2.33, 1.07])]),
+]
+
+@testset "AnimationObjectGroup drives its members as three.js does" begin
+    ms = [_group_member(i) for i in 1:4]
+    group = Diff3D.AnimationObjectGroup(ms[1], ms[2], ms[3])
+    mixer = Diff3D.AnimationActionMixer()
+    action = Diff3D.mixer_clip_action(mixer, _group_clip(), group)
+    action.weight = 0.7
+    steps = [
+        () -> nothing,
+        () -> (Diff3D.action_play!(action); mixer_update!(mixer, 0.1)),
+        () -> mixer_update!(mixer, 0.15),
+        () -> (Diff3D.animation_group_add!(group, ms[4]); mixer_update!(mixer, 0.1)),
+        () -> (Diff3D.animation_group_remove!(group, ms[1]); mixer_update!(mixer, 0.2)),
+        () -> (Diff3D.animation_group_uncache!(group, ms[2]); mixer_update!(mixer, 0.1)),
+        () -> (Diff3D.animation_group_add!(group, ms[1]); mixer_update!(mixer, 0.3)),
+        () -> (Diff3D.animation_group_remove!(group, ms[3], ms[4]);
+               Diff3D.animation_group_uncache!(group, ms[4]); mixer_update!(mixer, 0.05)),
+        () -> Diff3D.action_stop!(action)]
+    for (step, (label, stats, order, expected)) in zip(steps, _GROUP_THREE)
+        step()
+        st = Diff3D.animation_group_stats(group)
+        @test (st.objects.total, st.objects.in_use, st.bindings_per_object) == stats
+        @test [o.name for o in group.objects] == order
+        # three.js writes through Float32 interpolant buffers.
+        @test _group_pose_error(ms, expected) < 1e-7
+    end
+    # Unknown objects, inactive ones for remove! and active ones for add! are ignored;
+    # m3, the one cached member, becomes active in place (AnimationObjectGroup.js:102-193).
+    Diff3D.animation_group_remove!(group, ms[2], ms[3])
+    Diff3D.animation_group_add!(group, ms[3], ms[3])
+    Diff3D.animation_group_uncache!(group, ms[4])
+    @test [o.name for o in group.objects] == ["m3", "m1"]
+    @test Diff3D.animation_group_stats(group).objects == (total=2, in_use=2)
+end
+
+@testset "AnimationObjectGroup bindings, caching and errors" begin
+    ms = [_group_member(i) for i in 1:3]
+    group = Diff3D.AnimationObjectGroup(ms[1], ms[2])
+    mixer = Diff3D.AnimationActionMixer(group)
+    clip = _group_clip()
+    # The mixer's root is the group; an action of another clip with the same track
+    # names shares the property mixers (one binding per root and track name,
+    # AnimationMixer.js:60-140).
+    a = Diff3D.mixer_clip_action(mixer, clip)
+    b = Diff3D.mixer_clip_action(mixer, AnimationClip("h", clip.tracks))
+    @test Diff3D.mixer_stats(mixer).bindings.total == 4
+    @test Diff3D.animation_group_stats(group).bindings_per_object == 4
+    Diff3D.action_play!(a)
+    mixer_set_time!(mixer, 0.5)
+    @test all(m -> m.position == Vec3(1.0, 2.0, 3.0) && !m.visible, ms[1:2])
+    @test ms[3].position == Vec3(3.0, -3.0, 1.5)
+    # A member added while playing is written by the next update that changes a value.
+    Diff3D.animation_group_add!(group, ms[3])
+    mixer_update!(mixer, 0.25)
+    p1, p3 = ms[1].position, ms[3].position
+    @test isapprox([p3.x, p3.y, p3.z], [0.0, 1.0, 2.5]; atol=1e-12) && p1 == p3
+    # Stopping restores the first active member's original value on every member (three.js
+    # r186 under node: all three back at m1's (1, -1, 0.5), arm quaternion and scale)
+    # (PropertyMixer.restoreOriginalState through PropertyBinding.Composite.setValue).
+    Diff3D.action_stop!(a)
+    @test all(m -> m.position == Vec3(1.0, -1.0, 0.5) && m.visible, ms)
+    @test all(m -> m.children[1].rotation == Euler(0.0, 0.2, 0.0), ms)
+    # Forgetting the root forgets both actions and their bindings; the group keeps
+    # its paths, as three.js never unsubscribes them. (three.js r186 throws a
+    # TypeError here: a Composite binding has no rootNode, AnimationMixer.js:443-447.)
+    Diff3D.mixer_uncache_root!(mixer, group)
+    @test Diff3D.mixer_stats(mixer).bindings.total == 0
+    @test Diff3D.animation_group_stats(group).bindings_per_object == 4
+
+    # A member on which a subscribed track does not resolve is refused, and the
+    # group stays as it was; three.js logs and leaves it unanimated.
+    loner = Group(); loner.name = "loner"
+    g2 = Diff3D.AnimationObjectGroup(_group_member(1))
+    m2 = Diff3D.AnimationActionMixer()
+    Diff3D.mixer_clip_action(m2, clip, g2)
+    @test_throws ArgumentError Diff3D.animation_group_add!(g2, loner)
+    @test Diff3D.animation_group_stats(g2).objects == (total=1, in_use=1)
+    # Without an active member a group cannot type the action's property mixers.
+    empty_group = Diff3D.AnimationObjectGroup()
+    @test_throws ArgumentError Diff3D.mixer_clip_action(m2, clip, empty_group)
+    # The single-clip mixer takes no group.
+    @test_throws ArgumentError AnimationMixer(clip; root=g2)
+    @test sprint(show, g2) == "AnimationObjectGroup(1 active, 0 cached)"
+end
+
+@testset "a group action updates without allocating" begin
+    ms = [_group_member(i) for i in 1:3]
+    group = Diff3D.AnimationObjectGroup(ms...)
+    mixer = Diff3D.AnimationActionMixer()
+    Diff3D.action_play!(Diff3D.mixer_clip_action(mixer, _group_clip(), group))
+    Diff3D.animation_group_remove!(group, ms[2])
+    _bind_frames!(mixer, 10)
+    if Base.JLOptions().opt_level > 0
+        @test (@allocated _bind_frames!(mixer, 100)) == 0
+    end
+end

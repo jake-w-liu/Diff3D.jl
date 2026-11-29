@@ -10295,6 +10295,11 @@ mutable struct _AnimationBinding
     # The six regions of a string binding (three.js PropertyMixer's Array
     # buffer for 'string'); empty for numeric bindings.
     strings::Vector{String}
+    # A composite binding of an AnimationObjectGroup (`node` is the group):
+    # the bindings of each member, aligned with the group's objects, and the
+    # name-based track they resolve. Empty and `nothing` for other bindings.
+    group_members::Vector{Vector{_AnimationBinding}}
+    group_track::Union{Nothing,NamedKeyframeTrack}
 end
 
 # Weight and time-scale ramps: three.js LinearInterpolant over two
@@ -11776,6 +11781,7 @@ end
 # vector of another width gets that vector's values back, and a quaternion
 # binding the original Euler angles, as AnimationMixer restores them.
 function _binding_restore_original!(b::_AnimationBinding)
+    b.node isa AnimationObjectGroup && return _group_restore_original!(b.node, b)
     if b.kind == _BINDING_VECTOR && !isempty(b.original_vector)
         original = b.original_vector
         values = getproperty(b.node, b.property)
@@ -11794,6 +11800,295 @@ function _binding_restore_original!(b::_AnimationBinding)
     end
     b.apply_offset = 3 * b.stride
     _binding_set!(b.node, b)
+    return nothing
+end
+
+# ---- AnimationObjectGroup (three.js AnimationObjectGroup, PropertyBinding.Composite) ----
+
+"""
+    AnimationObjectGroup(objects...)
+
+A set of objects that one [`AnimationAction`](@ref) animates together (three.js
+`AnimationObjectGroup`): pass the group as the root of
+[`mixer_clip_action`](@ref) on an [`AnimationActionMixer`](@ref), and each
+name-based track ([`NamedKeyframeTrack`](@ref)) of the clip is resolved against
+every member, as if each member were the root (`".position"` is the member,
+`"arm.position"` its descendant called `arm`). The mixer blends each track once
+and writes the result to every active member (three.js
+`PropertyBinding.Composite`): the original value that fills a missing weight
+and that stopping restores is read from the first active member and written to
+all of them. Tracks bound to objects drive their own targets as with any root.
+
+[`animation_group_add!`](@ref) adds objects (or reactivates removed ones), which
+playing actions drive from then on; [`animation_group_remove!`](@ref) deactivates
+members, which keep their last values; [`animation_group_uncache!`](@ref)
+forgets members and their bindings; [`animation_group_stats`](@ref) counts
+them. Diff3D objects have no uuid, so members are told apart by identity.
+A group needs an active member when an action is made for it, to type the
+action's property mixers (three.js types them from the track alone), and every
+member must resolve each track to a property of the same kind; a track that
+does not resolve on a member throws `ArgumentError` (three.js logs an error and
+leaves that member unanimated). `AnimationMixer` does not take a group.
+[`mixer_uncache_root!`](@ref) with a group forgets its actions and bindings;
+three.js r186 throws a `TypeError` there, as `PropertyBinding.Composite` has no
+`rootNode` (AnimationMixer.js:443-447).
+"""
+mutable struct AnimationObjectGroup
+    # Cached (removed) objects first, then the active ones (three.js _objects
+    # and nCachedObjects_).
+    objects::Vector{AbstractObject3D}
+    n_cached_objects::Int
+    indices::IdDict{AbstractObject3D,Int}
+    # Track names subscribed by a mixer (three.js _paths; never shrinks, as
+    # three.js r186 never unsubscribes).
+    paths::Vector{String}
+    # The composite bindings of the mixers that animate the group; each holds
+    # one member binding vector per object, aligned with `objects`.
+    subscribers::Vector{_AnimationBinding}
+end
+
+function AnimationObjectGroup(objects::AbstractObject3D...)
+    group = AnimationObjectGroup(AbstractObject3D[], 0, IdDict{AbstractObject3D,Int}(),
+                                 String[], _AnimationBinding[])
+    animation_group_add!(group, objects...)
+    return group
+end
+
+Base.show(io::IO, g::AnimationObjectGroup) =
+    print(io, "AnimationObjectGroup(", length(g.objects) - g.n_cached_objects, " active, ",
+          g.n_cached_objects, " cached)")
+
+# The member bindings of `object` for the composite `comp`: its track bound
+# against the object, one binding per property it drives, sharing the
+# composite's buffers.
+function _group_member_bindings(comp::_AnimationBinding, object::AbstractObject3D)
+    named = comp.group_track::NamedKeyframeTrack
+    bound = _bind_named_track(named, object)
+    bound isa _UnresolvedTrack && throw(ArgumentError(
+        "AnimationObjectGroup: the track $(repr(named.name)) does not bind on a member: " *
+        bound.reason))
+    out = _AnimationBinding[]
+    for (node, property, component, kind, stride) in _track_binding_specs(bound)
+        (kind == comp.kind && stride == comp.stride) || throw(ArgumentError(
+            "AnimationObjectGroup: the track $(repr(named.name)) addresses a different kind of " *
+            "property on a member than on the first member"))
+        push!(out, _AnimationBinding(node, property, component, kind, stride, comp.buffer,
+                                     0.0, 0.0, 0, 0, 0, 0, Float64[], nothing,
+                                     comp.vector_tracks, comp.strings,
+                                     Vector{_AnimationBinding}[], nothing))
+    end
+    return out
+end
+
+"""
+    animation_group_add!(group, objects...) -> group
+
+Add `objects` to `group`, or make removed members active again (three.js
+`AnimationObjectGroup.add`); actions playing on the group drive them from the
+next update that changes a value. Objects already active are left as they
+are. An object on which a subscribed track does not resolve throws
+`ArgumentError`; the objects before it in the call stay added.
+"""
+function animation_group_add!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        subscribers = group.subscribers
+        if index == 0
+            # Bind first, so a member that does not bind leaves the group as it was.
+            members = [_group_member_bindings(comp, object) for comp in subscribers]
+            push!(group.objects, object)
+            group.indices[object] = length(group.objects)
+            for (comp, m) in zip(subscribers, members)
+                push!(comp.group_members, m)
+            end
+        elseif index <= group.n_cached_objects
+            first_active = group.n_cached_objects
+            # Members cached before a path was subscribed have no bindings
+            # for it yet (three.js binds only active members on subscribe_).
+            members = [isempty(comp.group_members[index]) ?
+                       _group_member_bindings(comp, object) : comp.group_members[index]
+                       for comp in subscribers]
+            group.n_cached_objects -= 1
+            last_cached = group.objects[first_active]
+            group.indices[last_cached] = index
+            group.objects[index] = last_cached
+            group.indices[object] = first_active
+            group.objects[first_active] = object
+            for (comp, m) in zip(subscribers, members)
+                bindings = comp.group_members
+                bindings[index] = bindings[first_active]
+                bindings[first_active] = m
+            end
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_remove!(group, objects...) -> group
+
+Deactivate the members `objects` of `group` (three.js
+`AnimationObjectGroup.remove`): actions stop writing them, so they keep the
+values they last received, and the group remembers them and their bindings
+for a later [`animation_group_add!`](@ref). Objects that are not active
+members are ignored.
+"""
+function animation_group_remove!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        (index != 0 && index > group.n_cached_objects) || continue
+        group.n_cached_objects += 1
+        last_cached = group.n_cached_objects
+        first_active = group.objects[last_cached]
+        group.indices[first_active] = index
+        group.objects[index] = first_active
+        group.indices[object] = last_cached
+        group.objects[last_cached] = object
+        for comp in group.subscribers
+            bindings = comp.group_members
+            bindings[index], bindings[last_cached] = bindings[last_cached], bindings[index]
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_uncache!(group, objects...) -> group
+
+Forget the members `objects` of `group`, active or removed, with their
+bindings (three.js `AnimationObjectGroup.uncache`): actions no longer write
+them and the group no longer holds them. Unknown objects are ignored.
+"""
+function animation_group_uncache!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        index == 0 && continue
+        delete!(group.indices, object)
+        objs = group.objects
+        if index <= group.n_cached_objects
+            first_active = group.n_cached_objects
+            group.n_cached_objects -= 1
+            last_cached = objs[first_active]
+            last_index = length(objs)
+            last_object = objs[last_index]
+            index != first_active && (group.indices[last_cached] = index)
+            objs[index] = last_cached
+            first_active != last_index && (group.indices[last_object] = first_active)
+            objs[first_active] = last_object
+            pop!(objs)
+            for comp in group.subscribers
+                bindings = comp.group_members
+                bindings[index] = bindings[first_active]
+                bindings[first_active] = bindings[last_index]
+                pop!(bindings)
+            end
+        else
+            last_index = length(objs)
+            last_object = objs[last_index]
+            index != last_index && (group.indices[last_object] = index)
+            objs[index] = last_object
+            pop!(objs)
+            for comp in group.subscribers
+                bindings = comp.group_members
+                bindings[index] = bindings[last_index]
+                pop!(bindings)
+            end
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_stats(group) -> NamedTuple
+
+three.js `AnimationObjectGroup.stats`: `(objects=(total, in_use),
+bindings_per_object)`, where `total` counts the members the group remembers,
+`in_use` the active ones and `bindings_per_object` the track names mixers
+have bound on the group.
+"""
+animation_group_stats(group::AnimationObjectGroup) =
+    (objects=(total=length(group.objects),
+              in_use=length(group.objects) - group.n_cached_objects),
+     bindings_per_object=length(group.paths))
+
+# The sampler of each track of `clip` on a group root: name-based tracks bound
+# against the first active member (the sampled values do not depend on the
+# member), object tracks as they are.
+function _group_sampler_tracks(clip::AnimationClip, group::AnimationObjectGroup)
+    _clip_has_named_tracks(clip) || return clip.tracks
+    first = group.n_cached_objects + 1
+    first <= length(group.objects) || throw(ArgumentError(
+        "mixer_clip_action: the AnimationObjectGroup has no active member to bind clip " *
+        "$(repr(clip.name)) against"))
+    return clip_bind(clip, group.objects[first]).tracks
+end
+
+# A composite binding of the group for the name-based track `named`, whose
+# property mixer has `kind` and `stride` (PropertyBinding.Composite over
+# AnimationObjectGroup.subscribe_).
+function _group_composite_binding(group::AnimationObjectGroup, named::NamedKeyframeTrack,
+                                  kind::Int, stride::Int)
+    comp = _AnimationBinding(group, Symbol(named.name), 0, kind, stride, zeros(6 * stride),
+                             0.0, 0.0, 0, 0, 0, 0, Float64[], nothing, AbstractKeyframeTrack[],
+                             kind == _BINDING_STRING ? fill("", 6) : String[],
+                             Vector{_AnimationBinding}[], named)
+    for (i, object) in enumerate(group.objects)
+        push!(comp.group_members,
+              i <= group.n_cached_objects ? _AnimationBinding[] :
+                                            _group_member_bindings(comp, object))
+    end
+    return comp
+end
+
+function _group_subscribe!(group::AnimationObjectGroup, comp::_AnimationBinding)
+    push!(group.subscribers, comp)
+    name = String(comp.property)
+    name in group.paths || push!(group.paths, name)
+    return nothing
+end
+
+function _group_unsubscribe!(group::AnimationObjectGroup, comp::_AnimationBinding)
+    k = findfirst(b -> b === comp, group.subscribers)
+    k === nothing || deleteat!(group.subscribers, k)
+    return nothing
+end
+
+# Composite.getValue: the first active member's value.
+function _binding_get!(group::AnimationObjectGroup, b::_AnimationBinding)
+    first = group.n_cached_objects + 1
+    first <= length(b.group_members) || return nothing
+    members = b.group_members[first]
+    isempty(members) || _binding_get!(members[1].node, members[1])
+    return nothing
+end
+
+# Composite.setValue: every active member, from the same region.
+function _binding_set!(group::AnimationObjectGroup, b::_AnimationBinding)
+    o = b.apply_offset
+    members = b.group_members
+    for i in (group.n_cached_objects + 1):length(members)
+        for mb in members[i]
+            mb.apply_offset = o
+            _binding_set!(mb.node, mb)
+        end
+    end
+    return nothing
+end
+
+# restoreOriginalState through the Composite: the first active member's
+# original, written to every active member.
+function _group_restore_original!(group::AnimationObjectGroup, b::_AnimationBinding)
+    members = b.group_members
+    first = group.n_cached_objects + 1
+    first <= length(members) || return nothing
+    reference = isempty(members[first]) ? nothing : members[first][1]
+    for i in first:length(members), mb in members[i]
+        if reference !== nothing
+            mb.original_vector = reference.original_vector
+            mb.original_rotation = reference.original_rotation
+        end
+        _binding_restore_original!(mb)
+    end
     return nothing
 end
 
@@ -12089,12 +12384,21 @@ _binding_matches(b::_AnimationBinding, spec::_BindingSpec) =
 # (so an unreadable property fails here) and join the mixer only after every
 # track of the clip has bound.
 function _bind_action_tracks!(mixer::AnimationActionMixer,
-                              tracks::Vector{AbstractKeyframeTrack},)
+                              tracks::Vector{AbstractKeyframeTrack},
+                              clip::AnimationClip, root)
     added = _AnimationBinding[]
     track_bindings = Vector{_AnimationBinding}[]
-    for tr in tracks
+    for (i, tr) in enumerate(tracks)
         bound = _AnimationBinding[]
-        for spec in _track_binding_specs(tr)
+        specs = _track_binding_specs(tr)
+        # A name-based track on a group root binds once for the whole group
+        # (three.js PropertyBinding.Composite).
+        group_track = root isa AnimationObjectGroup ? clip.tracks[i] : nothing
+        if group_track isa NamedKeyframeTrack
+            _, _, _, kind, stride = specs[1]
+            specs = _BindingSpec[(root, Symbol(group_track.name), 0, kind, stride)]
+        end
+        for spec in specs
             k = findfirst(b -> _binding_matches(b, spec), mixer.bindings)
             b = k === nothing ? nothing : mixer.bindings[k]
             if b === nothing
@@ -12103,10 +12407,13 @@ function _bind_action_tracks!(mixer::AnimationActionMixer,
             end
             if b === nothing
                 node, property, component, kind, stride = spec
-                b = _AnimationBinding(node, property, component, kind, stride,
+                b = group_track isa NamedKeyframeTrack ?
+                    _group_composite_binding(root, group_track, kind, stride) :
+                    _AnimationBinding(node, property, component, kind, stride,
                                       zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
                                       nothing, AbstractKeyframeTrack[],
-                                      kind == _BINDING_STRING ? fill("", 6) : String[])
+                                      kind == _BINDING_STRING ? fill("", 6) : String[],
+                                      Vector{_AnimationBinding}[], nothing)
                 _binding_get!(node, b)
                 push!(added, b)
             end
@@ -12120,6 +12427,7 @@ function _bind_action_tracks!(mixer::AnimationActionMixer,
     for b in added
         push!(mixer.bindings, b)
         b.cache_index = length(mixer.bindings)
+        b.node isa AnimationObjectGroup && _group_subscribe!(b.node, b)
     end
     for bound in track_bindings, b in bound
         b.reference_count += 1
@@ -12180,6 +12488,7 @@ function _remove_inactive_binding!(mixer::AnimationActionMixer, b::_AnimationBin
     bindings[index] = last_inactive
     pop!(bindings)
     b.cache_index = 0
+    b.node isa AnimationObjectGroup && _group_unsubscribe!(b.node, b)
     return nothing
 end
 
@@ -12673,16 +12982,18 @@ A clip with name-based tracks ([`NamedKeyframeTrack`](@ref)) is bound against
 the action keeps `clip` (it is cached under that clip and root) and plays the
 bound tracks. A track that does not bind, and a name-based clip without a root
 object, throw `ArgumentError` (three.js logs an error and leaves the track
-without effect).
+without effect). An [`AnimationObjectGroup`](@ref) root binds each name-based
+track against every member of the group, and the action drives them all.
 """
 function mixer_clip_action(mixer::AnimationActionMixer, clip::AnimationClip;
                            root=nothing, blend_mode::Symbol=clip.blend_mode)
     mode = _animation_blend_mode(blend_mode)
     existing = mixer_existing_action(mixer, clip; root=root)
     existing !== nothing && existing.blend_mode === mode && return existing
-    tracks = _mixer_bound_clip(clip, root === nothing ? mixer.root : root,
-                               "mixer_clip_action").tracks
-    track_bindings = _bind_action_tracks!(mixer, tracks)
+    r = root === nothing ? mixer.root : root
+    tracks = r isa AnimationObjectGroup ? _group_sampler_tracks(clip, r) :
+        _mixer_bound_clip(clip, r, "mixer_clip_action").tracks
+    track_bindings = _bind_action_tracks!(mixer, tracks, clip, r)
     n = length(clip.tracks)
     flat = _AnimationBinding[]
     for bound in track_bindings
@@ -12963,7 +13274,8 @@ function action_play!(action::_MixerAction)
     mixer = action.mixer
     if action.cache_index == 0
         # AnimationMixer._activateAction: rebind a forgotten action.
-        track_bindings = _bind_action_tracks!(mixer, action.tracks)
+        track_bindings = _bind_action_tracks!(mixer, action.tracks, action.clip,
+                                              _action_root_key(action))
         flat = _AnimationBinding[]
         for bound in track_bindings
             append!(flat, bound)
