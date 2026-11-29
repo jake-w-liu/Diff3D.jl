@@ -2410,15 +2410,24 @@ end
     len = _plain_dot(n, N)                 # |n|
     s = iw * len
     (s > 0 && isfinite(s)) || return zero(s)
+    inv_s = inv(s)
     ux = c1x - a1 * cx; vx = c2x - a2 * cx
     uy = c1y - a1 * cy; vy = c2y - a2 * cy
     e1 = _plain_dot(N, d21); e2 = _plain_dot(N, d31)
-    rn = (rw1 * a0 + rw2 * a1 + rw3 * a2) / len   # R·N
+    rn = (rw1 * a0 + rw2 * a1 + rw3 * a2) * (iw * inv_s)   # R·N, iw/s = 1/|n|
     tx = rd21 * ux + rd31 * vx - rn * (e1 * ux + e2 * vx)
     ty = rd21 * uy + rd31 * vy - rn * (e1 * uy + e2 * vy)
-    g = max(max(abs(tx.x), abs(ty.x)), max(abs(tx.y), abs(ty.y)),
-            max(abs(tx.z), abs(ty.z))) / s
-    return isfinite(g) ? g : zero(g)
+    # The components are compared with ifelse (no NaN or signed-zero handling per max);
+    # any non-finite component makes the result 0 instead.
+    ax = abs(tx.x); ay = abs(tx.y); az = abs(tx.z)
+    bx = abs(ty.x); by = abs(ty.y); bz = abs(ty.z)
+    finite = isfinite(ax) & isfinite(ay) & isfinite(az) &
+             isfinite(bx) & isfinite(by) & isfinite(bz)
+    m = ifelse(ax > bx, ax, bx)
+    m = ifelse(ay > m, ay, m); m = ifelse(by > m, by, m)
+    m = ifelse(az > m, az, m); m = ifelse(bz > m, bz, m)
+    g = m * inv_s
+    return finite & isfinite(g) ? g : zero(g)
 end
 
 # A roughness after geometryRoughness `g`; with g = 0 the value is returned unchanged.
