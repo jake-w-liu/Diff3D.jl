@@ -1823,11 +1823,20 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
         end
 
         use_surface_color = use_vertex_colors || base_albedo_map
-        color = _shade_mapped_lighting(
-            face_n, view_dir, center, material, lights, shadow_fn,
-            mapped_kind, use_surface_color, surface_color, eff_mat,
-            phong_specular, phong_shininess, standard_metalness,
-            standard_roughness, physical_terms, camera_view, clearcoat_n)
+        # A lit material's light map joins the indirect irradiance (_with_light_map); the
+        # aoMap direct split below keeps `lights`.
+        color = use_maps && light_map isa Texture && material isa LitMaterial ?
+            _shade_mapped_lighting(
+                face_n, view_dir, center, material,
+                _with_light_map(lights, light_map, material, u, v, u2, v2uv), shadow_fn,
+                mapped_kind, use_surface_color, surface_color, eff_mat,
+                phong_specular, phong_shininess, standard_metalness,
+                standard_roughness, physical_terms, camera_view, clearcoat_n) :
+            _shade_mapped_lighting(
+                face_n, view_dir, center, material, lights, shadow_fn,
+                mapped_kind, use_surface_color, surface_color, eff_mat,
+                phong_specular, phong_shininess, standard_metalness,
+                standard_roughness, physical_terms, camera_view, clearcoat_n)
         direct_color = ao_map !== nothing && material isa LitMaterial ?
             _shade_mapped_lighting(
                 face_n, view_dir, center, material,
@@ -1876,12 +1885,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 ao_factor = ao
                 color = _apply_indirect_ao(color, direct_color, ao)
             end
-            # lightMap: baked indirect lighting, multiplied into the lit result
-            # (like aoMap) so pre-baked GI tints the surface (three.js lightMap).
-            if light_map !== nothing
+            # lightMap: a lit material's joined the indirect irradiance above; for
+            # MeshBasicMaterial (meshbasic.glsl.js) it replaces the unit indirect
+            # diffuse light, lightMap · lightMapIntensity · RECIPROCAL_PI.
+            if light_map !== nothing && material isa MeshBasicMaterial
                 tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
                 lm = sample_texture(light_map, tu, tv)
-                lmi = _material_scalar(material, :light_map_intensity)
+                lmi = _material_scalar(material, :light_map_intensity) / π
                 color = Color3(color.r*lm.r*lmi, color.g*lm.g*lmi, color.b*lm.b*lmi)
             end
             if em !== nothing
@@ -2345,6 +2355,7 @@ struct _PBRSurface{T<:Real}
     fill_metalness::T
     fill_roughness::T
     transmitted::Color3{T}           # transmitted fill radiance per unit irradiance
+    iridescence_f0::Color3{T}        # iridescenceF0Dielectric (light-map multiscattering)
 end
 
 @inline _color_as(::Type{T}, c::Color3) where {T} =
@@ -2443,7 +2454,8 @@ end
                               sheen_roughness, iridescence, iridescence_fresnel::Color3,
                               transmission, fill_roughness,
                               transmitted::Color3, clearcoat_normal::Vec3,
-                              dot_nv_cc) where {T}
+                              dot_nv_cc,
+                              iridescence_f0::Color3=Color3(0.0, 0.0, 0.0)) where {T}
     r = _pbr_roughness(roughness)
     blended = Color3(specular_color.r + (albedo.r - specular_color.r) * metalness,
                      specular_color.g + (albedo.g - specular_color.g) * metalness,
@@ -2469,7 +2481,7 @@ end
         convert(T, sheen_albedo), convert(T, iridescence),
         _color_as(T, iridescence_fresnel), _color_as(T, albedo),
         convert(T, metalness), convert(T, fill_roughness),
-        _color_as(T, transmitted))
+        _color_as(T, transmitted), _color_as(T, iridescence_f0))
 end
 
 @inline _pbr_scalar_type(n::Vec3, v::Vec3, values...) =
@@ -2571,15 +2583,15 @@ function _physical_surface(m::MeshPhysicalMaterial, t::_PhysicalMappedTerms,
     # lights_fragment_begin.glsl.js: a zero film thickness disables iridescence;
     # the Fresnel term mixes the dielectric and metallic film responses.
     iridescence = t.iridescence_thickness == 0 ? 0.0 : _saturate(t.iridescence)
-    irid_fresnel = if iridescence > 0
+    irid_fresnel, irid_f0 = if iridescence > 0
         film = _iridescence_film(m.iridescence_ior, dot_nv, t.iridescence_thickness)
         d = _iridescence_reflectance(film, f0)
         mm = _iridescence_reflectance(film, albedo)
-        Color3(d.r + (mm.r - d.r) * metalness, d.g + (mm.g - d.g) * metalness,
-               d.b + (mm.b - d.b) * metalness)
+        (Color3(d.r + (mm.r - d.r) * metalness, d.g + (mm.g - d.g) * metalness,
+                d.b + (mm.b - d.b) * metalness), _schlick_to_f0(d, dot_nv))
     else
         z = zero(dot_nv)
-        Color3(z, z, z)
+        (Color3(z, z, z), Color3(z, z, z))
     end
     transmitted = t.transmission > 0 ?
         _transmission_factor(m.ior, t.transmission, t.thickness,
@@ -2590,7 +2602,8 @@ function _physical_surface(m::MeshPhysicalMaterial, t::_PhysicalMappedTerms,
                         t.clearcoat, t.clearcoat_roughness, sheen_color,
                         _sheen_roughness(t.sheen_roughness), iridescence, irid_fresnel,
                         t.transmission, _physical_mapped_roughness(t),
-                        transmitted, ccn, ccn === n ? dot_nv : _saturate(dot(ccn, v)))
+                        transmitted, ccn, ccn === n ? dot_nv : _saturate(dot(ccn, v)),
+                        irid_f0)
 end
 
 @inline _lit_surface(m::MeshStandardMaterial, n::Vec3, v::Vec3, albedo::Color3) =
@@ -2688,6 +2701,74 @@ end
     end
     return (diffuse * s.diffuse_weight + fc * s.transmitted + specular + sheen) *
            s.layer
+end
+
+# lights_fragment_begin.glsl.js:50 Schlick_to_F0(f, 1, N·V).
+@inline function _schlick_to_f0(f::Color3, dot_vh)
+    x = clamp(1 - dot_vh, zero(dot_vh), one(dot_vh))
+    x2 = x * x
+    x5 = clamp(x * x2 * x2, zero(x), 0.9999)
+    return Color3((f.r - x5) / (1 - x5), (f.g - x5) / (1 - x5), (f.b - x5) / (1 - x5))
+end
+
+# Light-map irradiance `irr` (lightMap texel · lightMapIntensity), which three.js r186 adds
+# to the indirect diffuse irradiance of lit materials (lights_fragment_maps.glsl.js:4-11).
+# Lambert, Phong and Toon reflect it with BRDF_Lambert(diffuseColor)
+# (RE_IndirectDiffuse_Lambert/BlinnPhong/Toon), the fill response of those models.
+@inline _light_map_response(model, n::Vec3, v::Vec3, irr::Color3) = _fill_response(model, n, irr)
+
+# RE_IndirectDiffuse_Physical (lights_physical_pars_fragment.glsl.js:549-581): the light
+# map reaches only the diffuse lobe, irr · BRDF_Lambert(diffuseContribution) ·
+# (1 - singleScattering - multiScattering) from computeMultiscattering(dfg, specularColor,
+# specularF90) (:395-420, Fr mixed toward iridescenceF0Dielectric with iridescence), times
+# the sheen energy compensation, plus the indirect sheen lobe irr · sheenColor ·
+# IBLSheenBRDF / π; transmission_fragment mixes the diffuse part toward the transmitted
+# light (weight 1 - transmission) and meshphysical.glsl.js applies the clearcoat layering.
+# No specular: RE_IndirectSpecular takes iblIrradiance, which the light map does not join.
+@inline function _light_map_response(s::_PBRSurface, n::Vec3, v::Vec3, irr::Color3)
+    dot_nv = _saturate(dot(n, v))
+    fx, fy = _dfg_lut(sqrt(s.alpha), dot_nv)
+    sc = s.specular_color
+    fr = s.iridescence > 0 ?
+        Color3(sc.r + (s.iridescence_f0.r - sc.r) * s.iridescence,
+               sc.g + (s.iridescence_f0.g - sc.g) * s.iridescence,
+               sc.b + (s.iridescence_f0.b - sc.b) * s.iridescence) : sc
+    f90 = s.specular_f90
+    ems = 1 - (fx + fy)
+    scatter(f) = (fss = f * fx + f90 * fy; favg = f + (1 - f) * 0.047619;
+                  fss + fss * favg / (1 - ems * favg) * ems)
+    dc = s.diffuse_contribution
+    diffuse = Color3(irr.r * dc.r / π * (1 - scatter(fr.r)),
+                     irr.g * dc.g / π * (1 - scatter(fr.g)),
+                     irr.b * dc.b / π * (1 - scatter(fr.b)))
+    sheen_peak = _max3(s.sheen_color)
+    sheen = Color3(zero(s.layer), zero(s.layer), zero(s.layer))
+    if sheen_peak > 0
+        diffuse = diffuse * (1 - sheen_peak * s.sheen_albedo_v)
+        sheen = s.sheen_color * irr * (s.sheen_albedo_v / π)
+    end
+    return (diffuse * s.diffuse_weight + sheen) * s.layer
+end
+
+# A light list carrying one fragment's light-map irradiance: `_shade_model` adds the light
+# map response of whatever surface model the shading forms build, then lights it with the
+# wrapped lights. Direct-only views (the aoMap split) drop it.
+struct _LightMapLights{L,C<:Color3}
+    lights::L
+    irradiance::C
+end
+_DirectLightView(lights::_LightMapLights) = _DirectLightView(lights.lights)
+
+# The lights a fragment shades with: `lights`, or for a lit material with a light map the
+# lights plus its irradiance (sampled at the map's UV, default uv2 set as aoMap).
+@inline _with_light_map(lights, ::Nothing, material, u, v, u2, v2) = lights
+@inline _with_light_map(lights, light_map, material, u, v, u2, v2) = lights
+@inline function _with_light_map(lights, light_map::Texture, material::LitMaterial,
+                                 u, v, u2, v2)
+    tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
+    lm = sample_texture(light_map, tu, tv)
+    lmi = _material_scalar(material, :light_map_intensity)
+    return _LightMapLights(lights, Color3(lm.r * lmi, lm.g * lmi, lm.b * lmi))
 end
 
 # Environment (ambient/IBL) response of a metallic-roughness surface. Without
@@ -2988,6 +3069,12 @@ end
     end
     return result
 end
+
+@inline _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
+                     lights::_LightMapLights, shadow_fn) =
+    _shade_model(model, result + _light_map_response(model, normal, view_dir,
+                                                     lights.irradiance),
+                 normal, view_dir, position, lights.lights, shadow_fn)
 
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights, shadow_fn)

@@ -578,7 +578,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     ao_map_intensity::Float64
     light_map_intensity::Float64
     vertex_colors::Bool   # modulate by geometry :color attribute when true
-    light_map::Any        # baked indirect-lighting texture (multiplied in, like aoMap)
+    light_map::Any        # baked indirect irradiance, added to the indirect diffuse light
     alpha_test::Float64
     depth_test::Bool
     depth_write::Bool
@@ -825,7 +825,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     alpha_map::Any
     ao_map::Any
     emissive_map::Any
-    light_map::Any        # baked indirect-lighting texture (multiplied in, like aoMap)
+    light_map::Any        # baked indirect irradiance, added to the indirect diffuse light
     vertex_colors::Bool   # modulate by geometry :color attribute when true
     alpha_test::Float64
     clipping_planes::Vector{Plane{Float64}}
@@ -1087,7 +1087,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     vertex_colors::Bool   # modulate by geometry :color attribute when true
     alpha_test::Float64
     envmap::Any           # optional CubeTexture for reflection (IBL specular)
-    light_map::Any        # baked indirect-lighting texture (multiplied in, like aoMap)
+    light_map::Any        # baked indirect irradiance, added to the indirect diffuse light
     emissive_intensity::Float64
     ao_map_intensity::Float64
     light_map_intensity::Float64
@@ -1446,7 +1446,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     iridescence::Float64           # thin-film interference blend (0 = off)
     iridescence_ior::Float64       # refractive index of the thin film
     iridescence_thickness::Float64 # film thickness in nanometres
-    light_map::Any                 # baked indirect-lighting texture (multiplied in)
+    light_map::Any                 # baked indirect irradiance, added to the indirect diffuse light
     clearcoat_map::Any
     clearcoat_roughness_map::Any
     transmission_map::Any

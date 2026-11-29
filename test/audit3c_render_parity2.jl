@@ -318,6 +318,129 @@ end
     @test checked == 4
 end
 
+# One centre pixel of a 2x2 plane facing a camera on +z (N·V = 1 there), drawn with
+# `material` through `renderer`, lit only by `lights`.
+function _rp2_light_map_pixel(material, renderer; lights=AbstractLight[], flat=false)
+    scene = Scene()
+    for light in lights
+        add!(scene, light)
+    end
+    mesh = Mesh(PlaneGeometry(width=2.0, height=2.0), material)
+    mesh.flat_shading = flat
+    add!(scene, mesh)
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    rt = RenderTarget(9, 9)
+    shading = flat ? :flat : :smooth
+    if renderer === :render
+        render!(rt, scene, camera; shading=shading)
+    elseif renderer === :msaa
+        render_msaa!(rt, scene, camera; shading=shading, samples=4)
+    elseif renderer === :pooled
+        render_pooled!(rt, scene, camera, RenderCache())
+    else
+        render_tiled!(rt, scene, camera; tiles=2)
+    end
+    return rt.color[5, 5, :]
+end
+
+_rp2_uniform_texture(c) =
+    Texture(cat(fill(c[1], 2, 2), fill(c[2], 2, 2), fill(c[3], 2, 2); dims=3);
+            colorspace=:linear)
+
+# computeMultiscattering (lights_physical_pars_fragment.glsl.js:395-420) for F0 = 0.04 and
+# F90 = 1 at roughness 0.53125 = 8.5/16 and N·V = 1, where texture2D(dfgLUT) reads texel
+# (8, 15) exactly: (0.88916015625, 8.893013000488281e-5) (DFGLUTData.js, decoded with
+# THREE.DataUtils.fromHalfFloat under Node). Returns singleScattering + multiScattering.
+function _rp2_scatter_004()
+    fx, fy = 0.88916015625, 8.893013000488281e-5
+    fss = 0.04 * fx + fy
+    ems = 1 - (fx + fy)
+    favg = 0.04 + 0.96 * 0.047619
+    return fss + fss * favg / (1 - ems * favg) * ems
+end
+
+@testset "CPU light maps add three.js r186 indirect irradiance" begin
+    L = (0.6, 0.3, 0.9)
+    k = 1.5
+    C = Color3(0.8, 0.55, 0.35)
+    lm() = _rp2_uniform_texture(L)
+    lambertian = [C.r * L[1] * k / π, C.g * L[2] * k / π, C.b * L[3] * k / π]
+    scatter = _rp2_scatter_004()
+    # IBLSheenBRDF (lights_physical_pars_fragment.glsl.js:366-379) at N·V = 1, roughness 0.5.
+    sr = 0.5
+    sheen_albedo = clamp(exp((-1.9362 + 1.0678sr + 0.4573sr^2 - 0.8469 / (sr + 0.1)) +
+                             (-0.6014 + 0.5538sr - 0.4670sr^2 - 0.1255 / (sr + 0.1))), 0, 1)
+    S = (0.4, 0.2, 0.6)
+    sheen_comp = 1 - 0.6 * sheen_albedo   # 1 - max3(sheenColor) * sheenAlbedo
+    # 1 - clearcoat * F_Schlick(0.04, 1, N·V = 1), with F_Schlick's exp2 fresnel
+    # (common.glsl.js:116), which is not 0 at N·V = 1.
+    fresnel = exp2(-5.55473 - 6.98316)
+    layer = 1 - 0.5 * (0.04 * (1 - fresnel) + fresnel)
+    cases = [
+        # meshbasic.glsl.js: indirectDiffuse = lightMap * lightMapIntensity * RECIPROCAL_PI,
+        # then *= diffuseColor (2.1 multiplied by lightMap * intensity: pi times brighter).
+        (MeshBasicMaterial(color=C, light_map=lm(), light_map_intensity=k), lambertian),
+        # lights_fragment_maps.glsl.js:4-11 adds lightMap * intensity to the irradiance;
+        # RE_IndirectDiffuse_Lambert/BlinnPhong/Toon reflect it with BRDF_Lambert(diffuseColor)
+        # (2.1 multiplied the lit colour by the light map: black without other lights).
+        (MeshLambertMaterial(color=C, light_map=lm(), light_map_intensity=k), lambertian),
+        (MeshPhongMaterial(color=C, light_map=lm(), light_map_intensity=k), lambertian),
+        (MeshToonMaterial(color=C, light_map=lm(), light_map_intensity=k), lambertian),
+        # RE_IndirectDiffuse_Physical (:549-581): irradiance * BRDF_Lambert(diffuseColor *
+        # (1 - metalness)) * (1 - singleScattering - multiScattering), and no specular term.
+        (MeshStandardMaterial(color=C, roughness=0.53125, metalness=0.25, light_map=lm(),
+                              light_map_intensity=k),
+         lambertian .* (0.75 * (1 - scatter))),
+        # With sheen the diffuse part takes sheenEnergyComp and the indirect sheen lobe
+        # irradiance * sheenColor * sheenAlbedo / pi joins it; meshphysical.glsl.js layers the
+        # clearcoat over both.
+        (MeshPhysicalMaterial(color=C, roughness=0.53125, metalness=0.0, light_map=lm(),
+                              light_map_intensity=k, sheen=1.0, sheen_color=Color3(S...),
+                              sheen_roughness=sr, clearcoat=0.5, clearcoat_roughness=0.3),
+         [(lambertian[c] * (1 - scatter) * sheen_comp + L[c] * k * S[c] * sheen_albedo / π) *
+          layer for c in 1:3]),
+    ]
+    for (material, expected) in cases, renderer in (:render, :msaa, :pooled, :tiled),
+        flat in (false, true)
+        renderer in (:pooled, :tiled) && !flat && continue
+        # The expectations hold at N·V = 1, the centre pixel's view direction. Sheen and the
+        # clearcoat Fresnel vary with N·V, and flat shading evaluates the view direction at
+        # the face centre (N·V = 0.988 for these triangles) and MSAA averages samples off the
+        # pixel centre, which moves MeshPhysicalMaterial by up to 1.3e-3 and 6e-5 there.
+        tol = !(material isa MeshPhysicalMaterial) ? 1e-9 : flat ? 5e-3 :
+              renderer === :msaa ? 1e-3 : 1e-9
+        @test _rp2_light_map_pixel(material, renderer; flat=flat) ≈ expected rtol = tol
+    end
+    # The light map is indirect light: aoMap occludes it (aomap_fragment.glsl.js), and direct
+    # light adds to it (Lambert under a light along the normal: BRDF_Lambert * intensity).
+    ao = MeshLambertMaterial(color=C, light_map=lm(), light_map_intensity=k,
+                             ao_map=_rp2_uniform_texture((0.4, 0.4, 0.4)))
+    lit = MeshLambertMaterial(color=C, light_map=lm(), light_map_intensity=k)
+    light = DirectionalLight(position=Vec3(0.0, 0.0, 1.0), intensity=0.7)
+    for flat in (false, true)
+        @test _rp2_light_map_pixel(ao, :render; flat=flat) ≈ 0.4 .* lambertian rtol = 1e-9
+        @test _rp2_light_map_pixel(lit, :render; lights=AbstractLight[light], flat=flat) ≈
+              lambertian .+ [C.r, C.g, C.b] .* (0.7 / π) rtol = 1e-9
+    end
+    # Headless Chromium against three.js r186 (a 40x24 sphere, 4x4 light map at intensity 1.7,
+    # with and without a DirectionalLight, sRGB output, interior pixels): 2.1 was up to
+    # 102/255 from three.js for MeshBasicMaterial, 164 for Lambert and Phong, 134 for
+    # Standard, 133 for Physical (clearcoat and sheen) and 104 with an aoMap; render! is now
+    # within 2/255 and render_msaa! within 6/255 of three.js.
+end
+
+function _rp2_msaa_allocations(scene, camera, cache)
+    rt = RenderTarget(12, 12)
+    if cache === nothing
+        render_msaa!(rt, scene, camera; shading=:smooth)
+        return @allocated render_msaa!(rt, scene, camera; shading=:smooth)
+    end
+    render_msaa!(rt, scene, camera; shading=:smooth, cache=cache)
+    return @allocated render_msaa!(rt, scene, camera; shading=:smooth, cache=cache)
+end
+
 function _rp2_wrap_allocations(target, scale)
     Diff3D._render_msaa_target(target, scale)
     return @allocated Diff3D._render_msaa_target(target, scale)

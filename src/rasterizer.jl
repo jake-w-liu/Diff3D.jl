@@ -932,6 +932,10 @@ end
                                               dp_dx, dp_dy, normal_sign)
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
+                # A lit material's light map joins the indirect irradiance of the
+                # shading below (see _with_light_map); the aoMap direct split keeps
+                # `lights`, so the light map is occluded with the other indirect light.
+                shade_lights = _with_light_map(lights, light_map, material, u, v, u2, v2)
                 if material isa MeshDepthMaterial
                     col = _depth_material_fragment_color(
                         material, fragment_view_depth, orthographic)
@@ -941,9 +945,9 @@ end
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_phong_mapped_vertex_color(
-                              wn, vd, wp, material, lights, shadow_fn, specular,
+                              wn, vd, wp, material, shade_lights, shadow_fn, specular,
                               Float64(shininess), surface_color) :
-                          _shade_phong_mapped(wn, vd, wp, material, lights,
+                          _shade_phong_mapped(wn, vd, wp, material, shade_lights,
                                               shadow_fn, specular,
                                               Float64(shininess))
                 elseif material isa MeshStandardMaterial &&
@@ -954,11 +958,11 @@ end
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_standard_mapped_vertex_color(wn, vd, wp, material,
-                                                              lights, shadow_fn,
+                                                              shade_lights, shadow_fn,
                                                               Float64(metalness),
                                                               Float64(roughness),
                                                               surface_color) :
-                          _shade_standard_mapped(wn, vd, wp, material, lights, shadow_fn,
+                          _shade_standard_mapped(wn, vd, wp, material, shade_lights, shadow_fn,
                                                  Float64(metalness), Float64(roughness))
                 elseif material isa MeshPhysicalMaterial &&
                        (has_roughness || has_metalness || has_physical_pbr || geo_g > 0)
@@ -969,37 +973,37 @@ end
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_physical_mapped_vertex_color(
-                              wn, vd, wp, material, lights, shadow_fn, terms,
+                              wn, vd, wp, material, shade_lights, shadow_fn, terms,
                               surface_color, clearcoat_n) :
-                          _shade_physical_mapped(wn, vd, wp, material, lights,
+                          _shade_physical_mapped(wn, vd, wp, material, shade_lights,
                                                  shadow_fn, terms, clearcoat_n)
                 elseif has_roughness || has_metalness || has_physical_pbr
                     eff_mat = _apply_pbr_maps(material, roughness_map, metalness_map,
                                               u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
                     col = geo_g > 0 ?
-                          _shade_geometry_rough(eff_mat, wn, vd, wp, lights, shadow_fn,
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, shade_lights, shadow_fn,
                                                 geo_g, use_surface_color, surface_color) :
                           use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
-                              wn, vd, wp, eff_mat, lights, surface_color,
+                              wn, vd, wp, eff_mat, shade_lights, surface_color,
                               camera_view, shadow_fn) :
                           _shade_face_with_camera_view(
-                              wn, vd, wp, eff_mat, lights,
+                              wn, vd, wp, eff_mat, shade_lights,
                               camera_view, shadow_fn)
                 else
                     eff_mat = material
                     vd = _direction_between(wp, cam_pos)
                     col = geo_g > 0 ?
-                          _shade_geometry_rough(eff_mat, wn, vd, wp, lights, shadow_fn,
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, shade_lights, shadow_fn,
                                                 geo_g, use_surface_color, surface_color,
                                                 clearcoat_n) :
                           use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
-                              wn, vd, wp, eff_mat, lights, surface_color,
+                              wn, vd, wp, eff_mat, shade_lights, surface_color,
                               camera_view, shadow_fn, clearcoat_n) :
                           _shade_face_with_camera_view(
-                              wn, vd, wp, eff_mat, lights,
+                              wn, vd, wp, eff_mat, shade_lights,
                               camera_view, shadow_fn, clearcoat_n)
                 end
                 # three.js keeps emission OUT of the diffuse map chain: remove the
@@ -1126,10 +1130,13 @@ end
                     end
                     col = _apply_indirect_ao(col, direct_col, ao)
                 end
-                if has_lightmap
+                if has_lightmap && material isa MeshBasicMaterial
+                    # meshbasic.glsl.js: the light map replaces the unit indirect
+                    # diffuse light, lightMap · lightMapIntensity · RECIPROCAL_PI,
+                    # before the diffuse colour modulates it.
                     tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
                     lm = sample_texture(light_map, tu, tv)
-                    lmi = _material_scalar(material, :light_map_intensity)
+                    lmi = _material_scalar(material, :light_map_intensity) / π
                     col = Color3(col.r * lm.r * lmi, col.g * lm.g * lmi, col.b * lm.b * lmi)
                 end
                 if em !== nothing
