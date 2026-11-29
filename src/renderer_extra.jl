@@ -377,8 +377,10 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
         rt.height, ss, "render_msaa! supersampled height")
-    big = cache === nothing ? RenderTarget(big_w, big_h) :
-          _render_cache_msaa_target!(cache, big_w, big_h)
+    # The supersampled target carries the factor, so the smooth rasterizers' screen
+    # derivatives (geometryRoughness) span one output pixel, as the GPU's do under MSAA.
+    big = cache === nothing ? _render_msaa_target(RenderTarget(big_w, big_h), ss) :
+          _render_cache_msaa_target!(cache, big_w, big_h, ss)
     render!(big, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth,
             cache=cache === nothing ? nothing : cache)
@@ -605,14 +607,21 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     return cache
 end
 
-function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int)
+function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int,
+                                    pixel_scale::Int=1)
     target = cache.msaa_target
-    if target === nothing || target.width != width || target.height != height
-        target = RenderTarget(width, height)
+    if target === nothing || target.width != width || target.height != height ||
+       target.view_state === nothing
+        target = _render_msaa_target(RenderTarget(width, height), pixel_scale)
         cache.msaa_target = target
     end
+    target.view_state.pixel_scale = Float64(pixel_scale)
     return target
 end
+
+_render_msaa_target(target::RenderTarget{T}, pixel_scale::Int) where {T} =
+    RenderTarget{T}(target.width, target.height, target.color, target.depth,
+                    _RenderViewState(nothing, Mat4(), 0.0, Float64(pixel_scale)))
 
 @inline _instanced_geometry(mesh::InstancedMesh)::BufferGeometry = mesh.geometry
 @inline _instanced_material(mesh::InstancedMesh)::AbstractMaterial = mesh.material

@@ -165,3 +165,93 @@ end
     # 1.6): the four modes, which WebGLExportCase rejected in 2.1, are within 1/255 of
     # three.js (mean 0.0).
 end
+
+# A 2x2 plane in z = 0 under an orthographic camera on +z (frustum [-1, 1]^2, so one pixel
+# of a 20x20 target is 0.1 world units and world equals view space), its vertex normals
+# set to (k*x, 0, 1): the per-pixel normal N = (k*x, 0, 1)/s, s = sqrt(1 + k^2 x^2), has
+# dN/dx = (k, 0, -k^2 x)/s^3, so lights_physical_fragment.glsl.js:7-8 gives
+# geometryRoughness = 0.1*k/s^3 at x.
+function _rp2_curved_plane_scene(material; k=0.5)
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    for i in 1:geo.n_vertices
+        p = get_vertex(geo, i)
+        geo.normals[3i-2:3i] .= (k * p.x, 0.0, 1.0) ./ sqrt(1 + (k * p.x)^2)
+    end
+    scene = Scene()
+    light = DirectionalLight(position=Vec3(0.3, 0.0, 1.0), intensity=0.05)
+    add!(scene, light)
+    add!(scene, Mesh(geo, material))
+    camera = OrthographicCamera(left=-1.0, right=1.0, bottom=-1.0, top=1.0, near=0.1, far=10.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera, light
+end
+
+# The colour shade_face gives at world point (x, y, 0) with roughness `r` (and clearcoat
+# roughness `cr` for MeshPhysicalMaterial).
+function _rp2_curved_expected(material, light, x, y, roughness_add; k=0.5)
+    n = normalize(Vec3(k * x, 0.0, 1.0))
+    p = Vec3(x, y, 0.0)
+    m = material isa MeshPhysicalMaterial ?
+        MeshPhysicalMaterial(color=material.color, roughness=material.roughness + roughness_add,
+                             clearcoat=material.clearcoat,
+                             clearcoat_roughness=material.clearcoat_roughness + roughness_add) :
+        MeshStandardMaterial(color=material.color, roughness=material.roughness + roughness_add)
+    c = shade_face(n, normalize(Vec3(0.0, 0.0, 3.0) - p), p, m, AbstractLight[light])
+    return [c.r, c.g, c.b]
+end
+
+_rp2_geometry_roughness(x; k=0.5, pixel=0.1) = pixel * k / (1 + (k * x)^2)^1.5
+
+@testset "CPU smooth shading adds three.js geometryRoughness" begin
+    # Pixel (row 6, column 11) of the 20x20 target is centred on world (0.05, 0.45).
+    for material in (MeshStandardMaterial(color=Color3(0.8, 0.6, 0.4), roughness=0.1),
+                     MeshPhysicalMaterial(color=Color3(0.8, 0.6, 0.4), roughness=0.1,
+                                          clearcoat=1.0, clearcoat_roughness=0.08))
+        scene, camera, light = _rp2_curved_plane_scene(material)
+        rt = RenderTarget(20, 20)
+        render!(rt, scene, camera; shading=:smooth)
+        g = _rp2_geometry_roughness(0.05)
+        expected = _rp2_curved_expected(material, light, 0.05, 0.45, g)
+        # The oracle is the hand-computed g and an unclamped (below 1) colour.
+        @test isapprox(g, 0.04995316; atol=1e-8) && all(<(1.0), expected) &&
+              isapprox(rt.color[6, 11, :], expected; atol=1e-9)
+        @test !isapprox(rt.color[6, 11, :], _rp2_curved_expected(material, light, 0.05, 0.45, 0.0);
+                        atol=1e-4)
+        # render_msaa! forms the derivatives per output pixel: each of the four subsamples
+        # (centres x = 0.025, 0.075 and y = 0.475, 0.425) gets 0.1*k/s^3, as three.js MSAA
+        # shades with per-pixel dFdx.
+        ms = RenderTarget(20, 20)
+        render_msaa!(ms, scene, camera; samples=4, shading=:smooth)
+        sub = sum(_rp2_curved_expected(material, light, x, y, _rp2_geometry_roughness(x))
+                  for x in (0.025, 0.075), y in (0.475, 0.425)) / 4
+        @test ms.color[6, 11, :] ≈ sub atol = 1e-9
+    end
+    # Constant vertex normals have zero geometryRoughness: the flat plane keeps the
+    # material's roughness while the curved one gains it.
+    flat = MeshStandardMaterial(color=Color3(0.8, 0.6, 0.4), roughness=0.1)
+    scene = Scene()
+    light = DirectionalLight(position=Vec3(0.3, 0.0, 1.0), intensity=0.05)
+    add!(scene, light)
+    add!(scene, Mesh(PlaneGeometry(width=2.0, height=2.0), flat))
+    camera = OrthographicCamera(left=-1.0, right=1.0, bottom=-1.0, top=1.0, near=0.1, far=10.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    rt = RenderTarget(20, 20)
+    render!(rt, scene, camera; shading=:smooth)
+    p = Vec3(0.05, 0.45, 0.0)
+    c = shade_face(Vec3(0.0, 0.0, 1.0), normalize(Vec3(0.0, 0.0, 3.0) - p), p, flat,
+                   AbstractLight[light])
+    curved_scene, _, curved_light = _rp2_curved_plane_scene(flat)
+    curved = RenderTarget(20, 20)
+    render!(curved, curved_scene, camera; shading=:smooth)
+    @test isapprox(rt.color[6, 11, :], [c.r, c.g, c.b]; atol=1e-12) &&
+          isapprox(curved.color[6, 11, :],
+                   _rp2_curved_expected(flat, curved_light, 0.05, 0.45,
+                                        _rp2_geometry_roughness(0.05)); atol=1e-9)
+    # Headless Chromium against three.js r186 (lit spheres, MeshStandard roughness 0.05 at
+    # 16x12 segments and 0.2 at 48x32, a clearcoat MeshPhysical with clearcoatRoughness 0.03):
+    # render! was up to 57/255 from three.js without antialiasing and is now within 6/255;
+    # render_msaa! (4 samples) against three.js MSAA went from 42/255 to 28/255, the rest
+    # being silhouette and triangle-edge coverage.
+end

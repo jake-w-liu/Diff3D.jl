@@ -2354,6 +2354,70 @@ end
     return min(max(roughness, 0.0525), one(roughness))
 end
 
+# lights_physical_fragment.glsl.js:7-12 (and :77 for the clearcoat): geometryRoughness,
+# the largest component of max(|dFdx(N)|, |dFdy(N)|) for the unperturbed view-space normal
+# N, is added to the roughness after its 0.0525 floor, clamped to 1. The smooth rasterizers
+# differentiate N = n/|n| analytically, with n = a0·wn1 + a1·wn2 + a2·wn3 the
+# perspective-correct interpolation of the vertex normals: one pixel step moves the weights
+# by da_k = g_k - a_k·(g_0 + g_1 + g_2), with g_k the step of b_k·iw_k over iw, so
+# dn = da_1·(wn2 - wn1) + da_2·(wn3 - wn1) is exactly zero when the vertex normals agree
+# (flat and constant-normal surfaces keep their roughness bit for bit).
+@inline function _geometry_roughness(wn1::Vec3, wn2::Vec3, wn3::Vec3, a0, a1, a2,
+                                     gx0, gx1, gx2, gy0, gy1, gy2, camera_view::Mat4)
+    d21 = wn2 - wn1
+    d31 = wn3 - wn1
+    gx = gx0 + gx1 + gx2
+    gy = gy0 + gy1 + gy2
+    dnx = d21 * (gx1 - a1 * gx) + d31 * (gx2 - a2 * gx)
+    dny = d21 * (gy1 - a1 * gy) + d31 * (gy2 - a2 * gy)
+    n = wn1 * a0 + wn2 * a1 + wn3 * a2
+    l = sqrt(dot(n, n))
+    (l > 0 && isfinite(l)) || return zero(l)
+    N = n / l
+    dNx = mat4_transform_direction(camera_view, (dnx - N * dot(N, dnx)) / l)
+    dNy = mat4_transform_direction(camera_view, (dny - N * dot(N, dny)) / l)
+    g = max(max(abs(dNx.x), abs(dNy.x)), max(abs(dNx.y), abs(dNy.y)),
+            max(abs(dNx.z), abs(dNy.z)))
+    return isfinite(g) ? g : zero(g)
+end
+
+# A roughness after geometryRoughness `g`; with g = 0 the value is returned unchanged.
+@inline _geometry_rough(roughness, g) =
+    g > 0 ? min(max(roughness, 0.0525) + g, one(roughness)) : roughness
+
+@inline function _with_geometry_roughness(t::_PhysicalMappedTerms, g)
+    g > 0 || return t
+    return _PhysicalMappedTerms(t.metalness, _geometry_rough(t.roughness, g), t.clearcoat,
+                                _geometry_rough(t.clearcoat_roughness, g), t.transmission,
+                                t.thickness, t.sheen_color, t.sheen_roughness,
+                                t.iridescence, t.iridescence_thickness,
+                                t.specular_intensity, t.specular_color, t.anisotropy)
+end
+
+# MeshStandardMaterial and MeshPhysicalMaterial shading with geometryRoughness `g` > 0
+# (the same surface `_shade_lit` builds, through the mapped forms that take the roughness).
+@inline function _shade_geometry_rough(m::MeshStandardMaterial, n::Vec3, v::Vec3, p::Vec3,
+                                       lights, shadow_fn, g, use_vertex_color::Bool,
+                                       vertex_color::Color3, ccn::Vec3=n)
+    _validate_material_parameters(m)
+    r = Float64(_geometry_rough(m.roughness, g))
+    return use_vertex_color ?
+        _shade_standard_mapped_vertex_color(n, v, p, m, lights, shadow_fn, m.metalness, r,
+                                            vertex_color) :
+        _shade_standard_mapped(n, v, p, m, lights, shadow_fn, m.metalness, r)
+end
+
+@inline function _shade_geometry_rough(m::MeshPhysicalMaterial, n::Vec3, v::Vec3, p::Vec3,
+                                       lights, shadow_fn, g, use_vertex_color::Bool,
+                                       vertex_color::Color3, ccn::Vec3=n)
+    _validate_material_parameters(m)
+    t = _with_geometry_roughness(_physical_terms(m), g)
+    return use_vertex_color ?
+        _shade_physical_mapped_vertex_color(n, v, p, m, lights, shadow_fn, t, vertex_color,
+                                            ccn) :
+        _shade_physical_mapped(n, v, p, m, lights, shadow_fn, t, ccn)
+end
+
 # meshphysical.glsl.js: the outgoing light, emission included, is scaled by
 # `1 - clearcoat · Fcc` with Fcc = F_Schlick(0.04, 1, saturate(clearcoatNormal·V)).
 @inline function _clearcoat_layer(clearcoat, dot_nv_cc)

@@ -5,11 +5,19 @@
 
 # Shared only by the internal target wrapper for one render. These values are
 # fixed after construction; a reference keeps ordinary targets compact.
+# `pixel_scale` is the target pixels per output pixel (render_msaa!'s supersampling
+# factor; its cached target sets it per call): screen derivatives formed per target pixel
+# are scaled by it to the output pixel a GPU differentiates over.
 mutable struct _RenderViewState
     model::Union{Nothing,Fog,FogExp2}
     view::Mat4{Float64}
     inv_log_far::Float64
+    pixel_scale::Float64
 end
+_RenderViewState(model, view, inv_log_far) = _RenderViewState(model, view, inv_log_far, 1.0)
+
+@inline _render_pixel_scale(::Nothing) = 1.0
+@inline _render_pixel_scale(state::_RenderViewState) = state.pixel_scale
 
 struct RenderTarget{T<:Real}
     width::Int
@@ -44,7 +52,8 @@ end
                                     inv_log_far::Float64=0.0) where {T}
     model === nothing && iszero(inv_log_far) && return target
     model === nothing || _validate_fog(model)
-    state = _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far)
+    state = _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far,
+                             _render_pixel_scale(target.view_state))
     return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 end
 
@@ -64,8 +73,8 @@ end
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
-    unfogged = iszero(state.inv_log_far) ? nothing :
-        _RenderViewState(nothing, state.view, state.inv_log_far)
+    unfogged = iszero(state.inv_log_far) && state.pixel_scale == 1.0 ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
 end
 
@@ -776,6 +785,13 @@ end
                                          clearcoat_uvs[2], clearcoat_uvs[3])
         end
     end
+    # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
+    # whose vertex normals differ.
+    geometry_rough = material isa Union{MeshStandardMaterial,MeshPhysicalMaterial} &&
+                     !(wn1 == wn2 && wn2 == wn3)
+    # The mapped shading forms these pixels take do not validate the material per pixel.
+    geometry_rough && _validate_material_parameters(material)
+    pixel_scale = _render_pixel_scale(rt.view_state)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -809,6 +825,12 @@ end
                                 a0*wn1.y + a1*wn2.y + a2*wn3.y,
                                 a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
                  normal_sign
+            geo_g = geometry_rough ?
+                Float64(_geometry_roughness(
+                    wn1, wn2, wn3, a0, a1, a2,
+                    db0_dx * iw1 / iw, db1_dx * iw2 / iw, db2_dx * iw3 / iw,
+                    db0_dy * iw1 / iw, db1_dy * iw2 / iw, db2_dy * iw3 / iw,
+                    camera_view)) * pixel_scale : 0.0
             vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                         a0*vc1.g + a1*vc2.g + a2*vc3.g,
                         a0*vc1.b + a1*vc2.b + a2*vc3.b)
@@ -923,9 +945,10 @@ end
                                               shadow_fn, specular,
                                               Float64(shininess))
                 elseif material isa MeshStandardMaterial &&
-                       (has_roughness || has_metalness) && !has_physical_pbr
+                       (has_roughness || has_metalness || geo_g > 0) && !has_physical_pbr
                     metalness, roughness = _standard_mapped_terms(
                         material, roughness_map, metalness_map, u, v, u2, v2)
+                    roughness = _geometry_rough(roughness, geo_g)
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_standard_mapped_vertex_color(wn, vd, wp, material,
@@ -936,9 +959,10 @@ end
                           _shade_standard_mapped(wn, vd, wp, material, lights, shadow_fn,
                                                  Float64(metalness), Float64(roughness))
                 elseif material isa MeshPhysicalMaterial &&
-                       (has_roughness || has_metalness || has_physical_pbr)
-                    terms = _physical_mapped_terms(material, roughness_map,
-                                                   metalness_map, u, v, u2, v2)
+                       (has_roughness || has_metalness || has_physical_pbr || geo_g > 0)
+                    terms = _with_geometry_roughness(
+                        _physical_mapped_terms(material, roughness_map, metalness_map,
+                                               u, v, u2, v2), geo_g)
                     physical_clearcoat = terms.clearcoat
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
@@ -951,7 +975,10 @@ end
                     eff_mat = _apply_pbr_maps(material, roughness_map, metalness_map,
                                               u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
-                    col = use_surface_color ?
+                    col = geo_g > 0 ?
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, lights, shadow_fn,
+                                                geo_g, use_surface_color, surface_color) :
+                          use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
                               wn, vd, wp, eff_mat, lights, surface_color,
                               camera_view, shadow_fn) :
@@ -961,7 +988,11 @@ end
                 else
                     eff_mat = material
                     vd = _direction_between(wp, cam_pos)
-                    col = use_surface_color ?
+                    col = geo_g > 0 ?
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, lights, shadow_fn,
+                                                geo_g, use_surface_color, surface_color,
+                                                clearcoat_n) :
+                          use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
                               wn, vd, wp, eff_mat, lights, surface_color,
                               camera_view, shadow_fn, clearcoat_n) :
@@ -1010,11 +1041,12 @@ end
                                     direct_lights, shadow_fn, specular,
                                     Float64(shininess))
                         elseif material isa MeshStandardMaterial &&
-                               (has_roughness || has_metalness) &&
+                               (has_roughness || has_metalness || geo_g > 0) &&
                                !has_physical_pbr
                             metalness, roughness = _standard_mapped_terms(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
+                            roughness = _geometry_rough(roughness, geo_g)
                             use_surface_color ?
                                 _shade_standard_mapped_vertex_color(
                                     wn, direct_view, wp, material,
@@ -1026,10 +1058,11 @@ end
                                     roughness)
                         elseif material isa MeshPhysicalMaterial &&
                                (has_roughness || has_metalness ||
-                                has_physical_pbr)
-                            terms = _physical_mapped_terms(
-                                material, roughness_map, metalness_map,
-                                u, v, u2, v2)
+                                has_physical_pbr || geo_g > 0)
+                            terms = _with_geometry_roughness(
+                                _physical_mapped_terms(
+                                    material, roughness_map, metalness_map,
+                                    u, v, u2, v2), geo_g)
                             use_surface_color ?
                                 _shade_physical_mapped_vertex_color(
                                     wn, direct_view, wp, material,
@@ -1044,6 +1077,11 @@ end
                             direct_material = _apply_pbr_maps(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
+                            geo_g > 0 ?
+                                _shade_geometry_rough(
+                                    direct_material, wn, direct_view, wp,
+                                    direct_lights, shadow_fn, geo_g,
+                                    use_surface_color, surface_color) :
                             use_surface_color ?
                                 _shade_face_vertex_color(
                                     wn, direct_view, wp, direct_material,
@@ -1108,24 +1146,33 @@ end
                     standard_roughness = 0.0
                     physical_terms = _PHYSICAL_MAPPED_TERMS_ZERO
                     if material isa MeshStandardMaterial &&
-                       (has_roughness || has_metalness)
+                       (has_roughness || has_metalness ||
+                        (geo_g > 0 && !has_physical_pbr))
                         standard_metalness, standard_roughness =
                             _standard_mapped_terms(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
+                        standard_roughness = _geometry_rough(standard_roughness, geo_g)
                         mapped_kind = 2
                     elseif material isa MeshPhysicalMaterial &&
                            (has_roughness || has_metalness ||
-                            has_physical_pbr)
-                        physical_terms = _physical_mapped_terms(
-                            material, roughness_map, metalness_map,
-                            u, v, u2, v2)
+                            has_physical_pbr || geo_g > 0)
+                        physical_terms = _with_geometry_roughness(
+                            _physical_mapped_terms(
+                                material, roughness_map, metalness_map,
+                                u, v, u2, v2), geo_g)
                         mapped_kind = 3
                     elseif has_roughness || has_metalness ||
                            has_physical_pbr
                         env_material = _apply_pbr_maps(
                             material, roughness_map, metalness_map,
                             u, v, u2, v2)
+                        if geo_g > 0 && env_material isa MeshStandardMaterial
+                            standard_metalness = env_material.metalness
+                            standard_roughness =
+                                _geometry_rough(env_material.roughness, geo_g)
+                            mapped_kind = 2
+                        end
                     end
                     col = basic_env ?
                         _classic_env_combine_ray(
@@ -1143,6 +1190,11 @@ end
                             _env_specular_strength(material, specular_map,
                                                    u, v, u2, v2))
                 end
+            elseif geo_g > 0
+                col = _shade_geometry_rough(material, wn,
+                                            _direction_between(wp, cam_pos), wp,
+                                            lights, shadow_fn, geo_g, UseVertexColors,
+                                            vc)
             else
                 vd = _direction_between(wp, cam_pos)
                 shade_mat = UseVertexColors ?
@@ -1233,6 +1285,23 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
+    # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
+    # whose vertex normals differ, from the one-pixel barycentric steps.
+    geometry_rough = material isa Union{MeshStandardMaterial,MeshPhysicalMaterial} &&
+                     !(wn1 == wn2 && wn2 == wn3)
+    pixel_scale = _render_pixel_scale(rt.view_state)
+    db0_dx = (_canonical_edge_value(edge0, 1.0, 0.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dx = (_canonical_edge_value(edge1, 1.0, 0.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dx = (_canonical_edge_value(edge2, 1.0, 0.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    db0_dy = (_canonical_edge_value(edge0, 0.0, 1.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dy = (_canonical_edge_value(edge1, 0.0, 1.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1265,9 +1334,22 @@ end
                                 a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
                  normal_sign
             vd = _direction_between(wp, cam_pos)
+            geo_g = geometry_rough ?
+                Float64(_geometry_roughness(
+                    wn1, wn2, wn3, a0, a1, a2,
+                    db0_dx * iw1 / iw, db1_dx * iw2 / iw, db2_dx * iw3 / iw,
+                    db0_dy * iw1 / iw, db1_dy * iw2 / iw, db2_dy * iw3 / iw,
+                    camera_view)) * pixel_scale : 0.0
             if material isa MeshDepthMaterial
                 col = _depth_material_fragment_color(
                     material, fragment_view_depth, orthographic)
+            elseif geo_g > 0
+                vc = UseVertexColors ?
+                    Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
+                           a0*vc1.g + a1*vc2.g + a2*vc3.g,
+                           a0*vc1.b + a1*vc2.b + a2*vc3.b) : vc1
+                col = _shade_geometry_rough(material, wn, vd, wp, lights, shadow_fn,
+                                            geo_g, UseVertexColors, vc)
             elseif UseVertexColors
                 vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                             a0*vc1.g + a1*vc2.g + a2*vc3.g,
