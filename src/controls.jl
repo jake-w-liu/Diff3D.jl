@@ -10645,8 +10645,13 @@ end
 # finish three.js keeps the loop count from before the final wrap
 # (AnimationAction.js:815-829 leaves `_loopCount` unchanged), so later frames
 # mirror a pingpong clip by that count, not by the finishing step's count.
+# The finishing step itself returns its own count's mirror (the local
+# `loopCount`, AnimationAction.js:851-856): given the previous frame's scaled
+# time `previous`, a frame whose step finishes the action (`previous` had not)
+# is that step. Without `previous` every finished frame is a later one.
 function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
-                              repetitions::Int, clamp_when_finished::Bool)
+                              repetitions::Int, clamp_when_finished::Bool;
+                              previous::Union{Nothing,Real}=nothing)
     duration isa Bool &&
         throw(ArgumentError("animation duration must be finite and non-negative"))
     d = Float64(duration)
@@ -10679,11 +10684,20 @@ function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
             # finishing count minus one: forward max(repetitions, 1) - 1,
             # backward (from -1, first wrap free) repetitions - 1. A kept
             # count of -1 returns the time unmirrored (_updateTime, deltaTime 0).
-            kept = (x > 0.0 ? max(repetitions, 1) : repetitions) - 1
+            kept = previous !== nothing && !_animation_loop_finished(Float64(previous), d, repetitions) ?
+                loop_count : (x > 0.0 ? max(repetitions, 1) : repetitions) - 1
             return loop === :pingpong && kept >= 0 && isodd(kept) ? d - time : time
         end
     end
     return loop === :pingpong && isodd(loop_count) ? d - time : time
+end
+
+# Whether a repeat or pingpong action of a clip of positive duration `d` has
+# finished by scaled time `x` (the wrap test of _animation_loop_time).
+function _animation_loop_finished(x::Float64, d::Float64, repetitions::Int)
+    (x == 0.0 || repetitions < 0 || 0.0 <= x < d) && return false
+    _, wraps = _action_loop_delta(x / d)
+    return repetitions - _action_add_loops(x > 0.0 ? 0 : -1, wraps) <= 0
 end
 
 # Write an interpolated value to a track target. Quaternion samples targeting the

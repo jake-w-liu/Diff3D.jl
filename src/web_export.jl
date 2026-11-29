@@ -6427,6 +6427,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
     get(viewer_features, :zero_length_clips, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
+    get(viewer_features, :pingpong_finish, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_PINGPONG_FINISH_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6732,6 +6734,21 @@ const _WEB_BEZIER_TRACK_REWRITES = (
         "if(tr.interpolation===\"step\") return tr.values.slice(i*stride,i*stride+stride); if(tr.interpolation===\"bezier\") return bezierSample(tr,stride,i,t);",
 )
 
+# On the frame where a clamped pingpong clip finishes, three.js mirrors the held
+# time by the finishing step's loop count, the frames after it by the count from
+# before the final wrap (AnimationAction.js:815-856; _animation_loop_time with
+# `previous`). The player passes each case's previous frame time to clipTime;
+# only pages with such a clip get it, so other pages keep their bytes.
+const _WEB_PINGPONG_FINISH_REWRITES = (
+    "  function clipTime(clip,t){ const d=clip.duration||0," =>
+        "  function clipFinished(clip,t){ const d=clip.duration||0, x=t*(clip.timeScale==null?1:clip.timeScale), reps=clip.repetitions==null?-1:clip.repetitions; if(x===0||reps<0||!(d>0)||(x>=0&&x<d)) return false; const q=Math.floor(x/d), ld=Math.max(-9007199254740992,Math.min(9007199254740992,q)); return reps-((x>0?0:-1)+Math.abs(ld))<=0; }\n" *
+        "  function clipTime(clip,t,prev){ const d=clip.duration||0,",
+    "const kept=(x>0?Math.max(reps,1):reps)-1;" =>
+        "const kept=prev!==undefined&&!clipFinished(clip,prev)?lc:(x>0?Math.max(reps,1):reps)-1;",
+    "  function applyAnimations(c,t){ " => "  function applyAnimations(c,t){ const prevT=c.prevAnimTime; c.prevAnimTime=t; ",
+    "const ct=clipTime(clip,t)," => "const ct=clipTime(clip,t,prevT),",
+)
+
 # A zero-length clip with finite repetitions finishes on its first frame
 # (AnimationAction._updateTime; _animation_loop_time): disabled, or held at time
 # 0 when clamped.
@@ -6741,7 +6758,7 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
 
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
-                                 zero_length_clips=false)
+                                 zero_length_clips=false, pingpong_finish=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
@@ -6757,12 +6774,13 @@ end
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
     camera_offsets = false
-    bezier = zero_length = false
+    bezier = zero_length = pingpong = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         camera_offsets |= _web_camera_has_offset(case.camera)
         for clip in case.animations
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
+            pingpong |= _web_clamped_pingpong_clip(clip.loop, clip.repetitions, clip.clamp_when_finished)
             for track in clip.tracks
                 bezier |= _web_bezier_track(track)
             end
@@ -6773,8 +6791,12 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            bezier_tracks=bezier, zero_length_clips=zero_length)
+            bezier_tracks=bezier, zero_length_clips=zero_length, pingpong_finish=pingpong)
 end
+
+_web_clamped_pingpong_clip(loop, repetitions, clamp) =
+    (loop === :pingpong || loop == "pingpong") && repetitions isa Real && repetitions >= 0 &&
+    clamp === true
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
     duration isa Real && duration <= 0 && loop != :once && loop != "once" &&
@@ -6835,7 +6857,7 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
+    probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = pingpong = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6861,6 +6883,9 @@ function _web_data_viewer_features(data_json::AbstractString)
             zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
                                                         get(clip, "loop", "repeat"),
                                                         get(clip, "repetitions", -1))
+            pingpong |= _web_clamped_pingpong_clip(get(clip, "loop", "repeat"),
+                                                   get(clip, "repetitions", -1),
+                                                   get(clip, "clampWhenFinished", false))
             for track in _web_json_list(clip, "tracks")
                 track isa AbstractDict && get(track, "interpolation", nothing) == "bezier" &&
                     (bezier = true)
@@ -6869,7 +6894,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length)
+            zero_length_clips=zero_length, pingpong_finish=pingpong)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

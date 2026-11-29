@@ -907,3 +907,83 @@ const _KEYS_THREE = [
     end
     @test_throws ArgumentError Diff3D.track_from_json(Dict{String,Any}("name" => ".position", "type" => "vector"))
 end
+
+# ---- The frame on which a clamped pingpong clip finishes --------------------
+
+# three.js r186 under node: clip time (position.x of a track x = t on [0, 1]) after each
+# of 16 mixer.update(0.3) calls for a clamped pingpong clip of duration 1, by time scale
+# and repetitions. The finishing step mirrors by its own loop count, the frames after it
+# by the count from before the final wrap (AnimationAction.js:815-856): forward with 2
+# repetitions the finishing frame shows 1, the later ones 0.
+const _PP_THREE = [
+    (1, 0, [0.3, 0.6, 0.9, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+    (1, 1, [0.3, 0.6, 0.9, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+    (1, 2, [0.3, 0.6, 0.9, 0.8, 0.5, 0.2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (1, 3, [0.3, 0.6, 0.9, 0.8, 0.5, 0.2, 0.1, 0.4, 0.7, 1, 0, 1, 1, 1, 1, 1]),
+    (-1, 0, zeros(16)),
+    (-1, 1, [0.7, 0.4, 0.1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (-1, 2, [0.7, 0.4, 0.1, 0.2, 0.5, 0.8, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+    (-1, 3, [0.7, 0.4, 0.1, 0.2, 0.5, 0.8, 0.9, 0.6, 0.3, 0, 1, 0, 0, 0, 0, 0])]
+
+# Frame times as the player accumulates them, and its clip time with the previous frame.
+function _pp_times(sign, reps; previous=true)
+    x = 0.0
+    out = Float64[]
+    for _ in 1:16
+        prev = x
+        x += sign * 0.3
+        push!(out, Diff3D._animation_loop_time(x, 1.0, :pingpong, reps, true;
+                                               previous=previous ? prev : nothing))
+    end
+    return out
+end
+
+function _pp_page(dir, name, clip)
+    mesh = Mesh(BoxGeometry(), MeshBasicMaterial())
+    scene = Scene(); add!(scene, mesh)
+    path = joinpath(dir, name * ".html")
+    save_webgl_html(path, [WebGLExportCase(name, name, "", scene;
+                                           camera=PerspectiveCamera(fov=0.9, aspect=1.0, near=0.1, far=100.0),
+                                           animations=[clip(mesh)])]; chrome=false)
+    return read(path, String)
+end
+
+function _pp_viewer_function(html, name)
+    lines = split(html, '\n')
+    k = findfirst(line -> startswith(line, "  function $name("), lines)
+    k === nothing && error("viewer function $name not found")
+    return String(lines[k])
+end
+
+@testset "clamped pingpong clips show three.js's key on their finishing frame" begin
+    for (sign, reps, expected) in _PP_THREE
+        @test isapprox(_pp_times(sign, reps), expected; atol=1e-6)
+    end
+    # Without the previous frame every finished frame is a later one (the rule before).
+    without = _pp_times(1, 2; previous=false)
+    @test without[7] == 0.0 && without[8:end] == zeros(9)
+    mktempdir() do dir
+        track(m) = AbstractKeyframeTrack[KeyframeTrack(m, :position, [0.0, 1.0], [Vec3(0.0, 0, 0), Vec3(1.0, 0, 0)])]
+        html = _pp_page(dir, "pp", m -> AnimationClip("pp", track(m); loop=:pingpong, repetitions=2,
+                                                      clamp_when_finished=true))
+        @test occursin("const ct=clipTime(clip,t,prevT),", html)
+        # Pages without a clamped pingpong clip of finite repetitions keep the player as it was.
+        for kw in ((loop=:pingpong, repetitions=-1, clamp_when_finished=true),
+                   (loop=:pingpong, repetitions=2, clamp_when_finished=false),
+                   (loop=:repeat, repetitions=2, clamp_when_finished=true))
+            @test !occursin("clipFinished", _pp_page(dir, "other", m -> AnimationClip("c", track(m); kw...)))
+        end
+        node = Sys.which("node")
+        if node !== nothing
+            # The page's clipTime, fed the frame times it accumulates, gives Julia's times.
+            js = joinpath(dir, "pp.js")
+            calls = join(("(()=>{ const c={duration:1,loop:\"pingpong\",repetitions:$reps,clampWhenFinished:true,timeScale:$sign}; " *
+                          "const r=[]; let x=0; for(let k=0;k<16;k++){ const p=x; x+=0.3; r.push(clipTime(c,x,p)); } return r; })()"
+                          for (sign, reps, _) in _PP_THREE), ",")
+            write(js, _pp_viewer_function(html, "clipFinished") * "\n" * _pp_viewer_function(html, "clipTime") *
+                      "\nconsole.log(JSON.stringify([$calls]));")
+            values = Diff3D._json_parse(read(`$node $js`, String))
+            @test [Float64.(v) for v in values] == [_pp_times(sign, reps) for (sign, reps, _) in _PP_THREE]
+        end
+    end
+end
