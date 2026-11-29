@@ -85,6 +85,8 @@ EllipseCurve
 Euler
 EventDispatcher
 ExtrudeGeometry
+FBXAsset
+FBXLoader
 FigureEightPolynomialKnot
 FirstPersonControls
 FlyControls
@@ -634,6 +636,7 @@ load_collada
 load_cube_texture
 load_dds
 load_exr
+load_fbx
 load_font
 load_gcode
 load_glb
@@ -855,6 +858,7 @@ parse_3mf
 parse_amf
 parse_bvh
 parse_collada
+parse_fbx
 parse_gcode
 parse_ies
 parse_kmz
