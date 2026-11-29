@@ -306,6 +306,14 @@ const _DEPTH_FUNCS = (:never, :always, :less, :lequal, :equal, :gequal, :greater
                       :notequal)
 const _SHADOW_SIDES = (:front, :back, :double)
 
+# A material's `state` field holds a reference to its MaterialState rather
+# than the state inline: the abstract field type keeps it one pointer wide, so
+# a material (and the box of an immutable one such as LineBasicMaterial) grows
+# by 8 bytes, which the GC size classes absorb, instead of by the state's 64.
+# Materials with the default state share `_DEFAULT_MATERIAL_STATE`; `===`,
+# `hash` and `==` of materials still compare the state by value.
+abstract type _MaterialStateRef end
+
 """
     MaterialState(; name="", visible=true, tone_mapped=true, color_write=true,
                   depth_func=:lequal, polygon_offset=false,
@@ -365,7 +373,7 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
 - `fog`: `false` keeps the scene fog off this material. `MeshNormalMaterial` and
   `MeshDepthMaterial` have no fog in three.js and always store `false`.
 """
-struct MaterialState
+struct MaterialState <: _MaterialStateRef
     name::String
     visible::Bool
     tone_mapped::Bool
@@ -416,7 +424,7 @@ function MaterialState(; name="", visible=true, tone_mapped=true, color_write=tr
                                     depth_func, polygon_offset,
                                     polygon_offset_factor, polygon_offset_units,
                                     shadow_side, clip_intersection, clip_shadows,
-                                    dithering, fog)
+                                    dithering, fog)::MaterialState
 end
 
 Base.:(==)(a::MaterialState, b::MaterialState) =
@@ -442,7 +450,10 @@ const _NO_FOG_MATERIAL_STATE =
                   true, false, false)
 
 # Keyword front end shared by the material constructors; the default keywords
-# return the shared default state without building a new one.
+# return the shared default state without building a new one. The result is
+# typed as the abstract `_MaterialStateRef` (behind an inference barrier), so
+# it travels as the reference the material's field stores: a concretely typed
+# MaterialState may be passed unboxed and boxed again into the field.
 function _material_state_keywords(name, visible, tone_mapped, color_write, depth_func,
                                   polygon_offset, polygon_offset_factor,
                                   polygon_offset_units, shadow_side,
@@ -455,7 +466,9 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
        polygon_offset_units isa Real && iszero(polygon_offset_units) &&
        shadow_side === nothing && clip_intersection === false &&
        clip_shadows === true && dithering === false
-        return fog ? _DEFAULT_MATERIAL_STATE : _NO_FOG_MATERIAL_STATE
+        # One return per constant: a phi of the two would be boxed again.
+        fog && return Base.inferencebarrier(_DEFAULT_MATERIAL_STATE)::_MaterialStateRef
+        return Base.inferencebarrier(_NO_FOG_MATERIAL_STATE)::_MaterialStateRef
     end
     name isa AbstractString || throw(ArgumentError("material name must be a string"))
     for (label, value) in ((:visible, visible), (:tone_mapped, tone_mapped),
@@ -467,9 +480,11 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
     depth_func isa Symbol || throw(ArgumentError("depth_func must be a Symbol"))
     shadow_side === nothing || shadow_side isa Symbol ||
         throw(ArgumentError("shadow_side must be nothing or a Symbol"))
-    return MaterialState(name, visible, tone_mapped, color_write, depth_func,
-                         polygon_offset, polygon_offset_factor, polygon_offset_units,
-                         shadow_side, clip_intersection, clip_shadows, dithering, fog)
+    return Base.inferencebarrier(
+        MaterialState(name, visible, tone_mapped, color_write, depth_func,
+                      polygon_offset, polygon_offset_factor, polygon_offset_units,
+                      shadow_side, clip_intersection, clip_shadows, dithering,
+                      fog))::_MaterialStateRef
 end
 
 """
@@ -506,12 +521,12 @@ end
 # not forward the base state) with `old`'s state.
 @inline function _carry_material_state(new::M, old::M) where {M<:AbstractMaterial}
     hasfield(M, :state) || return new
-    state = getfield(old, :state)::MaterialState
+    state = getfield(old, :state)::_MaterialStateRef
     getfield(new, :state) === state && return new
     return _with_material_state(new, state)
 end
 
-@generated function _with_material_state(m::M, state::MaterialState) where {M<:AbstractMaterial}
+@generated function _with_material_state(m::M, state::_MaterialStateRef) where {M<:AbstractMaterial}
     args = [name === :state ? :state : :(getfield(m, $(QuoteNode(name))))
             for name in fieldnames(M)]
     return :($M($(args...)))
@@ -660,7 +675,7 @@ struct MeshBasicMaterial <: AbstractMaterial
     refraction_ratio::Float64
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     alpha_hash::Bool          # alphahash_fragment.glsl.js
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -748,7 +763,7 @@ struct SpriteMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 SpriteMaterial(args::Vararg{Any,10}) = SpriteMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
@@ -834,7 +849,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -1095,7 +1110,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
@@ -1362,7 +1377,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1460,7 +1475,7 @@ struct MeshNormalMaterial <: AbstractMaterial
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
     wireframe::Bool
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
@@ -1505,7 +1520,7 @@ struct LineBasicMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 LineBasicMaterial(args::Vararg{Any,5}) =
@@ -1585,7 +1600,7 @@ struct LineDashedMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 LineDashedMaterial(args::Vararg{Any,8}) =
@@ -1650,7 +1665,7 @@ struct PointsMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 PointsMaterial(args::Vararg{Any,10}) =
@@ -1789,7 +1804,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -2028,7 +2043,7 @@ struct MeshToonMaterial <: AbstractMaterial
     vertex_colors::Bool   # modulate by geometry :color attribute when true
     blending::MaterialBlending
     wireframe::Bool
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 
     function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
                               gradient_map, map, normal_map, normal_scale,
@@ -2181,7 +2196,7 @@ struct MeshMatcapMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
@@ -2300,7 +2315,7 @@ struct MeshDepthMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
-    state::MaterialState      # three.js Material base properties (MaterialState)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshDepthMaterial(near::Real, far::Real, opacity::Real, transparent::Bool,
