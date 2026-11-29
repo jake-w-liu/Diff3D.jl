@@ -131,3 +131,37 @@ end
     # export was up to 86/255 from three.js (mean 18.5) and is now within 1/255 (a mirrored
     # sphere: 207/255, now 1/255); with tangents it was and stays within 1/255.
 end
+
+@testset "exports take three.js r186 tone mappings" begin
+    scene = Scene()
+    add!(scene, Mesh(SphereGeometry(), MeshStandardMaterial()))
+    # WebGLRenderer.js toneMapping: CineonToneMapping, ACESFilmicToneMapping,
+    # AgXToneMapping and NeutralToneMapping, exported as modes 4-7; `:aces` keeps the
+    # Narkowicz fit (mode 3).
+    for (mode, id) in ((:cineon, 4), (:aces_filmic, 5), (:agx, 6), (:neutral, 7))
+        case = WebGLExportCase("t", "T", "", scene; tone_mapping=mode, tone_exposure=1.3)
+        page = _rp2_page([case])
+        @test Diff3D._web_cases_viewer_features([case]).three_tone_mapping
+        io = IOBuffer(); Diff3D._web_write_data_json(io, [case])
+        data = String(take!(io))
+        @test occursin("\"toneMappingMode\":$id", data)
+        @test Diff3D._web_data_viewer_features(data).three_tone_mapping
+        # tonemapping_pars_fragment.glsl.js:25-197, in each of the four toneMap copies
+        # (mesh, line, point and sprite programs).
+        @test count("vec3 toneMap(vec3 c){ if(uToneMapping>3) return threeToneMap(c*uToneExposure);", page) == 4
+        @test occursin("if(uToneMapping==4){ color=max(vec3(0.0),color-0.004); return pow((color*(6.2*color+0.5))/(color*(6.2*color+1.7)+0.06),vec3(2.2)); }", page)
+        @test occursin("if(uToneMapping==5){ color=ACESOutputMat*RRTAndODTFit(ACESInputMat*(color/0.6)); return clamp(color,0.0,1.0); }", page)
+        @test occursin("color=(color-(-12.47393))/(4.026069-(-12.47393));", page)
+        @test occursin("float newPeak=1.0-d*d/(peak+d-0.76);", page)
+    end
+    # The 2.0 modes keep their page.
+    agx = _rp2_page([WebGLExportCase("t", "T", "", scene; tone_mapping=:agx)])
+    for mode in (:none, :linear, :reinhard, :aces)
+        case = WebGLExportCase("t", "T", "", scene; tone_mapping=mode)
+        @test !occursin("threeToneMap", _rp2_page([case])) && occursin("threeToneMap", agx)
+        @test !Diff3D._web_cases_viewer_features([case]).three_tone_mapping
+    end
+    # Headless Chromium against three.js r186 (a lit MeshStandard sphere, exposures 0.7 and
+    # 1.6): the four modes, which WebGLExportCase rejected in 2.1, are within 1/255 of
+    # three.js (mean 0.0).
+end

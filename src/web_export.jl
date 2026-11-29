@@ -179,6 +179,12 @@ function _web_tone_mapping_id(tone_mapping::Symbol)
     tone_mapping === :linear && return 1
     tone_mapping === :reinhard && return 2
     tone_mapping === :aces && return 3
+    # three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
+    # NeutralToneMapping (tonemapping_pars_fragment.glsl.js); `:aces` stays the Narkowicz fit.
+    tone_mapping === :cineon && return 4
+    tone_mapping === :aces_filmic && return 5
+    tone_mapping === :agx && return 6
+    tone_mapping === :neutral && return 7
     throw(ArgumentError("unsupported WebGL export tone_mapping: $tone_mapping"))
 end
 
@@ -6349,6 +6355,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     get(viewer_features, :normal_maps, false) &&
         (all_rewrites = (all_rewrites..., _WEB_NORMAL_MAP_REWRITES...))
+    get(viewer_features, :three_tone_mapping, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_THREE_TONE_MAPPING_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6651,8 +6659,36 @@ const _WEB_NORMAL_MAP_REWRITES = (
         "map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){",
 )
 
+# three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
+# NeutralToneMapping (tonemapping_pars_fragment.glsl.js), for exports whose cases use
+# `tone_mapping=:cineon`, `:aces_filmic`, `:agx` or `:neutral` (modes 4-7). The viewer's
+# four `toneMap` copies (mesh, line, point and sprite shaders) hand these modes to
+# `threeToneMap` on the exposure-scaled colour, without the clamp of negative input the
+# 2.0 modes apply, as three.js's toneMapping() does.
+const _WEB_THREE_TONE_MAPPING_GLSL =
+    "const mat3 ACESInputMat=mat3(vec3(0.59719,0.07600,0.02840),vec3(0.35458,0.90834,0.13383),vec3(0.04823,0.01566,0.83777)); " *
+    "const mat3 ACESOutputMat=mat3(vec3(1.60475,-0.10208,-0.00327),vec3(-0.53108,1.10813,-0.07276),vec3(-0.07367,-0.00605,1.07602)); " *
+    "const mat3 LINEAR_REC2020_TO_LINEAR_SRGB=mat3(vec3(1.6605,-0.1246,-0.0182),vec3(-0.5876,1.1329,-0.1006),vec3(-0.0728,-0.0083,1.1187)); " *
+    "const mat3 LINEAR_SRGB_TO_LINEAR_REC2020=mat3(vec3(0.6274,0.0691,0.0164),vec3(0.3293,0.9195,0.0880),vec3(0.0433,0.0113,0.8956)); " *
+    "const mat3 AgXInsetMatrix=mat3(vec3(0.856627153315983,0.137318972929847,0.11189821299995),vec3(0.0951212405381588,0.761241990602591,0.0767994186031903),vec3(0.0482516061458583,0.101439036467562,0.811302368396859)); " *
+    "const mat3 AgXOutsetMatrix=mat3(vec3(1.1271005818144368,-0.1413297634984383,-0.14132976349843826),vec3(-0.11060664309660323,1.157823702216272,-0.11060664309660294),vec3(-0.016493938717834573,-0.016493938717834257,1.2519364065950405)); " *
+    "vec3 RRTAndODTFit(vec3 v){ vec3 a=v*(v+0.0245786)-0.000090537; vec3 b=v*(0.983729*v+0.4329510)+0.238081; return a/b; } " *
+    "vec3 agxDefaultContrastApprox(vec3 x){ vec3 x2=x*x; vec3 x4=x2*x2; return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+0.4298*x2+0.1191*x-0.00232; } " *
+    "vec3 threeToneMap(vec3 color){ " *
+    "if(uToneMapping==4){ color=max(vec3(0.0),color-0.004); return pow((color*(6.2*color+0.5))/(color*(6.2*color+1.7)+0.06),vec3(2.2)); } " *
+    "if(uToneMapping==5){ color=ACESOutputMat*RRTAndODTFit(ACESInputMat*(color/0.6)); return clamp(color,0.0,1.0); } " *
+    "if(uToneMapping==6){ color=AgXInsetMatrix*(LINEAR_SRGB_TO_LINEAR_REC2020*color); color=max(color,1e-10); color=log2(color); color=(color-(-12.47393))/(4.026069-(-12.47393)); color=clamp(color,0.0,1.0); color=agxDefaultContrastApprox(color); color=AgXOutsetMatrix*color; color=pow(max(vec3(0.0),color),vec3(2.2)); color=LINEAR_REC2020_TO_LINEAR_SRGB*color; return clamp(color,0.0,1.0); } " *
+    "float x=min(color.r,min(color.g,color.b)); float offset=x<0.08?x-6.25*x*x:0.04; color-=offset; float peak=max(color.r,max(color.g,color.b)); if(peak<0.76) return color; float d=1.0-0.76; float newPeak=1.0-d*d/(peak+d-0.76); color*=newPeak/peak; float g=1.0-1.0/(0.15*(peak-newPeak)+1.0); return mix(color,vec3(newPeak),g); } "
+
+const _WEB_THREE_TONE_MAPPING_REWRITES = (
+    "vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;" =>
+        _WEB_THREE_TONE_MAPPING_GLSL *
+            "vec3 toneMap(vec3 c){ if(uToneMapping>3) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0) return c;",
+)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
-                                 srgb_textures=false, dfg_lut=false, normal_maps=false)
+                                 srgb_textures=false, dfg_lut=false, normal_maps=false,
+                                 three_tone_mapping=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
@@ -6668,17 +6704,18 @@ end
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry(), false)
-    camera_offsets = false
+    camera_offsets = three_tone_mapping = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         camera_offsets |= _web_camera_has_offset(case.camera)
+        three_tone_mapping |= _web_tone_mapping_id(case.tone_mapping) > 3
     end
     srgb = any(tex -> tex.colorspace === :srgb ||
                       (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            normal_maps=scan.normal_maps)
+            normal_maps=scan.normal_maps, three_tone_mapping=three_tone_mapping)
 end
 
 function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
@@ -6735,7 +6772,7 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = normal_maps = false
+    probes = shadow_settings = offsets = srgb = dfg = normal_maps = three_tm = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6748,6 +6785,8 @@ function _web_data_viewer_features(data_json::AbstractString)
                 (shadow_settings = true)
         end
         offsets |= _web_json_camera_has_offset(get(case, "camera", nothing))
+        mode = get(case, "toneMappingMode", 0)
+        mode isa Real && mode > 3 && (three_tm = true)
         for entry in _web_json_list(case, "textures")
             texture = entry isa AbstractDict ? get(entry, "texture", nothing) : nothing
             texture isa AbstractDict && get(texture, "colorspace", nothing) == "srgb" && (srgb = true)
@@ -6761,7 +6800,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         end
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
-            srgb_textures=srgb, dfg_lut=dfg, normal_maps=normal_maps)
+            srgb_textures=srgb, dfg_lut=dfg, normal_maps=normal_maps,
+            three_tone_mapping=three_tm)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
