@@ -262,3 +262,135 @@ end
     @test length(dae.animations) == 1
     @test _OS.object_animations(dae.scene) == dae.animations
 end
+
+# r186 Object3D.pivot (Object3D.js:381-388), applied by updateMatrix
+# (Object3D.js:1144-1166): local = T(position) T(pivot) R S T(-pivot).
+function _os_pivot_scene()
+    parent = Group()
+    parent.position = Vec3(0.5, 0.0, -1.0)
+    parent.rotation = Euler(0.0, 0.3, 0.0)
+    m = Mesh(BoxGeometry(width=1.0, height=2.0, depth=0.5), MeshBasicMaterial())
+    m.position = Vec3(1.0, 2.0, 3.0)
+    m.rotation = Euler(0.4, -0.2, 0.9)
+    m.scale = Vec3(1.5, 0.5, 2.0)
+    m.pivot = Vec3(0.25, -0.5, 1.0)
+    add!(parent, m)
+    return parent, m
+end
+
+@testset "pivot: world matrix, bounds, raycast, apply_matrix4!, clone" begin
+    parent, m = _os_pivot_scene()
+    # three.js: parent.updateMatrixWorld(true); m.matrixWorld.elements
+    world = (1.0586544700773426, 1.010101061297263, 0.3300705363273178, 0.0,
+             -0.3521238313582571, 0.3165715793829566, 0.16059652087315632, 0.0,
+             0.1539407071512126, -0.7633118041900965, 1.8421881956699875, 0.0,
+             2.2815851977026886, 2.169072328557259, 0.6075381288605111, 1.0)
+    @test _os_close(compute_world_matrix(m).e, world)
+    @test _os_close(compute_world_matrices(parent)[m].e, world)
+    @test _os_close(_OS.local_to_world(m, Vec3()), world[13:15])
+    # new Box3().setFromObject(parent)
+    box = _OS.box3_from_object(parent)
+    @test _os_close((box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z),
+                    (1.361648954517957, 1.1566222674781468, -0.17864070909380103,
+                     3.2015214408874204, 3.1815223896363714, 1.3937169668148233))
+    # Raycaster((10, 2.17, 0.6), (-1, 0, 0)).intersectObject(parent, true)
+    hits = _OS.raycast(_OS.Raycaster(Vec3(10.0, 2.17, 0.6), Vec3(-1.0, 0.0, 0.0)), parent)
+    @test length(hits) == 1 && isapprox(hits[1].distance, 7.0110412735472405; atol=1e-12)
+    # o.pivot=(1,0,0); o.rotation.z=0.5; o.applyMatrix4(makeTranslation(0,1,0))
+    o = Object3D()
+    o.pivot = Vec3(1.0, 0.0, 0.0)
+    o.rotation = Euler(0.0, 0.0, 0.5)
+    _OS.apply_matrix4!(o, _OS.mat4_translation(0.0, 1.0, 0.0))
+    @test _os_close((o.position.x, o.position.y, o.position.z, o.rotation.z),
+                    (0.12241743810962724, 0.520574461395797, 0.0, 0.5000000000000001))
+    # Object3D.copy clones the pivot (Object3D.js:1616).
+    c = clone(m)
+    @test c.pivot == m.pivot
+    @test clone(Group()).pivot === nothing
+    # A non-finite pivot is rejected like a non-finite transform.
+    bad = Group(); bad.pivot = Vec3(NaN, 0.0, 0.0)
+    @test_throws ArgumentError compute_local_matrix(bad)
+end
+
+# Minimal LWO2 file: one layer whose LAYR pivot is (1, 2, 3), one triangle
+# tagged with surface "A" (no SURF chunk).
+_os_be16(x) = UInt8[(x >> 8) & 0xff, x & 0xff]
+_os_be32(x) = UInt8[(x >> 24) & 0xff, (x >> 16) & 0xff, (x >> 8) & 0xff, x & 0xff]
+_os_f32(xs...) = reduce(vcat, [_os_be32(reinterpret(UInt32, Float32(x))) for x in xs])
+_os_chunk(id, body) = vcat(Vector{UInt8}(id), _os_be32(length(body)), body)
+function _os_lwo_with_pivot()
+    layr = _os_chunk("LAYR", vcat(_os_be16(0), _os_be16(0), _os_f32(1, 2, 3), Vector{UInt8}("L\0")))
+    pnts = _os_chunk("PNTS", _os_f32(0, 0, 0, 1, 0, 0, 0, 1, 0))
+    pols = _os_chunk("POLS", vcat(Vector{UInt8}("FACE"), _os_be16(3), _os_be16(0),
+                                  _os_be16(1), _os_be16(2)))
+    tags = _os_chunk("TAGS", Vector{UInt8}("A\0"))
+    ptag = _os_chunk("PTAG", vcat(Vector{UInt8}("SURF"), _os_be16(0), _os_be16(0)))
+    body = vcat(Vector{UInt8}("LWO2"), tags, layr, pnts, pols, ptag)
+    return vcat(Vector{UInt8}("FORM"), _os_be32(length(body)), body)
+end
+
+@testset "pivot: loaders, exporters, lights and cameras" begin
+    # LWOLoader.js:210-214 sets mesh.pivot to the layer pivot, whose x the
+    # parser negates (LWO2Parser / IFFParser parseLayer).
+    asset = _OS.parse_lwo(_os_lwo_with_pivot())
+    mesh = only(asset.meshes)
+    @test mesh.pivot == Vec3(-1.0, 2.0, 3.0) && asset.pivots[mesh] == mesh.pivot
+    # GLTFExporter.js:2570-2685: a container node at position + pivot with the
+    # rotation, scale and extras.pivot, and a child at -pivot with the mesh.
+    parent, m = _os_pivot_scene()
+    scene = Scene(); add!(scene, parent)
+    path = tempname() * ".gltf"
+    save_gltf(path, scene)
+    json = _OS._json_parse(read(path, String))
+    container = only(n for n in json["nodes"] if haskey(get(n, "extras", Dict()), "pivot"))
+    @test container["extras"]["pivot"] == [0.25, -0.5, 1.0]
+    @test container["translation"] == [1.25, 1.5, 4.0] && container["scale"] == [1.5, 0.5, 2.0]
+    child = json["nodes"][Int(container["children"][1]) + 1]
+    @test child["translation"] == [-0.25, 0.5, -1.0] && haskey(child, "mesh")
+    # GLTFLoader.js:4309-4329 rebuilds the pivot: the same world matrix.
+    loaded = load_gltf(path)
+    pivoted = only(_OS.get_objects_by_property(loaded, :pivot, Vec3(0.25, -0.5, 1.0)))
+    @test _os_close(pivoted.position, (1.0, 2.0, 3.0))
+    drawn = only(filter(o -> o isa Mesh, _OS.get_objects_by_property(loaded, :visible, true)))
+    @test _os_close(compute_world_matrix(drawn).e, compute_world_matrix(m).e; atol=1e-6)
+    rm(path; force=true)
+    # Skins, instancing and lights cannot use the container (their glTF data
+    # would sit on the wrong node).
+    light_scene = Scene(); light = PointLight(); light.pivot = Vec3(1.0, 0.0, 0.0)
+    add!(light_scene, light)
+    @test_throws ArgumentError save_gltf(tempname() * ".gltf", light_scene)
+    # The WebGL viewer composes T(basePosition) R S, so a pivoted node exports
+    # the translation of its local matrix (Object3D.updateMatrix).
+    html = tempname() * ".html"
+    cam = PerspectiveCamera(); cam.position = Vec3(0.0, 0.0, 10.0)
+    save_webgl_html(html, [WebGLExportCase("p", "P", "", scene; camera=cam)]; chrome=false)
+    local_matrix = compute_local_matrix(m)
+    expected = IOBuffer()
+    _OS._js_write_vec(expected, Vec3(local_matrix.e[13], local_matrix.e[14], local_matrix.e[15]),
+                      Vector{UInt8}(undef, 64))
+    @test occursin("\"basePosition\":" * String(take!(expected)), read(html, String))
+    # Animating a pivoted node's transform in the viewer would need the pivot
+    # applied per frame: refused.
+    spin = AnimationClip("spin", 1.0, AbstractKeyframeTrack[
+        _OS.KeyframeTrack(m, :position, [0.0, 1.0], [Vec3(), Vec3(1.0, 0.0, 0.0)], :linear)])
+    @test_throws ArgumentError save_webgl_html(html, [WebGLExportCase("p", "P", "", scene;
+                                                                      camera=cam,
+                                                                      animations=[spin])];
+                                               chrome=false)
+    rm(html; force=true)
+    # An unparented light's world position is its local matrix translation.
+    sun = DirectionalLight(); sun.position = Vec3(1.0, 2.0, 3.0)
+    sun.rotation = Euler(0.0, 0.0, 0.5); sun.pivot = Vec3(1.0, 0.0, 0.0)
+    world = compute_local_matrix(sun)
+    @test _os_close(_OS._light_world_position(sun), (world.e[13], world.e[14], world.e[15]))
+    @test !_os_close(_OS._light_world_position(sun), (1.0, 2.0, 3.0))
+    # A camera aimed by target and up has no rotation to pivot about.
+    aimed = PerspectiveCamera(); aimed.pivot = Vec3(1.0, 0.0, 0.0)
+    @test_throws ArgumentError _OS.view_matrix(aimed)
+    # A rotation-driven camera pivots like any node (Object3D.updateMatrix).
+    driven = PerspectiveCamera(); driven.rotation_driven = true
+    driven.position = Vec3(0.0, 0.0, 5.0); driven.rotation = Euler(0.0, 0.4, 0.0)
+    driven.pivot = Vec3(0.0, 0.0, -5.0)
+    expected = compute_local_matrix(driven)
+    @test _os_close(_OS.mat4_inverse(_OS.view_matrix(driven)).e, expected.e; atol=1e-12)
+end

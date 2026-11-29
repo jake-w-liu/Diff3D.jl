@@ -1443,15 +1443,12 @@ The result of [`parse_lwo`](@ref), as three.js `LWOLoader.parse` returns
   file's surface order;
 - `material_names::Vector{String}`: the surface name of each material
   (Diff3D materials have no name);
-- `pivots::IdDict{AbstractObject3D,Vec3{Float64}}`: the layer pivot that three.js
-  stores as `Object3D.pivot` (the `LAYR` pivot with x negated), keyed by the
-  layer's object (the `Group` of a layer with several material slots), for
-  each layer whose pivot is not zero. three.js's `updateMatrix` then uses the
-  local matrix `T(position) * T(pivot) * R * S * T(-pivot)`; Diff3D objects
-  have no pivot, so it is not applied: their matrix is
-  `T(position) * R * S`. The two agree at the loaded identity rotation and
-  unit scale; to rotate or scale a layer about its pivot as three.js does,
-  set `position` to `position + pivot - R * S * pivot`.
+- `pivots::IdDict{AbstractObject3D,Vec3{Float64}}`: the layer pivot (the
+  `LAYR` pivot with x negated), keyed by the layer's object (the `Group` of a
+  layer with several material slots), for each layer whose pivot is not
+  zero. It is also set as that object's `pivot`, as three.js sets
+  `Object3D.pivot`, so rotating or scaling the layer acts about it; the
+  dictionary is kept for compatibility.
 """
 struct LWOAsset
     meshes::Vector{AbstractObject3D}
@@ -1502,7 +1499,7 @@ layers; a layer whose slots have no material is an empty `Group` (three.js
 draws nothing); lines and points
 are not indexed and carry no normals; equirectangular environment maps of
 LWO3 surfaces are not applied (their effect on opacity, reflectivity and
-metalness is); the layer pivot is returned in `pivots`, not applied; `RGB`
+metalness is); `RGB`
 and `RGBA` vertex maps are skipped, as in three.js, so there are no vertex
 colours.
 
@@ -1596,7 +1593,10 @@ function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
             holder
         end
         pivot = _lw_get(layer, "pivot")::Vector{Any}
-        any(p -> p != 0, pivot) && (pivots[obj] = Vec3{Float64}(pivot[1], pivot[2], pivot[3]))
+        if any(p -> p != 0, pivot)
+            # LWOLoader.js:210-214: mesh.pivot = layer pivot.
+            obj.pivot = pivots[obj] = Vec3{Float64}(pivot[1], pivot[2], pivot[3])
+        end
         by_number[number] = obj
         parent = _lw_get(layer, "parent")::Float64
         if parent == -1

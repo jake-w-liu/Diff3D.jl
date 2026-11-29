@@ -65,7 +65,7 @@ mutable struct PerspectiveCamera <: AbstractCamera
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -186,6 +186,7 @@ function _camera_world_pose(camera::AbstractCamera)
         return position, position + direction, up
     end
     kind = nameof(typeof(camera))
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
     position, target, up = _validated_camera_view_vectors(camera, kind)
     parent = get_parent(camera)
     parent === nothing && return position, target, up
@@ -215,6 +216,12 @@ function _camera_world_pose(camera::AbstractCamera)
     return world_position, world_target, world_up
 end
 
+# A camera aimed by `target` and `up` has no local rotation for a pivot to
+# act about (its `rotation` is not its view; see `look_at!`).
+@noinline _throw_camera_aim_pivot(camera::AbstractCamera) =
+    throw(ArgumentError("$(nameof(typeof(camera))) pivot needs rotation_driven=true; " *
+                        "a camera aimed by target and up has no rotation to pivot"))
+
 function _rotation_without_scale(object::AbstractObject3D)
     quaternion = Quaternion()
     node::Union{Nothing, AbstractObject3D} = object
@@ -233,7 +240,12 @@ function _camera_rotation_pose(camera::AbstractCamera)
     _validate_object_transform(camera)
     parent = get_parent(camera)
     parent_world = parent === nothing ? Mat4() : _node_world_matrix(parent)
-    position = mat4_transform_point(parent_world, camera.position)
+    # With a pivot the camera origin is the translation of its local matrix
+    # (Object3D.updateMatrix), position + pivot - R * S * pivot.
+    local_origin = _object_pivot(camera) === nothing ? camera.position :
+        (local_matrix = compute_local_matrix(camera);
+         Vec3(local_matrix.e[13], local_matrix.e[14], local_matrix.e[15]))
+    position = mat4_transform_point(parent_world, local_origin)
     rotation = camera.rotation
     local_rotation = quat_to_mat4(quat_from_euler(
         rotation.x, rotation.y, rotation.z; order=rotation.order))
@@ -641,7 +653,7 @@ mutable struct OrthographicCamera <: AbstractCamera
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end

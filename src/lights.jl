@@ -454,7 +454,7 @@ mutable struct AmbientLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -569,7 +569,7 @@ mutable struct DirectionalLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -648,7 +648,7 @@ mutable struct PointLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -729,7 +729,7 @@ mutable struct SpotLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -808,7 +808,7 @@ mutable struct HemisphereLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -867,7 +867,7 @@ mutable struct RectAreaLight <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -954,7 +954,7 @@ mutable struct LightProbe <: AbstractLight
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -1295,7 +1295,7 @@ end
         light::AbstractLight)::Vec3{Float64}
     position = get_position(light)::Vec3{Float64}
     parent = get_parent(light)
-    parent === nothing && return position
+    parent === nothing && _object_pivot(light) === nothing && return position
     light_world = _light_world_matrix(light)
     return Vec3(light_world.e[13], light_world.e[14], light_world.e[15])
 end

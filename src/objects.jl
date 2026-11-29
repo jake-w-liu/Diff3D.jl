@@ -83,7 +83,7 @@ mutable struct InstancedMesh <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 
@@ -249,7 +249,7 @@ mutable struct LineSegments <: AbstractObject3D
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -317,7 +317,7 @@ mutable struct LineLoop <: AbstractObject3D
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -388,7 +388,7 @@ mutable struct Sprite <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -517,7 +517,7 @@ mutable struct LOD <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -744,7 +744,7 @@ mutable struct Bone <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -816,7 +816,7 @@ mutable struct SkinnedMesh <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -1503,12 +1503,13 @@ function _update_morph_render_geometry!(posed::BufferGeometry, mesh::Mesh, scrat
 end
 
 function _morph_render_mesh(mesh::Mesh, scratch)
+    # The proxy shares the mesh's Object3D state (its pivot among it).
     return Mesh(mesh.position, mesh.rotation, mesh.scale, mesh.parent,
                 AbstractObject3D[], mesh.visible, mesh.name, mesh.id,
                 _morph_render_geometry(mesh, scratch), mesh.material,
                 mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
                 Float64[], String[], mesh.render_order, mesh._render_group_order,
-                mesh.layers)
+                mesh.layers, getfield(mesh, :_object3d))
 end
 
 function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)

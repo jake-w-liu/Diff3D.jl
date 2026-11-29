@@ -15537,6 +15537,28 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
     for node_idx in 0:(length(get(gltf, "nodes", Any[])) - 1)
         create_node_object!(node_idx)
     end
+    # GLTFLoader.js:4309-4329: a node whose extras hold `pivot` (the
+    # GLTFExporter pivot container) with children gets that pivot back, its
+    # position less the pivot, and its first child's position zeroed.
+    for node_idx in 0:(length(get(gltf, "nodes", Any[])) - 1)
+        node = gltf["nodes"][node_idx + 1]
+        extras = get(node, "extras", nothing)
+        extras isa AbstractDict && haskey(extras, "pivot") || continue
+        kids = get(node, "children", Any[])
+        kids isa AbstractVector && !isempty(kids) || continue
+        pivot = Vec3(_gltf_checked_number_tuple(extras["pivot"], 3, "node extras pivot")...)
+        container = node_objects[node_idx]
+        container isa Union{AbstractCamera, DirectionalLight, SpotLight} &&
+            error("glTF node pivot on a camera or light node is not supported")
+        container.pivot = pivot
+        container.position = container.position - pivot
+        first_child = node_objects[_gltf_checked_node_index(
+            kids[1], length(gltf["nodes"]), "child")]
+        offset = first_child.position
+        first_child.position = Vec3()
+        first_child isa Union{AbstractCamera, DirectionalLight, SpotLight} &&
+            (first_child.target = first_child.target - offset)
+    end
 
     scene_linked_nodes = Set{Int}()
 
@@ -16894,6 +16916,8 @@ function _gltfx_node!(w::_GLTFExportWriter, obj)
     obj isa _GLTFX_NODE_OBJECTS ||
         _gltfx_error("$(nameof(typeof(obj))) objects cannot be exported; it writes groups, bones, meshes, lines, points, cameras and directional, point and spot lights")
     _validate_object_transform(obj)
+    pivot = _object_pivot(obj)
+    pivot === nothing || return _gltfx_pivot_node!(w, obj, pivot)
     node = Dict{String,Any}()
     push!(w.nodes, node)
     idx = length(w.nodes) - 1
@@ -16929,6 +16953,54 @@ function _gltfx_node!(w::_GLTFExportWriter, obj)
         push!(children, _gltfx_node!(w, child))
     end
     isempty(children) || (node["children"] = children)
+    return idx
+end
+
+# GLTFExporter._processNodeWithPivotAsync (GLTFExporter.js:2570-2685): a
+# container node holds position + pivot, the rotation and the scale, with
+# `extras.pivot` for GLTFLoader to rebuild the pivot (GLTFLoader.js:4309-4329);
+# its one child holds -pivot, the mesh or camera, and the object's children,
+# so container * child = T(position) T(pivot) R S T(-pivot). Animations
+# target the container. Node types whose glTF data three.js would attach to
+# the wrong one of the two nodes (skins, joints, instancing, lights), and
+# target-aimed cameras, are refused.
+function _gltfx_pivot_node!(w::_GLTFExportWriter, obj, pivot::Vec3{Float64})
+    kind = nameof(typeof(obj))
+    obj isa Union{SkinnedMesh, Bone, InstancedMesh, AbstractLight} &&
+        _gltfx_error("$kind with a pivot cannot be exported; glTF pivot containers hold meshes, lines, points, cameras and groups")
+    obj isa AbstractCamera && !obj.rotation_driven &&
+        _gltfx_error("$kind aimed by its target cannot have a pivot; set rotation_driven=true")
+    container = Dict{String,Any}()
+    push!(w.nodes, container)
+    idx = length(w.nodes) - 1
+    w.node_index[obj] = idx
+    isempty(obj.name) || (container["name"] = obj.name)
+    p, r, s = obj.position, obj.rotation, obj.scale
+    t = (p.x + pivot.x, p.y + pivot.y, p.z + pivot.z)
+    t == (0.0, 0.0, 0.0) || (container["translation"] = Float64[t...])
+    if (r.x, r.y, r.z) != (0.0, 0.0, 0.0)
+        q = quat_normalize(quat_from_euler(r.x, r.y, r.z; order=r.order))
+        container["rotation"] = Float64[q.x, q.y, q.z, q.w]
+    end
+    (s.x, s.y, s.z) == (1.0, 1.0, 1.0) || (container["scale"] = Float64[s.x, s.y, s.z])
+    container["extras"] = Dict{String,Any}("pivot" => Float64[pivot.x, pivot.y, pivot.z])
+    child = Dict{String,Any}()
+    (pivot.x, pivot.y, pivot.z) == (0.0, 0.0, 0.0) ||
+        (child["translation"] = Float64[-pivot.x, -pivot.y, -pivot.z])
+    if obj isa _GLTFX_PRIMITIVE_OBJECTS
+        child["mesh"] = _gltfx_mesh!(w, obj)
+    elseif obj isa AbstractCamera
+        child["camera"] = _gltfx_camera!(w, obj)
+    end
+    push!(w.nodes, child)
+    child_idx = length(w.nodes) - 1
+    children = Int[]
+    for grandchild in get_children(obj)
+        is_visible(grandchild) || continue
+        push!(children, _gltfx_node!(w, grandchild))
+    end
+    isempty(children) || (child["children"] = children)
+    container["children"] = Int[child_idx]
     return idx
 end
 
@@ -17137,6 +17209,9 @@ function _gltfx_animation(w::_GLTFExportWriter, clip::AnimationClip)
         node === nothing &&
             _gltfx_error("animation $(repr(clip.name)) targets an object that is not exported")
         path, interpolation, output, ncomp = _gltfx_track_output(w, track)
+        # The container of a pivoted node holds position + pivot and no mesh.
+        _object_pivot(track.target) !== nothing && path in ("translation", "weights") &&
+            _gltfx_error("animation $(repr(clip.name)) animates the $path of an object with a pivot, which its glTF pivot container cannot store")
         # glTF 2.0 §5.5: a node and path are animated by at most one channel.
         (node, path) in targeted &&
             _gltfx_error("animation $(repr(clip.name)) animates the $path of one object twice")

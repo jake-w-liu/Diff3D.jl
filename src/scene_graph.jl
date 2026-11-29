@@ -29,9 +29,10 @@ mutable struct _Object3DState
     @atomic user_data::Union{Nothing,Dict{String,Any}}
     @atomic animations::Union{Nothing,Vector{_AbstractAnimationClip}}
     up::Vec3{Float64}
+    pivot::Union{Nothing,Vec3{Float64}}
 end
 
-_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP)
+_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP, nothing)
 
 # Value of the trailing `_object3d` field for a node built from an older
 # positional field list.
@@ -49,7 +50,7 @@ mutable struct Object3D <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -144,7 +145,18 @@ end
     scale = get_scale(obj)
     isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z) ||
         _throw_object_transform(kind, :scale)
+    pivot = _object_pivot(obj)
+    pivot === nothing || (isfinite(pivot.x) && isfinite(pivot.y) && isfinite(pivot.z)) ||
+        _throw_object_transform(kind, :pivot)
     return nothing
+end
+
+# three.js Object3D.pivot: `nothing` (three.js null) or the point rotation and
+# scale act about, read from the node's state without creating it.
+@inline function _object_pivot(obj::AbstractObject3D)
+    hasfield(typeof(obj), :pivot) && return getfield(obj, :pivot)
+    state = _object3d_state(obj)
+    return state === nothing ? nothing : state.pivot
 end
 
 # `_validate_object_transform` without raising.
@@ -152,13 +164,28 @@ end
     position = get_position(obj)
     rotation = get_rotation(obj)
     scale = get_scale(obj)
+    pivot = _object_pivot(obj)
     return isfinite(position.x) && isfinite(position.y) && isfinite(position.z) &&
            isfinite(rotation.x) && isfinite(rotation.y) && isfinite(rotation.z) &&
-           isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z)
+           isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z) &&
+           (pivot === nothing || (isfinite(pivot.x) && isfinite(pivot.y) && isfinite(pivot.z)))
 end
 
+"""
+    compute_local_matrix(object) -> Mat4
+
+The node's matrix in its parent's frame (three.js `Object3D.updateMatrix`):
+`T(position) * R(rotation) * S(scale)`, or with a `pivot`
+`T(position) * T(pivot) * R * S * T(-pivot)`, so rotation and scale act about
+the pivot point (three.js r186 `Object3D.pivot`). Every world matrix the
+renderers, raycasting, bounds and exports use is built from it.
+"""
 function compute_local_matrix(obj::AbstractObject3D)
     _validate_object_transform(obj)
+    return _apply_pivot(_compose_local_matrix(obj), _object_pivot(obj))
+end
+
+function _compose_local_matrix(obj::AbstractObject3D)
     pos = get_position(obj)
     rot = get_rotation(obj)
     scl = get_scale(obj)
@@ -169,6 +196,19 @@ function compute_local_matrix(obj::AbstractObject3D)
     R = quat_to_mat4(q)
     S = mat4_scaling(scl.x, scl.y, scl.z)
     T * R * S
+end
+
+@inline _apply_pivot(m::Mat4, ::Nothing) = m
+
+# Object3D.updateMatrix (Object3D.js:1148-1160): the translation column gains
+# pivot - (R*S) * pivot, with the same operation order as three.js.
+@inline function _apply_pivot(m::Mat4, pivot::Vec3)
+    e = m.e
+    px, py, pz = pivot.x, pivot.y, pivot.z
+    e = Base.setindex(e, e[13] + (px - e[1] * px - e[5] * py - e[9] * pz), 13)
+    e = Base.setindex(e, e[14] + (py - e[2] * px - e[6] * py - e[10] * pz), 14)
+    e = Base.setindex(e, e[15] + (pz - e[3] * px - e[7] * py - e[11] * pz), 15)
+    return typeof(m)(e)
 end
 
 # The direct composition equals T * R * S bit for bit unless a scaled rotation
@@ -316,7 +356,7 @@ mutable struct Scene <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -361,7 +401,7 @@ mutable struct Group <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -410,7 +450,7 @@ mutable struct Mesh <: AbstractObject3D
     _render_group_order::Union{Nothing, Float64}  # group order of a render proxy's source
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -472,7 +512,7 @@ mutable struct LineObject <: AbstractObject3D
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -541,7 +581,7 @@ mutable struct PointsObject <: AbstractObject3D
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
     # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
-    # `animations`, `up`), held out of line and created on first assignment so
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
     # nodes keep their 2.1 size; read and set it as properties.
     @atomic _object3d::Union{Nothing,_Object3DState}
 end
@@ -673,13 +713,14 @@ end
 # ------------------------- Object3D state -------------------------
 
 # Properties held in `_Object3DState` rather than in fields of the node.
-const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up)
+const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up, :pivot)
 
 # Whether `name` is read and set through the node's out-of-line state: a
 # state property the node type does not store as a field of its own (cameras
 # store `up`; a user-defined node type may store any of them).
 @inline _object3d_state_property(obj::AbstractObject3D, name::Symbol) =
-    (name === :uuid || name === :user_data || name === :animations || name === :up) &&
+    (name === :uuid || name === :user_data || name === :animations || name === :up ||
+     name === :pivot) &&
     !hasfield(typeof(obj), name)
 
 @noinline _throw_object3d_state(obj::AbstractObject3D, name::Symbol) =
@@ -716,6 +757,7 @@ function _object3d_property(obj::AbstractObject3D, name::Symbol)
     name === :uuid && return object_uuid(obj)
     name === :user_data && return object_user_data(obj)
     name === :animations && return object_animations(obj)
+    name === :pivot && return _object_pivot(obj)
     return _object_up(obj)
 end
 
@@ -732,6 +774,10 @@ function _set_object3d_property!(obj::AbstractObject3D, name::Symbol, value)
         clips = convert(Vector{_AbstractAnimationClip}, value)
         @atomic _object3d_state!(obj, name).animations = clips
         return value
+    elseif name === :pivot
+        pivot = value === nothing ? nothing : convert(Vec3{Float64}, value)
+        _object3d_state!(obj, name).pivot = pivot
+        return value
     end
     up = convert(Vec3{Float64}, value)
     _object3d_state!(obj, name).up = up
@@ -740,7 +786,8 @@ end
 
 # Copy the source's state into the destination as three.js Object3D.copy does
 # (Object3D.js:1605-1652): the destination keeps its uuid, `userData` is
-# copied deeply (a JSON round trip there), `animations` is sliced, `up` copied.
+# copied deeply (a JSON round trip there), `animations` is sliced, `up` and
+# `pivot` are copied.
 function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
     hasfield(typeof(dest), :_object3d) || return dest
     from = _object3d_state(source)
@@ -751,7 +798,8 @@ function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
                                nothing : deepcopy(@atomic from.user_data),
                            from === nothing || (@atomic from.animations) === nothing ?
                                nothing : copy(@atomic from.animations),
-                           from === nothing ? _DEFAULT_OBJECT_UP : from.up)
+                           from === nothing ? _DEFAULT_OBJECT_UP : from.up,
+                           from === nothing ? nothing : from.pivot)
     @atomic dest._object3d = state
     return dest
 end
@@ -837,6 +885,7 @@ const _EMPTY_OBJECT_ANIMATIONS = _AbstractAnimationClip[]
 function _object_property_matches(obj::AbstractObject3D, name::Symbol, value)
     if _object3d_state_property(obj, name)
         name === :up && return isequal(_object_up(obj), value)
+        name === :pivot && return isequal(_object_pivot(obj), value)
         state = _object3d_state(obj)
         current = state === nothing ? nothing :
                   name === :uuid ? (@atomic state.uuid) :
