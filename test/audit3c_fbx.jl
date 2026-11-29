@@ -63,7 +63,7 @@ function array_code(v::AbstractVector)
     T === Bool ? 'b' : error("array type $T")
 end
 array_bytes(v::AbstractVector{Bool}) = UInt8[x ? 0x01 : 0x00 for x in v]
-array_bytes(v::AbstractVector) = reduce(vcat, [le(x) for x in v]; init=UInt8[])
+array_bytes(v::AbstractVector) = Vector{UInt8}(reinterpret(UInt8, htol.(collect(v))))
 
 function prop_bytes(p)
     if p isa FName
@@ -98,7 +98,8 @@ function prop_bytes(p)
 end
 
 function write_node!(out::Vector{UInt8}, node::FNodeT, wide::Bool)
-    props = reduce(vcat, [prop_bytes(p) for p in node.props]; init=UInt8[])
+    props = UInt8[]
+    foreach(p -> append!(props, prop_bytes(p)), node.props)
     head = wide ? 25 : 13
     pos = length(out)
     append!(out, zeros(UInt8, head))   # placeholder
@@ -2311,8 +2312,8 @@ function fbx_morph_anim_scene()
         FGeo(20, "SplitGeo", FA("Vertices", FBX_CUBE_VERTICES), FA("PolygonVertexIndex", FBX_CUBE_POLYGONS),
              FLayer("LayerElementMaterial", 0, "ByPolygon", "IndexToDirect", FA("Materials", Int32[0, 1, 0, 1, 0, 1]))),
         FMat(200, "A", "phong"), FMat(201, "B", "lambert"),
-        shape, channel, FNode("Deformer", Int64(50), FName("Deformer", "Blend"), "BlendShape"),
-        shape2, channel2, FNode("Deformer", Int64(60), FName("Deformer", "Blend2"), "BlendShape"),
+        shape, channel, FNode("Deformer", Int64(50), FName("Deformer", "Blend"), "BlendShape"; children=FNodeT[FNode("Version", Int32(100))]),
+        shape2, channel2, FNode("Deformer", Int64(60), FName("Deformer", "Blend2"), "BlendShape"; children=FNodeT[FNode("Version", Int32(100))]),
         FStack(500, "Smile"), FLayerA(501, "Base"),
         FCurveNode(100, "DeformPercent", FD("d|DeformPercent", 0)), FCurve(101, [0, 0.5, 1], [0, 100, 25]),
         FCurveNode(110, "DeformPercent", FD("d|DeformPercent", 0)), FCurve(111, [0, 2], [50, 0])]
@@ -2636,6 +2637,91 @@ const FBX_ANIMATION_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
 )
 
 
+# ---- stage 6 fixtures: mutation fuzzing and a large file ----
+# A fixed 64-bit LCG (the fixtures' generator) so every run mutates alike.
+mutable struct FBXFuzzRng
+    state::UInt64
+end
+fbx_next!(r::FBXFuzzRng) = (r.state = r.state * 0x5851f42d4c957f2d + 0x14057b7ef767814f; r.state >> 11)
+fbx_rand!(r::FBXFuzzRng, n::Integer) = Int(fbx_next!(r) % UInt64(n)) + 1     # 1:n
+
+# One mutation of `bytes`: overwrite a byte, flip a bit, delete or repeat a
+# span, insert random bytes, truncate, or overwrite a 4-byte length or
+# offset with an extreme value.
+function fbx_mutate(bytes::Vector{UInt8}, r::FBXFuzzRng)
+    b = copy(bytes)
+    n = length(b)
+    kind = fbx_rand!(r, 7)
+    i = fbx_rand!(r, n)
+    if kind == 1
+        b[i] = UInt8(fbx_next!(r) & 0xff)
+    elseif kind == 2
+        b[i] ⊻= UInt8(1) << (fbx_next!(r) % 8)
+    elseif kind == 3
+        deleteat!(b, i:min(n, i + fbx_rand!(r, 16) - 1))
+    elseif kind == 4
+        j = min(n, i + fbx_rand!(r, 16) - 1)
+        splice!(b, i:(i - 1), b[i:j])
+    elseif kind == 5
+        splice!(b, i:(i - 1), UInt8[UInt8(fbx_next!(r) & 0xff) for _ in 1:fbx_rand!(r, 8)])
+    elseif kind == 6
+        resize!(b, i - 1)
+    else
+        v = (0x00000000, 0xffffffff, 0x7fffffff, 0x80000000, UInt32(n), UInt32(n + 1))[fbx_rand!(r, 6)]
+        for k in 0:3
+            i + k <= n && (b[i + k] = UInt8((v >> (8k)) & 0xff))
+        end
+    end
+    return b
+end
+
+# The fuzz corpus: binary and ASCII files with every section the loader reads.
+function fbx_fuzz_corpus()
+    scenes = [fbx_transform_scene(1), fbx_camera_light_scene(), fbx_cube_scene(), fbx_ngon_scene(), fbx_morph_scene(),
+              fbx_nurbs_scene(), fbx_material_scene(), fbx_skin_scene(), fbx_anim_scene(), fbx_morph_anim_scene()]
+    return vcat([fbx_binary(s) for s in scenes], [fbx_ascii(s) for s in scenes],
+                [fbx_binary(fbx_cube_scene(); version=7500), fbx_binary(fbx_large_scene(3))])
+end
+
+# Parse `bytes`; nothing when it loads or raises ArgumentError, else the error.
+function fbx_unexpected_error(bytes, base)
+    try
+        Diff3D.parse_fbx(bytes; base_path=base)
+    catch err
+        err isa ArgumentError && return nothing
+        return err
+    end
+    return nothing
+end
+
+# A large binary file: a grid mesh of `n` x `n` quads with normals, UVs and
+# a material layer, zlib-compressed arrays (stored blocks), and an animated
+# model.
+function fbx_large_scene(n::Int)
+    v = Float64[]
+    for j in 0:n, i in 0:n
+        append!(v, (i / n, j / n, 0.25 * sin(i + j)))
+    end
+    poly = Int32[]
+    for j in 0:(n - 1), i in 0:(n - 1)
+        a = Int32(j * (n + 1) + i)
+        append!(poly, (a, a + 1, a + n + 2, ~(a + n + 1)))
+    end
+    nv = length(poly)
+    geo = FGeo(10, "Grid", FA("Vertices", FZ(v)), FA("PolygonVertexIndex", FZ(poly)),
+        FLayer("LayerElementNormal", 0, "ByPolygonVertex", "Direct", FA("Normals", FZ(repeat(Float64[0, 0, 1], nv)))),
+        FLayer("LayerElementUV", 0, "ByVertice", "Direct", FA("UV", FZ(Float64[x for k in 1:3:length(v) for x in (v[k], v[k + 1])]))),
+        FLayer("LayerElementMaterial", 0, "ByPolygon", "IndexToDirect", FA("Materials", FZ(Int32[k % 2 for k in 0:(n * n - 1)]))))
+    keys = collect(range(0, 10; length=max(2, n)))
+    fbx_file(FNodeT[FModel(1, "Grid", "Mesh"), geo, FMat(200, "A", "phong"), FMat(201, "B", "lambert"),
+                    FStack(500, "Take"), FLayerA(501, "Base"), FCurveNode(100, "T", FD("d|X", 0)),
+                    FNode("AnimationCurve", Int64(101), FName("AnimCurve", ""), "";
+                          children=FNodeT[FA("KeyTime", FZ(fbx_ticks(keys))), FA("KeyValueFloat", FZ(Float32.(sin.(keys))))])],
+             FNodeT[FC("OO", 1, 0), FC("OO", 10, 1), FC("OO", 200, 1), FC("OO", 201, 1), FC("OO", 501, 500),
+                    FC("OO", 100, 501), FC("OP", 100, 1, "Lcl Translation"), FC("OP", 101, 100, "d|X")])
+end
+
+
 # Oracle: three.js r186 BinaryParser/TextParser (FBXLoader.js:3452-4348) run
 # under Node on the same bytes; each hash is SHA-256 of JSON.stringify(FBXTree).
 @testset "FBX binary and ASCII readers build three.js's FBXTree" begin
@@ -2656,8 +2742,11 @@ const FBX_ANIMATION_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
           "780c0cea3203d500dac173d833559de18c01f445a0784ab7ada8f3145486dbd4"
     bom = "﻿; c\nFBXHeaderExtension:  {\n\tFBXVersion: 7400\n}\nObjects:  {\n\tModel: 1, \"Model::Ünï\", \"Null\" {\n\t}\n}\n"
     @test fbx_tree_sha(codeunits(bom)) == "76e049af7668cc6d341395eb73f74df7ef367c3087ca24e9499df712fd112650"
-    # endOfContent (FBXLoader.js:3815-3835) stops 176 bytes before the end of a short file.
-    @test fbx_tree_sha(fbx_binary(sample)[1:300]) == "29952ae7665e90971162544922289696723e50fd434bfcc65065ee01484fcf46"
+    # endOfContent (FBXLoader.js:3815-3835) stops 176 bytes before the end of
+    # a short file, so three.js reads this 300-byte prefix as the tree of its
+    # first nodes (SHA-256 29952ae7...fcf46 under Node). Diff3D-only: the
+    # null record that closes the node list is missing, so it is truncated.
+    @test_throws ArgumentError Diff3D._fbx_parse_tree(fbx_binary(sample)[1:300])
 
     # Readable spot checks of the same trees (values printed by three.js).
     t = Diff3D._fbx_parse_tree(fbx_binary(sample))
@@ -3145,4 +3234,89 @@ end
         FNode("Objects"; children=map(o -> (o.name == "Deformer" && o.props[1] == 51) ?
             FNode("Deformer", Int64(51), FName("SubDeformer", ""), "BlendShapeChannel"; children=o.children) : o, n.children))
     end)
+end
+
+
+# ---- stage 6: hostile input and running time ----
+@testset "FBX loader raises ArgumentError on truncated and mutated files" begin
+    dir = mktempdir()
+    write(joinpath(dir, "ext.png"), FBX_EXTERNAL_PNG)
+    fbx_scene_rejects_in(bytes, base) = (try Diff3D.parse_fbx(bytes; base_path=base); false catch err; err isa ArgumentError end)
+    # A binary prefix that cuts a node record raises: three.js's DataView
+    # reads past the end throw (BinaryReader, FBXLoader.js:4110-4350). One cut
+    # within the 176 bytes after a top-level node ends three.js's node loop
+    # early (endOfContent, 3815-3835), and three.js returns the nodes before
+    # the cut (2 such prefixes of the cube file, 4 of the material file and 7 of the animation file, under
+    # Node); Diff3D-only: the null record that closes the node list is
+    # missing there, which is an error. A cut in the footer, after that null
+    # record, loads.
+    for scene in (fbx_cube_scene(), fbx_material_scene(), fbx_anim_scene())
+        b = fbx_binary(scene)
+        @test all(L -> fbx_scene_rejects_in(b[1:L], dir), 0:(length(b) - 190))
+        @test all(L -> fbx_unexpected_error(b[1:L], dir) === nothing, (length(b) - 189):(length(b) - 161))
+        @test all(L -> !fbx_scene_rejects_in(b[1:L], dir), (length(b) - 160):length(b))
+    end
+    # An ASCII prefix may be a complete smaller file; any other raises.
+    a = fbx_ascii(fbx_material_scene())
+    @test all(L -> fbx_unexpected_error(a[1:L], dir) === nothing, 0:length(a))
+    # A fixed-seed mutation loop over binary and ASCII files with every
+    # section the loader reads: each mutant loads or raises ArgumentError.
+    corpus = fbx_fuzz_corpus()
+    @test all(b -> fbx_unexpected_error(b, dir) === nothing, corpus)
+    r = FBXFuzzRng(20261129)
+    failures = Any[]
+    for round in 1:20000
+        b = corpus[fbx_rand!(r, length(corpus))]
+        for _ in 1:fbx_rand!(r, 3)
+            b = fbx_mutate(b, r)
+            isempty(b) && break
+        end
+        e = fbx_unexpected_error(b, dir)
+        e === nothing || push!(failures, (round, e))
+    end
+    @test isempty(failures)
+    # Diff3D-only: three.js resamples a rotation span in span / 180 steps, a
+    # loop that never ends for 1e30 degrees (3400-3432); Diff3D bounds it.
+    t = Diff3D.parse_fbx(fbx_binary(fbx_one_curve("R", "d|X", [0, 1], [0, 1e30]; prop="Lcl Rotation"))).animations[1].tracks[1]
+    @test length(t.times) == 361
+end
+
+@testset "FBX loader time and memory grow linearly with the file" begin
+    flat(n) = fbx_file(FNodeT[FModel(k, "N$k", "Null", FV("Lcl Translation", k, 0, 0)) for k in 1:n], FNodeT[FC("OO", k, 0) for k in 1:n])
+    function bones(n)
+        objs = FNodeT[FModel(1, "Body", "Mesh"),
+                      FGeo(10, "G", FA("Vertices", repeat(Float64[0, 0, 0, 1, 0, 0, 0, 1, 0], n)),
+                           FA("PolygonVertexIndex", Int32[x for k in 0:(n - 1) for x in (3k, 3k + 1, ~(3k + 2))])),
+                      FNode("Deformer", Int64(20), FName("Deformer", "Skin"), "Skin"; children=FNodeT[FNode("Version", Int32(101))])]
+        conns = FNodeT[FC("OO", 1, 0), FC("OO", 10, 1), FC("OO", 20, 10)]
+        for k in 1:n
+            push!(objs, FModel(1000 + k, "B$k", "LimbNode"))
+            push!(objs, FNode("Deformer", Int64(100000 + k), FName("SubDeformer", "C$k"), "Cluster";
+                              children=FNodeT[FA("Indexes", Int32[3(k - 1), 3(k - 1) + 1, 3(k - 1) + 2]), FA("Weights", Float64[1, 1, 1]),
+                                              FA("TransformLink", fbx_link(0, k, 0, 0))]))
+            push!(conns, FC("OO", 1000 + k, k == 1 ? 0 : 999 + k), FC("OO", 100000 + k, 20), FC("OO", 1000 + k, 100000 + k))
+        end
+        fbx_file(objs, conns)
+    end
+    function keys(n)
+        fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FLayerA(501, "Base"),
+                        FCurveNode(100, "R", FD("d|X", 0), FD("d|Y", 0)),
+                        FCurve(101, collect(0:(n - 1)) ./ 30, [10 * sin(k) for k in 0:(n - 1)]),
+                        FCurve(102, (collect(0:(n - 1)) .+ 0.5) ./ 30, [10 * cos(k) for k in 0:(n - 1)])],
+                 FNodeT[FC("OO", 1, 0), FC("OO", 501, 500), FC("OO", 100, 501), FC("OP", 100, 1, "Lcl Rotation"),
+                        FC("OP", 101, 100, "d|X"), FC("OP", 102, 100, "d|Y")])
+    end
+    # Four times the content: a grid of 2n x 2n quads, or 4n models, bones or
+    # keys. Allocation is deterministic; time, on a shared machine, gets a
+    # loose bound (linear is 4, quadratic 16).
+    for (small, large) in ((fbx_large_scene(40), fbx_large_scene(80)), (flat(500), flat(2000)),
+                           (bones(150), bones(600)), (keys(1000), keys(4000)))
+        b1, b4 = fbx_binary(small), fbx_binary(large)
+        Diff3D.parse_fbx(b1); Diff3D.parse_fbx(b4)
+        m1, m4 = (@allocated Diff3D.parse_fbx(b1)), (@allocated Diff3D.parse_fbx(b4))
+        t1 = minimum(@elapsed(Diff3D.parse_fbx(b1)) for _ in 1:3)
+        t4 = minimum(@elapsed(Diff3D.parse_fbx(b4)) for _ in 1:3)
+        @test m4 / m1 < 6
+        @test t4 / t1 < 10
+    end
 end

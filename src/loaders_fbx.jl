@@ -413,9 +413,19 @@ function _fbx_parse_binary(bytes::Vector{UInt8})
     version = _fbx_u32(r)
     version < 6400 && _fbx_error("FBX version not supported, FileVersion: $version")
     tree = _FBXObj()
+    closed = false
     while !_fbx_end_of_content(r)
         node = _fbx_node(r, version)
-        node === nothing || _fbx_set!(tree, _fbx_name_key(node), node)
+        node === nothing ? (closed = true) : _fbx_set!(tree, _fbx_name_key(node), node)
+    end
+    # The top-level node list ends with a null record, which three.js reads
+    # only when more than the footer follows it. A file cut within 176 bytes
+    # after a top-level node has no null record there, and three.js returns
+    # the nodes before the cut (Diff3D-only: an error).
+    if !closed
+        head = version >= 7500 ? 25 : 13
+        (r.offset + head <= length(bytes) && all(iszero, view(bytes, (r.offset + 1):(r.offset + head)))) ||
+            _fbx_error("the file is truncated: its node list ends at offset $(r.offset) without the null record that closes it")
     end
     return tree
 end
@@ -1168,20 +1178,28 @@ end
 # buildSkeleton (FBXLoader.js:1104-1149): a model that a cluster links to
 # becomes a Bone; when several skins share it, each skin gets its own Bone
 # and the earlier one becomes a child of the later.
-function _fbx_build_skeleton(st::_FBXState, conn::_FBXConn, skeletons, id::Int64, name)
+# `clusters` maps a cluster id to its (skeleton, bone index) pairs in the
+# order three.js's loops over skeletons and raw bones meet them.
+function _fbx_cluster_index(skeletons)
+    clusters = Dict{Int64,Vector{Tuple{_FBXSkeleton,Int}}}()
+    for skeleton in skeletons, (i, raw) in enumerate(skeleton.raw_bones)
+        push!(get!(() -> Tuple{_FBXSkeleton,Int}[], clusters, raw.id), (skeleton, i))
+    end
+    return clusters
+end
+
+function _fbx_build_skeleton(st::_FBXState, conn::_FBXConn, clusters, id::Int64, name)
     bone = nothing
     for parent in conn.parents
-        for skeleton in skeletons
-            for (i, raw) in enumerate(skeleton.raw_bones)
-                raw.id == parent.id || continue
-                sub = bone
-                bone = Bone(; name=_fbx_model_name(name))
-                st.world[bone] = raw.transform_link
-                st.model_id[bone] = id
-                st.user_data[bone] = Dict{String,Any}("originalName" => name)
-                skeleton.bones[i] = bone
-                sub === nothing || _fbx_add!(bone, sub, "bone $id")
-            end
+        for (skeleton, i) in get(clusters, parent.id, ())
+            raw = skeleton.raw_bones[i]
+            sub = bone
+            bone = Bone(; name=_fbx_model_name(name))
+            st.world[bone] = raw.transform_link
+            st.model_id[bone] = id
+            st.user_data[bone] = Dict{String,Any}("originalName" => name)
+            skeleton.bones[i] = bone
+            sub === nothing || _fbx_add!(bone, sub, "bone $id")
         end
     end
     return bone
@@ -1191,11 +1209,12 @@ end
 function _fbx_parse_models(st::_FBXState, skeletons, geometry_map, material_map)
     models = Tuple{Int64,AbstractObject3D}[]
     index = Dict{Int64,AbstractObject3D}()
+    clusters = _fbx_cluster_index(skeletons)
     for (id, node) in _fbx_object_entries(st, "Model")
         what = "model $id"
         conn = _fbx_conn(st, id, what)
         attr_name = _fbx_get(node, "attrName")
-        model = _fbx_build_skeleton(st, conn, skeletons, id, attr_name)
+        model = _fbx_build_skeleton(st, conn, clusters, id, attr_name)
         if model === nothing
             type = _fbx_get(node, "attrType")
             model = if type == "Camera"
@@ -1814,27 +1833,34 @@ function _fbx_merged_times(curves::Dict{String,_FBXCurve})
     return unique!(sort!(times))
 end
 
-# sampleCurveValue (3311-3337): linear between keys, the end values outside.
-function _fbx_sample(c::_FBXCurve, t::Float64, initial::Float64)
-    isempty(c.times) && return initial
-    t <= c.times[1] && return c.values[1]
-    t >= c.times[end] && return c.values[end]
-    for i in 1:(length(c.times) - 1)
-        if t >= c.times[i] && t <= c.times[i + 1]
-            c.times[i] == t && return c.values[i]
-            alpha = (t - c.times[i]) / (c.times[i + 1] - c.times[i])
-            return c.values[i] * (1 - alpha) + c.values[i + 1] * alpha
-        end
-    end
-    return initial
-end
-
-# synchronizeCurve (3286-3307): an axis's values at the merged key times.
+# synchronizeCurve and sampleCurveValue (3286-3337): an axis's values at
+# the merged key times, linear between its keys and its end values outside
+# them. sampleCurveValue scans the keys from the start for each time; the
+# merged times increase, so one forward walk finds the same segment (the
+# first i with times[i] <= t <= times[i + 1]) in linear time.
 function _fbx_sync(curves::Dict{String,_FBXCurve}, axis::String, times::Vector{Float64}, initial::Float64)
     c = get(curves, axis, nothing)
     c === nothing && return fill(initial, length(times))
     length(c.times) == length(times) && return c.values
-    return [_fbx_sample(c, t, initial) for t in times]
+    isempty(c.times) && return fill(initial, length(times))
+    ct, cv = c.times, c.values
+    out = Vector{Float64}(undef, length(times))
+    i = 1
+    for (k, t) in enumerate(times)
+        if t <= ct[1]
+            out[k] = cv[1]
+        elseif t >= ct[end]
+            out[k] = cv[end]
+        else
+            # ct[i] < t <= ct[i + 1] after the walk (ct[1] < t < ct[end]).
+            while ct[i + 1] < t
+                i += 1
+            end
+            alpha = (t - ct[i]) / (ct[i + 1] - ct[i])
+            out[k] = cv[i] * (1 - alpha) + cv[i + 1] * alpha
+        end
+    end
+    return out
 end
 
 function _fbx_track(f, what::String)
@@ -1860,7 +1886,12 @@ end
 # is resampled by slerp; three.js's loop starts at t = 0, repeating the
 # previous key's time, and never adds the span's end key (3421-3432), so the
 # rotation stops short of it. Diff3D leaves out the repeat and keeps the end
-# key.
+# key. The samples all lie on the one slerp arc from the start to the end
+# key, so their number changes no rotation. three.js takes span / 180 steps,
+# a loop that never ends for a span of 1e30 degrees; Diff3D takes at most
+# _FBX_MAX_SPAN_STEPS steps, a span of 64800 degrees (180 turns). That bounds
+# the keys one key can add, so parsing stays linear in the file size.
+const _FBX_MAX_SPAN_STEPS = 360.0
 function _fbx_interpolate_rotations(times, xs, ys, zs, order::Symbol)
     out_t = Float64[times[1]]
     out_v = NTuple{3,Float64}[(_fbx_deg(xs[1]), _fbx_deg(ys[1]), _fbx_deg(zs[1]))]
@@ -1869,7 +1900,7 @@ function _fbx_interpolate_rotations(times, xs, ys, zs, order::Symbol)
         b = (xs[i], ys[i], zs[i])
         span = (abs(b[1] - a[1]), abs(b[2] - a[2]), abs(b[3] - a[3]))
         if span[1] >= 180 || span[2] >= 180 || span[3] >= 180
-            n = max(span...) / 180
+            n = min(max(span...) / 180, _FBX_MAX_SPAN_STEPS)
             q1 = quat_from_euler(_fbx_deg(a[1]), _fbx_deg(a[2]), _fbx_deg(a[3]); order=order)
             q2 = quat_from_euler(_fbx_deg(b[1]), _fbx_deg(b[2]), _fbx_deg(b[3]); order=order)
             quat_dot(q1, q2) < 0 && (q2 = _fbx_qneg(q2))
@@ -1877,8 +1908,13 @@ function _fbx_interpolate_rotations(times, xs, ys, zs, order::Symbol)
             dt = times[i] - t0
             t = 1 / n
             while t < 1
-                push!(out_t, t0 + t * dt)
-                push!(out_v, _fbx_euler_from_quat(_fbx_slerp(q1, q2, t), order))
+                # A sample whose time, stored as Float32, is that of the key
+                # before it or of the end key cannot be told from that key.
+                s = t0 + t * dt
+                if _fbx_f32v(out_t[end]) < _fbx_f32v(s) < _fbx_f32v(times[i])
+                    push!(out_t, s)
+                    push!(out_v, _fbx_euler_from_quat(_fbx_slerp(q1, q2, t), order))
+                end
                 t += 1 / n
             end
         end
