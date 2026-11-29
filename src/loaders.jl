@@ -1951,7 +1951,12 @@ blue). A quad face splits into triangles (0,1,3) and (1,2,3) as in
 `PLYLoader`; larger polygons, which `PLYLoader` drops, are fan-triangulated.
 
 Colours are read as sRGB and stored linear, as `PLYLoader` does; an integer
-channel is first divided by the maximum of its declared type. A face element
+channel is first divided by the maximum of its declared type. `PLYLoader` then
+rounds each linear value back to that integer type (`Math.round(c / scale)`,
+PLYLoader.js:636-643) and stores a normalized integer attribute, so an 8-bit
+colour reaches three.js quantised to steps of 1/255 in linear space; Diff3D
+keeps the converted value unrounded, which differs from three.js by at most
+half a step (0.5/255 for 8-bit, 0.5/65535 for 16-bit channels). A face element
 with a `texcoord` list (two values per corner) or red/green/blue properties
 gives every triangle corner its face's texture coordinate or colour; the
 geometry is then non-indexed, as `PLYLoader` makes it with `toNonIndexed`, and
