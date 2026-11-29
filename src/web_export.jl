@@ -202,6 +202,7 @@ function _validate_webgl_export_case(case::WebGLExportCase)
     _web_validate_case_clipping_planes(case.clipping_planes)
     _web_validate_camera(case.camera)
     foreach(clip -> _require_normal_blend_clip(clip, "the WebGL export"), case.animations)
+    foreach(_web_validate_pivot_tracks, case.animations)
     traverse(case.scene, o -> (o isa Union{LineObject,LineSegments,LineLoop,PointsObject} || (o isa InstancedMesh && !_instanced_triangle_drawable(o))) && o.cast_shadow && throw(ArgumentError("WebGL export does not support shadow-casting lines or points (cast_shadow=true); the CPU renderers draw them into shadow maps")))
     return nothing
 end
@@ -2435,6 +2436,30 @@ function _web_memo_world_matrix!(worlds::IdDict{AbstractObject3D,Mat4{Float64}},
     return world
 end
 
+# The viewer composes a node's matrix as T(basePosition) R S. A node with a
+# three.js `pivot` exports the translation of its local matrix,
+# position + pivot - R S pivot (Object3D.updateMatrix), which gives the same
+# matrix; `_web_validate_pivot_tracks` refuses animating its transform.
+function _web_base_position(obj::AbstractObject3D)
+    _object_pivot(obj) === nothing && return get_position(obj)
+    local_matrix = compute_local_matrix(obj)
+    return Vec3(local_matrix.e[13], local_matrix.e[14], local_matrix.e[15])
+end
+
+# An animated position, rotation or scale would move a pivoted node's
+# translation every frame, which the viewer's T R S composition cannot follow.
+function _web_validate_pivot_tracks(clip)
+    for track in clip.tracks
+        target = hasproperty(track, :target) ? track.target : nothing
+        target isa AbstractObject3D && hasproperty(track, :property) || continue
+        _object_pivot(target) === nothing && continue
+        track.property in (:position, :rotation, :quaternion, :scale) &&
+            throw(ArgumentError("WebGL export cannot animate the $(track.property) of an object " *
+                                "with a pivot (clip $(repr(clip.name))); the CPU renderers can"))
+    end
+    return nothing
+end
+
 function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
                               worlds::IdDict{AbstractObject3D,Mat4{Float64}}=
                                   IdDict{AbstractObject3D,Mat4{Float64}}())
@@ -2453,7 +2478,7 @@ function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_matrix, num_buf)
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(bone), num_buf)
+    _js_write_vec(io, _web_base_position(bone), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")
@@ -2790,7 +2815,7 @@ function _web_write_transform_node_json(io::IO, obj::AbstractObject3D,
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_world, num_buf)
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(obj), num_buf)
+    _js_write_vec(io, _web_base_position(obj), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")
@@ -3124,7 +3149,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         write(io, ']')
     end
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(transform_obj), num_buf)
+    _js_write_vec(io, _web_base_position(transform_obj), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")

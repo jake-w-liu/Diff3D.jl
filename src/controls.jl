@@ -8870,11 +8870,12 @@ end
     find_node(root, node_name) -> object or nothing
 
 The object a track's node name addresses under `root` (three.js
-`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."` or
-`root`'s name; else the bone of that name in a `SkinnedMesh` root's
-skeleton; else the first object of that name in a depth-first, pre-order
-walk of `root`'s descendants; else `nothing`. Diff3D objects have no uuid,
-so three.js's uuid matches have no counterpart.
+`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."`,
+`root`'s name or its [`object_uuid`](@ref); else the bone of that name in a
+`SkinnedMesh` root's skeleton; else the first object of that name or UUID in
+a depth-first, pre-order walk of `root`'s descendants; else `nothing`. A node
+whose UUID was never read or assigned matches no UUID (the search does not
+create one).
 """
 find_node(root::AbstractObject3D, node_name::Union{Nothing,AbstractString}) =
     node_name === nothing ? root : _find_track_node(root, String(node_name))
@@ -8895,7 +8896,7 @@ offsets to them. An [`AnimationActionMixer`](@ref) action plays a clip with
 the clip's blend mode by default; `AnimationMixer`, `save_gltf` and the WebGL
 export apply clip values directly and reject additive clips.
 """
-struct AnimationClip
+struct AnimationClip <: _AbstractAnimationClip
     name::String
     duration::Float64
     tracks::Vector{AbstractKeyframeTrack}

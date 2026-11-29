@@ -4718,7 +4718,15 @@ function _uz_transform!(w::_UZExport, node::_UZNode, obj)
     p, s = get_position(obj), get_scale(obj)
     q = _uz_quaternion(obj)
     tracks = get(w.tracks, obj, nothing)
-    if tracks === nothing
+    # USDZExporter.js:635-693: a pivot is written as static
+    # `translate:pivot` ops around the orient and scale ops.
+    pivot = _object_pivot(obj)
+    if pivot !== nothing
+        all(isfinite, (pivot.x, pivot.y, pivot.z)) ||
+            _uz_error("$(nameof(typeof(obj))) $(repr(_uz_get(obj, :name, ""))) has a pivot that is not finite")
+        obj isa AbstractCamera && !obj.rotation_driven && _throw_camera_aim_pivot(obj)
+    end
+    if tracks === nothing && pivot === nothing
         e = _uz_compose(p, q, s)
         row(o) = "($(_uz_num(e[o + 1])), $(_uz_num(e[o + 2])), $(_uz_num(e[o + 3])), $(_uz_num(e[o + 4])))"
         _uz_prop!(node, "matrix4d xformOp:transform = ( $(row(0)), $(row(4)), $(row(8)), $(row(12)) )")
@@ -4726,13 +4734,20 @@ function _uz_transform!(w::_UZExport, node::_UZNode, obj)
         return node
     end
     fps = w.fps
+    tracks === nothing && (tracks = Dict{String,Any}())
     haskey(tracks, "position") ? _uz_prop!(node, _uz_vec3_samples("xformOp:translate", tracks["position"], fps)) :
         _uz_prop!(node, "float3 xformOp:translate = ($(_uz_p7(p.x)), $(_uz_p7(p.y)), $(_uz_p7(p.z)))")
+    pivot === nothing ||
+        _uz_prop!(node, "float3 xformOp:translate:pivot = ($(_uz_p7(pivot.x)), $(_uz_p7(pivot.y)), $(_uz_p7(pivot.z)))")
     haskey(tracks, "quaternion") ? _uz_prop!(node, _uz_quat_samples(tracks["quaternion"], fps)) :
         _uz_prop!(node, "quatf xformOp:orient = ($(_uz_p7(q.w)), $(_uz_p7(q.x)), $(_uz_p7(q.y)), $(_uz_p7(q.z)))")
     haskey(tracks, "scale") ? _uz_prop!(node, _uz_vec3_samples("xformOp:scale", tracks["scale"], fps)) :
         _uz_prop!(node, "float3 xformOp:scale = ($(_uz_p7(s.x)), $(_uz_p7(s.y)), $(_uz_p7(s.z)))")
-    _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+    if pivot === nothing
+        _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+    else
+        _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:translate:pivot\", \"xformOp:orient\", \"xformOp:scale\", \"!invert!xformOp:translate:pivot\"]")
+    end
     return node
 end
 

@@ -2992,7 +2992,8 @@ function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
                          _displaced_geometry(_mesh_geometry(mesh), material), material,
                          mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
                          Float64[], String[], mesh.render_order,
-                         mesh._render_group_order)
+                         mesh._render_group_order, Layers(),
+                         getfield(mesh, :_object3d))
     end
     return meshes
 end
