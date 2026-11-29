@@ -3268,10 +3268,16 @@ end
 
 # Gather `size`-wide items of a primvar at the given 0-based item indices.
 function _uc_gather(data, src::AbstractVector{Int}, size::Int, what::AbstractString)
-    out = Vector{Float64}(undef, length(src) * size)
     n = _uc_len(data)
+    # Every item is checked before the output is allocated, so a declared
+    # item size (elementSize) larger than the data allocates nothing.
+    size >= 1 || _usd_error("$what: the item size $size is not positive")
+    items = n ÷ size                      # (s + 1) * size <= n without overflow
+    for s in src
+        (0 <= s < items) || _usd_error("$what: item $s is outside its $items items")
+    end
+    out = Vector{Float64}(undef, length(src) * size)
     for (k, s) in enumerate(src)
-        (s >= 0 && (s + 1) * size <= n) || _usd_error("$what: item $s is outside its $(n ÷ max(size, 1)) items")
         for j in 1:size
             x = _uc_f32(_uc_num(data, s * size + j - 1, what))
             isfinite(x) || _usd_error("$what: item $s is not finite as a float")
@@ -4299,8 +4305,11 @@ end
 Compose a USD layer (`.usda` text, `.usdc` crate, or `.usdz` archive, told
 apart by content as three.js r186 `USDLoader.parse` does) into a
 [`USDAsset`](@ref). `base_path` is the directory that references and
-textures of a standalone layer resolve against; for an archive they resolve
-inside it, against the directory of its first entry (the root layer).
+textures of a standalone layer resolve against; with the default `""` a
+standalone layer reads nothing from the disk (its references to other
+files are not composed and its textures are reported missing). For an
+archive they resolve inside it, against the directory of its first entry
+(the root layer), and the disk is never read.
 
 Read as three.js r186 reads them: prims in layer order with active variant
 selections; references and payloads to layers of the archive (a single

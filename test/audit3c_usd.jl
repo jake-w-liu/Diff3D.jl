@@ -3098,3 +3098,28 @@ end
     m = Diff3D.quat_to_mat4(r) * Diff3D._uc_scale_mat(-1.0, -2.0, -3.0)
     @test isapprox(collect(m.e), [-1, 0, 0, 0, 0, -2, 0, 0, 0, 0, -3, 0, 0, 0, 0, 1]; atol=1e-12)
 end
+
+@testset "USD review: an elementSize past the data allocates nothing" begin
+    # Found by mutation fuzzing: a 6 KB archive whose jointIndices declared a
+    # huge elementSize allocated 3 GB before its items were found missing.
+    # The items are checked first; an elementSize near 2^63 cannot overflow
+    # the check.
+    skin(es) = """#usda 1.0
+        def SkelRoot "R" {
+            def Skeleton "S" { uniform token[] joints = ["a"] }
+            def Mesh "M" (prepend apiSchemas = ["SkelBindingAPI"]) {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                int[] primvars:skel:jointIndices = [0, 0, 0] (elementSize = $es interpolation = "vertex")
+                float[] primvars:skel:jointWeights = [1, 1, 1] (elementSize = $es interpolation = "vertex")
+                rel skel:skeleton = </R/S>
+            }
+        }"""
+    for es in ("400000000", "4611686018427387904")
+        @test_throws ArgumentError _usdt_parse(skin(es))
+        bytes = @allocated try _usdt_parse(skin(es)) catch end
+        @test bytes < 50_000_000
+    end
+    @test _usdt_find(_usdt_parse(skin("1")).scene, "M") isa Diff3D.SkinnedMesh
+end
