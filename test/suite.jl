@@ -15980,14 +15980,18 @@ end
             mixer_set_time!(mixer, 0.5)
             @test target.position.x ≈ 1.0
             @test target.position.y ≈ 0.0
-            @test target.rotation.y ≈ pi/4 atol=1e-9
+            # The rotation keys are stored as Float32 and kept as decoded, as
+            # three.js GLTFLoader keeps them (it does not re-normalise keys):
+            # three.js r186 samples this rotation as 0.7853981563084851.
+            @test target.rotation.y ≈ 0.7853981563084851 atol=1e-12
             @test target.scale.x ≈ 1.0
             mixer_set_time!(mixer, 1.5)
             @test target.position.x ≈ 3.0
             @test target.scale.x ≈ 2.0
             p = mat4_transform_point(compute_world_matrix(target), Vec3(1.0,0.0,0.0))
-            @test p.x ≈ target.position.x - sqrt(2.0) atol=1e-9
-            @test p.z ≈ -sqrt(2.0) atol=1e-9
+            # Float32 keys leave the quaternion non-unit by about 1e-8.
+            @test p.x ≈ target.position.x - sqrt(2.0) atol=5e-8
+            @test p.z ≈ -sqrt(2.0) atol=5e-8
         end
 
         @testset "load_gltf_asset STEP rotation animation" begin
@@ -34327,3 +34331,4 @@ include("deepdebug_real_files.jl")
 include("audit3c_core_data.jl")
 include("deepdebug_cpu_pipeline.jl")
 include("audit3c_animation_complete.jl")
+include("deepdebug_loader_fixes.jl")

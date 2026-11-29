@@ -164,6 +164,7 @@ MeshPhysicalMaterial
 MeshStandardMaterial
 MeshSurfaceSampler
 MeshToonMaterial
+MissingTexture
 MorphWeightsKeyframeTrack
 NURBSCurve
 NURBSCurveGeometry
