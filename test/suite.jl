@@ -11665,13 +11665,13 @@ end
         helper_mesh = Mesh(BoxGeometry(width=2.0,height=2.0,depth=2.0), MeshBasicMaterial())
         bh = BoxHelper(helper_mesh)
         @test bh.geometry.n_vertices == 24                       # 12 edges × 2 verts
-        # Julia 1.13/1.10 account 1,456/2,144 bytes. Since 2.1 the helper's
-        # line object carries a render order (16 bytes) and its material the
-        # blending state (96 bytes); 2.0 accounted 2,032 bytes on Julia 1.10.
-        @test_opt_alloc 2176 BoxHelper(helper_mesh)
+        # Julia 1.13/1.10 account 1,424/2,064 bytes. Since 2.1 the helper's
+        # line object carries a render order and its material the blending
+        # state (96 bytes); 2.0 accounted 2,032 bytes on Julia 1.10.
+        @test_opt_alloc 2096 BoxHelper(helper_mesh)
         helper_camera = PerspectiveCamera()
         @test CameraHelper(helper_camera).geometry.n_vertices == 24
-        @test_opt_alloc 2176 CameraHelper(helper_camera)
+        @test_opt_alloc 2096 CameraHelper(helper_camera)
         # DirectionalLightHelper.js: a 4-segment light plane plus the target
         # line; PointLightHelper.js: SphereGeometry(r, 4, 2) wireframe, 8
         # triangles of 3 edges.
@@ -34299,3 +34299,4 @@ include("audit3c_loaders_more.jl")
 include("audit3c_fbx.jl")
 include("audit3c_usd.jl")
 include("deepdebug_real_files.jl")
+include("audit3c_core_data.jl")
