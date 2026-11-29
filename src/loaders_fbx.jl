@@ -1614,17 +1614,363 @@ function _fbx_bind_skeletons!(st::_FBXState, skeletons, geometry_map, index)
     return nothing
 end
 
-# ========================== Not read yet ==========================
-# Animation follows in a later commit; until then a file that has it is
-# rejected.
+# ========================== Animation ==========================
+# AnimationParser (FBXLoader.js:2627-3445). Tracks hold their target object,
+# as Diff3D tracks do, where three.js names it ("modelName.position") and
+# binds the first object of that name; a file with two models of one name
+# animates each model here.
 
-function _fbx_pending(st::_FBXState, kind::String)
-    _fbx_objects_of(st, kind) === nothing || _fbx_error("Objects.$kind is not read yet")
-    return Dict{Int64,Any}()
+# convertFBXTimeToSeconds (4419-4423): FBX time is in 1/46186158000 s.
+const _FBX_TICKS_PER_SECOND = 46186158000.0
+
+struct _FBXCurve
+    times::Vector{Float64}    # seconds
+    values::Vector{Float64}
 end
-function _fbx_parse_animations(st::_FBXState)
-    _fbx_pending(st, "AnimationCurve")
-    return AnimationClip[]
+
+struct _FBXCurveNode
+    attr::String
+    curves::Dict{String,_FBXCurve}   # "x", "y", "z" or "morph"
+end
+
+# One entry of a layer (parseAnimationLayers, 2768-2907): a curve node and
+# the model it animates; morph_name is the blend shape channel's name for a
+# DeformPercent curve node and nothing for a transform one.
+struct _FBXLayerEntry
+    model_id::Int64
+    node::_FBXCurveNode
+    morph_name::Union{Nothing,String}
+end
+
+# KeyTime and KeyValueFloat of an AnimationCurve (parseAnimationCurves,
+# 2713-2764). Diff3D's tracks need increasing key times and finite values,
+# which three.js does not check.
+function _fbx_curve(id::Int64, node::_FBXObj)
+    what = "animation curve $id"
+    kt = _fbx_array_of(node, "KeyTime", what)
+    kv = _fbx_array_of(node, "KeyValueFloat", what)
+    length(kt) == length(kv) || _fbx_error("$what has $(length(kt)) key times but $(length(kv)) values")
+    times = Vector{Float64}(undef, length(kt))
+    values = Vector{Float64}(undef, length(kv))
+    for i in eachindex(kt)
+        t = _fbx_number(kt[i])
+        v = _fbx_number(kv[i])
+        (t !== nothing && isfinite(t)) || _fbx_error("$what has a key time that is not a finite number")
+        (v !== nothing && isfinite(v)) || _fbx_error("$what has a key value that is not a finite number")
+        times[i] = t / _FBX_TICKS_PER_SECOND
+        values[i] = v
+        i > 1 && times[i] <= times[i - 1] && _fbx_error("$what has key times that do not increase")
+    end
+    return _FBXCurve(times, values)
+end
+
+# parseAnimationCurveNodes and parseAnimationCurves (2680-2764).
+function _fbx_curve_nodes(st::_FBXState)
+    nodes = Dict{Int64,_FBXCurveNode}()
+    for (id, node) in _fbx_object_entries(st, "AnimationCurveNode")
+        attr = _fbx_get(node, "attrName")
+        attr isa String || _fbx_error("animation curve node $id has no name")
+        # attrName.match( /S|R|T|DeformPercent/ ) (2690).
+        any(c -> c in ('S', 'R', 'T'), attr) || occursin("DeformPercent", attr) || continue
+        nodes[id] = _FBXCurveNode(attr, Dict{String,_FBXCurve}())
+    end
+    for (id, node) in _fbx_object_entries(st, "AnimationCurve")
+        curve = _fbx_curve(id, node)
+        conn = get(st.conns, id, nothing)
+        conn === nothing && continue
+        isempty(conn.parents) && continue
+        parent = conn.parents[1]
+        rel = parent.relationship
+        rel isa String || _fbx_error("animation curve $id is connected to $(parent.id) without a property name")
+        axis = occursin('X', rel) ? "x" : occursin('Y', rel) ? "y" : occursin('Z', rel) ? "z" :
+               occursin("DeformPercent", rel) ? "morph" : nothing
+        axis === nothing && continue
+        # three.js throws a TypeError for an X, Y or Z curve of a curve node
+        # it did not keep (2743); such a node animates a property three.js
+        # does not read (Visibility, a light's Color), so it is skipped here,
+        # as three.js skips a DeformPercent curve (2753).
+        cn = get(nodes, parent.id, nothing)
+        cn === nothing && continue
+        cn.curves[axis] = curve
+    end
+    return nodes
+end
+
+function _fbx_first_parent(st::_FBXState, id::Int64, what::String)
+    c = _fbx_conn(st, id, what)
+    isempty(c.parents) && _fbx_error("$what has no parent")
+    return c.parents[1].id
+end
+
+# parseAnimationLayers (2768-2907).
+function _fbx_animation_layers(st::_FBXState, nodes)
+    layers = Dict{Int64,Vector{_FBXLayerEntry}}()
+    for (lid, _) in _fbx_object_entries(st, "AnimationLayer")
+        entries = _FBXLayerEntry[]
+        layers[lid] = entries
+        conn = get(st.conns, lid, nothing)
+        conn === nothing && continue
+        for child in conn.children
+            cn = get(nodes, child.id, nothing)
+            cn === nothing && continue
+            what = "animation curve node $(child.id)"
+            parents = [p for p in _fbx_conn(st, child.id, what).parents if p.relationship !== nothing]
+            isempty(parents) && continue
+            if any(k -> haskey(cn.curves, k), ("x", "y", "z"))
+                model_id = parents[1].id
+                # "Encountered a unused curve" (2810-2813).
+                _fbx_object(st, "Model", model_id) === nothing && continue
+                push!(entries, _FBXLayerEntry(model_id, cn, nothing))
+            elseif haskey(cn.curves, "morph")
+                channel = parents[1].id
+                morpher = _fbx_first_parent(st, channel, "blend shape channel $channel")
+                geo = _fbx_first_parent(st, morpher, "blend shape $morpher")
+                model_id = _fbx_first_parent(st, geo, "geometry $geo")
+                _fbx_object(st, "Model", model_id) === nothing &&
+                    _fbx_error("$what animates blend shape channel $channel, whose geometry $geo is not under a model")
+                deformer = _fbx_object(st, "Deformer", channel)
+                deformer === nothing && _fbx_error("$what animates $channel, which is not a blend shape channel")
+                name = _fbx_get(deformer, "attrName")
+                name isa String || _fbx_error("blend shape channel $channel has no name to find its morph target by")
+                push!(entries, _FBXLayerEntry(model_id, cn, name))
+            end
+        end
+    end
+    return layers
+end
+
+# Quaternion.multiplyQuaternions, Quaternion.slerp and
+# Euler.setFromQuaternion of three.js r186 with its operation order, so the
+# Float32 key values come out the same.
+_fbx_qmul(a::Quaternion{Float64}, b::Quaternion{Float64}) = Quaternion(
+    a.x * b.w + a.w * b.x + a.y * b.z - a.z * b.y,
+    a.y * b.w + a.w * b.y + a.z * b.x - a.x * b.z,
+    a.z * b.w + a.w * b.z + a.x * b.y - a.y * b.x,
+    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+_fbx_qneg(q::Quaternion{Float64}) = Quaternion(-q.x, -q.y, -q.z, -q.w)
+
+function _fbx_slerp(a::Quaternion{Float64}, b::Quaternion{Float64}, t::Float64)
+    x, y, z, w = b.x, b.y, b.z, b.w
+    d = quat_dot(a, b)
+    if d < 0
+        x, y, z, w = -x, -y, -z, -w
+        d = -d
+    end
+    s = 1 - t
+    if d < 0.9995
+        theta = acos(d)
+        sn = sin(theta)
+        s = sin(s * theta) / sn
+        t = sin(t * theta) / sn
+        return Quaternion(a.x * s + x * t, a.y * s + y * t, a.z * s + z * t, a.w * s + w * t)
+    end
+    q = Quaternion(a.x * s + x * t, a.y * s + y * t, a.z * s + z * t, a.w * s + w * t)
+    l = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    l == 0 && return Quaternion(0.0, 0.0, 0.0, 1.0)
+    l = 1 / l
+    return Quaternion(q.x * l, q.y * l, q.z * l, q.w * l)
+end
+
+function _fbx_euler_from_quat(q::Quaternion{Float64}, order::Symbol)
+    x, y, z, w = q.x, q.y, q.z, q.w
+    x2, y2, z2 = x + x, y + y, z + z
+    xx, xy, xz = x * x2, x * y2, x * z2
+    yy, yz, zz = y * y2, y * z2, z * z2
+    wx, wy, wz = w * x2, w * y2, w * z2
+    m11, m12, m13 = 1 - (yy + zz), xy - wz, xz + wy
+    m21, m22, m23 = xy + wz, 1 - (xx + zz), yz - wx
+    m31, m32, m33 = xz - wy, yz + wx, 1 - (xx + yy)
+    lim = 0.9999999
+    if order === :XYZ
+        b = asin(clamp(m13, -1.0, 1.0))
+        return abs(m13) < lim ? (atan(-m23, m33), b, atan(-m12, m11)) : (atan(m32, m22), b, 0.0)
+    elseif order === :YXZ
+        a = asin(-clamp(m23, -1.0, 1.0))
+        return abs(m23) < lim ? (a, atan(m13, m33), atan(m21, m22)) : (a, atan(-m31, m11), 0.0)
+    elseif order === :ZXY
+        a = asin(clamp(m32, -1.0, 1.0))
+        return abs(m32) < lim ? (a, atan(-m31, m33), atan(-m12, m22)) : (a, 0.0, atan(m21, m11))
+    elseif order === :ZYX
+        b = asin(-clamp(m31, -1.0, 1.0))
+        return abs(m31) < lim ? (atan(m32, m33), b, atan(m21, m11)) : (0.0, b, atan(-m12, m22))
+    elseif order === :YZX
+        c = asin(clamp(m21, -1.0, 1.0))
+        return abs(m21) < lim ? (atan(-m23, m22), atan(-m31, m11), c) : (0.0, atan(m13, m33), c)
+    else  # :XZY
+        c = asin(-clamp(m12, -1.0, 1.0))
+        return abs(m12) < lim ? (atan(m32, m22), atan(m13, m11), c) : (atan(-m23, m33), 0.0, c)
+    end
+end
+
+_fbx_f32v(v::Float64) = Float64(Float32(v))
+_fbx_deg(v::Float64) = v * (π / 180)
+
+# getTimesForAllAxes (3182-3220): the sorted, distinct key times of the axes.
+function _fbx_merged_times(curves::Dict{String,_FBXCurve})
+    times = Float64[]
+    for k in ("x", "y", "z")
+        haskey(curves, k) && append!(times, curves[k].times)
+    end
+    return unique!(sort!(times))
+end
+
+# sampleCurveValue (3311-3337): linear between keys, the end values outside.
+function _fbx_sample(c::_FBXCurve, t::Float64, initial::Float64)
+    isempty(c.times) && return initial
+    t <= c.times[1] && return c.values[1]
+    t >= c.times[end] && return c.values[end]
+    for i in 1:(length(c.times) - 1)
+        if t >= c.times[i] && t <= c.times[i + 1]
+            c.times[i] == t && return c.values[i]
+            alpha = (t - c.times[i]) / (c.times[i + 1] - c.times[i])
+            return c.values[i] * (1 - alpha) + c.values[i + 1] * alpha
+        end
+    end
+    return initial
+end
+
+# synchronizeCurve (3286-3307): an axis's values at the merged key times.
+function _fbx_sync(curves::Dict{String,_FBXCurve}, axis::String, times::Vector{Float64}, initial::Float64)
+    c = get(curves, axis, nothing)
+    c === nothing && return fill(initial, length(times))
+    length(c.times) == length(times) && return c.values
+    return [_fbx_sample(c, t, initial) for t in times]
+end
+
+function _fbx_track(f, what::String)
+    return _fmt_with_context(f, "FBX: $what")
+end
+
+# generateVectorTrack (3064-3070). three.js fills an axis between its keys
+# with its last key (getKeyframeTrackValues, 3224-3280), or with the model's
+# value before its first key; Diff3D interpolates each axis between its keys
+# and holds its end keys outside them, as FBX curves are evaluated and as
+# three.js itself does for rotations (synchronizeCurve).
+function _fbx_vector_track(obj, curves, initial::Vec3{Float64}, property::Symbol, what::String)
+    # KeyframeTrack throws for a track with no keys, as three.js does.
+    times = _fbx_merged_times(curves)
+    xs = _fbx_sync(curves, "x", times, initial.x)
+    ys = _fbx_sync(curves, "y", times, initial.y)
+    zs = _fbx_sync(curves, "z", times, initial.z)
+    values = [Vec3(_fbx_f32v(xs[i]), _fbx_f32v(ys[i]), _fbx_f32v(zs[i])) for i in eachindex(times)]
+    return _fbx_track(() -> KeyframeTrack(obj, property, _fbx_f32v.(times), values, :linear), "$what $property track")
+end
+
+# interpolateRotations (3343-3445). A span of 180 degrees or more on an axis
+# is resampled by slerp; three.js's loop starts at t = 0, repeating the
+# previous key's time, and never adds the span's end key (3421-3432), so the
+# rotation stops short of it. Diff3D leaves out the repeat and keeps the end
+# key.
+function _fbx_interpolate_rotations(times, xs, ys, zs, order::Symbol)
+    out_t = Float64[times[1]]
+    out_v = NTuple{3,Float64}[(_fbx_deg(xs[1]), _fbx_deg(ys[1]), _fbx_deg(zs[1]))]
+    for i in 2:length(times)
+        a = (xs[i - 1], ys[i - 1], zs[i - 1])
+        b = (xs[i], ys[i], zs[i])
+        span = (abs(b[1] - a[1]), abs(b[2] - a[2]), abs(b[3] - a[3]))
+        if span[1] >= 180 || span[2] >= 180 || span[3] >= 180
+            n = max(span...) / 180
+            q1 = quat_from_euler(_fbx_deg(a[1]), _fbx_deg(a[2]), _fbx_deg(a[3]); order=order)
+            q2 = quat_from_euler(_fbx_deg(b[1]), _fbx_deg(b[2]), _fbx_deg(b[3]); order=order)
+            quat_dot(q1, q2) < 0 && (q2 = _fbx_qneg(q2))
+            t0 = times[i - 1]
+            dt = times[i] - t0
+            t = 1 / n
+            while t < 1
+                push!(out_t, t0 + t * dt)
+                push!(out_v, _fbx_euler_from_quat(_fbx_slerp(q1, q2, t), order))
+                t += 1 / n
+            end
+        end
+        push!(out_t, times[i])
+        push!(out_v, (_fbx_deg(b[1]), _fbx_deg(b[2]), _fbx_deg(b[3])))
+    end
+    return out_t, out_v
+end
+
+# generateRotationTrack (3073-3162); no track when no axis has keys (3131).
+function _fbx_rotation_track(obj, curves, td::_FBXTransformData, what::String)
+    times = _fbx_merged_times(curves)
+    isempty(times) && return nothing
+    order = td.euler_order === nothing ? :XYZ : td.euler_order
+    init = td.rotation === nothing ? Vec3(0.0, 0.0, 0.0) : td.rotation
+    ts, eulers = _fbx_interpolate_rotations(times, _fbx_sync(curves, "x", times, init.x),
+                                            _fbx_sync(curves, "y", times, init.y),
+                                            _fbx_sync(curves, "z", times, init.z), order)
+    # Pre- and post-rotations in getEulerOrder( 0 ) order (3104-3124).
+    rot(v) = quat_from_euler(_fbx_deg(v.x), _fbx_deg(v.y), _fbx_deg(v.z); order=:ZYX)
+    pre = td.pre_rotation === nothing ? nothing : rot(td.pre_rotation)
+    post = td.post_rotation === nothing ? nothing : quat_conjugate(rot(td.post_rotation))
+    quats = Quaternion{Float64}[]
+    for (i, e) in enumerate(eulers)
+        q = quat_from_euler(e[1], e[2], e[3]; order=order)
+        pre === nothing || (q = _fbx_qmul(pre, q))
+        post === nothing || (q = _fbx_qmul(q, post))
+        i > 1 && quat_dot(quats[i - 1], q) < 0 && (q = _fbx_qneg(q))
+        push!(quats, q)
+    end
+    values = [Quaternion(_fbx_f32v(q.x), _fbx_f32v(q.y), _fbx_f32v(q.z), _fbx_f32v(q.w)) for q in quats]
+    return _fbx_track(() -> QuaternionKeyframeTrack(obj, :rotation, _fbx_f32v.(ts), values, :slerp), "$what rotation track")
+end
+
+# generateMorphTrack (3165-3177). three.js finds the morph target by name
+# and writes "morphTargetInfluences[undefined]", which binds nothing, when
+# the mesh has no target of the channel's name (a channel named "" takes its
+# shape's name, 2427); that is an error here.
+function _fbx_morph_track(st::_FBXState, obj, node::_FBXCurveNode, name::String, what::String)
+    c = node.curves["morph"]
+    holder = get(st.multi_material, obj, 0)
+    mesh = holder > 0 ? get_children(obj)[1] : obj
+    names = hasproperty(mesh, :morph_target_names) ? mesh.morph_target_names : String[]
+    k = findlast(==(name), names)
+    k === nothing && _fbx_error("$what animates the blend shape \"$name\", which its mesh does not have")
+    values = [_fbx_f32v(v / 100) for v in c.values]
+    # A Group standing for a multi-material mesh passes the weights to its
+    # parts, which find the target by name.
+    return _fbx_track(() -> NumberKeyframeTrack(obj, :morph_target_influences, k, _fbx_f32v.(c.times), values, :linear, name),
+                      "$what morph track")
+end
+
+# generateTracks (3020-3061) for one layer entry.
+function _fbx_layer_tracks!(tracks, st::_FBXState, index, e::_FBXLayerEntry)
+    obj = get(index, e.model_id, nothing)
+    what = "model $(e.model_id)"
+    obj === nothing && _fbx_error("$what is animated but was not built")
+    attr = e.node.attr
+    curves = e.node.curves
+    if e.morph_name === nothing
+        td = st.tdata[obj]
+        p, _, s = mat4_decompose(compute_local_matrix(obj))
+        t = attr == "T" ? _fbx_vector_track(obj, curves, p, :position, what) :
+            attr == "R" ? _fbx_rotation_track(obj, curves, td, what) :
+            attr == "S" ? _fbx_vector_track(obj, curves, s, :scale, what) : nothing
+        attr == "DeformPercent" && _fbx_error("$what has a DeformPercent curve node with X, Y or Z curves")
+    else
+        t = attr == "DeformPercent" ? _fbx_morph_track(st, obj, e.node, e.morph_name, what) : nothing
+    end
+    t === nothing || push!(tracks, t)
+    return tracks
+end
+
+# AnimationParser.parse, parseClips and parseAnimStacks (2636-2947). Only an
+# animation stack's first layer is read, as in three.js (2924-2930).
+function _fbx_parse_animations(st::_FBXState, index)
+    clips = AnimationClip[]
+    _fbx_objects_of(st, "AnimationCurve") === nothing && return clips
+    layers = _fbx_animation_layers(st, _fbx_curve_nodes(st))
+    for (sid, node) in _fbx_object_entries(st, "AnimationStack")
+        what = "animation stack $sid"
+        conn = _fbx_conn(st, sid, what)
+        isempty(conn.children) && _fbx_error("$what has no animation layer")
+        layer = get(layers, conn.children[1].id, nothing)
+        layer === nothing && _fbx_error("$what's first child $(conn.children[1].id) is not an animation layer")
+        name = _fbx_get(node, "attrName")
+        name isa String || _fbx_error("$what has no name")
+        tracks = AbstractKeyframeTrack[]
+        foreach(e -> _fbx_layer_tracks!(tracks, st, index, e), layer)
+        push!(clips, AnimationClip(name, tracks))
+    end
+    return clips
 end
 
 # ========================== Deformers ==========================
@@ -2422,7 +2768,7 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
         st.world[node] = pose
     end
     _fbx_bind_skeletons!(st, deformers.skeletons, geometry_map, index)
-    animations = _fbx_parse_animations(st)
+    animations = _fbx_parse_animations(st, index)
     root = st.root
     # Light targets are children of the root group in three.js (setLookAtProperties, 1534).
     target_lights = Base.IdSet{Any}(first.(targets))
@@ -2482,6 +2828,18 @@ images. An environment map (`ReflectionColor`) is converted from
 equirectangular to a [`CubeTexture`](@ref) whose faces are the image height,
 as WebGLRenderer does. Skinned meshes are bound with bone inverses taken
 from the clusters' `TransformLink`, at the mesh's world matrix.
+
+Each animation stack becomes an [`AnimationClip`](@ref) built from the
+stack's first layer. Translation and scale become `KeyframeTrack`s,
+rotation becomes a `QuaternionKeyframeTrack`, and blend shape weights become
+`NumberKeyframeTrack`s. Each track targets its model. Keys interpolate
+linearly, as in three.js, and the file's per-key interpolation flags are not
+read. Two cases differ from three.js:
+
+- An axis with no key at a time where another axis has one is interpolated
+  between its own keys. three.js holds its previous key instead.
+- A rotation span of 180 degrees or more keeps its end key, which three.js
+  drops.
 
 Material, texture and geometry names are not kept, because Diff3D's
 materials, textures and geometries have no name.

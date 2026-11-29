@@ -405,7 +405,25 @@ function fbx_obj_dump(o, asset, st, pw=Mat4())
     return d
 end
 
-fbx_anim_dump(asset) = Any[]
+# scene.mjs's clip dump: each track's three.js name ("node.property"), value
+# type, Float32 times and values and interpolation (InterpolateLinear 2301).
+function fbx_track_dump(t)
+    name = t.target.name
+    if t isa QuaternionKeyframeTrack
+        prop, type = "quaternion", "quaternion"
+        values = Float64[x for q in t.values for x in (q.x, q.y, q.z, q.w)]
+    elseif t isa NumberKeyframeTrack
+        prop, type = "morphTargetInfluences[$(t.component - 1)]", "number"
+        values = Float64.(t.values)
+    else
+        prop, type = string(t.property), "vector"
+        values = Float64[x for v in t.values for x in (v.x, v.y, v.z)]
+    end
+    return Dict{String,Any}("name" => "$name.$prop", "type" => type, "times" => Float64.(t.times),
+                            "values" => values, "interpolation" => 2301.0)
+end
+fbx_anim_dump(asset) = Any[Dict{String,Any}("name" => c.name, "duration" => c.duration,
+                                            "tracks" => Any[fbx_track_dump(t) for t in c.tracks]) for c in asset.animations]
 
 function fbx_dump_asset(bytes; base="/base/")
     asset, st = Diff3D._fbx_build_state(Diff3D._fbx_parse_tree(Vector{UInt8}(bytes)), base)
@@ -2227,6 +2245,397 @@ const FBX_MATERIAL_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
 )
 
 
+# ---- stage 5 fixtures: animation ----
+const FBX_TICKS = Int64(46186158000)      # one second of FBX time
+fbx_ticks(seconds) = Int64[round(Int64, s * FBX_TICKS) for s in seconds]
+FStack(id, name) = FNode("AnimationStack", Int64(id), FName("AnimStack", name), "";
+                         children=FNodeT[P70(FP("LocalStop", "KTime", "Time", "", Int64(2) * FBX_TICKS))])
+FLayerA(id, name) = FNode("AnimationLayer", Int64(id), FName("AnimLayer", name), ""; children=FNodeT[P70()])
+FCurveNode(id, attr, props...) = FNode("AnimationCurveNode", Int64(id), FName("AnimCurveNode", attr), "";
+                                       children=FNodeT[P70(props...)])
+FCurve(id, seconds, values) = FNode("AnimationCurve", Int64(id), FName("AnimCurve", ""), "";
+                                    children=FNodeT[FNode("Default", 0.0), FNode("KeyVer", Int32(4008)),
+                                                    FA("KeyTime", fbx_ticks(seconds)), FA("KeyValueFloat", Float32.(values)),
+                                                    FA("KeyAttrFlags", Int32[24840]), FA("KeyAttrDataFloat", Float32[0, 0, 0, 0]),
+                                                    FA("KeyAttrRefCount", Int32[length(seconds)])])
+
+# A model with a rotation order, pre- and post-rotation and every transform
+# curve node: translation X and Y keyed together (Z keeps the model's
+# value), rotation keyed on three axes at different times (synchronizeCurve
+# resamples Y), scale Z only; a bone of a second model animated too; a
+# second stack whose second layer three.js ignores, a curve node on a
+# NodeAttribute (an unused curve) and a Visibility one.
+function fbx_anim_scene()
+    objects = FNodeT[
+        FModel(1, "Mover", "Null", FV("Lcl Translation", 1, 2, 3), FV("Lcl Rotation", 10, 20, 30), FE("RotationOrder", 4),
+               FV3("PreRotation", 5, 10, 15), FV3("PostRotation", 0, 30, 0), FV("Lcl Scaling", 1, 2, 3)),
+        FModel(2, "Arm", "LimbNode", FV("Lcl Translation", 0, 1, 0)),
+        FAttr(9, "ArmAttr", "LimbNode"),
+        FStack(500, "Take 001"), FLayerA(501, "Base"),
+        FStack(510, "Second"), FLayerA(511, "A"), FLayerA(512, "Ignored"),
+        FCurveNode(100, "T", FD("d|X", 0), FD("d|Y", 0), FD("d|Z", 0)),
+        FCurve(101, [0, 0.5, 1.25], [1, 2.5, -1]), FCurve(102, [0, 0.5, 1.25], [2, 2, 4.125]),
+        FCurveNode(110, "R", FD("d|X", 0), FD("d|Y", 0), FD("d|Z", 0)),
+        FCurve(111, [0, 0.5, 1], [10, 40, 100]), FCurve(112, [0, 1], [20, -60]), FCurve(113, [0.25, 0.5, 1], [30, 35, 0]),
+        FCurveNode(120, "S", FD("d|X", 1), FD("d|Y", 1), FD("d|Z", 1)), FCurve(121, [0, 2], [3, 0.5]),
+        FCurveNode(130, "R", FD("d|X", 0)), FCurve(131, [0, 1 / 30, 2 / 30], [0, 15, 45]),
+        FCurveNode(140, "T", FD("d|X", 0)), FCurve(141, [0, 1], [0, 5]),          # on the NodeAttribute
+        FCurveNode(150, "Visibility", FD("d|Visibility", 1)), FCurve(151, [0, 1], [1, 0]),
+        FCurveNode(160, "T", FD("d|X", 0)), FCurve(161, [0, 3], [-1, 1]),         # second layer, ignored
+        FCurveNode(170, "S", FD("d|X", 1)), FCurve(171, [0.5, 1.5], [2, 4])]
+    conns = FNodeT[FC("OO", 1, 0), FC("OO", 2, 1), FC("OO", 9, 2),
+                   FC("OO", 501, 500), FC("OO", 511, 510), FC("OO", 512, 510),
+                   FC("OO", 100, 501), FC("OP", 100, 1, "Lcl Translation"), FC("OP", 101, 100, "d|X"), FC("OP", 102, 100, "d|Y"),
+                   FC("OO", 110, 501), FC("OP", 110, 1, "Lcl Rotation"), FC("OP", 111, 110, "d|X"), FC("OP", 112, 110, "d|Y"),
+                   FC("OP", 113, 110, "d|Z"),
+                   FC("OO", 120, 501), FC("OP", 120, 1, "Lcl Scaling"), FC("OP", 121, 120, "d|Z"),
+                   FC("OO", 130, 501), FC("OP", 130, 2, "Lcl Rotation"), FC("OP", 131, 130, "d|X"),
+                   FC("OO", 140, 501), FC("OP", 140, 9, "Lcl Translation"), FC("OP", 141, 140, "d|X"),
+                   FC("OO", 150, 501), FC("OP", 150, 1, "Visibility"), FC("OP", 151, 150, "d|Visibility"),
+                   FC("OO", 170, 511), FC("OP", 170, 2, "Lcl Scaling"), FC("OP", 171, 170, "d|X"),
+                   FC("OO", 160, 512), FC("OP", 160, 1, "Lcl Translation"), FC("OP", 161, 160, "d|X")]
+    fbx_file(objects, conns)
+end
+
+# A blend shape channel animated on a plain mesh and on a two-material mesh
+# (a Group of two meshes in Diff3D, whose parts both take the weights).
+function fbx_morph_anim_scene()
+    shape = FGeo(52, "SmileShape", FA("Indexes", Int32[0, 3]), FA("Vertices", Float64[0.1, 0.2, 0.3, -0.5, 0, 0.25]); type="Shape")
+    channel = FNode("Deformer", Int64(51), FName("SubDeformer", "Smile"), "BlendShapeChannel";
+                    children=FNodeT[FNode("DeformPercent", 0.0), FA("FullWeights", Float64[100])])
+    shape2 = FGeo(62, "Shape2", FA("Indexes", Int32[1]), FA("Vertices", Float64[0, 1, 0]); type="Shape")
+    channel2 = FNode("Deformer", Int64(61), FName("SubDeformer", "Raise"), "BlendShapeChannel";
+                     children=FNodeT[FNode("DeformPercent", 0.0), FA("FullWeights", Float64[100])])
+    objects = FNodeT[FModel(1, "Face", "Mesh"), FModel(2, "Split", "Mesh", FV("Lcl Translation", 3, 0, 0)),
+        FGeo(10, "CubeGeo", FA("Vertices", FBX_CUBE_VERTICES), FA("PolygonVertexIndex", FBX_CUBE_POLYGONS)),
+        FGeo(20, "SplitGeo", FA("Vertices", FBX_CUBE_VERTICES), FA("PolygonVertexIndex", FBX_CUBE_POLYGONS),
+             FLayer("LayerElementMaterial", 0, "ByPolygon", "IndexToDirect", FA("Materials", Int32[0, 1, 0, 1, 0, 1]))),
+        FMat(200, "A", "phong"), FMat(201, "B", "lambert"),
+        shape, channel, FNode("Deformer", Int64(50), FName("Deformer", "Blend"), "BlendShape"),
+        shape2, channel2, FNode("Deformer", Int64(60), FName("Deformer", "Blend2"), "BlendShape"),
+        FStack(500, "Smile"), FLayerA(501, "Base"),
+        FCurveNode(100, "DeformPercent", FD("d|DeformPercent", 0)), FCurve(101, [0, 0.5, 1], [0, 100, 25]),
+        FCurveNode(110, "DeformPercent", FD("d|DeformPercent", 0)), FCurve(111, [0, 2], [50, 0])]
+    conns = FNodeT[FC("OO", 1, 0), FC("OO", 2, 0), FC("OO", 10, 1), FC("OO", 20, 2), FC("OO", 200, 2), FC("OO", 201, 2),
+                   FC("OO", 50, 10), FC("OO", 51, 50), FC("OO", 52, 51), FC("OO", 60, 20), FC("OO", 61, 60), FC("OO", 62, 61),
+                   FC("OO", 501, 500), FC("OO", 100, 501), FC("OP", 100, 51, "DeformPercent"), FC("OP", 101, 100, "d|DeformPercent"),
+                   FC("OO", 110, 501), FC("OP", 110, 61, "DeformPercent"), FC("OP", 111, 110, "d|DeformPercent")]
+    fbx_file(objects, conns)
+end
+
+# One curve on a model: for the deviation and rejection tests.
+function fbx_one_curve(attr, rel, seconds, values; prop="Lcl Translation", curve=nothing, extra=FNodeT[])
+    c = curve === nothing ? FCurve(101, seconds, values) : curve
+    fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FLayerA(501, "Base"),
+                    FCurveNode(100, attr, FD(rel, 0)), c, extra...],
+             FNodeT[FC("OO", 1, 0), FC("OO", 501, 500), FC("OO", 100, 501), FC("OP", 100, 1, prop), FC("OP", 101, 100, rel)])
+end
+
+# Translation X keyed at 0 and 2 s, Y at 0, 1 and 2 s.
+function fbx_misaligned_scene()
+    fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FLayerA(501, "Base"),
+                    FCurveNode(100, "T", FD("d|X", 0), FD("d|Y", 0)), FCurve(101, [0, 2], [0, 4]), FCurve(102, [0, 1, 2], [0, 10, 0])],
+             FNodeT[FC("OO", 1, 0), FC("OO", 501, 500), FC("OO", 100, 501), FC("OP", 100, 1, "Lcl Translation"),
+                    FC("OP", 101, 100, "d|X"), FC("OP", 102, 100, "d|Y")])
+end
+
+# three.js r186 output (scene.mjs) for the fixtures above.
+const FBX_ANIMATION_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
+    "anim.fbx" => Pair{String,Any}[
+        "\$.animations#" => 2.0,
+        "\$.animations[0].duration" => 2.0,
+        "\$.animations[0].name" => "Take 001",
+        "\$.animations[0].tracks#" => 4.0,
+        "\$.animations[0].tracks[0].interpolation" => 2301.0,
+        "\$.animations[0].tracks[0].name" => "Mover.position",
+        "\$.animations[0].tracks[0].times" => Float64[0.0, 0.5, 1.25],
+        "\$.animations[0].tracks[0].type" => "vector",
+        "\$.animations[0].tracks[0].values" => Float64[1.0, 2.0, 3.0, 2.5, 2.0, 3.0, -1.0, 4.125, 3.0],
+        "\$.animations[0].tracks[1].interpolation" => 2301.0,
+        "\$.animations[0].tracks[1].name" => "Mover.quaternion",
+        "\$.animations[0].tracks[1].times" => Float64[0.0, 0.25, 0.5, 1.0],
+        "\$.animations[0].tracks[1].type" => "quaternion",
+        "\$.animations[0].tracks[1].values" => Float64[0.24487632513046265, 0.00011529440962476656, 0.2958167791366577, 0.9233244061470032, 0.34744498133659363, -0.1842108517885208, 0.26655396819114685, 0.8799416422843933, 0.45230841636657715, -0.35913994908332825, 0.29967424273490906, 0.7593621611595154, 0.8204795122146606, -0.31985336542129517, 0.1705760806798935, 0.4420531392097473],
+        "\$.animations[0].tracks[2].interpolation" => 2301.0,
+        "\$.animations[0].tracks[2].name" => "Mover.scale",
+        "\$.animations[0].tracks[2].times" => Float64[0.0, 2.0],
+        "\$.animations[0].tracks[2].type" => "vector",
+        "\$.animations[0].tracks[2].values" => Float64[1.0, 2.0, 3.0, 1.0, 2.0, 0.5],
+        "\$.animations[0].tracks[3].interpolation" => 2301.0,
+        "\$.animations[0].tracks[3].name" => "Arm.quaternion",
+        "\$.animations[0].tracks[3].times" => Float64[0.0, 0.03333333507180214, 0.06666667014360428],
+        "\$.animations[0].tracks[3].type" => "quaternion",
+        "\$.animations[0].tracks[3].values" => Float64[0.0, 0.0, 0.0, 1.0, 0.13052618503570557, 0.0, 0.0, 0.9914448857307434, 0.3826834261417389, 0.0, 0.0, 0.9238795042037964],
+        "\$.animations[1].duration" => 1.5,
+        "\$.animations[1].name" => "Second",
+        "\$.animations[1].tracks#" => 1.0,
+        "\$.animations[1].tracks[0].interpolation" => 2301.0,
+        "\$.animations[1].tracks[0].name" => "Arm.scale",
+        "\$.animations[1].tracks[0].times" => Float64[0.5, 1.5],
+        "\$.animations[1].tracks[0].type" => "vector",
+        "\$.animations[1].tracks[0].values" => Float64[2.0, 1.0, 1.0, 4.0, 1.0, 1.0],
+        "\$.scene.children#" => 1.0,
+        "\$.scene.children[0].children#" => 0.0,
+        "\$.scene.children[0].matrix" => Float64[0.9999999999999999, 4.8572257327350605e-17, 5.2041704279304207e-17, 0.0, -4.8572257327350605e-17, 0.9999999999999999, -2.7755575615628914e-17, 0.0, -5.204170427930421e-17, 2.775557561562892e-17, 1.0, 0.0, 8.881784197001252e-16, 0.9999999999999998, 1.1102230246251565e-16, 1.0],
+        "\$.scene.children[0].name" => "Arm",
+        "\$.scene.children[0].type" => "Bone",
+        "\$.scene.children[0].userData.originalName" => "Arm",
+        "\$.scene.matrix" => Float64[0.8249848571403644, 0.5463261589563102, 0.1446641404396304, 0.0, -1.0924264549368918, 1.410112094637402, 0.9045376283556887, 0.0, 0.43526987105515114, -1.35639717030609, 2.6402134110214015, 0.0, 1.0, 2.0, 3.0, 1.0],
+        "\$.scene.name" => "Mover",
+        "\$.scene.type" => "Group",
+        "\$.scene.userData.originalName" => "Mover",
+    ],
+    "morph_anim.fbx" => Pair{String,Any}[
+        "\$.animations#" => 1.0,
+        "\$.animations[0].duration" => 2.0,
+        "\$.animations[0].name" => "Smile",
+        "\$.animations[0].tracks#" => 2.0,
+        "\$.animations[0].tracks[0].interpolation" => 2301.0,
+        "\$.animations[0].tracks[0].name" => "Face.morphTargetInfluences[0]",
+        "\$.animations[0].tracks[0].times" => Float64[0.0, 0.5, 1.0],
+        "\$.animations[0].tracks[0].type" => "number",
+        "\$.animations[0].tracks[0].values" => Float64[0.0, 1.0, 0.25],
+        "\$.animations[0].tracks[1].interpolation" => 2301.0,
+        "\$.animations[0].tracks[1].name" => "Split.morphTargetInfluences[0]",
+        "\$.animations[0].tracks[1].times" => Float64[0.0, 2.0],
+        "\$.animations[0].tracks[1].type" => "number",
+        "\$.animations[0].tracks[1].values" => Float64[0.5, 0.0],
+        "\$.scene.children#" => 2.0,
+        "\$.scene.children[0].children#" => 0.0,
+        "\$.scene.children[0].geometry.attributes.position.array" => Float64[1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        "\$.scene.children[0].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[0].geometry.groups#" => 0.0,
+        "\$.scene.children[0].geometry.morph#" => 1.0,
+        "\$.scene.children[0].geometry.morph[0]" => Float64[-0.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.10000000149011612, 0.20000000298023224, 0.30000001192092896, 0.10000000149011612, 0.20000000298023224, 0.30000001192092896, 0.0, 0.0, 0.0, -0.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.10000000149011612, 0.20000000298023224, 0.30000001192092896, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.10000000149011612, 0.20000000298023224, 0.30000001192092896, 0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
+        "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
+        "\$.scene.children[0].material.type" => "MeshPhongMaterial",
+        "\$.scene.children[0].material.vertexColors" => false,
+        "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[0].morphNames#" => 1.0,
+        "\$.scene.children[0].morphNames[0]" => "Smile",
+        "\$.scene.children[0].morphTargetInfluences" => Float64[0.0],
+        "\$.scene.children[0].name" => "Face",
+        "\$.scene.children[0].type" => "Mesh",
+        "\$.scene.children[0].userData.originalName" => "Face",
+        "\$.scene.children[1].children#" => 0.0,
+        "\$.scene.children[1].geometry.attributes.position.array" => Float64[1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        "\$.scene.children[1].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[1].geometry.groups#" => 6.0,
+        "\$.scene.children[1].geometry.groups[0]" => Float64[0.0, 6.0],
+        "\$.scene.children[1].geometry.groups[1]" => Float64[6.0, 6.0],
+        "\$.scene.children[1].geometry.groups[2]" => Float64[12.0, 6.0],
+        "\$.scene.children[1].geometry.groups[3]" => Float64[18.0, 6.0],
+        "\$.scene.children[1].geometry.groups[4]" => Float64[24.0, 6.0],
+        "\$.scene.children[1].geometry.groups[5]" => Float64[30.0, 6.0],
+        "\$.scene.children[1].geometry.morph#" => 1.0,
+        "\$.scene.children[1].geometry.morph[0]" => Float64[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "\$.scene.children[1].material#" => 6.0,
+        "\$.scene.children[1].material[0].alphaMap" => "null",
+        "\$.scene.children[1].material[0].aoMap" => "null",
+        "\$.scene.children[1].material[0].bumpMap" => "null",
+        "\$.scene.children[1].material[0].bumpScale" => 1.0,
+        "\$.scene.children[1].material[0].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[0].displacementMap" => "null",
+        "\$.scene.children[1].material[0].displacementScale" => 1.0,
+        "\$.scene.children[1].material[0].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[0].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[0].emissiveMap" => "null",
+        "\$.scene.children[1].material[0].envMap" => "null",
+        "\$.scene.children[1].material[0].map" => "null",
+        "\$.scene.children[1].material[0].normalMap" => "null",
+        "\$.scene.children[1].material[0].opacity" => 1.0,
+        "\$.scene.children[1].material[0].reflectivity" => 1.0,
+        "\$.scene.children[1].material[0].shininess" => 30.0,
+        "\$.scene.children[1].material[0].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material[0].specularMap" => "null",
+        "\$.scene.children[1].material[0].transparent" => false,
+        "\$.scene.children[1].material[0].type" => "MeshPhongMaterial",
+        "\$.scene.children[1].material[0].vertexColors" => false,
+        "\$.scene.children[1].material[1].alphaMap" => "null",
+        "\$.scene.children[1].material[1].aoMap" => "null",
+        "\$.scene.children[1].material[1].bumpMap" => "null",
+        "\$.scene.children[1].material[1].bumpScale" => 1.0,
+        "\$.scene.children[1].material[1].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[1].displacementMap" => "null",
+        "\$.scene.children[1].material[1].displacementScale" => 1.0,
+        "\$.scene.children[1].material[1].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[1].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[1].emissiveMap" => "null",
+        "\$.scene.children[1].material[1].envMap" => "null",
+        "\$.scene.children[1].material[1].map" => "null",
+        "\$.scene.children[1].material[1].normalMap" => "null",
+        "\$.scene.children[1].material[1].opacity" => 1.0,
+        "\$.scene.children[1].material[1].reflectivity" => 1.0,
+        "\$.scene.children[1].material[1].shininess" => "null",
+        "\$.scene.children[1].material[1].specular" => "null",
+        "\$.scene.children[1].material[1].specularMap" => "null",
+        "\$.scene.children[1].material[1].transparent" => false,
+        "\$.scene.children[1].material[1].type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material[1].vertexColors" => false,
+        "\$.scene.children[1].material[2].alphaMap" => "null",
+        "\$.scene.children[1].material[2].aoMap" => "null",
+        "\$.scene.children[1].material[2].bumpMap" => "null",
+        "\$.scene.children[1].material[2].bumpScale" => 1.0,
+        "\$.scene.children[1].material[2].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[2].displacementMap" => "null",
+        "\$.scene.children[1].material[2].displacementScale" => 1.0,
+        "\$.scene.children[1].material[2].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[2].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[2].emissiveMap" => "null",
+        "\$.scene.children[1].material[2].envMap" => "null",
+        "\$.scene.children[1].material[2].map" => "null",
+        "\$.scene.children[1].material[2].normalMap" => "null",
+        "\$.scene.children[1].material[2].opacity" => 1.0,
+        "\$.scene.children[1].material[2].reflectivity" => 1.0,
+        "\$.scene.children[1].material[2].shininess" => 30.0,
+        "\$.scene.children[1].material[2].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material[2].specularMap" => "null",
+        "\$.scene.children[1].material[2].transparent" => false,
+        "\$.scene.children[1].material[2].type" => "MeshPhongMaterial",
+        "\$.scene.children[1].material[2].vertexColors" => false,
+        "\$.scene.children[1].material[3].alphaMap" => "null",
+        "\$.scene.children[1].material[3].aoMap" => "null",
+        "\$.scene.children[1].material[3].bumpMap" => "null",
+        "\$.scene.children[1].material[3].bumpScale" => 1.0,
+        "\$.scene.children[1].material[3].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[3].displacementMap" => "null",
+        "\$.scene.children[1].material[3].displacementScale" => 1.0,
+        "\$.scene.children[1].material[3].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[3].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[3].emissiveMap" => "null",
+        "\$.scene.children[1].material[3].envMap" => "null",
+        "\$.scene.children[1].material[3].map" => "null",
+        "\$.scene.children[1].material[3].normalMap" => "null",
+        "\$.scene.children[1].material[3].opacity" => 1.0,
+        "\$.scene.children[1].material[3].reflectivity" => 1.0,
+        "\$.scene.children[1].material[3].shininess" => "null",
+        "\$.scene.children[1].material[3].specular" => "null",
+        "\$.scene.children[1].material[3].specularMap" => "null",
+        "\$.scene.children[1].material[3].transparent" => false,
+        "\$.scene.children[1].material[3].type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material[3].vertexColors" => false,
+        "\$.scene.children[1].material[4].alphaMap" => "null",
+        "\$.scene.children[1].material[4].aoMap" => "null",
+        "\$.scene.children[1].material[4].bumpMap" => "null",
+        "\$.scene.children[1].material[4].bumpScale" => 1.0,
+        "\$.scene.children[1].material[4].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[4].displacementMap" => "null",
+        "\$.scene.children[1].material[4].displacementScale" => 1.0,
+        "\$.scene.children[1].material[4].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[4].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[4].emissiveMap" => "null",
+        "\$.scene.children[1].material[4].envMap" => "null",
+        "\$.scene.children[1].material[4].map" => "null",
+        "\$.scene.children[1].material[4].normalMap" => "null",
+        "\$.scene.children[1].material[4].opacity" => 1.0,
+        "\$.scene.children[1].material[4].reflectivity" => 1.0,
+        "\$.scene.children[1].material[4].shininess" => 30.0,
+        "\$.scene.children[1].material[4].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material[4].specularMap" => "null",
+        "\$.scene.children[1].material[4].transparent" => false,
+        "\$.scene.children[1].material[4].type" => "MeshPhongMaterial",
+        "\$.scene.children[1].material[4].vertexColors" => false,
+        "\$.scene.children[1].material[5].alphaMap" => "null",
+        "\$.scene.children[1].material[5].aoMap" => "null",
+        "\$.scene.children[1].material[5].bumpMap" => "null",
+        "\$.scene.children[1].material[5].bumpScale" => 1.0,
+        "\$.scene.children[1].material[5].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[1].material[5].displacementMap" => "null",
+        "\$.scene.children[1].material[5].displacementScale" => 1.0,
+        "\$.scene.children[1].material[5].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[5].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[5].emissiveMap" => "null",
+        "\$.scene.children[1].material[5].envMap" => "null",
+        "\$.scene.children[1].material[5].map" => "null",
+        "\$.scene.children[1].material[5].normalMap" => "null",
+        "\$.scene.children[1].material[5].opacity" => 1.0,
+        "\$.scene.children[1].material[5].reflectivity" => 1.0,
+        "\$.scene.children[1].material[5].shininess" => "null",
+        "\$.scene.children[1].material[5].specular" => "null",
+        "\$.scene.children[1].material[5].specularMap" => "null",
+        "\$.scene.children[1].material[5].transparent" => false,
+        "\$.scene.children[1].material[5].type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material[5].vertexColors" => false,
+        "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[1].morphNames#" => 1.0,
+        "\$.scene.children[1].morphNames[0]" => "Raise",
+        "\$.scene.children[1].morphTargetInfluences" => Float64[0.0],
+        "\$.scene.children[1].name" => "Split",
+        "\$.scene.children[1].type" => "Mesh",
+        "\$.scene.children[1].userData.originalName" => "Split",
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "",
+        "\$.scene.type" => "Group",
+    ],
+    "big_span.fbx" => Pair{String,Any}[
+        "\$.animations#" => 1.0,
+        "\$.animations[0].duration" => 2.0,
+        "\$.animations[0].name" => "Take",
+        "\$.animations[0].tracks#" => 1.0,
+        "\$.animations[0].tracks[0].interpolation" => 2301.0,
+        "\$.animations[0].tracks[0].name" => "M.quaternion",
+        "\$.animations[0].tracks[0].times" => Float64[0.0, 0.0, 0.6666666865348816, 2.0],
+        "\$.animations[0].tracks[0].type" => "quaternion",
+        "\$.animations[0].tracks[0].values" => Float64[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.5, 0.0, 0.0, 0.8660253882408142, -0.5, 0.0, 0.0, 0.8660253882408142],
+        "\$.scene.children#" => 0.0,
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "M",
+        "\$.scene.type" => "Group",
+        "\$.scene.userData.originalName" => "M",
+    ],
+    "big_span2.fbx" => Pair{String,Any}[
+        "\$.animations#" => 1.0,
+        "\$.animations[0].duration" => 3.0,
+        "\$.animations[0].name" => "Take",
+        "\$.animations[0].tracks#" => 1.0,
+        "\$.animations[0].tracks[0].interpolation" => 2301.0,
+        "\$.animations[0].tracks[0].name" => "M.quaternion",
+        "\$.animations[0].tracks[0].times" => Float64[0.0, 0.0, 0.8999999761581421, 1.0, 1.4500000476837158, 1.899999976158142, 3.0],
+        "\$.animations[0].tracks[0].type" => "quaternion",
+        "\$.animations[0].tracks[0].values" => Float64[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.9510565400123596, 0.0, 0.0, 0.30901700258255005, -0.9848077297210693, 0.0, 0.0, 0.1736481785774231, -0.9998477101325989, 0.0, 0.0, 0.017452405765652657, -0.9902680516242981, 0.0, 0.0, -0.13917310535907745, -0.9961947202682495, 0.0, 0.0, -0.08715574443340302],
+        "\$.scene.children#" => 0.0,
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "M",
+        "\$.scene.type" => "Group",
+        "\$.scene.userData.originalName" => "M",
+    ],
+    "misaligned.fbx" => Pair{String,Any}[
+        "\$.animations#" => 1.0,
+        "\$.animations[0].duration" => 2.0,
+        "\$.animations[0].name" => "Take",
+        "\$.animations[0].tracks#" => 1.0,
+        "\$.animations[0].tracks[0].interpolation" => 2301.0,
+        "\$.animations[0].tracks[0].name" => "M.position",
+        "\$.animations[0].tracks[0].times" => Float64[0.0, 1.0, 2.0],
+        "\$.animations[0].tracks[0].type" => "vector",
+        "\$.animations[0].tracks[0].values" => Float64[0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 4.0, 0.0, 0.0],
+        "\$.scene.children#" => 0.0,
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "M",
+        "\$.scene.type" => "Group",
+        "\$.scene.userData.originalName" => "M",
+    ],
+)
+
+
 # Oracle: three.js r186 BinaryParser/TextParser (FBXLoader.js:3452-4348) run
 # under Node on the same bytes; each hash is SHA-256 of JSON.stringify(FBXTree).
 @testset "FBX binary and ASCII readers build three.js's FBXTree" begin
@@ -2637,5 +3046,103 @@ end
             (o.name == "Deformer" && o.props[1] == 22) || return o
             FNodeT(o.name, o.props, map(c -> c.name == "TransformLink" ? FA("TransformLink", zeros(16)) : c, o.children))
         end)
+    end)
+end
+
+
+# ---- stage 5: AnimationParser ----
+# Oracle: scene.mjs ran three.js r186 FBXLoader.parse under Node on the same
+# bytes (AnimationParser, FBXLoader.js:2627-3445); each track is compared by
+# its three.js name, value type, Float32 times and values and interpolation.
+fbx_oracle_value(oracle, key) = only(v for (k, v) in oracle if k == key)
+
+@testset "FBX animation matches three.js's AnimationParser" begin
+    o = FBX_ANIMATION_ORACLE
+    # Translation, rotation (an order, pre- and post-rotation, axes keyed at
+    # different times and resampled by synchronizeCurve, 3286-3307), scale
+    # on one axis, a bone's rotation; an unused curve (2810-2813), a
+    # Visibility node (2690) and a stack's second layer (2924-2930) dropped.
+    @test fbx_oracle_mismatch(fbx_binary(fbx_anim_scene()), o["anim.fbx"]) === nothing
+    @test fbx_oracle_mismatch(fbx_ascii(fbx_anim_scene()), o["anim.fbx"]) === nothing
+    # DeformPercent / 100 as morphTargetInfluences (3165-3177), on a mesh and
+    # on a two-material mesh.
+    @test fbx_oracle_mismatch(fbx_binary(fbx_morph_anim_scene()), o["morph_anim.fbx"]) === nothing
+
+    # Diff3D-only: a rotation span of 180 degrees or more (3396-3432) keeps
+    # its end key and does not repeat its start time; three.js's other keys
+    # are kept as it computed them.
+    for (name, seconds, degrees) in (("big_span.fbx", [0, 1, 2], [0, 270, 300]),
+                                     ("big_span2.fbx", [0, 1, 2, 3], [0, 200, -200, -190]))
+        js_times = fbx_oracle_value(o[name], "\$.animations[0].tracks[0].times")
+        js_values = reshape(fbx_oracle_value(o[name], "\$.animations[0].tracks[0].values"), 4, :)
+        track = Diff3D.parse_fbx(fbx_binary(fbx_one_curve("R", "d|X", seconds, degrees; prop="Lcl Rotation"))).animations[1].tracks[1]
+        @test track isa QuaternionKeyframeTrack && track.target.name == "M"
+        keep = [i for i in eachindex(js_times) if i == 1 || js_times[i] != js_times[i - 1]]
+        @test all(t -> t in track.times, js_times[keep])
+        for (i, t) in enumerate(track.times)
+            q = track.values[i]
+            k = findfirst(==(t), js_times[keep])
+            if k === nothing                      # an end key three.js dropped
+                @test t in Float64.(seconds)
+                a = degrees[findfirst(==(t), Float64.(seconds))] * π / 360
+                @test abs(abs(q.x) - abs(sin(a))) < 1e-6 && abs(abs(q.w) - abs(cos(a))) < 1e-6 && q.y == 0 && q.z == 0
+            else
+                @test isapprox([q.x, q.y, q.z, q.w], js_values[:, keep[k]]; atol=1e-9)
+            end
+        end
+    end
+    # Diff3D-only: an axis without a key at a merged time is interpolated
+    # between its keys; three.js holds its previous key (3236-3275), here
+    # X = 0 at 1 s where X runs from 0 at 0 s to 4 at 2 s.
+    js = fbx_oracle_value(o["misaligned.fbx"], "\$.animations[0].tracks[0].values")
+    @test js == [0, 0, 0, 0, 10, 0, 4, 0, 0]
+    t = Diff3D.parse_fbx(fbx_binary(fbx_misaligned_scene())).animations[1].tracks[1]
+    @test t.times == [0, 1, 2] && t.values == [Vec3(0.0, 0.0, 0.0), Vec3(2.0, 10.0, 0.0), Vec3(4.0, 0.0, 0.0)]
+
+    # Readable spot checks of the values three.js printed.
+    a = Diff3D.parse_fbx(fbx_binary(fbx_anim_scene()))
+    @test [c.name for c in a.animations] == ["Take 001", "Second"] && [c.duration for c in a.animations] == [2.0, 1.5]
+    mover = a.scene
+    @test mover.name == "Mover" && [t.target for t in a.animations[1].tracks[1:3]] == [mover, mover, mover]
+    @test a.animations[1].tracks[1].values[1] == Vec3(1.0, 2.0, 3.0)        # Z from the model (3027-3030)
+    @test isempty(Diff3D.parse_fbx(fbx_binary(fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FLayerA(501, "Base")],
+                                                       FNodeT[FC("OO", 1, 0), FC("OO", 501, 500)]))).animations)   # no AnimationCurve (2664)
+
+    # Diff3D-only: the clips play. The two-material mesh's parts both take
+    # the weight its Group's track carries.
+    m = Diff3D.parse_fbx(fbx_binary(fbx_morph_anim_scene()))
+    face, split = get_children(m.scene)
+    mixer = AnimationMixer(m.animations[1])
+    mixer_update!(mixer, 0.25)
+    @test face.morph_target_influences ≈ [0.5]
+    @test all(p -> p.morph_target_influences ≈ [0.4375], get_children(split))  # 0.5 * (1 - 0.25 / 2)
+    mixer = AnimationMixer(a.animations[1])
+    mixer_update!(mixer, 0.25)
+    @test [mover.position.x, mover.position.y, mover.position.z] ≈ [1.75, 2.0, 3.0]
+end
+
+@testset "FBX animation rejects what three.js cannot play" begin
+    rejects(nodes) = fbx_scene_rejects(fbx_binary(nodes))
+    bad_curve(kt, kv) = FNode("AnimationCurve", Int64(101), FName("AnimCurve", ""), ""; children=FNodeT[FA("KeyTime", kt), FA("KeyValueFloat", kv)])
+    # three.js: "no keyframes in track" (KeyframeTrack constructor).
+    @test rejects(fbx_one_curve("T", "d|X", Float64[], Float64[]))
+    # three.js: TypeError (a stack without connections, 2922; one whose first
+    # child is not a layer, 2955; a curve connected without a property, 2741).
+    @test rejects(fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FCurve(101, [0], [0])], FNodeT[FC("OO", 1, 0)]))
+    @test rejects(fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FCurve(101, [0], [0])], FNodeT[FC("OO", 1, 0), FC("OO", 1, 500)]))
+    @test rejects(fbx_file(FNodeT[FModel(1, "M", "Null"), FStack(500, "Take"), FLayerA(501, "Base"),
+                                  FCurveNode(100, "T", FD("d|X", 0)), FCurve(101, [0, 1], [0, 1])],
+                           FNodeT[FC("OO", 1, 0), FC("OO", 501, 500), FC("OO", 100, 501), FC("OP", 100, 1, "Lcl Translation"), FC("OO", 101, 100)]))
+    # Diff3D-only: three.js plays a NaN key, ignores the extra value of a
+    # curve with more values than times, sorts only a translation's keys, and
+    # names a track "morphTargetInfluences[undefined]" for an unnamed
+    # channel, which binds nothing.
+    @test rejects(fbx_one_curve("T", "d|X", [0, 1], [1, NaN]))
+    @test rejects(fbx_one_curve("T", "d|X", [], []; curve=bad_curve(fbx_ticks([0, 1]), Float32[1, 2, 3])))
+    @test rejects(fbx_one_curve("T", "d|X", [1, 0.5], [1, 2]))
+    @test rejects(map(fbx_morph_anim_scene()) do n
+        n.name == "Objects" || return n
+        FNode("Objects"; children=map(o -> (o.name == "Deformer" && o.props[1] == 51) ?
+            FNode("Deformer", Int64(51), FName("SubDeformer", ""), "BlendShapeChannel"; children=o.children) : o, n.children))
     end)
 end
