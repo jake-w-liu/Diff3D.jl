@@ -3116,13 +3116,18 @@ end
     @test rejects(fbx_textured([FNode("RelativeFilename", "missing.png")]))
     @test rejects(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", "@@not base64@@")]))
     @test rejects(fbx_bad_material(FMat(200, "M", "phong"), FNodeT[FTex(300, "T", "t.png")], FNodeT[FC("OP", 300, 200, "DiffuseColor")]))
-    # Diff3D-only: MeshLambertMaterial has no specular map in Diff3D, which
-    # matters only with an environment map (see the review testset below).
-    @test rejects(fbx_bad_material(FMat(200, "M", "lambert"),
+    # A Lambert material keeps its specular map with an environment map:
+    # FBXLoader.js:721-724 sets specularMap (sRGB) and MeshLambertMaterial has
+    # one (MeshLambertMaterial.js:248), which scales the environment term
+    # (envmap_fragment.glsl.js). Diff3D 2.1.0 rejected this before
+    # MeshLambertMaterial gained `specular_map`.
+    lambert_env = get_children(Diff3D.parse_fbx(fbx_binary(fbx_bad_material(FMat(200, "M", "lambert"),
                                    FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))),
                                           FTex(300, "T", "t.png"), FTex(301, "E", "t.png")],
                                    FNodeT[FC("OO", 400, 300), FC("OO", 400, 301), FC("OP", 300, 200, "SpecularColor"),
-                                          FC("OP", 301, 200, "ReflectionColor")]))
+                                          FC("OP", 301, 200, "ReflectionColor")]))).scene)[1].material
+    @test lambert_env isa MeshLambertMaterial && lambert_env.envmap isa CubeTexture
+    @test lambert_env.specular_map isa Texture && lambert_env.specular_map.colorspace === :srgb
     # Diff3D-only: three.js puts NaN in texture.repeat (435).
     @test rejects(fbx_bad_material(FMat(200, "M", "phong"),
                                    FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))),
@@ -3444,13 +3449,13 @@ end
 end
 
 @testset "FBX Lambert specular maps, opacity outside [0, 1] and AllSame material layers" begin
-    # A Lambert specular map has no effect without an environment map: the
-    # Lambert shader reads specularMap only in envmap_fragment, and
-    # RE_Direct_Lambert ignores it. Diff3D drops it there.
+    # A Lambert specular map is kept as three.js keeps it (FBXLoader.js:721,
+    # MeshLambertMaterial.js:248); without an environment map it has no
+    # effect, as the Lambert shader reads specularMap only in envmap_fragment.
     png = FBX_EMBEDDED_PNG
     m = get_children(Diff3D.parse_fbx(fbx_binary(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))],
                                                                "SpecularColor"; shading="lambert"))).scene)[1].material
-    @test m isa MeshLambertMaterial && m.map === nothing
+    @test m isa MeshLambertMaterial && m.map === nothing && m.specular_map isa Texture
 
     # Opacity outside [0, 1] draws as its nearest bound: 1.5 is opaque
     # (transparent false; opaque_fragment writes alpha 1) and -0.5 is

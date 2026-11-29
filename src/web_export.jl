@@ -4698,6 +4698,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                extra_rewrites=(), chrome::Bool=true,
                                render_order::Bool=false,
                                material_features::Bool=false,
+                               basic_specular_map::Bool=false,
                                viewer_features=_WEB_NO_VIEWER_FEATURES,
                                material_state::Bool=false)
     _web_validate_title(title)
@@ -6414,7 +6415,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
     material_features &&
-        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
+        (all_rewrites = (all_rewrites...,
+                         (basic_specular_map ?
+                          _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR :
+                          _WEB_MATERIAL_FEATURE_REWRITES)...))
     material_state &&
         (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
     viewer_features.light_probes &&
@@ -6614,6 +6618,36 @@ const _WEB_MATERIAL_STATE_REWRITES = (
     "bool shadowDepthClipped(vec3 p){ for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
         "uniform int uShadowClipIntersectFrom; bool shadowDepthClipped(vec3 p){ bool inter=uShadowClipIntersectFrom<uShadowClipCount; for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uShadowClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
 )
+
+# `_WEB_MATERIAL_FEATURE_REWRITES` for exports with a MeshBasicMaterial whose
+# environment map is scaled by a specular map: MeshBasic's env term takes the
+# specular map's red channel as specularStrength (specularmap_fragment.glsl.js,
+# envmap_fragment.glsl.js), as the lit path's `classicEnv` already does.
+const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR = map(_WEB_MATERIAL_FEATURE_REWRITES) do rewrite
+    replacement = last(rewrite)
+    replacement isa AbstractString || return rewrite
+    return first(rewrite) => replace(replacement,
+        "bc=classicEnvRay(bc,vClassicReflect,1.0);" =>
+            "bc=classicEnvRay(bc,vClassicReflect,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0);")
+end
+
+_web_basic_specular_env(mat) =
+    mat isa MeshBasicMaterial && mat.specular_map isa Texture &&
+    _web_material_env_combine(mat) != 0
+
+function _web_node_has_basic_specular_env(node::AbstractObject3D)
+    hasproperty(node, :material) &&
+        _web_basic_specular_env(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_has_basic_specular_env(level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_has_basic_specular_env(child) && return true
+    end
+    return false
+end
 
 # Whether a material needs `_WEB_MATERIAL_FEATURE_REWRITES`: exactly the
 # materials for which `_web_write_drawable_json` writes a blend, premultiply,
@@ -7079,6 +7113,7 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                               extra_rewrites=(data_rewrite,),
                               render_order=_web_cases_have_render_order(cases),
                               material_features=_web_cases_have_material_features(cases),
+                              basic_specular_map=any(case -> _web_node_has_basic_specular_env(case.scene), cases),
                               viewer_features=_web_cases_viewer_features(cases),
                               material_state=any(case -> _web_node_has_material_state(case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")

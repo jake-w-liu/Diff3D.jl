@@ -271,7 +271,8 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       clipping_planes=m.clipping_planes,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash), m)
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash,
+                      specular_map=m.specular_map), m)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -296,7 +297,7 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode), m)
+                      envmap_mode=m.envmap_mode, specular_map=m.specular_map), m)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
@@ -1154,9 +1155,10 @@ end
 end
 
 # specularmap_fragment.glsl.js: specularStrength is the specular map's red
-# channel (1 without a map). Only MeshPhongMaterial carries a specular map here.
+# channel (1 without a map). MeshBasic, MeshLambert and MeshPhong carry a
+# specular map (MeshBasicMaterial.js:115, MeshLambertMaterial.js:248).
 @inline _env_specular_strength(material, specular_map, u, v, u2, v2) = 1.0
-@inline function _env_specular_strength(material::MeshPhongMaterial, specular_map,
+@inline function _env_specular_strength(material::_ClassicEnvMaterial, specular_map,
                                         u, v, u2, v2)
     specular_map === nothing && return 1.0
     su, sv = _map_uv(specular_map, u, v, u2, v2)

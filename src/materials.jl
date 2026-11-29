@@ -594,6 +594,20 @@ end
     return nothing
 end
 
+# ---------------- Specular maps on MeshBasic/Lambert ----------------
+# three.js specularMap (specularmap_fragment.glsl.js): the red channel of the
+# texel is `specularStrength`, which scales the environment-map contribution
+# (envmap_fragment.glsl.js: `specularStrength * reflectivity`). MeshBasic and
+# MeshLambert have no specular lighting, so without an `envmap` the map has no
+# effect (MeshPhong also scales its specular highlight by it).
+@noinline _throw_specular_map() =
+    throw(ArgumentError("specular_map must be a Texture or nothing"))
+
+@inline function _validated_specular_map(specular_map)
+    specular_map === nothing || specular_map isa Texture || _throw_specular_map()
+    return specular_map
+end
+
 # ---------------- Displacement maps on the lit mesh materials ----------------
 # three.js displacementMap / displacementScale / displacementBias
 # (displacementmap_vertex.glsl.js): every vertex moves along its normalized
@@ -676,6 +690,7 @@ struct MeshBasicMaterial <: AbstractMaterial
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -695,7 +710,7 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -717,7 +732,8 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -742,12 +758,15 @@ MeshBasicMaterial(args::Vararg{Any,22}) =
     MeshBasicMaterial(args..., false)
 MeshBasicMaterial(args::Vararg{Any,23}) =
     MeshBasicMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshBasicMaterial(args::Vararg{Any,24}) =
+    MeshBasicMaterial(args..., nothing)
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
     _validated_material_color(material.color, :color)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validate_classic_env_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 
@@ -850,6 +869,7 @@ struct MeshLambertMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -864,6 +884,8 @@ MeshLambertMaterial(args::Vararg{Any,32}) =
     MeshLambertMaterial(args..., false)
 MeshLambertMaterial(args::Vararg{Any,33}) =
     MeshLambertMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshLambertMaterial(args::Vararg{Any,34}) =
+    MeshLambertMaterial(args..., nothing)
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -887,7 +909,7 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -916,7 +938,8 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -994,6 +1017,7 @@ end
     _validate_classic_env_fields(material)
     _validate_bump_fields(material)
     _validate_displacement_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 

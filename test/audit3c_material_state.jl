@@ -269,8 +269,10 @@ end
               LineBasicMaterial, LineDashedMaterial, PointsMaterial, MeshToonMaterial,
               MeshMatcapMaterial, MeshDepthMaterial)
         material = T()
-        @test fieldnames(T)[end] === :state
-        old_args = [getfield(material, i) for i in 1:(fieldcount(T) - 1)]
+        # Fields added after `state` (with defaults) keep this arity working.
+        state_index = findfirst(==(:state), fieldnames(T))
+        @test state_index !== nothing
+        old_args = [getfield(material, i) for i in 1:(state_index - 1)]
         rebuilt = T(old_args...)
         @test all(i -> isequal(getfield(rebuilt, i), getfield(material, i)), 1:fieldcount(T))
     end

@@ -850,6 +850,9 @@ end
     has_metalness = metalness_map !== nothing
     has_specular = specular_map !== nothing
     has_glossiness = glossiness_map !== nothing
+    # Only MeshPhong shades its highlight with these maps; MeshBasic and
+    # MeshLambert read a specular map for the environment term alone.
+    phong_maps = material isa MeshPhongMaterial && (has_specular || has_glossiness)
     has_physical_pbr = physical_pbr_map !== nothing
     has_ao = ao_map !== nothing
     has_emissive = emissive_map !== nothing
@@ -1032,7 +1035,7 @@ end
                 if material isa MeshDepthMaterial
                     col = _depth_material_fragment_color(
                         material, fragment_view_depth, orthographic)
-                elseif has_specular || has_glossiness
+                elseif phong_maps
                     specular, shininess = _phong_mapped_terms(
                         material, specular_map, glossiness_map, u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
@@ -1117,7 +1120,7 @@ end
                     if material isa LitMaterial
                         direct_lights = _DirectLightView(lights)
                         direct_view = _direction_between(wp, cam_pos)
-                        direct_col = if has_specular || has_glossiness
+                        direct_col = if phong_maps
                             specular, shininess = _phong_mapped_terms(
                                 material, specular_map, glossiness_map,
                                 u, v, u2, v2)
