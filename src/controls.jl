@@ -9926,15 +9926,38 @@ function _resolve_named_object(root::AbstractObject3D, parts)
     return _UnresolvedTrack("the object name $(repr(object)) is not supported")
 end
 
-# Whether a morph influence vector of `node` or a descendant is non-empty
-# (Diff3D drives the descendants of a node that has none itself).
-function _has_morph_influences(node)
-    hasproperty(node, :morph_target_influences) &&
-        !isempty(getproperty(node, :morph_target_influences)) && return true
+# Whether a morph track on some node with this `morph_name` (a
+# NumberKeyframeTrack's; empty for an index or a whole vector) would also
+# drive `node`, a descendant of that node: Diff3D's morph tracks drive every
+# descendant whose influences they address (as GLTFLoader's node.traverse
+# makes them), where a three.js track name drives its node alone.
+function _morph_track_reaches(node, morph_name::String)
+    if hasproperty(node, :morph_target_influences)
+        isempty(morph_name) && return true
+        _node_morph_name_index(node, morph_name) == 0 || return true
+    end
     for child in get_children(node)
-        _has_morph_influences(child) && return true
+        _morph_track_reaches(child, morph_name) && return true
     end
     return false
+end
+
+# PropertyBinding.bind for morphTargetInfluences: the node's own influences
+# (three.js reads node.morphTargetInfluences and node.morphTargetDictionary,
+# PropertyBinding.js:603-704), the index a name of the node's morph targets
+# or an array index inside them.
+function _named_morph_unresolved(target, index::Union{Nothing,String})
+    influences = hasproperty(target, :morph_target_influences) ?
+        getproperty(target, :morph_target_influences) : nothing
+    (influences isa AbstractVector && !isempty(influences)) ||
+        return _UnresolvedTrack("the node has no morph targets")
+    index === nothing && return nothing
+    names = hasproperty(target, :morph_target_names) ? getproperty(target, :morph_target_names) : String[]
+    findlast(==(index), names) === nothing || return nothing
+    i = _js_array_index(index)
+    (i !== nothing && i < length(influences)) ||
+        return _UnresolvedTrack("the node has no morph target $(repr(index))")
+    return nothing
 end
 
 # The accessors three.js ArrayElement bindings write through: a vector's,
@@ -9968,14 +9991,19 @@ function _bind_named_track(tr::NamedKeyframeTrack, root::AbstractObject3D)
                                 "(three.js does not look for it on the node's material)")
     end
     if property === :morph_target_influences
-        _has_morph_influences(target) ||
-            return _UnresolvedTrack("the node has no morph targets")
-        index = parts.property_index
-        index === nothing || !isempty(morph_name) || _js_array_index(index) !== nothing ||
-            return _UnresolvedTrack("no morph target named $(repr(index))")
+        unresolved = _named_morph_unresolved(target, parts.property_index)
+        unresolved === nothing || return unresolved
+        for child in get_children(target)
+            _morph_track_reaches(child, morph_name) && throw(ArgumentError(
+                "the morph track $(repr(tr.name)) would also drive the morph targets of a " *
+                "descendant of its node: Diff3D morph tracks drive a node's descendants, a " *
+                "three.js track name its node alone"))
+        end
     elseif parts.property_index !== nothing
-        value = property === :quaternion ? Quaternion{Float64}(0.0, 0.0, 0.0, 1.0) :
-                _original_property_value(target, property)
+        property === :quaternion && throw(ArgumentError(
+            "the track $(repr(tr.name)) sets one quaternion component: three.js writes it " *
+            "without normalizing, which a Diff3D rotation cannot hold"))
+        value = _original_property_value(target, property)
         _three_component_accessor_ok(value, parts.property_index) ||
             return _UnresolvedTrack("$(repr(parts.property_name)) has no element " *
                                     "$(repr(parts.property_index))")
@@ -10071,9 +10099,10 @@ names the first one in that order binds, as in three.js). Then
 `.bones[b]` the bone named `b` of a skinned node's skeleton (else bone number
 `b`) and `.children[i]` a child. The property must belong to that object
 (three.js does not fall back from a node to its material); a property index
-is a component (`position[x]`, `color[r]`, `quaternion[w]`), an array index,
-or for `morphTargetInfluences` a morph target name, resolved on each driven
-mesh. Number tracks on a whole `morphTargetInfluences` become
+is a component (`position[x]`, `rotation[z]`, `color[r]`), an array index,
+or for `morphTargetInfluences` a name of the node's own morph targets (the
+last of duplicates, as `morphTargetDictionary`) or an index inside them.
+Number tracks on a whole `morphTargetInfluences` become
 `MorphWeightsKeyframeTrack`s, two-number vector tracks on a texture offset,
 repeat or center become `KeyframeTrack`s with a zero third component.
 
@@ -10084,9 +10113,15 @@ without material, skeleton or map, `.materials`, which needs a three.js
 or an index three.js would write as a new, unread key (`position[0]`, an
 unknown morph target name). With `on_unresolved=:skip` such tracks are
 dropped instead, and the result is the named tuple `(clip, unresolved)`
-whose `unresolved` lists the dropped tracks' names in clip order. A track
-that resolves but whose values do not fit the property (for example four
-numbers per key on a position) throws `ArgumentError` either way.
+whose `unresolved` lists the dropped tracks' names in clip order. A morph
+track on a node without morph targets of its own is such a track (three.js
+reads the node's `morphTargetInfluences` only). Tracks that resolve but that
+Diff3D cannot play as three.js does throw `ArgumentError` either way: values
+that do not fit the property (for example four numbers per key on a
+position), one quaternion component (`quaternion[w]`, which three.js writes
+without normalizing), and a morph track whose node has descendants it would
+also drive (a Diff3D morph track drives every descendant mesh it addresses,
+as GLTFLoader's tracks do, where a three.js track name drives its node alone).
 """
 function clip_bind(clip::AnimationClip, root::AbstractObject3D; on_unresolved::Symbol=:error)
     on_unresolved === :error || on_unresolved === :skip || throw(ArgumentError(
@@ -11839,13 +11874,19 @@ members, which keep their last values; [`animation_group_uncache!`](@ref)
 forgets members and their bindings; [`animation_group_stats`](@ref) counts
 them. Diff3D objects have no uuid, so members are told apart by identity.
 A group needs an active member when an action is made for it, to type the
-action's property mixers (three.js types them from the track alone), and every
+action's property mixers, and `mixer_clip_action` throws `ArgumentError` for a
+group without one (three.js types them from the track alone, so its
+`clipAction` accepts an empty group and drives members added later); every
 member must resolve each track to a property of the same kind; a track that
 does not resolve on a member throws `ArgumentError` (three.js logs an error and
-leaves that member unanimated). `AnimationMixer` does not take a group.
+leaves that part of the member unanimated). `AnimationMixer` does not take a group.
 [`mixer_uncache_root!`](@ref) with a group forgets its actions and bindings;
 three.js r186 throws a `TypeError` there, as `PropertyBinding.Composite` has no
-`rootNode` (AnimationMixer.js:443-447).
+`rootNode` (AnimationMixer.js:443-447). Values agree with three.js to about
+1e-8, the rounding of three.js's `Float32Array` key times and values
+(KeyframeTrack.js:655-663). A group and the mixers that animate it share
+state without locks: change membership and update them from one thread at a
+time.
 """
 mutable struct AnimationObjectGroup
     # Cached (removed) objects first, then the active ones (three.js _objects

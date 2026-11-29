@@ -2010,17 +2010,24 @@ end
 # or cubic (0x8). Its four data numbers are the right slope at the key, the
 # left slope at the next key (value units per second), the two weights as
 # fractions of the segment packed into one 32-bit pattern (right weight in
-# the low 16 bits, next-left weight in the high 16 bits, in units of 1/10000)
-# and the TCB velocities, which are not read. Weights count only with the
-# weighted flags (0x1000000 right, 0x2000000 next-left); otherwise a cubic
-# segment's control points lie a third of the way in, the Hermite curve with
-# those slopes.
+# the low 16 bits, next-left weight in the high 16 bits, in units of 1/9999,
+# the FBX SDK's weight divider, so the default 1/3 is 3333 exactly) and the
+# packed velocities. Weights count only with the weighted flags (0x1000000
+# right, 0x2000000 next-left); otherwise a cubic segment's control points lie
+# a third of the way in, the Hermite curve with those slopes. A TCB key
+# (0x200) keeps tension, continuity and bias where the slopes are
+# (FbxAnimCurveDef::EDataIndex: eTCBTension = eRightSlope = 0), and velocity
+# keys (0x10000000, 0x20000000) bend the curve by the velocities; neither is
+# evaluated here, so a cubic key with those flags raises.
 const _FBX_KEY_CONSTANT = 0x00000002
 const _FBX_KEY_LINEAR = 0x00000004
 const _FBX_KEY_CUBIC = 0x00000008
 const _FBX_KEY_CONSTANT_NEXT = 0x00000100
 const _FBX_KEY_WEIGHTED_RIGHT = 0x01000000
 const _FBX_KEY_WEIGHTED_NEXT_LEFT = 0x02000000
+const _FBX_KEY_TANGENT_TCB = 0x00000200
+const _FBX_KEY_VELOCITY = 0x30000000            # eVelocityRight | eVelocityNextLeft
+const _FBX_KEY_WEIGHT_DIVIDER = 9999            # FBX SDK sWEIGHT_DIVIDER
 
 function _fbx_key_flags(x, what::String)
     v = _fbx_number(x)
@@ -2035,7 +2042,7 @@ function _fbx_key_weights(x, what::String)
     v = _fbx_number(x)
     (v !== nothing && isfinite(v)) || _fbx_error("$what has KeyAttrDataFloat weights that are not a number")
     bits = isinteger(v) && 0 <= v < 2.0^32 ? UInt32(v) : reinterpret(UInt32, Float32(v))
-    return (bits & 0xffff) / 10000, (bits >> 16) / 10000
+    return (bits & 0xffff) / _FBX_KEY_WEIGHT_DIVIDER, (bits >> 16) / _FBX_KEY_WEIGHT_DIVIDER
 end
 
 # Each key's segment: mode (:constant, :constant_next, :linear or :cubic) and
@@ -2062,6 +2069,10 @@ function _fbx_curve_keys(node::_FBXObj, n::Int, what::String)
                f & _FBX_KEY_CUBIC != 0 ? :cubic :
                f & _FBX_KEY_LINEAR != 0 ? :linear :
                _fbx_error("$what has a key attribute with no interpolation flag")
+        mode === :cubic && f & _FBX_KEY_TANGENT_TCB != 0 && _fbx_error(
+            "$what has a TCB key, which key_interpolation=:fbx does not evaluate")
+        mode === :cubic && f & _FBX_KEY_VELOCITY != 0 && _fbx_error(
+            "$what has a key with tangent velocities, which key_interpolation=:fbx does not evaluate")
         rs = _fbx_number(data[4a - 3])
         ls = _fbx_number(data[4a - 2])
         (rs !== nothing && ls !== nothing && isfinite(rs) && isfinite(ls)) ||
@@ -2069,6 +2080,9 @@ function _fbx_curve_keys(node::_FBXObj, n::Int, what::String)
         wr, wl = _fbx_key_weights(data[4a - 1], what)
         f & _FBX_KEY_WEIGHTED_RIGHT == 0 && (wr = 1 / 3)
         f & _FBX_KEY_WEIGHTED_NEXT_LEFT == 0 && (wl = 1 / 3)
+        # Beyond a whole segment the curve's time can turn back (no function of t).
+        (wr <= 1 && wl <= 1) || mode !== :cubic ||
+            _fbx_error("$what has a tangent weight above 1")
         for _ in 1:Int(r)
             k += 1
             k > n && _fbx_error("$what has KeyAttrRefCount entries for more than its $n keys")
@@ -3300,8 +3314,9 @@ to the next key: constant (`0x2`; with `0x100` the next key's value), linear
 (`0x4`) or cubic (`0x8`), whose curve leaves the key with its right slope and
 reaches the next key with its next-left slope (value units per second), its
 control points a third of the segment in, or at the stored weights with the
-weighted flags (`0x1000000` right, `0x2000000` next-left). TCB and auto
-tangents are taken as the slopes the file stores, and velocities are not read.
+weighted flags (`0x1000000` right, `0x2000000` next-left; the packed weights
+are in units of 1/9999, the FBX SDK's weight divider). Auto and user tangents
+are taken as the slopes the file stores.
 Translation, scale and blend-shape tracks become `:bezier` tracks whose
 control points reproduce those curves, an axis's curve cut where another axis
 has a key; a track whose keys are all constant becomes `:step`, an
@@ -3311,8 +3326,10 @@ post-rotations, become `:step` quaternion tracks when every key is constant
 and are otherwise built as by default, linear between the keys. Key times and
 values are kept as read, without the Float32 rounding three.js applies. A
 track that mixes constant keys with linear or cubic ones, a curve without the
-three key attribute arrays, attribute counts that do not cover its keys and a
-key with no interpolation flag raise `ArgumentError`; any other
+three key attribute arrays, attribute counts that do not cover its keys, a
+key with no interpolation flag, a cubic key with TCB tangents (whose data
+holds tension, continuity and bias instead of slopes) or tangent velocities,
+and a tangent weight above 1 raise `ArgumentError`; any other
 `key_interpolation` value raises one too.
 
 Material, texture and geometry names are kept in the asset's

@@ -17412,7 +17412,19 @@ const _GLTFX_BEZIER_TRACK_MESSAGE =
 # glTF has no Bezier interpolation.
 const _GLTFX_BEZIER_SAMPLES_PER_SECOND = 30
 
+# A resampled track holds at most this many keys (2^24, over six days at 30
+# keys a second): a guard against key times far apart, whose samples would
+# otherwise fill memory before the export fails.
+const _GLTFX_BEZIER_MAX_SAMPLES = 2^24
+
 function _gltfx_resample_times(times::Vector{Float64})
+    total = 1.0
+    for i in 2:length(times)
+        total += max(1.0, ceil((times[i] - times[i - 1]) * _GLTFX_BEZIER_SAMPLES_PER_SECOND))
+    end
+    total <= _GLTFX_BEZIER_MAX_SAMPLES || _gltfx_error(
+        "bezier=:resample would write $(total) keys for one track (at most " *
+        "$(_GLTFX_BEZIER_MAX_SAMPLES)); its keys span $(times[end] - times[1]) seconds")
     out = Float64[times[1]]
     for i in 2:length(times)
         t0, t1 = times[i - 1], times[i]
@@ -17695,7 +17707,8 @@ Exported:
   `bezier=:resample` each is written as a LINEAR track sampled from its curve
   ([`sample_track`](@ref)) at its keys and at equal steps between them, at
   least 30 keys a second (a segment of `dt` seconds gets `ceil(30 * dt)` steps),
-  its tangents not kept. Any other `bezier` value raises `ArgumentError`.
+  its tangents not kept; a track that would get more than 2^24 keys raises
+  `ArgumentError`. Any other `bezier` value raises `ArgumentError`.
 
 Anything else raises an `ArgumentError` instead of being dropped: other
 objects and lights, sprites, LODs, toon, normal and shader materials,

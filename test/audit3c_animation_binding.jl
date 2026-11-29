@@ -767,7 +767,8 @@ end
 
 # FbxAnimCurveDef flags: constant 0x2 (eConstantNext 0x100), linear 0x4, cubic 0x8,
 # weighted right 0x1000000 and next-left 0x2000000; weights packed as
-# right | next-left << 16 in 1/10000 (3333 | 3333 << 16 = 218434821).
+# right | next-left << 16 in units of 1/9999 (the FBX SDK's sWEIGHT_DIVIDER, "can be
+# divided by 3 without error": 3333 | 3333 << 16 = 218434821 is 1/3 each).
 const _BEZ_W = 218434821
 _bez_curve(times, values, flags, data, refs) = (; times, values, flags, data, refs)
 
@@ -791,13 +792,13 @@ _bez_curve(times, values, flags, data, refs) = (; times, values, flags, data, re
         v = sample_track(tr, t)
         @test isapprox(v.x, ex; atol=1e-12) && isapprox(v.y, ey; atol=1e-12) && v.z == 0
     end
-    # Weighted cubic: control points at the stored weights (right 0.5, next-left 0.25:
-    # 5000 | 2500 << 16), a Bezier in (time, value) solved for the time (values from a
-    # 200-step bisection of x(s) = t).
+    # Weighted cubic: control points at the stored weights (right 5000/9999, next-left
+    # 2500/9999: 5000 | 2500 << 16), a Bezier in (time, value) solved for the time
+    # (values from a 300-step BigFloat bisection of x(s) = t).
     xw = _bez_curve([0, 1], [0, 1], [8 | 0x1000000 | 0x2000000], [2, -1, 5000 | 2500 << 16, 0], [2])
     yw = _bez_curve([0, 1], [0, 0], [4], [0, 0, _BEZ_W, 0], [2])
     w = only(only(Diff3D.parse_fbx(_bez_fbx(xw, yw); key_interpolation=:fbx).animations).tracks)
-    for (t, ex) in ((0.25, 0.4735698751136158), (0.5, 0.8611553605628024), (0.75, 1.0775729278358237))
+    for (t, ex) in ((0.25, 0.47357985965982896), (0.5, 0.8611874426791298), (0.75, 1.0776053353481325))
         @test isapprox(sample_track(w, t).x, ex; atol=1e-8)
     end
     # Every key constant: a :step track; an eConstantNext key holds the next key's value.
@@ -815,8 +816,9 @@ _bez_curve(times, values, flags, data, refs) = (; times, values, flags, data, re
                                                 key_interpolation=:fbx)
     @test_throws ArgumentError Diff3D.parse_fbx(bytes; key_interpolation=:cubic)
     # A binary file stores the packed weights as the Float32 with that bit pattern.
-    @test Diff3D._fbx_key_weights(Float64(reinterpret(Float32, UInt32(5000 | 2500 << 16))), "w") == (0.5, 0.25)
-    @test Diff3D._fbx_key_weights(Float64(_BEZ_W), "w") == (0.3333, 0.3333)
+    @test Diff3D._fbx_key_weights(Float64(reinterpret(Float32, UInt32(5000 | 2500 << 16))), "w") ==
+          (5000 / 9999, 2500 / 9999)
+    @test Diff3D._fbx_key_weights(Float64(_BEZ_W), "w") == (1 / 3, 1 / 3)
 end
 
 @testset "save_gltf bezier=:resample writes Bezier tracks as sampled linear keys" begin
@@ -986,4 +988,734 @@ end
             @test [Float64.(v) for v in values] == [_pp_times(sign, reps) for (sign, reps, _) in _PP_THREE]
         end
     end
+end
+
+# ---- Review: findNode order, special names, morph and quaternion rules, groups -----
+
+# A second oracle (three.js r186 under node, PropertyBinding.bind and AnimationMixer,
+# AnimationObjectGroup): root "R" with a child also called "R", a "T" deep under "A"
+# before a "T" at the top (findNode's depth-first walk, PropertyBinding.js:266-321), a
+# node "-1" (only the number -1 is special) and one called "my.node", a two-key-dup
+# morph mesh whose target "1" is morph target 3 (morphTargetDictionary before the
+# numeric reading, PropertyBinding.js:690-704), a skinned mesh whose bones are not all in
+# its subtree, with a bone called "0" and a non-bone child called "b1" before them
+# (skeleton bones first only for a skinned root, PropertyBinding.js:274-284), and
+# a group played by two actions with members added, removed and uncached while they
+# play (AnimationObjectGroup.js add/remove/uncache, stats). Per scene: the clip as
+# AnimationClip.toJSON wrote it, each track name and the targetObject three.js binds
+# (null: _getValue_unavailable), and the poses after the 4th and 7th mixer.update.
+#
+const _RV_THREE_JSON = string(
+    raw"{\"scene\":{\"clip\":{\"name\":\"c\",\"duration\":2.5,\"tracks\":[{\"name\":\"T.position\",\"times\":[0,1,2.5],\"values\":[0,0.25,",
+    raw"0.5,0.375,0.625,0.875,0.75,0,0.25],\"type\":\"vector\"},{\"name\":\"X.scale\",\"times\":[0,1,2.5],\"values\":[0.0625,0.312",
+    raw"5,0.5625,0.4375,0.6875,0.9375,0.8125,0.0625,0.3125],\"type\":\"vector\"},{\"name\":\"R.position\",\"times\":[0,1,2.5],\"v",
+    raw"alues\":[0.125,0.375,0.625,0.5,0.75,0,0.875,0.125,0.375],\"type\":\"vector\"},{\"name\":\".scale\",\"times\":[0,1,2.5],\"v",
+    raw"alues\":[0.1875,0.4375,0.6875,0.5625,0.8125,0.0625,0.9375,0.1875,0.4375],\"type\":\"vector\"},{\"name\":\"-1.position\"",
+    raw",\"times\":[0,1,2.5],\"values\":[0.25,0.5,0.75,0.625,0.875,0.125,0,0.25,0.5],\"type\":\"vector\"},{\"name\":\"my.node.pos",
+    raw"ition\",\"times\":[0,1,2.5],\"values\":[0.3125,0.5625,0.8125,0.6875,0.9375,0.1875,0.0625,0.3125,0.5625],\"type\":\"vec",
+    raw"tor\"},{\"name\":\"box.material.opacity\",\"times\":[0,1,2.5],\"values\":[0.375,0.75,0.125],\"type\":\"number\"},{\"name\":\"b",
+    raw"ox.material.color\",\"times\":[0,1,2.5],\"values\":[0.4375,0.6875,0.9375,0.8125,0.0625,0.3125,0.1875,0.4375,0.6875]",
+    raw",\"type\":\"color\"},{\"name\":\"box.map.offset\",\"times\":[0,1,2.5],\"values\":[0.5,0.75,0.875,0.125,0.25,0.5],\"type\":\"v",
+    raw"ector\"},{\"name\":\"box.map.rotation\",\"times\":[0,1,2.5],\"values\":[0.5625,0.9375,0.3125],\"type\":\"number\"},{\"name\":",
+    raw"\"box.map.repeat[x]\",\"times\":[0,1,2.5],\"values\":[0.625,0,0.375],\"type\":\"number\"},{\"name\":\"multi.material[0].opa",
+    raw"city\",\"times\":[0,1,2.5],\"values\":[0.6875,0.0625,0.4375],\"type\":\"number\"},{\"name\":\"multi.material[2].color\",\"ti",
+    raw"mes\":[0,1,2.5],\"values\":[0.75,0,0.25,0.125,0.375,0.625,0.5,0.75,0],\"type\":\"color\"},{\"name\":\"multi.material[1].",
+    raw"color[g]\",\"times\":[0,1,2.5],\"values\":[0.8125,0.1875,0.5625],\"type\":\"number\"},{\"name\":\"face.morphTargetInfluenc",
+    raw"es[a]\",\"times\":[0,1,2.5],\"values\":[0.875,0.25,0.625],\"type\":\"number\"},{\"name\":\"face.morphTargetInfluences[1]\",",
+    raw"\"times\":[0,1,2.5],\"values\":[0.9375,0.3125,0.6875],\"type\":\"number\"},{\"name\":\"face.morphTargetInfluences[0]\",\"ti",
+    raw"mes\":[0,1,2.5],\"values\":[0,0.375,0.75],\"type\":\"number\"},{\"name\":\"skin.bones[b1].position\",\"times\":[0,1,2.5],\"v",
+    raw"alues\":[0.0625,0.3125,0.5625,0.4375,0.6875,0.9375,0.8125,0.0625,0.3125],\"type\":\"vector\"},{\"name\":\"skin.bones[0",
+    raw"].quaternion\",\"times\":[0,1,2.5],\"values\":[0.20327128469944,0.27102839946746826,0.4517139792442322,0.8253356218",
+    raw"338013,0.24538995325565338,0.32718661427497864,0.5453110337257385,0.7316888570785522,0.2819976806640625,0.3759",
+    raw"969174861908,0.6266615390777588,0.6216099858283997],\"type\":\"quaternion\"},{\"name\":\"skin.bones[1].scale\",\"times\"",
+    raw":[0,1,2.5],\"values\":[0.1875,0.4375,0.6875,0.5625,0.8125,0.0625,0.9375,0.1875,0.4375],\"type\":\"vector\"},{\"name\":",
+    raw"\"b1.rotation[z]\",\"times\":[0,1,2.5],\"values\":[0.25,0.625,0],\"type\":\"number\"},{\"name\":\"A.children[1].position\",\"",
+    raw"times\":[0,1,2.5],\"values\":[0.3125,0.5625,0.8125,0.6875,0.9375,0.1875,0.0625,0.3125,0.5625],\"type\":\"vector\"},{\"",
+    raw"name\":\"box.visible\",\"times\":[0,1,2.5],\"values\":[true,false,true],\"type\":\"bool\"},{\"name\":\"nobody.position\",\"tim",
+    raw"es\":[0,1,2.5],\"values\":[0.4375,0.6875,0.9375,0.8125,0.0625,0.3125,0.1875,0.4375,0.6875],\"type\":\"vector\"},{\"nam",
+    raw"e\":\"box.opacity\",\"times\":[0,1,2.5],\"values\":[0.5,0.875,0.25],\"type\":\"number\"},{\"name\":\"A.material.opacity\",\"ti",
+    raw"mes\":[0,1,2.5],\"values\":[0.5625,0.9375,0.3125],\"type\":\"number\"},{\"name\":\"box.material[0].opacity\",\"times\":[0,1",
+    raw",2.5],\"values\":[0.625,0,0.375],\"type\":\"number\"},{\"name\":\"multi.material[3].opacity\",\"times\":[0,1,2.5],\"values\"",
+    raw":[0.6875,0.0625,0.4375],\"type\":\"number\"},{\"name\":\"multi.material.opacity\",\"times\":[0,1,2.5],\"values\":[0.75,0.1",
+    raw"25,0.5],\"type\":\"number\"},{\"name\":\"A.bones[b1].position\",\"times\":[0,1,2.5],\"values\":[0.8125,0.0625,0.3125,0.187",
+    raw"5,0.4375,0.6875,0.5625,0.8125,0.0625],\"type\":\"vector\"},{\"name\":\"skin.bones[zz].position\",\"times\":[0,1,2.5],\"va",
+    raw"lues\":[0.875,0.125,0.375,0.25,0.5,0.75,0.625,0.875,0.125],\"type\":\"vector\"},{\"name\":\"multi.map.offset\",\"times\":",
+    raw"[0,1,2.5],\"values\":[0.9375,0.1875,0.3125,0.5625,0.6875,0.9375],\"type\":\"vector\"},{\"name\":\"box.position[0]\",\"tim",
+    raw"es\":[0,1,2.5],\"values\":[0,0.375,0.75],\"type\":\"number\"},{\"name\":\"face.morphTargetInfluences[zz]\",\"times\":[0,1,2",
+    raw".5],\"values\":[0.0625,0.4375,0.8125],\"type\":\"number\"},{\"name\":\"box.materials[0].opacity\",\"times\":[0,1,2.5],\"val",
+    raw"ues\":[0.125,0.5,0.875],\"type\":\"number\"},{\"name\":\"box.material.nothing\",\"times\":[0,1,2.5],\"values\":[0.1875,0.56",
+    raw"25,0.9375],\"type\":\"number\"},{\"name\":\"R.morphTargetInfluences[a]\",\"times\":[0,1,2.5],\"values\":[0.25,0.625,0],\"ty",
+    raw"pe\":\"number\"},{\"name\":\"A.morphTargetInfluences\",\"times\":[0,1,2.5],\"values\":[0.3125,0.5625,0.8125,0.0625,0.6875",
+    raw",0.9375,0.1875,0.4375,0.0625,0.3125,0.5625,0.8125],\"type\":\"number\"},{\"name\":\"box.children[0].position\",\"times\"",
+    raw":[0,1,2.5],\"values\":[0.375,0.625,0.875,0.75,0,0.25,0.125,0.375,0.625],\"type\":\"vector\"},{\"name\":\"skin.bones[3].",
+    raw"position\",\"times\":[0,1,2.5],\"values\":[0.4375,0.6875,0.9375,0.8125,0.0625,0.3125,0.1875,0.4375,0.6875],\"type\":\"",
+    raw"vector\"},{\"name\":\"skin.bones[01].position\",\"times\":[0,1,2.5],\"values\":[0.5,0.75,0,0.875,0.125,0.375,0.25,0.5,0",
+    raw".75],\"type\":\"vector\"}]},\"resolution\":[[\"T.position\",\"obj:T1\"],[\"X.scale\",\"obj:X1\"],[\"R.position\",\"obj:root\"],[",
+    raw"\".scale\",\"obj:root\"],[\"-1.position\",\"obj:neg\"],[\"my.node.position\",\"obj:dotted\"],[\"box.material.opacity\",\"mat:",
+    raw"boxMat\"],[\"box.material.color\",\"mat:boxMat\"],[\"box.map.offset\",\"tex:boxMap\"],[\"box.map.rotation\",\"tex:boxMap\"]",
+    raw",[\"box.map.repeat[x]\",\"tex:boxMap\"],[\"multi.material[0].opacity\",\"mat:multi0\"],[\"multi.material[2].color\",\"mat",
+    raw":multi2\"],[\"multi.material[1].color[g]\",\"mat:multi1\"],[\"face.morphTargetInfluences[a]\",\"obj:face\"],[\"face.morp",
+    raw"hTargetInfluences[1]\",\"obj:face\"],[\"face.morphTargetInfluences[0]\",\"obj:face\"],[\"skin.bones[b1].position\",\"obj",
+    raw":b1\"],[\"skin.bones[0].quaternion\",\"obj:b2\"],[\"skin.bones[1].scale\",\"obj:b1\"],[\"b1.rotation[z]\",\"obj:fakeB1\"],[",
+    raw"\"A.children[1].position\",\"obj:X1\"],[\"box.visible\",\"obj:box\"],[\"nobody.position\",null],[\"box.opacity\",null],[\"A",
+    raw".material.opacity\",null],[\"box.material[0].opacity\",null],[\"multi.material[3].opacity\",null],[\"multi.material.",
+    raw"opacity\",null],[\"A.bones[b1].position\",null],[\"skin.bones[zz].position\",null],[\"multi.map.offset\",null],[\"box.",
+    raw"position[0]\",\"obj:box\"],[\"face.morphTargetInfluences[zz]\",\"obj:face\"],[\"box.materials[0].opacity\",null],[\"box.",
+    raw"material.nothing\",null],[\"R.morphTargetInfluences[a]\",null],[\"A.morphTargetInfluences\",null],[\"box.children[0]",
+    raw".position\",null],[\"skin.bones[3].position\",null],[\"skin.bones[01].position\",null]],\"dts\":[0,0.3,0.45,0.6,0.25,",
+    raw"0.9,0.17],\"steps\":[4,7],\"poses\":[{\"objs\":{\"root\":{\"position\":[0.5875,0.6041666666666666,0.08750000000000002],\"",
+    raw"quaternion\":[0,0,0,1],\"scale\":[0.65,0.6666666666666665,0.15000000000000002],\"visible\":true,\"morph\":null},\"A\":{",
+    raw"\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"B\":{\"position\":[0,0,0]",
+    raw",\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"T1\":{\"position\":[0.4625,0.47916666666666",
+    raw"663,0.7291666666666666],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"X1\":{\"position\":[",
+    raw"0.5416666666666667,0.7916666666666667,0.275],\"quaternion\":[0,0,0,1],\"scale\":[0.525,0.5416666666666667,0.791666",
+    raw"6666666667],\"visible\":true,\"morph\":null},\"T2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visi",
+    raw"ble\":true,\"morph\":null},\"Rdup\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morp",
+    raw"h\":null},\"neg\":{\"position\":[0.47916666666666663,0.7291666666666666,0.21250000000000002],\"quaternion\":[0,0,0,1]",
+    raw",\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dotted\":{\"position\":[0.5416666666666667,0.7916666666666667,0.27",
+    raw"5],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"box\":{\"position\":[0,0,0],\"quaternion\":",
+    raw"[0,0,0,1],\"scale\":[1,1,1],\"visible\":false,\"morph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"sc",
+    raw"ale\":[1,1,1],\"visible\":true,\"morph\":null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"v",
+    raw"isible\":true,\"morph\":[0.4625,0,0.3375,0.4]},\"skin\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],",
+    raw"\"visible\":true,\"morph\":null},\"fakeB1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0.23729788164874874,0.971436933292",
+    raw"6438],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"b0\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,",
+    raw"1,1],\"visible\":true,\"morph\":null},\"b1\":{\"position\":[0.525,0.5416666666666667,0.7916666666666667],\"quaternion\":",
+    raw"[0,0,0,1],\"scale\":[0.65,0.6666666666666665,0.15000000000000002],\"visible\":true,\"morph\":null},\"b2\":{\"position\":",
+    raw"[0,0,0],\"quaternion\":[0.25445706192978174,0.3392760925271864,0.5654601641661214,0.7073882605198962],\"scale\":[1",
+    raw",1,1],\"visible\":true,\"morph\":null}},\"mats\":{\"boxMat\":{\"opacity\":0.6041666666666666,\"color\":[0.6666666666666665",
+    raw",0.15000000000000002,0.4]},\"multi0\":{\"opacity\":0.15000000000000002,\"color\":[1,0,0]},\"multi1\":{\"opacity\":1,\"col",
+    raw"or\":[0,0.275,0]},\"multi2\":{\"opacity\":1,\"color\":[0.21250000000000002,0.4625,0.47916666666666663]},\"faceMat\":{\"o",
+    raw"pacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"boxMap\":{\"offset\":[0.729166666666",
+    raw"6666,0.21250000000000002],\"repeat\":[0.08750000000000002,1],\"rotation\":0.7916666666666667}}},{\"objs\":{\"root\":{\"",
+    raw"position\":[0.18875,0.43875,0.5187499999999999],\"quaternion\":[0,0,0,1],\"scale\":[0.25125,0.50125,0.5812499999999",
+    raw"999],\"visible\":true,\"morph\":null},\"A\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":tru",
+    raw"e,\"morph\":null},\"B\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"T",
+    raw"1\":{\"position\":[0.06375,0.31375,0.56375],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"",
+    raw"X1\":{\"position\":[0.37625,0.62625,0.7062499999999999],\"quaternion\":[0,0,0,1],\"scale\":[0.12625,0.37625,0.62625],",
+    raw"\"visible\":true,\"morph\":null},\"T2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"m",
+    raw"orph\":null},\"Rdup\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"ne",
+    raw"g\":{\"position\":[0.31375,0.56375,0.6437499999999999],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mor",
+    raw"ph\":null},\"dotted\":{\"position\":[0.37625,0.62625,0.7062499999999999],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"vi",
+    raw"sible\":true,\"morph\":null},\"box\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mor",
+    raw"ph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"fac",
+    raw"e\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0.06375,0,0.768749999999",
+    raw"9999,0.8312499999999999]},\"skin\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":null},\"fakeB1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0.15623234845469464,0.9877203315191658],\"scale\":[1,1",
+    raw",1],\"visible\":true,\"morph\":null},\"b0\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":tru",
+    raw"e,\"morph\":null},\"b1\":{\"position\":[0.12625,0.37625,0.62625],\"quaternion\":[0,0,0,1],\"scale\":[0.25125,0.50125,0.5",
+    raw"812499999999999],\"visible\":true,\"morph\":null},\"b2\":{\"position\":[0,0,0],\"quaternion\":[0.21078096008381828,0.281",
+    raw"04129831661434,0.4684021490460957,0.810670471869021],\"scale\":[1,1,1],\"visible\":true,\"morph\":null}},\"mats\":{\"bo",
+    raw"xMat\":{\"opacity\":0.43875,\"color\":[0.50125,0.5812499999999999,0.8312499999999999]},\"multi0\":{\"opacity\":0.581249",
+    raw"9999999999,\"color\":[1,0,0]},\"multi1\":{\"opacity\":1,\"color\":[0,0.7062499999999999,0]},\"multi2\":{\"opacity\":1,\"col",
+    raw"or\":[0.6437499999999999,0.06375,0.31375]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"colo",
+    raw"r\":[1,1,1]}},\"texs\":{\"boxMap\":{\"offset\":[0.56375,0.6437499999999999],\"repeat\":[0.5187499999999999,1],\"rotation",
+    raw"\":0.62625}}}]},\"skinroot\":{\"clip\":{\"name\":\"c\",\"duration\":2.5,\"tracks\":[{\"name\":\"b1.position\",\"times\":[0,1,2.5]",
+    raw",\"values\":[0,0.25,0.5,0.375,0.625,0.875,0.75,0,0.25],\"type\":\"vector\"},{\"name\":\"0.quaternion\",\"times\":[0,1,2.5]",
+    raw",\"values\":[0.06267893314361572,0.0835719034075737,0.13928650319576263,0.9847265481948853,0.11495116353034973,0",
+    raw".1532682180404663,0.25544703006744385,0.9476507306098938,0.1646418422460556,0.21952246129512787,0.365870743989",
+    raw"94446,0.8892927169799805],\"type\":\"quaternion\"},{\"name\":\".bones[b1].scale\",\"times\":[0,1,2.5],\"values\":[0.125,0.",
+    raw"375,0.625,0.5,0.75,0,0.875,0.125,0.375],\"type\":\"vector\"},{\"name\":\"skin.position\",\"times\":[0,1,2.5],\"values\":[0",
+    raw".1875,0.4375,0.6875,0.5625,0.8125,0.0625,0.9375,0.1875,0.4375],\"type\":\"vector\"},{\"name\":\"b0.scale\",\"times\":[0,",
+    raw"1,2.5],\"values\":[0.25,0.5,0.75,0.625,0.875,0.125,0,0.25,0.5],\"type\":\"vector\"},{\"name\":\".bones[2].position\",\"ti",
+    raw"mes\":[0,1,2.5],\"values\":[0.3125,0.5625,0.8125,0.6875,0.9375,0.1875,0.0625,0.3125,0.5625],\"type\":\"vector\"},{\"na",
+    raw"me\":\"fakeB1.position\",\"times\":[0,1,2.5],\"values\":[0.375,0.625,0.875,0.75,0,0.25,0.125,0.375,0.625],\"type\":\"vec",
+    raw"tor\"},{\"name\":\"R.position\",\"times\":[0,1,2.5],\"values\":[0.4375,0.6875,0.9375,0.8125,0.0625,0.3125,0.1875,0.4375",
+    raw",0.6875],\"type\":\"vector\"}]},\"resolution\":[[\"b1.position\",\"obj:b1\"],[\"0.quaternion\",\"obj:b2\"],[\".bones[b1].scal",
+    raw"e\",\"obj:b1\"],[\"skin.position\",\"obj:skin\"],[\"b0.scale\",\"obj:b0\"],[\".bones[2].position\",\"obj:b2\"],[\"fakeB1.posit",
+    raw"ion\",null],[\"R.position\",null]],\"dts\":[0,0.3,0.45,0.6,0.25,0.9,0.17],\"steps\":[4,7],\"poses\":[{\"objs\":{\"root\":{\"",
+    raw"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"A\":{\"position\":[0,0,0],",
+    raw"\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"B\":{\"position\":[0,0,0],\"quaternion\":[0,0,",
+    raw"0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"T1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1",
+    raw",1],\"visible\":true,\"morph\":null},\"X1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":tru",
+    raw"e,\"morph\":null},\"T2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"",
+    raw"Rdup\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"neg\":{\"position",
+    raw"\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dotted\":{\"position\":[0,0,0],\"qu",
+    raw"aternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"box\":{\"position\":[0,0,0],\"quaternion\":[0,0,0",
+    raw",1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1",
+    raw",1,1],\"visible\":true,\"morph\":null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\"",
+    raw":true,\"morph\":[0,0,0,0]},\"skin\":{\"position\":[0.65,0.6666666666666665,0.15000000000000002],\"quaternion\":[0,0,0,",
+    raw"1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"fakeB1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1",
+    raw",1,1],\"visible\":true,\"morph\":null},\"b0\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.4791666666666666",
+    raw"3,0.7291666666666666,0.21250000000000002],\"visible\":true,\"morph\":null},\"b1\":{\"position\":[0.4625,0.479166666666",
+    raw"66663,0.7291666666666666],\"quaternion\":[0,0,0,1],\"scale\":[0.5875,0.6041666666666666,0.08750000000000002],\"visi",
+    raw"ble\":true,\"morph\":null},\"b2\":{\"position\":[0.5416666666666667,0.7916666666666667,0.275],\"quaternion\":[0.1268187",
+    raw"2480635453,0.16909163423823867,0.28181938458156786,0.9358968261831322],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"null}},\"mats\":{\"boxMat\":{\"opacity\":1,\"color\":[1,1,1]},\"multi0\":{\"opacity\":1,\"color\":[1,0,0]},\"multi1\":{\"opacit",
+    raw"y\":1,\"color\":[0,1,0]},\"multi2\":{\"opacity\":1,\"color\":[0,0,1]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\"",
+    raw":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"boxMap\":{\"offset\":[0.125,0.25],\"repeat\":[1,1],\"rotation\":0}}},{\"objs\"",
+    raw":{\"root\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"A\":{\"positio",
+    raw"n\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"B\":{\"position\":[0,0,0],\"quater",
+    raw"nion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"T1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"",
+    raw"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"X1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"v",
+    raw"isible\":true,\"morph\":null},\"T2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mor",
+    raw"ph\":null},\"Rdup\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"neg\"",
+    raw":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dotted\":{\"position\":",
+    raw"[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"box\":{\"position\":[0,0,0],\"quatern",
+    raw"ion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1]",
+    raw",\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1",
+    raw"],\"visible\":true,\"morph\":[0,0,0,0]},\"skin\":{\"position\":[0.25125,0.50125,0.5812499999999999],\"quaternion\":[0,0,",
+    raw"0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"fakeB1\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":",
+    raw"[1,1,1],\"visible\":true,\"morph\":null},\"b0\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.31375,0.56375,",
+    raw"0.6437499999999999],\"visible\":true,\"morph\":null},\"b1\":{\"position\":[0.06375,0.31375,0.56375],\"quaternion\":[0,0,",
+    raw"0,1],\"scale\":[0.18875,0.43875,0.5187499999999999],\"visible\":true,\"morph\":null},\"b2\":{\"position\":[0.37625,0.626",
+    raw"25,0.7062499999999999],\"quaternion\":[0.07169736509282487,0.09559648059922353,0.159327465601636,0.9799671275215",
+    raw"52],\"scale\":[1,1,1],\"visible\":true,\"morph\":null}},\"mats\":{\"boxMat\":{\"opacity\":1,\"color\":[1,1,1]},\"multi0\":{\"op",
+    raw"acity\":1,\"color\":[1,0,0]},\"multi1\":{\"opacity\":1,\"color\":[0,1,0]},\"multi2\":{\"opacity\":1,\"color\":[0,0,1]},\"faceM",
+    raw"at\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"boxMap\":{\"offset\":[0.125,0",
+    raw".25],\"repeat\":[1,1],\"rotation\":0}}}]},\"group\":{\"clip\":{\"name\":\"c\",\"duration\":2,\"tracks\":[{\"name\":\".position\",\"",
+    raw"times\":[0,0.699999988079071,2],\"values\":[0,0,0,1,2,3,-1,0.5,4],\"type\":\"vector\"},{\"name\":\"arm.scale\",\"times\":[0",
+    raw",2],\"values\":[1,1,1,3,0.5,2],\"type\":\"vector\"},{\"name\":\".quaternion\",\"times\":[0,2],\"values\":[0,0,0,1,0,0.564642",
+    raw"4889564514,0,0.8253356218338013],\"type\":\"quaternion\"}]},\"clip2\":{\"name\":\"c2\",\"duration\":1.5,\"tracks\":[{\"name\":",
+    raw"\".position\",\"times\":[0,1.5],\"values\":[5,5,5,6,4,2],\"type\":\"vector\"}]},\"steps\":[{\"step\":[\"play_a\"],\"pose\":[{\"p\"",
+    raw":[0,0,0],\"q\":[0,0,0,1],\"s\":[1,1,1]},{\"p\":[1,-1,2],\"q\":[0,0,0,1],\"s\":[2,1,1]},{\"p\":[2,-2,4],\"q\":[0,0,0,1],\"s\":[",
+    raw"3,1,1]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,",
+    raw"\"inUse\":2,\"bpo\":3,\"order\":[\"m0\",\"m1\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,",
+    raw"\"bindingsInUse\":3}}},{\"step\":[\"update\",0.3],\"pose\":[{\"p\":[0.4285714358699566,0.8571428717399132,1.285714307609",
+    raw"8698],\"q\":[0,0.0898785514540936,0,0.9959527331773192],\"s\":[1.2999999999999998,0.9249999999999999,1.15]},{\"p\":[",
+    raw"0.4285714358699566,0.8571428717399132,1.2857143076098698],\"q\":[0,0.0898785514540936,0,0.9959527331773192],\"s\":",
+    raw"[1.2999999999999998,0.9249999999999999,1.15]},{\"p\":[2,-2,4],\"q\":[0,0,0,1],\"s\":[3,1,1]},{\"p\":[3,-3,6],\"q\":[0,0,",
+    raw"0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,\"inUse\":2,\"bpo\":3,\"order\":[\"m0\"",
+    raw",\"m1\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"",
+    raw"add\",2],\"pose\":[{\"p\":[0.4285714358699566,0.8571428717399132,1.2857143076098698],\"q\":[0,0.0898785514540936,0,0.",
+    raw"9959527331773192],\"s\":[1.2999999999999998,0.9249999999999999,1.15]},{\"p\":[0.4285714358699566,0.857142871739913",
+    raw"2,1.2857143076098698],\"q\":[0,0.0898785514540936,0,0.9959527331773192],\"s\":[1.2999999999999998,0.92499999999999",
+    raw"99,1.15]},{\"p\":[2,-2,4],\"q\":[0,0,0,1],\"s\":[3,1,1]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":",
+    raw"[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"cached\":0,\"mixer\":{\"act",
+    raw"ionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.25],\"pose\":[{\"p\":[0.7",
+    raw"857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.",
+    raw"55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,",
+    raw"0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q",
+    raw"\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1",
+    raw"]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"ca",
+    raw"ched\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"play_b\",0.",
+    raw"5],\"pose\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.98641",
+    raw"83559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.",
+    raw"16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.",
+    raw"3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[3,-3,6],\"q\":",
+    raw"[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":",
+    raw"[\"m0\",\"m1\",\"m2\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},",
+    raw"{\"step\":[\"update\",0.4],\"pose\":[{\"p\":[2.16581195593664,2.718803411396925,3.5282051331427913],\"q\":[0,0.281157458",
+    raw"4936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[2.16581195593664,2.718803411396925,3.528205133142",
+    raw"7913],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[2.16581195593664,2.718803",
+    raw"411396925,3.5282051331427913],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[3",
+    raw",-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\"",
+    raw":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsI",
+    raw"nUse\":3}}},{\"step\":[\"remove\",0],\"pose\":[{\"p\":[2.16581195593664,2.718803411396925,3.5282051331427913],\"q\":[0,0.",
+    raw"2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[2.16581195593664,2.718803411396925,3.528",
+    raw"2051331427913],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[2.16581195593664",
+    raw",2.718803411396925,3.5282051331427913],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]",
+    raw"},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse",
+    raw"\":2,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"",
+    raw"bindingsInUse\":3}}},{\"step\":[\"update\",0.35],\"pose\":[{\"p\":[2.16581195593664,2.718803411396925,3.528205133142791",
+    raw"3],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"p\":[1.884615378031834,2.37179486",
+    raw"6857209,3.4743589776507497],\"q\":[0,0.3801884250434621,0,0.9249090628877374],\"s\":[2.3000000000000003,0.675,1.65",
+    raw"]},{\"p\":[1.884615378031834,2.371794866857209,3.4743589776507497],\"q\":[0,0.3801884250434621,0,0.924909062887737",
+    raw"4],\"s\":[2.3000000000000003,0.675,1.65]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"",
+    raw"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":2,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"cached\":1,\"mixer\":{\"actionsTotal\":",
+    raw"2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"add\",0],\"pose\":[{\"p\":[2.16581195593664,2.7",
+    raw"18803411396925,3.5282051331427913],\"q\":[0,0.2811574584936629,0,0.9596616542951012],\"s\":[1.95,0.7625,1.475]},{\"",
+    raw"p\":[1.884615378031834,2.371794866857209,3.4743589776507497],\"q\":[0,0.3801884250434621,0,0.9249090628877374],\"s",
+    raw"\":[2.3000000000000003,0.675,1.65]},{\"p\":[1.884615378031834,2.371794866857209,3.4743589776507497],\"q\":[0,0.3801",
+    raw"884250434621,0,0.9249090628877374],\"s\":[2.3000000000000003,0.675,1.65]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1",
+    raw"]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"ca",
+    raw"ched\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.",
+    raw"1],\"pose\":[{\"p\":[1.8042734986304607,2.2726495684172905,3.458974361795881],\"q\":[0,0.4077604637683293,0,0.913088",
+    raw"9438125204],\"s\":[2.4,0.6499999999999999,1.7000000000000002]},{\"p\":[1.8042734986304607,2.2726495684172905,3.458",
+    raw"974361795881],\"q\":[0,0.4077604637683293,0,0.9130889438125204],\"s\":[2.4,0.6499999999999999,1.7000000000000002]}",
+    raw",{\"p\":[1.8042734986304607,2.2726495684172905,3.458974361795881],\"q\":[0,0.4077604637683293,0,0.9130889438125204",
+    raw"],\"s\":[2.4,0.6499999999999999,1.7000000000000002]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":",
+    raw"[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":[\"m0\",\"m1\",\"m2\"],\"cached\":0,\"mixer\":{\"act",
+    raw"ionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"uncache\",1],\"pose\":[{\"p\":[1.804",
+    raw"2734986304607,2.2726495684172905,3.458974361795881],\"q\":[0,0.4077604637683293,0,0.9130889438125204],\"s\":[2.4,0",
+    raw".6499999999999999,1.7000000000000002]},{\"p\":[1.8042734986304607,2.2726495684172905,3.458974361795881],\"q\":[0,0",
+    raw".4077604637683293,0,0.9130889438125204],\"s\":[2.4,0.6499999999999999,1.7000000000000002]},{\"p\":[1.8042734986304",
+    raw"607,2.2726495684172905,3.458974361795881],\"q\":[0,0.4077604637683293,0,0.9130889438125204],\"s\":[2.4,0.649999999",
+    raw"9999999,1.7000000000000002]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}",
+    raw"],\"stats\":{\"total\":2,\"inUse\":2,\"bpo\":3,\"order\":[\"m0\",\"m2\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\"",
+    raw":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.2],\"pose\":[{\"p\":[1.6435897398277144,2.0743589715",
+    raw"374524,3.428205130086143],\"q\":[0,0.4617791878435295,0,0.886994927309465],\"s\":[2.6000000000000005,0.6,1.8]},{\"p",
+    raw"\":[1.8042734986304607,2.2726495684172905,3.458974361795881],\"q\":[0,0.4077604637683293,0,0.9130889438125204],\"s",
+    raw"\":[2.4,0.6499999999999999,1.7000000000000002]},{\"p\":[1.6435897398277144,2.0743589715374524,3.428205130086143],",
+    raw"\"q\":[0,0.4617791878435295,0,0.886994927309465],\"s\":[2.6000000000000005,0.6,1.8]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"",
+    raw"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,\"inUse\":2,\"bpo\":3,\"order\":[\"m0\",\"m2\"]",
+    raw",\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"add\",1",
+    raw"],\"pose\":[{\"p\":[1.6435897398277144,2.0743589715374524,3.428205130086143],\"q\":[0,0.4617791878435295,0,0.8869949",
+    raw"27309465],\"s\":[2.6000000000000005,0.6,1.8]},{\"p\":[1.8042734986304607,2.2726495684172905,3.458974361795881],\"q\"",
+    raw":[0,0.4077604637683293,0,0.9130889438125204],\"s\":[2.4,0.6499999999999999,1.7000000000000002]},{\"p\":[1.64358973",
+    raw"98277144,2.0743589715374524,3.428205130086143],\"q\":[0,0.4617791878435295,0,0.886994927309465],\"s\":[2.600000000",
+    raw"0000005,0.6,1.8]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{",
+    raw"\"total\":3,\"inUse\":3,\"bpo\":3,\"order\":[\"m0\",\"m2\",\"m1\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bi",
+    raw"ndingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.3],\"pose\":[{\"p\":[1.4025641016235952,1.7769230762176962",
+    raw",3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.950000000000",
+    raw"0002]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814",
+    raw"488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[1.4025641016235952,1.7769230762176962,3.3820512",
+    raw"82521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p",
+    raw"\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":3,\"",
+    raw"bpo\":3,\"order\":[\"m0\",\"m2\",\"m1\"],\"cached\":0,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindi",
+    raw"ngsInUse\":3}}},{\"step\":[\"remove\",2,3],\"pose\":[{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"",
+    raw"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[1.402564",
+    raw"1016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.52",
+    raw"49999999999999,1.9500000000000002]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.53",
+    raw"96320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[3,-3,6],\"q\":[0,0,0",
+    raw",1],\"s\":[4,1,1]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":3,\"inUse\":2,\"bpo\":3,\"order\":[\"m2\",",
+    raw"\"m0\",\"m1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step",
+    raw"\":[\"add\",3],\"pose\":[{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0",
+    raw",0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[1.4025641016235952,1.7769230762176",
+    raw"962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.950000000",
+    raw"0000002]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009",
+    raw"814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[3,-3,6],\"q\":[0,0,0,1],\"s\":[4,1,1]},{\"p\":[4,-",
+    raw"4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,\"order\":[\"m2\",\"m0\",\"m1\",\"m3\"],\"cached\":1",
+    raw",\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.45],\"po",
+    raw"se\":[{\"p\":[2.0666666723432994,2.2666666780199325,2.466666683696565],\"q\":[0,0.10480717146178635,0,0.99449256297",
+    raw"34134],\"s\":[1.35,0.9125,1.175]},{\"p\":[2.0666666723432994,2.2666666780199325,2.466666683696565],\"q\":[0,0.104807",
+    raw"17146178635,0,0.9944925629734134],\"s\":[1.35,0.9125,1.175]},{\"p\":[1.4025641016235952,1.7769230762176962,3.38205",
+    raw"1282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{",
+    raw"\"p\":[2.0666666723432994,2.2666666780199325,2.466666683696565],\"q\":[0,0.10480717146178635,0,0.9944925629734134]",
+    raw",\"s\":[1.35,0.9125,1.175]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,\"orde",
+    raw"r\":[\"m2\",\"m0\",\"m1\",\"m3\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":2,\"bindingsTotal\":3,\"bindingsInUs",
+    raw"e\":3}}},{\"step\":[\"stop_b\"],\"pose\":[{\"p\":[2.0666666723432994,2.2666666780199325,2.466666683696565],\"q\":[0,0.104",
+    raw"80717146178635,0,0.9944925629734134],\"s\":[1.35,0.9125,1.175]},{\"p\":[2.0666666723432994,2.2666666780199325,2.46",
+    raw"6666683696565],\"q\":[0,0.10480717146178635,0,0.9944925629734134],\"s\":[1.35,0.9125,1.175]},{\"p\":[1.4025641016235",
+    raw"952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.524999999",
+    raw"9999999,1.9500000000000002]},{\"p\":[2.0666666723432994,2.2666666780199325,2.466666683696565],\"q\":[0,0.104807171",
+    raw"46178635,0,0.9944925629734134],\"s\":[1.35,0.9125,1.175]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"to",
+    raw"tal\":4,\"inUse\":3,\"bpo\":3,\"order\":[\"m2\",\"m0\",\"m1\",\"m3\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"",
+    raw"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.2],\"pose\":[{\"p\":[0.7857142990949205,1.57142859818984",
+    raw"1,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.785714",
+    raw"2990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.",
+    raw"8625,1.275]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419",
+    raw"009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.35",
+    raw"71428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0",
+    raw",0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,\"order\":[\"m2\",\"m0\",\"m1\",\"m3\"],\"cached\":1,\"mixer\":{\"",
+    raw"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"uncache\",3,0],\"pose\":[{\"p\":[",
+    raw"0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":",
+    raw"[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528",
+    raw",0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536]",
+    raw",\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857",
+    raw"142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,",
+    raw"0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,\"inUse\":1,\"bpo\":3,\"order\":[\"m2\",\"m",
+    raw"1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"upd",
+    raw"ate\",0.15],\"pose\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0",
+    raw",0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.9999999816601093,1.999999986245082,3.0000000091699452],\"",
+    raw"q\":[0,0.20845990513005178,0,0.9780309156188571],\"s\":[1.7,0.825,1.35]},{\"p\":[1.4025641016235952,1.7769230762176",
+    raw"962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.950000000",
+    raw"0000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.986418",
+    raw"3559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,\"inUse\":1,\"b",
+    raw"po\":3,\"order\":[\"m2\",\"m1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInU",
+    raw"se\":3}}},{\"step\":[\"stop_a\"],\"pose\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16",
+    raw"425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0,0,0],\"q\":[0,0,0,1],\"s\":[1,1,1]},{\"p\":[1",
+    raw".4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2",
+    raw".9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":",
+    raw"[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}",
+    raw"],\"stats\":{\"total\":2,\"inUse\":1,\"bpo\":3,\"order\":[\"m2\",\"m1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\"",
+    raw":0,\"bindingsTotal\":3,\"bindingsInUse\":0}}},{\"step\":[\"update\",0.1],\"pose\":[{\"p\":[0.7857142990949205,1.5714285981",
+    raw"89841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0,0,",
+    raw"0],\"q\":[0,0,0,1],\"s\":[1,1,1]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.53963206",
+    raw"34708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571",
+    raw"428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p",
+    raw"\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":2,\"inUse\":1,\"bpo\":3,\"order\":[\"m2\",\"m1\"],\"cached\":1,\"mi",
+    raw"xer\":{\"actionsTotal\":2,\"actionsInUse\":0,\"bindingsTotal\":3,\"bindingsInUse\":0}}},{\"step\":[\"add\",4,0],\"pose\":[{\"p",
+    raw"\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"",
+    raw"s\":[1.55,0.8625,1.275]},{\"p\":[0,0,0],\"q\":[0,0,0,1],\"s\":[1,1,1]},{\"p\":[1.4025641016235952,1.7769230762176962,3.",
+    raw"382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.950000000000000",
+    raw"2]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.986418355900",
+    raw"2527],\"s\":[1.55,0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1,1]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,",
+    raw"\"order\":[\"m2\",\"m1\",\"m4\",\"m0\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":0,\"bindingsTotal\":3,\"binding",
+    raw"sInUse\":0}}},{\"step\":[\"play_a\"],\"pose\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,",
+    raw"0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0,0,0],\"q\":[0,0,0,1],\"s\":[1,1,1]},{\"p",
+    raw"\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s",
+    raw"\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],",
+    raw"\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[4,-4,8],\"q\":[0,0,0,1],\"s\":[5,1",
+    raw",1]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,\"order\":[\"m2\",\"m1\",\"m4\",\"m0\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,",
+    raw"\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.5],\"pose\":[{\"p\":[0.714285726449927",
+    raw"7,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9887710783941763],\"s\":[1.5,0.875,1.25]",
+    raw"},{\"p\":[0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9887710783941",
+    raw"763],\"s\":[1.5,0.875,1.25]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.53963206347",
+    raw"08698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571428",
+    raw"598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[",
+    raw"0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9887710783941763],\"s\"",
+    raw":[1.5,0.875,1.25]}],\"stats\":{\"total\":4,\"inUse\":3,\"bpo\":3,\"order\":[\"m2\",\"m1\",\"m4\",\"m0\"],\"cached\":1,\"mixer\":{\"ac",
+    raw"tionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"remove\",4],\"pose\":[{\"p\":[0.714",
+    raw"2857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9887710783941763],\"s\":[1.5",
+    raw",0.875,1.25]},{\"p\":[0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9",
+    raw"887710783941763],\"s\":[1.5,0.875,1.25]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0",
+    raw".5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949",
+    raw"205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.",
+    raw"275]},{\"p\":[0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.988771078",
+    raw"3941763],\"s\":[1.5,0.875,1.25]}],\"stats\":{\"total\":4,\"inUse\":2,\"bpo\":3,\"order\":[\"m2\",\"m4\",\"m1\",\"m0\"],\"cached\":2,",
+    raw"\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[\"update\",0.05],\"pos",
+    raw"e\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.986418355900",
+    raw"2527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.1642523",
+    raw"3513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051",
+    raw"282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"",
+    raw"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],",
+    raw"\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":[0,0.149438136239",
+    raw"40438,0,0.9887710783941763],\"s\":[1.5,0.875,1.25]}],\"stats\":{\"total\":4,\"inUse\":2,\"bpo\":3,\"order\":[\"m2\",\"m4\",\"m1",
+    raw"\",\"m0\"],\"cached\":2,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}},{\"step\":[",
+    raw"\"uncache\",2],\"pose\":[{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528",
+    raw",0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617]",
+    raw",\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[1.4025641016235952,1.77692307",
+    raw"62176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488214],\"s\":[2.9,0.5249999999999999,1.9500",
+    raw"000000000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.3571428972847617],\"q\":[0,0.16425233513490528,0,0.9",
+    raw"864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7142857264499277,1.4285714528998554,2.1428571793497833],\"q\":",
+    raw"[0,0.14943813623940438,0,0.9887710783941763],\"s\":[1.5,0.875,1.25]}],\"stats\":{\"total\":3,\"inUse\":2,\"bpo\":3,\"orde",
+    raw"r\":[\"m4\",\"m0\",\"m1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\":1,\"bindingsTotal\":3,\"bindingsInUse\":3}",
+    raw"}},{\"step\":[\"update\",1.3],\"pose\":[{\"p\":[-0.7692307713469106,0.673076921489817,3.884615385673455],\"q\":[0,0.5269",
+    raw"433145304263,0,0.8499004462470185],\"s\":[2.8500000000000005,0.5375,1.925]},{\"p\":[-0.7692307713469106,0.67307692",
+    raw"1489817,3.884615385673455],\"q\":[0,0.5269433145304263,0,0.8499004462470185],\"s\":[2.8500000000000005,0.5375,1.92",
+    raw"5]},{\"p\":[1.4025641016235952,1.7769230762176962,3.382051282521536],\"q\":[0,0.5396320634708698,0,0.8419009814488",
+    raw"214],\"s\":[2.9,0.5249999999999999,1.9500000000000002]},{\"p\":[0.7857142990949205,1.571428598189841,2.35714289728",
+    raw"47617],\"q\":[0,0.16425233513490528,0,0.9864183559002527],\"s\":[1.55,0.8625,1.275]},{\"p\":[0.7142857264499277,1.42",
+    raw"85714528998554,2.1428571793497833],\"q\":[0,0.14943813623940438,0,0.9887710783941763],\"s\":[1.5,0.875,1.25]}],\"st",
+    raw"ats\":{\"total\":3,\"inUse\":2,\"bpo\":3,\"order\":[\"m4\",\"m0\",\"m1\"],\"cached\":1,\"mixer\":{\"actionsTotal\":2,\"actionsInUse\"",
+    raw":1,\"bindingsTotal\":3,\"bindingsInUse\":3}}}]}}",
+)
+_rv_oracle() = Diff3D._json_parse(_RV_THREE_JSON)
+
+function _rv_scene()
+    tags = Dict{String,Any}()
+    tag(o, t) = (tags[t] = o; o)
+    grp(name, t) = (g = Group(); g.name = name; tag(g, t))
+    root = grp("R", "root")
+    A = grp("A", "A"); B = grp("B", "B"); T1 = grp("T", "T1"); X1 = grp("X", "X1")
+    add!(root, A); add!(A, B); add!(B, T1); add!(A, X1)
+    add!(root, grp("T", "T2")); add!(root, grp("R", "Rdup")); add!(root, grp("-1", "neg"))
+    add!(root, grp("my.node", "dotted"))
+    tri() = BufferGeometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Float64[], Float64[], Int[], 3, 0)
+    box = tag(Mesh(tri(), MeshStandardMaterial(map=Texture(fill(0.5, 2, 2, 3); offset=Vec2(0.125, 0.25)));
+                   name="box"), "box")
+    add!(root, box)
+    add!(root, tag(Mesh(tri(), Any[MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0)),
+                                   MeshBasicMaterial(color=Color3(0.0, 1.0, 0.0)),
+                                   MeshStandardMaterial(color=Color3(0.0, 0.0, 1.0))]; name="multi"), "multi"))
+    add!(root, tag(Mesh(tri(), MeshBasicMaterial(); name="face", morph_target_influences=zeros(4),
+                        morph_target_names=["a", "b", "a", "1"]), "face"))
+    b0 = tag(Bone(name="b0"), "b0"); b1 = tag(Bone(name="b1"), "b1"); b2 = tag(Bone(name="0"), "b2")
+    add!(b0, b1); add!(b0, b2)
+    skin = tag(SkinnedMesh(tri(), MeshBasicMaterial(), Skeleton([b0, b1, b2]), [(1, 1, 1, 1) for _ in 1:3],
+                           [(1.0, 0.0, 0.0, 0.0) for _ in 1:3]; name="skin"), "skin")
+    add!(skin, grp("b1", "fakeB1")); add!(skin, b0)
+    add!(root, skin)
+    return root, skin, tags
+end
+
+# The oracle's label of what a bound track drives.
+function _rv_target(tr, tags)
+    t = tr.target
+    t isa Diff3D.MaterialSlot && return "mat:multi" * string(t.index - 1)
+    name = findfirst(o -> o === t, tags)
+    startswith(String(tr.property), "map_") && return "tex:boxMap"
+    hasproperty(t, tr.property) || tr.property in (:quaternion, :morph_target_influences) ||
+        return "mat:" * name * "Mat"
+    return "obj:" * name
+end
+
+function _rv_pose_error(tags, pose)
+    d(a, b) = maximum(abs.(Float64.(collect(a)) .- Float64.(collect(b))); init=0.0)
+    err = 0.0
+    for (tg, o) in tags
+        p = pose["objs"][tg]
+        q = Diff3D._target_rotation_quaternion(o)
+        qa = [q.x, q.y, q.z, q.w]
+        sum(qa .* Float64.(p["quaternion"])) < 0 && (qa = -qa)
+        err = max(err, d((o.position.x, o.position.y, o.position.z), p["position"]), d(qa, p["quaternion"]),
+                  d((o.scale.x, o.scale.y, o.scale.z), p["scale"]))
+        o.visible == p["visible"] || return Inf
+        p["morph"] === nothing || (err = max(err, d(o.morph_target_influences, p["morph"])))
+        hasproperty(o, :material) || continue
+        mats = o.material isa AbstractVector ? o.material : [o.material]
+        names = o.material isa AbstractVector ? [tg * string(i - 1) for i in eachindex(mats)] : [tg * "Mat"]
+        for (m, nm) in zip(mats, names)
+            pm = pose["mats"][nm]
+            err = max(err, abs(m.opacity - pm["opacity"]), d((m.color.r, m.color.g, m.color.b), pm["color"]))
+            if m.map !== nothing
+                pt = pose["texs"]["boxMap"]
+                err = max(err, d((m.map.offset.x, m.map.offset.y), pt["offset"]),
+                          d((m.map.repeat.x, m.map.repeat.y), pt["repeat"]), abs(m.map.rotation - pt["rotation"]))
+            end
+        end
+    end
+    return err
+end
+
+@testset "review: findNode order, special names and dead keys against three.js" begin
+    oracle = _rv_oracle()
+    for label in ("scene", "skinroot")
+        case = oracle[label]
+        root, skin, tags = _rv_scene()
+        r = label == "scene" ? root : skin
+        named = clip_from_json(case["clip"])
+        res = Diff3D.clip_bind(named, r; on_unresolved=:skip)
+        three_unbound = [x[1] for x in case["resolution"] if x[2] === nothing]
+        # Diff3D also leaves unbound the two tracks three.js binds to a new, unread key
+        # (Vector3 "0", an unknown morph name: PropertyBinding.js:668-704, no effect there).
+        @test res.unresolved == (label == "scene" ?
+            sort(vcat(three_unbound, ["box.position[0]", "face.morphTargetInfluences[zz]"]);
+                 by=n -> findfirst(x -> x[1] == n, case["resolution"])) : three_unbound)
+        bound = [x for x in case["resolution"] if !(x[1] in res.unresolved)]
+        @test [_rv_target(t, tags) for t in res.clip.tracks] == [x[2] for x in bound]
+        for kind in (:single, :action)
+            root, skin, tags = _rv_scene()
+            r = label == "scene" ? root : skin
+            clip = AnimationClip(named.name, named.duration,
+                                 AbstractKeyframeTrack[t for t in named.tracks if !(t.name in res.unresolved)])
+            update! = if kind === :single
+                m = AnimationMixer(clip; root=r); dt -> mixer_update!(m, dt)
+            else
+                m = Diff3D.AnimationActionMixer(r); Diff3D.action_play!(Diff3D.mixer_clip_action(m, clip))
+                dt -> mixer_update!(m, dt)
+            end
+            errs = Float64[]
+            for (k, dt) in enumerate(case["dts"])
+                update!(dt)
+                j = findfirst(==(k), case["steps"])
+                j === nothing || push!(errs, _rv_pose_error(tags, case["poses"][j]))
+            end
+            # three.js keys are Float32 (KeyframeTrack.js:655-663).
+            @test length(errs) == 2 && maximum(errs) < 1e-7
+        end
+    end
+    @test_throws ArgumentError Diff3D.NamedKeyframeTrack("bones[b0].position", :vector, [0.0], [0.0, 0.0, 0.0])
+end
+
+_rv_tri() = BufferGeometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Float64[], Float64[], Int[], 3, 0)
+_rv_morph(name; n=2) = Mesh(_rv_tri(), MeshBasicMaterial(); name=name, morph_target_influences=zeros(n),
+                            morph_target_names=n == 0 ? String[] : ["a", "b"][1:n])
+
+@testset "review: name-based morph tracks drive their node alone, quaternion components raise" begin
+    # three.js reads the node's own morphTargetInfluences (PropertyBinding.js:603-704): a
+    # Group above a morph mesh does not bind, and neither does an index past the targets.
+    root = Group(); root.name = "R"; head = _rv_morph("head"); add!(root, head)
+    for name in ("R.morphTargetInfluences[a]", "R.morphTargetInfluences", "head.morphTargetInfluences[5]")
+        c = AnimationClip("u", AbstractKeyframeTrack[Diff3D.NamedKeyframeTrack(name, :number, [0.0], [1.0])])
+        @test Diff3D.clip_bind(c, root; on_unresolved=:skip).unresolved == [name]
+    end
+    # A Diff3D morph track also drives the descendants it addresses; with a descendant
+    # mesh in the way it cannot play the three.js track (which drives `head` alone:
+    # three.js gives head [0.25, 0], lash its own [0.875, 0.375] for these tracks).
+    lash = _rv_morph("lash"); add!(head, lash)
+    tracks = AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("head.morphTargetInfluences[a]", :number, [0.0, 2.0], [0.0, 1.0]),
+        Diff3D.NamedKeyframeTrack("lash.morphTargetInfluences[a]", :number, [0.0, 2.0], [1.0, 0.5])]
+    @test_throws ArgumentError Diff3D.clip_bind(AnimationClip("n", tracks), root)
+    @test_throws ArgumentError Diff3D.clip_bind(AnimationClip("n", tracks), root; on_unresolved=:skip)
+    # A plain mesh below (no morph targets) is reached by an index or a whole vector,
+    # which raised "out of range" or wrote into it; a name it lacks does not reach it.
+    root2 = Group(); h2 = _rv_morph("head"); plain = Mesh(_rv_tri(), MeshBasicMaterial(); name="plain")
+    add!(root2, h2); add!(h2, plain)
+    for (name, values) in (("head.morphTargetInfluences", [0.0, 0.5, 1.0, 0.25]),
+                           ("head.morphTargetInfluences[1]", [0.0, 1.0]))
+        c = AnimationClip("p", AbstractKeyframeTrack[Diff3D.NamedKeyframeTrack(name, :number, [0.0, 2.0], values)])
+        @test_throws ArgumentError Diff3D.clip_bind(c, root2)
+    end
+    named = AnimationClip("p", AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("head.morphTargetInfluences[b]", :number, [0.0, 2.0], [0.0, 1.0])])
+    m = AnimationMixer(named; root=root2)
+    mixer_update!(m, 0.5)
+    @test h2.morph_target_influences == [0.0, 0.25] && isempty(plain.morph_target_influences)
+    # three.js writes one quaternion component without normalizing (ArrayElement
+    # binding, PropertyBinding.js:378-389), a non-rotation Diff3D cannot store.
+    q = AnimationClip("q", AbstractKeyframeTrack[Diff3D.NamedKeyframeTrack("R.quaternion[y]", :number, [0.0], [0.5])])
+    @test_throws ArgumentError Diff3D.clip_bind(q, root)
+    @test_throws ArgumentError Diff3D.clip_bind(q, root; on_unresolved=:skip)
+end
+
+@testset "review: AnimationObjectGroup membership while playing matches three.js step by step" begin
+    g = _rv_oracle()["group"]
+    member(i) = (m = Group(); m.name = "m$i"; m.position = Vec3(Float64(i), -Float64(i), 2.0i);
+                 arm = Group(); arm.name = "arm"; arm.scale = Vec3(1.0 + i, 1.0, 1.0); add!(m, arm); m)
+    ms = [member(i) for i in 0:4]
+    mixer = Diff3D.AnimationActionMixer(Group())
+    group = Diff3D.AnimationObjectGroup(ms[1], ms[2])
+    a = Diff3D.mixer_clip_action(mixer, clip_from_json(g["clip"]); root=group)
+    b = Diff3D.mixer_clip_action(mixer, clip_from_json(g["clip2"]); root=group)
+    err = 0.0
+    stats_ok = true
+    for rec in g["steps"]
+        op, args = rec["step"][1], rec["step"][2:end]
+        objs = op in ("add", "remove", "uncache") ? [ms[Int(i) + 1] for i in args] : Group[]
+        op == "update" && mixer_update!(mixer, Float64(args[1]))
+        op == "add" && Diff3D.animation_group_add!(group, objs...)
+        op == "remove" && Diff3D.animation_group_remove!(group, objs...)
+        op == "uncache" && Diff3D.animation_group_uncache!(group, objs...)
+        op == "play_a" && Diff3D.action_play!(a)
+        op == "play_b" && (Diff3D.action_set_effective_weight!(b, Float64(args[1])); Diff3D.action_play!(b))
+        op == "stop_a" && Diff3D.action_stop!(a)
+        op == "stop_b" && Diff3D.action_stop!(b)
+        for (m, p) in zip(ms, rec["pose"])
+            q = Diff3D._target_rotation_quaternion(m)
+            qa = [q.x, q.y, q.z, q.w]
+            sum(qa .* Float64.(p["q"])) < 0 && (qa = -qa)
+            s = get_object_by_name(m, "arm").scale
+            err = max(err, maximum(abs.(vcat([m.position.x, m.position.y, m.position.z] .- p["p"],
+                                              qa .- p["q"], [s.x, s.y, s.z] .- p["s"]))))
+        end
+        st = Diff3D.animation_group_stats(group)
+        mst = Diff3D.mixer_stats(mixer)
+        t = rec["stats"]
+        stats_ok &= (st.objects.total, st.objects.in_use, st.bindings_per_object) == (t["total"], t["inUse"], t["bpo"]) &&
+                    [o.name for o in group.objects] == t["order"] && group.n_cached_objects == t["cached"] &&
+                    (mst.actions.total, mst.actions.in_use, mst.bindings.total, mst.bindings.in_use) ==
+                    (t["mixer"]["actionsTotal"], t["mixer"]["actionsInUse"], t["mixer"]["bindingsTotal"],
+                     t["mixer"]["bindingsInUse"])
+    end
+    # Float32 keys in three.js (KeyframeTrack.js:655-663).
+    @test err < 1e-7
+    # Member order (the cached objects first), counts and the mixer's bindings as three.js
+    # keeps them after every step, including removed members re-added and uncached ones
+    # added again as new.
+    @test stats_ok
+    # three.js clipAction accepts an empty group (it types PropertyMixers from the track);
+    # Diff3D needs an active member and says so. uncacheRoot(group) throws a TypeError
+    # in three.js (AnimationMixer.js:443-447); Diff3D forgets the group's actions.
+    @test_throws ArgumentError Diff3D.mixer_clip_action(Diff3D.AnimationActionMixer(), clip_from_json(g["clip"]);
+                                                       root=Diff3D.AnimationObjectGroup())
+    Diff3D.mixer_uncache_root!(mixer, group)
+    @test Diff3D.mixer_stats(mixer).actions.total == 0 && Diff3D.mixer_stats(mixer).bindings.total == 0
+    # A member without the animated child: three.js warns and leaves that track off on it.
+    lacks = Group()
+    @test_throws ArgumentError Diff3D.mixer_clip_action(Diff3D.AnimationActionMixer(), clip_from_json(g["clip"]);
+                                                       root=Diff3D.AnimationObjectGroup(member(8), lacks))
+end
+
+# Hand-built ASCII FBX with an X, Y and Z curve on a model's translation.
+function _rv_fbx(curves)
+    io = IOBuffer()
+    arr(name, a) = "\t\t$name: *$(length(a)) {\n\t\t\ta: $(join(a, ","))\n\t\t}\n"
+    print(io, "; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\n",
+          "Objects:  {\n\tModel: 7, \"Model::Thing\", \"Null\" {\n\t\tVersion: 232\n\t\tProperties70:  {\n\t\t}\n\t}\n",
+          "\tAnimationStack: 50, \"AnimStack::S\", \"\" {\n\t}\n\tAnimationLayer: 51, \"AnimLayer::L\", \"\" {\n\t}\n",
+          "\tAnimationCurveNode: 60, \"AnimCurveNode::T\", \"\" {\n\t\tProperties70:  {\n")
+    for ax in ("X", "Y", "Z")
+        print(io, "\t\t\tP: \"d|$ax\", \"Number\", \"\", \"A\",0\n")
+    end
+    print(io, "\t\t}\n\t}\n")
+    for (i, ax) in enumerate(("X", "Y", "Z"))
+        haskey(curves, ax) || continue
+        c = curves[ax]
+        print(io, "\tAnimationCurve: $(60 + i), \"AnimCurve::\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n",
+              arr("KeyTime", [round(Int64, t * 46186158000) for t in c.times]), arr("KeyValueFloat", c.values),
+              arr("KeyAttrFlags", c.flags), arr("KeyAttrDataFloat", c.data), arr("KeyAttrRefCount", c.refs), "\t}\n")
+    end
+    print(io, "}\nConnections:  {\n\tC: \"OO\",7,0\n\tC: \"OO\",51,50\n\tC: \"OO\",60,51\n\tC: \"OP\",60,7, \"Lcl Translation\"\n")
+    for (i, ax) in enumerate(("X", "Y", "Z"))
+        haskey(curves, ax) && print(io, "\tC: \"OP\",$(60 + i),60, \"d|$ax\"\n")
+    end
+    print(io, "}\n")
+    return take!(io)
+end
+
+@testset "review: FBX weighted tangents use the SDK's 1/9999 units; TCB and velocity keys raise" begin
+    # Weights stored as round(w * 9999) (FBX SDK sWEIGHT_DIVIDER = 9999). X: one weighted
+    # cubic segment with right weight 0.6 (5999) and next-left 0.15 (1500); expected values
+    # from a 200-step BigFloat bisection of the time Bezier, (t0 + wr dt, v0 + s0 wr dt),
+    # (t1 - wl dt, v1 - s1 wl dt) (FbxAnimCurveDef EWeightedMode, EDataIndex).
+    x = (times=[0.0, 1.0], values=[0.0, 1.0], flags=[8 | 0x1000000 | 0x2000000],
+         data=[0.5, 1.5, 5999 | 1500 << 16, 0], refs=[2])
+    tr = only(only(Diff3D.parse_fbx(_rv_fbx(Dict("X" => x)); key_interpolation=:fbx).animations).tracks)
+    wr, wl = big(5999) / 9999, big(1500) / 9999
+    X(p) = 3(1 - p)^2 * p * wr + 3(1 - p) * p^2 * (1 - wl) + p^3
+    Y(p) = 3(1 - p)^2 * p * 0.5wr + 3(1 - p) * p^2 * (1 - 1.5wl) + p^3
+    for t in (0.1, 0.35, 0.6, 0.9)
+        lo, hi = big(0.0), big(1.0)
+        for _ in 1:200
+            mid = (lo + hi) / 2
+            X(mid) < t ? (lo = mid) : (hi = mid)
+        end
+        @test isapprox(sample_track(tr, t).x, Float64(Y((lo + hi) / 2)); atol=1e-8)
+    end
+    # TCB keys hold tension, continuity and bias where the slopes are (EDataIndex
+    # eTCBTension = eRightSlope = 0); velocity keys bend the curve; neither is evaluated.
+    for flags in (8 | 0x200, 8 | 0x10000000, 8 | 0x20000000)
+        c = (times=[0.0, 1.0], values=[0.0, 1.0], flags=[flags], data=[0.5, 0.25, 218434821, 0], refs=[2])
+        @test_throws ArgumentError Diff3D.parse_fbx(_rv_fbx(Dict("X" => c)); key_interpolation=:fbx)
+        # The default never reads the flags (FBXLoader r186).
+        @test only(only(Diff3D.parse_fbx(_rv_fbx(Dict("X" => c))).animations).tracks).interpolation === :linear
+    end
+    # A weight past the segment (more than 9999/9999) makes the time turn back.
+    c = (times=[0.0, 1.0], values=[0.0, 1.0], flags=[8 | 0x1000000], data=[0.5, 0.25, 20000, 0], refs=[2])
+    @test_throws ArgumentError Diff3D.parse_fbx(_rv_fbx(Dict("X" => c)); key_interpolation=:fbx)
+end
+
+@testset "review: save_usdz reads name-based and :quaternion tracks as USDZExporter does" begin
+    root = Group(); root.name = "root"
+    cube = Mesh(BoxGeometry(), MeshStandardMaterial(); name="cube"); add!(root, cube)
+    scene = Scene(); add!(scene, root)
+    q2 = [0.0, sin(0.4), 0.0, cos(0.4)]
+    named = AnimationClip("n", AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("cube.position", :vector, [0.0, 1.0], [0.0, 0, 0, 1, 2, 3]),
+        Diff3D.NamedKeyframeTrack("cube.quaternion", :quaternion, [0.0, 1.0], vcat([0.0, 0, 0, 1], q2)),
+        Diff3D.NamedKeyframeTrack("cube.material.opacity", :number, [0.0, 1.0], [1.0, 0.5]),
+        Diff3D.NamedKeyframeTrack("nobody.scale", :vector, [0.0, 1.0], [1.0, 1, 1, 2, 2, 2])])
+    usda(clip) = mktempdir() do dir
+        path = joinpath(dir, "a.usdz")
+        save_usdz(path, scene; animations=[clip])
+        String(read(path))
+    end
+    # buildAnimationTracks (USDZExporter.js:463-487) finds the node by name and keeps
+    # position, quaternion and scale; other properties and unknown nodes are skipped.
+    s = usda(named)
+    @test occursin("xformOp:translate.timeSamples", s) && occursin("xformOp:orient.timeSamples", s)
+    # The bound clip writes the same layer.
+    @test usda(Diff3D.clip_bind(AnimationClip("n", named.tracks[1:2]), root)) == usda(AnimationClip("n", named.tracks[1:2]))
+    for bad in (Diff3D.NamedKeyframeTrack("cube.position[x]", :number, [0.0], [1.0]),
+                Diff3D.NamedKeyframeTrack("cube.scale", :number, [0.0], [1.0]))
+        @test_throws ArgumentError usda(AnimationClip("b", AbstractKeyframeTrack[bad]))
+    end
+end
+
+@testset "review: bezier=:resample refuses a track that would not fit in memory" begin
+    mesh = Mesh(BoxGeometry(), MeshStandardMaterial()); scene = Scene(); add!(scene, mesh)
+    # 1e9 seconds at 30 keys a second: 3e10 keys (240 GB), refused before any is made.
+    tr = KeyframeTrack(mesh, :position, [0.0, 1.0e9], [Vec3(0.0, 0, 0), Vec3(1.0, 2, 0)]; interpolation=:bezier,
+                       in_tangents=[-3e8, 0, -3e8, 0, -3e8, 0, 7e8, 1, 7e8, 2, 7e8, 0],
+                       out_tangents=[3e8, 0, 3e8, 0, 3e8, 0, 1.3e9, 1, 1.3e9, 2, 1.3e9, 0])
+    clips = [AnimationClip("b", AbstractKeyframeTrack[tr])]
+    err = try
+        save_gltf(tempname() * ".gltf", scene; animations=clips, bezier=:resample)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError && occursin("at most 16777216", sprint(showerror, err))
+    # A short track still resamples.
+    tr2 = KeyframeTrack(mesh, :position, [0.0, 1.0], [Vec3(0.0, 0, 0), Vec3(1.0, 2, 0)]; interpolation=:bezier,
+                        in_tangents=[-0.3, 0, -0.3, 0, -0.3, 0, 0.7, 1, 0.7, 2, 0.7, 0],
+                        out_tangents=[0.3, 0, 0.3, 0, 0.3, 0, 1.3, 1, 1.3, 2, 1.3, 0])
+    mktempdir() do dir
+        save_gltf(joinpath(dir, "a.gltf"), scene; animations=[AnimationClip("b", AbstractKeyframeTrack[tr2])],
+                  bezier=:resample)
+        @test isfile(joinpath(dir, "a.gltf"))
+    end
+end
+
+@testset "review: the player's loop mirror with the previous frame matches the action mixer" begin
+    # On an irregular frame sequence (multiples of 1/1024 s, so sums are exact), the
+    # player's clip time (_animation_loop_time with the previous frame) sampled through
+    # the track equals the stateful AnimationActionMixer's value on every frame, for
+    # every loop mode, repetitions 0-4 and infinite, clamping and time scale; the
+    # mixer follows three.js AnimationAction._updateTime (AnimationAction.js:780-870;
+    # a 216-configuration, 702-frame replay against three.js r186 and the exported page
+    # in headless Chromium agreed on every frame).
+    dts = [(5 + (37 * k) % 76) / 1024 for k in 1:300]
+    nmis = 0
+    for loop in (:once, :repeat, :pingpong), reps in (0, 1, 2, 3, 4, -1), clamp in (false, true),
+        ts in (0.5, -0.5, 1.0, -1.0, 2.0, -2.0)
+        m = Group(); m.position = Vec3(-5.0, 0.0, 0.0)
+        tr = KeyframeTrack(m, :position, [0.0, 0.3, 1.0], [Vec3(0.0, 0, 0), Vec3(7.0, 0, 0), Vec3(10.0, 0, 0)])
+        mixer = Diff3D.AnimationActionMixer()
+        a = Diff3D.mixer_clip_action(mixer, AnimationClip("c", 1.0, AbstractKeyframeTrack[tr]))
+        Diff3D.action_set_loop!(a, loop, reps); a.clamp_when_finished = clamp; a.time_scale = ts
+        Diff3D.action_play!(a)
+        t = 0.0
+        for dt in dts
+            prev = t
+            t += dt
+            mixer_update!(mixer, dt)
+            ct = Diff3D._animation_loop_time(t * ts, 1.0, loop, reps, clamp; previous=prev * ts)
+            want = ct === nothing ? -5.0 : sample_track(tr, ct).x
+            nmis += abs(m.position.x - want) > 1e-9
+        end
+    end
+    @test nmis == 0
 end
