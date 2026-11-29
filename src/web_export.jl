@@ -1251,11 +1251,13 @@ _web_material_depth_test(mat) =
 _web_material_depth_write(mat) =
     hasproperty(mat, :depth_write) ? Bool(getproperty(mat, :depth_write)) : true
 function _web_material_depth_near(mat)
+    mat isa MeshDistanceMaterial && return mat.near_distance
     mat isa MeshDepthMaterial || return 0.1
     near, _ = _validated_depth_material_params(mat.near, mat.far)
     return near
 end
 function _web_material_depth_far(mat)
+    mat isa MeshDistanceMaterial && return mat.far_distance
     mat isa MeshDepthMaterial || return 100.0
     _, far = _validated_depth_material_params(mat.near, mat.far)
     return far
@@ -2749,6 +2751,7 @@ function _web_material_type(mat)
     mat isa MeshToonMaterial && return "toon"
     mat isa MeshMatcapMaterial && return "matcap"
     mat isa ShadowMaterial && return "shadow"
+    mat isa MeshDistanceMaterial && return "distance"
     mat isa MeshLambertMaterial && return "lambert"
     mat isa MeshPhongMaterial && return "phong"
     return "lit"
@@ -2997,12 +3000,14 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     mat = obj.material
     mat isa ShaderMaterial &&
         throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
-    # The CPU renderers draw ShadowMaterial only on meshes and skinned meshes.
-    mat isa ShadowMaterial &&
+    # The CPU renderers draw ShadowMaterial and MeshDistanceMaterial only on
+    # meshes and skinned meshes.
+    mat isa Union{ShadowMaterial,MeshDistanceMaterial} &&
         (mode != "triangles" || wireframe || !(obj isa Union{Mesh,SkinnedMesh}) ||
          !(transform_obj isa Union{Mesh,SkinnedMesh}) || instance_matrix !== nothing ||
          !isempty(instance_matrices)) &&
-        _throw_shadow_material_object(transform_obj isa Union{Mesh,SkinnedMesh} ? obj : transform_obj)
+        _throw_fragment_material_object(mat,
+            transform_obj isa Union{Mesh,SkinnedMesh} ? obj : transform_obj)
     # Validate before writing so positional constructors cannot cause a partial
     # JSON object when they bypass the keyword-constructor checks.
     hasproperty(mat, :side) && _validated_material_side(getproperty(mat, :side))
@@ -3146,6 +3151,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_depth_near(mat), num_buf)
     write(io, ",\"depthFar\":")
     _js_write_num(io, _web_material_depth_far(mat), num_buf)
+    if mat isa MeshDistanceMaterial
+        write(io, ",\"distanceRef\":")
+        _js_write_vec(io, mat.reference_position, num_buf)
+    end
     write(io, ",\"depthPacking\":")
     _js_write_str(io, _web_material_depth_packing(mat))
     write(io, ",\"depthPackingMode\":")
@@ -3849,6 +3858,9 @@ function _web_track_property_name(prop::Symbol)
     prop === :gradient_steps && return "toonSteps"
     prop === :near && return "depthNear"
     prop === :far && return "depthFar"
+    prop === :near_distance && return "depthNear"
+    prop === :far_distance && return "depthFar"
+    prop === :reference_position && return "distanceRef"
     prop === :specular && return "specularColor"
     prop === :emissive_intensity && return "emissiveIntensity"
     prop === :ao_map_intensity && return "aoIntensity"
@@ -6431,6 +6443,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     get(viewer_features, :shadow_material, false) &&
         (all_rewrites = (all_rewrites...,
                          _web_shadow_material_rewrites(viewer_features.shadow_settings)...))
+    get(viewer_features, :distance_material, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_DISTANCE_MATERIAL_REWRITES...))
     viewer_features.camera_offsets &&
         (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
     viewer_features.srgb_textures &&
@@ -6889,6 +6903,18 @@ function _web_shadow_material_rewrites(shadow_settings::Bool)
     )
 end
 
+# MeshDistanceMaterial (distance.glsl.js:32-54), for exports that use it:
+# material mode 9 writes vec4(d, 0, 0, 1), d the normalised distance of the
+# fragment's world position to `distanceRef` over [depthNear, depthFar], after
+# the clip test and before any map, lighting, tone mapping, encoding or fog.
+const _WEB_DISTANCE_MATERIAL_REWRITES = (
+    "uniform float uOpacity,uAlphaTest," => "uniform vec3 uDistanceRef; uniform float uOpacity,uAlphaTest,",
+    "vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord);" =>
+        "if(uMaterialMode==9){ gl_FragColor=vec4(clamp((length(vWorld-uDistanceRef)-uDepthNear)/(uDepthFar-uDepthNear),0.0,1.0),0.0,0.0,1.0); return; } vec2 alphaUv=uvFor(uAlphaMatrix,uAlphaTexCoord);",
+    "uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);" =>
+        "if(o.materialType===\"distance\"){ uniform1i(p,\"uMaterialMode\",9); uniform3v(p,\"uDistanceRef\",o.distanceRef); } uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);",
+)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
                                  zero_length_clips=false)
@@ -6898,6 +6924,7 @@ mutable struct _WebViewerFeatureScan
     shadow_settings::Bool
     dfg_lut::Bool
     shadow_material::Bool
+    distance_material::Bool
     const textures::_WebTextureRegistry
 end
 
@@ -6906,7 +6933,7 @@ end
 # including LOD levels, so it may include a group the page leaves unused but never
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
-    scan = _WebViewerFeatureScan(false, false, false, false, _web_texture_registry())
+    scan = _WebViewerFeatureScan(false, false, false, false, false, _web_texture_registry())
     camera_offsets = false
     bezier = zero_length = false
     for case in cases
@@ -6925,7 +6952,7 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
             bezier_tracks=bezier, zero_length_clips=zero_length,
-            shadow_material=scan.shadow_material)
+            shadow_material=scan.shadow_material, distance_material=scan.distance_material)
 end
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
@@ -6970,6 +6997,7 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
     elseif mat isa AbstractMaterial
         triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
         mat isa ShadowMaterial && (scan.shadow_material = true)
+        mat isa MeshDistanceMaterial && (scan.distance_material = true)
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -6989,7 +7017,7 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
-    shadow_material = false
+    shadow_material = distance_material = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7011,6 +7039,8 @@ function _web_data_viewer_features(data_json::AbstractString)
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
             obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
                 (shadow_material = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "distance" &&
+                (distance_material = true)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
@@ -7025,7 +7055,8 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length, shadow_material=shadow_material)
+            zero_length_clips=zero_length, shadow_material=shadow_material,
+            distance_material=distance_material)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

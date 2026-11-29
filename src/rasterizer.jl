@@ -2925,9 +2925,10 @@ end
 # such a mesh takes the per-pixel path; an explicit `flat_shading = true`
 # cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
-    # ShadowMaterial evaluates its shadow mask per fragment and has no flat
-    # shading (three.js ShadowMaterial has no flatShading property).
-    _mesh_material(mesh) isa ShadowMaterial && return false
+    # ShadowMaterial evaluates its shadow mask, and MeshDistanceMaterial its
+    # distance, per fragment; neither has flat shading (three.js has no
+    # flatShading property on either).
+    _mesh_material(mesh) isa Union{ShadowMaterial,MeshDistanceMaterial} && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -3013,8 +3014,9 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     is_visible(obj) || return nothing
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
-        material isa ShadowMaterial && !(obj isa Union{Mesh,SkinnedMesh}) &&
-            _throw_shadow_material_object(obj)
+        material isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+            !(obj isa Union{Mesh,SkinnedMesh}) &&
+            _throw_fragment_material_object(material, obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
             (hasproperty(obj, :morph_target_influences) &&

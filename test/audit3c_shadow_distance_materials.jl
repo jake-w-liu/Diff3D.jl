@@ -266,3 +266,159 @@ end
         @test !occursin("shadowMask", html2) && !occursin("\"shadow\"?8", html2)
     end
 end
+
+const _SD_DM = Diff3D.MeshDistanceMaterial
+
+# Mirrors three/distance_oracle.html: a 4 x 4 plane turned 0.3 rad about y,
+# the reference position (0.5, 0.3, 1.0) with near 0.5 and far 3.0 (the
+# light's world position and shadow camera planes that
+# WebGLMaterials.refreshUniformsDistance reads), camera at (0, 0, 3).
+function _sd_distance_scene(; fog=false, material=_SD_DM(reference_position=Vec3(0.5, 0.3, 1.0),
+                                                        near_distance=0.5, far_distance=3.0))
+    scene = Scene(background=Color3(0.0, 0.0, 1.0))
+    fog && (scene.fog = Fog(Color3(0.0, 1.0, 0.0), 1.0, 4.0))
+    plane = Mesh(PlaneGeometry(width=4.0, height=4.0), material)
+    plane.rotation = Euler(0.0, 0.3, 0.0)
+    add!(scene, plane)
+    camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera
+end
+
+# three.js r186 FloatType render-target values at (row, column), rows from the
+# top: distance.glsl.js:44-50 writes vec4(saturate((dist - near) / (far - near)), 0, 0, 1).
+# The CPU values agree with the whole three.js image to within 3.6e-4.
+const _SD_DISTANCE_ORACLE = [(8, 8) => 0.593933, (20, 40) => 0.281536, (32, 32) => 0.262391,
+                             (40, 20) => 0.418806, (56, 56) => 0.791852, (32, 10) => 0.49557]
+
+@testset "MeshDistanceMaterial construction (MeshDistanceMaterial.js)" begin
+    m = _SD_DM()
+    # ShaderLib.js distance uniforms: referencePosition (0, 0, 0), nearDistance 1, farDistance 1000.
+    @test m.reference_position == Vec3(0.0, 0.0, 0.0)
+    @test (m.near_distance, m.far_distance) == (1.0, 1000.0)
+    @test m.side === :front && m.depth_test && m.depth_write && isempty(m.clipping_planes)
+    # WebGLPrograms useFog: the distance shader has no fog chunk.
+    @test !Diff3D.material_state(m).fog
+    @test !is_transparent_material(m) && material_opacity(m) == 1.0
+    @test !hasproperty(m, :map) && !hasproperty(m, :fog) && hasproperty(m, :reference_position)
+    s = _SD_DM(reference_position=Vec3(1.0, 2.0, 3.0), near_distance=0.25, far_distance=4,
+               side=:double, name="distance", depth_func=:less)
+    @test s.reference_position == Vec3(1.0, 2.0, 3.0) && s.far_distance === 4.0
+    @test Diff3D.material_state(s).name == "distance" && Diff3D.material_state(s).depth_func === :less
+    # Like MeshDepthMaterial, the struct holds its clipping-plane vector, so
+    # == compares that vector by identity; a clone has equal fields.
+    c = clone(s)
+    @test c isa _SD_DM && all(f -> isequal(getfield(c, f), getfield(s, f)), fieldnames(_SD_DM))
+    @test _SD_DM((getfield(s, f) for f in fieldnames(_SD_DM))...) == s
+    @test_throws ArgumentError _SD_DM(near_distance=2.0, far_distance=1.0)
+    @test_throws ArgumentError _SD_DM(near_distance=NaN)
+    @test_throws ArgumentError _SD_DM(far_distance=true)
+    @test_throws ArgumentError _SD_DM(reference_position=(0.0, 0.0, 0.0))
+    @test_throws ArgumentError _SD_DM(reference_position=Vec3(Inf, 0.0, 0.0))
+    @test_throws ArgumentError _SD_DM(side=:left)
+    @test_throws MethodError _SD_DM(fog=true)
+end
+
+@testset "MeshDistanceMaterial matches three.js r186" begin
+    scene, camera = _sd_distance_scene()
+    images = Dict{String,Array{Float64,3}}()
+    for (label, draw!) in (
+            "flat" => rt -> render!(rt, scene, camera),
+            "smooth" => rt -> render!(rt, scene, camera; shading=:smooth),
+            "msaa" => rt -> render_msaa!(rt, scene, camera; samples=1),
+            "pooled" => rt -> render_pooled!(rt, scene, camera, RenderCache()),
+            "tiled" => rt -> render_tiled!(rt, scene, camera; tiles=3))
+        rt = RenderTarget(64, 64)
+        draw!(rt)
+        images[label] = copy(rt.color)
+        for ((row, col), d) in _SD_DISTANCE_ORACLE
+            @test isapprox(rt.color[row, col, :], [d, 0.0, 0.0]; atol=5e-4)
+        end
+    end
+    # Every renderer evaluates the distance per pixel.
+    @test images["flat"] == images["smooth"] == images["msaa"] == images["pooled"] == images["tiled"]
+    # flat_shading = true does not make it per face.
+    scene.children[1].flat_shading = true
+    rt = RenderTarget(64, 64)
+    render!(rt, scene, camera)
+    @test rt.color == images["flat"]
+    # Scene fog has no effect (distance.glsl.js has no fog chunk); the renderer
+    # plane x >= -0.2 clips it (clipping_planes_fragment): the oracle shows the
+    # blue background at (8, 8), (40, 20) and (32, 10) and unchanged values elsewhere.
+    fogged, camera = _sd_distance_scene(fog=true)
+    rt = RenderTarget(64, 64)
+    render!(rt, fogged, camera; clipping_planes=[Plane(Vec3(1.0, 0.0, 0.0), 0.2)])
+    for ((row, col), d) in _SD_DISTANCE_ORACLE
+        expected = (row, col) in ((8, 8), (40, 20), (32, 10)) ? [0.0, 0.0, 1.0] : [d, 0.0, 0.0]
+        @test isapprox(rt.color[row, col, :], expected; atol=5e-4)
+    end
+    # The material's own clipping planes clip it as well.
+    clipped, camera = _sd_distance_scene(material=_SD_DM(reference_position=Vec3(0.5, 0.3, 1.0),
+        near_distance=0.5, far_distance=3.0, clipping_planes=[Plane(Vec3(1.0, 0.0, 0.0), 0.2)]))
+    rt2 = RenderTarget(64, 64)
+    render!(rt2, clipped, camera)
+    @test rt2.color == rt.color
+end
+
+@testset "MeshDistanceMaterial rejections, raycasting and casting" begin
+    scene, camera = _sd_distance_scene()
+    @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
+    for object in (InstancedMesh(PlaneGeometry(), _SD_DM(), 2),
+                   PointsObject(BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[],
+                                               1, 0), _SD_DM()))
+        s = Scene()
+        add!(s, object)
+        @test_throws ArgumentError render!(RenderTarget(8, 8), s, camera)
+        mktempdir() do dir
+            @test_throws ArgumentError save_webgl_html(joinpath(dir, "x.html"),
+                [WebGLExportCase("c", "c", "", s; camera=camera)]; chrome=false)
+        end
+    end
+    mktempdir() do dir
+        @test_throws ArgumentError Diff3D.save_gltf(joinpath(dir, "d.glb"), scene)
+    end
+    rc = Raycaster(Vec3(0.3, 0.6, 5.0), Vec3(0.0, 0.0, -1.0))
+    @test length(raycast(rc, scene)) == 1
+    caster = Scene()
+    add!(caster, Mesh(PlaneGeometry(width=2.0, height=2.0), _SD_DM(); cast_shadow=true))
+    light = DirectionalLight(position=Vec3(0.0, 0.0, 5.0), cast_shadow=true)
+    add!(caster, light)
+    @test any(isfinite, compute_shadow_map(caster, light; resolution=16).depth)
+    # PropertyBinding resolves material fields by name.
+    mesh = Mesh(PlaneGeometry(), _SD_DM(near_distance=1.0, far_distance=2.0))
+    mixer = AnimationMixer(AnimationClip("far", 1.0, [
+        NumberKeyframeTrack(mesh, "material.far_distance", [0.0, 1.0], [2.0, 4.0])]))
+    mixer_set_time!(mixer, 0.5)
+    @test mesh.material isa _SD_DM && mesh.material.far_distance ≈ 3.0
+end
+
+@testset "MeshDistanceMaterial WebGL export" begin
+    scene, camera = _sd_distance_scene()
+    mktempdir() do dir
+        path = joinpath(dir, "distance.html")
+        save_webgl_html(path, [WebGLExportCase("d", "d", "", scene; camera=camera)]; chrome=false)
+        html = read(path, String)
+        @test occursin("\"materialType\":\"distance\"", html)
+        ref = match(r"\"distanceRef\":\[([^\]]*)\]", html)
+        @test ref !== nothing && parse.(Float64, split(ref.captures[1], ',')) == [0.5, 0.3, 1.0]
+        @test occursin("\"depthNear\":0.5", html) && occursin("\"depthFar\":3", html)
+        @test occursin("if(uMaterialMode==9){", html)
+        @test occursin("uniform3v(p,\"uDistanceRef\",o.distanceRef)", html)
+        # Animated distances drive the uniforms the viewer reads (depthNear,
+        # depthFar), as MeshDepthMaterial's near and far do.
+        mesh = scene.children[1]
+        clip = AnimationClip("far", 1.0, [
+            NumberKeyframeTrack(mesh, "material.far_distance", [0.0, 1.0], [3.0, 4.0])])
+        path3 = joinpath(dir, "animated.html")
+        save_webgl_html(path3, [WebGLExportCase("a", "a", "", scene; camera=camera,
+                                                animations=[clip])]; chrome=false)
+        @test occursin("\"property\":\"depthFar\"", read(path3, String))
+        plain = Scene()
+        add!(plain, Mesh(BoxGeometry(), MeshBasicMaterial()))
+        path2 = joinpath(dir, "plain.html")
+        save_webgl_html(path2, [WebGLExportCase("p", "p", "", plain; camera=camera)]; chrome=false)
+        html2 = read(path2, String)
+        @test !occursin("uDistanceRef", html2) && !occursin("distanceRef", html2)
+    end
+end

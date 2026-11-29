@@ -3038,6 +3038,20 @@ end
 @inline _shadow_material_alpha(opacity::Float64, lights, shadow_fn, p::Vec3, n::Vec3) =
     opacity * (1.0 - _shadow_material_mask(lights, shadow_fn, p, n))
 
+# MeshDistanceMaterial (distance.glsl.js:44-50): the normalised distance of the
+# world position to the reference position, in the red channel.
+function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
+                    material::MeshDistanceMaterial, lights; shadow_fn=nothing)
+    near, far = _validated_distance_material_range(material.near_distance,
+                                                   material.far_distance)
+    r = material.reference_position
+    dx = position.x - r.x
+    dy = position.y - r.y
+    dz = position.z - r.z
+    d = clamp((sqrt(dx * dx + dy * dy + dz * dz) - near) / (far - near), 0.0, 1.0)
+    return Color3(d, zero(d), zero(d))
+end
+
 # ShaderMaterial: run the user-supplied CPU fragment program (the engine's
 # analog of a GLSL fragment shader). Signature: (normal, view_dir, position,
 # uniforms) -> Color3. Without a program, falls back to mid-gray.

@@ -2457,8 +2457,91 @@ end
     return nothing
 end
 
-@noinline _throw_shadow_material_object(object) = throw(ArgumentError(
-    "ShadowMaterial is drawn only on a Mesh or SkinnedMesh; got a $(nameof(typeof(object)))"))
+# ========================== MeshDistanceMaterial ==========================
+
+@noinline _throw_distance_material_range() = throw(ArgumentError(
+    "MeshDistanceMaterial near_distance and far_distance must be finite reals with near_distance < far_distance"))
+
+function _validated_distance_material_range(near, far)
+    (near isa Real && !(near isa Bool) && far isa Real && !(far isa Bool)) ||
+        _throw_distance_material_range()
+    n = Float64(near)
+    f = Float64(far)
+    (isfinite(n) && isfinite(f) && n < f) || _throw_distance_material_range()
+    return n, f
+end
+
+"""
+    MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0), near_distance=1.0,
+                         far_distance=1000.0, side=:front, depth_test=true,
+                         depth_write=true, clipping_planes=Plane{Float64}[],
+                         name="", visible=true, ...)
+
+The material three.js draws point-light shadow maps with (src/materials/MeshDistanceMaterial.js,
+ShaderLib distance.glsl.js:32-54): every fragment writes `(d, 0, 0)` with alpha 1, where
+`d = clamp((|p - reference_position| - near_distance) / (far_distance - near_distance), 0, 1)`
+is the normalised distance of the fragment's world position `p` to the reference position.
+three.js takes the reference position and the distances from the light whose shadow it
+renders (WebGLMaterials.js refreshUniformsDistance: the light's world position and its
+shadow camera's `near` and `far`); Diff3D stores them on the material so the material can be
+drawn in any pass. The defaults are three.js's uniform defaults (ShaderLib.js: the origin,
+1 and 1000).
+
+The value is written as is: distance.glsl.js has no tone mapping, colour-space, fog or
+dithering chunk, so neither scene fog nor `dithering` affects it (the material has no `fog`).
+Material and renderer clipping planes clip it (the shader has the clipping chunks). The
+base-state keywords of [`MaterialState`](@ref) apply. three.js's `map`, `alpha_map`,
+`alpha_test` and displacement parameters are not provided.
+
+Every CPU renderer evaluates it per pixel whatever the mesh's `flat_shading`. It is drawn on
+a `Mesh` or `SkinnedMesh` by `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!`
+and `save_webgl_html`; an `InstancedMesh`, line, point or sprite object with it,
+`soft_render_scene` (which shades per face) and `save_gltf` (glTF has no such material)
+raise `ArgumentError`. A mesh with this material casts shadows like any other mesh.
+"""
+struct MeshDistanceMaterial <: AbstractMaterial
+    reference_position::Vec3{Float64}
+    near_distance::Float64
+    far_distance::Float64
+    side::Symbol
+    depth_test::Bool
+    depth_write::Bool
+    clipping_planes::Vector{Plane{Float64}}
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+end
+
+function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
+                              near_distance=1.0, far_distance=1000.0, side=:front,
+                              depth_test=true, depth_write=true,
+                              clipping_planes=Plane{Float64}[],
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false)
+    reference_position isa Vec3 ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be a Vec3"))
+    reference = Vec3{Float64}(reference_position.x, reference_position.y, reference_position.z)
+    (isfinite(reference.x) && isfinite(reference.y) && isfinite(reference.z)) ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be finite"))
+    near, far = _validated_distance_material_range(near_distance, far_distance)
+    depth_test isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_test must be a Bool"))
+    depth_write isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_write must be a Bool"))
+    MeshDistanceMaterial(reference, near, far, _validated_material_side(side),
+                         depth_test, depth_write, _material_clipping_planes(clipping_planes),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, false))
+end
+
+@inline function _validate_material_parameters(material::MeshDistanceMaterial)
+    _validated_distance_material_range(material.near_distance, material.far_distance)
+    return nothing
+end
+
+# The CPU renderers evaluate ShadowMaterial and MeshDistanceMaterial per
+# fragment of a triangle mesh only.
+@noinline _throw_fragment_material_object(material, object) = throw(ArgumentError(
+    "$(nameof(typeof(material))) is drawn only on a Mesh or SkinnedMesh; got a $(nameof(typeof(object)))"))
 
 # ========================== ShaderMaterial ==========================
 # GLSL strings are metadata; CPU shading executes `program` when supplied.
@@ -2485,7 +2568,8 @@ Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
                           MeshPhongMaterial,MeshStandardMaterial,MeshNormalMaterial,
                           LineBasicMaterial,LineDashedMaterial,PointsMaterial,
                           MeshPhysicalMaterial,MeshToonMaterial,MeshMatcapMaterial,
-                          MeshDepthMaterial,ShaderMaterial,ShadowMaterial},
+                          MeshDepthMaterial,ShaderMaterial,ShadowMaterial,
+                          MeshDistanceMaterial},
                  name::Symbol) = _material_field_check(m, name)
 
 # Whether the material's three.js shader includes dithering_fragment: the
@@ -2495,6 +2579,6 @@ Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
 _material_shader_dithers(::AbstractMaterial) = true
 _material_shader_dithers(::Union{LineDashedMaterial,PointsMaterial,SpriteMaterial,
                                  MeshNormalMaterial,MeshDepthMaterial,
-                                 ShadowMaterial}) = false
+                                 ShadowMaterial,MeshDistanceMaterial}) = false
 @noinline _material_dithers(m::AbstractMaterial) =
     material_state(m).dithering && _material_shader_dithers(m)

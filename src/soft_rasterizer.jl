@@ -821,6 +821,9 @@ function _soft_check_blending(material::AbstractMaterial)
     # model has no shadow maps.
     material isa ShadowMaterial &&
         throw(ArgumentError("soft_render_scene has no shadow maps and cannot draw ShadowMaterial; use render!"))
+    # The soft image model shades per face; the distance is per fragment.
+    material isa MeshDistanceMaterial &&
+        throw(ArgumentError("soft_render_scene shades per face and cannot draw MeshDistanceMaterial; use render!"))
     material_blending(material).mode === :normal ||
         throw(ArgumentError("soft_render_scene does not support blending :$(material_blending(material).mode); use render! for blended materials"))
     # The soft image model shades per face; a bump map needs per-pixel normals.
