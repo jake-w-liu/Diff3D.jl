@@ -1103,8 +1103,10 @@ end
                     col = Color3(col.r - em.r * emi * layer, col.g - em.g * emi * layer,
                                  col.b - em.b * emi * layer)
                 end
+                # MeshDepthMaterial and MeshDistanceMaterial read only the
+                # map's alpha (depth/distance.glsl.js write no colour from it).
                 if has_albedo && !base_albedo_map &&
-                   !(material isa MeshDepthMaterial)
+                   !(material isa Union{MeshDepthMaterial,MeshDistanceMaterial})
                     tu, tv = _map_uv(albedo_map, u, v, u2, v2)
                     col = col * sample_texture_linear(albedo_map, tu, tv)
                 end
@@ -1920,9 +1922,10 @@ the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
 so `render!` followed by `output_pass` equals three.js rendering into a linear
 render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
 three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
-`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
-writes them to the canvas, without tone mapping or colour-space conversion
-(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+`MeshDepthMaterial`, `MeshDistanceMaterial` and `MeshNormalMaterial` values are
+written as three.js writes them to the canvas, without tone mapping or colour-space
+conversion (depth.glsl.js, distance.glsl.js and meshnormal.glsl.js include neither),
+so compare them with a
 three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
 `output_pass`, encodes them).
 
@@ -2018,6 +2021,16 @@ end
 # :smooth frames read that scratch, so these stay empty.
 const _UNUSED_SHADE_VTX = ShadeVtx[]
 const _UNUSED_SHADE_IW = Float64[]
+
+# ShadowMaterial and MeshDistanceMaterial instances take the per-pixel path in
+# :flat frames too, whose uncached scratch is the shared unused sentinel: give
+# such a draw buffers of its own.
+@inline function _instance_smooth_scratch(tri, clipped, iw)
+    tri === _UNUSED_SHADE_VTX || return tri, clipped, iw
+    buffer = ShadeVtx[]
+    sizehint!(buffer, 6)
+    return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
+end
 
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
@@ -2785,7 +2798,10 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
                                             smooth_instance_iw, clipping_planes, xlo,
                                             xhi, ylo, yhi, log_depth, inv_log_far,
                                             ortho_dir, stamp, sid, cache)
-    if shading === :smooth
+    if shading === :smooth || _material_shaded_per_fragment(instance_material)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_smooth_geometry!(
             rt, geo, instance_material, world, lights,
             proj, view, near, camera_position, mesh_shadow_fn,
@@ -2928,7 +2944,7 @@ function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
     # ShadowMaterial evaluates its shadow mask, and MeshDistanceMaterial its
     # distance, per fragment; neither has flat shading (three.js has no
     # flatShading property on either).
-    _mesh_material(mesh) isa Union{ShadowMaterial,MeshDistanceMaterial} && return false
+    _material_shaded_per_fragment(_mesh_material(mesh)) && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -2948,6 +2964,16 @@ end
         "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     _material_alpha_hash(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply alpha_hash"))
+    return nothing
+end
+
+# render_pooled! and render_tiled! shade InstancedMesh per face, and the
+# distance of a MeshDistanceMaterial varies across a face. (A ShadowMaterial
+# instance draws its constant colour there: both renderers skip it when it is
+# transparent and have no shadow maps.)
+@inline function _check_instanced_per_face(material, context::String)
+    material isa MeshDistanceMaterial && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot draw MeshDistanceMaterial; use render!"))
     return nothing
 end
 
@@ -3016,7 +3042,7 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
         material isa Union{ShadowMaterial,MeshDistanceMaterial} &&
-            !(obj isa Union{Mesh,SkinnedMesh}) &&
+            !_fragment_material_drawable(obj) &&
             _throw_fragment_material_object(material, obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
@@ -3163,7 +3189,11 @@ function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
                          _instanced_materials!(cache.instanced_materials,
                                                instanced_slot, im, mat,
                                                im.instance_colors)
-    if shading === :smooth && !material_wireframe(mat)
+    if (shading === :smooth || _material_shaded_per_fragment(mat)) &&
+       !material_wireframe(mat)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_instanced_mesh_smooth!(
             rt, geo, mat, im.instance_colors, im.instance_matrices, base,
             instanced_slot, lights, proj, view, near, camera_position,

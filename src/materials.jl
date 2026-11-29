@@ -2410,11 +2410,13 @@ is unused and the surface is drawn in `color` like an opaque material.
 
 Every CPU renderer shades it per pixel whatever the mesh's `flat_shading` (the shadow is
 evaluated per fragment). `render!`, `render_msaa!` and `save_webgl_html` draw it on a
-`Mesh` or `SkinnedMesh`; `render_pooled!` and `render_tiled!` skip it, as they skip every
-transparent mesh, and draw it in `color` when it is opaque. An `InstancedMesh`, line,
-point or sprite object with this material, `soft_render_scene` (which has no shadow
-maps) and `save_gltf` (glTF has no shadow-catcher material) raise `ArgumentError`. A
-`ShadowMaterial` mesh casts shadows like any other mesh when `cast_shadow` is set.
+`Mesh`, `SkinnedMesh` or triangle `InstancedMesh` (instance colours do not apply: the
+shader reads no colour attribute); `render_pooled!` and `render_tiled!`, which have no
+shadow maps, skip it, as they skip every transparent mesh, and draw it in `color` when it
+is opaque. A line, point or sprite object with this material, `soft_render_scene` (which
+has no shadow maps) and `save_gltf` (glTF has no shadow-catcher material) raise
+`ArgumentError`. A `ShadowMaterial` mesh casts shadows like any other mesh when
+`cast_shadow` is set (WebGLShadowMap.js renderObject draws every visible caster).
 """
 struct ShadowMaterial <: AbstractMaterial
     color::Color3{Float64}
@@ -2473,36 +2475,55 @@ end
 
 """
     MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0), near_distance=1.0,
-                         far_distance=1000.0, side=:front, depth_test=true,
-                         depth_write=true, clipping_planes=Plane{Float64}[],
-                         name="", visible=true, ...)
+                         far_distance=1000.0, map=nothing, alpha_map=nothing,
+                         alpha_test=0.0, displacement_map=nothing,
+                         displacement_scale=1.0, displacement_bias=0.0, side=:front,
+                         depth_test=true, depth_write=true,
+                         clipping_planes=Plane{Float64}[], name="", visible=true, ...)
 
 The material three.js draws point-light shadow maps with (src/materials/MeshDistanceMaterial.js,
 ShaderLib distance.glsl.js:32-54): every fragment writes `(d, 0, 0)` with alpha 1, where
 `d = clamp((|p - reference_position| - near_distance) / (far_distance - near_distance), 0, 1)`
-is the normalised distance of the fragment's world position `p` to the reference position.
-three.js takes the reference position and the distances from the light whose shadow it
-renders (WebGLMaterials.js refreshUniformsDistance: the light's world position and its
-shadow camera's `near` and `far`); Diff3D stores them on the material so the material can be
-drawn in any pass. The defaults are three.js's uniform defaults (ShaderLib.js: the origin,
-1 and 1000).
+is the normalised distance of the fragment's world position `p` to the reference position
+(world units; `near_distance < far_distance`, both finite). three.js takes the reference
+position and the distances from the light whose shadow it renders (WebGLMaterials.js
+refreshUniformsDistance: the light's world position and its shadow camera's `near` and
+`far`); Diff3D stores them on the material so the material can be drawn in any pass. The
+defaults are three.js's uniform defaults (ShaderLib.js: the origin, 1 and 1000).
+
+`map` and `alpha_map` (a [`Texture`](@ref) or `nothing`) only cut the surface: as in
+distance.glsl.js, the fragment alpha is `map.a · alpha_map.g` (each factor 1 without its
+map) and a fragment whose alpha is below `alpha_test` (in `[0, 1]`) is discarded; the
+texture colours never reach the output. `displacement_map` moves each vertex along its
+normal by `map.r · displacement_scale + displacement_bias` before the distance is taken
+(displacementmap_vertex.glsl.js), as for the other mesh materials, and is rejected on
+instanced meshes as they are. Casters with this material cut and displace their shadows
+by the same values.
 
 The value is written as is: distance.glsl.js has no tone mapping, colour-space, fog or
 dithering chunk, so neither scene fog nor `dithering` affects it (the material has no `fog`).
 Material and renderer clipping planes clip it (the shader has the clipping chunks). The
-base-state keywords of [`MaterialState`](@ref) apply. three.js's `map`, `alpha_map`,
-`alpha_test` and displacement parameters are not provided.
+base-state keywords of [`MaterialState`](@ref) apply.
 
 Every CPU renderer evaluates it per pixel whatever the mesh's `flat_shading`. It is drawn on
 a `Mesh` or `SkinnedMesh` by `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!`
-and `save_webgl_html`; an `InstancedMesh`, line, point or sprite object with it,
-`soft_render_scene` (which shades per face) and `save_gltf` (glTF has no such material)
-raise `ArgumentError`. A mesh with this material casts shadows like any other mesh.
+and `save_webgl_html`, and on a triangle `InstancedMesh` by `render!`, `render_msaa!` and
+`save_webgl_html` (instance colours do not apply, as the shader reads no colour).
+`render_pooled!` and `render_tiled!`, which shade instanced meshes per face, a line,
+point or sprite object with it, `soft_render_scene` (which shades per face) and
+`save_gltf` (glTF has no such material) raise `ArgumentError`. A mesh with this material
+casts shadows like any other mesh.
 """
 struct MeshDistanceMaterial <: AbstractMaterial
     reference_position::Vec3{Float64}
     near_distance::Float64
     far_distance::Float64
+    map::Any                  # Texture or nothing (map_fragment: alpha only)
+    alpha_map::Any            # Texture or nothing (alphamap_fragment)
+    alpha_test::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
     side::Symbol
     depth_test::Bool
     depth_write::Bool
@@ -2510,8 +2531,13 @@ struct MeshDistanceMaterial <: AbstractMaterial
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
+@noinline _throw_distance_material_texture(name::Symbol) = throw(ArgumentError(
+    "MeshDistanceMaterial $name must be a Texture or nothing"))
+
 function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
-                              near_distance=1.0, far_distance=1000.0, side=:front,
+                              near_distance=1.0, far_distance=1000.0, map=nothing,
+                              alpha_map=nothing, alpha_test=0.0, displacement_map=nothing,
+                              displacement_scale=1.0, displacement_bias=0.0, side=:front,
                               depth_test=true, depth_write=true,
                               clipping_planes=Plane{Float64}[],
         name="", visible=true, tone_mapped=true, color_write=true,
@@ -2524,9 +2550,17 @@ function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
     (isfinite(reference.x) && isfinite(reference.y) && isfinite(reference.z)) ||
         throw(ArgumentError("MeshDistanceMaterial reference_position must be finite"))
     near, far = _validated_distance_material_range(near_distance, far_distance)
+    (map === nothing || map isa Texture) || _throw_distance_material_texture(:map)
+    (alpha_map === nothing || alpha_map isa Texture) ||
+        _throw_distance_material_texture(:alpha_map)
     depth_test isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_test must be a Bool"))
     depth_write isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_write must be a Bool"))
-    MeshDistanceMaterial(reference, near, far, _validated_material_side(side),
+    MeshDistanceMaterial(reference, near, far, map, alpha_map,
+                         _validated_material_alpha_test(alpha_test),
+                         _validated_displacement_map(displacement_map),
+                         _validated_env_scalar(displacement_scale, :displacement_scale),
+                         _validated_env_scalar(displacement_bias, :displacement_bias),
+                         _validated_material_side(side),
                          depth_test, depth_write, _material_clipping_planes(clipping_planes),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
@@ -2535,13 +2569,27 @@ end
 
 @inline function _validate_material_parameters(material::MeshDistanceMaterial)
     _validated_distance_material_range(material.near_distance, material.far_distance)
+    r = material.reference_position
+    (isfinite(r.x) && isfinite(r.y) && isfinite(r.z)) ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be finite"))
+    (material.map === nothing || material.map isa Texture) ||
+        _throw_distance_material_texture(:map)
+    (material.alpha_map === nothing || material.alpha_map isa Texture) ||
+        _throw_distance_material_texture(:alpha_map)
+    _validated_material_alpha_test(material.alpha_test)
+    _validate_displacement_fields(material)
     return nothing
 end
 
 # The CPU renderers evaluate ShadowMaterial and MeshDistanceMaterial per
-# fragment of a triangle mesh only.
+# fragment of a triangle mesh (or triangle InstancedMesh) only.
 @noinline _throw_fragment_material_object(material, object) = throw(ArgumentError(
-    "$(nameof(typeof(material))) is drawn only on a Mesh or SkinnedMesh; got a $(nameof(typeof(object)))"))
+    "$(nameof(typeof(material))) is drawn only on a Mesh, SkinnedMesh or triangle InstancedMesh; got a $(nameof(typeof(object)))"))
+@inline _material_shaded_per_fragment(::AbstractMaterial) = false
+@inline _material_shaded_per_fragment(::Union{ShadowMaterial,MeshDistanceMaterial}) = true
+@inline _fragment_material_drawable(object) =
+    object isa Union{Mesh,SkinnedMesh} ||
+    (object isa InstancedMesh && object.draw_mode === :triangles)
 
 # ========================== ShaderMaterial ==========================
 # GLSL strings are metadata; CPU shading executes `program` when supplied.

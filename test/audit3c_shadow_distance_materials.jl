@@ -166,8 +166,9 @@ end
     camera = _sd_camera()
     # The soft image model has no shadow maps.
     @test_throws ArgumentError soft_render_scene(_sd_shadow_scene("dir"), camera, 8, 8)
-    # Instances, lines and points are not drawn per fragment with a shadow mask.
-    for object in (InstancedMesh(PlaneGeometry(), _SD_SM(), 2),
+    # Lines, points and line-mode instances are not drawn per fragment with a
+    # shadow mask (an InstancedMesh of triangles is: see the instancing testset).
+    for object in (InstancedMesh(PlaneGeometry(), _SD_SM(), 2; draw_mode=:lines),
                    LineObject(BufferGeometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], Float64[],
                                              Float64[], Int[], 2, 0), _SD_SM()),
                    PointsObject(BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[],
@@ -301,7 +302,18 @@ const _SD_DISTANCE_ORACLE = [(8, 8) => 0.593933, (20, 40) => 0.281536, (32, 32) 
     # WebGLPrograms useFog: the distance shader has no fog chunk.
     @test !Diff3D.material_state(m).fog
     @test !is_transparent_material(m) && material_opacity(m) == 1.0
-    @test !hasproperty(m, :map) && !hasproperty(m, :fog) && hasproperty(m, :reference_position)
+    # MeshDistanceMaterial.js: map, alphaMap and displacementMap null,
+    # displacementScale 1, displacementBias 0; Material.alphaTest 0.
+    @test m.map === nothing && m.alpha_map === nothing && m.alpha_test == 0.0
+    @test m.displacement_map === nothing && m.displacement_scale == 1.0 && m.displacement_bias == 0.0
+    @test !hasproperty(m, :fog) && hasproperty(m, :reference_position)
+    @test_throws ArgumentError _SD_DM(map=1.0)
+    @test_throws ArgumentError _SD_DM(alpha_map="a")
+    @test_throws ArgumentError _SD_DM(alpha_test=1.5)
+    @test_throws ArgumentError _SD_DM(alpha_test=NaN)
+    @test_throws ArgumentError _SD_DM(displacement_map=Color3(0.0, 0.0, 0.0))
+    @test_throws ArgumentError _SD_DM(displacement_scale=Inf)
+    @test_throws ArgumentError _SD_DM(displacement_bias=true)
     s = _SD_DM(reference_position=Vec3(1.0, 2.0, 3.0), near_distance=0.25, far_distance=4,
                side=:double, name="distance", depth_func=:less)
     @test s.reference_position == Vec3(1.0, 2.0, 3.0) && s.far_distance === 4.0
@@ -364,7 +376,7 @@ end
 @testset "MeshDistanceMaterial rejections, raycasting and casting" begin
     scene, camera = _sd_distance_scene()
     @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
-    for object in (InstancedMesh(PlaneGeometry(), _SD_DM(), 2),
+    for object in (InstancedMesh(PlaneGeometry(), _SD_DM(), 2; draw_mode=:points),
                    PointsObject(BufferGeometry([0.0, 0.0, 0.0], Float64[], Float64[], Int[],
                                                1, 0), _SD_DM()))
         s = Scene()
@@ -420,5 +432,331 @@ end
         save_webgl_html(path2, [WebGLExportCase("p", "p", "", plain; camera=camera)]; chrome=false)
         html2 = read(path2, String)
         @test !occursin("uDistanceRef", html2) && !occursin("distanceRef", html2)
+    end
+end
+
+# --- Review additions: several shadow-casting lights, instancing, the viewer's
+# point-shadow cells, MeshDistanceMaterial maps and displacement, animation.
+# Oracles are three.js r186 in headless Chromium (SwiftShader, BasicShadowMap,
+# 1024 maps, antialias off, FloatType target read back linear, 64 x 64) for the
+# scenes below; three.js keeps its default shadow cameras.
+
+function _sd_multi_scene(name; instanced=false)
+    scene = Scene(background=Color3(0.55, 0.6, 0.65))
+    name == "fog" && (scene.fog = Fog(Color3(0.9, 0.9, 0.95), 4.0, 12.0))
+    mat = _SD_SM(color=Color3(0.3, 0.1, 0.0), opacity=0.8)
+    geo = PlaneGeometry(width=5.0, height=5.0)
+    ground = instanced ? InstancedMesh(geo, mat, [Mat4{Float64}()]; receive_shadow=true) :
+             Mesh(geo, mat; receive_shadow=true)
+    # Instance colours do not reach ShadowMaterial (shadow.glsl.js has no color chunk).
+    instanced && (ground.instance_colors[1] = Color3(0.0, 1.0, 0.0))
+    ground.rotation = Euler(-pi / 2, 0.0, 0.0)
+    add!(scene, ground)
+    for (size, pos, color) in ((Vec3(1.0, 0.6, 1.0), Vec3(-0.6, 1.0, 0.0), Color3(0.2, 0.7, 0.3)),
+                               (Vec3(0.6, 0.6, 0.6), Vec3(0.7, 0.8, 0.4), Color3(0.8, 0.7, 0.1)))
+        box = Mesh(BoxGeometry(width=size.x, height=size.y, depth=size.z),
+                   MeshBasicMaterial(color=color); cast_shadow=true)
+        box.position = pos
+        add!(scene, box)
+    end
+    if name == "point2"
+        add!(scene, PointLight(position=Vec3(0.5, 3.0, 0.5), cast_shadow=true,
+                               shadow_pcf_radius=0, shadow_intensity=0.6))
+    else
+        add!(scene, SpotLight(position=Vec3(-2.0, 4.0, 1.5), angle=0.7, penumbra=0.0,
+                              cast_shadow=true, shadow_pcf_radius=0, shadow_intensity=0.5))
+    end
+    add!(scene, DirectionalLight(position=Vec3(1.0, 4.0, 2.0), cast_shadow=true,
+                                 shadow_pcf_radius=0, shadow_intensity=0.7))
+    camera = PerspectiveCamera(fov=pi / 4, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 5.0, 5.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera
+end
+
+# getShadowMask (shadowmask_pars_fragment.glsl.js) multiplies the visibilities,
+# each mix(1, shadow, intensity) (shadowmap_pars_fragment.glsl.js); alpha =
+# 0.8 (1 - mask) over the (0.55, 0.6, 0.65) background with colour (0.3, 0.1, 0):
+# spot only 0.8 * 0.5 = 0.4 -> (0.45, 0.4, 0.39); directional only 0.8 * 0.7 =
+# 0.56 -> (0.41, 0.32, 0.286); both 0.8 (1 - 0.5 * 0.3) = 0.68 -> (0.38, 0.26,
+# 0.208); point only 0.8 * 0.6 -> (0.43, 0.36, 0.338); point and directional
+# 0.8 (1 - 0.4 * 0.3) -> (0.374, 0.248, 0.1924). Each value is the three.js pixel
+# at that position; "fog" is "multi" with Fog(4, 12), mixed into rgb only.
+const _SD_MULTI_ORACLE = Dict(
+    "multi" => [(24, 33) => [0.45, 0.4, 0.39], (32, 53) => [0.45, 0.4, 0.39],
+                (31, 35) => [0.38, 0.26, 0.208], (32, 26) => [0.38, 0.26, 0.208],
+                (32, 20) => [0.41, 0.32, 0.286], (15, 4) => [0.55, 0.6, 0.65]],
+    "point2" => [(29, 12) => [0.43, 0.36, 0.338], (35, 17) => [0.43, 0.36, 0.338],
+                 (32, 21) => [0.374, 0.248, 0.1924], (32, 25) => [0.374, 0.248, 0.1924],
+                 (31, 35) => [0.41, 0.32, 0.286]],
+    "fog" => [(32, 26) => [0.517611, 0.443482, 0.425884],
+              (24, 33) => [0.567593, 0.556791, 0.576189],
+              (32, 20) => [0.523327, 0.471103, 0.465434]])
+
+@testset "ShadowMaterial composes several shadow-casting lights (three.js r186, $name)" for name in
+        ("multi", "point2", "fog")
+    # Away from shadow and box outlines every CPU pixel equals the three.js
+    # image (worst 5.6e-17 over the interior, Mesh and InstancedMesh alike), and
+    # so does every viewer byte. With fog, whose factor varies per pixel, the
+    # CPU values at these pixels are within 7.6e-5 of three.js.
+    tol = name == "fog" ? 2e-4 : 1e-5
+    for instanced in (false, true), shading in (:flat, :smooth)
+        scene, camera = _sd_multi_scene(name; instanced=instanced)
+        rt = RenderTarget(64, 64)
+        render!(rt, scene, camera; shadows=true, shading=shading, shadow_resolution=1024)
+        for ((row, col), want) in _SD_MULTI_ORACLE[name]
+            @test isapprox(rt.color[row, col, :], want; atol=tol)
+        end
+    end
+end
+
+@testset "No clipping plane clips ShadowMaterial (three.js r186)" begin
+    # shadow.glsl.js has no clipping_planes chunk: in three.js a material plane
+    # (localClippingEnabled) leaves the "multi" image unchanged, and the renderer
+    # plane z >= 0 removes the part of the green box at z < 0 but no ground pixel.
+    scene, camera = _sd_multi_scene("multi")
+    rt = RenderTarget(64, 64)
+    render!(rt, scene, camera; shadows=true, shadow_resolution=1024,
+            clipping_planes=[Plane(Vec3(0.0, 0.0, 1.0), 0.0)])
+    for ((row, col), want) in _SD_MULTI_ORACLE["multi"]
+        if (row, col) == (24, 33)
+            # three.js does not apply renderer planes in the shadow pass
+            # (WebGLClipping.beginShadows projects no planes), so the clipped
+            # part of the green box still casts the spot shadow here; render!
+            # clips shadow casters with the renderer planes for every receiver
+            # material (release-2.1 behaviour, outside this material's scope).
+            @test_broken isapprox(rt.color[row, col, :], want; atol=1e-5)
+        else
+            @test isapprox(rt.color[row, col, :], want; atol=1e-5)
+        end
+    end
+    @test !hasproperty(_SD_SM(), :clipping_planes)
+    @test_throws MethodError _SD_SM(clipping_planes=[Plane(Vec3(1.0, 0.0, 0.0), 0.0)])
+end
+
+@testset "ShadowMaterial and MeshDistanceMaterial on InstancedMesh" begin
+    # Both three.js shaders transform by instanceMatrix (project_vertex,
+    # worldpos_vertex), so an InstancedMesh draws like its instances as meshes.
+    scene, camera = _sd_multi_scene("multi")
+    iscene, _ = _sd_multi_scene("multi"; instanced=true)
+    for draw! in ((rt, s) -> render!(rt, s, camera; shadows=true),
+                  (rt, s) -> render!(rt, s, camera; shadows=true, cache=RenderCache()),
+                  (rt, s) -> render!(rt, s, camera; shadows=true, shading=:smooth),
+                  (rt, s) -> render_msaa!(rt, s, camera; samples=4, shadows=true),
+                  (rt, s) -> render_pooled!(rt, s, camera, RenderCache()),
+                  (rt, s) -> render_tiled!(rt, s, camera; tiles=3))
+        a = RenderTarget(48, 48); draw!(a, scene)
+        b = RenderTarget(48, 48); draw!(b, iscene)
+        @test a.color == b.color
+    end
+    # Two instances against two meshes, for the distance material too.
+    function pair_scene(material, instanced)
+        s = Scene(background=Color3(0.0, 0.0, 1.0))
+        offsets = (Vec3(-0.8, 0.0, 0.0), Vec3(0.9, 0.2, -0.5))
+        if instanced
+            add!(s, InstancedMesh(BoxGeometry(), material,
+                                  [Mat4{Float64}(mat4_translation(o.x, o.y, o.z)) for o in offsets]))
+        else
+            for o in offsets
+                m = Mesh(BoxGeometry(), material); m.position = o; add!(s, m)
+            end
+        end
+        return s
+    end
+    dist = _SD_DM(reference_position=Vec3(0.2, 0.4, 2.0), near_distance=1.0, far_distance=4.0)
+    for draw! in ((rt, s) -> render!(rt, s, camera), (rt, s) -> render!(rt, s, camera; shading=:smooth),
+                  (rt, s) -> render_msaa!(rt, s, camera; samples=4))
+        a = RenderTarget(40, 40); draw!(a, pair_scene(dist, false))
+        b = RenderTarget(40, 40); draw!(b, pair_scene(dist, true))
+        @test a.color == b.color
+    end
+    # render_pooled! and render_tiled! shade instances per face: the distance
+    # varies across a face, so they reject it rather than flatten it.
+    @test_throws ArgumentError render_pooled!(RenderTarget(8, 8), pair_scene(dist, true), camera, RenderCache())
+    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), pair_scene(dist, true), camera; tiles=2)
+    mktempdir() do dir
+        path = joinpath(dir, "d.html")
+        save_webgl_html(path, [WebGLExportCase("d", "d", "", pair_scene(dist, true); camera=camera)];
+                        chrome=false)
+        @test occursin("\"materialType\":\"distance\"", read(path, String))
+        # A transparent instance is exported as its own draw; its colour stays
+        # the material colour although the instance colour is green.
+        path = joinpath(dir, "t.html")
+        save_webgl_html(path, [WebGLExportCase("t", "t", "", iscene; camera=camera)]; chrome=false)
+        html = read(path, String)
+        @test occursin("\"materialType\":\"shadow\"", html)
+        @test occursin("\"color\":" * Diff3D._js_color(Color3(0.3, 0.1, 0.0)), html)
+        @test !occursin("\"color\":" * Diff3D._js_color(Color3(0.0, 0.1, 0.0)), html)
+    end
+end
+
+const _SD_POINT_CELL = "clamp(uv+off,pointAtlasOffset(i)/vec2(4.0,2.0)"
+
+@testset "Viewer point-shadow lookups stay inside their cube face" begin
+    # The viewer packs the six point-shadow faces in a 4 x 2 atlas. The
+    # bilinear depth taps of a lookup within half a texel of a face edge read
+    # the neighbouring face: in the three.js r186 comparison of
+    # _sd_shadow_scene("point") the ground pixel (26, 20), whose light-to-point
+    # offset has |x| = 0.9997 |y| (the -X/-Y seam), was lit inside the shadow
+    # ((203, 203, 203) against three.js (135, 81, 171)). With the taps clamped
+    # to the face cell it equals three.js and only 7 outline pixels differ.
+    scene, camera = _sd_shadow_scene("point")
+    mktempdir() do dir
+        path = joinpath(dir, "p.html")
+        save_webgl_html(path, [WebGLExportCase("p", "p", "", scene; camera=camera)]; chrome=false)
+        html = read(path, String)
+        @test count(_SD_POINT_CELL, html) == 2
+        @test !occursin("shadowDepth0(clamp(uv+off,0.0,1.0),vec2(uShadowTexel[0]*0.25", html)
+        # Exports without a shadow-casting point light keep their page bytes.
+        dir_scene, _ = _sd_multi_scene("multi")
+        path2 = joinpath(dir, "d.html")
+        save_webgl_html(path2, [WebGLExportCase("d", "d", "", dir_scene; camera=camera)]; chrome=false)
+        @test !occursin(_SD_POINT_CELL, read(path2, String))
+    end
+    @test Diff3D._web_cases_viewer_features([WebGLExportCase("p", "p", "", scene; camera=camera)]).point_shadows
+    lit = Scene(); add!(lit, PointLight(position=Vec3(0.0, 1.0, 0.0)))
+    @test !Diff3D._web_cases_viewer_features([WebGLExportCase("l", "l", "", lit; camera=camera)]).point_shadows
+end
+
+function _sd_rgba_texture(values)
+    data = zeros(1, length(values), 4)
+    for (i, v) in enumerate(values)
+        data[1, i, :] .= v
+    end
+    return Texture(data; wrap_s=:clamp, wrap_t=:clamp, filter=:nearest, colorspace=:linear)
+end
+
+function _sd_mapped_distance_scene(; maps=true, displacement=true)
+    scene = Scene(background=Color3(0.1, 0.2, 0.3))
+    # map alpha (255, 51, 255, 179)/255 and alpha-map green (255, 153)/255
+    # across u; heights (0, 128, 255, 64)/255 across u.
+    material = _SD_DM(reference_position=Vec3(0.4, 1.5, -0.3), near_distance=0.5,
+        far_distance=3.5,
+        map=maps ? _sd_rgba_texture([(1, 1, 1, 1), (1, 1, 1, 51 / 255), (1, 1, 1, 1),
+                                     (1, 1, 1, 179 / 255)]) : nothing,
+        alpha_map=maps ? _sd_rgba_texture([(0, 1, 0, 1), (0, 153 / 255, 0, 1)]) : nothing,
+        alpha_test=0.5,
+        displacement_map=displacement ? _sd_rgba_texture([(0, 0, 0, 1), (128 / 255, 0, 0, 1),
+            (1, 0, 0, 1), (64 / 255, 0, 0, 1)]) : nothing,
+        displacement_scale=0.6, displacement_bias=0.1,
+        clipping_planes=[Plane(Vec3(1.0, 0.0, 0.0), 0.8)])
+    plane = Mesh(PlaneGeometry(width=3.0, height=3.0, width_segments=5, height_segments=5), material)
+    plane.rotation = Euler(-pi / 2, 0.0, 0.0)
+    add!(scene, plane)
+    camera = PerspectiveCamera(fov=pi / 4, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 3.5, 3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return scene, camera
+end
+const _SD_MAPPED_PLANES = [Plane(Vec3(0.0, 0.0, -1.0), 0.9)]
+
+# three.js r186 values (FloatType target) of _sd_mapped_distance_scene with the
+# renderer plane above: distance.glsl.js runs map_fragment, alphamap_fragment
+# and alphatest_fragment on diffuseColor = vec4(1) (map.a * alphaMap.g below 0.5
+# discards the second and fourth quarters of u), and its material and renderer
+# clipping chunks; displacementmap_vertex lifts the vertices. Every CPU pixel is
+# within 2e-3 of three.js, and so is every viewer byte (within 2 of 255).
+const _SD_MAPPED_ORACLE = [
+    (10, 37) => 0.261665, (14, 40) => 0.229192, (17, 40) => 0.167976, (20, 38) => 0.103009,
+    (23, 35) => 0.143754, (25, 41) => 0.153258, (28, 35) => 0.187378, (30, 40) => 0.199684,
+    (32, 44) => 0.2471, (35, 35) => 0.284616, (37, 43) => 0.30776]
+const _SD_MAPPED_BACKGROUND = [(30, 24), (24, 50), (40, 40), (30, 10), (20, 20)]
+
+@testset "MeshDistanceMaterial maps, alpha test, displacement and clipping (three.js r186)" begin
+    scene, camera = _sd_mapped_distance_scene()
+    images = map((rt -> render!(rt, scene, camera; clipping_planes=_SD_MAPPED_PLANES),
+                  rt -> render!(rt, scene, camera; shading=:smooth, clipping_planes=_SD_MAPPED_PLANES),
+                  rt -> render!(rt, scene, camera; cache=RenderCache(), clipping_planes=_SD_MAPPED_PLANES))) do draw!
+        rt = RenderTarget(64, 64)
+        draw!(rt)
+        rt.color
+    end
+    @test images[1] == images[2] == images[3]
+    for ((row, col), d) in _SD_MAPPED_ORACLE
+        @test isapprox(images[1][row, col, :], [d, 0.0, 0.0]; atol=5e-4)
+    end
+    for (row, col) in _SD_MAPPED_BACKGROUND
+        @test images[1][row, col, :] == [0.1, 0.2, 0.3]
+    end
+    # Without the renderer plane, render_pooled!, render_tiled! (which take
+    # none) and render_msaa! draw what render! draws.
+    plain = RenderTarget(64, 64); render!(plain, scene, camera)
+    for draw! in (rt -> render_pooled!(rt, scene, camera, RenderCache()),
+                  rt -> render_tiled!(rt, scene, camera; tiles=3),
+                  rt -> render_msaa!(rt, scene, camera; samples=1))
+        rt = RenderTarget(64, 64); draw!(rt)
+        @test rt.color == plain.color
+    end
+    # Each input matters: without the maps the cut quarters are drawn, and
+    # without the displacement the distances change.
+    nomaps, _ = _sd_mapped_distance_scene(maps=false)
+    a = RenderTarget(64, 64); render!(a, nomaps, camera; clipping_planes=_SD_MAPPED_PLANES)
+    # (Distance pixels have blue 0; the background has blue 0.3.)
+    @test count(==(0.0), a.color[:, :, 3]) > count(==(0.0), images[1][:, :, 3])
+    flat, _ = _sd_mapped_distance_scene(displacement=false)
+    b = RenderTarget(64, 64); render!(b, flat, camera; clipping_planes=_SD_MAPPED_PLANES)
+    @test maximum(abs.(b.color .- images[1])) > 0.05
+    # A caster with this material casts the cut-out shape (WebGLShadowMap
+    # getDepthMaterial copies map, alphaMap and alphaTest into the depth material).
+    m = scene.children[1]
+    function caster_depth(material)
+        s = Scene()
+        c = Mesh(PlaneGeometry(width=3.0, height=3.0, width_segments=5, height_segments=5),
+                 material; cast_shadow=true)
+        c.rotation = m.rotation
+        add!(s, c)
+        light = DirectionalLight(position=Vec3(0.0, 5.0, 0.0), cast_shadow=true)
+        add!(s, light)
+        return compute_shadow_map(s, light; resolution=32).depth
+    end
+    @test count(isfinite, caster_depth(m.material)) < count(isfinite, caster_depth(_SD_DM()))
+    # Viewer: mode 9 runs mode 2's alpha test before writing the distance.
+    mktempdir() do dir
+        path = joinpath(dir, "m.html")
+        save_webgl_html(path, [WebGLExportCase("m", "m", "", scene; camera=camera,
+                                               clipping_planes=_SD_MAPPED_PLANES)]; chrome=false)
+        @test occursin("if(distanceAlpha<uAlphaTest) discard;", read(path, String))
+    end
+    # Displacement on an InstancedMesh is rejected, as for the other materials.
+    inst = Scene()
+    add!(inst, InstancedMesh(PlaneGeometry(), m.material, 2))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), inst, camera)
+end
+
+@testset "MeshDistanceMaterial reference_position animation" begin
+    # PropertyBinding sets material.referencePosition, a Vector3; a vector track
+    # on it raised a MethodError (it was converted to a colour).
+    mesh = Mesh(PlaneGeometry(), _SD_DM())
+    clip = AnimationClip("ref", 1.0, AbstractKeyframeTrack[
+        KeyframeTrack(mesh, "material.reference_position", [0.0, 1.0],
+                      [Vec3(0.0, 0.0, 0.0), Vec3(2.0, -4.0, 6.0)]),
+        NumberKeyframeTrack(mesh, "material.near_distance", [0.0, 1.0], [1.0, 2.0])])
+    mixer = AnimationMixer(clip)
+    mixer_set_time!(mixer, 0.5)
+    @test mesh.material isa _SD_DM
+    @test mesh.material.reference_position == Vec3(1.0, -2.0, 3.0)
+    @test mesh.material.near_distance ≈ 1.5
+    camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    # A non-finite animated position is caught when the material is drawn.
+    bad = Mesh(PlaneGeometry(), _SD_DM())
+    bad_mixer = AnimationMixer(AnimationClip("bad", 1.0, AbstractKeyframeTrack[
+        KeyframeTrack(bad, "material.reference_position", [0.0, 1.0],
+                      [Vec3(NaN, 0.0, 0.0), Vec3(NaN, 0.0, 0.0)])]))
+    mixer_set_time!(bad_mixer, 0.5)
+    bad_scene = Scene(); add!(bad_scene, bad)
+    @test_throws ArgumentError render!(RenderTarget(8, 8), bad_scene, camera)
+    # The viewer drives uDistanceRef, uDepthNear and uDepthFar from these
+    # tracks: in headless Chromium a clip holding reference (1.2, 1, -0.8), near
+    # 0.5 and far 2.5 draws, away from the plane outline, the bytes of render!
+    # with those values on the material.
+    s = Scene(); add!(s, mesh)
+    mktempdir() do dir
+        path = joinpath(dir, "a.html")
+        save_webgl_html(path, [WebGLExportCase("a", "a", "", s; camera=camera,
+                                               animations=[clip])]; chrome=false)
+        html = read(path, String)
+        @test occursin("\"property\":\"distanceRef\"", html)
+        @test occursin("\"property\":\"depthNear\"", html)
     end
 end

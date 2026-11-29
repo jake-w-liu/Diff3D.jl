@@ -1810,6 +1810,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
             for (instanced_slot, im) in pairs(cache.instanced)
                 _validate_instanced_mesh(im, "render_pooled!")
                 _check_instanced_bump(_instanced_material(im), "render_pooled!")
+                _check_instanced_per_face(_instanced_material(im), "render_pooled!")
                 _in_render_order_bucket(im, order_keys, order_bucket, order_count) ||
                     continue
                 mat = _instanced_material(im)
@@ -4674,6 +4675,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")
         _check_instanced_bump(_instanced_material(im), "render_tiled!")
+        _check_instanced_per_face(_instanced_material(im), "render_tiled!")
         (_visible_in_tree(im) && _instanced_triangle_drawable(im)) || continue
         mat = _instanced_material(im)
         (is_transparent_material(mat) && !material_wireframe(mat)) && continue
