@@ -1726,3 +1726,1122 @@ end
     g = _usdt_find(Diff3D.parse_usd(ngon).scene, "M").geometry
     @test g.n_faces == n - 2
 end
+
+# ---------------------------------------------------------------- USDZ export
+
+# The scenes of the export checks, described as three.js builds them
+# (Float32 attributes, linear colours, radians, 0-based indices and groups
+# in index units), and built in Diff3D here.
+_usdt_xnode(type, name; p=[0.0, 0.0, 0.0], r=Any[0.0, 0.0, 0.0, "XYZ"], s=[1.0, 1.0, 1.0], kw...) =
+    Dict{String,Any}("type" => type, "name" => name, "p" => p, "r" => r, "s" => s, (String(k) => v for (k, v) in kw)...)
+
+const _USDT_XQUAD = Dict{String,Any}("position" => [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0.1],
+                                     "normal" => [0, 0, 1, 0, 0, 1, 0, 0.6, 0.8, 1 / 3, 2 / 3, 0.6666666666],
+                                     "uv" => [0, 0, 1, 0, 1, 1, 0.123456789, 0.987654321], "index" => [0, 1, 2, 0, 2, 3])
+const _USDT_XTRI = Dict{String,Any}("position" => [1e-8, 12345678.9, -0.5, 1, 2, 3, -1.5, 2.25, 1e21])
+const _USDT_XSTRIP = Dict{String,Any}("position" => [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 2, 0, 0, 2, 1, 0],
+                                      "normal" => fill(0.0, 18), "uv" => [0, 0, 1, 0, 1, 1, 0, 1, 0.5, 0.5, 0.25, 0.75],
+                                      "uv1" => [0, 0, 0.5, 0, 0.5, 0.5, 0, 0.5, 1, 1, 0.1, 0.2],
+                                      "color" => [1, 0, 0, 0, 1, 0, 0, 0, 1, 0.5, 0.5, 0.5, 0.25, 0.25, 0.25, 1, 1, 1],
+                                      "index" => [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2], "groups" => Any[[0, 6, 1], [6, 6, 0], [12, 3, 5]])
+
+_usdt_xtex(source; repeat=[1.0, 1.0], offset=[0.0, 0.0], rotation=0.0, wrapS=:repeat, wrapT=:repeat, channel=0, colorspace=:srgb) =
+    Dict{String,Any}("source" => source, "repeat" => repeat, "offset" => offset, "rotation" => rotation,
+                     "wrapS" => wrapS, "wrapT" => wrapT, "channel" => channel, "colorspace" => colorspace)
+
+# Each case: the scene and the save_usdz keywords it was exported with.
+const _USDT_XCASES = Dict{String,Any}(
+    "basic" => Dict{String,Any}(
+        "scene" => true,
+        "geometries" => Any[_USDT_XQUAD, _USDT_XTRI],
+        "materials" => Any[Dict{String,Any}("type" => "standard", "color" => [0.8, 0.1, 1 / 3], "roughness" => 0.3, "metalness" => 0.7,
+                                            "emissive" => [0.002, 0.0, 0.0]),
+                           Dict{String,Any}("type" => "basic", "color" => [0.25, 0.5, 0.75], "opacity" => 0.5, "transparent" => true),
+                           Dict{String,Any}("type" => "standard", "emissive" => [0.0005, 0.0, 0.0])],
+        "objects" => Any[
+            _usdt_xnode("group", "Root"; p=[1.5, -2.0, 1 / 3], r=Any[0.1, 0.2, 0.3, "XYZ"], s=[2.0, 2.0, 2.0], children=Any[
+                _usdt_xnode("mesh", "Box"; geometry=0, material=0, p=[0.0, 1.0, 0.0], r=Any[0.0, pi / 2, 0.0, "YXZ"]),
+                _usdt_xnode("mesh", "Tri"; geometry=1, material=1, s=[-1.0, 1.0, 1.0]),
+                _usdt_xnode("mesh", "Dim"; geometry=1, material=2),
+                _usdt_xnode("object", "Hidden"; visible=false, children=Any[_usdt_xnode("object", "Inside")]),
+                _usdt_xnode("object", "Dup"), _usdt_xnode("object", "Dup"),
+                _usdt_xnode("object", "3d model!"), _usdt_xnode("object", ""),
+                _usdt_xnode("camera", ""; fov=50.0, aspect=1.5, near=0.1, far=1000.0, film_gauge=35.0, focus=10.0, p=[0.0, 1.0, 5.0],
+                            r=Any[-0.2, 0.0, 0.0, "XYZ"]),
+                _usdt_xnode("ortho", "Top"; left=-2.0, right=2.0, top=1.5, bottom=-1.5, near=0.01, far=100.0)])]),
+    "multimat" => Dict{String,Any}(
+        "scene" => true,
+        "geometries" => Any[_USDT_XSTRIP],
+        "materials" => Any[Dict{String,Any}("type" => "physical", "color" => [1.0, 1.0, 1.0], "ior" => 1.45, "clearcoat" => 0.25,
+                                            "clearcoat_roughness" => 0.125, "roughness" => 0.5),
+                           Dict{String,Any}("type" => "lambert", "color" => [0.1, 0.2, 0.3], "emissive" => [0.5, 0.25, 0.0])],
+        "objects" => Any[_usdt_xnode("mesh", "Multi"; geometry=0, material=Any[0, 1]),
+                         _usdt_xnode("mesh", "One"; geometry=0, material=Any[1])]),
+    "textures" => Dict{String,Any}(
+        "scene" => true,
+        "geometries" => Any[_USDT_XQUAD],
+        "textures" => Any[_usdt_xtex(0; repeat=[2.0, 3.0], offset=[0.25, 0.5], rotation=0.3, wrapS=:mirror, wrapT=:clamp),
+                          _usdt_xtex(1; colorspace=:linear), _usdt_xtex(1; channel=1, colorspace=:linear), _usdt_xtex(0; rotation=-1.0)],
+        "materials" => Any[Dict{String,Any}("type" => "standard", "color" => [0.5, 0.5, 0.5], "map" => 0, "normal_map" => 1,
+                                            "normal_scale" => 0.75, "ao_map" => 2, "ao_map_intensity" => 0.5, "roughness_map" => 2,
+                                            "roughness" => 0.9, "metalness_map" => 1, "metalness" => 0.2, "emissive_map" => 3,
+                                            "emissive" => [1.0, 0.5, 0.25], "emissive_intensity" => 2.0, "transparent" => true,
+                                            "opacity" => 0.75),
+                           Dict{String,Any}("type" => "physical", "map" => 3, "alpha_test" => 0.5, "alpha_map" => 1,
+                                            "clearcoat_map" => 2, "clearcoat" => 0.5, "clearcoat_roughness_map" => 1,
+                                            "clearcoat_roughness" => 0.25)],
+        "objects" => Any[_usdt_xnode("mesh", "A"; geometry=0, material=0), _usdt_xnode("mesh", "B"; geometry=0, material=1)]),
+    "quicklook" => Dict{String,Any}(
+        "scene" => true, "options" => Dict{Symbol,Any}(:quick_look_compatible => true),
+        "geometries" => Any[_USDT_XQUAD],
+        "textures" => Any[_usdt_xtex(0; repeat=[2.0, 3.0], offset=[0.25, 0.5], rotation=0.3)],
+        "materials" => Any[Dict{String,Any}("type" => "standard", "map" => 0)],
+        "objects" => Any[_usdt_xnode("mesh", "A"; geometry=0, material=0)]),
+    "anim" => Dict{String,Any}(
+        "scene" => false,
+        "options" => Dict{Symbol,Any}(:animation_frame_rate => 30, :anchoring_type => "image", :plane_anchoring_alignment => "vertical"),
+        "geometries" => Any[_USDT_XQUAD],
+        "materials" => Any[Dict{String,Any}("type" => "standard")],
+        "objects" => Any[_usdt_xnode("group", "Top"; p=[0.5, 0.0, 0.0], children=Any[
+            _usdt_xnode("object", "Mover"; p=[1.0, 2.0, 3.0], r=Any[0.3, 0.2, 0.1, "ZYX"], s=[1.0, 2.0, 3.0]),
+            _usdt_xnode("mesh", "Spin"; geometry=0, material=0, p=[0.0, 0.1, 0.2])])],
+        "animations" => Any[
+            ("a", 2.5, Any[("Mover", "position", [0.0, 1 / 3, 2.5], [0, 0, 0, 1, 2, 3, 0.1, 0.2, 1 / 3]),
+                           ("Spin", "quaternion", [0.0, 1.0], [0, 0, 0, 1, 0, 0.7071067811865476, 0, 0.7071067811865476])]),
+            ("b", 4.0, Any[("Mover", "scale", [0.5, 1.5], [1, 1, 1, 2, 2, 2])])]),
+    "noanchor" => Dict{String,Any}(
+        "scene" => true, "options" => Dict{Symbol,Any}(:include_anchoring_properties => false, :only_visible => false),
+        "geometries" => Any[_USDT_XQUAD],
+        "materials" => Any[Dict{String,Any}("type" => "standard")],
+        "objects" => Any[_usdt_xnode("mesh", "M1"; geometry=0, material=0), _usdt_xnode("mesh", "M2"; geometry=0, material=0, visible=false)]),
+    "many" => Dict{String,Any}(
+        "scene" => true,
+        "geometries" => Any[_USDT_XQUAD, _USDT_XTRI, _USDT_XSTRIP],
+        "materials" => Any[Dict{String,Any}("type" => "standard")],
+        "objects" => Any[_usdt_xnode("mesh", "G1"; geometry=0, material=0), _usdt_xnode("mesh", "G2"; geometry=1, material=0),
+                         _usdt_xnode("mesh", "G3"; geometry=2, material=0), _usdt_xnode("mesh", "G1b"; geometry=0, material=0)]))
+
+# The 4×3 RGBA image of texture source k.
+_usdt_ximage(k) = [((i + j + c + k) % 5) / 4 for i in 1:3, j in 1:4, c in 1:4]
+
+# (scene, animation clips, objects by name) of a case.
+function _usdt_xbuild(spec)
+    textures = map(get(spec, "textures", Any[])) do t
+        tex = Diff3D.Texture(_usdt_ximage(t["source"]); wrap_s=t["wrapS"], wrap_t=t["wrapT"])
+        tex.repeat = Diff3D.Vec2(t["repeat"]...)
+        tex.offset = Diff3D.Vec2(t["offset"]...)
+        tex.rotation = t["rotation"]
+        tex.tex_coord = t["channel"]
+        tex.colorspace = t["colorspace"]
+        tex
+    end
+    # Textures of one source share its image array, as three.js textures share a Source.
+    for (i, t) in enumerate(get(spec, "textures", Any[])), (j, u) in enumerate(get(spec, "textures", Any[]))
+        j < i && u["source"] == t["source"] && (textures[i].data = textures[j].data)
+    end
+    materials = map(get(spec, "materials", Any[])) do m
+        kw = Dict{Symbol,Any}()
+        haskey(m, "color") && (kw[:color] = Diff3D.Color3(m["color"]...))
+        haskey(m, "emissive") && (kw[:emissive] = Diff3D.Color3(m["emissive"]...))
+        for (k, v) in m
+            k in ("type", "color", "emissive") && continue
+            kw[Symbol(k)] = v isa Int && k != "normal_scale" ? textures[v + 1] : v
+        end
+        T = Dict("standard" => Diff3D.MeshStandardMaterial, "physical" => Diff3D.MeshPhysicalMaterial,
+                 "basic" => Diff3D.MeshBasicMaterial, "lambert" => Diff3D.MeshLambertMaterial)[m["type"]]
+        T(; kw...)
+    end
+    geometries = map(get(spec, "geometries", Any[])) do g
+        pos = Float64.(g["position"])
+        n = length(pos) ÷ 3
+        idx = haskey(g, "index") ? Int.(g["index"]) .+ 1 : collect(1:n)
+        attrs = Dict{Symbol,Diff3D.BufferAttribute}()
+        haskey(g, "uv1") && (attrs[:uv2] = Diff3D.BufferAttribute(Float64.(g["uv1"]), 2))
+        haskey(g, "color") && (attrs[:color] = Diff3D.BufferAttribute(Float64.(g["color"]), 3))
+        groups = NTuple{3,Int}[(s ÷ 3 + 1, c ÷ 3, mi) for (s, c, mi) in get(g, "groups", Any[])]
+        Diff3D.BufferGeometry(pos, Float64.(get(g, "normal", Float64[])), Float64.(get(g, "uv", Float64[])),
+                              idx, n, length(idx) ÷ 3, attrs, groups)
+    end
+    byname = Dict{String,Any}()
+    function build(n)
+        t = n["type"]
+        o = if t == "mesh"
+            mat = n["material"] isa AbstractVector ? Any[materials[i + 1] for i in n["material"]] : materials[n["material"] + 1]
+            Diff3D.Mesh(geometries[n["geometry"] + 1], mat; name=n["name"])
+        elseif t == "camera"
+            Diff3D.PerspectiveCamera(fov=deg2rad(n["fov"]), aspect=n["aspect"], near=n["near"], far=n["far"],
+                                     film_gauge=n["film_gauge"], focus=n["focus"], name=n["name"], rotation_driven=true)
+        elseif t == "ortho"
+            Diff3D.OrthographicCamera(left=n["left"], right=n["right"], top=n["top"], bottom=n["bottom"], near=n["near"],
+                                      far=n["far"], name=n["name"], rotation_driven=true)
+        elseif t == "group"
+            Diff3D.Group(name=n["name"])
+        else
+            Diff3D.Object3D(name=n["name"])
+        end
+        o.position = Diff3D.Vec3(n["p"]...)
+        o.rotation = Diff3D.Euler(n["r"][1], n["r"][2], n["r"][3], Symbol(n["r"][4]))
+        o.scale = Diff3D.Vec3(n["s"]...)
+        o.visible = get(n, "visible", true)
+        haskey(byname, n["name"]) ? (byname[n["name"] * "#2"] = o) : (byname[n["name"]] = o)
+        for c in get(n, "children", Any[])
+            Diff3D.add!(o, build(c))
+        end
+        o
+    end
+    scene = if spec["scene"]
+        sc = Diff3D.Scene()
+        for n in spec["objects"]
+            Diff3D.add!(sc, build(n))
+        end
+        sc
+    else
+        build(spec["objects"][1])
+    end
+    clips = map(get(spec, "animations", Any[])) do (name, duration, tracks)
+        Diff3D.AnimationClip(name, duration, Diff3D.AbstractKeyframeTrack[
+            prop == "quaternion" ?
+                Diff3D.QuaternionKeyframeTrack(byname[node], :rotation, times,
+                    [Diff3D.Quaternion(Float64.(v[4i+1:4i+4])...) for i in 0:(length(times) - 1)]) :
+                Diff3D.KeyframeTrack(byname[node], Symbol(prop), times,
+                    [Diff3D.Vec3(Float64.(v[3i+1:3i+3])...) for i in 0:(length(times) - 1)])
+            for (node, prop, times, v) in tracks])
+    end
+    return scene, Diff3D.AnimationClip[clips...], byname
+end
+
+# Export a case; returns (archive bytes, objects by name).
+function _usdt_xexport(case::String; kw...)
+    spec = _USDT_XCASES[case]
+    scene, clips, byname = _usdt_xbuild(spec)
+    bytes = mktempdir() do dir
+        path = joinpath(dir, "x.usdz")
+        @test Diff3D.save_usdz(path, scene; animations=clips, get(spec, "options", Dict{Symbol,Any}())..., kw...) == path
+        read(path)
+    end
+    return bytes, byname
+end
+
+_usdt_xentry(bytes, name) = String(Diff3D._zip_read(Diff3D._zip_archive(bytes), name, Ref(1 << 30)))
+_usdt_xnames(bytes) = Diff3D._zip_archive(bytes).names
+
+# Offsets of each local entry's data, walking the local headers.
+function _usdt_xdata_offsets(b::Vector{UInt8})
+    out = Int[]
+    i = 1
+    while i + 30 <= length(b) && b[i:i+3] == UInt8[0x50, 0x4b, 0x03, 0x04]
+        u16(k) = Int(b[i + k]) | Int(b[i + k + 1]) << 8
+        csize = u16(18) | u16(20) << 16
+        start = i - 1 + 30 + u16(26) + u16(28)
+        push!(out, start)
+        i = start + csize + 1
+    end
+    return out
+end
+
+# three.js r186 USDZExporter.parseAsync output for the same scenes (node,
+# with the export-local ids renamed to Diff3D's numbering by order of first
+# appearance and the creator replaced by Diff3D's).
+const _USDT_X_ANIM = """
+#usda 1.0
+(
+	customLayerData = {
+		string creator = "Diff3D USDZ exporter"
+	}
+	defaultPrim = "Root"
+	metersPerUnit = 1
+	upAxis = "Y"
+	startTimeCode = 0
+	endTimeCode = 120
+	timeCodesPerSecond = 30
+	framesPerSecond = 30
+)
+
+def Xform "Root"
+{
+	def Scope "Scenes" (
+		kind = "sceneLibrary"
+	)
+	{
+		def Xform "Scene" (
+			customData = {
+				bool preliminary_collidesWithEnvironment = 0
+				string sceneName = "Scene"
+			}
+			sceneName = "Scene"
+		)
+		{
+			token preliminary:anchoring:type = "image"
+			token preliminary:planeAnchoring:alignment = "vertical"
+
+			def Xform "Top"
+			{
+				matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0.5, 0, 0, 1) )
+				uniform token[] xformOpOrder = ["xformOp:transform"]
+
+				def Xform "Mover"
+				{
+					float3 xformOp:translate.timeSamples = {
+						0.000000: (0.000000, 0.000000, 0.000000),
+						10.00000: (1.000000, 2.000000, 3.000000),
+						75.00000: (0.1000000, 0.2000000, 0.3333333),
+					}
+					quatf xformOp:orient = (0.9833474, 0.1435722, 0.1060205, 0.03427080)
+					float3 xformOp:scale.timeSamples = {
+						15.00000: (1.000000, 1.000000, 1.000000),
+						45.00000: (2.000000, 2.000000, 2.000000),
+					}
+					uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+				}
+
+				def Xform "Spin" (
+					prepend references = @./geometries/Geometry_0.usda@</Geometry>
+					prepend apiSchemas = ["MaterialBindingAPI"]
+				)
+				{
+					float3 xformOp:translate = (0.000000, 0.1000000, 0.2000000)
+					quatf xformOp:orient.timeSamples = {
+						0.000000: (1.000000, 0.000000, 0.000000, 0.000000),
+						30.00000: (0.7071068, 0.000000, 0.7071068, 0.000000),
+					}
+					float3 xformOp:scale = (1.000000, 1.000000, 1.000000)
+					uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+					rel material:binding = </Materials/Material_0>
+				}
+			}
+		}
+	}
+}
+
+def "Materials"
+{
+	def Material "Material_0"
+	{
+		token outputs:surface.connect = </Materials/Material_0/PreviewSurface.outputs:surface>
+
+		def Shader "PreviewSurface"
+		{
+			uniform token info:id = "UsdPreviewSurface"
+			color3f inputs:diffuseColor = (1, 1, 1)
+			float inputs:roughness = 1
+			float inputs:metallic = 0
+			float inputs:opacity = 1
+			int inputs:useSpecularWorkflow = 0
+			token outputs:surface
+		}
+	}
+}"""
+const _USDT_X_MULTIMAT = """
+#usda 1.0
+(
+	customLayerData = {
+		string creator = "Diff3D USDZ exporter"
+	}
+	defaultPrim = "Root"
+	metersPerUnit = 1
+	upAxis = "Y"
+)
+
+def Xform "Root"
+{
+	def Scope "Scenes" (
+		kind = "sceneLibrary"
+	)
+	{
+		def Xform "Scene" (
+			customData = {
+				bool preliminary_collidesWithEnvironment = 0
+				string sceneName = "Scene"
+			}
+			sceneName = "Scene"
+		)
+		{
+			token preliminary:anchoring:type = "plane"
+			token preliminary:planeAnchoring:alignment = "horizontal"
+
+			def Xform "Multi"
+			{
+				matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )
+				uniform token[] xformOpOrder = ["xformOp:transform"]
+
+				def Mesh "Geometry"
+				{
+					int[] faceVertexCounts = [3, 3, 3, 3]
+					int[] faceVertexIndices = [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2]
+					normal3f[] normals = [(0.000000, 0.000000, 0.000000), (0.000000, 0.000000, 0.000000), (0.000000, 0.000000, 0.000000), (0.000000, 0.000000, 0.000000), (0.000000, 0.000000, 0.000000), (0.000000, 0.000000, 0.000000)] (
+						interpolation = "vertex"
+					)
+					point3f[] points = [(0.000000, 0.000000, 0.000000), (1.000000, 0.000000, 0.000000), (1.000000, 1.000000, 0.000000), (0.000000, 1.000000, 0.000000), (2.000000, 0.000000, 0.000000), (2.000000, 1.000000, 0.000000)]
+					texCoord2f[] primvars:st = [(0.000000, 1), (1.000000, 1), (1.000000, 0), (0.000000, 0), (0.5000000, 0.5), (0.2500000, 0.25)] (
+						interpolation = "vertex"
+					)
+					texCoord2f[] primvars:st1 = [(0.000000, 1), (0.5000000, 1), (0.5000000, 0.5), (0.000000, 0.5), (1.000000, 0), (0.1000000, 0.8)] (
+						interpolation = "vertex"
+					)
+					color3f[] primvars:displayColor = [(1.000000, 0.000000, 0.000000), (0.000000, 1.000000, 0.000000), (0.000000, 0.000000, 1.000000), (0.5000000, 0.5000000, 0.5000000), (0.2500000, 0.2500000, 0.2500000), (1.000000, 1.000000, 1.000000)] (
+						interpolation = "vertex"
+					)
+					uniform token subdivisionScheme = "none"
+
+					def GeomSubset "subset_0" (
+						prepend apiSchemas = ["MaterialBindingAPI"]
+					)
+					{
+						uniform token elementType = "face"
+						uniform token familyName = "materialBind"
+						int[] indices = [0, 1]
+						rel material:binding = </Materials/Material_1>
+					}
+
+					def GeomSubset "subset_1" (
+						prepend apiSchemas = ["MaterialBindingAPI"]
+					)
+					{
+						uniform token elementType = "face"
+						uniform token familyName = "materialBind"
+						int[] indices = [2, 3]
+						rel material:binding = </Materials/Material_0>
+					}
+				}
+			}
+
+			def Xform "One" (
+				prepend references = @./geometries/Geometry_0.usda@</Geometry>
+				prepend apiSchemas = ["MaterialBindingAPI"]
+			)
+			{
+				matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )
+				uniform token[] xformOpOrder = ["xformOp:transform"]
+				rel material:binding = </Materials/Material_1>
+			}
+		}
+	}
+}
+
+def "Materials"
+{
+	def Material "Material_0"
+	{
+		token outputs:surface.connect = </Materials/Material_0/PreviewSurface.outputs:surface>
+
+		def Shader "PreviewSurface"
+		{
+			uniform token info:id = "UsdPreviewSurface"
+			color3f inputs:diffuseColor = (1, 1, 1)
+			float inputs:roughness = 0.5
+			float inputs:metallic = 0
+			float inputs:opacity = 1
+			float inputs:clearcoat = 0.25
+			float inputs:clearcoatRoughness = 0.125
+			float inputs:ior = 1.45
+			int inputs:useSpecularWorkflow = 0
+			token outputs:surface
+		}
+	}
+
+	def Material "Material_1"
+	{
+		token outputs:surface.connect = </Materials/Material_1/PreviewSurface.outputs:surface>
+
+		def Shader "PreviewSurface"
+		{
+			uniform token info:id = "UsdPreviewSurface"
+			color3f inputs:diffuseColor = (0.1, 0.2, 0.3)
+			color3f inputs:emissiveColor = (0.5, 0.25, 0)
+			float inputs:roughness = 1
+			float inputs:metallic = 0
+			float inputs:opacity = 1
+			int inputs:useSpecularWorkflow = 0
+			token outputs:surface
+		}
+	}
+}"""
+const _USDT_X_TEXTURES = """
+#usda 1.0
+(
+	customLayerData = {
+		string creator = "Diff3D USDZ exporter"
+	}
+	defaultPrim = "Root"
+	metersPerUnit = 1
+	upAxis = "Y"
+)
+
+def Xform "Root"
+{
+	def Scope "Scenes" (
+		kind = "sceneLibrary"
+	)
+	{
+		def Xform "Scene" (
+			customData = {
+				bool preliminary_collidesWithEnvironment = 0
+				string sceneName = "Scene"
+			}
+			sceneName = "Scene"
+		)
+		{
+			token preliminary:anchoring:type = "plane"
+			token preliminary:planeAnchoring:alignment = "horizontal"
+
+			def Xform "A" (
+				prepend references = @./geometries/Geometry_0.usda@</Geometry>
+				prepend apiSchemas = ["MaterialBindingAPI"]
+			)
+			{
+				matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )
+				uniform token[] xformOpOrder = ["xformOp:transform"]
+				rel material:binding = </Materials/Material_0>
+			}
+
+			def Xform "B" (
+				prepend references = @./geometries/Geometry_0.usda@</Geometry>
+				prepend apiSchemas = ["MaterialBindingAPI"]
+			)
+			{
+				matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )
+				uniform token[] xformOpOrder = ["xformOp:transform"]
+				rel material:binding = </Materials/Material_1>
+			}
+		}
+	}
+}
+
+def "Materials"
+{
+	def Material "Material_0"
+	{
+		token outputs:surface.connect = </Materials/Material_0/PreviewSurface.outputs:surface>
+
+		def Shader "PrimvarReader_diffuse"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_diffuse"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_diffuse.outputs:result>
+			float inputs:rotation = 17.1887339
+			float2 inputs:scale = (2, 3)
+			float2 inputs:translation = (0.8410404133226791, -2.366009467376818)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_0_diffuse"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_0_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_diffuse.outputs:result>
+			float4 inputs:scale = (0.5, 0.5, 0.5, 0.75)
+			token inputs:sourceColorSpace = "sRGB"
+			token inputs:wrapS = "mirror"
+			token inputs:wrapT = "clamp"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_emissive"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_emissive"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_emissive.outputs:result>
+			float inputs:rotation = -57.2957795
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (-0.8414709848078965, 0.45969769413186023)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_1_emissive"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_0_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_emissive.outputs:result>
+			float4 inputs:scale = (2, 1, 0.5, 1)
+			token inputs:sourceColorSpace = "sRGB"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_normal"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_normal"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_normal.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_2_normal"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_normal.outputs:result>
+			float4 inputs:scale = (1.5, 1.5, 2, 1)
+			float4 inputs:bias = (-0.75, -0.75, -1, 0)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_occlusion"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st1"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_occlusion"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_occlusion.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_3_occlusion"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_occlusion.outputs:result>
+			float4 inputs:scale = (0.5, 0.5, 0.5, 1)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_roughness"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st1"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_roughness"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_roughness.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_3_roughness"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_roughness.outputs:result>
+			float4 inputs:scale = (0.9, 0.9, 0.9, 1)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_metallic"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_metallic"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_0/PrimvarReader_metallic.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_2_metallic"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_0/Transform2d_metallic.outputs:result>
+			float4 inputs:scale = (0.2, 0.2, 0.2, 1)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PreviewSurface"
+		{
+			uniform token info:id = "UsdPreviewSurface"
+			color3f inputs:diffuseColor.connect = </Materials/Material_0/Texture_0_diffuse.outputs:rgb>
+			float inputs:opacity.connect = </Materials/Material_0/Texture_0_diffuse.outputs:a>
+			color3f inputs:emissiveColor.connect = </Materials/Material_0/Texture_1_emissive.outputs:rgb>
+			normal3f inputs:normal.connect = </Materials/Material_0/Texture_2_normal.outputs:rgb>
+			float inputs:occlusion.connect = </Materials/Material_0/Texture_3_occlusion.outputs:r>
+			float inputs:roughness.connect = </Materials/Material_0/Texture_3_roughness.outputs:g>
+			float inputs:metallic.connect = </Materials/Material_0/Texture_2_metallic.outputs:b>
+			float inputs:opacity = 0.75
+			int inputs:useSpecularWorkflow = 0
+			token outputs:surface
+		}
+	}
+
+	def Material "Material_1"
+	{
+		token outputs:surface.connect = </Materials/Material_1/PreviewSurface.outputs:surface>
+
+		def Shader "PrimvarReader_diffuse"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_diffuse"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_1/PrimvarReader_diffuse.outputs:result>
+			float inputs:rotation = -57.2957795
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (-0.8414709848078965, 0.45969769413186023)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_1_diffuse"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_0_true.png@
+			float2 inputs:st.connect = </Materials/Material_1/Transform2d_diffuse.outputs:result>
+			float4 inputs:scale = (1, 1, 1, 1)
+			token inputs:sourceColorSpace = "sRGB"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_opacity"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_opacity"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_1/PrimvarReader_opacity.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_2_opacity"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_1/Transform2d_opacity.outputs:result>
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_clearcoat"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st1"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_clearcoat"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_1/PrimvarReader_clearcoat.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_3_clearcoat"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_1/Transform2d_clearcoat.outputs:result>
+			float4 inputs:scale = (0.5, 0.5, 0.5, 1)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PrimvarReader_clearcoatRoughness"
+		{
+			uniform token info:id = "UsdPrimvarReader_float2"
+			float2 inputs:fallback = (0.0, 0.0)
+			string inputs:varname = "st"
+			float2 outputs:result
+		}
+
+		def Shader "Transform2d_clearcoatRoughness"
+		{
+			uniform token info:id = "UsdTransform2d"
+			float2 inputs:in.connect = </Materials/Material_1/PrimvarReader_clearcoatRoughness.outputs:result>
+			float inputs:rotation = 0.0000000
+			float2 inputs:scale = (1, 1)
+			float2 inputs:translation = (0, 0)
+			float2 outputs:result
+		}
+
+		def Shader "Texture_2_clearcoatRoughness"
+		{
+			uniform token info:id = "UsdUVTexture"
+			asset inputs:file = @textures/Texture_1_true.png@
+			float2 inputs:st.connect = </Materials/Material_1/Transform2d_clearcoatRoughness.outputs:result>
+			float4 inputs:scale = (0.25, 0.25, 0.25, 1)
+			token inputs:sourceColorSpace = "raw"
+			token inputs:wrapS = "repeat"
+			token inputs:wrapT = "repeat"
+			float outputs:r
+			float outputs:g
+			float outputs:b
+			float3 outputs:rgb
+			float outputs:a
+		}
+
+		def Shader "PreviewSurface"
+		{
+			uniform token info:id = "UsdPreviewSurface"
+			color3f inputs:diffuseColor.connect = </Materials/Material_1/Texture_1_diffuse.outputs:rgb>
+			float inputs:opacity.connect = </Materials/Material_1/Texture_1_diffuse.outputs:a>
+			float inputs:opacityThreshold = 0.5
+			float inputs:roughness = 1
+			float inputs:metallic = 0
+			float inputs:opacity.connect = </Materials/Material_1/Texture_2_opacity.outputs:r>
+			float inputs:opacityThreshold = 0.0001
+			float inputs:clearcoat.connect = </Materials/Material_1/Texture_3_clearcoat.outputs:r>
+			float inputs:clearcoatRoughness.connect = </Materials/Material_1/Texture_2_clearcoatRoughness.outputs:g>
+			float inputs:ior = 1.5
+			int inputs:useSpecularWorkflow = 0
+			token outputs:surface
+		}
+	}
+}"""
+const _USDT_X_MANY_G1 = """
+#usda 1.0
+(
+	customLayerData = {
+		string creator = "Diff3D USDZ exporter"
+	}
+	defaultPrim = "Root"
+	metersPerUnit = 1
+	upAxis = "Y"
+)
+
+def "Geometry"
+{
+	def Mesh "Geometry"
+	{
+		int[] faceVertexCounts = [3]
+		int[] faceVertexIndices = [0, 1, 2]
+		normal3f[] normals = [(0, 0, 0), (0, 0, 0), (0, 0, 0)] (
+			interpolation = "vertex"
+		)
+		point3f[] points = [(1.000000e-8, 1.234568e+7, -0.5000000), (1.000000, 2.000000, 3.000000), (-1.500000, 2.250000, 1.000000e+21)]
+		uniform token subdivisionScheme = "none"
+	}
+}"""
+
+@testset "USDZ export matches three.js USDZExporter" begin
+    # Whole layers equal three.js's: header with time codes (USDZExporter.js:440),
+    # Root/Scenes/Scene with anchoring (USDZExporter.js:219-245), animated
+    # translate/orient/scale time samples at the frame rate (USDZExporter.js:632-720,
+    # 463), materials (USDZExporter.js:981), GeomSubsets of a multi-material mesh
+    # with an out-of-range group dropped (USDZExporter.js:780-941), texture
+    # shaders with transforms, scale/bias and colour spaces, and Float32 values
+    # written with toPrecision(7) (USDZExporter.js:942).
+    b, _ = _usdt_xexport("anim")
+    @test _usdt_xentry(b, "model.usda") == _USDT_X_ANIM
+    @test _usdt_xnames(b) == ["model.usda", "geometries/Geometry_0.usda"]
+    b, _ = _usdt_xexport("multimat")
+    @test _usdt_xentry(b, "model.usda") == _USDT_X_MULTIMAT
+    b, _ = _usdt_xexport("textures")
+    @test _usdt_xentry(b, "model.usda") == _USDT_X_TEXTURES
+    @test _usdt_xnames(b) == ["model.usda", "geometries/Geometry_0.usda", "textures/Texture_0_true.png", "textures/Texture_1_true.png"]
+    # A geometry layer: missing normals as zeros, exponent notation past 1e7.
+    b, _ = _usdt_xexport("many")
+    @test _usdt_xentry(b, "geometries/Geometry_1.usda") == _USDT_X_MANY_G1
+    @test _usdt_xnames(b) == ["model.usda", "geometries/Geometry_0.usda", "geometries/Geometry_1.usda", "geometries/Geometry_2.usda"]
+    # QuickLook's texture transform (USDZExporter.js:1009-1030).
+    b, _ = _usdt_xexport("quicklook")
+    m = _usdt_xentry(b, "model.usda")
+    @test occursin("\t\t\tfloat inputs:rotation = 17.1887339\n\t\t\tfloat2 inputs:scale = (2, 3)\n" *
+                   "\t\t\tfloat2 inputs:translation = (0.2727601033306698, -0.8779968442077274)\n", m)
+    # Names (getName, USDZExporter.js:351): a repeat takes the object id, a
+    # leading digit an underscore, an empty name Camera or Object; hidden
+    # objects are skipped (USDZExporter.js:563); matrices (USDZExporter.js:748);
+    # cameras (USDZExporter.js:1387); emissive written when getHex > 0
+    # (USDZExporter.js:1186).
+    b, byname = _usdt_xexport("basic")
+    m = _usdt_xentry(b, "model.usda")
+    names = [x.captures[1] for x in eachmatch(r"def (?:Xform|Camera) \"([^\"]*)\"", m)]
+    @test names == ["Root", "Scene", "Root", "Box", "Tri", "Dim", "Dup", "Dup_$(byname["Dup#2"].id)", "_3dmodel", "Object", "Camera", "Top"]
+    @test !occursin("Hidden", m) && !occursin("Inside", m)
+    @test occursin("matrix4d xformOp:transform = ( (2.220446049250313e-16, 0, -1, 0), (0, 1, 0, 0), (1, 0, 2.220446049250313e-16, 0), (0, 1, 0, 1) )", m)
+    @test occursin("matrix4d xformOp:transform = ( (-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )", m)
+    @test occursin("\t\t\t\t\ttoken projection = \"perspective\"\n\t\t\t\t\tfloat2 clippingRange = (0.1000000, 1000.000)\n" *
+                   "\t\t\t\t\tfloat horizontalAperture = 35.00000\n\t\t\t\t\tfloat verticalAperture = 23.33333\n" *
+                   "\t\t\t\t\tfloat focalLength = 25.01925\n\t\t\t\t\tfloat focusDistance = 10.00000\n", m)
+    @test occursin("\t\t\t\t\ttoken projection = \"orthographic\"\n\t\t\t\t\tfloat2 clippingRange = (0.01000000, 100.0000)\n" *
+                   "\t\t\t\t\tfloat horizontalAperture = 40.00000\n\t\t\t\t\tfloat verticalAperture = 30.00000\n", m)
+    @test occursin("color3f inputs:diffuseColor = (0.8, 0.1, 0.3333333333333333)\n\t\t\tcolor3f inputs:emissiveColor = (0.002, 0, 0)\n" *
+                   "\t\t\tfloat inputs:roughness = 0.3\n\t\t\tfloat inputs:metallic = 0.7\n", m)
+    @test occursin("color3f inputs:diffuseColor = (1, 1, 1)\n\t\t\tcolor3f inputs:emissiveColor = (0.0005, 0, 0)\n", m)
+    @test occursin("color3f inputs:diffuseColor = (0.25, 0.5, 0.75)\n\t\t\tfloat inputs:roughness = 1\n" *
+                   "\t\t\tfloat inputs:metallic = 0\n\t\t\tfloat inputs:opacity = 0.5\n", m)
+    # Without anchoring properties; hidden objects kept when only_visible=false.
+    b, _ = _usdt_xexport("noanchor")
+    m = _usdt_xentry(b, "model.usda")
+    @test !occursin("preliminary:anchoring", m) && occursin("def Xform \"M2\"", m)
+    b, _ = _usdt_xexport("noanchor"; only_visible=true)
+    @test !occursin("def Xform \"M2\"", _usdt_xentry(b, "model.usda"))
+    # Every entry's data starts on a 64-byte boundary (USDZExporter.js:318-342).
+    for case in ("basic", "textures", "many", "multimat")
+        b, _ = _usdt_xexport(case)
+        offs = _usdt_xdata_offsets(b)
+        @test length(offs) == length(_usdt_xnames(b)) && all(o -> o % 64 == 0, offs)
+    end
+end
+
+@testset "USDZ export follows USDZ where three.js USDZExporter differs" begin
+    # A one-element material vector references a geometry layer, which is
+    # written (three.js writes it only for a material that is not an array,
+    # USDZExporter.js:594, but references it, USDZExporter.js:731).
+    b, _ = _usdt_xexport("multimat")
+    @test _usdt_xnames(b) == ["model.usda", "geometries/Geometry_0.usda"]
+    @test occursin("prepend references = @./geometries/Geometry_0.usda@</Geometry>", _usdt_xentry(b, "model.usda"))
+    @test occursin("def Mesh \"Geometry\"", _usdt_xentry(b, "geometries/Geometry_0.usda"))
+    # The creator names Diff3D (USDZExporter.js:453); equal scenes give equal
+    # bytes, entries dated 1980-01-01 (three.js stamps the export time,
+    # USDZExporter.js:345).
+    m = _usdt_xentry(b, "model.usda")
+    @test occursin("string creator = \"Diff3D USDZ exporter\"", m)
+    b2, _ = _usdt_xexport("multimat")
+    @test b == b2
+    @test b[11:14] == UInt8[0x00, 0x00, 0x21, 0x00]
+    # A camera aimed by its target is written with that aim (three.js cameras
+    # carry no target): the view direction loads back.
+    cam = Diff3D.PerspectiveCamera(fov=deg2rad(60), aspect=1.0, near=0.5, far=50.0, name="Aim")
+    cam.position = Diff3D.Vec3(0.0, 0.0, 5.0)
+    cam.target = Diff3D.Vec3(1.0, 0.0, 0.0)
+    sc = Diff3D.Scene()
+    Diff3D.add!(sc, cam)
+    # A 5×7 image larger than max_texture_size = 4 is scaled to 2×4 by area
+    # averaging and written bottom row first.
+    img = [Float64((i + 2j) % 7) / 6 for i in 1:5, j in 1:7, c in 1:3]
+    img[1, 1, 1] = Inf
+    Diff3D.add!(sc, Diff3D.Mesh(Diff3D.BoxGeometry(), Diff3D.MeshStandardMaterial(map=Diff3D.Texture(img)); name="B"))
+    a = mktempdir() do dir
+        Diff3D.save_usdz(joinpath(dir, "a.usdz"), sc; max_texture_size=4)
+        Diff3D.load_usd(joinpath(dir, "a.usdz"))
+    end
+    lc = _usdt_find(a.scene, "Aim")
+    q = Diff3D.quat_from_euler(lc.rotation.x, lc.rotation.y, lc.rotation.z; order=lc.rotation.order)
+    e = Diff3D.quat_to_mat4(q).e
+    @test isapprox([-e[9], -e[10], -e[11]], [1, 0, -5] ./ sqrt(26); atol=1e-6)
+    @test _usdt_v(lc.position) == [0, 0, 5]
+    t = _usdt_find(a.scene, "B").material.map.data
+    @test size(t) == (2, 4, 3)
+    clamped = clamp.(img, 0, 1)
+    box(r, c) = begin
+        # Source rows 2.5(r-1)..2.5r and columns 1.75(c-1)..1.75c, area weighted.
+        acc = 0.0
+        for i in 1:5, j in 1:7
+            wy = max(0, min(2.5r, i) - max(2.5(r - 1), i - 1))
+            wx = max(0, min(1.75c, j) - max(1.75(c - 1), j - 1))
+            acc += wy * wx * clamped[i, j, 1]
+        end
+        acc / (2.5 * 1.75)
+    end
+    # The written image is flipped, and the loader reads it as stored.
+    @test t[:, :, 1] == [round(box(r, c) * 255) / 255 for r in (2, 1), c in 1:4]
+end
+
+@testset "USDZ export round trips through parse_usd" begin
+    b, byname = _usdt_xexport("textures")
+    a = Diff3D.parse_usd(b)
+    A, B = _usdt_find(a.scene, "A"), _usdt_find(a.scene, "B")
+    # Positions as Float32, triangles unshared, v written as 1 - v
+    # (USDZExporter.js:942-960).
+    g = A.geometry
+    @test g.positions == Float64.(Float32.([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0.1]))
+    @test g.uvs == Float64.([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, Float32(0.1234568), Float32(1 - 0.9876543)])
+    @test g.normals[16:18] == Float64.(Float32.([0.3333333, 0.6666667, 0.6666667]))
+    m = A.material
+    # Maps return with their wraps, colour spaces and UV sets; the images are
+    # the 8-bit originals, flipped as three.js writes them.
+    @test m.map.wrap_s === :mirror && m.map.wrap_t === :clamp && m.map.colorspace === :srgb
+    @test m.normal_map.colorspace === :linear && m.ao_map.tex_coord == 1 && m.metalness_map.tex_coord == 0
+    @test m.map.data == reverse(round.(_usdt_ximage(0) .* 255) ./ 255; dims=1)
+    @test m.normal_map.data == reverse(round.(_usdt_ximage(1) .* 255) ./ 255; dims=1)
+    @test m.map.repeat == Diff3D.Vec2(2.0, 3.0) && isapprox(m.map.rotation, 0.3; atol=1e-8)
+    @test isapprox(m.emissive_map.rotation, -1.0; atol=1e-8)
+    @test m.transparent && m.normal_scale == 1.5
+    mb = B.material
+    @test mb.alpha_test == 0.0001 && mb.ior == 1.5
+    # Constants, cameras and transforms (scene "basic").
+    b, _ = _usdt_xexport("basic")
+    a = Diff3D.parse_usd(b)
+    box = _usdt_find(a.scene, "Box")
+    @test _usdt_v(box.position) == [0, 1, 0] && _usdt_qeq(box, [0, sin(pi / 4), 0, cos(pi / 4)])
+    @test box.material.roughness == 0.3 && box.material.metalness == 0.7
+    @test _usdt_v(_usdt_find(a.scene, "Tri").scale) == [-1, 1, 1]
+    @test _usdt_find(a.scene, "Tri").geometry.positions[[3, 8]] == [-0.5, 2.25]
+    c = _usdt_find(a.scene, "Camera")
+    @test c isa Diff3D.PerspectiveCamera && isapprox(rad2deg(c.fov), 50; atol=1e-4) && c.near ≈ 0.1 && c.far == 1000 && c.focus == 10
+    @test _usdt_v(c.position) == [0, 1, 5] && _usdt_qeq(c, [sin(-0.1), 0, 0, cos(-0.1)])
+    o = _usdt_find(a.scene, "Top")
+    @test o isa Diff3D.OrthographicCamera && (o.left, o.right, o.top, o.bottom) == (-2, 2, 1.5, -1.5)
+    # Groups of a multi-material mesh (scene "multimat"): the dropped group's
+    # faces fall outside both subsets.
+    b, _ = _usdt_xexport("multimat")
+    a = Diff3D.parse_usd(b)
+    mm = only(_usdt_find(a.scene, "Multi").children)
+    @test mm.geometry.groups == [(1, 2, 0), (3, 2, 1)]
+    @test [x.roughness for x in mm.material] == [1.0, 0.5]
+    @test mm.geometry.attributes[:uv2].data[1:6] == [0, 1, 0.5, 1, 0.5, 0.5]
+    # Animation samples at the frame rate (scene "anim").
+    b, _ = _usdt_xexport("anim")
+    a = Diff3D.parse_usd(b)
+    tr = Dict((t.target.name, t.property) => t for c in a.animations for t in c.tracks)
+    @test tr[("Mover", :position)].times == [0.0, Float64(Float32(1 / 3)), 2.5]
+    @test _usdt_v(tr[("Mover", :position)].values[2]) == [1, 2, 3]
+    @test tr[("Mover", :scale)].times == [0.5, 1.5]
+    @test tr[("Spin", :rotation)].values[2] == Diff3D.Quaternion(0.0, Float64(Float32(0.7071068)), 0.0, Float64(Float32(0.7071068)))
+end
+
+@testset "save_usdz hostile input raises ArgumentError" begin
+    quad() = Diff3D.BufferGeometry([0.0, 0, 0, 1, 0, 0, 0, 1, 0], Float64[], Float64[], [1, 2, 3], 3, 1,
+                                   Dict{Symbol,Diff3D.BufferAttribute}(), NTuple{3,Int}[])
+    save(obj; kw...) = mktempdir() do dir
+        Diff3D.save_usdz(joinpath(dir, "x.usdz"), obj; kw...)
+    end
+    mesh(g) = Diff3D.Mesh(g, Diff3D.MeshStandardMaterial(); name="M")
+    @test save(mesh(quad())) isa String
+    g = quad(); g.positions[2] = NaN
+    @test_throws ArgumentError save(mesh(g))
+    g = quad(); g.indices[3] = 4
+    @test_throws ArgumentError save(mesh(g))
+    g = quad(); push!(g.indices, 1)
+    @test_throws ArgumentError save(mesh(g))
+    g = quad(); g.attributes[:uv2] = Diff3D.BufferAttribute(zeros(9), 3)
+    @test_throws ArgumentError save(mesh(g))
+    m = mesh(quad()); m.scale = Diff3D.Vec3(1.0, Inf, 1.0)
+    @test_throws ArgumentError save(m)
+    @test_throws ArgumentError save(Diff3D.Mesh(quad(), Diff3D.AbstractMaterial[]; name="E"))
+    img = zeros(2, 2, 4); img[1] = NaN
+    @test_throws ArgumentError save(Diff3D.Mesh(quad(), Diff3D.MeshStandardMaterial(map=Diff3D.Texture(img)); name="T"))
+    cam = Diff3D.PerspectiveCamera(name="C")
+    cam.position = cam.target
+    @test_throws ArgumentError save(cam)
+    @test_throws ArgumentError save(mesh(quad()); animation_frame_rate=0)
+    @test_throws ArgumentError save(mesh(quad()); animation_frame_rate=NaN)
+    @test_throws ArgumentError save(mesh(quad()); max_texture_size=0)
+    @test_throws ArgumentError save(mesh(quad()); anchoring_type="plane\" ")
+    @test_throws ArgumentError save(mesh(quad()); plane_anchoring_alignment="a\nb")
+end
+
+@testset "USDZ export cost grows linearly" begin
+    # A grid at two sizes: four times the vertices costs about four times the
+    # time (after a warm-up; generous bound for a loaded machine), and the
+    # archive grows in proportion.
+    grid(m) = begin
+        pos = Float64[]
+        for i in 0:(m - 1), j in 0:(m - 1)
+            append!(pos, (i / m, j / m, sin(i + j)))
+        end
+        idx = Int[]
+        for i in 0:(m - 2), j in 0:(m - 2)
+            k = i * m + j + 1
+            append!(idx, (k, k + 1, k + m, k + 1, k + m + 1, k + m))
+        end
+        Diff3D.Mesh(Diff3D.BufferGeometry(pos, copy(pos), Float64[x for i in 1:(m * m) for x in (i / m^2, 0.5)], idx, m * m,
+                                          length(idx) ÷ 3, Dict{Symbol,Diff3D.BufferAttribute}(), NTuple{3,Int}[]),
+                    Diff3D.MeshStandardMaterial(); name="G")
+    end
+    mktempdir() do dir
+        p = joinpath(dir, "g.usdz")
+        small, large = grid(60), grid(120)
+        Diff3D.save_usdz(p, small)
+        ts = minimum(@elapsed(Diff3D.save_usdz(p, small)) for _ in 1:3)
+        ns = filesize(p)
+        tl = minimum(@elapsed(Diff3D.save_usdz(p, large)) for _ in 1:3)
+        nl = filesize(p)
+        @test tl < 12 * ts + 0.05
+        @test 3.5 * ns < nl < 4.5 * ns
+    end
+end

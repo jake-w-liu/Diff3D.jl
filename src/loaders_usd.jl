@@ -178,22 +178,26 @@ function _usd_to_precision(x::Float64, p::Int)
     end
     x < 0 && return "-" * _usd_to_precision(-x, p)
     r = Rational{BigInt}(x)
+    pow10(k) = k >= 0 ? Rational{BigInt}(big(10)^k) : 1 // big(10)^(-k)
     # e = floor(log10(x)), corrected for the rounding of the logarithm.
     e = floor(Int, log10(x))
-    while r >= big(10)^(e + 1)
+    while r >= pow10(e + 1)
         e += 1
     end
-    while r < big(10)^e
+    while r < pow10(e)
         e -= 1
     end
-    scale = big(10)^(p - 1 - e)
-    nq = e - p + 1 >= 0 ? r / big(10)^(e - p + 1) : r * big(10)^(p - 1 - e)
-    n = round(BigInt, nq, RoundNearestTiesUp)
+    n = round(BigInt, r * pow10(p - 1 - e), RoundNearestTiesUp)
     if n >= big(10)^p
         n = div(n, 10)
         e += 1
     end
-    digits = string(n)
+    return _usd_precision_format(string(n), e, p)
+end
+
+# The p significant digits `digits` of a value with decimal exponent e, as
+# toPrecision writes them.
+function _usd_precision_format(digits::String, e::Int, p::Int)
     if e < -6 || e >= p
         a = digits[1:1]
         rest = digits[2:end]
@@ -4239,3 +4243,712 @@ Load a USD file with [`load_usd`](@ref) under the name of three.js
 deprecated in r179); it reads `.usdz` archives and standalone layers alike.
 """
 USDZLoader(path::AbstractString) = load_usd(path)
+
+# ============================== USDZ export ==============================
+# USDZExporter.js: a scene as a USDA root layer, one USDA layer per
+# single-material geometry and PNG textures, in a stored zip whose entries
+# start on 64-byte boundaries.
+
+# Number.prototype.toPrecision(7) for the many vertex values: printf rounds
+# to nearest, which is JavaScript's choice except at an exact tie (the eighth
+# significant digit a 5 with nothing after it), done exactly instead.
+function _usd_precision7(x::Float64)
+    (isfinite(x) && x != 0) || return _usd_to_precision(x, 7)
+    s8 = @sprintf("%.7e", abs(x))
+    codeunit(s8, 9) == UInt8('5') && return _usd_to_precision(x, 7)
+    s = @sprintf("%.6e", abs(x))
+    digits = s[1:1] * s[3:8]
+    e = parse(Int, s[10:end])
+    out = _usd_precision_format(digits, e, 7)
+    return x < 0 ? "-" * out : out
+end
+
+# USDNode (USDZExporter.js:13): a prim with metadata, properties and children.
+mutable struct _UZNode
+    name::String
+    type::String
+    metadata::Vector{Pair{String,Any}}                 # value: String or lines of a dictionary
+    properties::Vector{Tuple{String,Vector{String}}}
+    children::Vector{_UZNode}
+end
+_UZNode(name::String, type::String="") = _UZNode(name, type, Pair{String,Any}[], Tuple{String,Vector{String}}[], _UZNode[])
+_uz_meta!(n::_UZNode, key::String, value) = push!(n.metadata, key => value)
+_uz_prop!(n::_UZNode, p::String, meta::Vector{String}=String[]) = push!(n.properties, (p, meta))
+
+# USDNode.toString (USDZExporter.js:43).
+function _uz_string(n::_UZNode, indent::Int=0)
+    pad = "\t"^indent
+    meta = String[]
+    for (key, value) in n.metadata
+        if value isa Vector{String}
+            lines = ["$key = {"]
+            for line in value
+                push!(lines, "$pad\t\t$line")
+            end
+            push!(lines, "$pad\t}")
+            push!(meta, join(lines, "\n"))
+        else
+            push!(meta, "$key = $value")
+        end
+    end
+    metastr = isempty(meta) ? "" : " (\n" * join(("$pad\t$l" for l in meta), "\n") * "\n$pad)"
+    props = String[]
+    for (p, m) in n.properties
+        property = replace(p, "\n" => "\n" * pad * "\t")
+        metadata = isempty(m) ? "" : " (\n" * join(("$pad\t\t$x" for x in m), "\n") * "\n$pad\t)"
+        push!(props, "$pad\t$property$metadata")
+    end
+    body = copy(props)
+    if !isempty(n.children)
+        isempty(props) || push!(body, "")
+        for (i, c) in enumerate(n.children)
+            push!(body, _uz_string(c, indent + 1))
+            i < length(n.children) && push!(body, "")
+        end
+    end
+    type = isempty(n.type) ? "" : n.type * " "
+    return "$(pad)def $type\"$(n.name)\"$metastr\n$pad{\n$(join(body, "\n"))\n$pad}"
+end
+
+const _UZ_CREATOR = "Diff3D USDZ exporter"
+
+# buildHeader (USDZExporter.js:440); the creator names Diff3D.
+function _uz_header(time_range=nothing)
+    t = time_range === nothing ? "" :
+        "\n\tstartTimeCode = 0\n\tendTimeCode = $(_usd_num_string(time_range[2]))\n" *
+        "\ttimeCodesPerSecond = $(_usd_num_string(time_range[1]))\n\tframesPerSecond = $(_usd_num_string(time_range[1]))"
+    return "#usda 1.0\n(\n\tcustomLayerData = {\n\t\tstring creator = \"$_UZ_CREATOR\"\n\t}\n" *
+           "\tdefaultPrim = \"Root\"\n\tmetersPerUnit = 1\n\tupAxis = \"Y\"$t\n)\n"
+end
+
+mutable struct _UZExport
+    files::Vector{Pair{String,Vector{UInt8}}}
+    file_names::Set{String}
+    used_names::Set{String}
+    materials::Vector{Any}
+    material_ids::IdDict{Any,Int}
+    geometry_ids::IdDict{Any,Int}
+    texture_ids::IdDict{Any,Int}
+    source_ids::IdDict{Any,Int}
+    textures::Vector{Pair{String,Any}}               # file id -> texture, first insertion order
+    tracks::IdDict{Any,Dict{String,Any}}
+    anchoring_type::String
+    alignment::String
+    anchoring::Bool
+    only_visible::Bool
+    quick_look::Bool
+    max_texture_size::Int
+    fps::Float64
+end
+
+_uz_error(msg::AbstractString) = throw(ArgumentError("save_usdz: " * msg))
+_uz_id!(d::IdDict{Any,Int}, x) = get!(d, x, length(d))
+_uz_get(x, f::Symbol, default=nothing) = hasfield(typeof(x), f) ? getfield(x, f) : default
+_uz_num(x::Real) = _usd_num_string(Float64(x))
+_uz_p7(x::Real) = _usd_precision7(Float64(x))
+_uz_p7f(x::Real) = _usd_precision7(Float64(Float32(x)))   # a Float32Array value
+
+# getName (USDZExporter.js:351).
+function _uz_name!(w::_UZExport, obj)
+    name = replace(String(_uz_get(obj, :name, "")), r"[^A-Za-z0-9_]" => "")
+    occursin(r"\A[0-9]", name) && (name = "_" * name)
+    isempty(name) && (name = obj isa AbstractCamera ? "Camera" : "Object")
+    name in w.used_names && (name = name * "_" * string(_uz_get(obj, :id, 0)))
+    push!(w.used_names, name)
+    return name
+end
+
+# Matrix4.compose (three.js Matrix4.js).
+function _uz_compose(p::Vec3, q::Quaternion, s::Vec3)
+    x, y, z, ww = q.x, q.y, q.z, q.w
+    x2, y2, z2 = x + x, y + y, z + z
+    xx, xy, xz = x * x2, x * y2, x * z2
+    yy, yz, zz = y * y2, y * z2, z * z2
+    wx, wy, wz = ww * x2, ww * y2, ww * z2
+    return (( 1 - (yy + zz)) * s.x, (xy + wz) * s.x, (xz - wy) * s.x, 0.0,
+            (xy - wz) * s.y, (1 - (xx + zz)) * s.y, (yz + wx) * s.y, 0.0,
+            (xz + wy) * s.z, (yz - wx) * s.z, (1 - (xx + yy)) * s.z, 0.0,
+            p.x, p.y, p.z, 1.0)
+end
+
+# The object's quaternion: a camera aimed by its target uses the look-at
+# rotation Diff3D renders it with (three.js cameras have no target).
+function _uz_quaternion(obj)
+    if obj isa AbstractCamera && !obj.rotation_driven
+        d = obj.target - obj.position
+        (iszero(d.x) && iszero(d.y) && iszero(d.z)) &&
+            _uz_error("$(nameof(typeof(obj))) $(repr(obj.name)) has its target at its position, so it has no view direction")
+        return _gltfx_look_quaternion(d, obj.up)
+    end
+    r = get_rotation(obj)
+    return quat_from_euler(r.x, r.y, r.z; order=r.order)
+end
+
+function _uz_check_transform(obj)
+    p, s = get_position(obj), get_scale(obj)
+    all(isfinite, (p.x, p.y, p.z, s.x, s.y, s.z)) ||
+        _uz_error("$(nameof(typeof(obj))) $(repr(_uz_get(obj, :name, ""))) has a transform that is not finite")
+end
+
+function _uz_vec3_samples(op::String, track, fps::Float64)
+    samples = String[]
+    for (t, v) in zip(track.times, track.values)
+        push!(samples, "$(_uz_p7(Float64(Float32(t)) * fps)): ($(_uz_p7f(v.x)), $(_uz_p7f(v.y)), $(_uz_p7f(v.z)))")
+    end
+    return "float3 $op.timeSamples = {\n\t$(join(samples, ",\n\t")),\n}"
+end
+
+function _uz_quat_samples(track, fps::Float64)
+    samples = String[]
+    for (t, q) in zip(track.times, track.values)
+        push!(samples, "$(_uz_p7(Float64(Float32(t)) * fps)): ($(_uz_p7f(q.w)), $(_uz_p7f(q.x)), $(_uz_p7f(q.y)), $(_uz_p7f(q.z)))")
+    end
+    return "quatf xformOp:orient.timeSamples = {\n\t$(join(samples, ",\n\t")),\n}"
+end
+
+# addTransformProperties (USDZExporter.js:632).
+function _uz_transform!(w::_UZExport, node::_UZNode, obj)
+    _uz_check_transform(obj)
+    p, s = get_position(obj), get_scale(obj)
+    q = _uz_quaternion(obj)
+    tracks = get(w.tracks, obj, nothing)
+    if tracks === nothing
+        e = _uz_compose(p, q, s)
+        row(o) = "($(_uz_num(e[o + 1])), $(_uz_num(e[o + 2])), $(_uz_num(e[o + 3])), $(_uz_num(e[o + 4])))"
+        _uz_prop!(node, "matrix4d xformOp:transform = ( $(row(0)), $(row(4)), $(row(8)), $(row(12)) )")
+        _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:transform\"]")
+        return node
+    end
+    fps = w.fps
+    haskey(tracks, "position") ? _uz_prop!(node, _uz_vec3_samples("xformOp:translate", tracks["position"], fps)) :
+        _uz_prop!(node, "float3 xformOp:translate = ($(_uz_p7(p.x)), $(_uz_p7(p.y)), $(_uz_p7(p.z)))")
+    haskey(tracks, "quaternion") ? _uz_prop!(node, _uz_quat_samples(tracks["quaternion"], fps)) :
+        _uz_prop!(node, "quatf xformOp:orient = ($(_uz_p7(q.w)), $(_uz_p7(q.x)), $(_uz_p7(q.y)), $(_uz_p7(q.z)))")
+    haskey(tracks, "scale") ? _uz_prop!(node, _uz_vec3_samples("xformOp:scale", tracks["scale"], fps)) :
+        _uz_prop!(node, "float3 xformOp:scale = ($(_uz_p7(s.x)), $(_uz_p7(s.y)), $(_uz_p7(s.z)))")
+    _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+    return node
+end
+
+function _uz_xform(w::_UZExport, obj)
+    node = _UZNode(_uz_name!(w, obj), "Xform")
+    return _uz_transform!(w, node, obj)
+end
+
+# ---- geometry (buildMeshNode, USDZExporter.js:780) ----
+
+function _uz_vec3_list(data::Vector{Float64}, n::Int, what::String)
+    isempty(data) && return join(fill("(0, 0, 0)", n), ", ")   # three.js: "Normals missing."
+    length(data) % 3 == 0 || _uz_error("the geometry's $what has $(length(data)) values, not three per vertex")
+    io = IOBuffer()
+    for i in 0:(length(data) ÷ 3 - 1)
+        i > 0 && print(io, ", ")
+        print(io, "(", _uz_p7f(data[3i + 1]), ", ", _uz_p7f(data[3i + 2]), ", ", _uz_p7f(data[3i + 3]), ")")
+    end
+    return String(take!(io))
+end
+
+# buildVector2Array: v is written as 1 - Number(v.toPrecision(7)).
+function _uz_vec2_list(data::Vector{Float64}, what::String)
+    length(data) % 2 == 0 || _uz_error("the geometry's $what has $(length(data)) values, not two per vertex")
+    io = IOBuffer()
+    for i in 0:(length(data) ÷ 2 - 1)
+        i > 0 && print(io, ", ")
+        v = 1 - parse(Float64, _uz_p7f(data[2i + 2]))
+        print(io, "(", _uz_p7f(data[2i + 1]), ", ", _uz_num(v), ")")
+    end
+    return String(take!(io))
+end
+
+function _uz_check_geometry(g)
+    g isa BufferGeometry || _uz_error("a mesh's geometry is a $(typeof(g)), not a BufferGeometry")
+    n = length(g.positions)
+    n % 3 == 0 || _uz_error("the geometry has $n position values, not three per vertex")
+    all(isfinite, g.positions) || _uz_error("the geometry has positions that are not finite")
+    length(g.indices) % 3 == 0 || _uz_error("the geometry has $(length(g.indices)) indices, not three per triangle")
+    nv = n ÷ 3
+    for i in g.indices
+        1 <= i <= nv || _uz_error("the geometry's index $i is outside its $nv vertices")
+    end
+    return nv
+end
+
+function _uz_mesh_node(w::_UZExport, g::BufferGeometry, materials=nothing)
+    nv = _uz_check_geometry(g)
+    node = _UZNode("Geometry", "Mesh")
+    nt = length(g.indices) ÷ 3
+    _uz_prop!(node, "int[] faceVertexCounts = [$(join(fill("3", nt), ", "))]")
+    _uz_prop!(node, "int[] faceVertexIndices = [$(join((i - 1 for i in g.indices), ", "))]")
+    _uz_prop!(node, "normal3f[] normals = [$(_uz_vec3_list(g.normals, nv, "normals"))]", ["interpolation = \"vertex\""])
+    _uz_prop!(node, "point3f[] points = [$(_uz_vec3_list(g.positions, nv, "positions"))]")
+    isempty(g.uvs) || _uz_prop!(node, "texCoord2f[] primvars:st = [$(_uz_vec2_list(g.uvs, "uvs"))]", ["interpolation = \"vertex\""])
+    if haskey(g.attributes, :uv2)
+        a = g.attributes[:uv2]
+        a.item_size == 2 || _uz_error("the geometry's :uv2 attribute has item size $(a.item_size), not 2")
+        _uz_prop!(node, "texCoord2f[] primvars:st1 = [$(_uz_vec2_list(Vector{Float64}(a.data), ":uv2"))]", ["interpolation = \"vertex\""])
+    end
+    if haskey(g.attributes, :color)
+        a = g.attributes[:color]
+        a.item_size >= 3 || _uz_error("the geometry's :color attribute has item size $(a.item_size)")
+        d = Vector{Float64}(a.data)
+        rgb = a.item_size == 3 ? d : Float64[d[a.item_size * i + j] for i in 0:(length(d) ÷ a.item_size - 1) for j in 1:3]
+        _uz_prop!(node, "color3f[] primvars:displayColor = [$(_uz_vec3_list(rgb, nv, ":color"))]", ["interpolation = \"vertex\""])
+    end
+    _uz_prop!(node, "uniform token subdivisionScheme = \"none\"")
+    if materials !== nothing
+        for (i, (start, count, mi)) in enumerate(g.groups)
+            0 <= mi < length(materials) || continue
+            first_face = start - 1
+            last_face = min(first_face + count, nt)
+            sub = _UZNode("subset_$(i - 1)", "GeomSubset")
+            _uz_meta!(sub, "prepend apiSchemas", "[\"MaterialBindingAPI\"]")
+            _uz_prop!(sub, "uniform token elementType = \"face\"")
+            _uz_prop!(sub, "uniform token familyName = \"materialBind\"")
+            _uz_prop!(sub, "int[] indices = [$(join(first_face:(last_face - 1), ", "))]")
+            _uz_prop!(sub, "rel material:binding = </Materials/Material_$(w.material_ids[materials[mi + 1]])>")
+            push!(node.children, sub)
+        end
+    end
+    return node
+end
+
+function _uz_add_file!(w::_UZExport, name::String, bytes::Vector{UInt8})
+    push!(w.files, name => bytes)
+    push!(w.file_names, name)
+end
+
+# buildNode (USDZExporter.js:561).
+function _uz_node!(w::_UZExport, obj, parent::_UZNode)
+    (w.only_visible && !is_visible(obj)) && return
+    node = if obj isa Union{Mesh,SkinnedMesh,InstancedMesh}
+        mats = obj.material isa AbstractVector ? collect(obj.material) : [obj.material]
+        isempty(mats) && _uz_error("mesh $(repr(obj.name)) has no material")
+        for m in mats
+            m isa AbstractMaterial || _uz_error("mesh $(repr(obj.name)) has a material of type $(typeof(m))")
+            if !haskey(w.material_ids, m)
+                _uz_id!(w.material_ids, m)
+                push!(w.materials, m)
+            end
+        end
+        g = obj.geometry
+        _uz_check_geometry(g)
+        n = _uz_xform(w, obj)
+        if length(mats) == 1
+            # A one-material array references the geometry layer too, so it is
+            # written (three.js writes it only for a material that is not an
+            # array, USDZExporter.js:594, leaving the reference dangling).
+            gid = _uz_id!(w.geometry_ids, g)
+            file = "geometries/Geometry_$gid.usda"
+            if !(file in w.file_names)
+                geo = _UZNode("Geometry")
+                push!(geo.children, _uz_mesh_node(w, g))
+                _uz_add_file!(w, file, Vector{UInt8}(codeunits(_uz_header() * "\n" * _uz_string(geo))))
+            end
+            _uz_meta!(n, "prepend references", "@./$file@</Geometry>")
+            _uz_meta!(n, "prepend apiSchemas", "[\"MaterialBindingAPI\"]")
+            _uz_prop!(n, "rel material:binding = </Materials/Material_$(w.material_ids[mats[1]])>")
+        else
+            push!(n.children, _uz_mesh_node(w, g, mats))
+        end
+        n
+    elseif obj isa AbstractCamera
+        _uz_camera(w, obj)
+    else
+        _uz_xform(w, obj)
+    end
+    push!(parent.children, node)
+    for c in get_children(obj)
+        _uz_node!(w, c, node)
+    end
+end
+
+# buildCamera (USDZExporter.js:1387).
+function _uz_camera(w::_UZExport, cam)
+    node = _UZNode(_uz_name!(w, cam), "Camera")
+    _uz_transform!(w, node, cam)
+    ortho = cam isa OrthographicCamera
+    ortho || cam isa PerspectiveCamera || _uz_error("cameras of type $(typeof(cam)) are not exported")
+    _uz_prop!(node, "token projection = \"$(ortho ? "orthographic" : "perspective")\"")
+    _uz_prop!(node, "float2 clippingRange = ($(_uz_p7(cam.near)), $(_uz_p7(cam.far)))")
+    if ortho
+        _uz_prop!(node, "float horizontalAperture = $(_uz_p7((abs(cam.left) + abs(cam.right)) * 10))")
+        _uz_prop!(node, "float verticalAperture = $(_uz_p7((abs(cam.top) + abs(cam.bottom)) * 10))")
+    else
+        _uz_prop!(node, "float horizontalAperture = $(_uz_p7(get_film_width(cam)))")
+        _uz_prop!(node, "float verticalAperture = $(_uz_p7(get_film_height(cam)))")
+        # getFocalLength: 0.5 * filmHeight / tan(DEG2RAD * 0.5 * fov), fov in degrees.
+        fov_deg = rad2deg(cam.fov)
+        _uz_prop!(node, "float focalLength = $(_uz_p7(0.5 * get_film_height(cam) / tan(π / 180 * 0.5 * fov_deg)))")
+        _uz_prop!(node, "float focusDistance = $(_uz_p7(cam.focus))")
+    end
+    return node
+end
+
+# ---- materials (buildMaterial, USDZExporter.js:981) ----
+
+const _UZ_WRAP = Dict(:repeat => "repeat", :clamp => "clamp", :mirror => "mirror")
+
+_uz_color(c) = "($(_uz_num(c.r)), $(_uz_num(c.g)), $(_uz_num(c.b)))"
+_uz_color4(c, a) = "($(_uz_num(c.r)), $(_uz_num(c.g)), $(_uz_num(c.b)), $(_uz_num(a)))"
+
+function _uz_texture_nodes!(w::_UZExport, mat_node::_UZNode, mid::Int, m, tex, map_type::String, color)
+    tex isa Texture || _uz_error("the $map_type map is a $(typeof(tex)), not a Texture")
+    sid = _uz_id!(w.source_ids, tex.data)
+    tid = _uz_id!(w.texture_ids, tex)
+    # Diff3D textures hold their rows top first, three.js's flipY = true.
+    file_id = "$(sid)_true"
+    i = findfirst(p -> p.first == file_id, w.textures)
+    i === nothing ? push!(w.textures, file_id => tex) : (w.textures[i] = file_id => tex)
+    uv = tex.tex_coord > 0 ? "st$(tex.tex_coord)" : "st"
+    rx, ry = tex.repeat.x, tex.repeat.y
+    ox, oy = tex.offset.x, tex.offset.y
+    rot = tex.rotation
+    all(isfinite, (rx, ry, ox, oy, rot)) || _uz_error("the $map_type map has a transform that is not finite")
+    xr, yr = sin(rot), cos(rot)
+    oy = 1 - oy - ry
+    if w.quick_look
+        ox = ox / rx
+        oy = oy / ry
+        ox += xr / rx
+        oy += yr - 1
+    else
+        ox += xr * rx
+        oy += (1 - yr) * ry
+    end
+    base = "/Materials/Material_$mid"
+    reader = _UZNode("PrimvarReader_$map_type", "Shader")
+    _uz_prop!(reader, "uniform token info:id = \"UsdPrimvarReader_float2\"")
+    _uz_prop!(reader, "float2 inputs:fallback = (0.0, 0.0)")
+    _uz_prop!(reader, "string inputs:varname = \"$uv\"")
+    _uz_prop!(reader, "float2 outputs:result")
+    xf = _UZNode("Transform2d_$map_type", "Shader")
+    _uz_prop!(xf, "uniform token info:id = \"UsdTransform2d\"")
+    _uz_prop!(xf, "float2 inputs:in.connect = <$base/PrimvarReader_$map_type.outputs:result>")
+    _uz_prop!(xf, "float inputs:rotation = $(_usd_to_fixed(rot * (180 / Float64(π)), 7))")
+    _uz_prop!(xf, "float2 inputs:scale = ($(_uz_num(rx)), $(_uz_num(ry)))")
+    _uz_prop!(xf, "float2 inputs:translation = ($(_uz_num(ox)), $(_uz_num(oy)))")
+    _uz_prop!(xf, "float2 outputs:result")
+    tn = _UZNode("Texture_$(tid)_$map_type", "Shader")
+    _uz_prop!(tn, "uniform token info:id = \"UsdUVTexture\"")
+    _uz_prop!(tn, "asset inputs:file = @textures/Texture_$file_id.png@")
+    _uz_prop!(tn, "float2 inputs:st.connect = <$base/Transform2d_$map_type.outputs:result>")
+    color === nothing || _uz_prop!(tn, "float4 inputs:scale = $(_uz_color4(color, map_type == "diffuse" ? _uz_get(m, :opacity, 1.0) : 1.0))")
+    if map_type == "normal"
+        s = Float64(m.normal_scale isa Real ? m.normal_scale : m.normal_scale.x)
+        _uz_prop!(tn, "float4 inputs:scale = ($(_uz_num(2 * s)), $(_uz_num(2 * s)), 2, 1)")
+        _uz_prop!(tn, "float4 inputs:bias = ($(_uz_num(-s)), $(_uz_num(-s)), -1, 0)")
+    end
+    _uz_prop!(tn, "token inputs:sourceColorSpace = \"$(tex.colorspace === :srgb ? "sRGB" : "raw")\"")
+    _uz_prop!(tn, "token inputs:wrapS = \"$(get(_UZ_WRAP, tex.wrap_s, "repeat"))\"")
+    _uz_prop!(tn, "token inputs:wrapT = \"$(get(_UZ_WRAP, tex.wrap_t, "repeat"))\"")
+    for o in ("float outputs:r", "float outputs:g", "float outputs:b", "float3 outputs:rgb")
+        _uz_prop!(tn, o)
+    end
+    (_uz_get(m, :transparent, false) || _uz_get(m, :alpha_test, 0.0) > 0) && _uz_prop!(tn, "float outputs:a")
+    append!(mat_node.children, (reader, xf, tn))
+    return tid
+end
+
+function _uz_material(w::_UZExport, m)
+    mid = w.material_ids[m]
+    node = _UZNode("Material_$mid", "Material")
+    ps = _UZNode("PreviewSurface", "Shader")
+    _uz_prop!(ps, "uniform token info:id = \"UsdPreviewSurface\"")
+    base = "/Materials/Material_$mid"
+    gray(v) = Color3(Float64(v), Float64(v), Float64(v))
+    map = _uz_get(m, :map)
+    color = _uz_get(m, :color, Color3(1.0, 1.0, 1.0))
+    if map !== nothing
+        tid = _uz_id!(w.texture_ids, map)
+        _uz_prop!(ps, "color3f inputs:diffuseColor.connect = <$base/Texture_$(tid)_diffuse.outputs:rgb>")
+        if _uz_get(m, :transparent, false)
+            _uz_prop!(ps, "float inputs:opacity.connect = <$base/Texture_$(tid)_diffuse.outputs:a>")
+        elseif _uz_get(m, :alpha_test, 0.0) > 0
+            _uz_prop!(ps, "float inputs:opacity.connect = <$base/Texture_$(tid)_diffuse.outputs:a>")
+            _uz_prop!(ps, "float inputs:opacityThreshold = $(_uz_num(m.alpha_test))")
+        end
+        _uz_texture_nodes!(w, node, mid, m, map, "diffuse", color)
+    else
+        _uz_prop!(ps, "color3f inputs:diffuseColor = $(_uz_color(color))")
+    end
+    emissive = _uz_get(m, :emissive)
+    if emissive !== nothing
+        k = Float64(_uz_get(m, :emissive_intensity, 1.0))
+        emap = _uz_get(m, :emissive_map)
+        if emap !== nothing
+            tid = _uz_id!(w.texture_ids, emap)
+            _uz_prop!(ps, "color3f inputs:emissiveColor.connect = <$base/Texture_$(tid)_emissive.outputs:rgb>")
+            _uz_texture_nodes!(w, node, mid, m, emap, "emissive", Color3(emissive.r * k, emissive.g * k, emissive.b * k))
+        elseif color_hex(emissive) > 0
+            _uz_prop!(ps, "color3f inputs:emissiveColor = $(_uz_color(emissive))")
+        end
+    end
+    nmap = _uz_get(m, :normal_map)
+    if nmap !== nothing
+        tid = _uz_id!(w.texture_ids, nmap)
+        _uz_prop!(ps, "normal3f inputs:normal.connect = <$base/Texture_$(tid)_normal.outputs:rgb>")
+        _uz_texture_nodes!(w, node, mid, m, nmap, "normal", nothing)
+    end
+    ao = _uz_get(m, :ao_map)
+    if ao !== nothing
+        tid = _uz_id!(w.texture_ids, ao)
+        _uz_prop!(ps, "float inputs:occlusion.connect = <$base/Texture_$(tid)_occlusion.outputs:r>")
+        _uz_texture_nodes!(w, node, mid, m, ao, "occlusion", gray(_uz_get(m, :ao_map_intensity, 1.0)))
+    end
+    roughness = Float64(_uz_get(m, :roughness, 1.0))
+    rmap = _uz_get(m, :roughness_map)
+    if rmap !== nothing
+        tid = _uz_id!(w.texture_ids, rmap)
+        _uz_prop!(ps, "float inputs:roughness.connect = <$base/Texture_$(tid)_roughness.outputs:g>")
+        _uz_texture_nodes!(w, node, mid, m, rmap, "roughness", gray(roughness))
+    else
+        _uz_prop!(ps, "float inputs:roughness = $(_uz_num(roughness))")
+    end
+    metalness = Float64(_uz_get(m, :metalness, 0.0))
+    mmap = _uz_get(m, :metalness_map)
+    if mmap !== nothing
+        tid = _uz_id!(w.texture_ids, mmap)
+        _uz_prop!(ps, "float inputs:metallic.connect = <$base/Texture_$(tid)_metallic.outputs:b>")
+        _uz_texture_nodes!(w, node, mid, m, mmap, "metallic", gray(metalness))
+    else
+        _uz_prop!(ps, "float inputs:metallic = $(_uz_num(metalness))")
+    end
+    amap = _uz_get(m, :alpha_map)
+    if amap !== nothing
+        tid = _uz_id!(w.texture_ids, amap)
+        _uz_prop!(ps, "float inputs:opacity.connect = <$base/Texture_$(tid)_opacity.outputs:r>")
+        _uz_prop!(ps, "float inputs:opacityThreshold = 0.0001")
+        _uz_texture_nodes!(w, node, mid, m, amap, "opacity", nothing)
+    else
+        _uz_prop!(ps, "float inputs:opacity = $(_uz_num(_uz_get(m, :opacity, 1.0)))")
+    end
+    if m isa MeshPhysicalMaterial
+        cmap = m.clearcoat_map
+        if cmap !== nothing
+            tid = _uz_id!(w.texture_ids, cmap)
+            _uz_prop!(ps, "float inputs:clearcoat.connect = <$base/Texture_$(tid)_clearcoat.outputs:r>")
+            _uz_texture_nodes!(w, node, mid, m, cmap, "clearcoat", gray(m.clearcoat))
+        else
+            _uz_prop!(ps, "float inputs:clearcoat = $(_uz_num(m.clearcoat))")
+        end
+        crmap = m.clearcoat_roughness_map
+        if crmap !== nothing
+            tid = _uz_id!(w.texture_ids, crmap)
+            _uz_prop!(ps, "float inputs:clearcoatRoughness.connect = <$base/Texture_$(tid)_clearcoatRoughness.outputs:g>")
+            _uz_texture_nodes!(w, node, mid, m, crmap, "clearcoatRoughness", gray(m.clearcoat_roughness))
+        else
+            _uz_prop!(ps, "float inputs:clearcoatRoughness = $(_uz_num(m.clearcoat_roughness))")
+        end
+        _uz_prop!(ps, "float inputs:ior = $(_uz_num(m.ior))")
+    end
+    _uz_prop!(ps, "int inputs:useSpecularWorkflow = 0")
+    _uz_prop!(ps, "token outputs:surface")
+    push!(node.children, ps)
+    _uz_prop!(node, "token outputs:surface.connect = <$base/PreviewSurface.outputs:surface>")
+    return node
+end
+
+# ---- textures (imageToCanvas and canvas.toBlob, USDZExporter.js:393) ----
+
+# The image as 8-bit PNG data: values clamped to [0, 1] as a canvas stores
+# them, scaled down by area averaging when its larger side exceeds
+# `max_size` (to floor(side * scale) pixels, as the canvas size is set, and
+# at least one, where a browser canvas of zero width yields no image), and
+# flipped vertically as three.js draws a flipY texture.
+function _uz_texture_png(tex::Texture, max_size::Int)
+    img = tex.data
+    H, W, C = size(img)
+    (H > 0 && W > 0) || _uz_error("a texture has an empty image")
+    all(x -> !isnan(x), img) || _uz_error("a texture's image holds NaN")
+    scale = max_size / max(H, W)
+    if scale < 1
+        h = max(1, floor(Int, H * scale))
+        wd = max(1, floor(Int, W * scale))
+        out = zeros(Float64, h, wd, C)
+        sy, sx = H / h, W / wd
+        for c in 1:C, j in 1:wd, i in 1:h
+            y0, y1 = (i - 1) * sy, i * sy
+            x0, x1 = (j - 1) * sx, j * sx
+            acc = 0.0
+            for yy in (floor(Int, y0) + 1):min(H, ceil(Int, y1)), xx in (floor(Int, x0) + 1):min(W, ceil(Int, x1))
+                wy = min(y1, yy) - max(y0, yy - 1)
+                wx = min(x1, xx) - max(x0, xx - 1)
+                acc += wy * wx * clamp(img[yy, xx, c], 0.0, 1.0)
+            end
+            out[i, j, c] = acc / (sy * sx)
+        end
+        img = out
+    else
+        img = clamp.(img, 0.0, 1.0)
+    end
+    return _png_encode_bytes(img; flip_rows=true)
+end
+
+# ---- the archive ----
+
+# A stored zip whose every entry's data starts on a 64-byte boundary, as
+# the USDZ format requires: padding goes in an extra field (id 12345, as
+# three.js writes it, USDZExporter.js:318). Entries carry the DOS date
+# 1980-01-01, so equal scenes give equal bytes (three.js stamps the time of
+# export).
+function _uz_zip(files::Vector{Pair{String,Vector{UInt8}}})
+    io = IOBuffer()
+    central = IOBuffer()
+    le16(x) = write(io, htol(UInt16(x)))
+    le32(x) = write(io, htol(UInt32(x)))
+    for (name, data) in files
+        n = codeunits(name)
+        offset = position(io)
+        offset + 30 + length(n) + 64 + length(data) < typemax(UInt32) ||
+            _uz_error("the archive is too large for a zip without zip64")
+        start = offset + 30 + length(n)
+        pad = mod(-start, 64)
+        extra = pad == 0 ? UInt8[] : (pad < 4 && (pad += 64);
+                                      vcat(reinterpret(UInt8, [htol(UInt16(12345)), htol(UInt16(pad - 4))]), zeros(UInt8, pad - 4)))
+        crc = _crc32(data)
+        le32(0x04034b50); le16(10); le16(0); le16(0); le16(0); le16(0x0021)
+        le32(crc); le32(length(data)); le32(length(data)); le16(length(n)); le16(length(extra))
+        write(io, n, extra, data)
+        for x in (UInt32(0x02014b50), UInt16(10), UInt16(10), UInt16(0), UInt16(0), UInt16(0), UInt16(0x0021),
+                  crc, UInt32(length(data)), UInt32(length(data)), UInt16(length(n)), UInt16(0), UInt16(0),
+                  UInt16(0), UInt16(0), UInt32(0), UInt32(offset))
+            write(central, htol(x))
+        end
+        write(central, n)
+    end
+    length(files) < typemax(UInt16) || _uz_error("too many entries for a zip archive")
+    cd = take!(central)
+    start = position(io)
+    write(io, cd)
+    le32(0x06054b50); le16(0); le16(0); le16(length(files)); le16(length(files))
+    le32(length(cd)); le32(start); le16(0)
+    return take!(io)
+end
+
+# buildAnimationTracks (USDZExporter.js:463): position, quaternion and scale
+# tracks of the clips whose target is in the exported subtree; a later track
+# of a channel replaces an earlier one.
+function _uz_tracks(root, clips)
+    inside = IdDict{Any,Bool}()
+    stack = Any[root]
+    while !isempty(stack)
+        o = pop!(stack)
+        inside[o] = true
+        append!(stack, get_children(o))
+    end
+    out = IdDict{Any,Dict{String,Any}}()
+    for clip in clips, t in clip.tracks
+        prop = if t isa QuaternionKeyframeTrack && t.property === :rotation
+            "quaternion"
+        elseif t isa KeyframeTrack && t.property in (:position, :scale)
+            String(t.property)
+        else
+            continue
+        end
+        haskey(inside, t.target) || continue
+        isempty(t.times) && continue
+        get!(() -> Dict{String,Any}(), out, t.target)[prop] = t
+    end
+    return out
+end
+
+"""
+    save_usdz(path, scene; animations=AnimationClip[], animation_frame_rate=60,
+              include_anchoring_properties=true, anchoring_type="plane",
+              plane_anchoring_alignment="horizontal", only_visible=true,
+              quick_look_compatible=false, max_texture_size=1024) -> path
+
+Write `scene` as a USDZ archive, as three.js r186 `USDZExporter.parseAsync`
+does: a `model.usda` root layer (`Root/Scenes/Scene`, Y up, metres) with an
+`Xform` per object (its local matrix as `xformOp:transform`, or translate /
+orient / scale ops with time samples for the objects animated by
+`animations`, at `animation_frame_rate` time codes per second), a `Camera`
+per perspective or orthographic camera (clipping range, apertures, focal
+length and focus distance), and a `Materials` scope of `UsdPreviewSurface`
+materials; then one `geometries/Geometry_N.usda` layer per geometry of a
+single-material mesh (a multi-material mesh holds its geometry inline with a
+`GeomSubset` per group), and `textures/Texture_N_true.png` per image.
+
+The scene's own transform is written unless it is a [`Scene`](@ref); a
+`Scene` contributes its children. Meshes write positions, normals, `uvs` as
+`primvars:st` (v flipped), the `:uv2` attribute as `primvars:st1`, the
+`:color` attribute as `primvars:displayColor`, and triangle indices;
+materials write colour, emissive (with `emissive_intensity`), roughness,
+metalness, opacity, alpha test, and for [`MeshPhysicalMaterial`](@ref)
+clearcoat, clearcoat roughness and ior, with the map, emissive, normal,
+ambient occlusion, roughness, metalness, alpha, clearcoat and clearcoat
+roughness maps as `UsdUVTexture` shaders (texture offset, repeat, rotation
+and wrap modes through `UsdTransform2d`; `quick_look_compatible` applies
+three.js's QuickLook correction). Hidden objects are left out unless
+`only_visible=false`; `include_anchoring_properties` writes the AR anchoring
+type and plane alignment on the scene prim. Animated channels are
+`KeyframeTrack`s of `:position` and `:scale` and `QuaternionKeyframeTrack`s of
+`:rotation` whose target is in `scene`; other tracks are not written.
+
+Every entry is stored uncompressed and starts on a 64-byte boundary.
+Differences from three.js: the creator in
+the layer metadata is Diff3D; ids in prim and file names count from 0 per
+export; textures are always PNG, drawn from the texture's data clamped to
+[0, 1], and scaled down by area averaging (a browser canvas filters
+differently) when larger than `max_texture_size`; a mesh with a one-element
+material vector references a geometry layer that is written (three.js leaves
+the reference dangling); a camera aimed by its `target` is written with that
+aim; entries are dated 1980-01-01 rather than the time of export. As in three.js, double-sided materials
+are written single-sided and negative scales as they are (USDZ supports
+neither). Raises `ArgumentError` for transforms, positions or images that
+are not finite, geometry indices outside the vertices, a mesh without a
+material, or a camera whose target is its position.
+"""
+function save_usdz(path::AbstractString, scene::AbstractObject3D;
+                   animations::AbstractVector{AnimationClip}=AnimationClip[],
+                   animation_frame_rate::Real=60,
+                   include_anchoring_properties::Bool=true,
+                   anchoring_type::AbstractString="plane",
+                   plane_anchoring_alignment::AbstractString="horizontal",
+                   only_visible::Bool=true,
+                   quick_look_compatible::Bool=false,
+                   max_texture_size::Integer=1024)
+    fps = Float64(animation_frame_rate)
+    (isfinite(fps) && fps > 0) || _uz_error("animation_frame_rate must be positive and finite, got $animation_frame_rate")
+    max_texture_size >= 1 || _uz_error("max_texture_size must be at least 1, got $max_texture_size")
+    for s in (anchoring_type, plane_anchoring_alignment)
+        occursin(r"\A[A-Za-z0-9_]*\z", s) || _uz_error("anchoring tokens are letters, digits and underscores, got $(repr(s))")
+    end
+    w = _UZExport(Pair{String,Vector{UInt8}}[], Set{String}(), Set{String}(), Any[], IdDict{Any,Int}(),
+                  IdDict{Any,Int}(), IdDict{Any,Int}(), IdDict{Any,Int}(), Pair{String,Any}[],
+                  _uz_tracks(scene, animations), String(anchoring_type), String(plane_anchoring_alignment),
+                  include_anchoring_properties, only_visible, quick_look_compatible, Int(max_texture_size), fps)
+    root = _UZNode("Root", "Xform")
+    scenes = _UZNode("Scenes", "Scope")
+    _uz_meta!(scenes, "kind", "\"sceneLibrary\"")
+    push!(root.children, scenes)
+    sn = _UZNode("Scene", "Xform")
+    _uz_meta!(sn, "customData", ["bool preliminary_collidesWithEnvironment = 0", "string sceneName = \"Scene\""])
+    _uz_meta!(sn, "sceneName", "\"Scene\"")
+    if include_anchoring_properties
+        _uz_prop!(sn, "token preliminary:anchoring:type = \"$(w.anchoring_type)\"")
+        _uz_prop!(sn, "token preliminary:planeAnchoring:alignment = \"$(w.alignment)\"")
+    end
+    push!(scenes.children, sn)
+    if scene isa Scene
+        for c in get_children(scene)
+            _uz_node!(w, c, sn)
+        end
+    else
+        _uz_node!(w, scene, sn)
+    end
+    mats = _UZNode("Materials")
+    for m in w.materials
+        push!(mats.children, _uz_material(w, m))
+    end
+    time_range = isempty(w.tracks) ? nothing :
+        (fps, maximum((Float64(c.duration) for c in animations); init=0.0) * fps)
+    model = _uz_header(time_range) * "\n" * _uz_string(root) * "\n\n" * _uz_string(mats)
+    files = Pair{String,Vector{UInt8}}["model.usda" => Vector{UInt8}(codeunits(model))]
+    append!(files, w.files)
+    for (id, tex) in w.textures
+        push!(files, "textures/Texture_$id.png" => _uz_texture_png(tex, w.max_texture_size))
+    end
+    write(path, _uz_zip(files))
+    return path
+end
