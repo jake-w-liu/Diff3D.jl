@@ -2273,11 +2273,32 @@ end
 _fbx_v3_normalize(x, y, z) = (l = sqrt(x * x + y * y + z * z); s = 1 / (l == 0 || isnan(l) ? 1.0 : l); (x * s, y * s, z * s))
 _fbx_v3_cross(ax, ay, az, bx, by, bz) = (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
 
-# The triangles of one polygon (genFace, FBXLoader.js:2211-2257): earcut on
-# the polygon projected onto its Newell plane (getNormalNewell,
-# getNormalTangentAndBitangent and flattenVertex, 2164-2208).
-function _fbx_face_triangles(positions::Vector{Float64}, face::Vector{Int}, n::Int, what::String)
-    n == 3 && return NTuple{3,Int}[(0, 1, 2)]
+# Scratch arrays genBuffers reuses from polygon to polygon: the earcut
+# workspace, the flattened polygon, the triangles' corner indices and one
+# vertex's skin influences.
+struct _FBXScratch
+    earcut::_Earcut
+    flat::Vector{Float64}
+    no_holes::Vector{Int}
+    tris::Vector{Int}
+    ws::Vector{Float64}
+    is::Vector{Int}
+end
+_FBXScratch() = _FBXScratch(_Earcut(16), Float64[], Int[], Int[], Float64[], Int[])
+
+const _FBX_NO_INFLUENCES = Tuple{Int,Float64}[]
+
+# The triangles of one polygon (genFace, FBXLoader.js:2211-2257), as
+# 0-based corner indices, three per triangle: earcut on the polygon
+# projected onto its Newell plane (getNormalNewell,
+# getNormalTangentAndBitangent and flattenVertex, 2164-2208), through
+# ShapeUtils.triangulateShape (which drops a last point equal to the first).
+function _fbx_face_triangles!(s::_FBXScratch, positions::Vector{Float64}, face::Vector{Int}, n::Int, what::String)
+    tris = empty!(s.tris)
+    if n == 3
+        push!(tris, 0, 1, 2)
+        return tris
+    end
     nx = ny = nz = 0.0
     @inbounds for i in 1:n
         a = face[3i - 2]; b = face[3(i % n + 1) - 2]
@@ -2291,21 +2312,28 @@ function _fbx_face_triangles(positions::Vector{Float64}, face::Vector{Int}, n::I
     ux, uy, uz = abs(nz) > 0.5 ? (0.0, 1.0, 0.0) : (0.0, 0.0, 1.0)
     tx, ty, tz = _fbx_v3_normalize(_fbx_v3_cross(ux, uy, uz, nx, ny, nz)...)
     bx, by, bz = _fbx_v3_normalize(_fbx_v3_cross(nx, ny, nz, tx, ty, tz)...)
-    contour = Vector{Vec2{Float64}}(undef, n)
+    flat = empty!(s.flat)
     @inbounds for i in 1:n
         a = face[3i - 2]
         x, y, z = positions[a + 1], positions[a + 2], positions[a + 3]
-        contour[i] = Vec2(x * tx + y * ty + z * tz, x * bx + y * by + z * bz)
+        u = x * tx + y * ty + z * tz
+        v = x * bx + y * by + z * bz
+        (isfinite(u) && isfinite(v)) || _fbx_error("$what has a polygon whose projected corners are not finite")
+        push!(flat, u, v)
     end
-    tris = _fmt_with_context(() -> shape_utils_triangulate_shape(contour), "FBX: $what polygon")
-    return NTuple{3,Int}[(t[1] - 1, t[2] - 1, t[3] - 1) for t in tris]
+    # removeDupEndPts (ShapeUtils.js): Vector2.equals of the last and first points.
+    @inbounds (flat[end - 1] == flat[1] && flat[end] == flat[2]) && resize!(flat, 2n - 2)
+    append!(tris, _earcut!(_ec_reset!(s.earcut), flat, s.no_holes, 2))
+    return tris
 end
 
-function _fbx_push_face!(b::_FBXBuffers, info::_FBXGeoInfo, face::Vector{Int}, n::Int, material::Int,
+function _fbx_push_face!(b::_FBXBuffers, s::_FBXScratch, info::_FBXGeoInfo, face::Vector{Int}, n::Int, material::Int,
                          normals::Vector{Float64}, colors::Vector{Float64}, uvs::Vector{Vector{Float64}},
                          weights::Vector{Float64}, weight_indices::Vector{Int})
     n >= 3 || _fbx_error("$(info.what) has a polygon with $n vertices")
-    for (i0, i1, i2) in _fbx_face_triangles(info.base_positions, face, n, info.what)
+    tris = _fbx_face_triangles!(s, info.base_positions, face, n, info.what)
+    for t in 1:3:length(tris)
+        i0, i1, i2 = tris[t], tris[t + 1], tris[t + 2]
         for c in (i0, i1, i2)
             p = face[3c + 1]
             push!(b.vertex, info.positions[p + 1], info.positions[p + 2], info.positions[p + 3])
@@ -2344,6 +2372,19 @@ end
 # genBuffers (FBXLoader.js:1971-2161).
 function _fbx_gen_buffers(info::_FBXGeoInfo)
     b = _FBXBuffers(Float64[], Float64[], Float64[], Vector{Float64}[], Int[], Float64[], Int[])
+    # Triangle corners: n - 2 triangles for each n-gon (earcut gives fewer
+    # only for degenerate polygons), so the buffers are sized once.
+    npoly = count(<(0), info.vertex_indices)
+    corners = 3 * max(0, length(info.vertex_indices) - 2npoly)
+    sizehint!(b.vertex, 3corners)
+    info.normal === nothing || sizehint!(b.normal, 3corners)
+    info.color === nothing || sizehint!(b.colors, 3corners)
+    info.material === nothing || sizehint!(b.material_index, corners)
+    info.weight_table === nothing || (sizehint!(b.weights, 4corners); sizehint!(b.weight_indices, 4corners))
+    for _ in info.uv
+        push!(b.uvs, sizehint!(Float64[], 2corners))
+    end
+    s = _FBXScratch()
     poly = 0
     n = 0
     face = Int[]; normals = Float64[]; colors = Float64[]
@@ -2367,28 +2408,28 @@ function _fbx_gen_buffers(info::_FBXGeoInfo)
             push!(colors, info.color.buffer[o + 1], info.color.buffer[o + 2], info.color.buffer[o + 3])
         end
         if info.weight_table !== nothing
-            ws = Float64[]; is = Int[]
-            for (id, w) in get(info.weight_table, vi, Tuple{Int,Float64}[])
+            ws = empty!(s.ws); is = empty!(s.is)
+            for (id, w) in get(info.weight_table, vi, _FBX_NO_INFLUENCES)
                 push!(ws, w); push!(is, id)
             end
             if length(ws) > 4
                 # Keep the four largest weights, by three.js's insertion (2042-2079).
-                windex = [0, 0, 0, 0]; wsel = [0.0, 0.0, 0.0, 0.0]
-                for (wi, w0) in enumerate(ws)
-                    cw = w0; ci = is[wi]
-                    for c in 1:4
-                        if cw > wsel[c]
-                            wsel[c], cw = cw, wsel[c]
-                            windex[c], ci = ci, windex[c]
-                        end
-                    end
+                w1 = w2 = w3 = w4 = 0.0
+                i1 = i2 = i3 = i4 = 0
+                for (wi, cw) in enumerate(ws)
+                    ci = is[wi]
+                    cw > w1 && ((w1, cw) = (cw, w1); (i1, ci) = (ci, i1))
+                    cw > w2 && ((w2, cw) = (cw, w2); (i2, ci) = (ci, i2))
+                    cw > w3 && ((w3, cw) = (cw, w3); (i3, ci) = (ci, i3))
+                    cw > w4 && ((w4, cw) = (cw, w4); (i4, ci) = (ci, i4))
                 end
-                ws, is = wsel, windex
+                push!(weights, w1, w2, w3, w4); push!(weight_indices, i1, i2, i3, i4)
+            else
+                while length(ws) < 4
+                    push!(ws, 0.0); push!(is, 0)
+                end
+                append!(weights, ws); append!(weight_indices, is)
             end
-            while length(ws) < 4
-                push!(ws, 0.0); push!(is, 0)
-            end
-            append!(weights, view(ws, 1:4)); append!(weight_indices, view(is, 1:4))
         end
         if info.normal !== nothing
             o = _fbx_layer_offset(info.normal, pvi, poly, vi, 3)
@@ -2405,25 +2446,27 @@ function _fbx_gen_buffers(info::_FBXGeoInfo)
         end
         n += 1
         if end_of_face
-            _fbx_push_face!(b, info, face, n, material, normals, colors, uvs, weights, weight_indices)
+            _fbx_push_face!(b, s, info, face, n, material, normals, colors, uvs, weights, weight_indices)
             poly += 1
             n = 0
             empty!(face); empty!(normals); empty!(colors); foreach(empty!, uvs); empty!(weights); empty!(weight_indices)
         end
     end
     n == 0 || _fbx_error("$(info.what) PolygonVertexIndex ends inside a polygon")
+    # genFace creates the UV arrays at the first triangle; without one there are none.
+    isempty(b.vertex) && empty!(b.uvs)
     return b
 end
 
-# Float32BufferAttribute values, finite.
-function _fbx_f32(values::Vector{Float64}, what::String)
-    out = Vector{Float64}(undef, length(values))
+# Float32BufferAttribute values, finite, rounded in place (every caller
+# passes a buffer it owns).
+function _fbx_f32!(values::Vector{Float64}, what::String)
     @inbounds for i in eachindex(values)
         v = Float64(Float32(values[i]))
         isfinite(v) || _fbx_error("$what holds a value that is not finite as a 32-bit float")
-        out[i] = v
+        values[i] = v
     end
-    return out
+    return values
 end
 
 # BufferAttribute.applyMatrix4 on Float32 positions (Vector3.applyMatrix4 of an affine matrix).
@@ -2500,22 +2543,22 @@ function _fbx_mesh_geometry(st::_FBXState, id::Int64, node::_FBXObj, deformers)
     transform = _fbx_geometric_transform(first_model, "model $(conn.parents[1].id)")
     info = _fbx_geo_info(node, skeleton, what)
     b = _fbx_gen_buffers(info)
-    positions = _fbx_transform_positions!(_fbx_f32(b.vertex, "$what positions"), transform, what)
+    positions = _fbx_transform_positions!(_fbx_f32!(b.vertex, "$what positions"), transform, what)
     nv = length(positions) ÷ 3
     geo = BufferGeometry(positions, Float64[], Float64[], collect(1:nv), nv, nv ÷ 3)
-    isempty(b.colors) || set_attribute!(geo, :color, _fbx_f32(b.colors, "$what colours"), 3)
+    isempty(b.colors) || set_attribute!(geo, :color, _fbx_f32!(b.colors, "$what colours"), 3)
     skin_indices = NTuple{4,Int}[]
     skin_weights = NTuple{4,Float64}[]
     if skeleton !== nothing
-        w = _fbx_f32(b.weights, "$what skin weights")
+        w = _fbx_f32!(b.weights, "$what skin weights")
         for k in 1:4:length(w)
             push!(skin_weights, (w[k], w[k + 1], w[k + 2], w[k + 3]))
             push!(skin_indices, (b.weight_indices[k], b.weight_indices[k + 1], b.weight_indices[k + 2], b.weight_indices[k + 3]))
         end
     end
-    isempty(b.normal) || (geo.normals = _fbx_transform_normals!(_fbx_f32(b.normal, "$what normals"), transform))
+    isempty(b.normal) || (geo.normals = _fbx_transform_normals!(_fbx_f32!(b.normal, "$what normals"), transform))
     for (i, uv) in enumerate(b.uvs)
-        data = _fbx_f32(uv, "$what UVs")
+        data = _fbx_f32!(uv, "$what UVs")
         # three.js names the sets uv, uv1, uv2...; Diff3D's second set is :uv2.
         i == 1 ? (geo.uvs = data) : set_attribute!(geo, Symbol("uv", i), data, 2)
     end
@@ -2565,7 +2608,7 @@ function _fbx_add_morph_targets!(st::_FBXState, geo::BufferGeometry, node::_FBXO
         end
         info = _FBXGeoInfo(deltas, base, indices, nothing, nothing, nothing, _FBXLayer[], nothing, swhat)
         b = _fbx_gen_buffers(info)
-        data = _fbx_transform_positions!(_fbx_f32(b.vertex, "$swhat positions"), delta_transform, swhat)
+        data = _fbx_transform_positions!(_fbx_f32!(b.vertex, "$swhat positions"), delta_transform, swhat)
         set_attribute!(geo, _morph_position_symbol(length(names) + 1), data, 3)
         name = _fbx_truthy(raw.name) ? raw.name : _fbx_get(shape, "attrName")
         push!(names, _fbx_truthy(name) ? string(name) : string(length(names)))
@@ -2603,7 +2646,7 @@ function _fbx_nurbs_geometry(id::Int64, node::_FBXObj)
     for p in points
         push!(flat, p.x, p.y, p.z)
     end
-    pos = _fbx_f32(flat, "$what points")
+    pos = _fbx_f32!(flat, "$what points")
     return _FBXGeometry(BufferGeometry(pos, Float64[], Float64[], Int[], length(points), 0), nothing,
                         NTuple{4,Int}[], NTuple{4,Float64}[], String[])
 end
@@ -2886,7 +2929,7 @@ for anything Diff3D cannot draw. Examples: a texture whose image is missing
 or in another format, and a Lambert material with a specular map.
 """
 function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".")
-    tree = _fbx_parse_tree(Vector{UInt8}(bytes))
+    tree = _fbx_parse_tree(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))   # read only, not copied
     return _fbx_build(tree, String(base_path))
 end
 
