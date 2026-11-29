@@ -1713,9 +1713,10 @@ end
 end
 
 @testset "USD composer cost grows linearly" begin
-    # A grid of quads at two sizes: four times the faces costs about four
-    # times the time (timed after a warm-up; generous bound for a loaded
-    # machine), and an n-gon of 20000 corners triangulates.
+    # A grid of quads at two sizes: sixteen times the faces costs about
+    # sixteen times the time (timed after a warm-up). The sizes are far enough
+    # apart that linear (16) and quadratic (256) growth cannot be confused by
+    # timing noise on a loaded machine. An n-gon of 20000 corners triangulates.
     grid(m) = begin
         k = m * m
         quads = [(i, i + 1, i + m + 1, i + m) for i in 0:(k - m - 2) if i % m != m - 1]
@@ -1723,11 +1724,11 @@ end
                       "]\n int[] faceVertexIndices = [" * join((join(q, ", ") for q in quads), ", ") *
                       "]\n point3f[] points = [" * join(("($(i % m), $(i ÷ m), 0)" for i in 0:(k - 1)), ", ") * "]\n}\n")
     end
-    small, large = grid(100), grid(200)
-    Diff3D.parse_usd(small)
-    ts = minimum(@elapsed(Diff3D.parse_usd(small)) for _ in 1:3)
-    tl = minimum(@elapsed(Diff3D.parse_usd(large)) for _ in 1:3)
-    @test tl < 12 * ts + 0.05
+    small, large = grid(60), grid(240)
+    Diff3D.parse_usd(small); Diff3D.parse_usd(large)
+    ts = minimum(@elapsed(Diff3D.parse_usd(small)) for _ in 1:7)
+    tl = minimum(@elapsed(Diff3D.parse_usd(large)) for _ in 1:5)
+    @test tl < 80 * ts + 0.05
     n = 20000
     ngon = _usdt_bytesof("#usda 1.0\ndef Mesh \"M\" {\n int[] faceVertexCounts = [$n]\n int[] faceVertexIndices = [" *
                          join(0:(n - 1), ", ") * "]\n point3f[] points = [" *
@@ -2850,14 +2851,19 @@ end
     end
     mktempdir() do dir
         p = joinpath(dir, "g.usdz")
-        small, large = grid(60), grid(120)
+        # Four times the vertices for the file size, which is deterministic;
+        # sixteen times for the time, so that linear (16) and quadratic (256)
+        # growth stay apart on a loaded machine.
+        small, large, larger = grid(60), grid(120), grid(240)
         Diff3D.save_usdz(p, small)
-        ts = minimum(@elapsed(Diff3D.save_usdz(p, small)) for _ in 1:3)
+        ts = minimum(@elapsed(Diff3D.save_usdz(p, small)) for _ in 1:7)
         ns = filesize(p)
-        tl = minimum(@elapsed(Diff3D.save_usdz(p, large)) for _ in 1:3)
+        Diff3D.save_usdz(p, large)
         nl = filesize(p)
-        @test tl < 12 * ts + 0.05
         @test 3.5 * ns < nl < 4.5 * ns
+        Diff3D.save_usdz(p, larger)
+        tl = minimum(@elapsed(Diff3D.save_usdz(p, larger)) for _ in 1:5)
+        @test tl < 80 * ts + 0.05
     end
 end
 

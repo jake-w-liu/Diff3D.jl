@@ -85,7 +85,7 @@ function _kmz_model_href(doc::_XMLDoc)
 end
 
 """
-    parse_kmz(bytes) -> ColladaAsset
+    parse_kmz(bytes; missing_textures=:error, missing_texture_report=nothing) -> ColladaAsset
 
 Read a KMZ archive (the bytes of a `.kmz` zip file) as three.js r186
 `KMZLoader.parse` does: the `.dae` model that `doc.kml` names in its first
@@ -101,7 +101,9 @@ an `href` that names no entry reads an empty document, which is an empty
 The href text is used exactly as written (no whitespace is trimmed). A PNG,
 JPEG or TGA image that is not in the archive raises an `ArgumentError` (three.js
 requests the URL from the network and leaves the texture empty when that
-fails). Clipping, network links, ground overlays and the rest of KML are not
+fails); with `missing_textures=:skip` its material slot is left empty and it
+is recorded in the asset's `missing_textures`, as for [`parse_collada`](@ref),
+with the image URL as both `reference` and `path`. Clipping, network links, ground overlays and the rest of KML are not
 read, as in three.js.
 
 An `ArgumentError` is raised, where three.js throws, for a malformed or
@@ -114,7 +116,9 @@ which unzipSync stores as the result's prototype. Errors in the model are
 those of [`parse_collada`](@ref). Entries that are not read are not
 decompressed.
 """
-function parse_kmz(data::AbstractVector{UInt8})
+function parse_kmz(data::AbstractVector{UInt8}; missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     zip = _zip_relabel(() -> _zip_archive(data), _KMZ_CONTEXT)
     haskey(zip.entries, "__proto__") &&
         _kmz_error("the archive has an entry named __proto__, which unzipSync stores as the result's prototype")
@@ -122,7 +126,7 @@ function parse_kmz(data::AbstractVector{UInt8})
     read_entry(name) = _zip_relabel(() -> _zip_read(zip, name, budget), _KMZ_CONTEXT)
     index = _KMZIndex(_js_key_order(zip.names))
     images(url::String) = (found = _kmz_find(index, url); found === nothing ? nothing : read_entry(found))
-    collada(name) = _parse_collada(_kmz_decode(read_entry(name)), ".", images)
+    collada(name) = _parse_collada(_kmz_decode(read_entry(name)), ".", images, missing)
     if haskey(zip.entries, "doc.kml")
         doc = _xml_parse(_kmz_decode(read_entry("doc.kml")), "$_KMZ_CONTEXT doc.kml")
         href = _kmz_model_href(doc)
@@ -146,19 +150,22 @@ function parse_kmz(data::AbstractVector{UInt8})
 end
 
 """
-    load_kmz(path) -> ColladaAsset
+    load_kmz(path; missing_textures=:error, missing_texture_report=nothing) -> ColladaAsset
 
-Read the `.kmz` file at `path` with [`parse_kmz`](@ref).
+Read the `.kmz` file at `path` with [`parse_kmz`](@ref), which takes the
+keywords.
 """
-load_kmz(path::AbstractString) = parse_kmz(read(path))
+load_kmz(path::AbstractString; missing_textures=:error,
+         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+    parse_kmz(read(path); missing_textures=missing_textures, missing_texture_report=missing_texture_report)
 
 """
-    KMZLoader(path) -> ColladaAsset
+    KMZLoader(path; kwargs...) -> ColladaAsset
 
-Load a `.kmz` file with [`load_kmz`](@ref), matching three.js `KMZLoader`
+Load a `.kmz` file with [`load_kmz`](@ref) (taking its keywords), matching three.js `KMZLoader`
 naming; the result holds the `scene` and `animations` of the Collada model.
 """
-KMZLoader(path::AbstractString) = load_kmz(path)
+KMZLoader(path::AbstractString; kwargs...) = load_kmz(path; kwargs...)
 
 # ========================== LWO ==========================
 # three.js LWOLoader (examples/jsm/loaders/LWOLoader.js) with lwo/IFFParser.js,
@@ -809,6 +816,7 @@ struct _LWOContext
     textures::Dict{Float64,Any}          # texture index => fileName of the last texture with it
     images::Dict{String,Array{Float64,3}}
     budget::Base.RefValue{Int}
+    missing::Union{Nothing,_MissingTextures}   # missing_textures=:skip records, or nothing
 end
 
 # getWrappingType: 0 Reset (clamped, with a warning), 1 Repeat, 2 Mirror, 3 Edge.
@@ -1029,10 +1037,16 @@ function _lwo_side(attributes)
     return :front
 end
 
-function _lwo_image(ctx::_LWOContext, texture::_LWOTexture, label::String)
+# The texture of a material slot, or nothing for a file that does not exist
+# under missing_textures=:skip (TextureLoader fails; the texture stays empty).
+function _lwo_image(ctx::_LWOContext, texture::_LWOTexture, label::String, slot::Symbol)
     path = ctx.base_path * texture.path         # TextureLoader: this.path + url
     data = get(ctx.images, path, nothing)
     if data === nothing
+        if ctx.missing !== nothing && !isfile(path)
+            _record_missing_texture!(ctx.missing, slot, texture.path, path)
+            return nothing
+        end
         isfile(path) || _lwo_error("$label texture \"$(texture.path)\" was not found at $path")
         bytes = try
             read(path)
@@ -1059,11 +1073,17 @@ end
 function _lwo_build_material(ctx::_LWOContext, type::Symbol, params::Dict{String,Any}, label::String)
     kw = Dict{Symbol,Any}()
     textures = Dict{_LWOTexture,Texture}()
-    image(t) = get!(() -> _lwo_image(ctx, t, label), textures, t)
+    function image(t, slot)
+        haskey(textures, t) && return textures[t]
+        tex = _lwo_image(ctx, t, label, slot)
+        tex === nothing || (textures[t] = tex)
+        return tex
+    end
     function put(key, kwname)
         v = get(params, key, _LW_UNDEF)
         v === _LW_UNDEF && return
-        kw[kwname] = v isa _LWOTexture ? image(v) : v
+        v = v isa _LWOTexture ? image(v, kwname) : v
+        v === nothing || (kw[kwname] = v)
     end
     for (key, kwname) in (("color", :color), ("opacity", :opacity), ("transparent", :transparent),
                           ("side", :side), ("map", :map), ("alphaMap", :alpha_map), ("aoMap", :ao_map),
@@ -1448,17 +1468,24 @@ The result of [`parse_lwo`](@ref), as three.js `LWOLoader.parse` returns
   layer with several material slots), for each layer whose pivot is not
   zero. It is also set as that object's `pivot`, as three.js sets
   `Object3D.pivot`, so rotating or scaling the layer acts about it; the
-  dictionary is kept for compatibility.
+  dictionary is kept for compatibility;
+- `missing_textures`: the [`MissingTexture`](@ref) records of the texture
+  files left out under `missing_textures=:skip` (empty otherwise).
 """
 struct LWOAsset
     meshes::Vector{AbstractObject3D}
     materials::Vector{AbstractMaterial}
     material_names::Vector{String}
     pivots::IdDict{AbstractObject3D,Vec3{Float64}}
+    missing_textures::Vector{MissingTexture}
 end
+# The four-field constructor of Diff3D 2.0, without missing textures.
+LWOAsset(meshes, materials, material_names, pivots) =
+    LWOAsset(meshes, materials, material_names, pivots, MissingTexture[])
 
 """
-    parse_lwo(bytes; base_path="", model_name="undefined") -> LWOAsset
+    parse_lwo(bytes; base_path="", model_name="undefined", missing_textures=:error,
+              missing_texture_report=nothing) -> LWOAsset
 
 Read a LightWave object (`.lwo`, LWO2 or LWO3) as three.js r186
 `LWOLoader.parse(buffer, path, modelName)` does, returning an
@@ -1487,9 +1514,13 @@ nodes and attribute image maps as `map`, `roughness_map`, `specular_map`,
 `PTAG SURF` chunk; flat shading (no `SMAN` smoothing) is set on the mesh.
 
 Texture file names are appended to `base_path` (three.js `TextureLoader`
-`path + url`) and must be PNG or JPEG files; a texture that is missing raises
-an `ArgumentError` (three.js warns and leaves the texture empty). Textures
-three.js loads but does not use are not read.
+`path + url`) and must be PNG or JPEG files; a texture file that does not
+exist raises an `ArgumentError` (three.js warns and leaves the texture empty)
+unless `missing_textures=:skip`, which leaves that material slot empty and
+records a [`MissingTexture`](@ref) in the asset's `missing_textures` (and in
+`missing_texture_report` when that is a vector); any other value of
+`missing_textures` raises an `ArgumentError`. Textures three.js loads but does
+not use are not read.
 
 Differences from three.js: a layer whose polygons use several material slots
 becomes a `Group` named after the layer with one object per slot that has a
@@ -1519,14 +1550,18 @@ undefined form or a string, names that are `Object.prototype` keys, and
 layers that would hold more than $_LWO_MAX_VALUES numbers in all.
 """
 function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
-                   model_name::AbstractString="undefined")
+                   model_name::AbstractString="undefined", missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    # Checked before the file is read, as the other loaders check it.
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     tree, lwo3 = _lwo_tree(Vector{UInt8}(data))
     textures = Dict{Float64,Any}()
     for t in _lw_get(tree, "textures")::Vector{Any}
         index = _lw_get(t, "index")
         index isa Real && (textures[Float64(index)] = _lw_get(t, "fileName"))
     end
-    ctx = _LWOContext(String(base_path), textures, Dict{String,Array{Float64,3}}(), Ref(_LWO_MAX_VALUES))
+    ctx = _LWOContext(String(base_path), textures, Dict{String,Array{Float64,3}}(), Ref(_LWO_MAX_VALUES),
+                      missing)
     # MaterialParser.parse: one material per surface, in key order.
     surfaces = _lw_get(tree, "materials")
     materials = AbstractMaterial[]
@@ -1608,7 +1643,7 @@ function parse_lwo(data::AbstractVector{UInt8}; base_path::AbstractString="",
             target === obj || add!(target, obj)
         end
     end
-    return LWOAsset(meshes, materials, names, pivots)
+    return LWOAsset(meshes, materials, names, pivots, _missing_textures_list(ctx.missing))
 end
 
 # LWOLoader.load: the model name and texture path from the URL.
@@ -1631,26 +1666,28 @@ function _lwo_url_parts(path::String)
 end
 
 """
-    load_lwo(path) -> LWOAsset
+    load_lwo(path; missing_textures=:error, missing_texture_report=nothing) -> LWOAsset
 
 Read the `.lwo` file at `path` with [`parse_lwo`](@ref), with the model name
 and texture path `LWOLoader.load` takes from the URL: textures resolve against
 the part of `path` before its first `Objects` (the LightWave content
 directory) or, when it has none, against the file's directory (three.js uses
 the page's URL), and the model name is the text after that part up to its
-first dot.
+first dot. The keywords are those of `parse_lwo`.
 """
-function load_lwo(path::AbstractString)
+function load_lwo(path::AbstractString; missing_textures=:error,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
     p = String(path)
     base, model = _lwo_url_parts(p)
     occursin("Objects", p) || (base = dirname(abspath(p)) * "/")
-    return parse_lwo(read(p); base_path=base, model_name=model)
+    return parse_lwo(read(p); base_path=base, model_name=model, missing_textures=missing_textures,
+                     missing_texture_report=missing_texture_report)
 end
 
 """
-    LWOLoader(path) -> LWOAsset
+    LWOLoader(path; kwargs...) -> LWOAsset
 
-Load a `.lwo` file with [`load_lwo`](@ref), matching three.js `LWOLoader`
+Load a `.lwo` file with [`load_lwo`](@ref) (taking its keywords), matching three.js `LWOLoader`
 naming; the result holds the `meshes` and `materials` three.js returns.
 """
-LWOLoader(path::AbstractString) = load_lwo(path)
+LWOLoader(path::AbstractString; kwargs...) = load_lwo(path; kwargs...)

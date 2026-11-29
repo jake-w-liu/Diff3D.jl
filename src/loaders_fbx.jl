@@ -784,6 +784,7 @@ mutable struct _FBXState
     material_names::IdDict{AbstractObject3D,String} # each Mesh, SkinnedMesh or Line => its material's name
     texture_names::IdDict{Any,String}               # each Texture or CubeTexture => texture.name
     geometry_names::IdDict{BufferGeometry,String}   # each geometry => geo.name
+    missing::Union{Nothing,_MissingTextures}        # missing_textures=:skip records, or nothing
 end
 
 _fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
@@ -1421,12 +1422,25 @@ _fbx_is_tiff_bytes(b::Vector{UInt8}) =
     length(b) >= 4 && ((b[1] == 0x49 && b[2] == 0x49 && b[3] == 0x2a && b[4] == 0x00) ||
                        (b[1] == 0x4d && b[2] == 0x4d && b[3] == 0x00 && b[4] == 0x2a))
 
-# The Diff3D texture for a material slot, built once per Texture node.
-function _fbx_texture(st::_FBXState, t::_FBXTexture)
+# With missing_textures=:skip, whether the external image of `t` is not
+# there: three.js's TextureLoader then fails and the texture stays empty, so
+# the slot is left out and recorded.
+function _fbx_skip_missing(st::_FBXState, img::_FBXImage, slot::Symbol)
+    (st.missing === nothing || img.bytes !== nothing) && return false
+    path = normpath(st.base_path * "/" * img.name)
+    isfile(path) && return false
+    _record_missing_texture!(st.missing, slot, img.name, path)
+    return true
+end
+
+# The Diff3D texture for a material slot, built once per Texture node, or
+# nothing for an image skipped under missing_textures=:skip.
+function _fbx_texture(st::_FBXState, t::_FBXTexture, slot::Symbol)
     t.built === nothing || return t.built
     what = "texture $(t.id)"
     # loadTexture's placeholder (487-488) has no image to draw.
     t.image === nothing && _fbx_error("$what has no image (its first child is not a Video)")
+    _fbx_skip_missing(st, t.image, slot) && return nothing
     data, source = _fbx_decode_image(st, t.image, what)
     tex = _fmt_with_context("FBX: $what") do
         Texture(data; wrap_s=t.wrap_s, wrap_t=t.wrap_t, filter=:bilinear, min_filter=:linear_mipmap_linear,
@@ -1444,7 +1458,8 @@ end
 # three.module.js:3890); Diff3D materials take a CubeTexture.
 function _fbx_env_texture(st::_FBXState, t::_FBXTexture)
     t.cube === nothing || return t.cube
-    tex = _fbx_texture(st, t)
+    tex = _fbx_texture(st, t, :envmap)
+    tex === nothing && return nothing
     cube = _fmt_with_context(() -> equirectangular_to_cubemap(tex; size=size(tex.data, 1)), "FBX: texture $(t.id) as an environment map")
     st.texture_source[cube] = st.texture_source[tex]
     st.env_source[cube] = tex
@@ -1577,7 +1592,8 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
     lambert_envmap = kind === :lambert && any(s -> first(s) === :envmap, slots)
     for (slot, t) in slots
         if slot === :envmap
-            kw[:envmap] = _fbx_env_texture(st, t)
+            env = _fbx_env_texture(st, t)
+            env === nothing || (kw[:envmap] = env)
         elseif kind === :lambert && slot === :specular_map
             # MeshLambertMaterial reads specularMap only to scale the
             # environment reflection (envmap_fragment); its lighting
@@ -1586,7 +1602,8 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
             lambert_envmap &&
                 _fbx_error("$what is a Lambert material with a specular map and an environment map, which Diff3D's MeshLambertMaterial cannot draw")
         else
-            kw[slot] = _fbx_texture(st, t)
+            tex = _fbx_texture(st, t, slot)
+            tex === nothing || (kw[slot] = tex)
         end
     end
     return _fmt_with_context("FBX: $what") do
@@ -2832,7 +2849,9 @@ return, as three.js r186 `FBXLoader.parse` does:
   [`CubeTexture`](@ref) (the FBX texture's name);
 - `geometry_names`: the `name` of each mesh's and line's
   [`BufferGeometry`](@ref) (the FBX mesh geometry's name, which every part of
-  a multi-material mesh has; `""` for a NURBS curve).
+  a multi-material mesh has; `""` for a NURBS curve);
+- `missing_textures`: the [`MissingTexture`](@ref) records of the images
+  left out under `missing_textures=:skip` (empty otherwise).
 
 Diff3D materials, textures and geometries have no `name` field, so the
 names three.js sets on them are kept here; a name the file does not give
@@ -2845,7 +2864,12 @@ struct FBXAsset
     material_names::IdDict{AbstractObject3D,String}
     texture_names::IdDict{Any,String}
     geometry_names::IdDict{BufferGeometry,String}
+    missing_textures::Vector{MissingTexture}
 end
+# The six-field constructor of Diff3D 2.0, without missing textures.
+FBXAsset(scene, animations, user_data, material_names, texture_names, geometry_names) =
+    FBXAsset(scene, animations, user_data, material_names, texture_names, geometry_names,
+             MissingTexture[])
 
 # parseScene (FBXLoader.js:902-1045).
 function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
@@ -2924,11 +2948,13 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
     for (object, data) in st.user_data
         object.user_data = data
     end
-    return FBXAsset(root, animations, st.user_data, st.material_names, st.texture_names, st.geometry_names)
+    return FBXAsset(root, animations, st.user_data, st.material_names, st.texture_names, st.geometry_names,
+                    _missing_textures_list(st.missing))
 end
 
 # FBXTreeParser.parse (FBXLoader.js:202-216): the asset and the parser state.
-function _fbx_build_state(tree::_FBXObj, base_path::String)
+function _fbx_build_state(tree::_FBXObj, base_path::String,
+                          missing::Union{Nothing,_MissingTextures}=nothing)
     objects = _fbx_get(tree, "Objects")
     objects isa _FBXObj || _fbx_error("the file has no Objects section")
     st = _FBXState(tree, objects, Dict{Int64,_FBXConn}(), base_path, Group(; name=""),
@@ -2936,7 +2962,8 @@ function _fbx_build_state(tree::_FBXObj, base_path::String)
                    IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}(),
                    Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[],
                    IdDict{Any,String}(), IdDict{Any,Texture}(), Dict{Int64,String}(),
-                   IdDict{AbstractObject3D,String}(), IdDict{Any,String}(), IdDict{BufferGeometry,String}())
+                   IdDict{AbstractObject3D,String}(), IdDict{Any,String}(), IdDict{BufferGeometry,String}(),
+                   missing)
     _fbx_parse_connections!(st)
     images = _fbx_parse_images(st)
     textures = _fbx_parse_textures(st, images)
@@ -2946,10 +2973,11 @@ function _fbx_build_state(tree::_FBXObj, base_path::String)
     return _fbx_parse_scene(st, deformers, geometry_map, materials), st
 end
 
-_fbx_build(tree::_FBXObj, base_path::String) = first(_fbx_build_state(tree, base_path))
+_fbx_build(tree::_FBXObj, base_path::String, missing::Union{Nothing,_MissingTextures}=nothing) =
+    first(_fbx_build_state(tree, base_path, missing))
 
 """
-    parse_fbx(bytes; base_path=".") -> FBXAsset
+    parse_fbx(bytes; base_path=".", missing_textures=:error, missing_texture_report=nothing) -> FBXAsset
 
 Read an FBX file (binary, version 6400 or later, or ASCII, version 7000 or
 later) as three.js r186 `FBXLoader.parse` does, returning an
@@ -2992,6 +3020,15 @@ read. Two cases differ from three.js:
 Material, texture and geometry names are kept in the asset's
 `material_names`, `texture_names` and `geometry_names`.
 
+An external image file that does not exist raises an `ArgumentError` by
+default (`missing_textures=:error`). With `missing_textures=:skip` the model
+loads as three.js loads it, and the material slot of that texture (`map`,
+`envmap`, ...) is left empty; three.js keeps a `Texture` whose image failed to
+load there. Each skipped image is recorded as a [`MissingTexture`](@ref) in
+the asset's `missing_textures` (and appended to `missing_texture_report` when
+that is a vector). Any other `missing_textures` value raises an
+`ArgumentError`.
+
 Throws `ArgumentError` for a file that is malformed or truncated. It also
 throws for anything three.js would build with undefined or NaN values, and
 for anything Diff3D cannot draw. Examples: a texture whose image is missing
@@ -3001,25 +3038,31 @@ material's specular map without an environment map has no effect in
 three.js and is dropped; an opacity outside [0, 1] otherwise draws as its
 nearest bound, as in WebGL.
 """
-function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".")
+function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".",
+                   missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     tree = _fbx_parse_tree(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes))   # read only, not copied
-    return _fbx_build(tree, String(base_path))
+    return _fbx_build(tree, String(base_path), missing)
 end
 
 """
-    load_fbx(path) -> FBXAsset
+    load_fbx(path; missing_textures=:error, missing_texture_report=nothing) -> FBXAsset
 
 Read the FBX file at `path` with [`parse_fbx`](@ref), resolving external
 textures against the file's directory (three.js
-`LoaderUtils.extractUrlBase`).
+`LoaderUtils.extractUrlBase`). The keywords are those of `parse_fbx`.
 """
-load_fbx(path::AbstractString) = parse_fbx(read(path); base_path=dirname(abspath(path)))
+load_fbx(path::AbstractString; missing_textures=:error,
+         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+    parse_fbx(read(path); base_path=dirname(abspath(path)), missing_textures=missing_textures,
+              missing_texture_report=missing_texture_report)
 
 """
-    FBXLoader(path) -> FBXAsset
+    FBXLoader(path; kwargs...) -> FBXAsset
 
-Load a `.fbx` file with [`load_fbx`](@ref), matching three.js `FBXLoader`
+Load a `.fbx` file with [`load_fbx`](@ref) (taking its keywords), matching three.js `FBXLoader`
 naming; the result holds the `scene` group and the `animations` three.js
 returns (three.js puts them on `scene.animations`).
 """
-FBXLoader(path::AbstractString) = load_fbx(path)
+FBXLoader(path::AbstractString; kwargs...) = load_fbx(path; kwargs...)

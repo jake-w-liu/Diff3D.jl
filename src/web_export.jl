@@ -3978,15 +3978,32 @@ function _js_write_morph_weight_components_array(io::IO,
 end
 
 _web_track_json_sizehint(tr::KeyframeTrack) =
-    _web_track_json_sizehint(tr, _web_sizehint_mul(3, length(tr.values)))
+    _web_track_json_sizehint(tr, _web_sizehint_mul(3, length(tr.values)),
+                             length(tr.in_tangents), length(tr.out_tangents))
 _web_track_json_sizehint(tr::NumberKeyframeTrack) =
-    _web_track_json_sizehint(tr, length(tr.values))
+    _web_track_json_sizehint(tr, length(tr.values), length(tr.in_tangents),
+                             length(tr.out_tangents))
+_web_track_json_sizehint(tr::BooleanKeyframeTrack) =
+    (_web_check_bool_track(tr); _web_track_json_sizehint(tr, length(tr.values)))
 _web_track_json_sizehint(tr::QuaternionKeyframeTrack) =
     _web_track_json_sizehint(tr, _web_sizehint_mul(4, length(tr.values)))
 
 function _web_track_json_sizehint(tr::MorphWeightsKeyframeTrack)
     stride = isempty(tr.values) ? 0 : length(tr.values[1])
-    return _web_track_json_sizehint(tr, _web_sizehint_mul(stride, length(tr.values)))
+    return _web_track_json_sizehint(tr, _web_sizehint_mul(stride, length(tr.values)),
+                                    length(tr.in_tangents), length(tr.out_tangents))
+end
+
+# The Bezier control points of a :bezier track (three.js settings.inTangents /
+# outTangents layout), which the viewer's bezierSample reads; other tracks
+# write nothing, so their JSON is unchanged.
+function _web_write_bezier_tangents_json(io::IO, tr, num_buf::Vector{UInt8})
+    tr.interpolation === :bezier || return nothing
+    write(io, ",\"inTangents\":")
+    _js_write_array(io, tr.in_tangents, num_buf)
+    write(io, ",\"outTangents\":")
+    _js_write_array(io, tr.out_tangents, num_buf)
+    return nothing
 end
 
 function _web_track_json_sizehint(tr::CubicSplineMorphWeightsKeyframeTrack)
@@ -4017,6 +4034,7 @@ function _web_write_track_json(io::IO, tr::KeyframeTrack, num_buf::Vector{UInt8}
     _js_write_array(io, tr.times, num_buf)
     write(io, ",\"values\":")
     _js_write_vec3_components_array(io, tr.values, num_buf)
+    _web_write_bezier_tangents_json(io, tr, num_buf)
     write(io, ",\"interpolation\":")
     _js_write_str(io, String(tr.interpolation))
     write(io, '}')
@@ -4058,11 +4076,68 @@ function _web_write_track_json(io::IO, tr::NumberKeyframeTrack, num_buf::Vector{
     _js_write_array(io, tr.times, num_buf)
     write(io, ",\"values\":")
     _js_write_array(io, tr.values, num_buf)
+    _web_write_bezier_tangents_json(io, tr, num_buf)
     write(io, ",\"interpolation\":")
     _js_write_str(io, String(tr.interpolation))
     write(io, '}')
     return nothing
 end
+
+# The Bool properties the player applies a track to: `visible` (applyAnimations),
+# the boolean renderable fields setRenderableAnim writes (`transparent`,
+# `depthTest`, `depthWrite` and the point and sprite size attenuation) and a
+# texture's `matrix_auto_update` (setTextureAnim, for the slots of the
+# player's textureAnimBindings). The player skips any other property, so a
+# BooleanKeyframeTrack on one (`cast_shadow`, `wireframe`, `vertex_colors`,
+# ...) is rejected instead of being silently dropped from the page.
+const _WEB_BOOL_TRACK_PROPERTIES = ("visible", "transparent", "depthTest", "depthWrite",
+                                    "pointSizeAttenuation", "spriteSizeAttenuation")
+const _WEB_TEXTURE_TRACK_PREFIXES = (
+    "clearcoat_normal_map_", "clearcoat_roughness_map_", "iridescence_thickness_map_",
+    "specular_intensity_map_", "specular_color_map_", "specular_map_", "glossiness_map_",
+    "sheen_roughness_map_", "sheen_color_map_", "transmission_map_", "thickness_map_",
+    "iridescence_map_", "anisotropy_map_", "emissive_map_", "roughness_map_", "metalness_map_",
+    "gradient_map_", "normal_map_", "alpha_map_", "light_map_", "ao_map_", "clearcoat_map_",
+    "matcap_", "map_")
+
+function _web_check_bool_track(tr::BooleanKeyframeTrack)
+    name = _web_track_property_name(tr)
+    name in _WEB_BOOL_TRACK_PROPERTIES && return name
+    suffix = "matrix_auto_update"
+    if endswith(name, suffix) &&
+       chop(name; tail=ncodeunits(suffix)) in _WEB_TEXTURE_TRACK_PREFIXES
+        return name
+    end
+    throw(ArgumentError("save_webgl_html: the web player cannot play a BooleanKeyframeTrack " *
+                        "on :$(tr.property); it animates visible, transparent, depth_test, " *
+                        "depth_write, size_attenuation and texture matrix_auto_update"))
+end
+
+# A Bool track plays as the step number track of its 0/1 values, which the
+# player applies to the properties above with the mixers' `>= 0.5` reading.
+function _web_write_track_json(io::IO, tr::BooleanKeyframeTrack, num_buf::Vector{UInt8})
+    name = _web_check_bool_track(tr)
+    write(io, "{\"target\":")
+    _web_print_int(io, tr.target.id)
+    write(io, ",\"property\":")
+    _js_write_str(io, name)
+    write(io, ",\"component\":0,\"kind\":\"number\",\"times\":")
+    _js_write_array(io, tr.times, num_buf)
+    write(io, ",\"values\":[")
+    for (i, v) in enumerate(tr.values)
+        i > 1 && write(io, ',')
+        write(io, v ? '1' : '0')
+    end
+    write(io, "],\"interpolation\":\"step\"}")
+    return nothing
+end
+
+# No string property changes what the player draws, so a string track cannot
+# be played there.
+@noinline _web_throw_string_track() = throw(ArgumentError(
+    "save_webgl_html: the web player cannot play a StringKeyframeTrack (no string property is drawn)"))
+_web_track_json_sizehint(::StringKeyframeTrack) = _web_throw_string_track()
+_web_write_track_json(::IO, ::StringKeyframeTrack, ::Vector{UInt8}) = _web_throw_string_track()
 
 function _web_write_track_json(io::IO, tr::QuaternionKeyframeTrack, num_buf::Vector{UInt8})
     write(io, "{\"target\":")
@@ -4093,6 +4168,7 @@ function _web_write_track_json(io::IO, tr::MorphWeightsKeyframeTrack, num_buf::V
     _js_write_morph_weight_components_array(io, tr.values, stride,
                                             "morph-weight keyframes must have matching lengths",
                                             num_buf)
+    _web_write_bezier_tangents_json(io, tr, num_buf)
     write(io, ",\"interpolation\":")
     _js_write_str(io, String(tr.interpolation))
     write(io, '}')
@@ -6372,6 +6448,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_SRGB_TEXTURE_REWRITES...))
     viewer_features.dfg_lut &&
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
+    get(viewer_features, :bezier_tracks, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
+    get(viewer_features, :zero_length_clips, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6657,8 +6737,36 @@ const _WEB_DFG_LUT_REWRITES = (
             "      if(dfgLutEnabled) bindTextureUnit(dfgLutTextureUnit,gl.TEXTURE_2D,dfgLutTex);\n",
 )
 
+# three.js InterpolateBezier keyframe tracks (BezierInterpolant.js), for exports
+# with a :bezier track: the same arithmetic as Julia's _bezier_component, and
+# like Interpolant.evaluate the first key itself is interpolated (s = 0).
+const _WEB_BEZIER_TRACK_REWRITES = (
+    "  // A glTF cubic-spline rotation is copied raw only before its first key:" =>
+        "  // three.js BezierInterpolant (src/math/interpolants/BezierInterpolant.js), as Julia's\n" *
+            "  // _bezier_component: per component the parameter s of the time curve through the out\n" *
+            "  // tangent of key i and the in tangent of key i+1 (at most 8 clamped Newton steps), then the\n" *
+            "  // value curve at s.\n" *
+            "  function cubicBezier(s,p0,p1,p2,p3){ const k=1-s; return k*k*k*p0+3*k*k*s*p1+3*k*s*s*p2+s*s*s*p3; }\n" *
+            "  function cubicBezierSlope(s,p0,p1,p2,p3){ const k=1-s; return 3*k*k*(p1-p0)+6*k*s*(p2-p1)+3*s*s*(p3-p2); }\n" *
+            "  function solveBezierParameter(x,x0,x1,x2,x3){ let s=(x-x0)/(x3-x0); for(let n=0;n<8;n++){ const e=cubicBezier(s,x0,x1,x2,x3)-x; if(Math.abs(e)<1e-10) break; const m=cubicBezierSlope(s,x0,x1,x2,x3); if(Math.abs(m)<1e-10) break; s=Math.max(0,Math.min(1,s-e/m)); } return s; }\n" *
+            "  function bezierSample(tr,stride,i,t){ const t0=tr.times[i], t1=tr.times[i+1], w=2*stride, r=new Array(stride); for(let c=0;c<stride;c++){ const o0=i*w+2*c, o1=(i+1)*w+2*c, s=solveBezierParameter(t,t0,tr.outTangents[o0],tr.inTangents[o1],t1); r[c]=cubicBezier(s,tr.values[i*stride+c],tr.outTangents[o0+1],tr.inTangents[o1+1],tr.values[(i+1)*stride+c]); } return r; }\n" *
+            "  // A glTF cubic-spline rotation is copied raw only before its first key:",
+    "(t===times[0]&&!(tr.kind===\"quat\"&&tr.interpolation===\"cubicspline\"))) return tr.values.slice(0,stride);" =>
+        "(t===times[0]&&!(tr.kind===\"quat\"&&tr.interpolation===\"cubicspline\")&&tr.interpolation!==\"bezier\")) return tr.values.slice(0,stride);",
+    "if(tr.interpolation===\"step\") return tr.values.slice(i*stride,i*stride+stride);" =>
+        "if(tr.interpolation===\"step\") return tr.values.slice(i*stride,i*stride+stride); if(tr.interpolation===\"bezier\") return bezierSample(tr,stride,i,t);",
+)
+
+# A zero-length clip with finite repetitions finishes on its first frame
+# (AnimationAction._updateTime; _animation_loop_time): disabled, or held at time
+# 0 when clamped.
+const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
+    "if(d<=0) return 0; let time=x" => "if(d<=0) return reps>=0&&!clamp?null:0; let time=x",
+)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
-                                 srgb_textures=false, dfg_lut=false)
+                                 srgb_textures=false, dfg_lut=false, bezier_tracks=false,
+                                 zero_length_clips=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
@@ -6674,16 +6782,32 @@ end
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
     camera_offsets = false
+    bezier = zero_length = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         camera_offsets |= _web_camera_has_offset(case.camera)
+        for clip in case.animations
+            zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
+            for track in clip.tracks
+                bezier |= _web_bezier_track(track)
+            end
+        end
     end
     srgb = any(tex -> tex.colorspace === :srgb ||
                       (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
-            camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut)
+            camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
+            bezier_tracks=bezier, zero_length_clips=zero_length)
 end
+
+_web_zero_length_finite_clip(duration, loop, repetitions) =
+    duration isa Real && duration <= 0 && loop != :once && loop != "once" &&
+    repetitions isa Real && repetitions >= 0
+
+_web_bezier_track(tr::Union{KeyframeTrack,NumberKeyframeTrack,MorphWeightsKeyframeTrack}) =
+    tr.interpolation === :bezier
+_web_bezier_track(::AbstractKeyframeTrack) = false
 
 function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
     node isa LightProbe && (scan.light_probes = true)
@@ -6736,7 +6860,7 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = false
+    probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6757,9 +6881,20 @@ function _web_data_viewer_features(data_json::AbstractString)
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
         end
+        for clip in _web_json_list(case, "animations")
+            clip isa AbstractDict || continue
+            zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
+                                                        get(clip, "loop", "repeat"),
+                                                        get(clip, "repetitions", -1))
+            for track in _web_json_list(clip, "tracks")
+                track isa AbstractDict && get(track, "interpolation", nothing) == "bezier" &&
+                    (bezier = true)
+            end
+        end
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
-            srgb_textures=srgb, dfg_lut=dfg)
+            srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
+            zero_length_clips=zero_length)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

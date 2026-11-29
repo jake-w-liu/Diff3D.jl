@@ -599,7 +599,8 @@ end
 
 # readMap (TDSLoader.js:553): MAT_MAPNAME loads the image into a new texture;
 # the offset and scale chunks after it set that texture's UV offset and repeat.
-function _tds_map(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
+function _tds_map(bytes::Vector{UInt8}, c::_TDSChunk, base::String,
+                  missing::Union{Nothing,_MissingTextures}, slot::Symbol)
     name = nothing
     ou, ov, ru, rv = 0.0, 0.0, 1.0, 1.0
     while (sub = _tds_next(bytes, c)) !== nothing
@@ -619,15 +620,27 @@ function _tds_map(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
         end
     end
     name === nothing && _tds_error("a texture map has no file name")
+    # missing_textures=:skip: TextureLoader fails and the texture stays empty.
+    file = isempty(base) ? String(name) : joinpath(base, name)
+    if missing !== nothing && !isfile(file)
+        _record_missing_texture!(missing, slot, name, file)
+        return nothing
+    end
     # TextureLoader leaves colorSpace at NoColorSpace: texels are used as stored.
     return _mf_load_texture(base, name, "3DS"; colorspace=:linear,
                             offset=Vec2(ou, ov), repeat=Vec2(ru, rv))
 end
 
 # readMaterialEntry (TDSLoader.js:258): a MeshPhongMaterial per MAT_ENTRY.
-function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
+function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String,
+                       missing::Union{Nothing,_MissingTextures})
     name = ""
     kw = Dict{Symbol,Any}()
+    # The later map chunk of a slot wins, an empty (skipped) one included.
+    function set_map!(slot, sub)
+        tex = _tds_map(bytes, sub, base, missing, slot)
+        tex === nothing ? delete!(kw, slot) : (kw[slot] = tex)
+    end
     while (sub = _tds_next(bytes, c)) !== nothing
         id = sub.id
         if id == _TDS_MAT_NAME
@@ -650,13 +663,13 @@ function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String)
             kw[:opacity] = opacity
             kw[:transparent] = opacity < 1
         elseif id == _TDS_MAT_TEXMAP
-            kw[:map] = _tds_map(bytes, sub, base)
+            set_map!(:map, sub)
         elseif id == _TDS_MAT_BUMPMAP
-            kw[:bump_map] = _tds_map(bytes, sub, base)
+            set_map!(:bump_map, sub)
         elseif id == _TDS_MAT_OPACMAP
-            kw[:alpha_map] = _tds_map(bytes, sub, base)
+            set_map!(:alpha_map, sub)
         elseif id == _TDS_MAT_SPECMAP
-            kw[:specular_map] = _tds_map(bytes, sub, base)
+            set_map!(:specular_map, sub)
         end
     end
     material = try
@@ -800,7 +813,8 @@ function _tds_mesh(bytes::Vector{UInt8}, c::_TDSChunk, name::String)
     return _TDSMeshRecord(mesh, group_names)
 end
 
-function _tds_parse(bytes::Vector{UInt8}, base::String)
+function _tds_parse(bytes::Vector{UInt8}, base::String,
+                    missing::Union{Nothing,_MissingTextures}=nothing)
     top = _tds_chunk_at(bytes, 1, length(bytes))
     top.id in (_TDS_M3DMAGIC, _TDS_MLIBMAGIC, _TDS_CMAGIC) ||
         _tds_error("not a 3DS file (first chunk $(_tds_hex(top.id)))")
@@ -819,7 +833,7 @@ function _tds_parse(bytes::Vector{UInt8}, base::String)
                     o.id == _TDS_N_TRI_OBJECT && push!(records, _tds_mesh(bytes, o, name))
                 end
             elseif m.id == _TDS_MAT_ENTRY
-                name, material = _tds_material(bytes, m, base)
+                name, material = _tds_material(bytes, m, base, missing)
                 materials[name] = material
             end
         end
@@ -845,7 +859,8 @@ function _tds_parse(bytes::Vector{UInt8}, base::String)
 end
 
 """
-    parse_3ds(bytes, path=""; resource_path=nothing) -> (group = Group, materials = Dict)
+    parse_3ds(bytes, path=""; resource_path=nothing, missing_textures=:error,
+              missing_texture_report=nothing) -> (group = Group, materials = Dict)
 
 Parse Autodesk 3D Studio (`.3ds`) data as three.js `TDSLoader.parse(data, path)`
 does. `group` (a [`Group`](@ref) named `""`, scaled by the file's master
@@ -883,27 +898,40 @@ coordinate count that differs from the vertex count, more than one face list
 in an object, a singular local matrix, an undefined group material, a missing
 or undecodable image and data that is not 3DS raise `ArgumentError` (three.js
 logs most of these and returns what it read).
+
+With `missing_textures=:skip` a map whose image file does not exist leaves
+that material slot empty, as three.js ends up with a texture whose image
+failed to load, and is recorded as a [`MissingTexture`](@ref) appended to
+`missing_texture_report` (a `Vector{MissingTexture}`, when given; the result
+keeps its two fields). The default `:error` raises the `ArgumentError`
+above; any other value raises one too.
 """
 function parse_3ds(bytes::AbstractVector{UInt8}, path::AbstractString="";
-                   resource_path::Union{Nothing,AbstractString}=nothing)
+                   resource_path::Union{Nothing,AbstractString}=nothing, missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     base = resource_path === nothing || isempty(resource_path) ? String(path) :
            String(resource_path)
-    return _tds_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes), base)
+    return _tds_parse(bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes), base, missing)
 end
 
 """
-    load_3ds(path; resource_path=nothing) -> (group = Group, materials = Dict)
+    load_3ds(path; resource_path=nothing, missing_textures=:error,
+             missing_texture_report=nothing) -> (group = Group, materials = Dict)
 
 Read a `.3ds` file and parse it with [`parse_3ds`](@ref); texture maps are
-resolved against `resource_path`, or else the file's directory.
+resolved against `resource_path`, or else the file's directory. The missing
+texture keywords are those of `parse_3ds`.
 """
-load_3ds(path::AbstractString; resource_path::Union{Nothing,AbstractString}=nothing) =
-    parse_3ds(read(path), dirname(path); resource_path=resource_path)
+load_3ds(path::AbstractString; resource_path::Union{Nothing,AbstractString}=nothing,
+         missing_textures=:error, missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+    parse_3ds(read(path), dirname(path); resource_path=resource_path, missing_textures=missing_textures,
+              missing_texture_report=missing_texture_report)
 
 """
-    TDSLoader(path; resource_path=nothing) -> (group = Group, materials = Dict)
+    TDSLoader(path; resource_path=nothing, kwargs...) -> (group = Group, materials = Dict)
 
-Alias for [`load_3ds`](@ref), matching three.js `TDSLoader` naming;
+Alias for [`load_3ds`](@ref) (taking its keywords), matching three.js `TDSLoader` naming;
 `resource_path` is `TDSLoader.resourcePath`.
 """
 TDSLoader(path::AbstractString; kwargs...) = load_3ds(path; kwargs...)

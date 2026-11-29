@@ -5,6 +5,7 @@ AMFLoader
 AbstractCamera
 AbstractControls
 AbstractFog
+AbstractInterpolant
 AbstractKeyframeTrack
 AbstractLight
 AbstractMaterial
@@ -24,7 +25,9 @@ AudioLoader
 AxesHelper
 BVHLoader
 BenchResult
+BezierInterpolant
 Bone
+BooleanKeyframeTrack
 BoundingSphere
 Box2
 Box3
@@ -59,6 +62,7 @@ CubeCamera
 CubeTexture
 CubicBezierCurve
 CubicBezierCurve3
+CubicInterpolant
 CubicSplineKeyframeTrack
 CubicSplineMorphWeightsKeyframeTrack
 CubicSplineQuaternionKeyframeTrack
@@ -77,6 +81,7 @@ DecoratedTorusKnot5c
 DepthTexture
 DirectionalLight
 DirectionalLightHelper
+DiscreteInterpolant
 DodecahedronGeometry
 DragControls
 EXRLoader
@@ -137,6 +142,7 @@ LineDashedMaterial
 LineLoop
 LineObject
 LineSegments
+LinearInterpolant
 LoftGeometry
 Lut
 MD2Loader
@@ -158,6 +164,7 @@ MeshPhysicalMaterial
 MeshStandardMaterial
 MeshSurfaceSampler
 MeshToonMaterial
+MissingTexture
 MorphWeightsKeyframeTrack
 NURBSCurve
 NURBSCurveGeometry
@@ -195,6 +202,7 @@ QuadraticBezierCurve
 QuadraticBezierCurve3
 Quaternion
 QuaternionKeyframeTrack
+QuaternionLinearInterpolant
 RAD2DEG
 REVISION
 RGBELoader
@@ -233,6 +241,7 @@ SpotLightHelper
 Sprite
 SpriteMaterial
 StereoCamera
+StringKeyframeTrack
 TDSLoader
 TGALoader
 TIFFLoader
@@ -544,6 +553,7 @@ euler_from_rotation_matrix
 euler_reorder
 euler_to_array
 extract_points
+find_node
 first_person_key_down!
 first_person_key_up!
 first_person_look_at!
@@ -637,6 +647,7 @@ improved_noise
 inflate
 instanced_count
 interleave_attributes
+interpolant_evaluate
 interpolate_catmull_rom
 interpolate_linear
 inverse_lerp
@@ -913,6 +924,7 @@ parse_lwo
 parse_md2
 parse_mdd
 parse_pdb
+parse_track_name
 parse_usd
 parse_vox
 parse_vtk
@@ -1031,6 +1043,7 @@ sample_track
 sampler_build!
 sampler_sample
 sampler_set_weight_attribute!
+sanitize_node_name
 save_exr
 save_glb
 save_gltf
@@ -1144,6 +1157,7 @@ to_triangles_draw_mode!
 tone_map
 tone_map_aces
 tone_map_reinhard
+track_create_interpolant
 track_from_json
 track_optimize
 track_scale!

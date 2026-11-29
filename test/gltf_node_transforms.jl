@@ -111,7 +111,11 @@ using Base64
                     animated_node=only(get_children(asset.scene))
                     mixer=AnimationMixer(only(asset.animations))
                     mixer_set_time!(mixer,0.5)
-                    expected_pose=channel=="rotation" ? mat4_rotation_z(pi/4)*mat4_scaling(scale.x,scale.y,scale.z) :
+                    # The Float32 keys are kept as read, as three.js keeps them; r186
+                    # AnimationMixer gives this rotation at 0.5 (normalized), within
+                    # 4e-9 of rotation_z(pi/4) because sin/cos(pi/4) are rounded.
+                    expected_pose=channel=="rotation" ?
+                        quat_to_mat4(Quaternion(0.0,0.0,0.38268342909041575,0.9238795338677012))*mat4_scaling(scale.x,scale.y,scale.z) :
                         mat4_rotation_z(0.5)*mat4_scaling(1.5,2.0,2.5)
                     @test maximum(abs.(collect(compute_local_matrix(animated_node).e).-collect(expected_pose.e))) < 2e-14
                 end
