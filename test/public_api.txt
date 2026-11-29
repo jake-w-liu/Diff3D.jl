@@ -47,6 +47,8 @@ CinquefoilKnot
 CircleGeometry
 Clock
 ColladaAsset
+ColladaJoint
+ColladaKinematics
 ColladaLoader
 Color3
 ColorSpaceDefinition
@@ -109,10 +111,13 @@ IESProfile
 IcosahedronGeometry
 InstancedMesh
 Intersection
+KMZLoader
 KTXLoader
 KeyframeTrack
 KnotCurve
 LOD
+LWOAsset
+LWOLoader
 LatheGeometry
 Layers
 LightProbe
@@ -397,6 +402,8 @@ clock_stop!
 clone
 clone_skinned
 close_path!
+collada_joint_value
+collada_set_joint_value!
 collect_instanced
 collect_lights
 collect_meshes
@@ -637,8 +644,10 @@ load_hdr
 load_hdr_cube_texture
 load_image
 load_jpeg
+load_kmz
 load_ktx
 load_ktx2
+load_lwo
 load_md2
 load_mdd
 load_mtl
@@ -848,6 +857,8 @@ parse_bvh
 parse_collada
 parse_gcode
 parse_ies
+parse_kmz
+parse_lwo
 parse_md2
 parse_mdd
 parse_pdb
