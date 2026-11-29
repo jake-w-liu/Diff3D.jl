@@ -1,0 +1,348 @@
+using Test, Diff3D
+
+# Animation completeness against three.js r186 (0.186.0): Bezier keyframes, Boolean and
+# String tracks, the public interpolants, PropertyBinding, AnimationObjectGroup,
+# zero-length clips and the remaining AnimationMixer/Action/Clip/Utils members. Oracle
+# numbers were printed by three.js r186 under node, with Float64Array key buffers
+# (KeyframeTrack.prototype.TimeBufferType/ValueBufferType patched) so that they hold the
+# interpolant arithmetic only; file:line references are to src/ of that tree.
+
+# The viewer page with the optional animation groups on, and its top-level functions.
+_ac_viewer_html(; features...) =
+    Diff3D._webgl_html("{\"cases\":[]}", "animation-complete";
+                       viewer_features=merge(Diff3D._WEB_NO_VIEWER_FEATURES, (; features...)))
+
+function _ac_viewer_function(html::AbstractString, name::AbstractString)
+    lines = split(html, '\n')
+    first = findfirst(line -> startswith(line, "  function $name("), lines)
+    first === nothing && error("viewer function $name not found")
+    endswith(rstrip(lines[first]), "}") && return String(lines[first])
+    last = findnext(==("  }"), lines, first + 1)
+    last === nothing && error("viewer function $name is not closed")
+    return join(lines[first:last], "\n")
+end
+
+function _ac_viewer_const(html::AbstractString, name::AbstractString)
+    for line in split(html, '\n')
+        startswith(line, "  const $name=") && return String(line)
+    end
+    error("viewer const $name not found")
+end
+
+# Runs `body` (JavaScript printing JSON) under node after the named viewer functions and
+# consts; nothing when node is not installed.
+function _ac_node_json(html::AbstractString, names, body::AbstractString)
+    node = Sys.which("node")
+    node === nothing && return nothing
+    consts = ("mix", "mix3", "sub3", "scale3", "add3", "scaleN", "addN", "mixN", "norm4")
+    prelude = join((_ac_viewer_const(html, n) for n in consts if occursin("  const $n=", html)), "\n")
+    path = tempname() * ".js"
+    try
+        write(path, prelude * "\n" *
+                    join((_ac_viewer_function(html, n) for n in names
+                          if occursin("  function $n(", html)), "\n") * "\n" * body)
+        return Diff3D._json_parse(read(`$node $path`, String))
+    finally
+        rm(path; force=true)
+    end
+end
+
+_ac_flat(x::Vec3) = [x.x, x.y, x.z]
+_ac_flat(x::Quaternion) = [x.x, x.y, x.z, x.w]
+_ac_flat(x::Real) = [Float64(x)]
+_ac_flat(x::AbstractVector) = Float64.(x)
+
+function _ac_frames!(mixer, n)
+    for _ in 1:n
+        mixer_update!(mixer, 1 / 60)
+    end
+    return mixer
+end
+
+# ---------------------------------------------------------------------------------------
+# 1. Bezier interpolation
+# ---------------------------------------------------------------------------------------
+
+# Seven random keys with random control points (some reaching past the neighbouring key,
+# so the Newton step's clamp to [0, 1] acts), sampled at 37 times in and around the keys.
+const _BZ_TIMES = [0.529, 0.874, 1.084, 1.621, 1.743, 2.678, 2.756]
+const _BZ_VALS = [1.933921, -0.997124, -1.747467, 0.954291, 0.081828, -0.835446, 1.067116]
+const _BZ_INS = [0.436222, 3.153168, 0.770658, -1.18367, 1.057311, -2.488184, 1.374297, 0.278226, 1.74138, 0.691588, 2.507435, -0.404403, 2.741163, 0.885118]
+const _BZ_OUTS = [0.714995, 2.957767, 0.931007, -0.573892, 1.284046, -1.209834, 1.65101, 0.08123, 2.093429, 0.043598, 2.723839, -1.323713, 2.863582, 0.699021]
+const _BZ_VV = [-0.242336, 0.956154, 0.526171, -0.085462, 0.846245, -0.390128, 0.072307, 0.949126, -0.500818, 0.40921, 0.211854, 0.423613, 0.493838, -0.041079, 0.683574, 0.108097, 0.755639, -0.245401, 0.816154, -0.428035, 0.936143]
+const _BZ_VIN = [-0.064883, -0.8095, 0.056406, 1.659744, 0.068964, -0.173301, 0.683153, -0.941074, 0.494588, 1.379356, 0.496853, 0.054273, 0.87513, -0.91452, 1.020096, 1.928496, 1.004921, 0.26439, 1.09041, 0.192401, 1.098133, 0.188316, 1.278078, 1.090466, 1.685912, 0.735941, 1.629974, 0.936983, 1.663467, 1.382622, 1.734505, 0.835662, 2.619368, 0.658344, 1.815168, -0.974051, 2.665773, 1.700699, 2.717914, 0.477255, 2.684664, 0.590519]
+const _BZ_VOUT = [0.607268, -1.112356, 0.59531, 0.006715, 0.73017, 0.611049, 1.035414, -0.519013, 1.051561, 1.043406, 0.877836, -0.016937, 1.708244, 0.807447, 1.117918, 1.765857, 1.138865, -0.419486, 1.629726, -0.266269, 1.681959, -0.577427, 1.752235, 0.368394, 2.15521, 0.560403, 1.889679, -0.420433, 2.527964, 0.050126, 2.743788, -0.792042, 2.757716, 1.324129, 2.696655, -0.890847, 2.865059, 1.270831, 2.963916, -0.502478, 2.912068, 0.19123]
+const _BZ_QT = [0.529, 0.5698, 0.6443, 0.7277, 0.7707, 0.7905, 0.874, 0.9131, 0.998, 1.0702, 1.084, 1.228, 1.4908, 1.621, 1.743, 1.7492, 1.781, 1.791, 1.9034, 2.0257, 2.0731, 2.1352, 2.2278, 2.3859, 2.4242, 2.4795, 2.5473, 2.57, 2.5815, 2.5895, 2.6256, 2.67, 2.678, 2.756, 2.875, 2.8773, 2.9531]
+const _BZ_THREE_NUM = [1.933921, 2.083011188414072, 1.899812754963415, 0.8661091937655245, 0.07677764161302042, -0.2773596435225363, -0.997124, -0.9757541071671839, -1.5516025911797835, -1.9087021626865446, -1.747467, -1.134581634132357, 0.47092509753921696, 0.954291, 0.081828, 0.08110974828310624, 0.0761408769171851, 0.07414665097208083, 0.038634097389969174, -0.024741206997319604, -0.055695268318190314, -0.1014849756004263, -0.18083110429088112, -0.3491014382212625, -0.3969707489528725, -0.47200297506344135, -0.5755637129731861, -0.6137895979286172, -0.6339786777564854, -0.6483825471566792, -0.7176323850487909, -0.8156478242701897, -0.835446, 1.067116, 1.067116, 1.067116, 1.067116]
+const _BZ_THREE_VEC = [-0.242336, 0.956154, 0.526171, -0.6008464985645646, 0.6607467097660303, 0.5345763087249616, -0.8168167560146234, 0.9250386751861779, 0.17454155176002817, -0.6685560350094129, 0.9728695220524717, -0.15338703421501368, -0.520093545710688, 0.9553499393231637, -0.2411006337575639, -0.4431031039679325, 0.9408636486455199, -0.27496743189028433, -0.085462, 0.846245, -0.390128, -0.21160063915550026, 0.9061493367263515, -0.08131890208373087, -0.3616445675701902, 1.2037749485158844, -0.0544710435721609, 0.006559567950106829, 1.1515883109115204, -0.38121903216409964, 0.072307, 0.949126, -0.500818, 0.2443046120643709, 0.6571388214112412, 0.17980063971711438, 0.3662671014414251, 0.24246119365664695, 0.5845914764798884, 0.40921, 0.211854, 0.423613, 0.493838, -0.041079, 0.683574, 0.4948654081654226, -0.05553359478961041, 0.6785372300934832, 0.5010296147774393, -0.0993410612284148, 0.6515984628859625, 0.5033125141854476, -0.10689280308973519, 0.6427206181578826, 0.5464081387039588, -0.10881653582151506, 0.5261164223220214, 0.5944075533718265, -0.03423017019551435, 0.3426870076343936, 0.5694049916266761, 0.0054188444151872725, 0.23973973736022355, 0.5267919836293218, 0.06364982152161916, 0.0347719062166476, 0.45725249200842366, 0.16096723101457258, -0.470768971616321, 0.33469273359566837, 0.3491459110454794, -0.4621070853053916, 0.30487302216746026, 0.3981720252977024, -0.43946920235464315, 0.2618462176893738, 0.4710793101692772, -0.4022318086440054, 0.20918918476595666, 0.5638144238096545, -0.35172172916026845, 0.19158951071581284, 0.5957072541783919, -0.3339557829190538, 0.18267978075972724, 0.612035809136326, -0.32482310439485207, 0.176484319724414, 0.6234658596116514, -0.31842151207379077, 0.1485547295367444, 0.675841152555323, -0.28908710109442803, 0.11426728216328351, 0.7428123797999983, -0.2521446412378639, 0.108097, 0.755639, -0.245401, 0.816154, -0.428035, 0.936143, 0.816154, -0.428035, 0.936143, 0.816154, -0.428035, 0.936143, 0.816154, -0.428035, 0.936143]
+const _BZ_THREE_SINGLE = [[-0.242336, 0.956154, 0.526171, 1.933921, -0.242336, 0.956154], [-0.242336, 0.956154, 0.526171, 1.933921, -0.242336, 0.956154], [-0.6915233432020567, 0.9736335360988292, -0.1348794519623122, 0.9963351464839814, -0.6915233432020567, 0.9736335360988292], [0.2345955161229198, 0.682719367754093, 0.1475577723048654, -1.1801747479410698, 0.2345955161229198, 0.682719367754093], [0.5964064306792526, -0.038671563139426504, 0.3533973707819268, -0.021254178391491244, 0.5964064306792526, -0.038671563139426504], [-0.242336, 0.956154, 0.526171, 1.933921, -0.242336, 0.956154], [-0.242336, 0.956154, 0.526171, 1.933921, -0.242336, 0.956154], [-0.2755591652610365, 1.2950331241608255, -0.09457486363795914, -1.6742921129852644, -0.2755591652610365, 1.2950331241608255], [0.5528983992339501, -0.10447316023493107, 0.5131410656821953, 0.03411729989422436, 0.5528983992339501, -0.10447316023493107], [-0.15676392747882947, 0.8679795171658364, -0.37075787220908374, -0.9918652268445447, -0.15676392747882947, 0.8679795171658364]]
+const _BZ_THREE_MULTI = [[0.12459840000000003, 0.33369239999999983, 0.4757026, 1.5603525999999999, -0.10540159999999998, 0.6536924], [0.01359840000000005, 0.5556923999999999, 0.5127026, 1.5603525999999999, -0.10540159999999998, 0.6536924], [-0.3309140059212339, 0.7161801216592973, 0.1410723288226127, 0.9978010878903888, -0.37491400592123403, 0.6641801216592975], [0.07475730967375184, 0.8416316206524558, 0.36053466338291923, -0.30810484876464184, 0.18075730967375186, 0.4896316206524558], [0.5018438584075515, -0.01120293788365589, 0.414038422469156, 0.3872474929651053, 0.39784385840755154, 0.05679706211634411], [0.11859839999999999, 0.3456923999999999, 0.4777026, 1.5603525999999999, -0.10540159999999998, 0.6536924], [0.1035984, 0.37569239999999987, 0.4827025999999999, 1.5603525999999999, -0.10540159999999998, 0.6536924], [-0.09633549915662187, 0.9390198744964952, 0.1702550818172245, -0.6045752677911586, -0.1253354991566219, 0.8570198744964952], [0.5807390395403701, -0.26068389614095866, 0.4748846394093171, 0.42047037993653463, 0.37173903954037, 0.01731610385904138], [0.09494164351270237, 0.4427877102995017, -0.03545472332545024, -0.19511913610672682, -0.054058356487297676, 0.6007877102995018]]
+const _BZ_THREE_CLIP_JSON = "{\"name\":\"bz\",\"duration\":2,\"tracks\":[{\"name\":\"obj.position\",\"times\":[0,0.5,1.25,2],\"values\":[0.25,-0.5,1,1.5,0.75,-0.25,-1,0.5,0.125,0.5,0,2],\"interpolation\":2303,\"settings\":{\"inTangents\":[-0.125,0.75,-0.125,0,-0.125,1.5,0.375,2,0.375,1.25,0.375,0.25,1.125,-0.5,1.125,1,1.125,0.625,1.875,1,1.875,0.5,1.875,2.5],\"outTangents\":[0.25,-0.125,0.25,-0.875,0.25,0.625,0.75,1.125,0.75,0.375,0.75,-0.625,1.5,-1.375,1.5,0.125,1.5,-0.25,2.25,0.125,2.25,-0.375,2.25,1.625]},\"type\":\"vector\"},{\"name\":\"light.intensity\",\"times\":[0,0.5,1.25,2],\"values\":[1,3,0.5,2],\"interpolation\":2303,\"settings\":{\"inTangents\":[-0.0625,2,0.4375,4,1.1875,1.5,1.9375,3],\"outTangents\":[0.1875,0.25,0.6875,2.25,1.4375,-0.25,2.1875,1.25]},\"type\":\"number\"},{\"name\":\"mesh.morphTargetInfluences\",\"times\":[0,0.5,1.25,2],\"values\":[0,1,1,0.5,0.25,0,0.5,0.75],\"interpolation\":2303,\"settings\":{\"inTangents\":[-0.125,0.25,-0.125,1.25,0.375,1.25,0.375,0.75,1.125,0.5,1.125,0.25,1.875,0.75,1.875,1],\"outTangents\":[0.125,-0.25,0.125,0.75,0.625,0.75,0.625,0.25,1.375,0,1.375,-0.25,2.125,0.25,2.125,0.5]},\"type\":\"number\"},{\"name\":\"mesh.map.offset\",\"times\":[0,0.5,1.25,2],\"values\":[0,0,0.5,0.25,0.75,-0.5,1,1],\"interpolation\":2303,\"settings\":{\"inTangents\":[-0.125,0.125,-0.125,0.125,0.375,0.625,0.375,0.375,1.125,0.875,1.125,-0.375,1.875,1.125,1.875,1.125],\"outTangents\":[0.125,-0.125,0.125,-0.125,0.625,0.375,0.625,0.125,1.375,0.625,1.375,-0.625,2.125,0.875,2.125,0.875]},\"type\":\"vector\"}],\"uuid\":\"u\",\"blendMode\":2500,\"userData\":\"{}\"}"
+
+_bz_n() = length(_BZ_TIMES)
+_bz_vecs() = [Vec3(_BZ_VV[3i - 2], _BZ_VV[3i - 1], _BZ_VV[3i]) for i in 1:_bz_n()]
+# Stride-2 tangents: the first two components of each key's three.
+_bz_pairs2(t) = [t[6(i - 1) + j] for i in 1:_bz_n() for j in 1:4]
+
+function _bz_scene()
+    obj = Group()
+    light = PointLight()
+    light.intensity = 1.0
+    mesh = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.1, 0.2],
+                morph_target_names=["a", "b"])
+    n = _bz_n()
+    clip = AnimationClip("bz", AbstractKeyframeTrack[
+        KeyframeTrack(obj, :position, copy(_BZ_TIMES), _bz_vecs(); interpolation=:bezier,
+                      in_tangents=_BZ_VIN, out_tangents=_BZ_VOUT),
+        NumberKeyframeTrack(light, :intensity, copy(_BZ_TIMES), _BZ_VALS; interpolation=:bezier,
+                            in_tangents=_BZ_INS, out_tangents=_BZ_OUTS),
+        MorphWeightsKeyframeTrack(mesh, :morph_target_influences, copy(_BZ_TIMES),
+                                  [[_BZ_VV[3i - 2], _BZ_VV[3i - 1]] for i in 1:n];
+                                  interpolation=:bezier, in_tangents=_bz_pairs2(_BZ_VIN),
+                                  out_tangents=_bz_pairs2(_BZ_VOUT)),
+    ])
+    lin = AnimationClip("lin", AbstractKeyframeTrack[
+        KeyframeTrack(obj, :position, [0.0, 1.5], [Vec3(1.0, -1.0, 0.5), Vec3(-0.5, 2.0, 1.0)])])
+    return obj, light, mesh, clip, lin
+end
+
+const _BZ_DTS = [0.1, 0.37, 0.25, 0.5, 0.8, 1.1, 0.05, 0.6, 0.9, 1.7]
+_bz_state(obj, light, mesh) = [obj.position.x, obj.position.y, obj.position.z, light.intensity,
+                               mesh.morph_target_influences...]
+
+@testset "Bezier tracks sample bit for bit like three.js BezierInterpolant" begin
+    obj, light, mesh, clip, _ = _bz_scene()
+    vector, number, weights = clip.tracks
+    # BezierInterpolant.interpolate_ (BezierInterpolant.js:22-80) through Interpolant.evaluate,
+    # into a Float64Array result: three.js values, compared with === (Object.is).
+    @test [sample_track(number, t) for t in _BZ_QT] == _BZ_THREE_NUM
+    @test [c for t in _BZ_QT for c in _ac_flat(sample_track(vector, t))] == _BZ_THREE_VEC
+    # Morph weights read the same control points as the vector track's x and y.
+    @test [sample_track(weights, t) for t in _BZ_QT] ==
+          [_ac_flat(sample_track(vector, t))[1:2] for t in _BZ_QT]
+    # Outside the keys the end values hold; on a key the curve passes through it.
+    @test sample_track(number, _BZ_TIMES[1] - 1) == _BZ_VALS[1]
+    @test sample_track(number, _BZ_TIMES[end] + 1) == _BZ_VALS[end]
+    @test all(sample_track(number, _BZ_TIMES[i]) == _BZ_VALS[i] for i in 1:_bz_n())
+end
+
+@testset "Bezier tracks in both mixers match three.js AnimationMixer" begin
+    # One action (AnimationMixer) and two weighted actions (AnimationActionMixer, the Bezier
+    # clip at 0.6 and a linear clip at 0.3 on the same position), repeating across the clip
+    # end; three.js state after each update.
+    obj, light, mesh, clip, lin = _bz_scene()
+    m = AnimationMixer(clip)
+    for (dt, want) in zip(_BZ_DTS, _BZ_THREE_SINGLE)
+        mixer_update!(m, dt)
+        @test _bz_state(obj, light, mesh) == want
+    end
+    obj, light, mesh, clip, lin = _bz_scene()
+    mm = Diff3D.AnimationActionMixer()
+    a = Diff3D.mixer_clip_action(mm, clip)
+    b = Diff3D.mixer_clip_action(mm, lin)
+    Diff3D.action_play!(a); Diff3D.action_play!(b)
+    Diff3D.action_set_effective_weight!(a, 0.6)
+    Diff3D.action_set_effective_weight!(b, 0.3)
+    for (dt, want) in zip(_BZ_DTS, _BZ_THREE_MULTI)
+        mixer_update!(mm, dt)
+        # Exact but for one ulp of the linear clip's lerp (Diff3D's a + (b - a) * t).
+        @test _bz_state(obj, light, mesh) ≈ want atol=1e-15
+    end
+    if Base.JLOptions().opt_level > 0
+        _ac_frames!(mm, 5)
+        @test (@allocated _ac_frames!(mm, 50)) == 0
+        _ac_frames!(m, 5)
+        @test (@allocated _ac_frames!(m, 50)) == 0
+    end
+end
+
+@testset "Bezier tracks need their tangents and reject what three.js cannot mean" begin
+    o = Group()
+    t = [0.0, 1.0]
+    v = [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0)]
+    # three.js falls back to linear without settings (BezierInterpolant.js:36-48); Diff3D
+    # requires them, two numbers per component and key.
+    @test_throws ArgumentError KeyframeTrack(o, :position, t, v; interpolation=:bezier)
+    @test_throws ArgumentError KeyframeTrack(o, :position, t, v; interpolation=:bezier,
+                                             in_tangents=zeros(6), out_tangents=zeros(12))
+    @test_throws ArgumentError NumberKeyframeTrack(o, :visible, t, [0.0, 1.0]; interpolation=:bezier,
+                                                   in_tangents=[0.0, NaN, 1.0, 1.0],
+                                                   out_tangents=zeros(4))
+    # Tangents are read only by InterpolateBezier.
+    @test_throws ArgumentError NumberKeyframeTrack(o, :visible, t, [0.0, 1.0];
+                                                   in_tangents=zeros(4), out_tangents=zeros(4))
+    # A quaternion Bezier would be an unnormalized component-wise quaternion.
+    @test_throws ArgumentError QuaternionKeyframeTrack(o, :quaternion, t,
+                                                       [Quaternion(0.0, 0.0, 0.0, 1.0),
+                                                        Quaternion(0.0, 0.0, 0.0, 1.0)],
+                                                       :bezier)
+    tr = NumberKeyframeTrack(o, "position[y]", t, [0.0, 2.0]; interpolation=:bezier,
+                             in_tangents=[-0.5, 0.0, 0.75, 2.0], out_tangents=[0.25, 0.0, 1.5, 2.0])
+    @test tr.component == 2 && tr.interpolation === :bezier
+    @test track_validate(tr)
+    tr.in_tangents[2] = Inf
+    @test !track_validate(tr)
+end
+
+@testset "Bezier tracks through the track and clip utilities" begin
+    obj, light, mesh, clip, _ = _bz_scene()
+    vector, number, weights = clip.tracks
+    samples(tr, ts) = [_ac_flat(sample_track(tr, t)) for t in ts]
+    inner = [0.9, 1.0, 1.3, 1.6, 1.7]
+    # clone copies the tangents (KeyframeTrack.clone, KeyframeTrack.js:620-640).
+    c = clone(number)
+    @test c.in_tangents == number.in_tangents && c.in_tangents !== number.in_tangents
+    # track_scale! scales the control-point times with the keys (scaleTangentTimes,
+    # KeyframeTrack.js:646-656): the scaled curve is the original at t / 2.
+    s = clone(number)
+    track_scale!(s, 2.0)
+    @test s.in_tangents[1:2:end] == 2 .* number.in_tangents[1:2:end]
+    @test s.in_tangents[2:2:end] == number.in_tangents[2:2:end]
+    @test samples(s, 2 .* inner) == samples(number, inner)
+    # track_shift! moves them too, so the shifted curve is the original one later.
+    h = clone(number)
+    track_shift!(h, 0.25)
+    @test h.out_tangents[1:2:end] == number.out_tangents[1:2:end] .+ 0.25
+    @test samples(h, inner .+ 0.25) ≈ samples(number, inner) atol=1e-12
+    # trim keeps each kept key's tangents with it, so the kept segments are unchanged.
+    tt = track_trim(number, 0.8, 1.7)
+    @test tt.times == _BZ_TIMES[2:4]
+    @test tt.in_tangents == number.in_tangents[3:8]
+    @test samples(tt, [0.9, 1.0, 1.3, 1.6]) == samples(number, [0.9, 1.0, 1.3, 1.6])
+    # optimize keeps every Bezier key (their tangents shape the neighbouring segments).
+    flat = NumberKeyframeTrack(obj, :visible, [0.0, 1.0, 2.0], [1.0, 1.0, 1.0]; interpolation=:bezier,
+                               in_tangents=[-0.5, 1.0, 0.5, 3.0, 1.5, 1.0],
+                               out_tangents=[0.5, 1.0, 1.5, -1.0, 2.5, 1.0])
+    @test track_optimize(flat) === flat
+    # subclip (AnimationUtils.subclip) keeps the tangents of the kept keys and shifts
+    # them with the keys to start at 0.
+    sub = clip_subclip(clip, "sub", 24, 52, 30)          # frames [24, 52) -> keys 2..4
+    st = sub.tracks[2]
+    @test st.times ≈ _BZ_TIMES[2:4] .- _BZ_TIMES[2] atol=1e-15
+    @test samples(st, [0.1, 0.3, 0.6]) ≈ samples(number, [0.1, 0.3, 0.6] .+ _BZ_TIMES[2]) atol=1e-12
+    # makeClipAdditive subtracts the reference from the keys and the control-point values,
+    # so the additive curve is the original minus the reference.
+    add = clip_make_additive(clip, 0, clip, 30)
+    @test add.blend_mode === :additive
+    ref = _BZ_VALS[1]
+    @test [sample_track(add.tracks[2], t) for t in inner] ≈
+          [sample_track(number, t) - ref for t in inner] atol=1e-12
+    @test add.tracks[1].in_tangents[1:2:end] == vector.in_tangents[1:2:end]
+    @test samples(add.tracks[3], inner) ≈
+          [w .- weights.values[1] for w in samples(weights, inner)] atol=1e-12
+end
+
+@testset "Bezier tracks round-trip through three.js clip JSON" begin
+    function scene()
+        root = Group(); root.name = "root"
+        obj = Group(); obj.name = "obj"; add!(root, obj)
+        light = PointLight(); light.name = "light"; add!(root, light)
+        mesh = Mesh(BoxGeometry(), MeshBasicMaterial(; map=Texture(fill(0.5, 2, 2, 4)));
+                    morph_target_influences=[0.0, 0.0], morph_target_names=["a", "b"])
+        mesh.name = "mesh"; add!(root, mesh)
+        return root, obj, light, mesh
+    end
+    root, obj, light, mesh = scene()
+    times = [0.0, 0.5, 1.25, 2.0]
+    tan(ts, vs, dx, dy) = Float64[x for (t, v) in zip(ts, vs) for x in (t + dx, v + dy)]
+    vecs = [Vec3(0.25, -0.5, 1.0), Vec3(1.5, 0.75, -0.25), Vec3(-1.0, 0.5, 0.125), Vec3(0.5, 0.0, 2.0)]
+    flatv = [c for v in vecs for c in (v.x, v.y, v.z)]
+    tv = repeat(times; inner=3)
+    offs = [0, 0, 0, 0.5, 0.25, 0, 0.75, -0.5, 0, 1, 1, 0]
+    clip = AnimationClip("bz", AbstractKeyframeTrack[
+        KeyframeTrack(obj, :position, copy(times), vecs; interpolation=:bezier,
+                      in_tangents=tan(tv, flatv, -0.125, 0.5), out_tangents=tan(tv, flatv, 0.25, -0.375)),
+        NumberKeyframeTrack(light, :intensity, copy(times), [1.0, 3.0, 0.5, 2.0]; interpolation=:bezier,
+                            in_tangents=tan(times, [1.0, 3.0, 0.5, 2.0], -0.0625, 1.0),
+                            out_tangents=tan(times, [1.0, 3.0, 0.5, 2.0], 0.1875, -0.75)),
+        MorphWeightsKeyframeTrack(mesh, :morph_target_influences, copy(times),
+                                  [[0.0, 1.0], [1.0, 0.5], [0.25, 0.0], [0.5, 0.75]]; interpolation=:bezier,
+                                  in_tangents=tan(repeat(times; inner=2), [0, 1, 1, .5, .25, 0, .5, .75], -0.125, 0.25),
+                                  out_tangents=tan(repeat(times; inner=2), [0, 1, 1, .5, .25, 0, .5, .75], 0.125, -0.25)),
+        KeyframeTrack(mesh, "map.offset", copy(times), [Vec3(offs[3i - 2], offs[3i - 1], 0.0) for i in 1:4];
+                      interpolation=:bezier, in_tangents=tan(tv, offs, -0.125, 0.125),
+                      out_tangents=tan(tv, offs, 0.125, -0.125)),
+    ])
+    json = clip_to_json(clip; root=root, uuid="u")
+    # KeyframeTrack.toJSON (KeyframeTrack.js:63-100) writes InterpolateBezier and settings;
+    # a two-component property keeps two tangent pairs per key.
+    @test all(t["interpolation"] == 2303 for t in json["tracks"])
+    @test json["tracks"][2]["settings"]["inTangents"] == Any[x for x in clip.tracks[2].in_tangents]
+    @test length(json["tracks"][4]["settings"]["outTangents"]) == 2 * 2 * 4
+    # Read back by Diff3D, the clip samples as written.
+    qt = [-0.1, 0.0, 0.1, 0.37, 0.5, 0.8, 1.25, 1.6, 1.99, 2.0, 2.5]
+    samples(c) = [[_ac_flat(sample_track(tr, t)) for tr in c.tracks] for t in qt]
+    r2, _, _, _ = scene()
+    # (The map offset is a Vec2: its third Diff3D component is not written.)
+    two(s) = [[g[1:3]..., g[4][1:2]] for g in s]
+    @test two(samples(clip_from_json(json, r2))) == two(samples(clip))
+    # three.js r186 AnimationClip.parse of that JSON, evaluated into Float64Array results,
+    # equals these samples to the last bit (checked under node), and its toJSON
+    # (_BZ_THREE_CLIP_JSON) reads back to the same curves; the map offset's dropped third
+    # component is zero after the round trip.
+    r3, _, _, _ = scene()
+    back = clip_from_json(Diff3D._json_parse(_BZ_THREE_CLIP_JSON), r3)
+    @test all(tr.interpolation === :bezier for tr in back.tracks)
+    got = samples(back); want = samples(clip)
+    @test [g[1:3] for g in got] == [w[1:3] for w in want]
+    @test [g[4][1:2] for g in got] == [w[4][1:2] for w in want]
+    # fps scales the control-point times with the keys (AnimationClip.parse, scale).
+    j2 = Diff3D._json_parse(_BZ_THREE_CLIP_JSON)
+    j2["fps"] = 2
+    r4, _, _, _ = scene()
+    half = clip_from_json(j2, r4)
+    @test half.tracks[2].in_tangents[1:2:end] == back.tracks[2].in_tangents[1:2:end] ./ 2
+    @test sample_track(half.tracks[2], 0.4) == sample_track(back.tracks[2], 0.8)
+    # Settings on a track that is not InterpolateBezier, and InterpolateBezier without
+    # them or on a quaternion track, raise.
+    bad = Diff3D._json_parse(_BZ_THREE_CLIP_JSON)["tracks"][2]
+    delete!(bad, "interpolation")
+    @test_throws ArgumentError track_from_json(bad, r4)
+    bad = Diff3D._json_parse(_BZ_THREE_CLIP_JSON)["tracks"][2]
+    delete!(bad, "settings")
+    @test_throws ArgumentError track_from_json(bad, r4)
+    q = Dict{String,Any}("name" => "obj.quaternion", "type" => "quaternion", "times" => Any[0, 1],
+                         "values" => Any[0, 0, 0, 1, 0, 0, 0, 1], "interpolation" => 2303,
+                         "settings" => Dict{String,Any}("inTangents" => Any[zeros(16)...],
+                                                        "outTangents" => Any[zeros(16)...]))
+    @test_throws ArgumentError track_from_json(q, r4)
+end
+
+@testset "the web player samples Bezier tracks as Julia does, and only pages that use them change" begin
+    obj, light, mesh, clip, _ = _bz_scene()
+    plain = _ac_viewer_html()
+    full = _ac_viewer_html(; bezier_tracks=true)
+    for (needle, replacement) in Diff3D._WEB_BEZIER_TRACK_REWRITES
+        @test count(needle, plain) == 1
+        @test !occursin(replacement, plain)
+        @test occursin(replacement, full)
+    end
+    @test !occursin("bezierSample", plain)
+    # Feature detection from the scene and from the exported data agree.
+    scene = Scene(); add!(scene, obj); add!(scene, light); add!(scene, mesh)
+    cam = PerspectiveCamera()
+    feats(clips) = Diff3D._web_cases_viewer_features([WebGLExportCase("c", "C", "", scene; camera=cam,
+                                                                      animations=clips)])
+    @test feats([clip]).bezier_tracks
+    lin = AnimationClip("l", AbstractKeyframeTrack[NumberKeyframeTrack(light, :intensity, [0.0, 1.0], [1.0, 2.0])])
+    @test feats([lin]) == Diff3D._WEB_NO_VIEWER_FEATURES
+    data = Diff3D._web_case_json(WebGLExportCase("c", "C", "", scene; camera=cam, animations=[clip]))
+    @test Diff3D._web_data_viewer_features("{\"cases\":[" * data * "]}").bezier_tracks
+    # Frame for frame: the viewer's clipTime and sampleTrack on the exported clip JSON
+    # against _animation_loop_time and sample_track, over three loops.
+    ts = collect(range(-0.3, 3 * clip.duration + 0.2; length=61))
+    expected = [[_ac_flat(sample_track(tr, Diff3D._animation_loop_time(t, clip.duration, clip.loop,
+                                                                          clip.repetitions,
+                                                                          clip.clamp_when_finished)))
+                 for tr in clip.tracks] for t in ts]
+    body = """
+    const clip=$(Diff3D._web_clip_json(clip)), ts=[$(join(repr.(ts), ","))];
+    console.log(JSON.stringify(ts.map(t=>{ const ct=clipTime(clip,t); return clip.tracks.map(tr=>sampleTrack(tr,ct,cubicEndings(clip,t))); })));
+    """
+    r = _ac_node_json(full, ["hermite3", "catmull3", "hermiteN", "catmullN", "cubicInterpolant",
+                             "slerp", "cubicBezier", "cubicBezierSlope", "solveBezierParameter",
+                             "bezierSample", "sampleTrack", "clipTime", "cubicEndings"], body)
+    if r !== nothing
+        @test [[Float64.(v) for v in frame] for frame in r] == expected
+    end
+end

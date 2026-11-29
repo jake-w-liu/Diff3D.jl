@@ -1424,7 +1424,20 @@ function _track_json_interpolation(tr::AbstractKeyframeTrack)
     mode = tr.interpolation
     mode === :step && return _INTERPOLATE_DISCRETE
     mode === :cubic && return _INTERPOLATE_SMOOTH
+    mode === :bezier && return _INTERPOLATE_BEZIER
     return nothing
+end
+
+# KeyframeTrack.toJSON `settings` of a :bezier track: its tangent pairs, as
+# flat arrays. A two-component property keeps two pairs per key (the z pair
+# of Diff3D's Vec3 keys is dropped, as the key's third value is).
+function _track_json_tangents(tangents::Vector{Float64}, vec2::Bool)
+    vec2 || return Any[v for v in tangents]
+    out = Any[]
+    for i in 1:6:length(tangents)
+        append!(out, (tangents[i], tangents[i + 1], tangents[i + 2], tangents[i + 3]))
+    end
+    return out
 end
 
 """
@@ -1439,7 +1452,8 @@ property, `"number"` for a `NumberKeyframeTrack` and for a
 `MorphWeightsKeyframeTrack`, whose keys hold one weight per morph target as in
 three.js's GLTFLoader, or `"quaternion"`), and `interpolation` only when it is
 not linear (`2300` InterpolateDiscrete for `:step`, `2302` InterpolateSmooth
-for `:cubic`). A target with an empty name, or the target `root` when that
+for `:cubic`, `2303` InterpolateBezier for `:bezier`, whose tangent pairs go
+under `settings` as `inTangents` and `outTangents`). A target with an empty name, or the target `root` when that
 keyword is given, gets an empty node name (e.g. `".quaternion"`), which
 three.js binds to whatever root the mixer animates. The cubic-spline tracks (three.js keeps their interpolant
 out of its JSON), a texture other than `map` and a node name that three.js
@@ -1450,8 +1464,8 @@ function track_to_json(tr::AbstractKeyframeTrack; root::Union{Nothing,AbstractOb
         "track_to_json: three.js JSON has no form for a glTF cubic-spline track ($(nameof(typeof(tr))))"))
     # A two-component property (a texture offset, repeat or center) keeps
     # two numbers per key, as a three.js Vector2 track does.
-    values = tr isa KeyframeTrack && _original_property_value(tr.target, tr.property) isa Vec2 ?
-             Any[c for v in tr.values for c in (v.x, v.y)] : _track_json_numbers(tr.values)
+    vec2 = tr isa KeyframeTrack && _original_property_value(tr.target, tr.property) isa Vec2
+    values = vec2 ? Any[c for v in tr.values for c in (v.x, v.y)] : _track_json_numbers(tr.values)
     data = Dict{String,Any}(
         "name" => _track_json_name(tr, root),
         "times" => Any[t for t in tr.times],
@@ -1459,6 +1473,11 @@ function track_to_json(tr::AbstractKeyframeTrack; root::Union{Nothing,AbstractOb
         "type" => _track_json_type(tr))
     interpolation = _track_json_interpolation(tr)
     interpolation === nothing || (data["interpolation"] = interpolation)
+    if interpolation == _INTERPOLATE_BEZIER
+        data["settings"] = Dict{String,Any}(
+            "inTangents" => _track_json_tangents(tr.in_tangents, vec2),
+            "outTangents" => _track_json_tangents(tr.out_tangents, vec2))
+    end
     return data
 end
 
@@ -1483,8 +1502,22 @@ function _track_json_mode(code, family::Symbol)
     code == _INTERPOLATE_SMOOTH && family in (:vector, :number) && return :cubic
     code == _INTERPOLATE_SMOOTH &&
         _throw_track_json("InterpolateSmooth is not supported for $family tracks")
-    code == _INTERPOLATE_BEZIER && _throw_track_json("InterpolateBezier is not supported")
+    code == _INTERPOLATE_BEZIER && family in (:vector, :number, :morph) && return :bezier
+    code == _INTERPOLATE_BEZIER &&
+        _throw_track_json("InterpolateBezier is not supported for $family tracks")
     _throw_track_json("unknown interpolation code $code")
+end
+
+# Two-component tangent pairs widened to Diff3D's three components per key.
+function _track_json_vec2_tangents(tangents::Vector{Float64}, times::Vector{Float64})
+    out = Vector{Float64}(undef, 6 * length(times))
+    for (i, t) in enumerate(times)
+        o = 6 * (i - 1)
+        copyto!(out, o + 1, tangents, 4 * (i - 1) + 1, 4)
+        out[o + 5] = t
+        out[o + 6] = 0.0
+    end
+    return out
 end
 
 function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale::Float64)
@@ -1494,8 +1527,8 @@ function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale
     haskey(json, "times") || _throw_track_json(
         "the \"keys\" form is not supported; give \"times\" and \"values\"")
     settings = get(json, "settings", nothing)
-    settings isa AbstractDict && (haskey(settings, "inTangents") || haskey(settings, "outTangents")) &&
-        _throw_track_json("Bezier tangents (\"settings\") are not supported")
+    has_tangents = settings isa AbstractDict &&
+        (haskey(settings, "inTangents") || haskey(settings, "outTangents"))
     name = get(json, "name", nothing)
     name isa AbstractString || _throw_track_json("\"name\" must be a string")
     parsed = _parse_three_track_name(name)
@@ -1512,28 +1545,63 @@ function _track_from_json(json::AbstractDict, root::AbstractObject3D, time_scale
         _throw_track_json("the value count must be a positive multiple of the key count")
     size = length(values) ÷ n
     code = get(json, "interpolation", nothing)
+    bezier = code isa Real && !(code isa Bool) && code == _INTERPOLATE_BEZIER
+    # AnimationClip.parseKeyframeTrack keeps `settings` (AnimationUtils.hasTangents:
+    # both arrays) on any track, but only InterpolateBezier reads them, and a
+    # Bezier track without them is linear in three.js; Diff3D keeps tangents
+    # only on :bezier tracks and needs them there.
+    has_tangents && !bezier && _throw_track_json(
+        "Bezier tangents (\"settings\") on a track whose interpolation is not InterpolateBezier")
+    if bezier
+        settings isa AbstractDict && haskey(settings, "inTangents") &&
+            haskey(settings, "outTangents") || _throw_track_json(
+                "an InterpolateBezier track needs \"settings\" with \"inTangents\" and \"outTangents\"")
+        in_tangents = _track_json_number_list(settings, "inTangents")
+        out_tangents = _track_json_number_list(settings, "outTangents")
+        length(in_tangents) == 2 * length(values) && length(out_tangents) == 2 * length(values) ||
+            _throw_track_json("Bezier tangents need two numbers per value")
+        # AnimationClip.parse scales the track by the frame time, and
+        # KeyframeTrack.scale scales the tangent times with the keys.
+        if time_scale != 1.0
+            for tangents in (in_tangents, out_tangents), i in 1:2:length(tangents)
+                tangents[i] *= time_scale
+            end
+        end
+    else
+        in_tangents = Float64[]
+        out_tangents = Float64[]
+    end
     if type in ("scalar", "double", "float", "number", "integer")
         property, component = _parse_animation_property_path(node, path)
         if property === :morph_target_influences && component == 0
             mode = _track_json_mode(code, :morph)
             return MorphWeightsKeyframeTrack(node, :morph_target_influences, times,
                                              [values[(i - 1) * size + 1:i * size] for i in 1:n];
-                                             interpolation=mode)
+                                             interpolation=mode, in_tangents=in_tangents,
+                                             out_tangents=out_tangents)
         end
         size == 1 || _throw_track_json("a number track on $(repr(path)) holds one value per key")
         return NumberKeyframeTrack(node, path, times, values;
-                                   interpolation=_track_json_mode(code, :number))
+                                   interpolation=_track_json_mode(code, :number),
+                                   in_tangents=in_tangents, out_tangents=out_tangents)
     elseif type in ("vector", "vector2", "vector3", "vector4", "color")
         property = _parse_animation_whole_property_path(node, path, "KeyframeTrack")
         if size == 2 && _original_property_value(node, property) isa Vec2
             vecs = [Vec3{Float64}(values[2i - 1], values[2i], 0.0) for i in 1:n]
+            if bezier
+                # The zero third component gets flat control points at its
+                # own key time, so it stays exactly zero.
+                in_tangents = _track_json_vec2_tangents(in_tangents, times)
+                out_tangents = _track_json_vec2_tangents(out_tangents, times)
+            end
         elseif size == 3
             vecs = [Vec3{Float64}(values[3i - 2], values[3i - 1], values[3i]) for i in 1:n]
         else
             _throw_track_json("a $type track on $(repr(path)) with $size values per key is not supported")
         end
         return KeyframeTrack(node, property, times, vecs;
-                             interpolation=_track_json_mode(code, :vector))
+                             interpolation=_track_json_mode(code, :vector),
+                             in_tangents=in_tangents, out_tangents=out_tangents)
     elseif type == "quaternion"
         size == 4 || _throw_track_json("a quaternion track holds 4 values per key")
         quats = [Quaternion{Float64}(values[4i - 3], values[4i - 2], values[4i - 1], values[4i])
@@ -1560,9 +1628,12 @@ or a `MorphWeightsKeyframeTrack` on a whole `morphTargetInfluences` array;
 `track_to_json` writes them, only for a two-component property such as a
 texture offset; the third component is zero); `quaternion` tracks become
 `QuaternionKeyframeTrack`s. Missing `interpolation` is linear (slerp for a
-quaternion), `2300` is `:step`, `2302` is `:cubic` (number and vector tracks).
-The `keys` form, Bezier `settings`, `bool` and `string` tracks, unknown nodes
-and property paths raise `ArgumentError`.
+quaternion), `2300` is `:step`, `2302` is `:cubic` (number and vector tracks),
+`2303` is `:bezier` (number, vector and morph-weight tracks), whose tangents
+come from `settings.inTangents`/`settings.outTangents` (two numbers per
+value; required, and their times are scaled with the keys by a clip's `fps`).
+The `keys` form, `settings` on a track that is not InterpolateBezier, `bool`
+and `string` tracks, unknown nodes and property paths raise `ArgumentError`.
 """
 track_from_json(json::AbstractDict, root::AbstractObject3D) = _track_from_json(json, root, 1.0)
 
