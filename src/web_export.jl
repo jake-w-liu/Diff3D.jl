@@ -3161,6 +3161,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, _web_material_depth_test(mat) ? "true" : "false")
     write(io, ",\"depthWrite\":")
     write(io, _web_material_depth_write(mat) ? "true" : "false")
+    _web_write_material_state(io, blend_material, num_buf)
     write(io, ",\"clippingPlanes\":[")
     for (i, plane) in enumerate(_web_material_clipping_planes(mat))
         i == 1 || write(io, ',')
@@ -4697,7 +4698,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                extra_rewrites=(), chrome::Bool=true,
                                render_order::Bool=false,
                                material_features::Bool=false,
-                               viewer_features=_WEB_NO_VIEWER_FEATURES)
+                               viewer_features=_WEB_NO_VIEWER_FEATURES,
+                               material_state::Bool=false)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
@@ -6413,6 +6415,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
     material_features &&
         (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
+    material_state &&
+        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
     viewer_features.light_probes &&
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
@@ -6495,6 +6499,120 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
         "if(o.mode===\"triangles\"){ if((o.materialType!==\"basic\"||o.envCombine)&&o.materialType!==\"depth\")",
     "uniform3v(p,\"uCamera\",state.eye);" =>
         "uniform3v(p,\"uCamera\",state.eye); uniform3v(p,\"uClassicEnvCamera\",state.eye);",
+)
+
+# gl.depthFunc values of `_DEPTH_FUNCS` (NEVER, ALWAYS, LESS, LEQUAL, EQUAL,
+# GEQUAL, GREATER, NOTEQUAL), as WebGLState.setFunc maps three.js's constants.
+const _WEB_GL_DEPTH_FUNCS = (0x0200, 0x0207, 0x0201, 0x0203, 0x0202, 0x0206, 0x0204, 0x0205)
+
+# Whether a material's MaterialState draws as the default state does: every
+# field but `name`, which does not render, equals the default (fog off for the
+# materials three.js gives no fog).
+function _web_material_state_renders_default(mat)
+    mat isa AbstractMaterial || return true
+    s = material_state(mat)
+    d = mat isa Union{MeshNormalMaterial,MeshDepthMaterial} ? _NO_FOG_MATERIAL_STATE :
+        _DEFAULT_MATERIAL_STATE
+    return s.visible == d.visible && s.tone_mapped == d.tone_mapped &&
+           s.color_write == d.color_write && s.depth_func === d.depth_func &&
+           s.polygon_offset == d.polygon_offset &&
+           (!s.polygon_offset || (s.polygon_offset_factor == 0 && s.polygon_offset_units == 0)) &&
+           s.shadow_side === d.shadow_side && s.clip_intersection == d.clip_intersection &&
+           s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog
+end
+
+# The material state the viewer applies per draw (`_WEB_MATERIAL_STATE_REWRITES`),
+# written only for a material whose state does not draw as the default, so other
+# exports keep their data byte for byte.
+function _web_write_material_state(io::IO, mat, num_buf)
+    _web_material_state_renders_default(mat) && return nothing
+    s = material_state(mat)
+    s.visible || write(io, ",\"materialVisible\":false")
+    write(io, ",\"materialState\":{\"depthFunc\":")
+    _web_print_int(io, Int(_WEB_GL_DEPTH_FUNCS[findfirst(==(s.depth_func), _DEPTH_FUNCS)]))
+    write(io, ",\"colorWrite\":", s.color_write ? "true" : "false")
+    if s.polygon_offset
+        write(io, ",\"polygonOffset\":[")
+        _js_write_num(io, s.polygon_offset_factor, num_buf)
+        write(io, ',')
+        _js_write_num(io, s.polygon_offset_units, num_buf)
+        write(io, ']')
+    end
+    write(io, ",\"toneMapped\":", s.tone_mapped ? "true" : "false")
+    write(io, ",\"fog\":", s.fog && !(mat isa Union{MeshNormalMaterial,MeshDepthMaterial}) ? "true" : "false")
+    write(io, ",\"dithering\":", _material_dithers(mat) ? "true" : "false")
+    if s.shadow_side !== nothing
+        write(io, ",\"shadowSide\":")
+        _js_write_str(io, String(s.shadow_side))
+    end
+    write(io, ",\"clipShadows\":", s.clip_shadows ? "true" : "false")
+    write(io, ",\"clipIntersection\":", s.clip_intersection ? "true" : "false")
+    write(io, '}')
+    return nothing
+end
+
+# A node's material or material array (a function barrier: no per-node tuple).
+function _web_material_slot_has_state(mats::AbstractVector)
+    for m in mats
+        _web_material_state_renders_default(m) || return true
+    end
+    return false
+end
+_web_material_slot_has_state(mat) = !_web_material_state_renders_default(mat)
+
+# Whether any node of the export cases, visible or not (including LOD levels),
+# has a material whose state needs `_WEB_MATERIAL_STATE_REWRITES`.
+function _web_node_has_material_state(node::AbstractObject3D)
+    hasproperty(node, :material) &&
+        _web_material_slot_has_state(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_has_material_state(level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_has_material_state(child) && return true
+    end
+    return false
+end
+
+# Viewer code for MaterialState (WebGLState.setMaterial and the material
+# shader chunks): the depth function, colour mask and polygon offset of each
+# draw (restored after it), per-material tone mapping, fog and dithering
+# (tonemapping_fragment, fog_fragment, dithering_pars_fragment.glsl.js with
+# common.glsl.js rand), invisible materials, clipIntersection for the material
+# planes, and shadowSide and clipShadows in the dynamic shadow pass. Spliced in
+# only for exports that use it, so other pages stay byte for byte.
+const _WEB_MATERIAL_STATE_REWRITES = (
+    "vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;" =>
+        "uniform float uMatToneMapped,uMatFog,uMatDither; vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;",
+    "vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); }" =>
+        "highp float ditherRand(const in vec2 uv){ const highp float a=12.9898, b=78.233, c=43758.5453; highp float dt=dot(uv.xy,vec2(a,b)), sn=mod(dt,3.141592653589793); return fract(sin(sn)*c); } " *
+        "vec3 fogOutput(vec3 c,float d){ vec3 o=mix(outputColor(toneMap(c)),uFogColor,uMatFog>0.5?fogFactor(d):0.0); if(uMatDither>0.5){ vec3 s=vec3(0.25/255.0,-0.25/255.0,0.25/255.0); o+=mix(2.0*s,-2.0*s,ditherRand(gl_FragCoord.xy)); } return o; }",
+    "bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
+        "uniform int uClipIntersectFrom; bool clipped(vec3 p){ bool inter=uClipIntersectFrom<uClipCount; for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
+    "function objectVisibleInCase(o,lod){ if(o.instanceCount===0||" =>
+        "function objectVisibleInCase(o,lod){ if(o.materialVisible===false||o.instanceCount===0||",
+    "  function draw(o,state,light,clip,fg,tm){" =>
+        "  // A clipIntersection material's planes follow the renderer planes in the uniform array.\n" *
+        "  function clipIntersectFrom(o,clip,objClip){ const s=o.materialState; return s&&s.clipIntersection&&objClip.count-clip.count>1?clip.count:objClip.count; }\n" *
+        "  function applyMaterialState(p,o){ const s=o.materialState; uniform1f(p,\"uMatToneMapped\",s&&s.toneMapped===false?0:1); uniform1f(p,\"uMatFog\",s&&s.fog===false?0:1); uniform1f(p,\"uMatDither\",s&&s.dithering?1:0); if(!s) return; gl.depthFunc(s.depthFunc); if(s.colorWrite===false) gl.colorMask(false,false,false,false); if(s.polygonOffset&&(o.mode===\"triangles\"||o.mode===\"sprite\")){ gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(s.polygonOffset[0],s.polygonOffset[1]); } }\n" *
+        "  function resetMaterialState(o){ if(!o.materialState) return; gl.depthFunc(gl.LEQUAL); gl.colorMask(true,true,true,true); gl.disable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(0,0); }\n" *
+        "  function applyShadowSide(o){ const s=o.materialState; if(!(s&&s.shadowSide)) return applySide(o); const view=Object.create(o); view.side=s.shadowSide; applySide(view); }\n" *
+        "  function shadowClipping(o,clip){ const s=o.materialState; return s&&s.clipShadows===false?clip:objectClipping(o,clip); }\n" *
+        "  function draw(o,state,light,clip,fg,tm){",
+    "linkedProgramInfo(p);\n    useProgram(p);\n" =>
+        "linkedProgramInfo(p);\n    useProgram(p);\n    applyMaterialState(p,o);\n",
+    "uniform1i(p,\"uClipCount\",objClip.count);" =>
+        "uniform1i(p,\"uClipCount\",objClip.count); uniform1i(p,\"uClipIntersectFrom\",clipIntersectFrom(o,clip,objClip));",
+    "gl.drawElements(mode,o.count,o.indexType,offset);\n    }\n  }\n  const nav=document" =>
+        "gl.drawElements(mode,o.count,o.indexType,offset);\n    }\n    resetMaterialState(o);\n  }\n  const nav=document",
+    "if(o.mode!==\"triangles\"||o.castShadow!==true) return; applySide(o);" =>
+        "if(o.mode!==\"triangles\"||o.castShadow!==true) return; applyShadowSide(o);",
+    "const objClip=objectClipping(o,clip||{count:0,planes:new Array(16).fill(0)}); uniform1i(p,\"uShadowClipCount\",objClip.count);" =>
+        "const baseClip=clip||{count:0,planes:new Array(16).fill(0)}, objClip=shadowClipping(o,baseClip); uniform1i(p,\"uShadowClipCount\",objClip.count); uniform1i(p,\"uShadowClipIntersectFrom\",clipIntersectFrom(o,baseClip,objClip));",
+    "bool shadowDepthClipped(vec3 p){ for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
+        "uniform int uShadowClipIntersectFrom; bool shadowDepthClipped(vec3 p){ bool inter=uShadowClipIntersectFrom<uShadowClipCount; for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uShadowClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
 )
 
 # Whether a material needs `_WEB_MATERIAL_FEATURE_REWRITES`: exactly the
@@ -6903,7 +7021,8 @@ end
 function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4), chrome::Bool=true,
                      viewer_features=_web_data_viewer_features(data_json))
     io = IOBuffer(sizehint=170_000 + sizeof(data_json))
-    _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features)
+    _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features,
+                          material_state=occursin("\"materialState\":", data_json))
     return String(take!(io))
 end
 
@@ -6960,7 +7079,8 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                               extra_rewrites=(data_rewrite,),
                               render_order=_web_cases_have_render_order(cases),
                               material_features=_web_cases_have_material_features(cases),
-                              viewer_features=_web_cases_viewer_features(cases))
+                              viewer_features=_web_cases_viewer_features(cases),
+                              material_state=any(case -> _web_node_has_material_state(case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)

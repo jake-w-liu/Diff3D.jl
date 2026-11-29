@@ -3528,6 +3528,7 @@ end
 mutable struct _DAEMaterial
     url::Union{Nothing,String}
     build::Union{Nothing,AbstractMaterial}
+    name::String          # ColladaParser parseMaterial `name` attribute
 end
 
 mutable struct _DAECamera
@@ -4065,7 +4066,8 @@ end
 # parseMaterial (ColladaParser.js:983-1007).
 function _dae_parse_material!(st::_DAEState, node::Int)
     doc = st.doc
-    material = _DAEMaterial(nothing, nothing)
+    name = _xml_attr(doc, node, "name")
+    material = _DAEMaterial(nothing, nothing, name === nothing ? "" : name)
     for c in _xml_children(doc, node)
         (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "instance_effect") || continue
         material.url = _dae_ref(_xml_attr(doc, c, "url"), "an instance_effect")
@@ -4743,15 +4745,15 @@ function _dae_build_material(st::_DAEState, key::String, material::_DAEMaterial)
                               shininess=shininess, opacity=opacity, transparent=transparent,
                               side=side, map=map, specular_map=specular_map,
                               normal_map=normal_map, light_map=light_map,
-                              emissive_map=emissive_map)
+                              emissive_map=emissive_map, name=material.name)
         elseif kind == :lambert
             MeshLambertMaterial(; color=color, emissive=emissive, opacity=opacity,
                                 transparent=transparent, side=side, map=map,
                                 normal_map=normal_map, light_map=light_map,
-                                emissive_map=emissive_map)
+                                emissive_map=emissive_map, name=material.name)
         else
             MeshBasicMaterial(; color=color, opacity=opacity, transparent=transparent,
-                              side=side, map=map, light_map=light_map)
+                              side=side, map=map, light_map=light_map, name=material.name)
         end
     end
 end

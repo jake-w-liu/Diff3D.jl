@@ -609,6 +609,11 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
     use_fragment_alpha = _needs_fragment_alpha(alpha_test, alpha_base, albedo_map, alpha_map)
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     has_clip = !isempty(clipping_planes)
+    # MaterialState.shadow_side: rasterize only the front (1) or back (2) faces
+    # as seen from the light; `nothing` and :double draw both.
+    shadow_side = material_state(mat).shadow_side
+    cull_side = shadow_side === :front ? 1 : shadow_side === :back ? 2 : 0
+    mirrored = cull_side != 0 && _world_mirrors_faces(world_mat)
     for fi in _draw_face_range(geo)
         i1, i2, i3 = get_face(geo, fi)
         v1 = get_vertex(geo, i1); v2 = get_vertex(geo, i2); v3 = get_vertex(geo, i3)
@@ -643,6 +648,14 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
             s2x, s2y, z2, iw2, ok2 = _shadow_project(b, W, H)
             s3x, s3y, z3, iw3, ok3 = _shadow_project(c, W, H)
             (ok1 && ok2 && ok3) || continue
+            if cull_side != 0
+                # Counter-clockwise in light NDC is front-facing; the screen y
+                # of _shadow_project points down, and a mirroring world matrix
+                # swaps the winding (three.js frontFaceCW).
+                front = ((s2x - s1x) * (s3y - s1y) - (s3x - s1x) * (s2y - s1y) < 0) !=
+                        mirrored
+                (cull_side == 1) == front || continue
+            end
             if has_clip || use_fragment_alpha
                 _raster_depth_fragments!(depth, W, H,
                     s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3, clipping_planes,
@@ -729,8 +742,11 @@ end
 
 function _raster_shadow_views!(depth::Matrix{Float64}, res::Int, vps::Vector{Mat4{Float64}},
                                geo, world::Mat4{Float64}, mat, clipping_planes)
+    # MaterialState.clip_shadows: whether the material planes clip the caster
+    # (WebGLShadowMap.getDepthMaterial copies clipShadows and clipIntersection).
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     _material_shadow_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     # The combined plane list is a union; resolve it once per drawable so the
     # per-view calls are static (Julia 1.10 otherwise dispatched each one
     # dynamically, boxing its matrices).
@@ -1053,7 +1069,7 @@ function _collect_shadow_primitives!(out::Vector{AbstractObject3D},
     casts = (object isa LineObject || object isa LineSegments ||
              object isa LineLoop || object isa PointsObject ||
              (object isa InstancedMesh && !_instanced_triangle_drawable(object))) &&
-            object.cast_shadow
+            object.cast_shadow && _object_material_visible(object)
     (casts || !isempty(children)) || return nothing
     world = parent_world * compute_local_matrix(object)
     if casts
@@ -1141,11 +1157,11 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
                                    clipping_planes=_NO_PLANES)
     _validate_light_object(light)
     res = _validated_shadow_resolution(resolution)
-    meshes = collect_meshes(scene)
+    meshes = filter!(_object_material_visible, collect_meshes(scene))
     _prepare_morph_render_meshes!(meshes)
     _append_skinned_render_meshes!(meshes, scene)
     _prepare_displaced_render_meshes!(meshes)
-    instanced = collect_instanced(scene)
+    instanced = filter!(_object_material_visible, collect_instanced(scene))
     primitives = AbstractObject3D[]
     primitive_worlds = Mat4{Float64}[]
     _collect_shadow_primitives!(primitives, primitive_worlds, scene,
