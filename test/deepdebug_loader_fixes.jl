@@ -558,3 +558,120 @@ end
     # Formats outside the set still raise ErrorException.
     @test_throws ErrorException Diff3D._decode_ktx2(_ldf_ktx2(124, 4, 1, 1, [UInt8[0, 0, 0, 0]]))
 end
+
+# ------------------------------------------------------------------------
+# 3. glTF parity: extra texture coordinate sets, rotation keys, sheen default
+# ------------------------------------------------------------------------
+
+# A glTF document of one float buffer: `arrays` are (Float32 data, accessor
+# type) pairs, accessor i - 1 holding arrays[i]; `extra` is merged into it.
+function _ldf_gltf_doc(arrays, extra)
+    bytes = UInt8[]
+    views = Any[]
+    accessors = Any[]
+    for (i, (data, type)) in enumerate(arrays)
+        push!(views, Dict("buffer" => 0, "byteOffset" => length(bytes), "byteLength" => 4 * length(data)))
+        append!(bytes, reinterpret(UInt8, Float32.(data)))
+        n = length(data) ÷ Diff3D._GLTF_COMP_SIZE[type]
+        acc = Dict{String,Any}("bufferView" => i - 1, "componentType" => 5126, "count" => n, "type" => type)
+        type == "VEC3" && i == 1 && merge!(acc, Dict("min" => [0, 0, 0], "max" => [1, 1, 0]))
+        type == "SCALAR" && merge!(acc, Dict("min" => [minimum(data)], "max" => [maximum(data)]))
+        push!(accessors, acc)
+    end
+    doc = Dict{String,Any}("asset" => Dict("version" => "2.0"),
+        "buffers" => [Dict("uri" => "data:application/octet-stream;base64," * Diff3D._gltfx_base64(bytes),
+                           "byteLength" => length(bytes))],
+        "bufferViews" => views, "accessors" => accessors, "scenes" => [Dict("nodes" => [0])], "scene" => 0)
+    return sprint(Diff3D._gltfx_json, merge(doc, extra))
+end
+
+function _ldf_load_gltf_text(f, text)
+    mktempdir() do dir
+        path = joinpath(dir, "m.gltf")
+        write(path, text)
+        return f(path)
+    end
+end
+
+@testset "glTF TEXCOORD_2 and up are kept" begin
+    pos = [0, 0, 0, 1, 0, 0, 0, 1, 0]
+    uv(k) = Float32[k, 0.5, k + 0.25, 0.75, k + 0.5, 1.0]
+    sets = [0, 1, 2, 3, 4, 7]
+    arrays = vcat([(pos, "VEC3")], [(uv(k), "VEC2") for k in sets])
+    attrs = Dict{String,Any}("POSITION" => 0)
+    for (j, k) in enumerate(sets)
+        attrs["TEXCOORD_$k"] = j
+    end
+    for mode in (4, 3)
+        doc = _ldf_gltf_doc(arrays, Dict(
+            "meshes" => [Dict("primitives" => [Dict("attributes" => attrs, "mode" => mode)])],
+            "nodes" => [Dict("mesh" => 0)]))
+        root = _ldf_load_gltf_text(load_gltf, doc)
+        found = Any[]
+        Diff3D.traverse(root, o -> o isa Diff3D.AbstractObject3D && hasproperty(o, :geometry) && push!(found, o))
+        geo = only(found).geometry
+        # Both paths re-index the corners (flat normals, line strip): 1, 2, 3.
+        expect(k) = Float64.(uv(k))
+        @test geo.uvs == expect(0)
+        @test get_attribute(geo, :uv2).data == expect(1)
+        # GLTFLoader.js:2281-2284 and addPrimitiveAttributes store them as
+        # uv2, uv3, texcoord_4, texcoord_7; Diff3D's :uv2 is TEXCOORD_1
+        # (three.js uv1), so TEXCOORD_2 and TEXCOORD_3 are :uv3 and :uv4.
+        @test get_attribute(geo, :uv3).data == expect(2)
+        @test get_attribute(geo, :uv4).data == expect(3)
+        @test get_attribute(geo, :texcoord_4).data == expect(4)
+        @test get_attribute(geo, :texcoord_7).data == expect(7)
+        @test get_attribute(geo, :uv3).item_size == 2
+    end
+    # A set that is not VEC2 is rejected as TEXCOORD_0 and TEXCOORD_1 are.
+    bad = _ldf_gltf_doc([(pos, "VEC3"), (Float32.(1:9), "VEC3")], Dict(
+        "meshes" => [Dict("primitives" => [Dict("attributes" => Dict("POSITION" => 0, "TEXCOORD_2" => 1))])],
+        "nodes" => [Dict("mesh" => 0)]))
+    @test_throws ErrorException _ldf_load_gltf_text(load_gltf, bad)
+end
+
+@testset "glTF rotation keys keep their decoded values" begin
+    # three.js r186 (h/quat_fixture.mjs): QuaternionKeyframeTrack on these
+    # Float32 keys played by AnimationMixer; its quaternion at t divided by
+    # its length (three.js keeps the keys as decoded, GLTFLoader.js
+    # _createAnimationTracks, so the interpolated quaternion is not unit).
+    keys = Float32[0, 0, 0, 1.001, 0, 0.6 * 0.999, 0, 0.8 * 0.999, 0.3, 0.1, -0.2, 0.93]
+    three = Dict(0.25 => [0, 0.15993776841436788, 0, 0.9871270993315056],
+                 0.5 => [0, 0.3159115059274893, 0, 0.9487886595141334],
+                 1.0 => [0, 0.5999999904537104, 0, 0.8000000071597172],
+                 1.7 => [0.2172958958784736, 0.26366156783155087, -0.14486392698791456, 0.9285900677589763])
+    pos = [0, 0, 0, 1, 0, 0, 0, 1, 0]
+    for interpolation in ("LINEAR", "CUBICSPLINE")
+        out = interpolation == "LINEAR" ? keys :
+              Float32.(vcat([vcat(zeros(4), keys[4i-3:4i], zeros(4)) for i in 1:3]...))
+        doc = _ldf_gltf_doc([(pos, "VEC3"), (Float32[0, 1, 2], "SCALAR"), (out, "VEC4")], Dict(
+            "meshes" => [Dict("primitives" => [Dict("attributes" => Dict("POSITION" => 0))])],
+            "nodes" => [Dict("mesh" => 0, "name" => "n")],
+            "animations" => [Dict("samplers" => [Dict("input" => 1, "output" => 2, "interpolation" => interpolation)],
+                                  "channels" => [Dict("sampler" => 0, "target" => Dict("node" => 0, "path" => "rotation"))])]))
+        asset = _ldf_load_gltf_text(load_gltf_asset, doc)
+        track = only(only(asset.animations).tracks)
+        raw = [Diff3D.Quaternion(Float64.(keys[4i-3:4i])...) for i in 1:3]
+        @test track.values == raw
+        interpolation == "LINEAR" || continue
+        node = track.target
+        mixer = AnimationMixer(only(asset.animations))
+        for (t, q) in three
+            mixer_set_time!(mixer, t)
+            r = node.rotation
+            d = Diff3D.quat_from_euler(r.x, r.y, r.z; order=r.order)
+            dv = [d.x, d.y, d.z, d.w]
+            @test min(maximum(abs.(dv .- q)), maximum(abs.(dv .+ q))) < 1e-12
+        end
+    end
+end
+
+@testset "glTF sheen_roughness keeps 1.0 without KHR_materials_sheen" begin
+    mat(ext) = Diff3D._gltf_material(Dict("materials" => [Dict("extensions" => ext)]), Vector{UInt8}[], "", 0)
+    # MeshPhysicalMaterial.js:246 (default 1.0); GLTFLoader.js:1109 sets 0
+    # only when the extension is present.
+    @test mat(Dict("KHR_materials_clearcoat" => Dict("clearcoatFactor" => 0.5))).sheen_roughness == 1.0
+    @test mat(Dict("KHR_materials_sheen" => Dict())).sheen_roughness == 0.0
+    @test mat(Dict("KHR_materials_sheen" => Dict("sheenRoughnessFactor" => 0.4))).sheen_roughness == 0.4
+    @test mat(Dict("KHR_materials_ior" => Dict("ior" => 1.4))).sheen == 0.0
+end

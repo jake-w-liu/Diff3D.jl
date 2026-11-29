@@ -1992,12 +1992,12 @@ const _MO_THREE_VIEW_SHA256 = [
                0.5098039215686274, 0.9529411764705882, 1]
         track = only(only(asset.animations).tracks)
         @test track.times == [0, 0.25, 0.5, 0.75, 1, 1.25]
-        # three.js keeps the quaternion components as read; Diff3D's rotation
-        # tracks hold unit quaternions (unchanged by this extension).
+        # three.js keeps the quaternion components as read, and so does
+        # Diff3D (2.1); three.js's are Float32.
         for (q, t) in zip(track.values[1:2], ([0.9014252424240112, -0.34635457396507263, 0.2597735524177551, 0.0],
                                               [0.01730399578809738, 0.9592882990837097, -0.1904965341091156,
                                                0.20783105492591858]))
-            @test [q.x, q.y, q.z, q.w] ≈ t ./ sqrt(sum(abs2, t)) atol = 1e-6
+            @test Float32.([q.x, q.y, q.z, q.w]) == Float32.(t)
         end
     end
     # Malformed extension objects and streams raise an ArgumentError

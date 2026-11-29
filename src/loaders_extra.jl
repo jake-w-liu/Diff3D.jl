@@ -14625,9 +14625,14 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     sheen_color=Color3(sheen_color_factor[1],
                                                        sheen_color_factor[2],
                                                        sheen_color_factor[3]),
-                                    sheen_roughness=_gltf_checked_finite_number(
-                                        get(sheen_ext, "sheenRoughnessFactor", 0.0),
-                                        "sheenRoughnessFactor"),
+                                    # KHR_materials_sheen defaults the factor to 0
+                                    # (GLTFLoader.js:1109); without the extension the
+                                    # material keeps three.js's 1.0
+                                    # (MeshPhysicalMaterial.js:246).
+                                    sheen_roughness=haskey(extensions, "KHR_materials_sheen") ?
+                                        _gltf_checked_finite_number(
+                                            get(sheen_ext, "sheenRoughnessFactor", 0.0),
+                                            "sheenRoughnessFactor") : 1.0,
                                     sheen_color_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenColorTexture", nothing);
                                                                   colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:sheen_color_map),
@@ -15561,6 +15566,24 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                 valid_sizes, expected_type)
             set_attribute!(geo, local_name, data, item_size)
         end
+        # Texture coordinate sets after TEXCOORD_1. GLTFLoader keeps every
+        # attribute, named by ATTRIBUTES or lower-cased (GLTFLoader.js:2277-2288,
+        # addPrimitiveAttributes): uv2, uv3, texcoord_4, ... Diff3D's :uv2 is
+        # already TEXCOORD_1 (three.js uv1), so TEXCOORD_2 and TEXCOORD_3 are
+        # :uv3 and :uv4 and the later sets keep three.js's lower-cased name.
+        for gltf_name in sort!([String(k) for k in keys(attrs)])
+            occursin(r"^TEXCOORD_\d+$", gltf_name) || continue
+            gltf_name in ("TEXCOORD_0", "TEXCOORD_1") && continue
+            local_name = gltf_name == "TEXCOORD_2" ? :uv3 :
+                         gltf_name == "TEXCOORD_3" ? :uv4 : Symbol(lowercase(gltf_name))
+            attr_accessor = _gltf_checked_zero_based_index(
+                attrs[gltf_name], length(gltf["accessors"]), "$gltf_name accessor")
+            _gltf_validate_attribute_format(
+                gltf, attr_accessor, gltf_name, _gltf_attribute_types(quantized, :texcoord)...)
+            data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
+            _gltf_validate_attribute_shape(gltf_name, item_size, attr_count, nverts, (2,), "VEC2")
+            set_attribute!(geo, local_name, data, item_size)
+        end
         if custom_attributes
             # Application-specific attributes (glTF 2.0 §3.7.2.1) start with
             # `_`; GLTFLoader.js:4871 stores them under the lower-cased name.
@@ -15791,7 +15814,10 @@ end
 function _gltf_track_values(data::Vector{Float64}, ncomp::Int, count::Int, path::String)
     if path == "rotation"
         ncomp == 4 || error("glTF rotation animation accessor must be VEC4")
-        return [quat_normalize(Quaternion(data[4i-3], data[4i-2], data[4i-1], data[4i])) for i in 1:count]
+        # Kept as decoded, as GLTFLoader does (_createAnimationTracks): the
+        # mixer then interpolates the same quaternions as three.js
+        # AnimationMixer, and the object rotation is the normalized result.
+        return [Quaternion(data[4i-3], data[4i-2], data[4i-1], data[4i]) for i in 1:count]
     elseif path == "translation" || path == "scale"
         ncomp == 3 || error("glTF $path animation accessor must be VEC3")
         return [Vec3(data[3i-2], data[3i-1], data[3i]) for i in 1:count]
@@ -15852,7 +15878,7 @@ function _gltf_cubic_quat_values(data::Vector{Float64}, ncomp::Int, key_count::I
     for i in 1:key_count
         base = (i - 1) * 12
         push!(ins, Quaternion(data[base+1], data[base+2], data[base+3], data[base+4]))
-        push!(vals, quat_normalize(Quaternion(data[base+5], data[base+6], data[base+7], data[base+8])))
+        push!(vals, Quaternion(data[base+5], data[base+6], data[base+7], data[base+8]))
         push!(outs, Quaternion(data[base+9], data[base+10], data[base+11], data[base+12]))
     end
     return ins, vals, outs
@@ -16011,6 +16037,28 @@ geometry is de-indexed so that every triangle has its own corners carrying the
 triangle's face normal.
 Use [`load_glb`](@ref) for binary `.glb` containers whose first buffer is stored
 in the GLB BIN chunk.
+
+Texture coordinate sets are geometry attributes: `TEXCOORD_0` is `geo.uvs`,
+`TEXCOORD_1` is `:uv2` (three.js `uv1`), `TEXCOORD_2` and `TEXCOORD_3` are
+`:uv3` and `:uv4` (three.js `uv2` and `uv3`), and later sets keep three.js's
+lower-cased name (`:texcoord_4`, ...). Diff3D's renderers, raycaster and web
+export read `geo.uvs` and `:uv2` (a texture with `texCoord` 1 samples `:uv2`);
+the later sets are kept as data that none of them reads, and a texture that
+selects one with `texCoord` is rejected. Animation rotation keys are kept as decoded, as three.js keeps them:
+a quantised key is not re-normalised, and the object rotation is the
+normalised interpolated quaternion.
+
+The scene tree keeps one object per glTF node and differs from `GLTFLoader`'s
+in shape and names: the root is a `Scene` (three.js: a `Group` named after the
+glTF scene); a mesh node is a `Group` (a `Bone` for a skin joint, the camera or
+light itself for those nodes) whose primitives are child objects with their
+type's default name (three.js makes a node with one primitive that `Mesh`
+itself, and puts several primitives in a `Group`, each named after the glTF
+mesh, `mesh_<index>` when it has no name, with `_1`, `_2`, ... added to repeated
+names); node names are kept as written, `node_<index>` when absent (three.js
+removes the characters `PropertyBinding` reserves, such as `:` and `.`, adds
+`_1`, ... to repeated names and leaves unnamed nodes `""`). Geometry,
+materials, transforms and world matrices are the same either way.
 
 With `custom_attributes=true`, application-specific vertex attributes (names
 starting with `_`, such as the ones [`save_gltf`](@ref) writes for custom
