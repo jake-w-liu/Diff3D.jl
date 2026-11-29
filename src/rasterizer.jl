@@ -1278,7 +1278,9 @@ end
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
                 # one shared edge.
-                ops.color_write && _blend_pixel!(rt, py, px, col, frag_alpha, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, frag_alpha, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1411,7 +1413,9 @@ end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
             if blend
-                ops.color_write && _blend_pixel!(rt, py, px, col, alpha_base, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1447,9 +1451,10 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     W, H = rt.width, rt.height
     modelview = view * world_mat
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
-    mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat),
-                                                     _material_clip_intersection(mat))
+    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
+    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
+        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
+                                  _material_clip_intersection(mat))
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
@@ -2920,6 +2925,9 @@ end
 # such a mesh takes the per-pixel path; an explicit `flat_shading = true`
 # cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    # ShadowMaterial evaluates its shadow mask per fragment and has no flat
+    # shading (three.js ShadowMaterial has no flatShading property).
+    _mesh_material(mesh) isa ShadowMaterial && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -3005,6 +3013,8 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     is_visible(obj) || return nothing
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
+        material isa ShadowMaterial && !(obj isa Union{Mesh,SkinnedMesh}) &&
+            _throw_shadow_material_object(obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
             (hasproperty(obj, :morph_target_influences) &&
@@ -3589,6 +3599,11 @@ end
 end
 @inline _has_texture_alpha(tex) = _texture_alpha_channel(tex) != 0
 @inline _has_alpha_map(tex) = tex isa Texture
+# The blended alpha of a fragment whose material alpha is `alpha`; only
+# ShadowMaterial derives it from the shadow mask at the fragment.
+@inline _material_fragment_alpha(::AbstractMaterial, alpha, lights, shadow_fn, p, n) = alpha
+@inline _material_fragment_alpha(::ShadowMaterial, alpha, lights, shadow_fn, p, n) =
+    _shadow_material_alpha(Float64(alpha), lights, shadow_fn, p, n)
 @inline _needs_fragment_alpha(alpha_test::Float64, alpha_base::Float64, albedo_map, alpha_map) =
     alpha_test > 0.0 || alpha_base < 1.0 || _has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map)
 

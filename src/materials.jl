@@ -2382,6 +2382,84 @@ MeshDepthMaterial(args::Vararg{Any,14}) =
     return nothing
 end
 
+# ========================== ShadowMaterial ==========================
+
+"""
+    ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=true,
+                   side=:front, depth_test=true, depth_write=true, blending=:normal,
+                   ..., name="", visible=true, fog=true, ...)
+
+A transparent shadow receiver (three.js `ShadowMaterial`, src/materials/ShadowMaterial.js):
+every fragment has the colour `color` and the alpha `opacity · (1 - shadow)`, where
+`shadow` is the product of the shadow visibilities of every shadow-casting
+`DirectionalLight`, `SpotLight` and `PointLight` at the fragment (three.js
+`getShadowMask`, shadowmask_pars_fragment.glsl.js), so the surface shows only where
+shadows fall on it. Lighting, light intensity and the surface orientation do not enter;
+`LightShadow.intensity` does, through each visibility. A mesh with
+`receive_shadow = false`, and every mesh when shadows are off (`render!(...;
+shadows=false)`, the default), has visibility 1 and draws nothing visible.
+
+The defaults are three.js's: black, `transparent = true` (drawn in the blended pass),
+`fog = true` (the scene fog mixes into the colour, the alpha is kept). The blend
+keywords of [`MaterialBlending`](@ref) and the base-state keywords of
+[`MaterialState`](@ref) apply; `dithering` has no effect, as shadow.glsl.js has no
+dithering chunk. As in three.js, whose shadow shader includes no clipping chunk,
+neither material nor renderer clipping planes clip this material, and it has no map,
+alpha test or wireframe. With `transparent = false` (and `:normal` blending) the alpha
+is unused and the surface is drawn in `color` like an opaque material.
+
+Every CPU renderer shades it per pixel whatever the mesh's `flat_shading` (the shadow is
+evaluated per fragment). `render!`, `render_msaa!` and `save_webgl_html` draw it on a
+`Mesh` or `SkinnedMesh`; `render_pooled!` and `render_tiled!` skip it, as they skip every
+transparent mesh, and draw it in `color` when it is opaque. An `InstancedMesh`, line,
+point or sprite object with this material, `soft_render_scene` (which has no shadow
+maps) and `save_gltf` (glTF has no shadow-catcher material) raise `ArgumentError`. A
+`ShadowMaterial` mesh casts shadows like any other mesh when `cast_shadow` is set.
+"""
+struct ShadowMaterial <: AbstractMaterial
+    color::Color3{Float64}
+    opacity::Float64
+    transparent::Bool
+    side::Symbol
+    depth_test::Bool
+    depth_write::Bool
+    blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+end
+
+function ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=true,
+                        side=:front, depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
+    transparent isa Bool || throw(ArgumentError("ShadowMaterial transparent must be a Bool"))
+    depth_test isa Bool || throw(ArgumentError("ShadowMaterial depth_test must be a Bool"))
+    depth_write isa Bool || throw(ArgumentError("ShadowMaterial depth_write must be a Bool"))
+    ShadowMaterial(_validated_material_color(color, :color),
+                   _validated_material_opacity(opacity), transparent,
+                   _validated_material_side(side), depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+end
+
+@inline function _validate_material_parameters(material::ShadowMaterial)
+    _validated_material_color(material.color, :color)
+    return nothing
+end
+
+@noinline _throw_shadow_material_object(object) = throw(ArgumentError(
+    "ShadowMaterial is drawn only on a Mesh or SkinnedMesh; got a $(nameof(typeof(object)))"))
+
 # ========================== ShaderMaterial ==========================
 # GLSL strings are metadata; CPU shading executes `program` when supplied.
 # Browser export rejects this material because it cannot execute that callback.
@@ -2407,7 +2485,7 @@ Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
                           MeshPhongMaterial,MeshStandardMaterial,MeshNormalMaterial,
                           LineBasicMaterial,LineDashedMaterial,PointsMaterial,
                           MeshPhysicalMaterial,MeshToonMaterial,MeshMatcapMaterial,
-                          MeshDepthMaterial,ShaderMaterial},
+                          MeshDepthMaterial,ShaderMaterial,ShadowMaterial},
                  name::Symbol) = _material_field_check(m, name)
 
 # Whether the material's three.js shader includes dithering_fragment: the
@@ -2416,6 +2494,7 @@ Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
 # do not (ShaderLib/*.glsl.js), so `dithering` has no effect on those materials.
 _material_shader_dithers(::AbstractMaterial) = true
 _material_shader_dithers(::Union{LineDashedMaterial,PointsMaterial,SpriteMaterial,
-                                 MeshNormalMaterial,MeshDepthMaterial}) = false
+                                 MeshNormalMaterial,MeshDepthMaterial,
+                                 ShadowMaterial}) = false
 @noinline _material_dithers(m::AbstractMaterial) =
     material_state(m).dithering && _material_shader_dithers(m)

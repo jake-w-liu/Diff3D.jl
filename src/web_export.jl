@@ -2748,6 +2748,7 @@ function _web_material_type(mat)
     mat isa MeshDepthMaterial && return "depth"
     mat isa MeshToonMaterial && return "toon"
     mat isa MeshMatcapMaterial && return "matcap"
+    mat isa ShadowMaterial && return "shadow"
     mat isa MeshLambertMaterial && return "lambert"
     mat isa MeshPhongMaterial && return "phong"
     return "lit"
@@ -2996,6 +2997,12 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     mat = obj.material
     mat isa ShaderMaterial &&
         throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
+    # The CPU renderers draw ShadowMaterial only on meshes and skinned meshes.
+    mat isa ShadowMaterial &&
+        (mode != "triangles" || wireframe || !(obj isa Union{Mesh,SkinnedMesh}) ||
+         !(transform_obj isa Union{Mesh,SkinnedMesh}) || instance_matrix !== nothing ||
+         !isempty(instance_matrices)) &&
+        _throw_shadow_material_object(transform_obj isa Union{Mesh,SkinnedMesh} ? obj : transform_obj)
     # Validate before writing so positional constructors cannot cause a partial
     # JSON object when they bypass the keyword-constructor checks.
     hasproperty(mat, :side) && _validated_material_side(getproperty(mat, :side))
@@ -6421,6 +6428,9 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
         (all_rewrites = (all_rewrites..., _WEB_SHADOW_SETTING_REWRITES...))
+    get(viewer_features, :shadow_material, false) &&
+        (all_rewrites = (all_rewrites...,
+                         _web_shadow_material_rewrites(viewer_features.shadow_settings)...))
     viewer_features.camera_offsets &&
         (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
     viewer_features.srgb_textures &&
@@ -6857,6 +6867,28 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
     "if(d<=0) return 0; let time=x" => "if(d<=0) return reps>=0&&!clamp?null:0; let time=x",
 )
 
+# ShadowMaterial (shadow.glsl.js), for exports that use it: material mode 8
+# draws `color` with alpha `opacity * (1 - getShadowMask())`, the mask being the
+# product of the object's shadow lookups (shadowmask_pars_fragment.glsl.js), after
+# tone mapping, output encoding and fog as the other modes. shadow.glsl.js has no
+# clipping chunk, so the mode skips the clip test. With the shadow-setting group,
+# the normal-bias offset takes the interpolated normal, as render! does.
+function _web_shadow_material_rewrites(shadow_settings::Bool)
+    normal = shadow_settings ?
+        "vec3 shadowN=safeNormal(vNormal); if(!gl_FrontFacing) shadowN=-shadowN; gShadowN=shadowN; " : ""
+    return (
+        "void main(){ if(clipped(vWorld)) discard; vec2 uv=" =>
+            "void main(){ if(uMaterialMode!=8&&clipped(vWorld)) discard; vec2 uv=",
+        "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){" =>
+            "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==8){ " * normal *
+            "float shadowMask=1.0; if(uShadowCount>0) shadowMask*=shadowFor(uShadowKind[0],uShadowLightIndex[0],vWorld); " *
+            "if(uShadowCount>1) shadowMask*=shadowFor(uShadowKind[1],uShadowLightIndex[1],vWorld); " *
+            "gl_FragColor=vec4(fogOutput(uColor,viewDistance),uOpacity*(1.0-shadowMask)); return; } if(uMaterialMode==1){",
+        "(o.materialType===\"phong\"?7:0)" =>
+            "(o.materialType===\"phong\"?7:(o.materialType===\"shadow\"?8:0))",
+    )
+end
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
                                  zero_length_clips=false)
@@ -6865,6 +6897,7 @@ mutable struct _WebViewerFeatureScan
     light_probes::Bool
     shadow_settings::Bool
     dfg_lut::Bool
+    shadow_material::Bool
     const textures::_WebTextureRegistry
 end
 
@@ -6873,7 +6906,7 @@ end
 # including LOD levels, so it may include a group the page leaves unused but never
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
-    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
+    scan = _WebViewerFeatureScan(false, false, false, false, _web_texture_registry())
     camera_offsets = false
     bezier = zero_length = false
     for case in cases
@@ -6891,7 +6924,8 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            bezier_tracks=bezier, zero_length_clips=zero_length)
+            bezier_tracks=bezier, zero_length_clips=zero_length,
+            shadow_material=scan.shadow_material)
 end
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
@@ -6935,6 +6969,7 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         end
     elseif mat isa AbstractMaterial
         triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        mat isa ShadowMaterial && (scan.shadow_material = true)
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -6954,6 +6989,7 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = false
+    shadow_material = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6973,6 +7009,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         for obj in _web_json_list(case, "objects")
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
+                (shadow_material = true)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
@@ -6987,7 +7025,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length)
+            zero_length_clips=zero_length, shadow_material=shadow_material)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
