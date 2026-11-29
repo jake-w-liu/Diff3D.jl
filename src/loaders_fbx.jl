@@ -786,6 +786,8 @@ mutable struct _FBXState
     vertex_colors::Base.IdSet{Any}                  # materials createMesh turns vertexColors on
     multi_material::IdDict{AbstractObject3D,Int}    # Group standing for a multi-material Mesh => its part count
     skinned::Vector{Tuple{SkinnedMesh,Any}}         # each SkinnedMesh and its _FBXGeometry
+    texture_source::IdDict{Any,String}              # each built Texture or CubeTexture => its image file, or "embedded"
+    env_source::IdDict{Any,Texture}                 # each environment CubeTexture => the equirectangular Texture
 end
 
 _fbx_objects_of(st::_FBXState, kind::String) = _fbx_get(st.objects, kind)
@@ -1298,20 +1300,327 @@ function _fbx_global_settings!(st::_FBXState)
     return nothing
 end
 
+# ========================== Images and textures ==========================
+
+# An image three.js hands to a texture loader (parseImages and parseImage,
+# FBXLoader.js:269-385): embedded bytes, or a file name under base_path.
+struct _FBXImage
+    name::String                       # the file name (RelativeFilename || Filename)
+    bytes::Union{Nothing,Vector{UInt8}}  # embedded Content, or nothing for a file
+end
+
+# parseImage's MIME type from the extension; nothing for one three.js skips.
+function _fbx_image_extension(name::String)
+    dot = findlast('.', name)
+    ext = lowercase(dot === nothing ? name : name[nextind(name, dot):end])
+    return ext in ("bmp", "jpg", "jpeg", "png", "tif", "tga", "webp") ? ext : nothing
+end
+
+function _fbx_parse_images(st::_FBXState)
+    entries = Tuple{Int64,String}[]
+    blobs = Dict{String,_FBXImage}()
+    for (id, node) in _fbx_object_entries(st, "Video")
+        rel = _fbx_get(node, "RelativeFilename")
+        name = _fbx_truthy(rel) ? rel : _fbx_get(node, "Filename")
+        name isa String || _fbx_error("video $id has no file name")
+        push!(entries, (id, name))
+        content = _fbx_get(node, "Content")
+        bytes = if content isa _FBXBuffer && !isempty(content.data)
+            content.data
+        elseif content isa String && !isempty(content)
+            try
+                _gltf_base64_decode_strict(content)
+            catch err
+                # _gltf_base64_decode_strict reports bad base64 with error().
+                err isa ErrorException || rethrow()
+                _fbx_error("video $id Content is not valid base64")
+            end
+        else
+            nothing
+        end
+        bytes === nothing && continue
+        # parseImage returns undefined for other extensions; the blob entry is then undefined.
+        _fbx_image_extension(name) === nothing && (delete!(blobs, name); continue)
+        blobs[name] = _FBXImage(name, bytes)
+    end
+    images = Dict{Int64,_FBXImage}()
+    for (id, name) in entries
+        images[id] = get(blobs, name, _FBXImage(String(last(split(name, '\\'))), nothing))
+    end
+    return images
+end
+
+# A Texture node (parseTexture, FBXLoader.js:411-499). three.js decodes the
+# image asynchronously; Diff3D decodes it when a material uses the texture,
+# with the colour space the materials gave it (they set it on the shared
+# texture object, so sRGB wins once any material uses it as a colour map).
+mutable struct _FBXTexture
+    id::Int64
+    image::Union{Nothing,_FBXImage}
+    wrap_s::Symbol
+    wrap_t::Symbol
+    repeat::Vec2{Float64}
+    offset::Vec2{Float64}
+    srgb::Bool
+    built::Union{Nothing,Texture}
+    cube::Union{Nothing,CubeTexture}
+end
+
+# Two numbers of a texture Scaling or Translation. An ASCII file keeps a
+# "Vector" property as the text "x,y,z", which three.js indexes by character;
+# Diff3D reads the numbers, as FBX defines them.
+function _fbx_vec2_value(v, what::String)
+    vals = v isa AbstractString ? _fbx_parse_number_array(v) : v
+    (vals isa AbstractVector && length(vals) >= 2 && all(x -> x isa Real && !(x isa Bool) && isfinite(x), view(vals, 1:2))) ||
+        _fbx_error("$what is not two finite numbers (got $(repr(v)))")
+    return Vec2(Float64(vals[1]), Float64(vals[2]))
+end
+
+function _fbx_parse_textures(st::_FBXState, images)
+    out = Dict{Int64,_FBXTexture}()
+    for (id, node) in _fbx_object_entries(st, "Texture")
+        what = "texture $id"
+        _fbx_get(node, "FileName") isa String || _fbx_error("$what has no FileName")
+        conn = _fbx_conn(st, id, what)
+        image = isempty(conn.children) ? nothing : get(images, conn.children[1].id, nothing)
+        wrap(key) = (p = _fbx_get(node, key); p === nothing || _fbx_is(_fbx_pvalue(node, key), 0)) ? :repeat : :clamp
+        repeat = _fbx_has(node, "Scaling") ? _fbx_vec2_value(_fbx_pvalue(node, "Scaling"), "$what Scaling") : Vec2(1.0, 1.0)
+        offset = _fbx_has(node, "Translation") ? _fbx_vec2_value(_fbx_pvalue(node, "Translation"), "$what Translation") : Vec2(0.0, 0.0)
+        out[id] = _FBXTexture(id, image, wrap("WrapModeU"), wrap("WrapModeV"), repeat, offset, false, nothing, nothing)
+    end
+    return out
+end
+
+function _fbx_decode_image(st::_FBXState, img::_FBXImage, what::String)
+    bytes = img.bytes
+    source = bytes === nothing ? img.name : "embedded"
+    if bytes === nothing
+        path = normpath(st.base_path * "/" * img.name)
+        isfile(path) || _fbx_error("$what image \"$(img.name)\" was not found at $path")
+        bytes = try
+            read(path)
+        catch err
+            err isa SystemError || rethrow()
+            _fbx_error("$what image \"$(img.name)\" could not be read: $(sprint(showerror, err))")
+        end
+    end
+    data = if _fbx_image_extension(img.name) == "tga" && !_is_png_bytes(bytes) && !_is_jpeg_bytes(bytes)
+        _fmt_rethrow_as_argument(() -> _decode_tga(bytes), "FBX: $what image \"$(img.name)\"")
+    else
+        (_is_png_bytes(bytes) || _is_jpeg_bytes(bytes)) ||
+            _fbx_error("$what image \"$(img.name)\" is not a PNG, JPEG or TGA image (Diff3D decodes no other kind)")
+        _fmt_rethrow_as_argument(() -> _decode_image_bytes(bytes, img.name), "FBX: $what image \"$(img.name)\"")
+    end
+    return data, source
+end
+
+# The Diff3D texture for a material slot, built once per Texture node.
+function _fbx_texture(st::_FBXState, t::_FBXTexture)
+    t.built === nothing || return t.built
+    what = "texture $(t.id)"
+    # loadTexture's placeholder (487-488) has no image to draw.
+    t.image === nothing && _fbx_error("$what has no image (its first child is not a Video)")
+    data, source = _fbx_decode_image(st, t.image, what)
+    tex = _fmt_with_context("FBX: $what") do
+        Texture(data; wrap_s=t.wrap_s, wrap_t=t.wrap_t, filter=:bilinear, min_filter=:linear_mipmap_linear,
+                mag_filter=:linear, colorspace=t.srgb ? :srgb : :linear, offset=t.offset, repeat=t.repeat)
+    end
+    generate_mipmaps!(tex)
+    st.texture_source[tex] = source
+    t.built = tex
+    return tex
+end
+
+# envMap with EquirectangularReflectionMapping: WebGLRenderer turns it into a
+# cube map whose faces are image.height pixels (WebGLCubeMaps, built
+# three.module.js:3890); Diff3D materials take a CubeTexture.
+function _fbx_env_texture(st::_FBXState, t::_FBXTexture)
+    t.cube === nothing || return t.cube
+    tex = _fbx_texture(st, t)
+    cube = _fmt_with_context(() -> equirectangular_to_cubemap(tex; size=size(tex.data, 1)), "FBX: texture $(t.id) as an environment map")
+    st.texture_source[cube] = st.texture_source[tex]
+    st.env_source[cube] = tex
+    t.cube = cube
+    return cube
+end
+
+# ========================== Materials ==========================
+
+const _FBX_SRGB_SLOTS = (:map, :emissive_map, :envmap, :specular_map)
+
+# The texture slot of a material connection (parseParameters, 664-746);
+# nothing for the relationships three.js skips.
+function _fbx_texture_slot(rel)
+    rel == "Bump" && return :bump_map
+    rel == "Maya|TEX_ao_map" && return :ao_map
+    (rel == "DiffuseColor" || rel == "Maya|TEX_color_map") && return :map
+    rel == "DisplacementColor" && return :displacement_map
+    rel == "EmissiveColor" && return :emissive_map
+    (rel == "NormalMap" || rel == "Maya|TEX_normal_map") && return :normal_map
+    rel == "ReflectionColor" && return :envmap
+    rel == "SpecularColor" && return :specular_map
+    (rel == "TransparentColor" || rel == "TransparencyFactor") && return :alpha_map
+    return nothing
+end
+
+# getTexture (753-765): a LayeredTexture stands for its first layer.
+function _fbx_material_texture(st::_FBXState, textures, id::Int64)
+    if _fbx_object(st, "LayeredTexture", id) !== nothing
+        c = _fbx_conn(st, id, "layered texture $id")
+        isempty(c.children) && _fbx_error("layered texture $id has no layers")
+        id = c.children[1].id
+    end
+    return get(textures, id, nothing)
+end
+
+# parseFloat of a property value.
+function _fbx_parse_float_value(v, what::String)
+    x = v isa AbstractString ? _js_parse_float(v) : _fbx_number(v)
+    (x === nothing || isnan(x)) && _fbx_error("$what is not a number (got $(repr(v)))")
+    return x
+end
+
+function _fbx_finite_value(v, what::String)
+    x = _fbx_number(v)
+    (x !== nothing && isfinite(x)) || _fbx_error("$what is not a finite number (got $(repr(v)))")
+    return x
+end
+
+_fbx_ptype(node, key) = (p = _fbx_get(node, key); p isa _FBXObj ? _fbx_get(p, "type") : nothing)
+
+# parseMaterials, parseMaterial and parseParameters (FBXLoader.js:502-750).
+function _fbx_parse_materials(st::_FBXState, textures)
+    nodes = Tuple{Int64,_FBXObj,Symbol,Vector{Tuple{Symbol,_FBXTexture}},Bool}[]
+    for (id, node) in _fbx_object_entries(st, "Material")
+        what = "material $id"
+        # Unused materials, with no connections, are skipped (540-541).
+        haskey(st.conns, id) || continue
+        type = _fbx_get(node, "ShadingModel")
+        type isa _FBXObj && (type = _fbx_get(type, "value"))
+        type isa String || _fbx_error("$what has no ShadingModel")
+        kind = lowercase(type) == "lambert" ? :lambert : :phong
+        slots = Tuple{Symbol,_FBXTexture}[]
+        alpha = false
+        for child in st.conns[id].children
+            slot = _fbx_texture_slot(child.relationship)
+            slot === nothing && continue
+            slot === :alpha_map && (alpha = true)
+            t = _fbx_material_texture(st, textures, child.id)
+            t === nothing && continue          # setValues skips an undefined parameter
+            slot in _FBX_SRGB_SLOTS && (t.srgb = true)
+            push!(slots, (slot, t))
+        end
+        push!(nodes, (id, node, kind, slots, alpha))
+    end
+    out = Dict{Int64,Any}()
+    for (id, node, kind, slots, alpha) in nodes
+        out[id] = _fbx_build_material(st, id, node, kind, slots, alpha)
+    end
+    return out
+end
+
+function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symbol, slots, alpha::Bool)
+    what = "material $id"
+    kw = Dict{Symbol,Any}()
+    has(key) = _fbx_truthy(_fbx_get(node, key))
+    color_of(key) = _fbx_color(_fbx_pvalue(node, key), "$what $key")
+    has("BumpFactor") && (kw[:bump_scale] = _fbx_finite_value(_fbx_pvalue(node, "BumpFactor"), "$what BumpFactor"))
+    if has("Diffuse")
+        kw[:color] = color_of("Diffuse")
+    elseif has("DiffuseColor") && _fbx_ptype(node, "DiffuseColor") in ("Color", "ColorRGB")
+        kw[:color] = color_of("DiffuseColor")
+    end
+    has("DisplacementFactor") && (kw[:displacement_scale] = _fbx_finite_value(_fbx_pvalue(node, "DisplacementFactor"), "$what DisplacementFactor"))
+    if has("Emissive")
+        kw[:emissive] = color_of("Emissive")
+    elseif has("EmissiveColor") && _fbx_ptype(node, "EmissiveColor") in ("Color", "ColorRGB")
+        kw[:emissive] = color_of("EmissiveColor")
+    end
+    has("EmissiveFactor") && (kw[:emissive_intensity] = _fbx_parse_float_value(_fbx_pvalue(node, "EmissiveFactor"), "$what EmissiveFactor"))
+    # Blender's transparency rule (615-639).
+    opacity = 1 - (has("TransparencyFactor") ? _fbx_parse_float_value(_fbx_pvalue(node, "TransparencyFactor"), "$what TransparencyFactor") : 0.0)
+    if opacity == 1 || opacity == 0
+        opacity = has("Opacity") ? _fbx_parse_float_value(_fbx_pvalue(node, "Opacity"), "$what Opacity") : 1.0
+    end
+    transparent = opacity < 1.0 || alpha
+    # Opacity outside [0, 1] draws as its nearest bound in WebGL; Diff3D
+    # materials take only [0, 1].
+    kw[:opacity] = clamp(opacity, 0.0, 1.0)
+    kw[:transparent] = transparent
+    has("ReflectionFactor") && (kw[:reflectivity] = _fbx_finite_value(_fbx_pvalue(node, "ReflectionFactor"), "$what ReflectionFactor"))
+    if kind === :phong
+        has("Shininess") && (kw[:shininess] = _fbx_finite_value(_fbx_pvalue(node, "Shininess"), "$what Shininess"))
+        if has("Specular")
+            kw[:specular] = color_of("Specular")
+        elseif has("SpecularColor") && _fbx_ptype(node, "SpecularColor") == "Color"
+            kw[:specular] = color_of("SpecularColor")
+        end
+    end
+    for (slot, t) in slots
+        if slot === :envmap
+            kw[:envmap] = _fbx_env_texture(st, t)
+        else
+            kind === :lambert && slot === :specular_map &&
+                _fbx_error("$what is a Lambert material with a specular map, which Diff3D's MeshLambertMaterial cannot draw")
+            kw[slot] = _fbx_texture(st, t)
+        end
+    end
+    return _fmt_with_context("FBX: $what") do
+        kind === :lambert ? MeshLambertMaterial(; kw...) : MeshPhongMaterial(; kw...)
+    end
+end
+
+# ========================== Skin binding ==========================
+
+# Object3D.updateMatrixWorld(true) from the stored parent matrixWorld.
+function _fbx_update_world!(st::_FBXState, obj::AbstractObject3D)
+    st.world[obj] = _fbx_world(st, get_parent(obj)) * _fbx_local(obj)
+    foreach(c -> _fbx_update_world!(st, c), get_children(obj))
+    return nothing
+end
+
+# bindSkeleton (FBXLoader.js:1552-1614): bone inverses from the clusters'
+# TransformLink, bound at the mesh's world matrix.
+function _fbx_bind_skeletons!(st::_FBXState, skeletons, geometry_map, index)
+    for skel in skeletons
+        what = "skin $(skel.id)"
+        bones = Bone[]
+        inverses = Mat4{Float64}[]
+        for (i, raw) in enumerate(skel.raw_bones)
+            bone = skel.bones[i]
+            bone === nothing && _fbx_error("$what cluster $(raw.id) is not linked to a bone model")
+            push!(bones, bone)
+            push!(inverses, _fbx_invert(raw.transform_link, "$what cluster $(raw.id) TransformLink"))
+        end
+        for parent in _fbx_conn(st, skel.id, what).parents
+            haskey(geometry_map, parent.id) || continue
+            for gp in _fbx_conn(st, parent.id, "geometry $(parent.id)").parents
+                model = get(index, gp.id, nothing)
+                model === nothing && continue
+                mwhat = "model $(gp.id)"
+                parts = haskey(st.multi_material, model) ? get_children(model)[1:st.multi_material[model]] : AbstractObject3D[model]
+                all(p -> p isa SkinnedMesh, parts) || _fbx_error("$mwhat uses skinned geometry $(parent.id) and is not a mesh")
+                _fbx_update_world!(st, model)
+                bind = st.world[model]
+                _fbx_invert(bind, "$mwhat world matrix (its skin's bind matrix)")
+                # One Skeleton per model (1602), shared by a multi-material model's parts.
+                skeleton = _fmt_with_context(() -> Skeleton(copy(bones), copy(inverses)), "FBX: $what")
+                for p in parts
+                    _fmt_with_context(() -> bind_skeleton!(p, skeleton, bind; calculate_inverses=false), "FBX: $mwhat")
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # ========================== Not read yet ==========================
-# Materials, textures, skin binding and animation follow in later commits;
-# until then a file that has them is rejected.
+# Animation follows in a later commit; until then a file that has it is
+# rejected.
 
 function _fbx_pending(st::_FBXState, kind::String)
     _fbx_objects_of(st, kind) === nothing || _fbx_error("Objects.$kind is not read yet")
     return Dict{Int64,Any}()
-end
-_fbx_parse_images(st::_FBXState) = _fbx_pending(st, "Video")
-_fbx_parse_textures(st::_FBXState, images) = _fbx_pending(st, "Texture")
-_fbx_parse_materials(st::_FBXState, textures) = _fbx_pending(st, "Material")
-function _fbx_bind_skeletons!(st::_FBXState, skeletons, geometry_map, index)
-    isempty(skeletons) || _fbx_error("skins are not read yet")
-    return nothing
 end
 function _fbx_parse_animations(st::_FBXState)
     _fbx_pending(st, "AnimationCurve")
@@ -2143,7 +2452,8 @@ function _fbx_build_state(tree::_FBXObj, base_path::String)
     st = _FBXState(tree, objects, Dict{Int64,_FBXConn}(), base_path, Group(; name=""),
                    IdDict{AbstractObject3D,Int64}(), IdDict{AbstractObject3D,_FBXTransformData}(),
                    IdDict{AbstractObject3D,Mat4{Float64}}(), IdDict{AbstractObject3D,Dict{String,Any}}(),
-                   Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[])
+                   Base.IdSet{Any}(), IdDict{AbstractObject3D,Int}(), Tuple{SkinnedMesh,Any}[],
+                   IdDict{Any,String}(), IdDict{Any,Texture}())
     _fbx_parse_connections!(st)
     images = _fbx_parse_images(st)
     textures = _fbx_parse_textures(st, images)
@@ -2161,6 +2471,25 @@ _fbx_build(tree::_FBXObj, base_path::String) = first(_fbx_build_state(tree, base
 Read an FBX file (binary, version 6400 or later, or ASCII, version 7000 or
 later) as three.js r186 `FBXLoader.parse` does, returning an
 [`FBXAsset`](@ref).
+
+Materials become [`MeshPhongMaterial`](@ref) or [`MeshLambertMaterial`](@ref).
+A mesh drawn with several materials becomes a [`Group`](@ref) holding one
+mesh per material group, where three.js uses one mesh with a material
+array. Images embedded in the file (`Video` `Content`) are decoded directly.
+External images are read from `base_path` joined with the file name three.js
+uses: the part after the last backslash. Diff3D decodes PNG, JPEG and TGA
+images. An environment map (`ReflectionColor`) is converted from
+equirectangular to a [`CubeTexture`](@ref) whose faces are the image height,
+as WebGLRenderer does. Skinned meshes are bound with bone inverses taken
+from the clusters' `TransformLink`, at the mesh's world matrix.
+
+Material, texture and geometry names are not kept, because Diff3D's
+materials, textures and geometries have no name.
+
+Throws `ArgumentError` for a file that is malformed or truncated. It also
+throws for anything three.js would build with undefined or NaN values, and
+for anything Diff3D cannot draw. Examples: a texture whose image is missing
+or in another format, and a Lambert material with a specular map.
 """
 function parse_fbx(bytes::AbstractVector{UInt8}; base_path::AbstractString=".")
     tree = _fbx_parse_tree(Vector{UInt8}(bytes))

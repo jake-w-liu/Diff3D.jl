@@ -273,16 +273,56 @@ js_json(v) = (io = IOBuffer(); js_json(io, v); String(take!(io)))
 # A Group standing for a three.js multi-material Mesh dumps as that Mesh:
 # its parts' geometries joined, one material per draw group.
 function fbx_typename(o, st)
-    haskey(st.multi_material, o) && return "Mesh"
+    haskey(st.multi_material, o) && return get_children(o)[1] isa SkinnedMesh ? "SkinnedMesh" : "Mesh"
     o isa Group ? "Group" : o isa Bone ? "Bone" : o isa PerspectiveCamera ? "PerspectiveCamera" :
     o isa PointLight ? "PointLight" : o isa DirectionalLight ? "DirectionalLight" : o isa SpotLight ? "SpotLight" :
     o isa AmbientLight ? "AmbientLight" : o isa SkinnedMesh ? "SkinnedMesh" : o isa Mesh ? "Mesh" :
     o isa LineObject ? "Line" : o isa Object3D ? "Object3D" : string(typeof(o))
 end
 
-fbx_mat_dump(m) = (d = Dict{String,Any}("type" => string(nameof(typeof(m))), "color" => [m.color.r, m.color.g, m.color.b],
-                                        "vertexColors" => hasproperty(m, :vertex_colors) ? m.vertex_colors : false);
-                   m isa LineBasicMaterial && (d["linewidth"] = m.linewidth); d)
+# scene4.mjs's material dump: every parameter parseParameters sets, and for
+# each map the texture's file (or "embedded"), wrapping, repeat, offset,
+# colour space and mapping (three.js constants: RepeatWrapping 1000,
+# ClampToEdgeWrapping 1001, UVMapping 300, EquirectangularReflectionMapping 303).
+function fbx_tex_dump(t, st)
+    t === nothing && return nothing
+    mapping = 300.0
+    if t isa CubeTexture
+        mapping = 303.0
+        url = st.texture_source[t]
+        t = st.env_source[t]
+    else
+        url = st.texture_source[t]
+    end
+    wrap(w) = w === :repeat ? 1000.0 : 1001.0
+    return Dict{String,Any}("url" => url, "wrapS" => wrap(t.wrap_s), "wrapT" => wrap(t.wrap_t),
+                            "repeat" => [t.repeat.x, t.repeat.y], "offset" => [t.offset.x, t.offset.y],
+                            "colorSpace" => t.colorspace === :srgb ? "srgb" : "", "mapping" => mapping)
+end
+
+const FBX_MAP_FIELDS = ("map" => :map, "bumpMap" => :bump_map, "aoMap" => :ao_map, "displacementMap" => :displacement_map,
+                        "emissiveMap" => :emissive_map, "normalMap" => :normal_map, "envMap" => :envmap,
+                        "specularMap" => :specular_map, "alphaMap" => :alpha_map)
+
+function fbx_mat_dump(m, st)
+    rgb(c) = [c.r, c.g, c.b]
+    field(k) = hasproperty(m, k) ? getproperty(m, k) : nothing
+    d = Dict{String,Any}("type" => string(nameof(typeof(m))), "color" => rgb(m.color),
+                         "vertexColors" => hasproperty(m, :vertex_colors) ? m.vertex_colors : false,
+                         "opacity" => m.opacity, "transparent" => hasproperty(m, :transparent) ? m.transparent : false)
+    m isa LineBasicMaterial && (d["linewidth"] = m.linewidth)
+    d["emissive"] = hasproperty(m, :emissive) ? rgb(m.emissive) : nothing
+    d["specular"] = hasproperty(m, :specular) ? rgb(m.specular) : nothing
+    d["emissiveIntensity"] = field(:emissive_intensity)
+    d["reflectivity"] = field(:reflectivity)
+    d["bumpScale"] = field(:bump_scale)
+    d["displacementScale"] = field(:displacement_scale)
+    d["shininess"] = field(:shininess)
+    for (k, f) in FBX_MAP_FIELDS
+        d[k] = fbx_tex_dump(field(f), st)
+    end
+    return d
+end
 
 function fbx_geo_dump(geos, multi::Bool)
     joined(f) = reduce(vcat, (collect(Float64, f(g)) for g in geos); init=Float64[])
@@ -336,19 +376,30 @@ function fbx_obj_dump(o, asset, st, pw=Mat4())
         d["fov"] = rad2deg(o.fov); d["aspect"] = o.aspect; d["near"] = o.near; d["far"] = o.far
     end
     kids = get_children(o)
+    kids_all = kids
     nparts = get(st.multi_material, o, 0)
     if nparts > 0
         parts = kids[1:nparts]
         d["geometry"] = fbx_geo_dump([p.geometry for p in parts], true)
-        d["material"] = Any[fbx_mat_dump(p.material) for p in parts]
+        d["material"] = Any[fbx_mat_dump(p.material, st) for p in parts]
         d["morphNames"] = parts[1].morph_target_names
         d["morphTargetInfluences"] = parts[1].morph_target_influences
         kids = kids[(nparts + 1):end]
     elseif o isa Mesh || o isa SkinnedMesh || o isa LineObject
         d["geometry"] = fbx_geo_dump([o.geometry], false)
-        d["material"] = fbx_mat_dump(o.material)
+        d["material"] = fbx_mat_dump(o.material, st)
         d["morphNames"] = o.morph_target_names
         d["morphTargetInfluences"] = o.morph_target_influences
+    end
+    skinned = nparts > 0 ? kids_all[1:nparts] : (o isa SkinnedMesh ? [o] : [])
+    if !isempty(skinned) && all(p -> p isa SkinnedMesh, skinned)
+        attrs = d["geometry"]["attributes"]
+        attrs["skinIndex"] = Dict{String,Any}("itemSize" => 4, "array" => Float64[x - 1 for p in skinned for i in p.skin_indices for x in i])
+        attrs["skinWeight"] = Dict{String,Any}("itemSize" => 4, "array" => Float64[x for p in skinned for w in p.skin_weights for x in w])
+        sm = skinned[1]
+        d["bindMatrix"] = collect(Float64, sm.bind_matrix.e)
+        d["skeleton"] = Dict{String,Any}("bones" => Any[b.name for b in sm.skeleton.bones],
+                                         "boneInverses" => Any[collect(Float64, m.e) for m in sm.skeleton.bind_inverses])
     end
     d["children"] = Any[fbx_obj_dump(c, asset, st, W) for c in kids]
     return d
@@ -356,8 +407,8 @@ end
 
 fbx_anim_dump(asset) = Any[]
 
-function fbx_dump_asset(bytes)
-    asset, st = Diff3D._fbx_build_state(Diff3D._fbx_parse_tree(Vector{UInt8}(bytes)), "/base/")
+function fbx_dump_asset(bytes; base="/base/")
+    asset, st = Diff3D._fbx_build_state(Diff3D._fbx_parse_tree(Vector{UInt8}(bytes)), base)
     return Dict{String,Any}("scene" => fbx_obj_dump(asset.scene, asset, st), "animations" => fbx_anim_dump(asset))
 end
 
@@ -1124,7 +1175,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.groups[2]" => Float64[24.0, 6.0, 1.0],
         "\$.scene.children[0].geometry.groups[3]" => Float64[30.0, 6.0, 0.0],
         "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
         "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "MeshPhongMaterial",
         "\$.scene.children[0].material.vertexColors" => true,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
@@ -1150,7 +1219,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[1].geometry.groups[2]" => Float64[24.0, 6.0, 1.0],
         "\$.scene.children[1].geometry.groups[3]" => Float64[30.0, 6.0, 0.0],
         "\$.scene.children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[1].material.alphaMap" => "null",
+        "\$.scene.children[1].material.aoMap" => "null",
+        "\$.scene.children[1].material.bumpMap" => "null",
+        "\$.scene.children[1].material.bumpScale" => 1.0,
         "\$.scene.children[1].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[1].material.displacementMap" => "null",
+        "\$.scene.children[1].material.displacementScale" => 1.0,
+        "\$.scene.children[1].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material.emissiveMap" => "null",
+        "\$.scene.children[1].material.envMap" => "null",
+        "\$.scene.children[1].material.map" => "null",
+        "\$.scene.children[1].material.normalMap" => "null",
+        "\$.scene.children[1].material.opacity" => 1.0,
+        "\$.scene.children[1].material.reflectivity" => 1.0,
+        "\$.scene.children[1].material.shininess" => 30.0,
+        "\$.scene.children[1].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material.specularMap" => "null",
+        "\$.scene.children[1].material.transparent" => false,
         "\$.scene.children[1].material.type" => "MeshPhongMaterial",
         "\$.scene.children[1].material.vertexColors" => true,
         "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1183,7 +1270,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.groups[2]" => Float64[24.0, 6.0, 1.0],
         "\$.scene.children[0].geometry.groups[3]" => Float64[30.0, 6.0, 0.0],
         "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
         "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "MeshPhongMaterial",
         "\$.scene.children[0].material.vertexColors" => true,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
@@ -1209,7 +1314,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[1].geometry.groups[2]" => Float64[24.0, 6.0, 1.0],
         "\$.scene.children[1].geometry.groups[3]" => Float64[30.0, 6.0, 0.0],
         "\$.scene.children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[1].material.alphaMap" => "null",
+        "\$.scene.children[1].material.aoMap" => "null",
+        "\$.scene.children[1].material.bumpMap" => "null",
+        "\$.scene.children[1].material.bumpScale" => 1.0,
         "\$.scene.children[1].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[1].material.displacementMap" => "null",
+        "\$.scene.children[1].material.displacementScale" => 1.0,
+        "\$.scene.children[1].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material.emissiveMap" => "null",
+        "\$.scene.children[1].material.envMap" => "null",
+        "\$.scene.children[1].material.map" => "null",
+        "\$.scene.children[1].material.normalMap" => "null",
+        "\$.scene.children[1].material.opacity" => 1.0,
+        "\$.scene.children[1].material.reflectivity" => 1.0,
+        "\$.scene.children[1].material.shininess" => 30.0,
+        "\$.scene.children[1].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material.specularMap" => "null",
+        "\$.scene.children[1].material.transparent" => false,
         "\$.scene.children[1].material.type" => "MeshPhongMaterial",
         "\$.scene.children[1].material.vertexColors" => true,
         "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1232,7 +1355,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.attributes.position.itemSize" => 3.0,
         "\$.scene.children[0].geometry.groups#" => 0.0,
         "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
         "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "MeshPhongMaterial",
         "\$.scene.children[0].material.vertexColors" => false,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1258,7 +1399,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.groups[1]" => Float64[6.0, 3.0, 1.0],
         "\$.scene.children[0].geometry.groups[2]" => Float64[9.0, 6.0, 0.0],
         "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
         "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "MeshPhongMaterial",
         "\$.scene.children[0].material.vertexColors" => false,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1281,7 +1440,25 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.morph#" => 2.0,
         "\$.scene.children[0].geometry.morph[0]" => Float64[0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.6000000238418579, 0.4000000059604645, -0.20000000298023224, 0.6000000238418579, 0.4000000059604645, -0.20000000298023224, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, -2.0, 0.0, -0.2469135820865631, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, -0.2469135820865631, 0.0, 0.0, 0.0, 0.6000000238418579, 0.4000000059604645, -0.20000000298023224, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, -0.2469135820865631, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, -0.2469135820865631, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6000000238418579, 0.4000000059604645, -0.20000000298023224, 0.0, 0.0, 0.0],
         "\$.scene.children[0].geometry.morph[1]" => Float64[0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0],
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
         "\$.scene.children[0].material.color" => Float64[0.6038273388475408, 0.6038273388475408, 0.6038273388475408],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "MeshPhongMaterial",
         "\$.scene.children[0].material.vertexColors" => false,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1304,8 +1481,26 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[0].geometry.attributes.position.itemSize" => 3.0,
         "\$.scene.children[0].geometry.groups#" => 0.0,
         "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => "null",
         "\$.scene.children[0].material.color" => Float64[0.033104766565152086, 0.0, 1.0],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => "null",
+        "\$.scene.children[0].material.emissive" => "null",
+        "\$.scene.children[0].material.emissiveIntensity" => "null",
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
         "\$.scene.children[0].material.linewidth" => 1.0,
+        "\$.scene.children[0].material.map" => "null",
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => "null",
+        "\$.scene.children[0].material.shininess" => "null",
+        "\$.scene.children[0].material.specular" => "null",
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
         "\$.scene.children[0].material.type" => "LineBasicMaterial",
         "\$.scene.children[0].material.vertexColors" => false,
         "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1319,8 +1514,26 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.children[1].geometry.attributes.position.itemSize" => 3.0,
         "\$.scene.children[1].geometry.groups#" => 0.0,
         "\$.scene.children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[1].material.alphaMap" => "null",
+        "\$.scene.children[1].material.aoMap" => "null",
+        "\$.scene.children[1].material.bumpMap" => "null",
+        "\$.scene.children[1].material.bumpScale" => "null",
         "\$.scene.children[1].material.color" => Float64[0.033104766565152086, 0.0, 1.0],
+        "\$.scene.children[1].material.displacementMap" => "null",
+        "\$.scene.children[1].material.displacementScale" => "null",
+        "\$.scene.children[1].material.emissive" => "null",
+        "\$.scene.children[1].material.emissiveIntensity" => "null",
+        "\$.scene.children[1].material.emissiveMap" => "null",
+        "\$.scene.children[1].material.envMap" => "null",
         "\$.scene.children[1].material.linewidth" => 1.0,
+        "\$.scene.children[1].material.map" => "null",
+        "\$.scene.children[1].material.normalMap" => "null",
+        "\$.scene.children[1].material.opacity" => 1.0,
+        "\$.scene.children[1].material.reflectivity" => "null",
+        "\$.scene.children[1].material.shininess" => "null",
+        "\$.scene.children[1].material.specular" => "null",
+        "\$.scene.children[1].material.specularMap" => "null",
+        "\$.scene.children[1].material.transparent" => false,
         "\$.scene.children[1].material.type" => "LineBasicMaterial",
         "\$.scene.children[1].material.vertexColors" => false,
         "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
@@ -1340,6 +1553,676 @@ const FBX_GEOMETRY_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
         "\$.scene.name" => "N",
         "\$.scene.type" => "Group",
         "\$.scene.userData.originalName" => "N",
+    ],
+)
+
+
+# ---- stage 4 fixtures: materials, textures, images and skins ----
+# Small PNG images (Diff3D's own encoder) for embedded and external textures.
+fbx_test_image(h, w, seed) = [round(((r * 7 + c * 13 + ch * 5 + seed) % 17) / 16; digits=4) for r in 1:h, c in 1:w, ch in 1:3]
+const FBX_EMBEDDED_PNG = Diff3D._png_encode_bytes(fbx_test_image(2, 4, 1))
+const FBX_EXTERNAL_PNG = Diff3D._png_encode_bytes(fbx_test_image(4, 8, 2))
+
+FVideo(id, name, children...) = FNode("Video", Int64(id), FName("Video", name), "Clip";
+                                      children=FNodeT[FNode("Type", "Clip"), children...])
+FTex(id, name, filename, props...) =
+    FNode("Texture", Int64(id), FName("Texture", name), "";
+          children=FNodeT[FNode("Type", "TextureVideoClip"), FNode("Version", Int32(202)), P70(props...),
+                          FNode("FileName", filename), FNode("RelativeFilename", filename)])
+FMat(id, name, shading, props...) =
+    FNode("Material", Int64(id), FName("Material", name), "";
+          children=FNodeT[FNode("Version", Int32(102)), (shading === nothing ? FNodeT[] : FNodeT[FNode("ShadingModel", shading)])...,
+                          P70(props...)])
+FVec(name, x, y, z) = FP(name, "Vector", "", "A", Float64(x), Float64(y), Float64(z))   # a texture's Scaling and Translation
+
+# Three materials on one cube (a three.js material array, a Diff3D Group of
+# three meshes) and the Lambert one shared with a second, colourless mesh;
+# every texture relationship parseParameters reads, a LayeredTexture, an
+# embedded and an external image, an image name shared with an embedded one
+# and an unused material and texture.
+function fbx_material_scene()
+    plane = FGeo(11, "Plane", FA("Vertices", Float64[0, 0, 0, 1, 0, 0, 0, 1, 0]), FA("PolygonVertexIndex", Int32[0, 1, ~2]))
+    phong = FMat(200, "Phong", "phong", FV3("Diffuse", 0.8, 0.2, 0.1), FCol("DiffuseColor", 0.1, 0.1, 0.1),
+                 FV3("Emissive", 0.1, 0.3, 0.5), FD("EmissiveFactor", 0.75), FV3("Specular", 0.5, 0.6, 0.7),
+                 FD("Shininess", 42.5), FD("ReflectionFactor", 0.3), FD("TransparencyFactor", 0.25),
+                 FD("BumpFactor", 0.6), FD("DisplacementFactor", 2.5))
+    lambert = FMat(201, "Lambert", "Lambert", FCol("DiffuseColor", 0.2, 0.4, 0.6),
+                   FP("EmissiveColor", "ColorRGB", "Color", "", 0.05, 0.0, 0.02), FD("Opacity", 0.5),
+                   FD("Shininess", 50), FD("ReflectionFactor", 0.9), FV3("Specular", 1, 0, 0))
+    other = FMat(202, "Other", nothing, FP("ShadingModel", "KString", "", "", "unknown"),
+                 FCol("SpecularColor", 0.9, 0.8, 0.7), FD("TransparencyFactor", 1.0), FD("Opacity", 0.8))
+    unused = FMat(203, "Unused", "phong", FP("Opacity", "KString", "", "", "x"))   # skipped unread (540-541)
+    objects = FNodeT[FModel(1, "Cube", "Mesh"), FModel(2, "Plane", "Mesh", FV("Lcl Translation", 3, 0, 0)),
+        FGeo(10, "CubeGeo", FA("Vertices", FBX_CUBE_VERTICES), FA("PolygonVertexIndex", FBX_CUBE_POLYGONS),
+             FLayer("LayerElementColor", 0, "ByPolygonVertex", "IndexToDirect",
+                    FA("Colors", abs.(fbx_unit_values(16, 4))), FA("ColorIndex", Int32[k % 4 for k in 0:23])),
+             FLayer("LayerElementUV", 0, "ByPolygonVertex", "IndexToDirect", FA("UV", fbx_unit_values(20, 2)),
+                    FA("UVIndex", Int32[(k * 7) % 10 for k in 0:23])),
+             FLayer("LayerElementMaterial", 0, "ByPolygon", "IndexToDirect", FA("Materials", Int32[0, 0, 1, 1, 2, 0]))),
+        plane, phong, lambert, other, unused,
+        FVideo(400, "Embedded", FNode("RelativeFilename", "emb.png"), FNode("Filename", "C:\\art\\emb.png"), FNode("Content", FRaw(FBX_EMBEDDED_PNG))),
+        FVideo(401, "External", FNode("RelativeFilename", ""), FNode("Filename", "C:\\art\\tex\\ext.png")),
+        FVideo(402, "SameName", FNode("RelativeFilename", "emb.png")),
+        FTex(300, "Diffuse", "emb.png", FE("WrapModeU", 1), FE("WrapModeV", 0), FVec("Scaling", 2, 3, 1), FVec("Translation", 0.5, 0.25, 0)),
+        FTex(301, "Height", "ext.png", FE("WrapModeV", 2)),
+        FTex(302, "Spec", "emb.png"),
+        FTex(303, "Env", "ext.png"),
+        FTex(304, "Placeholder", "none.png"),
+        FNode("LayeredTexture", Int64(350), FName("LayeredTexture", "Layers"), ""; children=FNodeT[FNode("Version", Int32(101))])]
+    conns = FNodeT[FC("OO", 1, 0), FC("OO", 2, 0), FC("OO", 10, 1), FC("OO", 11, 2),
+                   FC("OO", 200, 1), FC("OO", 201, 1), FC("OO", 202, 1), FC("OO", 201, 2),
+                   FC("OO", 400, 300), FC("OO", 401, 301), FC("OO", 402, 302), FC("OO", 401, 303), FC("OO", 300, 350),
+                   FC("OP", 300, 200, "DiffuseColor"), FC("OP", 301, 200, "Bump"), FC("OP", 301, 200, "NormalMap"),
+                   FC("OP", 301, 200, "Maya|TEX_ao_map"), FC("OP", 301, 200, "DisplacementColor"),
+                   FC("OP", 301, 200, "TransparentColor"), FC("OP", 302, 200, "SpecularColor"),
+                   FC("OP", 302, 200, "EmissiveColor"), FC("OP", 301, 200, "AmbientColor"),
+                   FC("OP", 303, 201, "ReflectionColor"), FC("OP", 304, 201, "ShininessExponent"),
+                   FC("OP", 350, 202, "Maya|TEX_color_map"), FC("OP", 300, 202, "Maya|TEX_normal_map"),
+                   FC("OP", 301, 202, "TransparencyFactor")]
+    fbx_file(objects, conns)
+end
+
+# A column-major 4x4 matrix: rotation about X by `deg`, then translation.
+function fbx_link(deg, tx, ty, tz)
+    c, s = cosd(deg), sind(deg)
+    Float64[1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, tx, ty, tz, 1]
+end
+
+# A two-bone skin on a cube drawn with two materials (a Group of two
+# SkinnedMeshes sharing one Skeleton in Diff3D), used by two models.
+function fbx_skin_scene()
+    cluster(id, name, idx, w, link) =
+        FNode("Deformer", Int64(id), FName("SubDeformer", name), "Cluster";
+              children=FNodeT[FNode("Version", Int32(100)), FA("Indexes", Int32.(idx)), FA("Weights", Float64.(w)),
+                              FA("Transform", fbx_link(0, 0, 0, 0)), FA("TransformLink", link)])
+    objects = FNodeT[
+        FModel(1, "Rig", "Null", FV("Lcl Translation", 0, 1, 0), FV("Lcl Rotation", 0, 30, 0)),
+        FModel(2, "Hip", "LimbNode", FV("Lcl Translation", 0, 0.5, 0)),
+        FModel(3, "Knee", "LimbNode", FV("Lcl Translation", 0, -1, 0), FV("Lcl Rotation", 20, 0, 0)),
+        FModel(4, "Body", "Mesh", FV("Lcl Translation", 0.2, 0, 0), FV("Lcl Scaling", 1.5, 1.5, 1.5)),
+        FModel(5, "Copy", "Mesh", FV("Lcl Translation", -3, 0, 0)),
+        FGeo(10, "SkinGeo", FA("Vertices", FBX_CUBE_VERTICES), FA("PolygonVertexIndex", FBX_CUBE_POLYGONS),
+             FLayer("LayerElementMaterial", 0, "ByPolygon", "IndexToDirect", FA("Materials", Int32[0, 0, 1, 1, 0, 1]))),
+        FMat(200, "A", "phong", FCol("DiffuseColor", 1, 0, 0)), FMat(201, "B", "lambert", FCol("DiffuseColor", 0, 1, 0)),
+        FNode("Deformer", Int64(20), FName("Deformer", "Skin"), "Skin"; children=FNodeT[FNode("Version", Int32(101))]),
+        cluster(21, "HipCluster", [0, 1, 2, 3, 4, 5], [1, 1, 0.5, 0.5, 0.25, 0], fbx_link(0, 0, 1.5, 0)),
+        cluster(22, "KneeCluster", [2, 3, 4, 5, 6], [0.5, 0.5, 0.75, 1, 1], fbx_link(20, 0, 0.5, 0.1))]
+    conns = FNodeT[FC("OO", 1, 0), FC("OO", 2, 1), FC("OO", 3, 2), FC("OO", 4, 1), FC("OO", 5, 0),
+                   FC("OO", 10, 4), FC("OO", 10, 5), FC("OO", 200, 4), FC("OO", 201, 4), FC("OO", 200, 5), FC("OO", 201, 5),
+                   FC("OO", 20, 10), FC("OO", 21, 20), FC("OO", 22, 20), FC("OO", 2, 21), FC("OO", 3, 22)]
+    fbx_file(objects, conns)
+end
+
+# A one-triangle mesh with one material, for the rejection tests.
+function fbx_bad_material(mat, extra_objects=FNodeT[], extra_conns=FNodeT[])
+    fbx_file(FNodeT[FModel(1, "M", "Mesh"),
+                    FGeo(10, "G", FA("Vertices", Float64[0, 0, 0, 1, 0, 0, 0, 1, 0]), FA("PolygonVertexIndex", Int32[0, 1, ~2])),
+                    mat, extra_objects...],
+             FNodeT[FC("OO", 1, 0), FC("OO", 10, 1), FC("OO", 200, 1), extra_conns...])
+end
+fbx_textured(video_children, rel="DiffuseColor"; shading="phong", filename="t.png") =
+    fbx_bad_material(FMat(200, "M", shading), FNodeT[FVideo(400, "V", video_children...), FTex(300, "T", filename)],
+                     FNodeT[FC("OO", 400, 300), FC("OP", 300, 200, rel)])
+
+# three.js r186 output (scene.mjs) for the fixtures above.
+const FBX_MATERIAL_ORACLE = Dict{String,Vector{Pair{String,Any}}}(
+    "materials.fbx" => Pair{String,Any}[
+        "\$.animations#" => 0.0,
+        "\$.scene.children#" => 2.0,
+        "\$.scene.children[0].children#" => 0.0,
+        "\$.scene.children[0].geometry.attributes.color.array" => Float64[0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993, 0.9497978687286377, 0.8955414295196533, 0.24246846139431, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.007663476746529341, 0.18314816057682037, 0.26841995120048523, 0.865131676197052, 0.10721822828054428, 0.9045265316963196, 0.6400353312492371, 0.00881143007427454, 0.6625314950942993],
+        "\$.scene.children[0].geometry.attributes.color.itemSize" => 3.0,
+        "\$.scene.children[0].geometry.attributes.position.array" => Float64[1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        "\$.scene.children[0].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[0].geometry.attributes.uv.array" => Float64[-0.6067000031471252, 0.900600016117096, 0.38280001282691956, -0.2709999978542328, 0.5364000201225281, 0.8342000246047974, 0.5364000201225281, 0.8342000246047974, 0.14830000698566437, -0.39570000767707825, -0.6067000031471252, 0.900600016117096, -0.5855000019073486, -0.11969999969005585, -0.9352999925613403, 0.9919999837875366, -0.32829999923706055, -0.6607999801635742, -0.32829999923706055, -0.6607999801635742, 0.7164999842643738, 0.41260001063346863, -0.5855000019073486, -0.11969999969005585, 0.5364000201225281, 0.8342000246047974, 0.14830000698566437, -0.39570000767707825, 0.03750000149011612, 0.07360000163316727, 0.03750000149011612, 0.07360000163316727, -0.9424999952316284, 0.5497000217437744, 0.5364000201225281, 0.8342000246047974, -0.32829999923706055, -0.6607999801635742, 0.7164999842643738, 0.41260001063346863, -0.6067000031471252, 0.900600016117096, -0.6067000031471252, 0.900600016117096, 0.38280001282691956, -0.2709999978542328, -0.32829999923706055, -0.6607999801635742, 0.03750000149011612, 0.07360000163316727, -0.9424999952316284, 0.5497000217437744, -0.5855000019073486, -0.11969999969005585, -0.5855000019073486, -0.11969999969005585, -0.9352999925613403, 0.9919999837875366, 0.03750000149011612, 0.07360000163316727, -0.6067000031471252, 0.900600016117096, 0.38280001282691956, -0.2709999978542328, 0.5364000201225281, 0.8342000246047974, 0.5364000201225281, 0.8342000246047974, 0.14830000698566437, -0.39570000767707825, -0.6067000031471252, 0.900600016117096],
+        "\$.scene.children[0].geometry.attributes.uv.itemSize" => 2.0,
+        "\$.scene.children[0].geometry.groups#" => 4.0,
+        "\$.scene.children[0].geometry.groups[0]" => Float64[0.0, 12.0],
+        "\$.scene.children[0].geometry.groups[1]" => Float64[12.0, 12.0],
+        "\$.scene.children[0].geometry.groups[2]" => Float64[24.0, 6.0],
+        "\$.scene.children[0].geometry.groups[3]" => Float64[30.0, 6.0],
+        "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material#" => 4.0,
+        "\$.scene.children[0].material[0].alphaMap.colorSpace" => "",
+        "\$.scene.children[0].material[0].alphaMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].alphaMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].alphaMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].alphaMap.url" => "ext.png",
+        "\$.scene.children[0].material[0].alphaMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].alphaMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[0].aoMap.colorSpace" => "",
+        "\$.scene.children[0].material[0].aoMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].aoMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].aoMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].aoMap.url" => "ext.png",
+        "\$.scene.children[0].material[0].aoMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].aoMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[0].bumpMap.colorSpace" => "",
+        "\$.scene.children[0].material[0].bumpMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].bumpMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].bumpMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].bumpMap.url" => "ext.png",
+        "\$.scene.children[0].material[0].bumpMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].bumpMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[0].bumpScale" => 0.6,
+        "\$.scene.children[0].material[0].color" => Float64[0.6038273388475408, 0.033104766565152086, 0.01002282557165656],
+        "\$.scene.children[0].material[0].displacementMap.colorSpace" => "",
+        "\$.scene.children[0].material[0].displacementMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].displacementMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].displacementMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].displacementMap.url" => "ext.png",
+        "\$.scene.children[0].material[0].displacementMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].displacementMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[0].displacementScale" => 2.5,
+        "\$.scene.children[0].material[0].emissive" => Float64[0.01002282557165656, 0.07323895587043372, 0.2140411404715882],
+        "\$.scene.children[0].material[0].emissiveIntensity" => 0.75,
+        "\$.scene.children[0].material[0].emissiveMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[0].emissiveMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].emissiveMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].emissiveMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].emissiveMap.url" => "embedded",
+        "\$.scene.children[0].material[0].emissiveMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].emissiveMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[0].envMap" => "null",
+        "\$.scene.children[0].material[0].map.colorSpace" => "srgb",
+        "\$.scene.children[0].material[0].map.mapping" => 300.0,
+        "\$.scene.children[0].material[0].map.offset" => Float64[0.5, 0.25],
+        "\$.scene.children[0].material[0].map.repeat" => Float64[2.0, 3.0],
+        "\$.scene.children[0].material[0].map.url" => "embedded",
+        "\$.scene.children[0].material[0].map.wrapS" => 1001.0,
+        "\$.scene.children[0].material[0].map.wrapT" => 1000.0,
+        "\$.scene.children[0].material[0].normalMap.colorSpace" => "",
+        "\$.scene.children[0].material[0].normalMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].normalMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].normalMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].normalMap.url" => "ext.png",
+        "\$.scene.children[0].material[0].normalMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].normalMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[0].opacity" => 0.75,
+        "\$.scene.children[0].material[0].reflectivity" => 0.3,
+        "\$.scene.children[0].material[0].shininess" => 42.5,
+        "\$.scene.children[0].material[0].specular" => Float64[0.2140411404715882, 0.31854677811435356, 0.4479884124320571],
+        "\$.scene.children[0].material[0].specularMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[0].specularMap.mapping" => 300.0,
+        "\$.scene.children[0].material[0].specularMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[0].specularMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[0].specularMap.url" => "embedded",
+        "\$.scene.children[0].material[0].specularMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[0].specularMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[0].transparent" => true,
+        "\$.scene.children[0].material[0].type" => "MeshPhongMaterial",
+        "\$.scene.children[0].material[0].vertexColors" => true,
+        "\$.scene.children[0].material[1].alphaMap" => "null",
+        "\$.scene.children[0].material[1].aoMap" => "null",
+        "\$.scene.children[0].material[1].bumpMap" => "null",
+        "\$.scene.children[0].material[1].bumpScale" => 1.0,
+        "\$.scene.children[0].material[1].color" => Float64[0.033104766565152086, 0.13286832154414627, 0.31854677811435356],
+        "\$.scene.children[0].material[1].displacementMap" => "null",
+        "\$.scene.children[0].material[1].displacementScale" => 1.0,
+        "\$.scene.children[0].material[1].emissive" => Float64[0.003935939502123245, 0.0, 0.001547987616],
+        "\$.scene.children[0].material[1].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material[1].emissiveMap" => "null",
+        "\$.scene.children[0].material[1].envMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[1].envMap.mapping" => 303.0,
+        "\$.scene.children[0].material[1].envMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[1].envMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[1].envMap.url" => "ext.png",
+        "\$.scene.children[0].material[1].envMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[1].envMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[1].map" => "null",
+        "\$.scene.children[0].material[1].normalMap" => "null",
+        "\$.scene.children[0].material[1].opacity" => 0.5,
+        "\$.scene.children[0].material[1].reflectivity" => 0.9,
+        "\$.scene.children[0].material[1].shininess" => "null",
+        "\$.scene.children[0].material[1].specular" => "null",
+        "\$.scene.children[0].material[1].specularMap" => "null",
+        "\$.scene.children[0].material[1].transparent" => true,
+        "\$.scene.children[0].material[1].type" => "MeshLambertMaterial",
+        "\$.scene.children[0].material[1].vertexColors" => true,
+        "\$.scene.children[0].material[2].alphaMap.colorSpace" => "",
+        "\$.scene.children[0].material[2].alphaMap.mapping" => 300.0,
+        "\$.scene.children[0].material[2].alphaMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[2].alphaMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[2].alphaMap.url" => "ext.png",
+        "\$.scene.children[0].material[2].alphaMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[2].alphaMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[2].aoMap" => "null",
+        "\$.scene.children[0].material[2].bumpMap" => "null",
+        "\$.scene.children[0].material[2].bumpScale" => 1.0,
+        "\$.scene.children[0].material[2].color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[0].material[2].displacementMap" => "null",
+        "\$.scene.children[0].material[2].displacementScale" => 1.0,
+        "\$.scene.children[0].material[2].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material[2].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material[2].emissiveMap" => "null",
+        "\$.scene.children[0].material[2].envMap" => "null",
+        "\$.scene.children[0].material[2].map.colorSpace" => "srgb",
+        "\$.scene.children[0].material[2].map.mapping" => 300.0,
+        "\$.scene.children[0].material[2].map.offset" => Float64[0.5, 0.25],
+        "\$.scene.children[0].material[2].map.repeat" => Float64[2.0, 3.0],
+        "\$.scene.children[0].material[2].map.url" => "embedded",
+        "\$.scene.children[0].material[2].map.wrapS" => 1001.0,
+        "\$.scene.children[0].material[2].map.wrapT" => 1000.0,
+        "\$.scene.children[0].material[2].normalMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[2].normalMap.mapping" => 300.0,
+        "\$.scene.children[0].material[2].normalMap.offset" => Float64[0.5, 0.25],
+        "\$.scene.children[0].material[2].normalMap.repeat" => Float64[2.0, 3.0],
+        "\$.scene.children[0].material[2].normalMap.url" => "embedded",
+        "\$.scene.children[0].material[2].normalMap.wrapS" => 1001.0,
+        "\$.scene.children[0].material[2].normalMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[2].opacity" => 0.8,
+        "\$.scene.children[0].material[2].reflectivity" => 1.0,
+        "\$.scene.children[0].material[2].shininess" => 30.0,
+        "\$.scene.children[0].material[2].specular" => Float64[0.7874122893910657, 0.6038273388475408, 0.4479884124320571],
+        "\$.scene.children[0].material[2].specularMap" => "null",
+        "\$.scene.children[0].material[2].transparent" => true,
+        "\$.scene.children[0].material[2].type" => "MeshPhongMaterial",
+        "\$.scene.children[0].material[2].vertexColors" => true,
+        "\$.scene.children[0].material[3].alphaMap.colorSpace" => "",
+        "\$.scene.children[0].material[3].alphaMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].alphaMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].alphaMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].alphaMap.url" => "ext.png",
+        "\$.scene.children[0].material[3].alphaMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].alphaMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[3].aoMap.colorSpace" => "",
+        "\$.scene.children[0].material[3].aoMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].aoMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].aoMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].aoMap.url" => "ext.png",
+        "\$.scene.children[0].material[3].aoMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].aoMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[3].bumpMap.colorSpace" => "",
+        "\$.scene.children[0].material[3].bumpMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].bumpMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].bumpMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].bumpMap.url" => "ext.png",
+        "\$.scene.children[0].material[3].bumpMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].bumpMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[3].bumpScale" => 0.6,
+        "\$.scene.children[0].material[3].color" => Float64[0.6038273388475408, 0.033104766565152086, 0.01002282557165656],
+        "\$.scene.children[0].material[3].displacementMap.colorSpace" => "",
+        "\$.scene.children[0].material[3].displacementMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].displacementMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].displacementMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].displacementMap.url" => "ext.png",
+        "\$.scene.children[0].material[3].displacementMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].displacementMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[3].displacementScale" => 2.5,
+        "\$.scene.children[0].material[3].emissive" => Float64[0.01002282557165656, 0.07323895587043372, 0.2140411404715882],
+        "\$.scene.children[0].material[3].emissiveIntensity" => 0.75,
+        "\$.scene.children[0].material[3].emissiveMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[3].emissiveMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].emissiveMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].emissiveMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].emissiveMap.url" => "embedded",
+        "\$.scene.children[0].material[3].emissiveMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].emissiveMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[3].envMap" => "null",
+        "\$.scene.children[0].material[3].map.colorSpace" => "srgb",
+        "\$.scene.children[0].material[3].map.mapping" => 300.0,
+        "\$.scene.children[0].material[3].map.offset" => Float64[0.5, 0.25],
+        "\$.scene.children[0].material[3].map.repeat" => Float64[2.0, 3.0],
+        "\$.scene.children[0].material[3].map.url" => "embedded",
+        "\$.scene.children[0].material[3].map.wrapS" => 1001.0,
+        "\$.scene.children[0].material[3].map.wrapT" => 1000.0,
+        "\$.scene.children[0].material[3].normalMap.colorSpace" => "",
+        "\$.scene.children[0].material[3].normalMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].normalMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].normalMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].normalMap.url" => "ext.png",
+        "\$.scene.children[0].material[3].normalMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].normalMap.wrapT" => 1001.0,
+        "\$.scene.children[0].material[3].opacity" => 0.75,
+        "\$.scene.children[0].material[3].reflectivity" => 0.3,
+        "\$.scene.children[0].material[3].shininess" => 42.5,
+        "\$.scene.children[0].material[3].specular" => Float64[0.2140411404715882, 0.31854677811435356, 0.4479884124320571],
+        "\$.scene.children[0].material[3].specularMap.colorSpace" => "srgb",
+        "\$.scene.children[0].material[3].specularMap.mapping" => 300.0,
+        "\$.scene.children[0].material[3].specularMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material[3].specularMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material[3].specularMap.url" => "embedded",
+        "\$.scene.children[0].material[3].specularMap.wrapS" => 1000.0,
+        "\$.scene.children[0].material[3].specularMap.wrapT" => 1000.0,
+        "\$.scene.children[0].material[3].transparent" => true,
+        "\$.scene.children[0].material[3].type" => "MeshPhongMaterial",
+        "\$.scene.children[0].material[3].vertexColors" => true,
+        "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[0].morphNames#" => 0.0,
+        "\$.scene.children[0].morphTargetInfluences#" => 0.0,
+        "\$.scene.children[0].name" => "Cube",
+        "\$.scene.children[0].type" => "Mesh",
+        "\$.scene.children[0].userData.originalName" => "Cube",
+        "\$.scene.children[1].children#" => 0.0,
+        "\$.scene.children[1].geometry.attributes.position.array" => Float64[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "\$.scene.children[1].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[1].geometry.groups#" => 0.0,
+        "\$.scene.children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[1].material.alphaMap" => "null",
+        "\$.scene.children[1].material.aoMap" => "null",
+        "\$.scene.children[1].material.bumpMap" => "null",
+        "\$.scene.children[1].material.bumpScale" => 1.0,
+        "\$.scene.children[1].material.color" => Float64[0.033104766565152086, 0.13286832154414627, 0.31854677811435356],
+        "\$.scene.children[1].material.displacementMap" => "null",
+        "\$.scene.children[1].material.displacementScale" => 1.0,
+        "\$.scene.children[1].material.emissive" => Float64[0.003935939502123245, 0.0, 0.001547987616],
+        "\$.scene.children[1].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material.emissiveMap" => "null",
+        "\$.scene.children[1].material.envMap.colorSpace" => "srgb",
+        "\$.scene.children[1].material.envMap.mapping" => 303.0,
+        "\$.scene.children[1].material.envMap.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[1].material.envMap.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[1].material.envMap.url" => "ext.png",
+        "\$.scene.children[1].material.envMap.wrapS" => 1000.0,
+        "\$.scene.children[1].material.envMap.wrapT" => 1000.0,
+        "\$.scene.children[1].material.map" => "null",
+        "\$.scene.children[1].material.normalMap" => "null",
+        "\$.scene.children[1].material.opacity" => 0.5,
+        "\$.scene.children[1].material.reflectivity" => 0.9,
+        "\$.scene.children[1].material.shininess" => "null",
+        "\$.scene.children[1].material.specular" => "null",
+        "\$.scene.children[1].material.specularMap" => "null",
+        "\$.scene.children[1].material.transparent" => true,
+        "\$.scene.children[1].material.type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material.vertexColors" => true,
+        "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[1].morphNames#" => 0.0,
+        "\$.scene.children[1].morphTargetInfluences#" => 0.0,
+        "\$.scene.children[1].name" => "Plane",
+        "\$.scene.children[1].type" => "Mesh",
+        "\$.scene.children[1].userData.originalName" => "Plane",
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "",
+        "\$.scene.type" => "Group",
+    ],
+    "skin.fbx" => Pair{String,Any}[
+        "\$.animations#" => 0.0,
+        "\$.scene.children#" => 2.0,
+        "\$.scene.children[0].children#" => 2.0,
+        "\$.scene.children[0].children[0].children#" => 1.0,
+        "\$.scene.children[0].children[0].children[0].children#" => 0.0,
+        "\$.scene.children[0].children[0].children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 0.9396926207859083, 0.34202014332566877, 0.0, 0.0, -0.34202014332566877, 0.9396926207859083, 0.0, 0.0, -1.0, 0.0, 1.0],
+        "\$.scene.children[0].children[0].children[0].name" => "Knee",
+        "\$.scene.children[0].children[0].children[0].type" => "Bone",
+        "\$.scene.children[0].children[0].children[0].userData.originalName" => "Knee",
+        "\$.scene.children[0].children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 1.0],
+        "\$.scene.children[0].children[0].name" => "Hip",
+        "\$.scene.children[0].children[0].type" => "Bone",
+        "\$.scene.children[0].children[0].userData.originalName" => "Hip",
+        "\$.scene.children[0].children[1].bindMatrix" => Float64[1.299038105676658, 0.0, -0.7499999999999999, 0.0, 0.0, 1.5, 0.0, 0.0, 0.7499999999999999, 0.0, 1.299038105676658, 0.0, 0.17320508075688776, 1.0, -0.09999999999999999, 1.0],
+        "\$.scene.children[0].children[1].children#" => 0.0,
+        "\$.scene.children[0].children[1].geometry.attributes.position.array" => Float64[1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        "\$.scene.children[0].children[1].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[0].children[1].geometry.attributes.skinIndex.array" => Float64[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].geometry.attributes.skinIndex.itemSize" => 4.0,
+        "\$.scene.children[0].children[1].geometry.attributes.skinWeight.array" => Float64[0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+        "\$.scene.children[0].children[1].geometry.attributes.skinWeight.itemSize" => 4.0,
+        "\$.scene.children[0].children[1].geometry.groups#" => 4.0,
+        "\$.scene.children[0].children[1].geometry.groups[0]" => Float64[0.0, 12.0],
+        "\$.scene.children[0].children[1].geometry.groups[1]" => Float64[12.0, 12.0],
+        "\$.scene.children[0].children[1].geometry.groups[2]" => Float64[24.0, 6.0],
+        "\$.scene.children[0].children[1].geometry.groups[3]" => Float64[30.0, 6.0],
+        "\$.scene.children[0].children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[0].children[1].material#" => 4.0,
+        "\$.scene.children[0].children[1].material[0].alphaMap" => "null",
+        "\$.scene.children[0].children[1].material[0].aoMap" => "null",
+        "\$.scene.children[0].children[1].material[0].bumpMap" => "null",
+        "\$.scene.children[0].children[1].material[0].bumpScale" => 1.0,
+        "\$.scene.children[0].children[1].material[0].color" => Float64[1.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[0].displacementMap" => "null",
+        "\$.scene.children[0].children[1].material[0].displacementScale" => 1.0,
+        "\$.scene.children[0].children[1].material[0].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[0].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].children[1].material[0].emissiveMap" => "null",
+        "\$.scene.children[0].children[1].material[0].envMap" => "null",
+        "\$.scene.children[0].children[1].material[0].map" => "null",
+        "\$.scene.children[0].children[1].material[0].normalMap" => "null",
+        "\$.scene.children[0].children[1].material[0].opacity" => 1.0,
+        "\$.scene.children[0].children[1].material[0].reflectivity" => 1.0,
+        "\$.scene.children[0].children[1].material[0].shininess" => 30.0,
+        "\$.scene.children[0].children[1].material[0].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].children[1].material[0].specularMap" => "null",
+        "\$.scene.children[0].children[1].material[0].transparent" => false,
+        "\$.scene.children[0].children[1].material[0].type" => "MeshPhongMaterial",
+        "\$.scene.children[0].children[1].material[0].vertexColors" => false,
+        "\$.scene.children[0].children[1].material[1].alphaMap" => "null",
+        "\$.scene.children[0].children[1].material[1].aoMap" => "null",
+        "\$.scene.children[0].children[1].material[1].bumpMap" => "null",
+        "\$.scene.children[0].children[1].material[1].bumpScale" => 1.0,
+        "\$.scene.children[0].children[1].material[1].color" => Float64[0.0, 1.0, 0.0],
+        "\$.scene.children[0].children[1].material[1].displacementMap" => "null",
+        "\$.scene.children[0].children[1].material[1].displacementScale" => 1.0,
+        "\$.scene.children[0].children[1].material[1].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[1].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].children[1].material[1].emissiveMap" => "null",
+        "\$.scene.children[0].children[1].material[1].envMap" => "null",
+        "\$.scene.children[0].children[1].material[1].map" => "null",
+        "\$.scene.children[0].children[1].material[1].normalMap" => "null",
+        "\$.scene.children[0].children[1].material[1].opacity" => 1.0,
+        "\$.scene.children[0].children[1].material[1].reflectivity" => 1.0,
+        "\$.scene.children[0].children[1].material[1].shininess" => "null",
+        "\$.scene.children[0].children[1].material[1].specular" => "null",
+        "\$.scene.children[0].children[1].material[1].specularMap" => "null",
+        "\$.scene.children[0].children[1].material[1].transparent" => false,
+        "\$.scene.children[0].children[1].material[1].type" => "MeshLambertMaterial",
+        "\$.scene.children[0].children[1].material[1].vertexColors" => false,
+        "\$.scene.children[0].children[1].material[2].alphaMap" => "null",
+        "\$.scene.children[0].children[1].material[2].aoMap" => "null",
+        "\$.scene.children[0].children[1].material[2].bumpMap" => "null",
+        "\$.scene.children[0].children[1].material[2].bumpScale" => 1.0,
+        "\$.scene.children[0].children[1].material[2].color" => Float64[1.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[2].displacementMap" => "null",
+        "\$.scene.children[0].children[1].material[2].displacementScale" => 1.0,
+        "\$.scene.children[0].children[1].material[2].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[2].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].children[1].material[2].emissiveMap" => "null",
+        "\$.scene.children[0].children[1].material[2].envMap" => "null",
+        "\$.scene.children[0].children[1].material[2].map" => "null",
+        "\$.scene.children[0].children[1].material[2].normalMap" => "null",
+        "\$.scene.children[0].children[1].material[2].opacity" => 1.0,
+        "\$.scene.children[0].children[1].material[2].reflectivity" => 1.0,
+        "\$.scene.children[0].children[1].material[2].shininess" => 30.0,
+        "\$.scene.children[0].children[1].material[2].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].children[1].material[2].specularMap" => "null",
+        "\$.scene.children[0].children[1].material[2].transparent" => false,
+        "\$.scene.children[0].children[1].material[2].type" => "MeshPhongMaterial",
+        "\$.scene.children[0].children[1].material[2].vertexColors" => false,
+        "\$.scene.children[0].children[1].material[3].alphaMap" => "null",
+        "\$.scene.children[0].children[1].material[3].aoMap" => "null",
+        "\$.scene.children[0].children[1].material[3].bumpMap" => "null",
+        "\$.scene.children[0].children[1].material[3].bumpScale" => 1.0,
+        "\$.scene.children[0].children[1].material[3].color" => Float64[0.0, 1.0, 0.0],
+        "\$.scene.children[0].children[1].material[3].displacementMap" => "null",
+        "\$.scene.children[0].children[1].material[3].displacementScale" => 1.0,
+        "\$.scene.children[0].children[1].material[3].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].children[1].material[3].emissiveIntensity" => 1.0,
+        "\$.scene.children[0].children[1].material[3].emissiveMap" => "null",
+        "\$.scene.children[0].children[1].material[3].envMap" => "null",
+        "\$.scene.children[0].children[1].material[3].map" => "null",
+        "\$.scene.children[0].children[1].material[3].normalMap" => "null",
+        "\$.scene.children[0].children[1].material[3].opacity" => 1.0,
+        "\$.scene.children[0].children[1].material[3].reflectivity" => 1.0,
+        "\$.scene.children[0].children[1].material[3].shininess" => "null",
+        "\$.scene.children[0].children[1].material[3].specular" => "null",
+        "\$.scene.children[0].children[1].material[3].specularMap" => "null",
+        "\$.scene.children[0].children[1].material[3].transparent" => false,
+        "\$.scene.children[0].children[1].material[3].type" => "MeshLambertMaterial",
+        "\$.scene.children[0].children[1].material[3].vertexColors" => false,
+        "\$.scene.children[0].children[1].matrix" => Float64[1.5, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.2, 0.0, 0.0, 1.0],
+        "\$.scene.children[0].children[1].morphNames#" => 0.0,
+        "\$.scene.children[0].children[1].morphTargetInfluences#" => 0.0,
+        "\$.scene.children[0].children[1].name" => "Body",
+        "\$.scene.children[0].children[1].skeleton.boneInverses#" => 2.0,
+        "\$.scene.children[0].children[1].skeleton.boneInverses[0]" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.5, 0.0, 1.0],
+        "\$.scene.children[0].children[1].skeleton.boneInverses[1]" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 0.9396926207859084, -0.3420201433256687, 0.0, 0.0, 0.3420201433256687, 0.9396926207859084, 0.0, 0.0, -0.5040483247255211, 0.0770408095842435, 1.0],
+        "\$.scene.children[0].children[1].skeleton.bones#" => 2.0,
+        "\$.scene.children[0].children[1].skeleton.bones[0]" => "Hip",
+        "\$.scene.children[0].children[1].skeleton.bones[1]" => "Knee",
+        "\$.scene.children[0].children[1].type" => "SkinnedMesh",
+        "\$.scene.children[0].children[1].userData.originalName" => "Body",
+        "\$.scene.children[0].matrix" => Float64[0.8660254037844387, 0.0, -0.49999999999999994, 0.0, 0.0, 1.0, 0.0, 0.0, 0.49999999999999994, 0.0, 0.8660254037844387, 0.0, 0.0, 1.0, 0.0, 1.0],
+        "\$.scene.children[0].name" => "Rig",
+        "\$.scene.children[0].type" => "Group",
+        "\$.scene.children[0].userData.originalName" => "Rig",
+        "\$.scene.children[1].bindMatrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -3.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[1].children#" => 0.0,
+        "\$.scene.children[1].geometry.attributes.position.array" => Float64[1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        "\$.scene.children[1].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[1].geometry.attributes.skinIndex.array" => Float64[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "\$.scene.children[1].geometry.attributes.skinIndex.itemSize" => 4.0,
+        "\$.scene.children[1].geometry.attributes.skinWeight.array" => Float64[0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+        "\$.scene.children[1].geometry.attributes.skinWeight.itemSize" => 4.0,
+        "\$.scene.children[1].geometry.groups#" => 4.0,
+        "\$.scene.children[1].geometry.groups[0]" => Float64[0.0, 12.0],
+        "\$.scene.children[1].geometry.groups[1]" => Float64[12.0, 12.0],
+        "\$.scene.children[1].geometry.groups[2]" => Float64[24.0, 6.0],
+        "\$.scene.children[1].geometry.groups[3]" => Float64[30.0, 6.0],
+        "\$.scene.children[1].geometry.morph#" => 0.0,
+        "\$.scene.children[1].material#" => 4.0,
+        "\$.scene.children[1].material[0].alphaMap" => "null",
+        "\$.scene.children[1].material[0].aoMap" => "null",
+        "\$.scene.children[1].material[0].bumpMap" => "null",
+        "\$.scene.children[1].material[0].bumpScale" => 1.0,
+        "\$.scene.children[1].material[0].color" => Float64[1.0, 0.0, 0.0],
+        "\$.scene.children[1].material[0].displacementMap" => "null",
+        "\$.scene.children[1].material[0].displacementScale" => 1.0,
+        "\$.scene.children[1].material[0].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[0].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[0].emissiveMap" => "null",
+        "\$.scene.children[1].material[0].envMap" => "null",
+        "\$.scene.children[1].material[0].map" => "null",
+        "\$.scene.children[1].material[0].normalMap" => "null",
+        "\$.scene.children[1].material[0].opacity" => 1.0,
+        "\$.scene.children[1].material[0].reflectivity" => 1.0,
+        "\$.scene.children[1].material[0].shininess" => 30.0,
+        "\$.scene.children[1].material[0].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material[0].specularMap" => "null",
+        "\$.scene.children[1].material[0].transparent" => false,
+        "\$.scene.children[1].material[0].type" => "MeshPhongMaterial",
+        "\$.scene.children[1].material[0].vertexColors" => false,
+        "\$.scene.children[1].material[1].alphaMap" => "null",
+        "\$.scene.children[1].material[1].aoMap" => "null",
+        "\$.scene.children[1].material[1].bumpMap" => "null",
+        "\$.scene.children[1].material[1].bumpScale" => 1.0,
+        "\$.scene.children[1].material[1].color" => Float64[0.0, 1.0, 0.0],
+        "\$.scene.children[1].material[1].displacementMap" => "null",
+        "\$.scene.children[1].material[1].displacementScale" => 1.0,
+        "\$.scene.children[1].material[1].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[1].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[1].emissiveMap" => "null",
+        "\$.scene.children[1].material[1].envMap" => "null",
+        "\$.scene.children[1].material[1].map" => "null",
+        "\$.scene.children[1].material[1].normalMap" => "null",
+        "\$.scene.children[1].material[1].opacity" => 1.0,
+        "\$.scene.children[1].material[1].reflectivity" => 1.0,
+        "\$.scene.children[1].material[1].shininess" => "null",
+        "\$.scene.children[1].material[1].specular" => "null",
+        "\$.scene.children[1].material[1].specularMap" => "null",
+        "\$.scene.children[1].material[1].transparent" => false,
+        "\$.scene.children[1].material[1].type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material[1].vertexColors" => false,
+        "\$.scene.children[1].material[2].alphaMap" => "null",
+        "\$.scene.children[1].material[2].aoMap" => "null",
+        "\$.scene.children[1].material[2].bumpMap" => "null",
+        "\$.scene.children[1].material[2].bumpScale" => 1.0,
+        "\$.scene.children[1].material[2].color" => Float64[1.0, 0.0, 0.0],
+        "\$.scene.children[1].material[2].displacementMap" => "null",
+        "\$.scene.children[1].material[2].displacementScale" => 1.0,
+        "\$.scene.children[1].material[2].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[2].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[2].emissiveMap" => "null",
+        "\$.scene.children[1].material[2].envMap" => "null",
+        "\$.scene.children[1].material[2].map" => "null",
+        "\$.scene.children[1].material[2].normalMap" => "null",
+        "\$.scene.children[1].material[2].opacity" => 1.0,
+        "\$.scene.children[1].material[2].reflectivity" => 1.0,
+        "\$.scene.children[1].material[2].shininess" => 30.0,
+        "\$.scene.children[1].material[2].specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[1].material[2].specularMap" => "null",
+        "\$.scene.children[1].material[2].transparent" => false,
+        "\$.scene.children[1].material[2].type" => "MeshPhongMaterial",
+        "\$.scene.children[1].material[2].vertexColors" => false,
+        "\$.scene.children[1].material[3].alphaMap" => "null",
+        "\$.scene.children[1].material[3].aoMap" => "null",
+        "\$.scene.children[1].material[3].bumpMap" => "null",
+        "\$.scene.children[1].material[3].bumpScale" => 1.0,
+        "\$.scene.children[1].material[3].color" => Float64[0.0, 1.0, 0.0],
+        "\$.scene.children[1].material[3].displacementMap" => "null",
+        "\$.scene.children[1].material[3].displacementScale" => 1.0,
+        "\$.scene.children[1].material[3].emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[1].material[3].emissiveIntensity" => 1.0,
+        "\$.scene.children[1].material[3].emissiveMap" => "null",
+        "\$.scene.children[1].material[3].envMap" => "null",
+        "\$.scene.children[1].material[3].map" => "null",
+        "\$.scene.children[1].material[3].normalMap" => "null",
+        "\$.scene.children[1].material[3].opacity" => 1.0,
+        "\$.scene.children[1].material[3].reflectivity" => 1.0,
+        "\$.scene.children[1].material[3].shininess" => "null",
+        "\$.scene.children[1].material[3].specular" => "null",
+        "\$.scene.children[1].material[3].specularMap" => "null",
+        "\$.scene.children[1].material[3].transparent" => false,
+        "\$.scene.children[1].material[3].type" => "MeshLambertMaterial",
+        "\$.scene.children[1].material[3].vertexColors" => false,
+        "\$.scene.children[1].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -3.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[1].morphNames#" => 0.0,
+        "\$.scene.children[1].morphTargetInfluences#" => 0.0,
+        "\$.scene.children[1].name" => "Copy",
+        "\$.scene.children[1].skeleton.boneInverses#" => 2.0,
+        "\$.scene.children[1].skeleton.boneInverses[0]" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.5, 0.0, 1.0],
+        "\$.scene.children[1].skeleton.boneInverses[1]" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 0.9396926207859084, -0.3420201433256687, 0.0, 0.0, 0.3420201433256687, 0.9396926207859084, 0.0, 0.0, -0.5040483247255211, 0.0770408095842435, 1.0],
+        "\$.scene.children[1].skeleton.bones#" => 2.0,
+        "\$.scene.children[1].skeleton.bones[0]" => "Hip",
+        "\$.scene.children[1].skeleton.bones[1]" => "Knee",
+        "\$.scene.children[1].type" => "SkinnedMesh",
+        "\$.scene.children[1].userData.originalName" => "Copy",
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "",
+        "\$.scene.type" => "Group",
+    ],
+    "textured_ok.fbx" => Pair{String,Any}[
+        "\$.animations#" => 0.0,
+        "\$.scene.children#" => 1.0,
+        "\$.scene.children[0].children#" => 0.0,
+        "\$.scene.children[0].geometry.attributes.position.array" => Float64[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "\$.scene.children[0].geometry.attributes.position.itemSize" => 3.0,
+        "\$.scene.children[0].geometry.groups#" => 0.0,
+        "\$.scene.children[0].geometry.morph#" => 0.0,
+        "\$.scene.children[0].material.alphaMap" => "null",
+        "\$.scene.children[0].material.aoMap" => "null",
+        "\$.scene.children[0].material.bumpMap" => "null",
+        "\$.scene.children[0].material.bumpScale" => 1.0,
+        "\$.scene.children[0].material.color" => Float64[1.0, 1.0, 1.0],
+        "\$.scene.children[0].material.displacementMap" => "null",
+        "\$.scene.children[0].material.displacementScale" => 1.0,
+        "\$.scene.children[0].material.emissive" => Float64[0.0, 0.0, 0.0],
+        "\$.scene.children[0].material.emissiveIntensity" => 1.0,
+        "\$.scene.children[0].material.emissiveMap" => "null",
+        "\$.scene.children[0].material.envMap" => "null",
+        "\$.scene.children[0].material.map.colorSpace" => "srgb",
+        "\$.scene.children[0].material.map.mapping" => 300.0,
+        "\$.scene.children[0].material.map.offset" => Float64[0.0, 0.0],
+        "\$.scene.children[0].material.map.repeat" => Float64[1.0, 1.0],
+        "\$.scene.children[0].material.map.url" => "embedded",
+        "\$.scene.children[0].material.map.wrapS" => 1000.0,
+        "\$.scene.children[0].material.map.wrapT" => 1000.0,
+        "\$.scene.children[0].material.normalMap" => "null",
+        "\$.scene.children[0].material.opacity" => 1.0,
+        "\$.scene.children[0].material.reflectivity" => 1.0,
+        "\$.scene.children[0].material.shininess" => 30.0,
+        "\$.scene.children[0].material.specular" => Float64[0.005605391621829108, 0.005605391621829108, 0.005605391621829108],
+        "\$.scene.children[0].material.specularMap" => "null",
+        "\$.scene.children[0].material.transparent" => false,
+        "\$.scene.children[0].material.type" => "MeshPhongMaterial",
+        "\$.scene.children[0].material.vertexColors" => false,
+        "\$.scene.children[0].matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.children[0].morphNames#" => 0.0,
+        "\$.scene.children[0].morphTargetInfluences#" => 0.0,
+        "\$.scene.children[0].name" => "M",
+        "\$.scene.children[0].type" => "Mesh",
+        "\$.scene.children[0].userData.originalName" => "M",
+        "\$.scene.matrix" => Float64[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "\$.scene.name" => "",
+        "\$.scene.type" => "Group",
     ],
 )
 
@@ -1443,12 +2326,12 @@ function fbx_flatten!(out, v, path)
             end
         end
     else
-        out[path] = v
+        out[path] = v === nothing ? "null" : v
     end
     return out
 end
 
-fbx_scene_flat(bytes) = fbx_flatten!(Dict{String,Any}(), fbx_dump_asset(bytes), "\$")
+fbx_scene_flat(bytes; base="/base/") = fbx_flatten!(Dict{String,Any}(), fbx_dump_asset(bytes; base=base), "\$")
 
 fbx_close(a::Bool, b::Bool) = a === b
 # Float32 attributes may differ in their last bit (three.js rounds after its
@@ -1460,8 +2343,8 @@ fbx_close(a, b, tol) = a === b || (a isa AbstractString && b isa AbstractString 
 fbx_close(a, b) = fbx_close(a, b, 1e-9)
 
 # The first oracle entry the Diff3D scene does not reproduce, or nothing.
-function fbx_oracle_mismatch(bytes, oracle)
-    flat = fbx_scene_flat(bytes)
+function fbx_oracle_mismatch(bytes, oracle; base="/base/")
+    flat = fbx_scene_flat(bytes; base=base)
     keys_jl = sort!(collect(keys(flat)))
     keys_js = sort!(first.(oracle))
     keys_jl == keys_js || return "keys: only Diff3D $(setdiff(keys_jl, keys_js)), only three.js $(setdiff(keys_js, keys_jl))"
@@ -1659,4 +2542,100 @@ end
     @test rejects(fbx_file(FNodeT[FModel(1, "C", "NurbsCurve"),
                                   FGeo(10, "Curve", FNode("Order", "x"), FA("KnotVector", zeros(4)), FA("Points", zeros(4)); type="NurbsCurve")],
                            FNodeT[FC("OO", 1, 0), FC("OO", 10, 1)]))
+end
+
+
+# ---- stage 4: materials, textures, images and skins ----
+# Oracle: scene4.mjs ran three.js r186 FBXLoader.parse under Node on the same
+# bytes (parseImages, parseTextures, parseMaterials, FBXLoader.js:269-765;
+# bindSkeleton, 1552-1614). A texture is compared by its file (an embedded
+# image is a blob: or data: URL there, "embedded" here), wrapping, repeat,
+# offset, colour space and mapping.
+@testset "FBX materials, textures and skins match three.js" begin
+    dir = mktempdir()
+    write(joinpath(dir, "ext.png"), FBX_EXTERNAL_PNG)
+    base = dir * "/"
+    oracle = FBX_MATERIAL_ORACLE["materials.fbx"]
+    @test fbx_oracle_mismatch(fbx_binary(fbx_material_scene()), oracle; base=base) === nothing
+    # Diff3D-only: three.js keeps an ASCII "Vector" property as its text
+    # (TextParser, FBXLoader.js:3746-3765) and reads texture.repeat and
+    # offset as its characters (435-445); Diff3D reads the numbers, so the
+    # ASCII file gives the binary file's result.
+    @test fbx_oracle_mismatch(fbx_ascii(fbx_material_scene()), oracle; base=base) === nothing
+    @test fbx_oracle_mismatch(fbx_binary(fbx_skin_scene()), FBX_MATERIAL_ORACLE["skin.fbx"]) === nothing
+    @test fbx_oracle_mismatch(fbx_ascii(fbx_skin_scene()), FBX_MATERIAL_ORACLE["skin.fbx"]) === nothing
+    png = FBX_EMBEDDED_PNG
+    @test fbx_oracle_mismatch(fbx_binary(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))])),
+                              FBX_MATERIAL_ORACLE["textured_ok.fbx"]) === nothing
+
+    # Readable spot checks of the values three.js printed.
+    a = Diff3D.parse_fbx(fbx_binary(fbx_material_scene()); base_path=dir)
+    cube, plane = get_children(a.scene)
+    phong, lambert, other = [p.material for p in get_children(cube)]
+    @test phong isa MeshPhongMaterial && lambert isa MeshLambertMaterial && other isa MeshPhongMaterial
+    @test phong.opacity ≈ 0.75 && phong.transparent                         # 1 - TransparencyFactor (618)
+    @test other.opacity ≈ 0.8                                               # Opacity when that is 0 (620-622)
+    @test phong.shininess == 42.5 && phong.emissive_intensity == 0.75
+    @test phong.map.data == Diff3D._decode_png(FBX_EMBEDDED_PNG)            # embedded Content (287-298)
+    @test phong.map.colorspace === :srgb && phong.normal_map.colorspace === :linear   # 684; NoColorSpace
+    @test phong.map.wrap_s === :clamp && phong.map.repeat == Vec2(2.0, 3.0) && phong.map.offset == Vec2(0.5, 0.25)
+    @test other.map === phong.map && other.normal_map === phong.map         # a LayeredTexture's first layer (756-759)
+    @test lambert.envmap isa CubeTexture && size(lambert.envmap.faces[1].data, 1) == 4   # equirect, image.height faces
+    @test plane.material === lambert && lambert.vertex_colors                # shared, mutated by the cube (1412-1420)
+
+    s = Diff3D.parse_fbx(fbx_binary(fbx_skin_scene()))
+    rig, twin = get_children(s.scene)
+    hip = get_children(rig)[1]
+    body = get_children(rig)[2]
+    p1, p2 = get_children(body)
+    @test p1 isa SkinnedMesh && p2 isa SkinnedMesh && p1.skeleton === p2.skeleton
+    t1 = get_children(twin)[1]
+    @test p1.skeleton.bones[1] === hip && t1.skeleton.bones[1] === hip && t1.skeleton !== p1.skeleton
+    @test collect(p1.bind_matrix.e) ≈ collect(compute_world_matrix(body).e)  # the model's matrixWorld (1600-1602)
+
+    # Diff3D-only: the loaded scene renders.
+    scene = Scene()
+    add!(scene, a.scene); add!(scene, s.scene); add!(scene, DirectionalLight(; intensity=1.0))
+    cam = PerspectiveCamera(; fov=deg2rad(50), aspect=1.0, near=0.1, far=100.0)
+    cam.position = Vec3(0.0, 2.0, 12.0)
+    rt = RenderTarget(16, 16)
+    render!(rt, scene, cam)
+    @test count(>(0), rt.color) > 0
+end
+
+@testset "FBX materials, textures and skins reject what three.js cannot draw" begin
+    rejects(nodes) = fbx_scene_rejects(fbx_binary(nodes))
+    png = FBX_EMBEDDED_PNG
+    # three.js: TypeError (no ShadingModel, 547; a Video with no file name,
+    # 324; a texture with no connections, 469).
+    @test rejects(fbx_bad_material(FMat(200, "M", nothing)))
+    @test rejects(fbx_textured([FNode("Content", FRaw(png))]))
+    @test rejects(fbx_bad_material(FMat(200, "M", "phong"), FNodeT[FTex(300, "T", "t.png")]))
+    # Diff3D-only: three.js sets opacity NaN (622).
+    @test rejects(fbx_bad_material(FMat(200, "M", "phong", FP("Opacity", "KString", "", "", "x"))))
+    # Diff3D-only: three.js hands the browser a BMP, a missing file, invalid
+    # base64 or an image-less placeholder (487-488) and draws a blank map;
+    # Diff3D decodes PNG, JPEG and TGA, and needs the image.
+    @test rejects(fbx_textured([FNode("RelativeFilename", "t.bmp"), FNode("Content", FRaw(UInt8[0x42, 0x4d, 1, 2, 3]))]; filename="t.bmp"))
+    @test rejects(fbx_textured([FNode("RelativeFilename", "missing.png")]))
+    @test rejects(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", "@@not base64@@")]))
+    @test rejects(fbx_bad_material(FMat(200, "M", "phong"), FNodeT[FTex(300, "T", "t.png")], FNodeT[FC("OP", 300, 200, "DiffuseColor")]))
+    # Diff3D-only: MeshLambertMaterial has no specular map in Diff3D.
+    @test rejects(fbx_textured([FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))], "SpecularColor"; shading="lambert"))
+    # Diff3D-only: three.js puts NaN in texture.repeat (435).
+    @test rejects(fbx_bad_material(FMat(200, "M", "phong"),
+                                   FNodeT[FVideo(400, "V", FNode("RelativeFilename", "t.png"), FNode("Content", FRaw(png))),
+                                          FTex(300, "T", "t.png", FP("Scaling", "Vector", "", "A", NaN, 1.0, 1.0))],
+                                   FNodeT[FC("OO", 400, 300), FC("OP", 300, 200, "DiffuseColor")]))
+    # Diff3D-only: a cluster linked to no bone leaves an undefined bone in
+    # the skeleton (1564-1574); a singular TransformLink inverts to zero.
+    skin = fbx_skin_scene()
+    @test rejects(map(n -> n.name == "Connections" ? FNode("Connections"; children=filter(c -> c.props[2:3] != Any[3, 22], n.children)) : n, skin))
+    @test rejects(map(skin) do n
+        n.name == "Objects" || return n
+        FNode("Objects"; children=map(n.children) do o
+            (o.name == "Deformer" && o.props[1] == 22) || return o
+            FNodeT(o.name, o.props, map(c -> c.name == "TransformLink" ? FA("TransformLink", zeros(16)) : c, o.children))
+        end)
+    end)
 end
