@@ -117,16 +117,16 @@ end
     # The clearcoat normal map uses the tangent attribute only with a normal map
     # (WebGLPrograms.js vertexTangents).
     @test count("map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){", page) == 2
-    # Exports without a normal map keep the 2.1 page.
+    # Exports without a normal map keep the 2.1 page; a bump map in the normal-map slot
+    # does not switch the group on.
     plain = _rp2_page([WebGLExportCase("p", "P", "", (s = Scene(); add!(s, Mesh(SphereGeometry(), MeshStandardMaterial())); s))])
-    @test !occursin("tangentFrame", plain)
-    @test !Diff3D._web_cases_viewer_features([WebGLExportCase("p", "P", "", Scene())]).normal_maps
-    @test Diff3D._web_cases_viewer_features([WebGLExportCase("n", "N", "", scene)]).normal_maps
+    @test !occursin("tangentFrame", plain) && occursin("tangentFrame", page)
+    bump = Scene(); add!(bump, Mesh(PlaneGeometry(), MeshStandardMaterial(bump_map=tex)))
+    features(sc) = Diff3D._web_cases_viewer_features([WebGLExportCase("f", "F", "", sc)])
+    @test !features(Scene()).normal_maps && !features(bump).normal_maps &&
+          features(scene).normal_maps
     io = IOBuffer(); Diff3D._web_write_data_json(io, [WebGLExportCase("n", "N", "", scene)])
     @test Diff3D._web_data_viewer_features(String(take!(io))).normal_maps
-    # A bump map in the normal-map slot does not switch the group on.
-    bump = Scene(); add!(bump, Mesh(PlaneGeometry(), MeshStandardMaterial(bump_map=tex)))
-    @test !Diff3D._web_cases_viewer_features([WebGLExportCase("b", "B", "", bump)]).normal_maps
     # Headless Chromium against three.js r186 (the sphere cases above): without tangents the
     # export was up to 86/255 from three.js (mean 18.5) and is now within 1/255 (a mirrored
     # sphere: 207/255, now 1/255); with tangents it was and stays within 1/255.
