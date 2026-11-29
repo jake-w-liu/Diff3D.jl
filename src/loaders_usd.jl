@@ -2294,3 +2294,1948 @@ function _usdc_parse_data(bytes::AbstractVector{UInt8})
     end
     return out
 end
+
+# ============================== composition ==============================
+# USDComposer.js: specsByPath -> scene graph. Diff3D objects carry no
+# userData, so what three.js stores there is kept in the asset's `user_data`;
+# what three.js only warns about (a texture it cannot find or decode, a
+# skinned mesh without a skeleton, an animation track that names no object)
+# is listed in the asset's `warnings`.
+
+"""
+    USDAsset
+
+What [`parse_usd`](@ref) and [`load_usd`](@ref) return, as three.js r186
+`USDLoader.parse` does:
+
+- `scene`: the composed [`Group`](@ref), scaled by the layer's
+  `metersPerUnit` and rotated by (-π/2, 0, 0) for `upAxis = "Z"`;
+- `animations`: the [`AnimationClip`](@ref)s three.js puts on
+  `group.animations` (one per `SkelAnimation` prim, then a
+  `"TransformAnimation"` clip of time-sampled transform ops);
+- `skeleton`: the [`Skeleton`](@ref) three.js sets as `group.skeleton` when
+  the layer has exactly one skeleton, else `nothing`;
+- `user_data`: per object or texture, what three.js keeps in `userData`
+  (`"isSkelRoot"`, a camera's `"fStop"`, `"usdProjection"`,
+  `"verticalApertureOffset"` and `"focusDistance"`, a texture's `"scale"` and
+  `"bias"`);
+- `warnings`: what three.js reports with `console.warn` and continues past.
+"""
+struct USDAsset
+    scene::Group
+    animations::Vector{AnimationClip}
+    skeleton::Union{Nothing,Skeleton}
+    user_data::IdDict{Any,Dict{String,Any}}
+    warnings::Vector{String}
+end
+
+# State shared by a layer and the layers it references.
+mutable struct _USDShared
+    assets::Dict{String,Any}          # zip entry name -> specs (_USDObj) or image bytes
+    names::Vector{String}             # entry names in archive order
+    disk::Bool                        # resolve missing files on disk (standalone layers)
+    stack::Vector{String}             # layers being composed, for cycle detection
+    composed::Int                     # layers composed so far
+    prims::Int                        # prims composed so far, over all layers
+    budget::Base.RefValue{Int}        # bytes that may still be inflated from the archive
+    zip::Union{Nothing,_ZipArchive}
+    user_data::IdDict{Any,Dict{String,Any}}
+    warnings::Vector{String}
+end
+
+# Referenced layers composed per load, and nesting of layers and prims.
+# References re-compose their layer each time (as three.js does), so a few
+# layers that reference each other several times multiply: the prims
+# composed over all layers are bounded too.
+const _USD_MAX_LAYERS = 1 << 16
+const _USD_MAX_PRIMS = 1 << 22
+const _USD_MAX_LAYER_DEPTH = 64
+const _USD_MAX_PRIM_DEPTH = 256
+
+mutable struct _USDComposer
+    specs::_USDObj
+    shared::_USDShared
+    variants::Dict{String,String}
+    base_path::String
+    fps::Float64
+    children::Dict{String,Vector{Tuple{String,String}}}
+    attributes::Dict{String,_USDObj}                 # prim path -> attribute name -> spec
+    materials_by_root::Dict{String,Vector{String}}
+    shaders::Dict{String,Vector{String}}
+    subsets::Dict{String,Vector{String}}
+    bindings::Vector{Tuple{String,Int}}              # sorted (path, spec order) of *.material:binding
+    skinned::Vector{Any}
+    skeletons::Vector{Pair{String,Any}}
+    texture_cache::Dict{String,Any}
+    order::Dict{String,Int}
+    variant_prims::Set{String}                       # prims with variantSetChildren
+    attr_cache::Dict{String,_USDObj}
+    binding_cache::Dict{String,Any}                  # prim -> its material:binding spec or nothing
+    target_cache::Dict{String,Any}                   # prim -> the binding that applies or nothing
+end
+
+_uc_user!(c::_USDComposer, obj) = get!(() -> Dict{String,Any}(), c.shared.user_data, obj)
+_uc_warn!(c::_USDComposer, msg::AbstractString) = push!(c.shared.warnings, String(msg))
+
+# ---- JavaScript value helpers ----
+
+@inline _uc_isarr(v) = _usd_is_arraylike(v)
+_uc_len(v) = _uc_isarr(v) ? length(v) : v isa String ? _usd_utf16_length(v) : -1
+@inline _uc_nonempty(v) = _uc_isarr(v) && length(v) > 0
+
+# The i-th (0-based) number of an array value; out of range or not a number
+# is the undefined/NaN three.js would compute with.
+function _uc_num(v, i::Integer, what::AbstractString)
+    (_uc_isarr(v) && 0 <= i < length(v)) || _usd_error("$what: item $i is out of range")
+    x = v[i + 1]
+    x isa Real && !(x isa Bool) || _usd_error("$what: item $i is not a number")
+    return Float64(x)
+end
+
+function _uc_index(v, i::Integer, what::AbstractString)
+    x = _uc_num(v, i, what)
+    (isinteger(x) && x >= 0) || _usd_error("$what: $x is not an index")
+    return Int(x)
+end
+
+# Number(value) with a fallback for NaN and infinities (_parseNumber,
+# USDComposer.js:1632).
+function _uc_number(v, fallback::Float64)
+    n = if v isa Bool
+        v ? 1.0 : 0.0
+    elseif v isa Real
+        Float64(v)
+    elseif v === nothing
+        0.0
+    elseif v isa String
+        b = codeunits(v)
+        i, j = _js_trim_range(b, 1, length(b))
+        _js_number(v, i, j)
+    elseif _uc_isarr(v)
+        length(v) == 0 ? 0.0 : length(v) == 1 ? _uc_number(v[1] isa Real ? Float64(v[1]) : v[1], NaN) : NaN
+    else
+        NaN
+    end
+    return isfinite(n) ? n : fallback
+end
+
+# `value || fallback` for a number attribute.
+_uc_or(v, fallback::Float64) = _usd_truthy(v) ? (v isa Real ? Float64(v) : _usd_error("a USD size attribute is not a number")) : fallback
+
+_uc_f32(x::Real) = Float64(Float32(x))
+
+# ---- indexes (_buildIndexes, USDComposer.js:402) ----
+
+function _USDComposer(specs::_USDObj, shared::_USDShared, variants::Dict{String,String}, base_path::String)
+    c = _USDComposer(specs, shared, variants, base_path, 24.0, Dict{String,Vector{Tuple{String,String}}}(),
+                     Dict{String,_USDObj}(), Dict{String,Vector{String}}(), Dict{String,Vector{String}}(),
+                     Dict{String,Vector{String}}(), Tuple{String,Int}[], Any[], Pair{String,Any}[],
+                     Dict{String,Any}(), Dict{String,Int}(), Set{String}(), Dict{String,_USDObj}(),
+                     Dict{String,Any}(), Dict{String,Any}())
+    keys = _usd_keys(specs)
+    for (k, path) in enumerate(keys)
+        c.order[path] = k
+        spec = specs[path]
+        spec isa _USDObj || _usd_error("the spec of $path is not an object")
+        st = spec["specType"]
+        fields = spec["fields"]
+        fields isa _USDObj || _usd_error("the spec of $path has no fields")
+        if st == _USD_SPEC_PRIM || st == _USD_SPEC_VARIANT
+            _uc_nonempty(fields["variantSetChildren"]) && push!(c.variant_prims, path)
+        end
+        if st == _USD_SPEC_PRIM
+            slash = something(findlast('/', path), 0)
+            if slash > 1
+                push!(get!(c.children, path[1:prevind(path, slash)], Tuple{String,String}[]),
+                      (path[nextind(path, slash):end], path))
+            elseif slash == 1 && ncodeunits(path) > 1
+                push!(get!(c.children, "/", Tuple{String,String}[]), (path[2:end], path))
+            end
+            t = fields["typeName"]
+            if t == "Material"
+                parts = split(path, '/')
+                root = length(parts) > 1 ? "/" * parts[2] : "/"
+                push!(get!(c.materials_by_root, root, String[]), path)
+            end
+            if t == "Shader" && slash > 1
+                anc = path[1:prevind(path, slash)]
+                while !isempty(anc)
+                    as = specs[anc]
+                    if as isa _USDObj && as["specType"] == _USD_SPEC_PRIM && as["fields"]["typeName"] == "Material"
+                        push!(get!(c.shaders, anc, String[]), path)
+                        break
+                    end
+                    s2 = something(findlast('/', anc), 0)
+                    s2 <= 1 && break
+                    anc = anc[1:prevind(anc, s2)]
+                end
+            end
+            if t == "GeomSubset" && slash > 1
+                push!(get!(c.subsets, path[1:prevind(path, slash)], String[]), path)
+            end
+        elseif st == _USD_SPEC_ATTRIBUTE || st == _USD_SPEC_RELATIONSHIP
+            dot = something(findlast('.', path), 0)
+            if dot > 1
+                get!(() -> _USDObj(), c.attributes, path[1:prevind(path, dot)])[path[nextind(path, dot):end]] = spec
+            end
+            endswith(path, ".material:binding") && push!(c.bindings, (path, k))
+        end
+    end
+    sort!(c.bindings)
+    root = specs["/"]
+    rf = root isa _USDObj ? root["fields"] : _USDObj()
+    fps = _usd_truthy(rf["timeCodesPerSecond"]) ? rf["timeCodesPerSecond"] :
+          _usd_truthy(rf["framesPerSecond"]) ? rf["framesPerSecond"] : 24.0
+    (fps isa Float64 && isfinite(fps) && fps > 0) || _usd_error("timeCodesPerSecond is not a positive number")
+    c.fps = fps
+    return c
+end
+
+# ---- attributes (USDComposer.js:1088-1206) ----
+
+function _uc_resolve(c::_USDComposer, path::String, visited::Vector{String}=String[])
+    p = replace(path, r"[<>]" => "")
+    p in visited && return _USD_UNDEF
+    spec = c.specs[p]
+    spec isa _USDObj || return _USD_UNDEF
+    fields = spec["fields"]
+    fields isa _USDObj || return _USD_UNDEF
+    length(visited) < _USD_MAX_PRIM_DEPTH || _usd_error("connections chain deeper than $_USD_MAX_PRIM_DEPTH")
+    next = vcat(visited, p)
+    conns = fields["connectionPaths"]
+    if _uc_isarr(conns)
+        for cp in conns
+            cp isa String || continue
+            v = _uc_resolve(c, cp, next)
+            _usd_defined(v) && return v
+        end
+    end
+    d = fields["default"]
+    _usd_defined(d) && return d
+    ts = fields["timeSamples"]
+    if ts isa _USDObj
+        times = ts["times"]
+        values = ts["values"]
+        if _uc_nonempty(times) && _uc_isarr(values)
+            i = findfirst(==(0.0), times)
+            k = i === nothing ? 1 : i
+            return k <= length(values) ? values[k] : _USD_UNDEF
+        end
+    end
+    return _USD_UNDEF
+end
+
+function _uc_collect!(c::_USDComposer, path::String, attrs::_USDObj)
+    m = get(c.attributes, path, nothing)
+    m === nothing && return
+    for name in _usd_keys(m)
+        spec = m[name]
+        v = _uc_resolve(c, path * "." * name)
+        _usd_defined(v) && (attrs[name] = v)
+        f = spec["fields"]
+        if f isa _USDObj
+            es = f["elementSize"]
+            _usd_defined(es) && (attrs[name * ":elementSize"] = es)
+            tn = f["typeName"]
+            (startswith(name, "primvars:") && _usd_defined(tn)) && (attrs[name * ":typeName"] = tn)
+        end
+    end
+end
+
+const _UC_VARIANT_PATH = r"\A(.+?)/\{(\w+)=(\w+)\}/(.+)\z"s
+
+# (ancestor, path below it) for each proper or full prefix of `path` that
+# has variant sets, outermost first.
+function _uc_variant_ancestors(c::_USDComposer, path::String)
+    out = Tuple{String,String}[]
+    isempty(c.variant_prims) && return out
+    n = ncodeunits(path)
+    i = 1
+    while true
+        j = findnext('/', path, i + 1)
+        e = j === nothing ? n : j - 1
+        e >= 2 || break
+        anc = SubString(path, 1, e)
+        anc in c.variant_prims && push!(out, (String(anc), j === nothing ? "" : path[(j + 1):end]))
+        j === nothing && break
+        i = j
+    end
+    return out
+end
+
+function _uc_attributes(c::_USDComposer, path::String)
+    cached = get(c.attr_cache, path, nothing)
+    cached === nothing || return cached
+    attrs = _uc_attributes_uncached(c, path)
+    c.attr_cache[path] = attrs
+    return attrs
+end
+
+function _uc_attributes_uncached(c::_USDComposer, path::String)
+    attrs = _USDObj()
+    _uc_collect!(c, path, attrs)
+    m = match(_UC_VARIANT_PATH, path)
+    if m !== nothing
+        base = String(m.captures[1])
+        rel = String(m.captures[4])
+        for vp in _uc_variant_paths(c, base)
+            startswith(path, vp) && continue
+            _uc_collect!(c, vp * "/" * rel, attrs)
+        end
+    else
+        # Variant opinions on ancestors, and on the prim itself (USD; three.js
+        # reads only ancestors', USDComposer.js:1155).
+        for (anc, rel) in _uc_variant_ancestors(c, path)
+            for vp in _uc_variant_paths(c, anc)
+                if isempty(rel)
+                    _uc_collect!(c, vp, attrs)
+                    # A text layer keeps xformOpOrder in the prim's fields.
+                    vs = c.specs[vp]
+                    if vs isa _USDObj && vs["fields"] isa _USDObj
+                        order = vs["fields"]["xformOpOrder"]
+                        _usd_defined(order) && (attrs["xformOpOrder"] = order)
+                    end
+                else
+                    _uc_collect!(c, vp * "/" * rel, attrs)
+                end
+            end
+        end
+    end
+    return attrs
+end
+
+# _getVariantPaths (USDComposer.js:793).
+function _uc_variant_paths(c::_USDComposer, parent::String)
+    out = String[]
+    spec = c.specs[parent]
+    spec isa _USDObj || return out
+    f = spec["fields"]
+    sets = f["variantSetChildren"]
+    _uc_nonempty(sets) || return out
+    for set in sets
+        set isa String || continue
+        sel = get(c.variants, set, "")
+        if isempty(sel)
+            vs = f["variantSelection"]
+            vs isa _USDObj && (x = vs[set]; x isa String && (sel = x))
+        end
+        if isempty(sel)
+            ss = c.specs[parent * "/{" * set * "=}"]
+            if ss isa _USDObj
+                vc = ss["fields"]["variantChildren"]
+                _uc_nonempty(vc) && vc[1] isa String && (sel = vc[1])
+            end
+        end
+        isempty(sel) || push!(out, parent * "/{" * set * "=" * sel * "}")
+    end
+    return out
+end
+
+# ---- transforms (applyTransform, USDComposer.js:162) ----
+
+_uc_mat_from_usd(m) = Mat4(ntuple(i -> _uc_num(m, i - 1, "xformOp:transform"), 16))
+_uc_scale_mat(x, y, z) = Mat4((x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0))
+
+function _uc_vec3(v, what::AbstractString)
+    (_uc_isarr(v) && length(v) >= 3) || _usd_error("$what is not a 3-vector")
+    return (_uc_num(v, 0, what), _uc_num(v, 1, what), _uc_num(v, 2, what))
+end
+
+function _uc_set_trs!(obj, m::Mat4, scale_values)
+    pos, q, s = mat4_decompose(m)
+    if scale_values !== nothing && count(<(0), scale_values) == 3
+        s = Vec3(scale_values...)
+        q = Quaternion(q.x, -q.y, q.z, -q.w)
+    end
+    all(isfinite, (pos.x, pos.y, pos.z, s.x, s.y, s.z, q.x, q.y, q.z, q.w)) ||
+        _usd_error("the transform of $(obj.name) is not finite")
+    obj.position = pos
+    obj.rotation = euler_from_quaternion(q, :XYZ)
+    obj.scale = s
+    return obj
+end
+
+const _UC_ROTATE3 = ("rotateXYZ", "rotateXZY", "rotateYXZ", "rotateYZX", "rotateZXY", "rotateZYX")
+
+# xformOpOrder applied in order, as three.js does; op names with a suffix
+# (`xformOp:rotateZ:spin`) and the six three-axis rotations are USD ops too
+# (three.js reads only the unsuffixed names, translate:pivot and rotateXYZ).
+# Without xformOpOrder no op applies, as in USD (three.js applies the ops
+# it finds, USDComposer.js:343).
+function _uc_apply_transform!(c::_USDComposer, obj, fields::_USDObj, attrs::_USDObj)
+    get_(k) = haskey(attrs, k) ? attrs[k] : fields[k]
+    order = get_("xformOpOrder")
+    (_usd_truthy(order) && _uc_isarr(order) && length(order) > 0) || return obj
+    m = Mat4()
+    scale_values = nothing
+    for op in order
+        op isa String || _usd_error("an xformOpOrder entry is not a token")
+        inverse = startswith(op, "!invert!")
+        name = inverse ? op[9:end] : op
+        startswith(name, "xformOp:") || continue
+        kind = split(name, ':')[2]
+        v = get_(name)
+        t = nothing
+        if kind == "transform"
+            (_uc_isarr(v) && length(v) == 16) || continue
+            t = _uc_mat_from_usd(v)
+        elseif kind == "translate"
+            _usd_truthy(v) || continue
+            x, y, z = _uc_vec3(v, name)
+            t = mat4_translation(x, y, z)
+        elseif kind == "scale"
+            _usd_truthy(v) || continue
+            if _uc_isarr(v)
+                x, y, z = _uc_vec3(v, name)
+            else
+                v isa Real || _usd_error("$name is not a number")
+                x = y = z = Float64(v)
+            end
+            t = _uc_scale_mat(x, y, z)
+            scale_values = (x, y, z)
+        elseif kind in _UC_ROTATE3
+            _usd_truthy(v) || continue
+            x, y, z = _uc_vec3(v, name) .* (π / 180)
+            # rotateABC applies A first: three.js Euler order CBA.
+            q = quat_from_euler(x, y, z; order=Symbol(reverse(kind[7:9])))
+            t = quat_to_mat4(q)
+        elseif kind in ("rotateX", "rotateY", "rotateZ")
+            _usd_defined(v) || continue
+            v isa Real || _usd_error("$name is not a number")
+            a = Float64(v) * π / 180
+            t = kind == "rotateX" ? mat4_rotation_x(a) : kind == "rotateY" ? mat4_rotation_y(a) : mat4_rotation_z(a)
+        elseif kind == "orient"
+            (_uc_isarr(v) && length(v) == 4) || continue
+            t = quat_to_mat4(Quaternion(_uc_num(v, 0, name), _uc_num(v, 1, name), _uc_num(v, 2, name), _uc_num(v, 3, name)))
+        else
+            continue
+        end
+        if inverse
+            t = mat4_inverse(t)
+            all(iszero, t.e) && _usd_error("$op inverts a singular matrix")
+        end
+        m = m * t
+    end
+    return _uc_set_trs!(obj, m, scale_values)
+end
+
+# ---- hierarchy (_buildHierarchy, USDComposer.js:574) ----
+
+# The child prims of a path in the order of its primChildren field, as USD
+# composes them; children it does not list follow in layer order (three.js
+# uses layer order alone, USDComposer.js:412, which a crate writes sorted by
+# path).
+function _uc_ordered_children(c::_USDComposer, path::String)
+    list = get(c.children, path, Tuple{String,String}[])
+    spec = c.specs[path]
+    spec isa _USDObj && spec["fields"] isa _USDObj || return list
+    pc = spec["fields"]["primChildren"]
+    _uc_nonempty(pc) || return list
+    rank = Dict{String,Int}()
+    for (i, n) in enumerate(pc)
+        n isa String && !haskey(rank, n) && (rank[n] = i)
+    end
+    return sort(list; by=e -> get(rank, e[1], typemax(Int)), alg=MergeSort)
+end
+
+function _uc_children(c::_USDComposer, parent_path::String)
+    out = Tuple{String,String}[]
+    seen = Set{String}()
+    for e in _uc_ordered_children(c, parent_path)
+        e[2] in seen || (push!(seen, e[2]); push!(out, e))
+    end
+    for vp in _uc_variant_paths(c, parent_path)
+        for e in _uc_ordered_children(c, vp)
+            e[2] in seen || (push!(seen, e[2]); push!(out, e))
+        end
+    end
+    return out
+end
+
+const _UC_REF = r"@([^@]+)@(?:<([^>]+)>)?"
+
+function _uc_references(spec::_USDObj)
+    out = String[]
+    f = spec["fields"]
+    refs = f["references"]
+    if _uc_nonempty(refs)
+        r = refs[1]
+        if r isa String
+            for m in eachmatch(_UC_REF, r)
+                push!(out, m.match)
+            end
+        elseif r isa _USDObj && _usd_truthy(r["assetPath"])
+            push!(out, "@" * _usd_js_string(r["assetPath"]) * "@")
+        end
+    end
+    if isempty(out) && _usd_truthy(f["payload"])
+        p = f["payload"]
+        if p isa String
+            push!(out, p)
+        elseif p isa _USDObj && _usd_truthy(p["assetPath"])
+            push!(out, "@" * _usd_js_string(p["assetPath"]) * "@")
+        end
+    end
+    return out
+end
+
+function _uc_resolve_file(c::_USDComposer, ref::String)
+    clean = startswith(ref, "./") ? ref[3:end] : ref
+    isempty(c.base_path) && return clean
+    base = endswith(c.base_path, '/') ? c.base_path : c.base_path * "/"
+    # LoaderUtils.resolveURL.
+    isempty(clean) && return ""
+    (occursin(r"\A(https?:)?//"i, clean) || occursin(r"\Adata:.*,.*\z"i, clean) || occursin(r"\Ablob:"i, clean)) &&
+        return clean
+    return base * clean
+end
+
+_uc_dirname(p::String) = (i = findlast('/', p); i === nothing ? "" : p[1:prevind(p, i)])
+
+# A layer of the archive, or of the disk next to a standalone layer (USD
+# resolves references there; three.js resolves them only inside a USDZ).
+function _uc_asset(c::_USDComposer, path::String)
+    s = c.shared
+    haskey(s.assets, path) && return s.assets[path]
+    if s.disk && !isempty(path) && isfile(path)
+        ext = lowercase(something(match(r"\.([^./]*)\z", path), (; captures=[""])).captures[1])
+        if ext in ("usd", "usda", "usdc")
+            data = _usd_layer_specs(read(path), path)
+            s.assets[path] = data
+            push!(s.names, path)
+            return data
+        elseif ext in ("png", "jpg", "jpeg", "avif")
+            bytes = read(path)
+            s.assets[path] = bytes
+            push!(s.names, path)
+            return bytes
+        end
+    end
+    return nothing
+end
+
+function _uc_resolve_reference(c::_USDComposer, ref::String, local_variants::Dict{String,String})
+    m = match(_UC_REF, ref)
+    m === nothing && return nothing
+    file = String(m.captures[1])
+    prim = m.captures[2]
+    resolved = _uc_resolve_file(c, file)
+    merged = merge(local_variants, c.variants)
+    data = _uc_asset(c, resolved)
+    data isa _USDObj || return nothing
+    s = c.shared
+    resolved in s.stack && _usd_error("the reference to $resolved forms a cycle ($(join(s.stack, " -> ")))")
+    length(s.stack) < _USD_MAX_LAYER_DEPTH || _usd_error("references nest deeper than $_USD_MAX_LAYER_DEPTH layers")
+    s.composed += 1
+    s.composed <= _USD_MAX_LAYERS || _usd_error("the layers reference more than $_USD_MAX_LAYERS layers")
+    push!(s.stack, resolved)
+    sub = _USDComposer(data, s, merged, _uc_dirname(resolved))
+    group = _uc_compose(sub)[1]
+    pop!(s.stack)
+    if prim !== nothing && !isempty(prim)
+        name = String(last(split(prim, '/')))
+        for child in group.children
+            if child.name == name
+                remove!(group, child)
+                wrapper = Group(name="")
+                add!(wrapper, child)
+                return wrapper
+            end
+        end
+    end
+    return group
+end
+
+_uc_is_mesh(o) = o isa Mesh || o isa SkinnedMesh
+
+function _uc_find_single_mesh(group)
+    for child in group.children
+        if _uc_is_mesh(child)
+            remove!(group, child)
+            return child
+        end
+    end
+    if length(group.children) == 1
+        child = group.children[1]
+        if length(child.children) == 1
+            g = child.children[1]
+            p, r, s = child.position, child.rotation, child.scale
+            identity = p.x == 0 && p.y == 0 && p.z == 0 && r.x == 0 && r.y == 0 && r.z == 0 &&
+                       s.x == 1 && s.y == 1 && s.z == 1
+            if _uc_is_mesh(g) && identity
+                remove!(child, g)
+                return g
+            end
+        end
+    end
+    return nothing
+end
+
+function _uc_local_variants(fields::_USDObj)
+    out = Dict{String,String}()
+    vs = fields["variantSelection"]
+    if vs isa _USDObj
+        for k in _usd_keys(vs)
+            v = vs[k]
+            v isa String && (out[k] = v)
+        end
+    end
+    return out
+end
+
+function _uc_hierarchy!(c::_USDComposer, parent, parent_path::String, depth::Int)
+    depth <= _USD_MAX_PRIM_DEPTH || _usd_error("prims nest deeper than $_USD_MAX_PRIM_DEPTH levels")
+    for (name, path) in _uc_children(c, parent_path)
+        c.shared.prims += 1
+        c.shared.prims <= _USD_MAX_PRIMS || _usd_error("the layers compose more than $_USD_MAX_PRIMS prims")
+        spec = c.specs[path]
+        (spec isa _USDObj && spec["specType"] == _USD_SPEC_PRIM) || continue
+        fields = spec["fields"]
+        t = fields["typeName"]
+        tname = t isa String ? t : ""
+        refs = _uc_references(spec)
+        if !isempty(refs)
+            local_variants = _uc_local_variants(fields)
+            groups = Any[]
+            for r in refs
+                g = _uc_resolve_reference(c, r, local_variants)
+                g === nothing || push!(groups, g)
+            end
+            if !isempty(groups)
+                attrs = _uc_attributes(c, path)
+                if length(groups) == 1
+                    single = _uc_find_single_mesh(groups[1])
+                    if single !== nothing && (tname == "Xform" || isempty(tname))
+                        single.name = name
+                        _uc_apply_transform!(c, single, fields, attrs)
+                        _uc_apply_material_binding!(c, single, path)
+                        add!(parent, single)
+                        _uc_hierarchy!(c, single, path, depth + 1)
+                        continue
+                    end
+                end
+                obj = Object3D(name=name)
+                _uc_apply_transform!(c, obj, fields, attrs)
+                for g in groups
+                    while !isempty(g.children)
+                        add!(obj, g.children[1])
+                    end
+                end
+                add!(parent, obj)
+                _uc_hierarchy!(c, obj, path, depth + 1)
+                continue
+            end
+        end
+        if tname == "SkelRoot"
+            obj = Object3D(name=name)
+            _uc_user!(c, obj)["isSkelRoot"] = true
+            _uc_apply_transform!(c, obj, fields, _uc_attributes(c, path))
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        elseif tname == "Skeleton"
+            skel = _uc_build_skeleton(c, path)
+            skel === nothing || _uc_set_skeleton!(c, path, skel)
+            _uc_hierarchy!(c, parent, path, depth + 1)
+        elseif tname == "SkelAnimation"
+        elseif tname == "Mesh"
+            obj = _uc_build_mesh(c, path, spec)
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        elseif tname == "Camera"
+            obj = _uc_build_camera(c, path)
+            obj.name = name
+            _uc_apply_transform!(c, obj, fields, _uc_attributes(c, path))
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        elseif tname in ("DistantLight", "SphereLight", "RectLight", "DiskLight")
+            obj = _uc_build_light(c, path, tname)
+            obj.name = name
+            _uc_apply_transform!(c, obj, fields, _uc_attributes(c, path))
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        elseif tname in ("Cube", "Sphere", "Cylinder", "Cone", "Capsule")
+            obj = _uc_build_primitive(c, path, spec, tname)
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        elseif tname in ("Material", "Shader", "GeomSubset")
+        else
+            obj = Object3D(name=name)
+            _uc_apply_transform!(c, obj, fields, _uc_attributes(c, path))
+            add!(parent, obj)
+            _uc_hierarchy!(c, obj, path, depth + 1)
+        end
+    end
+    return parent
+end
+
+function _uc_set_skeleton!(c::_USDComposer, path::String, skel)
+    i = findfirst(p -> p.first == path, c.skeletons)
+    i === nothing ? push!(c.skeletons, path => skel) : (c.skeletons[i] = path => skel)
+end
+
+# compose (USDComposer.js:99): (group, animations, skeleton).
+function _uc_compose(c::_USDComposer)
+    group = Group(name="")
+    _uc_hierarchy!(c, group, "/", 0)
+    _uc_bind_skeletons!(c)
+    skeleton = length(c.skeletons) == 1 ? c.skeletons[1].second.skeleton : nothing
+    animations = _uc_build_animations(c, group, skeleton)
+    root = c.specs["/"]
+    rf = root isa _USDObj ? root["fields"] : _USDObj()
+    mpu = rf["metersPerUnit"]
+    if _usd_defined(mpu) && mpu != 1
+        (mpu isa Float64 && isfinite(mpu)) || _usd_error("metersPerUnit is not a finite number")
+        group.scale = Vec3(mpu, mpu, mpu)
+    end
+    rf["upAxis"] == "Z" && (group.rotation = Euler(-π / 2, 0.0, 0.0))
+    return group, animations, skeleton
+end
+
+# ---- geometry (USDComposer.js:1731-2840) ----
+
+function _uc_hole_map(holes)
+    parent_to_holes = Dict{Int,Vector{Int}}()
+    hole_faces = Set{Int}()
+    _uc_nonempty(holes) || return parent_to_holes, hole_faces
+    length(holes) % 2 == 0 || _usd_error("primvars:arnold:polygon_holes has an odd length")
+    for i in 0:2:(length(holes) - 1)
+        h = _uc_index(holes, i, "polygon_holes")
+        p = _uc_index(holes, i + 1, "polygon_holes")
+        push!(hole_faces, h)
+        push!(get!(parent_to_holes, p, Int[]), h)
+    end
+    return parent_to_holes, hole_faces
+end
+
+function _uc_project(points, idx::Vector{Int}, outer::Vector{Int})
+    pt(i) = Vec3(_uc_num(points, 3i, "points"), _uc_num(points, 3i + 1, "points"), _uc_num(points, 3i + 2, "points"))
+    nx = ny = nz = 0.0
+    n = length(outer)
+    for k in 1:n
+        a = pt(outer[k])
+        b = pt(outer[mod1(k + 1, n)])
+        nx += (a.y - b.y) * (a.z + b.z)
+        ny += (a.z - b.z) * (a.x + b.x)
+        nz += (a.x - b.x) * (a.y + b.y)
+    end
+    len = sqrt(nx^2 + ny^2 + nz^2)
+    nrm = len > 0 ? Vec3(nx / len, ny / len, nz / len) : Vec3(nx, ny, nz)
+    tangent = abs(nrm.y) > 0.9 ? Vec3(1.0, 0.0, 0.0) : Vec3(0.0, 1.0, 0.0)
+    bit = cross(nrm, tangent)
+    bl = sqrt(bit.x^2 + bit.y^2 + bit.z^2)
+    bit = bl > 0 ? bit / bl : bit
+    tan = cross(bit, nrm)
+    tl = sqrt(tan.x^2 + tan.y^2 + tan.z^2)
+    tan = tl > 0 ? tan / tl : tan
+    return [Vec2(dot(pt(i), tan), dot(pt(i), bit)) for i in idx]
+end
+
+# _triangulateIndicesWithPattern (USDComposer.js:2374): triangle corners as
+# point indices, face-vertex indices and face numbers (all 0-based).
+function _uc_triangulate(indices, counts, points, holes)
+    parent_to_holes, hole_faces = holes
+    nf = length(counts)
+    offsets = zeros(Int, nf)
+    acc = 0
+    for i in 1:nf
+        offsets[i] = acc
+        acc += _uc_index(counts, i - 1, "faceVertexCounts")
+    end
+    acc <= _uc_len(indices) || _usd_error("faceVertexCounts need $acc indices, faceVertexIndices has $(max(_uc_len(indices), 0))")
+    tri = Int[]
+    pattern = Int[]
+    face = Int[]
+    vi(k) = _uc_index(indices, k, "faceVertexIndices")
+    for i in 0:(nf - 1)
+        n = _uc_index(counts, i, "faceVertexCounts")
+        off = offsets[i + 1]
+        i in hole_faces && continue
+        hs = get(parent_to_holes, i, Int[])
+        if !isempty(hs) && _uc_nonempty(points)
+            fv = Dict{Int,Int}()
+            outer = Int[]
+            for j in 0:(n - 1)
+                v = vi(off + j)
+                push!(outer, v)
+                fv[v] = off + j
+            end
+            all_idx = copy(outer)
+            contours = Vector{Vector{Int}}()
+            for h in hs
+                h < nf || _usd_error("polygon_holes names face $h of $nf")
+                hc = Int[]
+                for j in 0:(_uc_index(counts, h, "faceVertexCounts") - 1)
+                    v = vi(offsets[h + 1] + j)
+                    push!(hc, v)
+                    fv[v] = offsets[h + 1] + j
+                end
+                push!(contours, hc)
+                append!(all_idx, hc)
+            end
+            outer2 = _uc_project(points, outer, outer)
+            holes2 = [_uc_project(points, hc, outer) for hc in contours]
+            for t in shape_utils_triangulate_shape(outer2, holes2)
+                for k in t
+                    v = all_idx[k]
+                    push!(tri, v)
+                    push!(pattern, fv[v])
+                    push!(face, i)
+                end
+            end
+        elseif n == 3
+            append!(tri, (vi(off), vi(off + 1), vi(off + 2)))
+            append!(pattern, (off, off + 1, off + 2))
+            append!(face, (i, i, i))
+        elseif n == 4
+            append!(tri, (vi(off), vi(off + 1), vi(off + 2), vi(off), vi(off + 2), vi(off + 3)))
+            append!(pattern, (off, off + 1, off + 2, off, off + 2, off + 3))
+            append!(face, (i, i, i, i, i, i))
+        elseif n > 4
+            if _uc_nonempty(points)
+                fi = [vi(off + j) for j in 0:(n - 1)]
+                first_at = Dict{Int,Int}()
+                for (j, v) in enumerate(fi)
+                    haskey(first_at, v) || (first_at[v] = j - 1)
+                end
+                for t in shape_utils_triangulate_shape(_uc_project(points, fi, fi))
+                    for k in t
+                        push!(tri, fi[k])
+                        push!(pattern, off + first_at[fi[k]])
+                        push!(face, i)
+                    end
+                end
+            else
+                for j in 1:(n - 2)
+                    append!(tri, (vi(off), vi(off + j), vi(off + j + 1)))
+                    append!(pattern, (off, off + j, off + j + 1))
+                    append!(face, (i, i, i))
+                end
+            end
+        end
+    end
+    return tri, pattern, face, acc
+end
+
+# _computeVertexNormals (USDComposer.js:2794), accumulated in float32.
+function _uc_vertex_normals(points, tri::Vector{Int})
+    np = length(points) ÷ 3
+    n = zeros(Float32, 3np)
+    p(i, k) = _uc_num(points, 3i + k, "points")
+    for t in 1:3:length(tri)
+        a, b, cc = tri[t], tri[t + 1], tri[t + 2]
+        (a < np && b < np && cc < np) || _usd_error("a face index is outside the points")
+        e1 = (p(b, 0) - p(a, 0), p(b, 1) - p(a, 1), p(b, 2) - p(a, 2))
+        e2 = (p(cc, 0) - p(a, 0), p(cc, 1) - p(a, 1), p(cc, 2) - p(a, 2))
+        nx = e1[2] * e2[3] - e1[3] * e2[2]
+        ny = e1[3] * e2[1] - e1[1] * e2[3]
+        nz = e1[1] * e2[2] - e1[2] * e2[1]
+        for v in (a, b, cc)
+            n[3v + 1] += Float32(nx)
+            n[3v + 2] += Float32(ny)
+            n[3v + 3] += Float32(nz)
+        end
+    end
+    for i in 0:(np - 1)
+        x, y, z = Float64(n[3i + 1]), Float64(n[3i + 2]), Float64(n[3i + 3])
+        len = sqrt(x * x + y * y + z * z)
+        if len > 0
+            n[3i + 1] = Float32(x / len)
+            n[3i + 2] = Float32(y / len)
+            n[3i + 3] = Float32(z / len)
+        end
+    end
+    return n
+end
+
+# Gather `size`-wide items of a primvar at the given 0-based item indices.
+function _uc_gather(data, src::AbstractVector{Int}, size::Int, what::AbstractString)
+    out = Vector{Float64}(undef, length(src) * size)
+    n = _uc_len(data)
+    for (k, s) in enumerate(src)
+        (s >= 0 && (s + 1) * size <= n) || _usd_error("$what: item $s is outside its $(n ÷ max(size, 1)) items")
+        for j in 1:size
+            x = _uc_f32(_uc_num(data, s * size + j - 1, what))
+            isfinite(x) || _usd_error("$what: item $s is not finite as a float")
+            out[(k - 1) * size + j] = x
+        end
+    end
+    return out
+end
+
+# The item each triangle corner reads from a primvar, in the order
+# USDComposer.js:1770 and 1820 test the cases; a primvar with one item per
+# face (uniform) or a single item (constant), where three.js copies the
+# array unexpanded, follows USD's interpolation.
+function _uc_primvar_items(data, size::Int, idx_raw, tri, pattern, face, npoints, nfv, nfaces,
+                           has_tri::Bool, what::AbstractString; prefer_face_varying::Bool=false)
+    n = _uc_len(data) ÷ size
+    if _uc_nonempty(idx_raw) && has_tri
+        return [_uc_index(idx_raw, p, what * ":indices") for p in pattern]
+    end
+    vertex = n == npoints && !isempty(tri)
+    fvar = has_tri && n == nfv
+    prefer_face_varying && fvar && return copy(pattern)
+    vertex && return copy(tri)
+    fvar && return copy(pattern)
+    n == nfaces && nfaces > 0 && return copy(face)
+    n == 1 && return zeros(Int, length(tri))
+    _usd_error("$what has $n items for $npoints points, $nfv face-vertices and $nfaces faces")
+end
+
+function _uc_uv_primvar(attrs::_USDObj)
+    for key in _usd_keys(attrs)
+        startswith(key, "primvars:") || continue
+        (endswith(key, ":typeName") || endswith(key, ":elementSize") || endswith(key, ":indices")) && continue
+        occursin("skel:", key) && continue
+        tn = attrs[key * ":typeName"]
+        if tn isa String && occursin("texCoord", tn)
+            return attrs[key], attrs[key * ":indices"]
+        end
+    end
+    uvs = _usd_truthy(attrs["primvars:st"]) ? attrs["primvars:st"] : attrs["primvars:UVMap"]
+    return uvs, attrs["primvars:st:indices"]
+end
+
+# Four influences per vertex (_selectTopWeights, USDComposer.js:2209); the
+# indices are 1-based for SkinnedMesh.
+function _uc_top_weights(idx::Vector{Float64}, w::Vector{Float64}, es::Int, nv::Int)
+    si = Vector{NTuple{4,Int}}(undef, nv)
+    sw = Vector{NTuple{4,Float64}}(undef, nv)
+    joint(x) = (isinteger(x) && 0 <= x <= 65535) ? Int(x) : _usd_error("a joint index $x is not a 16-bit index")
+    for i in 0:(nv - 1)
+        b = i * es
+        if es <= 4
+            si[i + 1] = ntuple(j -> j <= es ? joint(idx[b + j]) : 0, 4)
+            sw[i + 1] = ntuple(j -> j <= es ? Float64(Float32(w[b + j])) : 0.0, 4)
+        else
+            order = collect(0:(es - 1))
+            for k in 0:3
+                mi = k
+                mw = w[b + order[k + 1] + 1]
+                for j in (k + 1):(es - 1)
+                    x = w[b + order[j + 1] + 1]
+                    x > mw && (mw = x; mi = j)
+                end
+                mi != k && ((order[k + 1], order[mi + 1]) = (order[mi + 1], order[k + 1]))
+            end
+            total = sum(w[b + order[j] + 1] for j in 1:4)
+            if total > 0
+                si[i + 1] = ntuple(j -> joint(idx[b + order[j] + 1]), 4)
+                sw[i + 1] = ntuple(j -> Float64(Float32(w[b + order[j] + 1] / total)), 4)
+            else
+                si[i + 1] = (0, 0, 0, 0)
+                sw[i + 1] = (0.0, 0.0, 0.0, 0.0)
+            end
+        end
+    end
+    return [(a + 1, b + 1, c + 1, d + 1) for (a, b, c, d) in si], sw
+end
+
+function _uc_element_size(attrs::_USDObj)
+    es = attrs["primvars:skel:jointIndices:elementSize"]
+    _usd_truthy(es) || return 4
+    (es isa Real && isinteger(es) && es >= 1) || _usd_error("primvars:skel:jointIndices elementSize $es is not a positive integer")
+    return Int(es)
+end
+
+# Mesh geometry: (BufferGeometry, skin indices, skin weights, unassigned
+# faces exist); triangles reordered by subset when `subsets` is non-empty
+# (_buildGeometry USDComposer.js:1731, _buildGeometryWithSubsets 1916).
+function _uc_geometry(c::_USDComposer, attrs::_USDObj, subsets::Vector{Any}, skinning::Bool)
+    points = attrs["points"]
+    empty_result = (BufferGeometry(), NTuple{4,Int}[], NTuple{4,Float64}[], false)
+    _uc_nonempty(points) || return empty_result
+    length(points) % 3 == 0 || _usd_error("points has $(length(points)) numbers, not a multiple of 3")
+    npoints = length(points) ÷ 3
+    indices = attrs["faceVertexIndices"]
+    counts = attrs["faceVertexCounts"]
+    _uc_nonempty(counts) || _usd_error("a Mesh with points has no faceVertexCounts")
+    _uc_isarr(indices) || _usd_error("a Mesh with points has no faceVertexIndices")
+    holes = _uc_hole_map(attrs["primvars:arnold:polygon_holes"])
+    tri, pattern, face, nfv = _uc_triangulate(indices, counts, points, holes)
+    nfaces = length(counts)
+    for v in tri
+        v < npoints || _usd_error("faceVertexIndices names point $v of $npoints")
+    end
+    order = collect(1:(length(tri) ÷ 3))
+    groups = NTuple{3,Int}[]
+    unassigned = false
+    if !isempty(subsets)
+        # Triangles per face, holes counted with their parent face.
+        parent_to_holes, hole_faces = holes
+        tri_offset = zeros(Int, nfaces)
+        ntri = 0
+        for i in 0:(nfaces - 1)
+            tri_offset[i + 1] = ntri
+            i in hole_faces && continue
+            n = _uc_index(counts, i, "faceVertexCounts")
+            hs = get(parent_to_holes, i, Int[])
+            if !isempty(hs)
+                ntri += n + sum(h -> _uc_index(counts, h, "faceVertexCounts"), hs) - 2
+            elseif n >= 3
+                ntri += n - 2
+            end
+        end
+        ntri == length(tri) ÷ 3 || _usd_error("the faces do not triangulate into $ntri triangles")
+        owner = fill(-1, ntri)
+        for (si, s) in enumerate(subsets)
+            for k in 0:(length(s.indices) - 1)
+                f = _uc_index(s.indices, k, "GeomSubset indices")
+                f >= nfaces && continue
+                start = tri_offset[f + 1]
+                for t in 0:(_uc_index(counts, f, "faceVertexCounts") - 3)
+                    start + t < ntri && (owner[start + t + 1] = si - 1)
+                end
+            end
+        end
+        order = sortperm(owner; alg=MergeSort)
+        # Faces in no subset keep the mesh's material, as in USD (three.js
+        # sorts them first and draws them in no group).
+        unassigned = any(==(-1), owner)
+        cur = owner[order[1]]
+        start = 0
+        for i in 0:length(order)
+            o = i < length(order) ? owner[order[i + 1]] : typemin(Int)
+            if o != cur
+                push!(groups, (start + 1, i - start, cur >= 0 ? cur : length(subsets)))
+                cur = o
+                start = i
+            end
+        end
+    end
+    corners = Int[]
+    for t in order
+        append!(corners, (3t - 2, 3t - 1, 3t))
+    end
+    ctri = tri[corners]
+    cpat = pattern[corners]
+    cface = face[corners]
+    positions = _uc_gather(points, ctri, 3, "points")
+    with_subsets = !isempty(subsets)
+    normals = _usd_truthy(attrs["normals"]) ? attrs["normals"] : attrs["primvars:normals"]
+    nidx = _usd_truthy(attrs["normals:indices"]) ? attrs["normals:indices"] : attrs["primvars:normals:indices"]
+    normal_data = if _uc_nonempty(normals)
+        src = _uc_primvar_items(normals, 3, nidx, ctri, cpat, cface, npoints, nfv, nfaces, true, "normals";
+                                prefer_face_varying=with_subsets)
+        _uc_gather(normals, src, 3, "normals")
+    else
+        vn = _uc_vertex_normals(points, tri)
+        _uc_gather(vn, ctri, 3, "normals")
+    end
+    uvs, uv_idx = _uc_uv_primvar(attrs)
+    uv_data = Float64[]
+    if _uc_nonempty(uvs)
+        src = _uc_primvar_items(uvs, 2, uv_idx, ctri, cpat, cface, npoints, nfv, nfaces, true, "texture coordinates";
+                                prefer_face_varying=with_subsets)
+        uv_data = _uc_gather(uvs, src, 2, "texture coordinates")
+    end
+    attributes = Dict{Symbol,BufferAttribute}()
+    uvs2 = attrs["primvars:st1"]
+    if _uc_nonempty(uvs2)
+        src = _uc_primvar_items(uvs2, 2, attrs["primvars:st1:indices"], ctri, cpat, cface, npoints, nfv, nfaces,
+                                true, "primvars:st1"; prefer_face_varying=with_subsets)
+        attributes[:uv2] = BufferAttribute(_uc_gather(uvs2, src, 2, "primvars:st1"), 2)
+    end
+    nv = length(ctri)
+    skin_i = NTuple{4,Int}[]
+    skin_w = NTuple{4,Float64}[]
+    if skinning
+        ji = attrs["primvars:skel:jointIndices"]
+        jw = attrs["primvars:skel:jointWeights"]
+        es = _uc_element_size(attrs)
+        idx = _uc_gather(ji, ctri, es, "primvars:skel:jointIndices")
+        w = _uc_gather(jw, ctri, es, "primvars:skel:jointWeights")
+        idx = [Float64(Int32(x)) for x in idx]   # read through an integer array
+        skin_i, skin_w = _uc_top_weights(idx, w, es, nv)
+    end
+    geo = BufferGeometry(positions, normal_data, uv_data, collect(1:nv), nv, nv ÷ 3, attributes, groups)
+    return geo, skin_i, skin_w, unassigned
+end
+
+# ---- materials (USDComposer.js:2844-3301) ----
+
+_uc_color(v) = Color3(_dae_srgb(_uc_num(v, 0, "color")), _dae_srgb(_uc_num(v, 1, "color")), _dae_srgb(_uc_num(v, 2, "color")))
+
+function _uc_binding_spec(c::_USDComposer, prim::String)
+    haskey(c.binding_cache, prim) && return c.binding_cache[prim]
+    spec = c.specs[prim * ".material:binding"]
+    best = spec isa _USDObj ? spec : nothing
+    for (anc, rel) in _uc_variant_ancestors(c, prim)
+        for vp in _uc_variant_paths(c, anc)
+            o = c.specs[isempty(rel) ? vp * ".material:binding" : vp * "/" * rel * ".material:binding"]
+            o isa _USDObj && _uc_nonempty(o["fields"]["targetPaths"]) && (best = o)
+        end
+    end
+    c.binding_cache[prim] = best
+    return best
+end
+
+# The binding that applies to a prim: its own, unless an ancestor's binding
+# is strongerThanDescendants (_getMaterialBindingTarget, USDComposer.js:2950),
+# found from the parent's so each prim is resolved once.
+function _uc_binding_resolved(c::_USDComposer, prim::String)
+    haskey(c.target_cache, prim) && return c.target_cache[prim]
+    slash = findlast('/', prim)
+    parent = (slash === nothing || slash <= 1) ? nothing : _uc_binding_resolved(c, prim[1:prevind(prim, slash)])
+    b = (isempty(prim) || prim == "/") ? nothing : _uc_binding_spec(c, prim)
+    resolved = parent
+    if b !== nothing && _uc_nonempty(b["fields"]["targetPaths"]) &&
+       (parent === nothing || parent["fields"]["bindMaterialAs"] != "strongerThanDescendants")
+        resolved = b
+    end
+    c.target_cache[prim] = resolved
+    return resolved
+end
+
+function _uc_binding_target(c::_USDComposer, prim::String)
+    resolved = _uc_binding_resolved(c, replace(prim, r"/+\z" => ""))
+    resolved === nothing && return nothing
+    t = resolved["fields"]["targetPaths"][1]
+    return t isa String && !isempty(t) ? t : nothing
+end
+
+function _uc_material_path(c::_USDComposer, mesh_path::String, fields::_USDObj)
+    mb = fields["material:binding"]
+    p = _usd_truthy(mb) ? (_uc_isarr(mb) ? mb[1] : mb) : nothing
+    p isa String && !isempty(p) && return p
+    return _uc_binding_target(c, mesh_path)
+end
+
+function _uc_material(c::_USDComposer, mesh_path::String, fields::_USDObj)
+    p = _uc_material_path(c, mesh_path, fields)
+    if p === nothing
+        # Bindings on descendants, in layer order (USDComposer.js:2888).
+        prefix = mesh_path * "/"
+        lo = searchsortedfirst(c.bindings, (prefix, 0))
+        found = Tuple{Int,String}[]
+        for k in lo:length(c.bindings)
+            path, ord = c.bindings[k]
+            startswith(path, prefix) || break
+            tp = c.specs[path]["fields"]["targetPaths"]
+            _uc_nonempty(tp) && tp[1] isa String && push!(found, (ord, tp[1]))
+        end
+        sort!(found)
+        isempty(found) || (p = _uc_pick_material(c, String[f[2] for f in found]))
+    end
+    if p === nothing
+        parts = split(mesh_path, '/')
+        root = "/" * (length(parts) > 1 ? parts[2] : "")
+        for mp in get(c.materials_by_root, root, String[])
+            if startswith(mp, root * "/Looks/") || startswith(mp, root * "/Materials/")
+                p = mp
+                break
+            end
+        end
+    end
+    return _uc_material_for(c, p)
+end
+
+function _uc_pick_material(c::_USDComposer, paths::Vector{String})
+    for mp in paths
+        for sp in get(c.shaders, mp, String[])
+            a = _uc_attributes(c, sp)
+            a["info:id"] == "UsdUVTexture" && _usd_truthy(a["inputs:file"]) && return mp
+        end
+    end
+    return paths[1]
+end
+
+# The MeshPhysicalMaterial keywords for a material path (or the defaults).
+function _uc_material_for(c::_USDComposer, path)
+    m = Dict{Symbol,Any}()
+    path isa String || return m
+    spec = c.specs[path]
+    spec isa _USDObj || return m
+    for sp in get(c.shaders, path, String[])
+        s = c.specs[sp]
+        s isa _USDObj || continue
+        id = _uc_attributes(c, sp)["info:id"]
+        _usd_truthy(id) || (id = s["fields"]["info:id"])
+        if id == "UsdPreviewSurface" || id == "ND_UsdPreviewSurface_surfaceshader"
+            _uc_preview_surface!(c, m, sp)
+        elseif id == "arnold:openpbr_surface"
+            _uc_warn!(c, "the OpenPBR surface $sp is not read (Diff3D reads UsdPreviewSurface only)")
+        end
+    end
+    return m
+end
+
+function _uc_real(v, what::AbstractString)
+    (v isa Real && !(v isa Bool) && isfinite(v)) || _usd_error("$what is not a finite number")
+    return Float64(v)
+end
+
+function _uc_preview_surface!(c::_USDComposer, m::Dict{Symbol,Any}, sp::String)
+    fields = _uc_attributes(c, sp)
+    function apply(attr, prop, colorspace, callback)
+        spec = c.specs[sp * "." * attr]
+        if spec isa _USDObj && _uc_nonempty(spec["fields"]["connectionPaths"])
+            cp = spec["fields"]["connectionPaths"][1]
+            tex = cp isa String ? _uc_texture_from_connection(c, cp) : nothing
+            if tex !== nothing
+                tex.colorspace = colorspace
+                m[prop] = tex
+                return true
+            end
+        end
+        v = fields[attr]
+        (_usd_defined(v) && callback !== nothing) && callback(v)
+        return false
+    end
+    color3(v) = _uc_isarr(v) && length(v) >= 3
+    scale_of(tex) = get(get(c.shared.user_data, tex, Dict{String,Any}()), "scale", nothing)
+    apply("inputs:diffuseColor", :map, :srgb, v -> color3(v) && (m[:color] = _uc_color(v)))
+    if haskey(m, :map)
+        s = scale_of(m[:map])
+        (s !== nothing && color3(s)) && (m[:color] = _uc_color(s))
+    end
+    apply("inputs:emissiveColor", :emissive_map, :srgb, v -> color3(v) && (m[:emissive] = _uc_color(v)))
+    if haskey(m, :emissive_map)
+        s = scale_of(m[:emissive_map])
+        if s !== nothing
+            color3(s) && (m[:emissive] = _uc_color(s))
+        else
+            m[:emissive] = Color3(1.0, 1.0, 1.0)
+        end
+    end
+    apply("inputs:normal", :normal_map, :linear, nothing)
+    if haskey(m, :normal_map)
+        s = scale_of(m[:normal_map])
+        if s !== nothing
+            # Diff3D's normal scale is one number (three.js: Vector2(s[0], s[1])).
+            m[:normal_scale] = _uc_num(s, 0, "normal map scale")
+            _uc_num(s, 1, "normal map scale") == m[:normal_scale] ||
+                _uc_warn!(c, "$sp: the normal map scale y differs from x; Diff3D uses x for both")
+        end
+    end
+    apply("inputs:roughness", :roughness_map, :linear, v -> (m[:roughness] = _uc_real(v, "$sp inputs:roughness"))) &&
+        (m[:roughness] = 1.0)
+    apply("inputs:metallic", :metalness_map, :linear, v -> (m[:metalness] = _uc_real(v, "$sp inputs:metallic"))) &&
+        (m[:metalness] = 1.0)
+    apply("inputs:occlusion", :ao_map, :linear, nothing)
+    ior = fields["inputs:ior"]
+    # three.js clamps ior to [1, 2.333] (MeshPhysicalMaterial.js).
+    _usd_defined(ior) && (m[:ior] = clamp(_uc_real(ior, "$sp inputs:ior"), 1.0, 2.333))
+    apply("inputs:specularColor", :specular_color_map, :srgb, v -> color3(v) && (m[:specular_color] = _uc_color(v)))
+    if haskey(m, :specular_color_map)
+        s = scale_of(m[:specular_color_map])
+        (s !== nothing && color3(s)) && (m[:specular_color] = _uc_color(s))
+    end
+    cc = fields["inputs:clearcoat"]
+    _usd_defined(cc) && (m[:clearcoat] = _uc_real(cc, "$sp inputs:clearcoat"))
+    ccr = fields["inputs:clearcoatRoughness"]
+    _usd_defined(ccr) && (m[:clearcoat_roughness] = _uc_real(ccr, "$sp inputs:clearcoatRoughness"))
+    th = fields["inputs:opacityThreshold"]
+    threshold = _usd_defined(th) ? _uc_real(th, "$sp inputs:opacityThreshold") : 0.0
+    os = c.specs[sp * ".inputs:opacity"]
+    if os isa _USDObj && _uc_nonempty(os["fields"]["connectionPaths"])
+        if threshold > 0
+            m[:alpha_test] = threshold
+            m[:transparent] = false
+        else
+            m[:transparent] = true
+        end
+    else
+        o = fields["inputs:opacity"]
+        opacity = _usd_defined(o) ? _uc_real(o, "$sp inputs:opacity") : 1.0
+        if opacity < 1
+            m[:transparent] = true
+            m[:opacity] = opacity
+        end
+    end
+    return m
+end
+
+function _uc_apply_material_binding!(c::_USDComposer, mesh, prim::String)
+    p = _uc_binding_target(c, prim)
+    p === nothing && return
+    p = replace(p, r"\A<|>\z" => "")
+    mesh.material = MeshPhysicalMaterial(; _uc_material_for(c, p)...)
+end
+
+# ---- textures (USDComposer.js:3702-3973) ----
+
+function _uc_texture_from_connection(c::_USDComposer, conn::String)
+    sp = String(split(conn, '.')[1])
+    spec = c.specs[sp]
+    spec isa _USDObj || return nothing
+    attrs = _uc_attributes(c, sp)
+    id = _usd_truthy(attrs["info:id"]) ? attrs["info:id"] : spec["fields"]["info:id"]
+    id == "UsdUVTexture" || return nothing
+    file = attrs["inputs:file"]
+    _usd_truthy(file) || return nothing
+    file isa String || _usd_error("$sp inputs:file is not an asset path")
+    transform = nothing
+    channel = 0
+    st = c.specs[sp * ".inputs:st"]
+    if st isa _USDObj && _uc_nonempty(st["fields"]["connectionPaths"])
+        stp = String(split(replace(_usd_js_string(st["fields"]["connectionPaths"][1]), r"[<>]" => ""), '.')[1])
+        sts = c.specs[stp]
+        if sts isa _USDObj
+            sta = _uc_attributes(c, stp)
+            sid = _usd_truthy(sta["info:id"]) ? sta["info:id"] : sts["fields"]["info:id"]
+            if sid == "UsdTransform2d"
+                transform = sta
+                ins = c.specs[stp * ".inputs:in"]
+                if ins isa _USDObj && _uc_nonempty(ins["fields"]["connectionPaths"])
+                    pr = String(split(replace(_usd_js_string(ins["fields"]["connectionPaths"][1]), r"[<>]" => ""), '.')[1])
+                    vn = _uc_attributes(c, pr)["inputs:varname"]
+                    channel = vn == "st1" ? 1 : vn == "st2" ? 2 : 0
+                end
+            elseif sid == "UsdPrimvarReader_float2"
+                vn = sta["inputs:varname"]
+                channel = vn == "st1" ? 1 : vn == "st2" ? 2 : 0
+            end
+        end
+    end
+    scale = attrs["inputs:scale"]
+    bias = attrs["inputs:bias"]
+    key = file
+    _usd_truthy(scale) && (key *= ":s" * _usd_js_string(scale))
+    _usd_truthy(bias) && (key *= ":b" * _usd_js_string(bias))
+    haskey(c.texture_cache, key) && return c.texture_cache[key]
+    tex = _uc_load_texture(c, file, attrs, transform)
+    if tex !== nothing
+        u = _uc_user!(c, tex)
+        _usd_truthy(scale) && (u["scale"] = scale)
+        _usd_truthy(bias) && (u["bias"] = bias)
+        if channel == 1
+            tex.tex_coord = 1
+        elseif channel == 2
+            _uc_warn!(c, "texture $file reads primvar st2; Diff3D has two UV sets and reads uv")
+        end
+        c.texture_cache[key] = tex
+    end
+    return tex
+end
+
+_uc_wrap(v) = v == "mirror" ? :mirror : v == "clamp" ? :clamp : :repeat
+
+function _uc_load_texture(c::_USDComposer, file::String, tattrs, xattrs)
+    clean = file
+    startswith(clean, "@") && (clean = clean[2:end])
+    endswith(clean, "@") && (clean = clean[1:prevind(clean, ncodeunits(clean))])
+    resolved = _uc_resolve_file(c, clean)
+    assets = c.shared.assets
+    haskey(assets, resolved) && return _uc_texture_from_data(c, assets[resolved], resolved, tattrs, xattrs)
+    haskey(assets, clean) && return _uc_texture_from_data(c, assets[clean], clean, tattrs, xattrs)
+    base = String(last(split(clean, '/')))
+    for k in c.shared.names
+        endswith(k, base) && return _uc_texture_from_data(c, assets[k], k, tattrs, xattrs)
+    end
+    # A standalone layer's textures are files next to it (three.js fetches
+    # the resolved URL, USDComposer.js:3866).
+    data = _uc_asset(c, resolved)
+    data === nothing || return _uc_texture_from_data(c, data, resolved, tattrs, xattrs)
+    _uc_warn!(c, "texture not found: $clean")
+    return nothing
+end
+
+function _uc_texture_from_data(c::_USDComposer, data, name::String, tattrs, xattrs)
+    data isa Vector{UInt8} || return nothing
+    image = try
+        _decode_image_bytes(data, name)
+    catch err
+        err isa InterruptException && rethrow()
+        _uc_warn!(c, "texture $name could not be decoded: " * sprint(showerror, err))
+        return nothing
+    end
+    ws = tattrs === nothing ? :clamp : _uc_wrap(tattrs["inputs:wrapS"])
+    wt = tattrs === nothing ? :clamp : _uc_wrap(tattrs["inputs:wrapT"])
+    tex = Texture(image; wrap_s=ws, wrap_t=wt)
+    if xattrs !== nothing
+        s = xattrs["inputs:scale"]
+        (_usd_is_plain_array(s) && length(s) >= 2) && (tex.repeat = Vec2(_uc_num(s, 0, "scale"), _uc_num(s, 1, "scale")))
+        t = xattrs["inputs:translation"]
+        (_usd_is_plain_array(t) && length(t) >= 2) && (tex.offset = Vec2(_uc_num(t, 0, "translation"), _uc_num(t, 1, "translation")))
+        r = xattrs["inputs:rotation"]
+        r isa Float64 && (tex.rotation = r * π / 180)
+    end
+    return tex
+end
+
+# ---- meshes, primitives, cameras, lights ----
+
+function _uc_build_mesh(c::_USDComposer, path::String, spec::_USDObj)
+    attrs = _uc_attributes(c, path)
+    ji = attrs["primvars:skel:jointIndices"]
+    jw = attrs["primvars:skel:jointWeights"]
+    skinning = _uc_nonempty(ji) && _uc_nonempty(jw)
+    subsets = Any[]
+    for p in get(c.subsets, path, String[])
+        a = _uc_attributes(c, p)
+        idx = a["indices"]
+        _uc_nonempty(idx) || continue
+        push!(subsets, (; name=String(last(split(p, '/'))), indices=idx, material=_uc_binding_target(c, p)))
+    end
+    geo, skin_i, skin_w, unassigned = _uc_geometry(c, attrs, subsets, skinning)
+    mats = if isempty(subsets)
+        [_uc_material(c, path, spec["fields"])]
+    else
+        mesh_mat = _uc_material_path(c, path, spec["fields"])
+        list = [_uc_material_for(c, s.material === nothing ? mesh_mat : s.material) for s in subsets]
+        unassigned && push!(list, _uc_material(c, path, spec["fields"]))
+        list
+    end
+    dc = attrs["primvars:displayColor"]
+    if _uc_isarr(dc) && length(dc) >= 3
+        for m in mats
+            col = get(m, :color, Color3(1.0, 1.0, 1.0))
+            (col.r == 1 && col.g == 1 && col.b == 1 && !haskey(m, :map)) && (m[:color] = _uc_color(dc))
+        end
+    end
+    dop = attrs["primvars:displayOpacity"]
+    if _uc_isarr(dop) && length(dop) == 1 && isempty(subsets)
+        o = _uc_num(dop, 0, "primvars:displayOpacity")
+        for m in mats
+            (o < 1 && get(m, :opacity, 1.0) == 1 && get(m, :transparent, false) == false) &&
+                (m[:opacity] = o; m[:transparent] = true)
+        end
+    end
+    built = [MeshPhysicalMaterial(; m...) for m in mats]
+    material = isempty(subsets) ? built[1] : built
+    name = String(last(split(path, '/')))
+    mesh = Mesh(geo, material; name=name)
+    if skinning
+        sb = c.specs[path * ".skel:skeleton"]
+        sb isa _USDObj || (sb = c.specs[path * ".rel skel:skeleton"])
+        skel_path = nothing
+        if sb isa _USDObj
+            tp = sb["fields"]["targetPaths"]
+            if _uc_nonempty(tp)
+                skel_path = tp[1]
+            elseif _usd_truthy(sb["fields"]["default"])
+                skel_path = replace(_usd_js_string(sb["fields"]["default"]), r"[<>]" => "")
+            end
+        end
+        push!(c.skinned, (; mesh, skel_path, local_joints=attrs["skel:joints"],
+                          geom_bind=attrs["primvars:skel:geomBindTransform"], skin_i, skin_w))
+    end
+    _uc_apply_transform!(c, mesh, spec["fields"], attrs)
+    return mesh
+end
+
+function _uc_build_primitive(c::_USDComposer, path::String, spec::_USDObj, kind::String)
+    attrs = _uc_attributes(c, path)
+    geo = if kind == "Cube"
+        s = _uc_or(attrs["size"], 2.0)
+        BoxGeometry(width=s, height=s, depth=s)
+    elseif kind == "Sphere"
+        SphereGeometry(radius=_uc_or(attrs["radius"], 1.0), width_segments=32, height_segments=16)
+    elseif kind == "Cylinder"
+        r = _uc_or(attrs["radius"], 1.0)
+        CylinderGeometry(radius_top=r, radius_bottom=r, height=_uc_or(attrs["height"], 2.0), radial_segments=32)
+    elseif kind == "Cone"
+        ConeGeometry(radius=_uc_or(attrs["radius"], 1.0), height=_uc_or(attrs["height"], 2.0), radial_segments=32)
+    else
+        CapsuleGeometry(radius=_uc_or(attrs["radius"], 0.5), length=_uc_or(attrs["height"], 1.0),
+                        cap_segments=16, radial_segments=32)
+    end
+    axis = _usd_truthy(attrs["axis"]) ? attrs["axis"] : "Z"
+    axis == "X" && apply_matrix4!(geo, mat4_rotation_z(-π / 2))
+    axis == "Z" && apply_matrix4!(geo, mat4_rotation_x(π / 2))
+    mesh = Mesh(geo, MeshPhysicalMaterial(; _uc_material(c, path, spec["fields"])...); name=String(last(split(path, '/'))))
+    _uc_apply_transform!(c, mesh, spec["fields"], attrs)
+    return mesh
+end
+
+function _uc_build_camera(c::_USDComposer, path::String)
+    a = _uc_attributes(c, path)
+    proj = a["projection"] isa String ? lowercase(a["projection"]) : "perspective"
+    clip = _usd_truthy(a["clippingRange"]) ? a["clippingRange"] : Any[1.0, 1.0e6]
+    item(v, i) = _uc_isarr(v) && i < length(v) ? v[i + 1] : _USD_UNDEF
+    near = max(eps(Float64), _uc_number(item(clip, 0), 1.0))
+    far = max(near + eps(Float64), _uc_number(item(clip, 1), 1.0e6))
+    ha = _uc_number(a["horizontalAperture"], 20.955)
+    va = _uc_number(a["verticalAperture"], 15.2908)
+    hoff = _uc_number(a["horizontalApertureOffset"], 0.0)
+    voff = _uc_number(a["verticalApertureOffset"], 0.0)
+    fl = _uc_number(a["focalLength"], 50.0)
+    focus = _uc_number(a["focusDistance"], 0.0)
+    fstop = _uc_number(a["fStop"], 0.0)
+    if proj == "orthographic"
+        w, h, ox, oy = ha / 10, va / 10, hoff / 10, voff / 10
+        cam = OrthographicCamera(left=ox - w / 2, right=ox + w / 2, top=oy + h / 2, bottom=oy - h / 2,
+                                 near=near, far=far, rotation_driven=true)
+    else
+        sva = max(eps(Float64), va)
+        sfl = max(eps(Float64), fl)
+        cam = PerspectiveCamera(fov=2 * atan(sva / (2 * sfl)), aspect=ha / sva, near=near, far=far,
+                                film_gauge=max(ha, va), film_offset=hoff, rotation_driven=true)
+        # Diff3D requires a positive focus distance; three.js stores 0.
+        focus > 0 ? (cam.focus = focus) : (_uc_user!(c, cam)["focusDistance"] = focus)
+        set_focal_length!(cam, sfl)
+        voff != 0 && (_uc_user!(c, cam)["verticalApertureOffset"] = voff)
+    end
+    cam.position = Vec3(0.0, 0.0, 0.0)
+    u = _uc_user!(c, cam)
+    u["fStop"] = fstop
+    u["usdProjection"] = proj
+    return cam
+end
+
+# Tanner Helland's colour temperature fit (USDComposer.js:1593).
+function _uc_color_temperature(k::Float64)
+    t = k / 100
+    if t <= 66
+        r = 1.0
+        g = 0.39008157876901960784 * log(t) - 0.63184144378862745098
+    else
+        r = 1.29293618606274509804 * (t - 60)^-0.1332047592
+        g = 1.12989086089529411765 * (t - 60)^-0.0755148492
+    end
+    b = t >= 66 ? 1.0 : t <= 19 ? 0.0 : 0.54320678911019607843 * log(t - 10) - 1.19625408914
+    return clamp(r, 0, 1), clamp(g, 0, 1), clamp(b, 0, 1)
+end
+
+function _uc_build_light(c::_USDComposer, path::String, kind::String)
+    a = _uc_attributes(c, path)
+    intensity = _uc_number(a["inputs:intensity"], 1.0)
+    base = _usd_truthy(a["inputs:color"]) ? a["inputs:color"] : Any[1.0, 1.0, 1.0]
+    r, g, b = _uc_num(base, 0, "inputs:color"), _uc_num(base, 1, "inputs:color"), _uc_num(base, 2, "inputs:color")
+    if a["inputs:enableColorTemperature"] === true
+        tr, tg, tb = _uc_color_temperature(_uc_number(a["inputs:colorTemperature"], 6500.0))
+        r, g, b = r * tr, g * tg, b * tb
+    end
+    color = Color3(r, g, b)
+    if kind == "DistantLight"
+        return DirectionalLight(color=color, intensity=intensity)
+    elseif kind == "SphereLight"
+        cone = _uc_number(a["shaping:cone:angle"], 0.0)
+        if cone > 0
+            return SpotLight(color=color, intensity=intensity, distance=0.0, angle=cone * π / 180,
+                             penumbra=_uc_number(a["shaping:cone:softness"], 0.0))
+        end
+        return PointLight(color=color, intensity=intensity)
+    elseif kind == "RectLight"
+        return RectAreaLight(color=color, intensity=intensity, width=_uc_number(a["inputs:width"], 1.0),
+                             height=_uc_number(a["inputs:height"], 1.0), position=Vec3(0.0, 0.0, 0.0))
+    end
+    side = 2 * _uc_number(a["inputs:radius"], 0.5)
+    return RectAreaLight(color=color, intensity=intensity, width=side, height=side, position=Vec3(0.0, 0.0, 0.0))
+end
+
+# ---- skeletons and skinning (USDComposer.js:3979-4208) ----
+
+function _uc_matrices(v, n::Int, what::AbstractString)
+    _uc_nonempty(v) || return nothing
+    if v[1] isa Real
+        return Float64[_uc_num(v, i, what) for i in 0:(length(v) - 1)]
+    end
+    out = Float64[]
+    for m in 0:(n - 1), row in 0:3
+        k = 4m + row
+        rd = k < length(v) ? v[k + 1] : nothing
+        if _uc_isarr(rd) && length(rd) == 4
+            append!(out, (_uc_num(rd, j, what) for j in 0:3))
+        else
+            append!(out, (row == 0 ? 1.0 : 0.0, row == 1 ? 1.0 : 0.0, row == 2 ? 1.0 : 0.0, row == 3 ? 1.0 : 0.0))
+        end
+    end
+    return out
+end
+
+_uc_mat16(v::Vector{Float64}, i::Int) = Mat4(ntuple(k -> v[16i + k], 16))
+
+function _uc_build_skeleton(c::_USDComposer, path::String)
+    a = _uc_attributes(c, path)
+    joints = a["joints"]
+    _uc_nonempty(joints) || return nothing
+    names = String[]
+    for j in joints
+        j isa String || _usd_error("$path joints holds a value that is not a token")
+        push!(names, j)
+    end
+    n = length(names)
+    bind = _uc_matrices(a["bindTransforms"], n, "$path bindTransforms")
+    rest = _uc_matrices(a["restTransforms"], n, "$path restTransforms")
+    bones = Bone[]
+    by_path = Dict{String,Int}()
+    inverses = Mat4{Float64}[]
+    for (i, jp) in enumerate(names)
+        push!(bones, Bone(name=String(last(split(jp, '/')))))
+        by_path[jp] = i
+        if bind !== nothing && length(bind) >= 16i
+            push!(inverses, mat4_inverse(_uc_mat16(bind, i - 1)))
+        else
+            push!(inverses, Mat4())
+        end
+    end
+    for (i, jp) in enumerate(names)
+        parts = split(jp, '/')
+        if length(parts) > 1
+            k = get(by_path, join(parts[1:end - 1], '/'), 0)
+            # A joint that is its own ancestor would make the bones a cycle.
+            (k == 0 || k == i) || add!(bones[k], bones[i])
+        end
+    end
+    if rest !== nothing && length(rest) >= 16n
+        for i in 1:n
+            _uc_set_trs!(bones[i], _uc_mat16(rest, i - 1), nothing)
+        end
+    end
+    roots = [b for b in bones if !(b.parent isa Bone)]
+    src = c.specs[path * ".skel:animationSource"]
+    anim = nothing
+    if src isa _USDObj && _uc_nonempty(src["fields"]["targetPaths"])
+        anim = src["fields"]["targetPaths"][1]
+    end
+    return (; skeleton=Skeleton(bones, inverses), joints=names, roots, animation=anim, path)
+end
+
+function _uc_replace!(old, new)
+    p = old.parent
+    new.position, new.rotation, new.scale, new.visible = old.position, old.rotation, old.scale, old.visible
+    while !isempty(old.children)
+        add!(new, old.children[1])
+    end
+    if p !== nothing
+        kids = p.children
+        i = findfirst(x -> x === old, kids)
+        kids[i] = new
+        new.parent = p
+        old.parent = nothing
+    end
+    return new
+end
+
+function _uc_bind_skeletons!(c::_USDComposer)
+    for d in c.skinned
+        data = nothing
+        if d.skel_path isa String
+            i = findfirst(p -> p.first == d.skel_path, c.skeletons)
+            i === nothing || (data = c.skeletons[i].second)
+            if data === nothing
+                for p in c.skeletons
+                    if occursin(p.first, d.skel_path) || occursin(d.skel_path, p.first)
+                        data = p.second
+                        break
+                    end
+                end
+            end
+        end
+        data === nothing && !isempty(c.skeletons) && (data = c.skeletons[1].second)
+        if data === nothing
+            _uc_warn!(c, "no skeleton found for skinned mesh $(d.mesh.name); it is loaded unskinned")
+            continue
+        end
+        skin_i = d.skin_i
+        lj = d.local_joints
+        if _uc_nonempty(lj)
+            at = Dict{Any,Int}()
+            for (k, j) in enumerate(data.joints)
+                haskey(at, j) || (at[j] = k)
+            end
+            # A joint the skeleton lacks maps to joint 0 (localToGlobal,
+            # USDComposer.js:4157).
+            map = [get(at, j, 1) for j in lj]
+            # three.js remaps the Uint16 indices that are below the local
+            # joint count (USDComposer.js:4164); the values here are 1-based.
+            skin_i = [ntuple(k -> t[k] - 1 < length(map) ? map[t[k]] : t[k], 4) for t in skin_i]
+        end
+        bind = Mat4()
+        gb = d.geom_bind
+        (_uc_isarr(gb) && length(gb) == 16) && (bind = _uc_mat_from_usd(gb))
+        mesh = d.mesh
+        sm = SkinnedMesh(mesh.geometry, mesh.material, data.skeleton, skin_i, d.skin_w;
+                         name=mesh.name, bind_matrix=bind)
+        _uc_replace!(mesh, sm)
+        for r in data.roots
+            add!(sm, r)
+        end
+    end
+end
+
+# ---- animations (USDComposer.js:4210-4629) ----
+
+# PropertyBinding.findNode by name: the root, its skeleton's bones, then the
+# scene depth first; the first object of each name, indexed once.
+function _uc_node_index(root, skeleton)
+    index = Dict{String,Any}()
+    index[root.name] = root
+    if skeleton !== nothing
+        for b in skeleton.bones
+            haskey(index, b.name) || (index[b.name] = b)
+        end
+    end
+    stack = Any[reverse(root.children)...]
+    while !isempty(stack)
+        n = pop!(stack)
+        haskey(index, n.name) || (index[n.name] = n)
+        append!(stack, reverse(n.children))
+    end
+    return (; root, index)
+end
+
+_uc_find_node(nodes, name::String) = (isempty(name) || name == ".") ? nodes.root : get(nodes.index, name, nothing)
+
+# Keyframes in time order, a repeated time keeping its last value: time
+# samples are a map from time to value in USD (three.js keeps the layer's
+# order, which KeyframeTrack.validate rejects when unsorted).
+function _uc_track(c::_USDComposer, nodes, name::String, prop::Symbol, times::Vector{Float64}, values::Vector{Float64})
+    target = _uc_find_node(nodes, name)
+    if target === nothing
+        _uc_warn!(c, "animation track $name.$prop names no object; it is dropped")
+        return nothing
+    end
+    w = prop === :quaternion ? 4 : 3
+    t32 = [_uc_f32(x) for x in times]
+    all(isfinite, t32) || _usd_error("animation track $name.$prop has a time that is not finite")
+    perm = sortperm(t32; alg=MergeSort)
+    keep = Int[]
+    for k in perm
+        (!isempty(keep) && t32[keep[end]] == t32[k]) ? (keep[end] = k) : push!(keep, k)
+    end
+    t = t32[keep]
+    v = [_uc_f32(values[w * (k - 1) + j]) for k in keep for j in 1:w]
+    if prop === :quaternion
+        q = [Quaternion(v[4i + 1], v[4i + 2], v[4i + 3], v[4i + 4]) for i in 0:(length(t) - 1)]
+        return QuaternionKeyframeTrack(target, :rotation, t, q)
+    end
+    return KeyframeTrack(target, prop, t, [Vec3(v[3i + 1], v[3i + 2], v[3i + 3]) for i in 0:(length(t) - 1)])
+end
+
+function _uc_samples(c::_USDComposer, path::String)
+    s = c.specs[path]
+    s isa _USDObj || return nothing
+    ts = s["fields"]["timeSamples"]
+    ts isa _USDObj || return nothing
+    times = ts["times"]
+    values = ts["values"]
+    (_uc_isarr(times) && _uc_isarr(values)) || return nothing
+    length(values) >= length(times) || _usd_error("$path has fewer time sample values than times")
+    return times, values
+end
+
+function _uc_build_animations(c::_USDComposer, root, skeleton)
+    clips = AnimationClip[]
+    nodes = _uc_node_index(root, skeleton)
+    push_track!(tracks, t) = t === nothing || push!(tracks, t)
+    for path in _usd_keys(c.specs)
+        spec = c.specs[path]
+        (spec["specType"] == _USD_SPEC_PRIM && spec["fields"]["typeName"] == "SkelAnimation") || continue
+        a = _uc_attributes(c, path)
+        joints = a["joints"]
+        _uc_nonempty(joints) || continue
+        tracks = AbstractKeyframeTrack[]
+        for (attr, prop, w) in (("rotations", :quaternion, 4), ("translations", :position, 3), ("scales", :scale, 3))
+            ts = _uc_samples(c, path * "." * attr)
+            ts === nothing && continue
+            times, values = ts
+            for (ji, jp) in enumerate(joints)
+                jname = String(last(split(_usd_js_string(jp), '/')))
+                kt = Float64[]
+                kv = Float64[]
+                for (k, data) in enumerate(values[1:length(times)])
+                    (_uc_isarr(data) && length(data) >= ji * w) || continue
+                    push!(kt, _uc_num(times, k - 1, "time") / c.fps)
+                    append!(kv, (_uc_num(data, (ji - 1) * w + j, attr) for j in 0:(w - 1)))
+                end
+                isempty(kt) || push_track!(tracks, _uc_track(c, nodes, jname, prop, kt, kv))
+            end
+        end
+        isempty(tracks) || push!(clips, AnimationClip(String(last(split(path, '/'))), tracks))
+    end
+    tracks = AbstractKeyframeTrack[]
+    for path in _usd_keys(c.specs)
+        spec = c.specs[path]
+        spec["specType"] == _USD_SPEC_PRIM || continue
+        tn = spec["fields"]["typeName"]
+        tn in ("Xform", "Scope", "Mesh") || continue
+        name = String(last(split(path, '/')))
+        ts = _uc_samples(c, path * ".xformOp:orient")
+        if ts !== nothing && length(ts[1]) > 0
+            times, values = ts
+            kv = Float64[]
+            for k in 1:length(times)
+                append!(kv, (_uc_num(values[k], j, "xformOp:orient") for j in 0:3))
+            end
+            push_track!(tracks, _uc_track(c, nodes, name, :quaternion,
+                                          [_uc_num(times, k, "time") / c.fps for k in 0:(length(times) - 1)], kv))
+        end
+        ts = _uc_samples(c, path * ".xformOp:rotateXYZ")
+        if ts !== nothing && length(ts[1]) > 0
+            times, values = ts
+            kv = Float64[]
+            for k in 1:length(times)
+                x, y, z = _uc_vec3(values[k], "xformOp:rotateXYZ") .* (π / 180)
+                q = quat_from_euler(x, y, z; order=:ZYX)
+                append!(kv, (q.x, q.y, q.z, q.w))
+            end
+            push_track!(tracks, _uc_track(c, nodes, name, :quaternion,
+                                          [_uc_num(times, k, "time") / c.fps for k in 0:(length(times) - 1)], kv))
+        end
+        for (op, prop) in (("translate", :position), ("scale", :scale))
+            ts = _uc_samples(c, path * ".xformOp:" * op)
+            (ts !== nothing && length(ts[1]) > 0) || continue
+            times, values = ts
+            kv = Float64[]
+            for k in 1:length(times)
+                append!(kv, _uc_vec3(values[k], "xformOp:" * op))
+            end
+            push_track!(tracks, _uc_track(c, nodes, name, prop,
+                                          [_uc_num(times, k, "time") / c.fps for k in 0:(length(times) - 1)], kv))
+        end
+        # Animated matrices: the first xformOp:transform* property with
+        # samples (three.js lists properties from the crate's `properties`
+        # field only, USDComposer.js:4388, so a USDA layer's are missed).
+        props = spec["fields"]["properties"]
+        names = _uc_isarr(props) ? String[p for p in props if p isa String] :
+                (m = get(c.attributes, path, nothing); m === nothing ? String[] : _usd_keys(m))
+        for p in names
+            startswith(p, "xformOp:transform") || continue
+            ts = _uc_samples(c, path * "." * p)
+            ts === nothing && continue
+            times, values = ts
+            kt = Float64[]
+            pv = Float64[]
+            qv = Float64[]
+            sv = Float64[]
+            for k in 1:length(times)
+                m = values[k]
+                (_uc_isarr(m) && length(m) >= 16) || continue
+                pos, q, s = mat4_decompose(_uc_mat_from_usd(m))
+                push!(kt, _uc_num(times, k - 1, "time") / c.fps)
+                append!(pv, (pos.x, pos.y, pos.z))
+                append!(qv, (q.x, q.y, q.z, q.w))
+                append!(sv, (s.x, s.y, s.z))
+            end
+            if !isempty(kt)
+                push_track!(tracks, _uc_track(c, nodes, name, :position, kt, pv))
+                push_track!(tracks, _uc_track(c, nodes, name, :quaternion, kt, qv))
+                push_track!(tracks, _uc_track(c, nodes, name, :scale, kt, sv))
+            end
+            break
+        end
+    end
+    isempty(tracks) || push!(clips, AnimationClip("TransformAnimation", tracks))
+    return clips
+end
+
+# ---- entry points (USDLoader.parse, USDLoader.js:83) ----
+
+@inline _usd_is_crate(b::AbstractVector{UInt8}) = length(b) >= 8 && view(b, 1:8) == codeunits("PXR-USDC")
+
+# The specs of one layer's bytes, text or crate.
+function _usd_layer_specs(bytes::AbstractVector{UInt8}, name::AbstractString)
+    _usd_is_crate(bytes) && return _usdc_parse_data(bytes)
+    return _usda_parse_data(_utf8_replace_invalid(String(copy(bytes))))
+end
+
+_usd_ext(name::String) = (d = findlast('.', name); s = findlast('/', name);
+                          (d === nothing || (s !== nothing && s > d)) ? "" : lowercase(name[nextind(name, d):end]))
+
+# Shared zip reader errors carry the 3MF prefix; USD errors carry USD's.
+function _usd_zip(f)
+    try
+        return f()
+    catch err
+        err isa ArgumentError || rethrow()
+        msg = replace(err.msg, r"\A3MF: " => "")
+        throw(ArgumentError("$_USD_CONTEXT: USDZ: $msg"))
+    end
+end
+
+function _usd_compose_root(specs::_USDObj, shared::_USDShared, base::String, root_name::String)
+    push!(shared.stack, root_name)
+    c = _USDComposer(specs, shared, Dict{String,String}(), base)
+    group, animations, skeleton = _uc_compose(c)
+    return USDAsset(group, animations, skeleton, shared.user_data, shared.warnings)
+end
+
+"""
+    parse_usd(bytes; base_path="") -> USDAsset
+
+Compose a USD layer (`.usda` text, `.usdc` crate, or `.usdz` archive, told
+apart by content as three.js r186 `USDLoader.parse` does) into a
+[`USDAsset`](@ref). `base_path` is the directory that references and
+textures of a standalone layer resolve against; for an archive they resolve
+inside it, against the directory of its first entry (the root layer).
+
+Read as three.js r186 reads them: prims in layer order with active variant
+selections; references and payloads to layers of the archive (a single
+referenced mesh merges into an `Xform` prim); `xformOpOrder` with translate,
+scale, rotateX/Y/Z, rotateXYZ (and the other five axis orders), orient and
+transform ops and `!invert!`; `upAxis` and `metersPerUnit` on the root;
+`Mesh` prims triangulated as three.js does (quads split 0-1-2 / 0-2-3,
+larger polygons and `primvars:arnold:polygon_holes` ear-clipped in the plane
+of their Newell normal) into non-indexed [`BufferGeometry`](@ref) with
+normals (computed when absent), `st`/`UVMap`/`texCoord` UVs, `st1` as the
+`:uv2` attribute, `GeomSubset` groups with one material each and
+`displayColor`/`displayOpacity`; `Cube`, `Sphere`, `Cylinder`, `Cone` and
+`Capsule`; `UsdPreviewSurface` materials as [`MeshPhysicalMaterial`](@ref)
+with `UsdUVTexture` maps (PNG/JPEG/KTX2 from the archive or the disk,
+`UsdTransform2d`, wrap modes, scale and bias); cameras, `DistantLight`,
+`SphereLight` (spot when shaped), `RectLight` and `DiskLight`; skeletons
+with bind and rest transforms, skinned meshes with four influences, and
+`SkelAnimation` and time-sampled transform animations.
+
+Where three.js misreads valid USD the result follows USD, and where it would
+throw or compute with undefined values an `ArgumentError` is raised; the
+differences are listed in the Diff3D USD loader notes (USDA parsed by the
+text grammar, crate values three.js mis-decodes, xformOps ignored without
+`xformOpOrder`, standalone references read from the disk, uniform and
+constant primvars expanded, faces outside every subset drawn with the mesh
+material, reference cycles rejected). Not read: OpenPBR surfaces (a warning
+is recorded), `!resetXformStack!`, blend shapes, instancing and subdivision
+(three.js r186 does not compose them either).
+"""
+function parse_usd(bytes::AbstractVector{UInt8}; base_path::AbstractString="")
+    data = Vector{UInt8}(bytes)
+    shared = _USDShared(Dict{String,Any}(), String[], !isempty(base_path), String[], 0, 0,
+                        Ref(_TMF_MAX_INFLATED), nothing, IdDict{Any,Dict{String,Any}}(), String[])
+    if length(data) >= 2 && data[1] == 0x50 && data[2] == 0x4b && !_usd_is_crate(data)
+        shared.disk = false
+        zip = _usd_zip(() -> _zip_archive(data))
+        shared.zip = zip
+        for name in zip.names
+            ext = _usd_ext(name)
+            if ext in ("png", "jpg", "jpeg", "avif")
+                shared.assets[name] = _usd_zip(() -> _zip_read(zip, name, shared.budget))
+                push!(shared.names, name)
+            elseif ext in ("usd", "usda", "usdc")
+                bytes_i = _usd_zip(() -> _zip_read(zip, name, shared.budget))
+                shared.assets[name] = _usd_layer_specs(bytes_i, name)
+                push!(shared.names, name)
+            end
+        end
+        isempty(zip.names) && _usd_error("USDZ: the archive is empty")
+        first_name = zip.names[1]
+        ext = _usd_ext(first_name)
+        ext in ("usda", "usdc", "usd") ||
+            _usd_error("USDZ: the first entry \"$first_name\" is not a USD layer (.usd/.usda/.usdc)")
+        slash = findlast('/', first_name)
+        base = slash === nothing ? "" : first_name[1:prevind(first_name, slash)]
+        return _usd_compose_root(shared.assets[first_name], shared, base, first_name)
+    end
+    return _usd_compose_root(_usd_layer_specs(data, "layer"), shared, String(base_path), "")
+end
+
+"""
+    load_usd(path) -> USDAsset
+
+Read a `.usda`, `.usdc`, `.usd` or `.usdz` file with [`parse_usd`](@ref);
+references and textures of a standalone layer resolve against the file's
+directory, as `USDLoader.load` resolves them against the URL's base.
+"""
+function load_usd(path::AbstractString)
+    dir = dirname(abspath(path))
+    return parse_usd(read(path); base_path=dir * "/")
+end
+
+"""
+    USDLoader(path) -> USDAsset
+
+Load a USD file with [`load_usd`](@ref), matching three.js `USDLoader`
+naming.
+"""
+USDLoader(path::AbstractString) = load_usd(path)
+
+"""
+    USDZLoader(path) -> USDAsset
+
+Load a USD file with [`load_usd`](@ref) under the name of three.js
+`USDZLoader`, the deprecated alias of [`USDLoader`](@ref) (USDZLoader.js,
+deprecated in r179); it reads `.usdz` archives and standalone layers alike.
+"""
+USDZLoader(path::AbstractString) = load_usd(path)

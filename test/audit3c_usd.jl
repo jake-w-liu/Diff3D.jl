@@ -778,3 +778,951 @@ end
     @test all(o -> o === :ok || o === :argerr, outcomes)
     @test count(==(:ok), outcomes) > 100
 end
+
+# ---- composition (USDComposer.js) ----
+
+# A stored (uncompressed) zip archive, entries in the given order.
+function _usdt_zip(entries::Vector{Pair{String,Vector{UInt8}}})
+    io = IOBuffer()
+    central = IOBuffer()
+    le(x) = reinterpret(UInt8, [htol(x)])
+    for (name, data) in entries
+        offset = position(io)
+        crc = Diff3D._crc32(data)
+        n = codeunits(name)
+        write(io, le(UInt32(0x04034b50)), le(UInt16(20)), le(UInt16(0)), le(UInt16(0)), le(UInt32(0)),
+              le(crc), le(UInt32(length(data))), le(UInt32(length(data))), le(UInt16(length(n))), le(UInt16(0)), n, data)
+        write(central, le(UInt32(0x02014b50)), le(UInt16(20)), le(UInt16(20)), le(UInt16(0)), le(UInt16(0)),
+              le(UInt32(0)), le(crc), le(UInt32(length(data))), le(UInt32(length(data))), le(UInt16(length(n))),
+              le(UInt16(0)), le(UInt16(0)), le(UInt16(0)), le(UInt16(0)), le(UInt32(0)), le(UInt32(offset)), n)
+    end
+    cd = take!(central)
+    start = position(io)
+    write(io, cd, le(UInt32(0x06054b50)), le(UInt16(0)), le(UInt16(0)), le(UInt16(length(entries))),
+          le(UInt16(length(entries))), le(UInt32(length(cd))), le(UInt32(start)), le(UInt16(0)))
+    return take!(io)
+end
+
+_usdt_bytesof(s::String) = Vector{UInt8}(codeunits(s))
+
+# A 2x2 RGBA PNG.
+_usdt_png() = Diff3D._png_encode_bytes(reshape(Float64[1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 0], 2, 2, 4))
+
+# Depth-first search by name.
+function _usdt_find(o, name::String)
+    o.name == name && return o
+    for c in o.children
+        r = _usdt_find(c, name)
+        r === nothing || return r
+    end
+    return nothing
+end
+
+# three.js Object3D.quaternion of a Diff3D object.
+_usdt_quat(o) = (q = Diff3D.quat_from_euler(o.rotation.x, o.rotation.y, o.rotation.z; order=o.rotation.order); [q.x, q.y, q.z, q.w])
+_usdt_qeq(o, q; atol=1e-6) = isapprox(_usdt_quat(o), q; atol) || isapprox(_usdt_quat(o), -q; atol)
+_usdt_v(v) = [v.x, v.y, v.z]
+_usdt_rgb(c) = [c.r, c.g, c.b]
+_usdt_parse(s::String; kw...) = Diff3D.parse_usd(_usdt_bytesof(s); kw...)
+
+# Composer fixtures; the oracle values are three.js r186 USDLoader.parse of these bytes.
+const _USDT_S1 = """#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 0.01
+    timeCodesPerSecond = 30
+)
+
+def Xform "Root"
+{
+    double3 xformOp:translate = (1, 2, 3)
+    float3 xformOp:rotateXYZ = (10, 20, 30)
+    float3 xformOp:scale = (2, 2, 2)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
+
+    def Mesh "Poly"
+    {
+        int[] faceVertexCounts = [4, 5, 3]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 4, 8]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (3, 0, 0), (3.5, 1, 0), (3, 2, 0), (2, 2, 0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1), (0.2, 0.2), (0.4, 0.2), (0.5, 0.5), (0.4, 0.8), (0.2, 0.8)] (
+            interpolation = "vertex"
+        )
+        color3f[] primvars:displayColor = [(0.5, 0.25, 0.75)]
+        rel material:binding = </Root/Looks/Red>
+        double3 xformOp:translate = (0, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Split"
+    {
+        int[] faceVertexCounts = [3, 3, 4]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3, 3, 2, 4, 5]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (1, 2, 1), (0, 2, 1)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+            interpolation = "faceVarying"
+        )
+        float xformOp:rotateZ = 45
+        float xformOp:rotateX = -30
+        uniform token[] xformOpOrder = ["xformOp:rotateZ", "!invert!xformOp:rotateX"]
+
+        def GeomSubset "A"
+        {
+            uniform token elementType = "face"
+            int[] indices = [2]
+            rel material:binding = </Root/Looks/Red>
+        }
+
+        def GeomSubset "B"
+        {
+            uniform token elementType = "face"
+            int[] indices = [0, 1]
+            rel material:binding = </Root/Looks/Glass>
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Red"
+        {
+            token outputs:surface.connect = </Root/Looks/Red/PBR.outputs:surface>
+
+            def Shader "PBR"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.1, 0.1)
+                color3f inputs:emissiveColor = (0.1, 0.2, 0.3)
+                float inputs:roughness = 0.25
+                float inputs:metallic = 0.75
+                float inputs:ior = 1.33
+                float inputs:clearcoat = 0.5
+                float inputs:clearcoatRoughness = 0.125
+                token outputs:surface
+            }
+        }
+
+        def Material "Glass"
+        {
+            def Shader "PBR"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:opacity = 0.4
+                color3f inputs:specularColor = (0.9, 0.8, 0.7)
+            }
+        }
+    }
+
+    def Camera "Cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float horizontalApertureOffset = 1.5
+        float2 clippingRange = (0.5, 500)
+        float focusDistance = 7
+        float fStop = 2.8
+        double3 xformOp:translate = (0, -5, 2)
+        float3 xformOp:rotateXYZ = (80, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Camera "Ortho"
+    {
+        token projection = "orthographic"
+        float horizontalAperture = 200
+        float verticalAperture = 100
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 3
+        color3f inputs:color = (1, 0.9, 0.8)
+        quatf xformOp:orient = (0.9238795, 0.3826834, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:orient"]
+    }
+
+    def SphereLight "Bulb"
+    {
+        float inputs:intensity = 20
+        bool inputs:enableColorTemperature = 1
+        float inputs:colorTemperature = 3000
+    }
+
+    def SphereLight "Spot"
+    {
+        float shaping:cone:angle = 30
+        float shaping:cone:softness = 0.2
+    }
+
+    def RectLight "Panel"
+    {
+        float inputs:width = 2
+        float inputs:height = 0.5
+    }
+
+    def DiskLight "Disk"
+    {
+        float inputs:radius = 0.75
+    }
+
+    def Cube "Box"
+    {
+        double size = 3
+        double3 xformOp:translate = (5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Ball"
+    {
+        double radius = 0.5
+    }
+
+    def Cylinder "Can"
+    {
+        uniform token axis = "X"
+        double height = 4
+    }
+
+    def Cone "Hat"
+    {
+        uniform token axis = "Y"
+    }
+
+    def Capsule "Pill"
+    {
+    }
+
+    def Xform "Mirror"
+    {
+        float3 xformOp:scale = (-1, -2, -3)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+}
+"""
+
+const _USDT_S2 = """#usda 1.0
+(
+    framesPerSecond = 12
+)
+
+def SkelRoot "Char"
+{
+    def Skeleton "Skel"
+    {
+        uniform token[] joints = ["Hip", "Hip/Knee", "Hip/Knee/Foot"]
+        uniform matrix4d[] bindTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 2, 0, 1))]
+        uniform matrix4d[] restTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1)), ((0, 1, 0, 0), (-1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1))]
+        rel skel:animationSource = </Char/Walk>
+    }
+
+    def SkelAnimation "Walk"
+    {
+        uniform token[] joints = ["Hip", "Hip/Knee"]
+        quatf[] rotations.timeSamples = {
+            0: [(1, 0, 0, 0), (1, 0, 0, 0)],
+            6: [(0.7071068, 0, 0.7071068, 0), (0.9238795, 0.3826834, 0, 0)],
+        }
+        float3[] translations.timeSamples = {
+            0: [(0, 0, 0), (0, 1, 0)],
+            12: [(0, 0.5, 0), (0, 1, 0)],
+        }
+    }
+
+    def Mesh "Leg"
+    {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 3, 2, 4, 5]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (1, 2, 0), (0, 2, 0)]
+        int[] primvars:skel:jointIndices = [0, 0, 0, 1, 1, 0, 1, 2, 2, 1, 2, 1] (
+            elementSize = 2
+            interpolation = "vertex"
+        )
+        float[] primvars:skel:jointWeights = [1, 0, 1, 0, 0.75, 0.25, 0.5, 0.5, 0.6, 0.4, 0.9, 0.1] (
+            elementSize = 2
+            interpolation = "vertex"
+        )
+        matrix4d primvars:skel:geomBindTransform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0.5, 0, 0, 1))
+        rel skel:skeleton = </Char/Skel>
+    }
+}
+
+def Xform "Spinner"
+{
+    float3 xformOp:rotateXYZ.timeSamples = {
+        0: (0, 0, 0),
+        12: (0, 90, 0),
+        24: (45, 180, 10),
+    }
+    double3 xformOp:translate.timeSamples = {
+        0: (0, 0, 0),
+        24: (2, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3, 3]
+        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 1)]
+        normal3f[] primvars:normals = [(0, 0, 1), (0, 1, 0)] (
+            interpolation = "faceVarying"
+        )
+        int[] primvars:normals:indices = [0, 0, 0, 1, 1, 1]
+        texCoord2f[] primvars:uv = [(0, 0), (1, 0), (1, 1), (0, 1), (0.5, 0.5), (0.25, 0.75)] (
+            interpolation = "faceVarying"
+        )
+        float2[] primvars:st1 = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+    }
+}
+
+def Xform "Picker" (
+    variants = {
+        string shape = "Big"
+    }
+    prepend variantSets = "shape"
+)
+{
+    variantSet "shape" = {
+        "Big" {
+            float3 xformOp:scale = (3, 3, 3)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+
+            def Mesh "BigMesh"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]
+            }
+        }
+        "Small" {
+            def Mesh "SmallMesh"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (0.5, 0, 0), (0, 0.5, 0)]
+            }
+        }
+    }
+}
+
+def Xform "Holes"
+{
+    def Mesh "Frame"
+    {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 7, 6, 5]
+        point3f[] points = [(0, 0, 0), (4, 0, 0), (4, 4, 0), (0, 4, 0), (1, 1, 0), (3, 1, 0), (3, 3, 0), (1, 3, 0)]
+        int[] primvars:arnold:polygon_holes = [1, 0]
+    }
+}
+"""
+
+const _USDT_Z_ROOT = """#usda 1.0
+(
+    defaultPrim = "Scene"
+)
+
+def Xform "Scene"
+{
+    def Xform "WheelRef" (
+        prepend references = @parts/wheel.usda@</Wheel>
+    )
+    {
+        double3 xformOp:translate = (0, 0, 4)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "Crate" (
+        prepend references = @./parts/box.usd@
+    )
+    {
+        float xformOp:rotateY = 90
+        uniform token[] xformOpOrder = ["xformOp:rotateY"]
+    }
+
+    def Xform "Loaded" (
+        payload = @parts/wheel.usda@</Spare>
+    )
+    {
+    }
+
+    def Mesh "Card"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        texCoord2f[] primvars:st1 = [(0, 0), (0.5, 0), (0.5, 0.5), (0, 0.5)] (
+            interpolation = "faceVarying"
+        )
+        rel material:binding = </Scene/Looks/Tex>
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Tex"
+        {
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </Scene/Looks/Tex/Diffuse.outputs:rgb>
+                normal3f inputs:normal.connect = </Scene/Looks/Tex/Normal.outputs:rgb>
+                float inputs:roughness.connect = </Scene/Looks/Tex/Rough.outputs:g>
+                float inputs:opacity.connect = </Scene/Looks/Tex/Diffuse.outputs:a>
+                float inputs:opacityThreshold = 0.5
+                color3f inputs:emissiveColor.connect = </Scene/Looks/Tex/Glow.outputs:rgb>
+            }
+
+            def Shader "Reader"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+            }
+
+            def Shader "Reader1"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st1"
+            }
+
+            def Shader "Xf"
+            {
+                uniform token info:id = "UsdTransform2d"
+                float2 inputs:in.connect = </Scene/Looks/Tex/Reader1.outputs:result>
+                float2 inputs:scale = (2, 3)
+                float2 inputs:translation = (0.25, 0.5)
+                float inputs:rotation = 30
+            }
+
+            def Shader "Diffuse"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @textures/checker.png@
+                float2 inputs:st.connect = </Scene/Looks/Tex/Reader.outputs:result>
+                token inputs:wrapS = "mirror"
+                token inputs:wrapT = "clamp"
+                float4 inputs:scale = (0.5, 0.25, 1, 1)
+            }
+
+            def Shader "Normal"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @textures/checker.png@
+                float2 inputs:st.connect = </Scene/Looks/Tex/Xf.outputs:result>
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
+            }
+
+            def Shader "Rough"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./textures/checker.png@
+            }
+
+            def Shader "Glow"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @elsewhere/glow.png@
+            }
+        }
+    }
+}
+"""
+
+const _USDT_Z_WHEEL = """#usda 1.0
+
+def Xform "Wheel"
+{
+    def Mesh "Rim"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        rel material:binding = </Wheel/Mat>
+    }
+
+    def Material "Mat"
+    {
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.2, 0.4, 0.6)
+        }
+    }
+}
+
+def Xform "Spare"
+{
+    float3 xformOp:scale = (0.5, 0.5, 0.5)
+    uniform token[] xformOpOrder = ["xformOp:scale"]
+
+    def Mesh "A"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+
+    def Mesh "B"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 1), (1, 0, 1), (0, 1, 1)]
+    }
+}
+"""
+
+const _USDT_Z_BOX = """#usda 1.0
+
+def Mesh "Box"
+{
+    int[] faceVertexCounts = [4, 4]
+    int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    float3 xformOp:translate = (1, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Xform "Second"
+{
+}
+"""
+
+# The archive of the USDZ test: root layer first, in a subdirectory, with a
+# referenced text layer, a `.usd` text layer, a PNG and a texture that is
+# missing.
+function _usdt_z3()
+    return _usdt_zip(["scene/root.usda" => _usdt_bytesof(_USDT_Z_ROOT),
+                      "scene/parts/wheel.usda" => _usdt_bytesof(_USDT_Z_WHEEL),
+                      "scene/parts/box.usd" => _usdt_bytesof(_USDT_Z_BOX),
+                      "scene/textures/checker.png" => _usdt_png()])
+end
+
+# A crate whose root lists its children B, A while the specs are written A, B.
+function _usdt_order_crate()
+    w = _UsdtCrate()
+    f(name, rep) = _usdt_field!(w, name, rep)
+    tk(s) = _usdt_tok!(w, s)
+    _usdt_spec!(w, "/", 7, [f("primChildren", _usdt_out!(w, 41, _usdt_bytes(UInt64(2), UInt32(tk("B")), UInt32(tk("A")))))])
+    for p in ("/A", "/B")
+        _usdt_spec!(w, p, 6, [f("specifier", _usdt_inline(42, 0)), f("typeName", _usdt_inline(11, tk("Xform")))])
+    end
+    return _usdt_crate_bytes(w)
+end
+
+@testset "USD composer matches three.js USDLoader" begin
+    # _USDT_S1: transforms, polygons, subsets, materials, cameras, lights
+    # and primitives. Oracle: three.js r186 USDLoader.parse of the same text.
+    a = _usdt_parse(_USDT_S1)
+    @test a isa Diff3D.USDAsset
+    scene = a.scene
+    # compose: metersPerUnit scales, upAxis Z rotates by -π/2 about x
+    # (USDComposer.js:99).
+    @test _usdt_v(scene.scale) ≈ [0.01, 0.01, 0.01]
+    @test _usdt_qeq(scene, [-0.7071067811865475, 0, 0, 0.7071067811865476])
+    # applyTransform: translate, rotateXYZ (degrees, Euler ZYX), scale in
+    # xformOpOrder (USDComposer.js:162).
+    root = _usdt_find(scene, "Root")
+    @test root isa Diff3D.Object3D
+    @test _usdt_v(root.position) ≈ [1, 2, 3]
+    @test _usdt_qeq(root, [0.038134576474850156, 0.18930785741199999, 0.2392983377447303, 0.9515485246437886])
+    @test _usdt_v(root.scale) ≈ [2, 2, 2]
+    @test [c.name for c in root.children] == ["Poly", "Split", "Looks", "Cam", "Ortho", "Sun", "Bulb", "Spot", "Panel",
+                                              "Disk", "Box", "Ball", "Can", "Hat", "Pill", "Mirror"]
+    # A quad split 0-1-2 / 0-2-3, a pentagon ear-clipped in its Newell
+    # plane, a triangle; vertex normals computed in float32; vertex UVs
+    # (_triangulateIndicesWithPattern 2374, _computeVertexNormals 2794).
+    poly = _usdt_find(scene, "Poly")
+    g = poly.geometry
+    @test g.n_vertices == 18 && g.indices == collect(1:18)
+    @test g.positions ≈ [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 3, 2, 0, 2, 2, 0.5, 2, 0, 0, 2, 0, 0, 3, 0, 0,
+                         3.5, 1, 0, 3.5, 1, 0, 3, 2, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0.5]
+    @test g.normals[1:3] ≈ [0, -0.16439898312091827, 0.986393928527832] atol=1e-7
+    @test g.normals[19:27] ≈ [0.24077171087265015, -0.12038585543632507, 0.9630868434906006,
+                              0.1596173793077469, -0.23942606151103973, 0.9577042460441589,
+                              0.10894694179296494, -0.1634204089641571, 0.9805224537849426] atol=1e-7
+    @test g.uvs[13:18] ≈ [0.4000000059604645, 0.800000011920929, 0.20000000298023224, 0.800000011920929,
+                          0.20000000298023224, 0.20000000298023224]
+    @test _usdt_v(poly.position) ≈ [0, 0, 1]
+    # The bound material: UsdPreviewSurface inputs, colours from sRGB
+    # (_applyPreviewSurface 3081); displayColor applies only to a white
+    # material (_buildMesh 1291).
+    red = poly.material
+    @test red isa Diff3D.MeshPhysicalMaterial
+    @test _usdt_rgb(red.color) ≈ [0.6038273388475408, 0.01002282557165656, 0.01002282557165656]
+    @test _usdt_rgb(red.emissive) ≈ [0.01002282557165656, 0.033104766565152086, 0.07323895587043372]
+    @test (red.roughness, red.metalness, red.clearcoat, red.clearcoat_roughness) == (0.25, 0.75, 0.5, 0.125)
+    @test red.ior ≈ 1.33 atol=1e-6
+    @test !red.transparent && red.opacity == 1
+    # GeomSubsets: triangles sorted by subset, one group and material each
+    # (_buildGeometryWithSubsets 1916); faceVarying normals.
+    split = _usdt_find(scene, "Split")
+    @test split.geometry.groups == [(1, 2, 0), (3, 2, 1)]
+    @test split.geometry.positions ≈ [0, 1, 0, 1, 1, 0, 1, 2, 1, 0, 1, 0, 1, 2, 1, 0, 2, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0,
+                                      0, 0, 0, 1, 1, 0, 0, 1, 0]
+    @test split.geometry.normals ≈ vcat(repeat([0, 1, 0], 6), repeat([0, 0, 1], 6))
+    @test isempty(split.geometry.uvs)
+    @test split.material isa Vector && length(split.material) == 2
+    glass = split.material[2]
+    @test glass.transparent && glass.opacity ≈ 0.4
+    @test _usdt_rgb(glass.specular_color) ≈ [0.7874122893910657, 0.6038273388475408, 0.4479884124320571]
+    @test glass.roughness == 1 && glass.metalness == 0 && glass.ior == 1.5
+    # rotateZ then the inverse of rotateX (!invert!).
+    @test _usdt_qeq(split, [0.2391176183943345, 0.09904576054128761, 0.3696438106143861, 0.8923991008325227])
+    # Cameras (_buildCamera 1433): fov from the vertical aperture and focal
+    # length, film gauge and offset, focus; fStop in userData.
+    cam = _usdt_find(scene, "Cam")
+    @test cam isa Diff3D.PerspectiveCamera
+    @test rad2deg(cam.fov) ≈ 37.849288832102474
+    @test (cam.aspect, cam.near, cam.far, cam.film_gauge, cam.film_offset, cam.focus) == (1.5, 0.5, 500.0, 36.0, 1.5, 7.0)
+    @test _usdt_v(cam.position) ≈ [0, -5, 2]
+    @test _usdt_qeq(cam, [0.6427876096865394, 0, 0, 0.7660444431189782])
+    @test a.user_data[cam]["fStop"] ≈ 2.8 && a.user_data[cam]["usdProjection"] == "perspective"
+    ortho = _usdt_find(scene, "Ortho")
+    @test ortho isa Diff3D.OrthographicCamera
+    @test (ortho.left, ortho.right, ortho.top, ortho.bottom, ortho.near, ortho.far) == (-10.0, 10.0, 5.0, -5.0, 1.0, 1.0e6)
+    # Lights (_buildLight 1519).
+    sun = _usdt_find(scene, "Sun")
+    @test sun isa Diff3D.DirectionalLight && sun.intensity == 3
+    @test _usdt_rgb(sun.color) ≈ [1, 0.9, 0.8]
+    @test _usdt_qeq(sun, [0.38268338852066336, 0, 0, 0.9238795506722417])
+    @test _usdt_find(scene, "Bulb") isa Diff3D.PointLight && _usdt_find(scene, "Bulb").intensity == 20
+    spot = _usdt_find(scene, "Spot")
+    @test spot isa Diff3D.SpotLight && spot.angle ≈ 0.5235987755982988 && spot.penumbra ≈ 0.2
+    @test _usdt_v(spot.position) == [0, 1, 0]
+    panel = _usdt_find(scene, "Panel")
+    @test panel isa Diff3D.RectAreaLight && (panel.width, panel.height) == (2.0, 0.5)
+    disk = _usdt_find(scene, "Disk")
+    @test disk isa Diff3D.RectAreaLight && (disk.width, disk.height) == (1.5, 1.5)
+    # Primitives (_buildGeomPrimitive 1211): three.js geometry generators,
+    # axis Z rotated to Y; with no binding the root's Looks material.
+    for (name, corners) in (("Box", 36), ("Ball", 2880), ("Can", 384), ("Hat", 192), ("Pill", 6336))
+        m = _usdt_find(scene, name)
+        @test m isa Diff3D.Mesh && length(m.geometry.indices) == corners
+        @test _usdt_rgb(m.material.color) ≈ _usdt_rgb(red.color)
+    end
+    @test _usdt_v(_usdt_find(scene, "Box").position) == [5, 0, 0]
+    # Three negative scales keep their signs (applyTransform 162).
+    mirror = _usdt_find(scene, "Mirror")
+    @test _usdt_v(mirror.scale) ≈ [-1, -2, -3]
+    @test _usdt_qeq(mirror, [1, 0, 0, 0])
+    @test isempty(a.animations) && a.skeleton === nothing && isempty(a.warnings)
+
+    # _USDT_S2: skeleton, skinning, animation clips, primvar indices and
+    # polygon holes.
+    b = _usdt_parse(_USDT_S2)
+    leg = _usdt_find(b.scene, "Leg")
+    @test leg isa Diff3D.SkinnedMesh
+    # _buildSkeleton 3979: bones named by the last joint path segment, rest
+    # transforms decomposed, inverse bind matrices; _bindSkeletons 4098: the
+    # root bones under the mesh, geomBindTransform as bind matrix.
+    @test [x.name for x in leg.skeleton.bones] == ["Hip", "Knee", "Foot"]
+    @test [collect(m.e)[13:15] for m in leg.skeleton.bind_inverses] ≈ [[0, 0, 0], [0, -1, 0], [0, -2, 0]]
+    @test collect(leg.bind_matrix.e)[13:15] ≈ [0.5, 0, 0]
+    @test [c.name for c in leg.children] == ["Hip"]
+    foot = _usdt_find(b.scene, "Foot")
+    @test _usdt_v(foot.position) ≈ [0, 1, 0]
+    @test _usdt_qeq(foot, [0, 0, 0.7071067811865475, 0.7071067811865476])
+    @test b.skeleton === leg.skeleton
+    # Skin attributes (elementSize 2 padded to four influences).
+    si = reduce(vcat, [collect(t) .- 1 for t in leg.skin_indices])
+    sw = reduce(vcat, [collect(t) for t in leg.skin_weights])
+    @test si == [0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0,
+                 1, 2, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0]
+    @test sw ≈ [1, 0, 0, 0, 1, 0, 0, 0, 0.75, 0.25, 0, 0, 1, 0, 0, 0, 0.75, 0.25, 0, 0, 0.5, 0.5, 0, 0, 0.5, 0.5, 0, 0,
+                0.75, 0.25, 0, 0, 0.6000000238418579, 0.4000000059604645, 0, 0, 0.5, 0.5, 0, 0, 0.6000000238418579,
+                0.4000000059604645, 0, 0, 0.8999999761581421, 0.10000000149011612, 0, 0]
+    # _buildAnimations 4210: one clip per SkelAnimation (times / fps), then
+    # the TransformAnimation clip of time-sampled ops (4242).
+    @test [c.name for c in b.animations] == ["Walk", "TransformAnimation"]
+    walk = b.animations[1]
+    @test walk.duration == 1
+    @test [(t.target.name, t.property) for t in walk.tracks] ==
+        [("Hip", :rotation), ("Knee", :rotation), ("Hip", :position), ("Knee", :position)]
+    @test walk.tracks[1].times == [0, 0.5]
+    q = walk.tracks[1].values[2]
+    @test [q.x, q.y, q.z, q.w] ≈ [0, 0.7071068286895752, 0, 0.7071068286895752]
+    q = walk.tracks[2].values[2]
+    @test [q.x, q.y, q.z, q.w] ≈ [0.3826833963394165, 0, 0, 0.9238795042037964]
+    @test walk.tracks[3].times == [0, 1] && _usdt_v(walk.tracks[3].values[2]) ≈ [0, 0.5, 0]
+    spin = b.animations[2]
+    @test spin.duration == 2
+    @test [(t.target.name, t.property) for t in spin.tracks] == [("Spinner", :rotation), ("Spinner", :position)]
+    @test spin.tracks[1].times == [0, 1, 2]
+    q = spin.tracks[1].values[3]
+    @test [q.x, q.y, q.z, q.w] ≈ [-0.08052140474319458, 0.9203639030456543, -0.38122719526290894, 0.033353060483932495]
+    @test _usdt_v(spin.tracks[2].values[2]) ≈ [2, 0, 0]
+    # Indexed faceVarying normals, a texCoord2f primvar named `uv`, and st1
+    # as the second UV set.
+    tri = _usdt_find(b.scene, "Tri").geometry
+    @test tri.normals ≈ [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0]
+    @test tri.uvs ≈ [0, 0, 1, 0, 1, 1, 0, 1, 0.5, 0.5, 0.25, 0.75]
+    @test tri.attributes[:uv2].data ≈ [0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1]
+    # primvars:arnold:polygon_holes (_triangulateNGonWithHoles 2616).
+    frame = _usdt_find(b.scene, "Frame").geometry
+    @test frame.positions ≈ [4, 0, 0, 3, 1, 0, 1, 1, 0, 3, 3, 0, 3, 1, 0, 4, 0, 0, 0, 0, 0, 4, 0, 0, 1, 1, 0, 3, 3, 0,
+                             4, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 1, 1, 0, 1, 3, 0, 3, 3, 0, 4, 4, 0, 0, 4, 0, 1, 1, 0,
+                             1, 3, 0, 1, 3, 0, 4, 4, 0, 0, 4, 0]
+    @test isempty(b.warnings)
+end
+
+@testset "USDZ composes references, payloads and textures as three.js USDLoader" begin
+    z = _usdt_z3()
+    a = Diff3D.parse_usd(z)
+    scene_root = _usdt_find(a.scene, "Scene")
+    @test [c.name for c in scene_root.children] == ["WheelRef", "Crate", "Loaded", "Card", "Looks"]
+    # A reference to a prim holding one mesh merges into the Xform
+    # (_findSingleMesh 954): the mesh takes the prim's name and transform,
+    # and keeps its own material (_buildHierarchy 574).
+    wheel = _usdt_find(a.scene, "WheelRef")
+    @test wheel isa Diff3D.Mesh && wheel.geometry.positions ≈ [0, 0, 0, 1, 0, 0, 0, 1, 0]
+    @test _usdt_v(wheel.position) ≈ [0, 0, 4]
+    @test _usdt_rgb(wheel.material.color) ≈ [0.033104766565152086, 0.13286832154414627, 0.31854677811435356]
+    # `./parts/box.usd` (a text layer named .usd) without a prim path: its
+    # one root mesh, with the referencing prim's xformOpOrder.
+    crate = _usdt_find(a.scene, "Crate")
+    @test crate isa Diff3D.Mesh && crate.geometry.n_vertices == 12
+    @test _usdt_v(crate.position) ≈ [0, 0, 0]
+    @test _usdt_qeq(crate, [0, 0.7071067811865475, 0, 0.7071067811865476])
+    # A payload to a prim with two meshes: wrapped, under an Object3D.
+    loaded = _usdt_find(a.scene, "Loaded")
+    @test [c.name for c in loaded.children] == ["Spare"]
+    @test _usdt_v(loaded.children[1].scale) ≈ [0.5, 0.5, 0.5]
+    @test [c.name for c in loaded.children[1].children] == ["A", "B"]
+    # Textures from the archive (_getTextureFromConnection 3702): the map's
+    # scale replaces the colour, wrap modes, UsdTransform2d through a st1
+    # reader, an opacity connection with a threshold gives alphaTest.
+    card = _usdt_find(a.scene, "Card").material
+    @test _usdt_rgb(card.color) ≈ [0.2140411404715882, 0.050876088164650994, 1]
+    @test card.alpha_test == 0.5 && !card.transparent && card.roughness == 1
+    @test card.map isa Diff3D.Texture && size(card.map.data) == (2, 2, 4)
+    @test (card.map.wrap_s, card.map.wrap_t, card.map.colorspace, card.map.tex_coord) == (:mirror, :clamp, :srgb, 0)
+    @test a.user_data[card.map]["scale"] ≈ [0.5, 0.25, 1, 1]
+    nm = card.normal_map
+    @test (nm.wrap_s, nm.wrap_t, nm.colorspace, nm.tex_coord) == (:repeat, :repeat, :linear, 1)
+    @test [nm.repeat.x, nm.repeat.y, nm.offset.x, nm.offset.y] ≈ [2, 3, 0.25, 0.5]
+    @test nm.rotation ≈ 0.5235987755982988
+    @test a.user_data[nm]["bias"] ≈ [-1, -1, -1, 0]
+    @test card.roughness_map isa Diff3D.Texture && card.roughness_map.colorspace === :linear
+    # USDLoader.parse throws on an archive whose first entry is not a layer
+    # (USDLoader.js:273).
+    bad = _usdt_zip(["t.png" => _usdt_png(), "a.usda" => _usdt_bytesof("#usda 1.0\n")])
+    @test_throws ArgumentError Diff3D.parse_usd(bad)
+    # The loader names: USDZLoader is the deprecated alias (USDZLoader.js).
+    mktempdir() do dir
+        path = joinpath(dir, "z.usdz")
+        write(path, z)
+        for loader in (Diff3D.load_usd, Diff3D.USDLoader, Diff3D.USDZLoader)
+            r = loader(path)
+            @test r isa Diff3D.USDAsset && _usdt_find(r.scene, "Card") !== nothing
+        end
+    end
+end
+
+@testset "USD composer follows USD where three.js USDComposer differs" begin
+    # Variant opinions on the prim itself apply (three.js reads only those
+    # of ancestors, USDComposer.js:1155; its USDA parser drops variantSet
+    # blocks): the selected variant's scale and child.
+    b = _usdt_parse(_USDT_S2)
+    picker = _usdt_find(b.scene, "Picker")
+    @test _usdt_v(picker.scale) ≈ [3, 3, 3]
+    @test [c.name for c in picker.children] == ["BigMesh"]
+    # A USDA bool is a bool: enableColorTemperature = 1 applies 3000 K
+    # (three.js tests `=== true` against the number 1, USDComposer.js:1525).
+    a = _usdt_parse(_USDT_S1)
+    bulb = _usdt_find(a.scene, "Bulb")
+    # Tanner Helland fit at 3000 K: g = 0.3900815787690196 ln 30 - 0.6318414437886275,
+    # b = 0.5432067891101961 ln 20 - 1.19625408914 (USDComposer.js:1593).
+    @test _usdt_rgb(bulb.color) ≈ [1, 0.3900815787690196 * log(30) - 0.6318414437886275,
+                                   0.5432067891101961 * log(20) - 1.19625408914]
+    # Children follow the parent's primChildren, not the layer's spec order
+    # (USDComposer.js:412).
+    @test [c.name for c in Diff3D.parse_usd(_usdt_order_crate()).scene.children] == ["B", "A"]
+    # Faces outside every GeomSubset are drawn with the mesh's material in a
+    # last group (three.js sorts them first in no group, so they vanish,
+    # USDComposer.js:1916).
+    subset = """
+        def Mesh "M" {
+            int[] faceVertexCounts = [3, 3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3, 1, 4, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)]
+            rel material:binding = </Mats/Base>
+            def GeomSubset "S" { int[] indices = [1]
+                rel material:binding = </Mats/Sub> }
+        }
+        def Scope "Mats" {
+            def Material "Base" { def Shader "P" { uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0, 0, 1) } }
+            def Material "Sub" { def Shader "P" { uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (1, 0, 0) } }
+        }
+        """
+    m = _usdt_find(_usdt_parse("#usda 1.0\n" * subset).scene, "M")
+    @test m.geometry.groups == [(1, 2, 1), (3, 1, 0)]
+    @test m.geometry.positions[1:9] == [0, 0, 0, 1, 0, 0, 1, 1, 0]
+    @test _usdt_rgb(m.material[1].color) == [1, 0, 0] && _usdt_rgb(m.material[2].color) == [0, 0, 1]
+    # Uniform (per face) and constant primvars are expanded (three.js reads
+    # them through the faceVarying pattern past their end, USDComposer.js:1790).
+    uni = _usdt_parse("""#usda 1.0
+        def Mesh "M" {
+            int[] faceVertexCounts = [3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+            normal3f[] normals = [(0, 0, 1), (0, 1, 0)] (interpolation = "uniform")
+            texCoord2f[] primvars:st = [(0.5, 0.25)] (interpolation = "constant")
+        }""")
+    g = _usdt_find(uni.scene, "M").geometry
+    @test g.normals == vcat(repeat([0, 0, 1], 3), repeat([0, 1, 0], 3))
+    @test g.uvs == repeat([0.5, 0.25], 6)
+    # Op names with a suffix and the other rotation orders are xformOps;
+    # ops not in xformOpOrder do not apply (USDComposer.js:162, 343).
+    ops = _usdt_parse("""#usda 1.0
+        def Xform "A" {
+            float xformOp:rotateZ:spin = 90
+            double3 xformOp:translate:offset = (1, 2, 3)
+            uniform token[] xformOpOrder = ["xformOp:translate:offset", "xformOp:rotateZ:spin"]
+        }
+        def Xform "B" { double3 xformOp:translate = (5, 5, 5) }
+        def Xform "C" {
+            float3 xformOp:rotateZYX = (90, 0, 90)
+            uniform token[] xformOpOrder = ["xformOp:rotateZYX"]
+        }""")
+    oa = _usdt_find(ops.scene, "A")
+    @test _usdt_v(oa.position) ≈ [1, 2, 3] && _usdt_qeq(oa, [0, 0, sqrt(0.5), sqrt(0.5)])
+    @test _usdt_v(_usdt_find(ops.scene, "B").position) == [0, 0, 0]
+    # rotateZYX: Z first, then Y, then X; as a matrix Rx * Ry * Rz (Euler XYZ).
+    q = Diff3D.quat_from_euler(π / 2, 0.0, π / 2; order=:XYZ)
+    @test _usdt_qeq(_usdt_find(ops.scene, "C"), [q.x, q.y, q.z, q.w])
+    # Time samples are a map from time to value: written out of order they
+    # are sorted (three.js keeps the order KeyframeTrack.validate rejects).
+    anim = _usdt_parse("""#usda 1.0
+        def Xform "X" {
+            double3 xformOp:translate.timeSamples = { 24: (2, 0, 0), 0: (0, 0, 0), 12: (1, 0, 0) }
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }""")
+    tr = anim.animations[1].tracks[1]
+    @test tr.times == [0, 0.5, 1] && [v.x for v in tr.values] == [0, 1, 2]
+    # A standalone layer's references resolve on the disk next to it (three.js
+    # composes standalone layers with no assets, USDLoader.js:252).
+    mktempdir() do dir
+        write(joinpath(dir, "wheel.usda"), _USDT_Z_WHEEL)
+        write(joinpath(dir, "main.usda"), "#usda 1.0\ndef Xform \"W\" (references = @./wheel.usda@</Wheel>) {}\n")
+        w = _usdt_find(Diff3D.load_usd(joinpath(dir, "main.usda")).scene, "W")
+        @test w isa Diff3D.Mesh && w.geometry.n_vertices == 3
+        # parse_usd without base_path reads nothing from the disk.
+        @test _usdt_find(Diff3D.parse_usd(read(joinpath(dir, "main.usda"))).scene, "W") isa Diff3D.Object3D
+    end
+    # A texture that is missing or does not decode gives no map and a
+    # warning (three.js keeps a texture whose image never loads,
+    # USDComposer.js:3866, 3941); Diff3D has no camera focus of 0, which is
+    # kept in user_data (USDComposer.js:1498).
+    z = _usdt_z3()
+    a = Diff3D.parse_usd(z)
+    card = _usdt_find(a.scene, "Card").material
+    @test card.emissive_map === nothing && _usdt_rgb(card.emissive) == [0, 0, 0]
+    @test a.warnings == ["texture not found: elsewhere/glow.png"]
+    c = _usdt_parse("#usda 1.0\ndef Camera \"C\" {}\n")
+    cam = _usdt_find(c.scene, "C")
+    @test cam.focus == 10 && c.user_data[cam]["focusDistance"] == 0
+end
+
+@testset "USD composer hostile input raises ArgumentError" begin
+    layer(s) = _usdt_bytesof("#usda 1.0\n" * s)
+    tri = "int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [0, 1, 2]\n"
+    pts = "point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n"
+    # Reference cycles (three.js recurses until the stack overflows,
+    # USDComposer.js:874).
+    selfref = _usdt_zip(["a.usda" => layer("def Xform \"A\" (references = @a.usda@) {}\n")])
+    @test_throws ArgumentError Diff3D.parse_usd(selfref)
+    two = _usdt_zip(["a.usda" => layer("def Xform \"A\" (references = @b.usda@) {}\n"),
+                     "b.usda" => layer("def Xform \"B\" (references = @a.usda@) {}\n")])
+    @test_throws ArgumentError Diff3D.parse_usd(two)
+    # A diamond is not a cycle.
+    dia = _usdt_zip(["a.usda" => layer("def Xform \"A\" (references = @b.usda@) {}\ndef Xform \"A2\" (references = @b.usda@) {}\n"),
+                     "b.usda" => layer("def Mesh \"B\" {\n$tri$pts}\n")])
+    @test length(_usdt_find(Diff3D.parse_usd(dia).scene, "A").geometry.positions) == 9
+    # Layers that reference each other twice per level multiply: bounded.
+    fan = ["l$i.usda" => layer("def Xform \"X\" (references = @l$(i + 1).usda@) {}\ndef Xform \"Y\" (references = @l$(i + 1).usda@) {}\n")
+           for i in 1:17]
+    push!(fan, "l18.usda" => layer("def Xform \"Z\" {}\n"))
+    @test_throws ArgumentError Diff3D.parse_usd(_usdt_zip(fan))
+    # Malformed meshes (three.js reads undefined into NaN geometry).
+    for body in ("int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [0, 1, 7]\n$pts",
+                 "int[] faceVertexCounts = [4]\n int[] faceVertexIndices = [0, 1, 2]\n$pts",
+                 "int[] faceVertexCounts = [-3]\n int[] faceVertexIndices = [0, 1, 2]\n$pts",
+                 "int[] faceVertexCounts = [1.5]\n int[] faceVertexIndices = [0, 1, 2]\n$pts",
+                 "$tri point3f[] points = [(0, 0, 0), (nan, 0, 0), (0, 1, 0)]\n",
+                 "$tri point3f[] points = [(0, 0, 0), (1e300, 0, 0), (0, 1, 0)]\n",
+                 "$tri point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0)]\n",
+                 "$tri$pts texCoord2f[] primvars:st = [(0, 0), (1, 1)]\n",
+                 "$tri$pts texCoord2f[] primvars:st = [(0, 0)]\n int[] primvars:st:indices = [0, 0, 5]\n",
+                 "$tri$pts normal3f[] normals = [(0, 0, 1), (0, 0, 1)]\n",
+                 "$tri$pts int[] primvars:arnold:polygon_holes = [0]\n",
+                 "$tri$pts int[] primvars:skel:jointIndices = [0, 9, 1] (elementSize = 1)\n float[] primvars:skel:jointWeights = [1, 1, 1] (elementSize = 1)\n",
+                 "$tri$pts int[] primvars:skel:jointIndices = [0, 0, 0] (elementSize = 0)\n float[] primvars:skel:jointWeights = [1, 1, 1] (elementSize = 0)\n")
+        s = "def Skeleton \"S\" { uniform token[] joints = [\"a\", \"a/b\"] }\ndef Mesh \"M\" {\n$body}\n"
+        @test _usdt_outcome(() -> Diff3D.parse_usd(layer(s))) === :argerr
+    end
+    # A singular !invert! op, a transform that is not finite, an fps that is
+    # not positive, a primitive of infinite size, a light colour of NaN.
+    for s in ("def Xform \"X\" { float3 xformOp:scale = (0, 1, 1)\n uniform token[] xformOpOrder = [\"!invert!xformOp:scale\"] }",
+              "def Xform \"X\" { double3 xformOp:translate = (inf, 0, 0)\n uniform token[] xformOpOrder = [\"xformOp:translate\"] }",
+              "def Xform \"X\" { float3 xformOp:translate = (1, 2)\n uniform token[] xformOpOrder = [\"xformOp:translate\"] }",
+              "(\n timeCodesPerSecond = -5\n)\n",
+              "def Cube \"C\" { double size = inf }",
+              "def SphereLight \"L\" { color3f inputs:color = (nan, 1, 1) }",
+              "def Camera \"C\" { token projection = \"orthographic\"\n float horizontalAperture = 0 }",
+              "def Xform \"X\" { double3 xformOp:translate.timeSamples = { 0: (0, 0, 0), 1: (1, 0) }\n uniform token[] xformOpOrder = [\"xformOp:translate\"] }")
+        @test _usdt_outcome(() -> Diff3D.parse_usd(layer(s))) === :argerr
+    end
+    # A connection cycle resolves to no value instead of recursing.
+    cyc = layer("def Shader \"A\" { float inputs:x.connect = </B.inputs:x> }\ndef Shader \"B\" { float inputs:x.connect = </A.inputs:x> }\n")
+    @test Diff3D.parse_usd(cyc) isa Diff3D.USDAsset
+    # Truncated archives (no bytes at all is an empty text layer, as in
+    # three.js).
+    @test isempty(Diff3D.parse_usd(UInt8[]).scene.children)
+    z = _usdt_z3()
+    for n in (2, 10, 100, length(z) ÷ 2, length(z) - 23, length(z) - 1)
+        @test _usdt_outcome(() -> Diff3D.parse_usd(z[1:n])) === :argerr
+    end
+    # Mutation fuzz over the fixtures: a result or an ArgumentError, never
+    # another exception.
+    seeds = [_usdt_bytesof(_USDT_S1), _usdt_bytesof(_USDT_S2), z]
+    alphabet = vcat(Vector{UInt8}(codeunits("0123456789-.e()[]{}<>@/\",=: \nainf")), UInt8[0x00, 0x50, 0x4b, 0xff])
+    r = _UsdtRng(0x1234)
+    bad = Any[]
+    for i in 1:400
+        s = _usdt_mutate(r, seeds[_usdt_next!(r, length(seeds))], alphabet)
+        o = _usdt_outcome(() -> Diff3D.parse_usd(s))
+        o in (:ok, :argerr) || push!(bad, o)
+    end
+    @test isempty(bad)
+end
+
+@testset "USD composer cost grows linearly" begin
+    # A grid of quads at two sizes: four times the faces costs about four
+    # times the time (timed after a warm-up; generous bound for a loaded
+    # machine), and an n-gon of 20000 corners triangulates.
+    grid(m) = begin
+        k = m * m
+        quads = [(i, i + 1, i + m + 1, i + m) for i in 0:(k - m - 2) if i % m != m - 1]
+        _usdt_bytesof("#usda 1.0\ndef Mesh \"G\" {\n int[] faceVertexCounts = [" * join(fill(4, length(quads)), ", ") *
+                      "]\n int[] faceVertexIndices = [" * join((join(q, ", ") for q in quads), ", ") *
+                      "]\n point3f[] points = [" * join(("($(i % m), $(i ÷ m), 0)" for i in 0:(k - 1)), ", ") * "]\n}\n")
+    end
+    small, large = grid(100), grid(200)
+    Diff3D.parse_usd(small)
+    ts = minimum(@elapsed(Diff3D.parse_usd(small)) for _ in 1:3)
+    tl = minimum(@elapsed(Diff3D.parse_usd(large)) for _ in 1:3)
+    @test tl < 12 * ts + 0.05
+    n = 20000
+    ngon = _usdt_bytesof("#usda 1.0\ndef Mesh \"M\" {\n int[] faceVertexCounts = [$n]\n int[] faceVertexIndices = [" *
+                         join(0:(n - 1), ", ") * "]\n point3f[] points = [" *
+                         join(("($(cos(2pi * i / n)), $(sin(2pi * i / n)), 0)" for i in 0:(n - 1)), ", ") * "]\n}\n")
+    g = _usdt_find(Diff3D.parse_usd(ngon).scene, "M").geometry
+    @test g.n_faces == n - 2
+end
