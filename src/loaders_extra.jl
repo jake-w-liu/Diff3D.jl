@@ -1096,20 +1096,27 @@ const _KTX2_IDENTIFIER = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB,
 
 # Supported uncompressed Vulkan formats ->
 # (channel count, component kind, color space).
-# 8-bit UNORM/SRGB decode to [0,1]; 16/32-bit SFLOAT decode to linear unclamped
-# HDR values (used by KTX2 environment maps), reusing the EXR float helpers.
+# 8- and 16-bit UNORM/SRGB decode to [0,1]; 16/32-bit SFLOAT and the packed
+# unsigned floats decode to linear unclamped HDR values (used by KTX2
+# environment maps), reusing the EXR float helpers. three.js KTX2Loader uploads
+# each of these (FORMAT_MAP, KTX2Loader.js:977-998), the 16-bit UNORM one as a
+# normalized UnsignedShortType texture and the packed ones as
+# UnsignedInt101111Type / UnsignedInt5999Type that the GPU decodes.
 const _KTX2_VKFORMATS = Dict{Int,Tuple{Int,Symbol,Symbol}}(
     9 => (1, :unorm8, :linear), 15 => (1, :unorm8, :srgb),
     16 => (2, :unorm8, :linear), 22 => (2, :unorm8, :srgb),
     23 => (3, :unorm8, :linear), 29 => (3, :unorm8, :srgb),
     37 => (4, :unorm8, :linear), 43 => (4, :unorm8, :srgb),
     76 => (1, :sfloat16, :linear), 83 => (2, :sfloat16, :linear),
-    90 => (3, :sfloat16, :linear), 97 => (4, :sfloat16, :linear),
+    90 => (3, :sfloat16, :linear), 91 => (4, :unorm16, :linear),
+    97 => (4, :sfloat16, :linear),
     100 => (1, :sfloat32, :linear), 103 => (2, :sfloat32, :linear),
     106 => (3, :sfloat32, :linear), 109 => (4, :sfloat32, :linear),
+    122 => (3, :ufloat_b10g11r11, :linear), 123 => (3, :ufloat_e5b9g9r9, :linear),
 )
 
-_ktx2_comp_bytes(kind::Symbol) = kind === :unorm8 ? 1 : kind === :sfloat16 ? 2 : 4
+# typeSize of a format (KTX 2.0: the component size, 4 for a PACK32 format).
+_ktx2_comp_bytes(kind::Symbol) = kind === :unorm8 ? 1 : (kind === :sfloat16 || kind === :unorm16) ? 2 : 4
 
 # Little-endian u64 from two u32 reads (`_rd_le32` is defined later in-module).
 @inline _rd_le64(b, i) = _rd_le32(b, i) | (_rd_le32(b, i + 4) << 32)
@@ -1155,7 +1162,22 @@ _ktx2_orientation(bytes, kvd_off, kvd_len) =
 _ktx2_swizzle(bytes, kvd_off, kvd_len) =
     _ktx2_key_value(bytes, kvd_off, kvd_len, b"KTXswizzle")
 
-function _decode_ktx2(bytes::AbstractVector{UInt8})
+# The base level of a KTX2 file (load_ktx2, TextureLoader, glTF image/ktx2).
+_decode_ktx2(bytes::AbstractVector{UInt8}) = first(_ktx2_decode(bytes, false))
+
+# Every level of a KTX2 file, base first: three.js KTX2Loader's
+# `texture.mipmaps` (createRawTexture, KTX2Loader.js:1138-1210).
+_decode_ktx2_levels(bytes::AbstractVector{UInt8}) = _ktx2_decode(bytes, true)
+
+# Bytes per pixel of a supported vkFormat: channels times the component size,
+# or the 32-bit word of a packed format.
+_ktx2_pixel_bytes(channels::Int, kind::Symbol) =
+    kind === :ufloat_b10g11r11 || kind === :ufloat_e5b9g9r9 ? 4 : channels * _ktx2_comp_bytes(kind)
+
+# Decode the levels of a KTX2 file: all of them with `all_levels`, otherwise
+# only the base level. The range of every level is checked either way, as
+# ktx-parse reads each level's data (three.js fails on one out of the file).
+function _ktx2_decode(bytes::AbstractVector{UInt8}, all_levels::Bool)
     length(bytes) >= 80 ||
         error("KTX2 image is truncated: a valid header needs at least 80 bytes, got $(length(bytes))")
     _is_ktx2_bytes(bytes) ||
@@ -1180,7 +1202,7 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     vkFormat != 0 ||
         error("KTX2 vkFormat 0 (Basis Universal) is not supported; Basis transcoding is not implemented")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
-        error("KTX2 vkFormat $vkFormat is not supported; only uncompressed 8-bit UNORM/SRGB and 16/32-bit SFLOAT R/RG/RGB/RGBA formats are implemented")
+        error("KTX2 vkFormat $vkFormat is not supported; only uncompressed 8-bit UNORM/SRGB, 16-bit UNORM (RGBA), 16/32-bit SFLOAT R/RG/RGB/RGBA and packed B10G11R11/E5B9G9R9 UFLOAT formats are implemented")
     channels, kind, _ = _KTX2_VKFORMATS[vkFormat]
     cbytes = _ktx2_comp_bytes(kind)
     typeSize == cbytes ||
@@ -1193,12 +1215,19 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
         error("KTX2 cube maps (faceCount=$faceCount) are not supported")
     layerCount == 0 ||
         error("KTX2 texture arrays (layerCount=$layerCount) are not supported")
-    levelCount <= 1 ||
-        error("KTX2 mipmapped textures (levelCount=$levelCount) are not supported")
+    # levelCount 0 asks for mipmaps generated at load time and stores one
+    # level (ktx-parse reads max(1, levelCount) levels).
+    nlevels = max(levelCount, 1)
 
-    pixel_bytes = channels * cbytes
-    length(bytes) >= 104 ||                         # 80-byte header + one level entry
+    pixel_bytes = _ktx2_pixel_bytes(channels, kind)
+    # 80-byte header and the level index, checked before the chain length so
+    # that a crafted levelCount cannot loop past the file.
+    nlevels <= (length(bytes) - 80) ÷ 24 ||
         error("KTX2 level index is truncated")
+    # A full chain ends at 1x1 (KTX 2.0: levelCount <= log2(max(width, height)) + 1).
+    max_levels = 8 * sizeof(Int) - leading_zeros(max(pixelWidth, pixelHeight))
+    nlevels <= max_levels ||
+        error("KTX2 levelCount $levelCount exceeds the $max_levels levels of a $(pixelWidth)x$(pixelHeight) mip chain")
     # Level data must fit in the file, uncompressed or after the largest
     # expansion of its supercompression (DEFLATE 1032:1, zlib's deflateBound;
     # Zstandard 32768:1, a 4-byte RLE block per 128 KiB). Bound the dimensions
@@ -1211,58 +1240,91 @@ function _decode_ktx2(bytes::AbstractVector{UInt8})
     maxpix = max_level_bytes ÷ max(1, pixel_bytes)
     (pixelWidth <= maxpix && pixelHeight <= maxpix && pixelWidth <= maxpix ÷ pixelHeight) ||
         error("KTX2 dimensions $(pixelWidth)x$(pixelHeight) exceed the $(length(bytes))-byte file")
-    byteOffset = _rd_le64(bytes, 81)                # level 0 = full resolution
-    byteLength = _rd_le64(bytes, 89)
-    uncompressedByteLength = _rd_le64(bytes, 97)
-    expected = pixelWidth * pixelHeight * pixel_bytes
-    if superScheme == 0
-        uncompressedByteLength == byteLength ||
-            error("KTX2 level 0 uncompressedByteLength $uncompressedByteLength does not match byteLength $byteLength without supercompression")
-        byteLength == expected ||
-            error("KTX2 level 0 byteLength $byteLength does not match $(pixelWidth)x$(pixelHeight)x$channels x$cbytes = $expected uncompressed bytes")
-    else
-        uncompressedByteLength == expected ||
-            error("KTX2 level 0 uncompressedByteLength $uncompressedByteLength does not match $(pixelWidth)x$(pixelHeight)x$channels x$cbytes = $expected bytes")
-    end
-    # Overflow-safe: byteOffset/byteLength come from a u64 read (signed Int), so a
-    # crafted huge offset must not make `byteOffset + byteLength` wrap past the guard.
-    (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
-     byteLength <= length(bytes) - byteOffset) ||
-        error("KTX2 level 0 data range exceeds the file length $(length(bytes))")
-    if superScheme == 2
-        # Zstandard (RFC 8878) level data, decoded to exactly
-        # `uncompressedByteLength` bytes as three.js KTX2Loader does through
-        # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
-        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
-        level = try
-            _zstd_decompress(stream, expected)
-        catch err
-            err isa ArgumentError || rethrow()
-            throw(ArgumentError("KTX2 Zstandard level 0 data is invalid: $(err.msg)"))
+    flips = _ktx2_flips(bytes, kvdOffset, kvdLength)
+    images = Array{Float64,3}[]
+    for level in 0:(nlevels - 1)
+        name = "level $level"
+        w = max(1, pixelWidth >> level)
+        h = max(1, pixelHeight >> level)
+        entry = 81 + 24 * level
+        byteOffset = _rd_le64(bytes, entry)
+        byteLength = _rd_le64(bytes, entry + 8)
+        uncompressedByteLength = _rd_le64(bytes, entry + 16)
+        expected = w * h * pixel_bytes
+        if superScheme == 0
+            uncompressedByteLength == byteLength ||
+                error("KTX2 $name uncompressedByteLength $uncompressedByteLength does not match byteLength $byteLength without supercompression")
+            byteLength == expected ||
+                error("KTX2 $name byteLength $byteLength does not match $(w)x$(h) pixels x $pixel_bytes bytes = $expected uncompressed bytes")
+        else
+            uncompressedByteLength == expected ||
+                error("KTX2 $name uncompressedByteLength $uncompressedByteLength does not match $(w)x$(h) pixels x $pixel_bytes bytes = $expected bytes")
         end
-        length(level) == expected ||
-            throw(ArgumentError("KTX2 Zstandard level 0 decodes to $(length(level)) bytes, expected $expected"))
-        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
-                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
-    end
-    if superScheme == 3
-        # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
-        # stream's own header and Adler-32 checks.
-        stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
-        level = try
-            _zlib_inflate(stream, expected, nothing)
-        catch err
-            err isa ErrorException || rethrow()
-            error("KTX2 ZLIB level 0 data is invalid: $(err.msg)")
+        # Overflow-safe: byteOffset/byteLength come from a u64 read (signed Int), so a
+        # crafted huge offset must not make `byteOffset + byteLength` wrap past the guard.
+        (0 <= byteOffset <= length(bytes) && byteLength >= 0 &&
+         byteLength <= length(bytes) - byteOffset) ||
+            error("KTX2 $name data range exceeds the file length $(length(bytes))")
+        (all_levels || level == 0) || continue
+        image = if superScheme == 2
+            # Zstandard (RFC 8878) level data, decoded to exactly
+            # `uncompressedByteLength` bytes as three.js KTX2Loader does through
+            # zstddec (examples/jsm/loaders/KTX2Loader.js, `zstd.decode`).
+            stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+            data = try
+                _zstd_decompress(stream, expected)
+            catch err
+                err isa ArgumentError || rethrow()
+                throw(ArgumentError("KTX2 Zstandard $name data is invalid: $(err.msg)"))
+            end
+            length(data) == expected ||
+                throw(ArgumentError("KTX2 Zstandard $name decodes to $(length(data)) bytes, expected $expected"))
+            _ktx2_level_image(data, 0, w, h, channels, kind, cbytes, flips...)
+        elseif superScheme == 3
+            # ZLIB (RFC 1950) level data: inflate exactly `expected` bytes, with the
+            # stream's own header and Adler-32 checks.
+            stream = @view bytes[(byteOffset + 1):(byteOffset + byteLength)]
+            data = try
+                _zlib_inflate(stream, expected, nothing)
+            catch err
+                err isa ErrorException || rethrow()
+                error("KTX2 ZLIB $name data is invalid: $(err.msg)")
+            end
+            length(data) == expected ||
+                error("KTX2 ZLIB $name inflates to $(length(data)) bytes, expected $expected")
+            _ktx2_level_image(data, 0, w, h, channels, kind, cbytes, flips...)
+        else
+            _ktx2_level_image(bytes, byteOffset, w, h, channels, kind, cbytes, flips...)
         end
-        length(level) == expected ||
-            error("KTX2 ZLIB level 0 inflates to $(length(level)) bytes, expected $expected")
-        return _ktx2_level_image(level, 0, pixelWidth, pixelHeight, channels, kind, cbytes,
-                                 _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+        push!(images, image)
     end
-    return _ktx2_level_image(bytes, byteOffset, pixelWidth, pixelHeight, channels, kind,
-                             cbytes, _ktx2_flips(bytes, kvdOffset, kvdLength)...)
+    return images
 end
+
+# Unsigned 11- and 10-bit floats (Vulkan "Unsigned 11-Bit/10-Bit
+# Floating-Point Numbers"): a 5-bit exponent with bias 15 and a 6- or 5-bit
+# mantissa, no sign; exponent 0 is denormal (m / 2^bits * 2^-14), exponent 31
+# infinity (m = 0) or NaN.
+@inline function _ktx2_ufloat(x::UInt32, mantissa_bits::Int)
+    e = Int(x >> mantissa_bits)
+    m = Int(x & ((UInt32(1) << mantissa_bits) - UInt32(1)))
+    e == 31 && return m == 0 ? Inf : NaN
+    e == 0 && return ldexp(Float64(m), -14 - mantissa_bits)
+    return ldexp(Float64(m + (1 << mantissa_bits)), e - 15 - mantissa_bits)
+end
+
+# VK_FORMAT_B10G11R11_UFLOAT_PACK32: R in bits 0-10, G in 11-21, B in 22-31.
+@inline function _ktx2_b10g11r11(v::UInt32, channel::Int)
+    channel == 1 && return _ktx2_ufloat(v & 0x000007ff, 6)
+    channel == 2 && return _ktx2_ufloat((v >> 11) & 0x000007ff, 6)
+    return _ktx2_ufloat(v >> 22, 5)
+end
+
+# VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: 9-bit mantissas R (bits 0-8), G (9-17),
+# B (18-26) and a shared 5-bit exponent (27-31), value = m * 2^(e - 15 - 9)
+# (Vulkan "Shared Exponent Format"; no implied one, no special values).
+@inline _ktx2_e5b9g9r9(v::UInt32, channel::Int) =
+    ldexp(Float64((v >> (9 * (channel - 1))) & 0x000001ff), Int(v >> 27) - 24)
 
 # (flip_x, flip_y) of the KTXorientation metadata.
 function _ktx2_flips(bytes::AbstractVector{UInt8}, kvdOffset::Int, kvdLength::Int)
@@ -1286,7 +1348,7 @@ end
 function _ktx2_level_image(bytes::AbstractVector{UInt8}, byteOffset::Int, pixelWidth::Int,
                            pixelHeight::Int, channels::Int, kind::Symbol, cbytes::Int,
                            flip_x::Bool, flip_y::Bool)
-    pixel_bytes = channels * cbytes
+    pixel_bytes = _ktx2_pixel_bytes(channels, kind)
     # The level data (in bounds, checked above) is row-major; the H×W×C image
     # is column-major, so rows are stored a band at a time, column by column.
     img = Array{Float64}(undef, pixelHeight, pixelWidth, channels)
@@ -1298,10 +1360,19 @@ function _ktx2_level_image(bytes::AbstractVector{UInt8}, byteOffset::Int, pixelW
             for y in y0:y1
                 srow = flip_y ? (pixelHeight - y + 1) : y
                 px = byteOffset + (srow - 1) * row_bytes + (scol - 1) * pixel_bytes  # 0-based
+                if kind === :ufloat_b10g11r11 || kind === :ufloat_e5b9g9r9
+                    word = UInt32(_rd_le32(bytes, px + 1))
+                    for c in 1:channels
+                        img[y, x, c] = kind === :ufloat_b10g11r11 ? _ktx2_b10g11r11(word, c) :
+                                       _ktx2_e5b9g9r9(word, c)
+                    end
+                    continue
+                end
                 for c in 1:channels
                     b1 = px + (c - 1) * cbytes + 1                     # 1-based component byte
                     img[y, x, c] = kind === :unorm8 ? bytes[b1] / 255.0 :
                                    kind === :sfloat16 ? _half_to_float(_rd_le16(bytes, b1)) :
+                                   kind === :unorm16 ? _rd_le16(bytes, b1) / 65535.0 :
                                    Float64(_rd_f32(bytes, b1))
                 end
             end
@@ -1318,15 +1389,22 @@ const _KTX2_MAX_ZSTD_RATIO = 32768
     load_ktx2(path) -> Array{Float64,3}
 
 Decode a KTX2 (Khronos texture) file into an `H×W×C` image, matching the
-layout produced by [`load_png`](@ref). Supports single-level 8-bit
-R/RG/RGB/RGBA `UNORM`/`SRGB` formats (decoded to `[0, 1]`) and 16/32-bit
-`SFLOAT` formats (decoded to linear unclamped HDR values), stored without
-supercompression, with Zstandard supercompression (scheme 2, decoded by
+layout produced by [`load_png`](@ref). Supports 8-bit R/RG/RGB/RGBA
+`UNORM`/`SRGB` formats and `R16G16B16A16_UNORM` (decoded to `[0, 1]`),
+16/32-bit `SFLOAT` R/RG/RGB/RGBA formats and the packed
+`B10G11R11_UFLOAT_PACK32` and `E5B9G9R9_UFLOAT_PACK32` formats (decoded to
+linear unclamped HDR values, as the GPU decodes what three.js `KTX2Loader`
+uploads), stored without supercompression, with Zstandard supercompression (scheme 2, decoded by
 [`zstd_decompress`](@ref) as three.js `KTX2Loader` decodes it), or with ZLIB
 supercompression (scheme 3, which three.js `KTX2Loader` does not read), and
 honors the `KTXorientation` metadata. Basis Universal (`vkFormat` 0, BasisLZ)
 payloads need a transcoder Diff3D does not have and raise a clear error
 instead of guessing. Corrupt Zstandard level data raises an `ArgumentError`.
+
+A file with a mip chain (`levelCount` above 1) is read: `load_ktx2`
+returns its base level (the first of three.js's `texture.mipmaps`), and
+[`TextureLoader`](@ref) attaches the other levels, decoded the same way, as
+the texture's `mipmaps`. Every level's data range is checked.
 """
 load_ktx2(path::String) = _decode_ktx2(read(path))
 
@@ -1388,19 +1466,44 @@ their Vulkan format. Single-channel and two-channel KTX2 images are expanded
 to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
 overrides the default.
+
+A KTX2 mip chain (`levelCount` above 1) becomes the texture's `mipmaps` (the
+levels after the base, as three.js `KTX2Loader` gives them in
+`texture.mipmaps`), unless a `mipmaps` keyword is given, and is sampled as
+`KTX2Loader` sets up an uncompressed texture: `min_filter=:nearest_mipmap_nearest`
+and `mag_filter=:nearest` (`filter=:nearest`), unless a `filter`, `min_filter`
+or `mag_filter` keyword is given, which then sets the filters as for
+[`Texture`](@ref). A single-level KTX2 texture keeps the `Texture` default
+bilinear filter of Diff3D 2.0, where `KTX2Loader` uses `NearestFilter`.
+The levels are read by [`sample_texture_lod`](@ref) and
+[`sample_texture_auto`](@ref); `render!` samples a 2D map at its base level,
+and [`save_webgl_html`](@ref) uploads the base level and lets WebGL generate
+the levels below it, so a minified texture whose authored levels are not 2x2
+averages of the level above looks different there than in three.js, which
+uploads the authored levels.
 """
 function TextureLoader(path::String; kwargs...)
     bytes = read(path)
-    image = _decode_image_bytes(bytes, path)
     if _is_ktx2_bytes(bytes)
+        levels = _decode_ktx2_levels(bytes)
         swizzle = _ktx2_swizzle(
             bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
-        image = _ktx2_texture_data(image, swizzle)
+        levels = [_ktx2_texture_data(level, swizzle) for level in levels]
+        mipmaps = levels[2:end]
+        kw = haskey(kwargs, :mipmaps) ? kwargs : (; mipmaps=mipmaps, kwargs...)
+        # A mip chain is sampled as KTX2Loader sets it up for an uncompressed
+        # format (KTX2Loader.js:1222-1224): the nearest texel of the nearest
+        # level. Any filter keyword replaces all three.
+        if length(levels) > 1 && !any(k -> haskey(kwargs, k), (:filter, :min_filter, :mag_filter))
+            kw = (; filter=:nearest, min_filter=:nearest_mipmap_nearest, mag_filter=:nearest, kw...)
+        end
         if !haskey(kwargs, :colorspace)
             _, _, colorspace = _KTX2_VKFORMATS[_rd_le32(bytes, 13)]
-            return Texture(image; colorspace=colorspace, kwargs...)
+            return Texture(levels[1]; colorspace=colorspace, kw...)
         end
+        return Texture(levels[1]; kw...)
     end
+    image = _decode_image_bytes(bytes, path)
     return Texture(image; kwargs...)
 end
 
@@ -4556,15 +4659,22 @@ end
 _mtl_rest_of_line(line::AbstractString, tag::AbstractString) =
     strip(SubString(line, ncodeunits(tag) + 1))
 
+# The texture of a map statement, or nothing for a file that does not exist
+# under missing_textures=:skip (TextureLoader fails; the texture stays empty).
 function _mtl_texture(dir::String, line::AbstractString, label::String,
-                      colorspace::Symbol)
+                      colorspace::Symbol, missing::Union{Nothing,_MissingTextures}=nothing,
+                      slot::Symbol=:map)
     tokens = split(line)
     texpath = _mtl_texture_path(tokens)
     isempty(texpath) && error("MTL $label requires a texture path")
     scale = _mtl_texture_option(tokens, "-s", 1.0, label)
     offset = _mtl_texture_option(tokens, "-o", 0.0, label)
-    return TextureLoader(isabspath(texpath) ? texpath : joinpath(dir, texpath);
-                         colorspace=colorspace, repeat=scale, offset=offset)
+    file = isabspath(texpath) ? texpath : joinpath(dir, texpath)
+    if missing !== nothing && !isfile(file)
+        _record_missing_texture!(missing, slot, texpath, file)
+        return nothing
+    end
+    return TextureLoader(file; colorspace=colorspace, repeat=scale, offset=offset)
 end
 
 function _mtl_texture_option(tokens, option::String, default::Float64, label::String)
@@ -4635,28 +4745,30 @@ _MTLState(name::String) =
     _MTLState(name, Color3(1.0, 1.0, 1.0), nothing, Color3(0.0, 0.0, 0.0),
               30.0, 1.0, false, 0.0, false, false, "", "", "", "", "")
 
-function _mtl_flush!(mats::Dict{String,MeshPhongMaterial}, st::_MTLState, dir::String)
+function _mtl_flush!(mats::Dict{String,MeshPhongMaterial}, st::_MTLState, dir::String,
+                     missing::Union{Nothing,_MissingTextures}=nothing)
     isempty(st.name) && return mats
     opacity, translucent = _mtl_opacity(st.name, st.has_dissolve, st.dissolve,
                                         st.has_transmission, st.transmission,
                                         st.transmission_first)
-    texture(line, label, colorspace) =
-        isempty(line) ? nothing : _mtl_texture(dir, line, label, colorspace)
-    alpha_map = texture(st.map_d, "map_d", :linear)
+    texture(line, label, colorspace, slot) =
+        isempty(line) ? nothing : _mtl_texture(dir, line, label, colorspace, missing, slot)
+    alpha_map = texture(st.map_d, "map_d", :linear, :alpha_map)
     mats[st.name] = MeshPhongMaterial(
         color=_mtl_linear_color(st.kd),
         specular=st.ks === nothing ? _MTL_DEFAULT_SPECULAR : _mtl_linear_color(st.ks),
         emissive=_mtl_linear_color(st.ke), shininess=st.ns, opacity=opacity,
-        transparent=(translucent || alpha_map !== nothing),
-        map=texture(st.map_kd, "map_Kd", :srgb),
-        specular_map=texture(st.map_ks, "map_Ks", :linear),
-        emissive_map=texture(st.map_ke, "map_Ke", :srgb),
-        normal_map=texture(st.norm, "norm", :linear), alpha_map=alpha_map)
+        # MTLLoader sets transparent for map_d whether or not its image loads.
+        transparent=(translucent || !isempty(st.map_d)),
+        map=texture(st.map_kd, "map_Kd", :srgb, :map),
+        specular_map=texture(st.map_ks, "map_Ks", :linear, :specular_map),
+        emissive_map=texture(st.map_ke, "map_Ke", :srgb, :emissive_map),
+        normal_map=texture(st.norm, "norm", :linear, :normal_map), alpha_map=alpha_map)
     return mats
 end
 
 """
-    load_mtl(path) -> Dict{String, MeshPhongMaterial}
+    load_mtl(path; missing_textures=:error, missing_texture_report=nothing) -> Dict{String, MeshPhongMaterial}
 
 Parse a Wavefront .mtl file like three.js `MTLLoader`: keywords are
 case-insensitive and `newmtl` names are the rest of the line. Reads `Kd`
@@ -4672,8 +4784,21 @@ converts them. As in `MTLLoader`, the last statement of each kind wins, and
 only that map's texture is loaded; texture `-s` and `-o` options set the
 texture `repeat` and `offset`. Other statements, such as `Ka`, `illum`,
 `bump`, and `disp`, are ignored.
+
+A texture file that does not exist raises the error of [`TextureLoader`](@ref)
+reading it by default (`missing_textures=:error`). With
+`missing_textures=:skip` that map is left empty (as three.js ends up with a
+texture whose image failed to load; `map_d` still makes the material
+transparent, as in `MTLLoader`) and a [`MissingTexture`](@ref) is appended to
+`missing_texture_report` when that is a `Vector{MissingTexture}`. Any other
+`missing_textures` value raises an `ArgumentError`.
 """
-function load_mtl(path::String)
+function load_mtl(path::String; missing_textures=:error,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    return _load_mtl(path, _missing_textures_context(missing_textures, missing_texture_report))
+end
+
+function _load_mtl(path::String, missing::Union{Nothing,_MissingTextures})
     mats = Dict{String, MeshPhongMaterial}()
     sizehint!(mats, max(0, filesize(path) ÷ 80))
     dir = dirname(path)
@@ -4689,7 +4814,7 @@ function load_mtl(path::String)
             tag_state === nothing && continue
             tag = tag_state[1]
             if _mtl_key_is(tag, "newmtl")
-                _mtl_flush!(mats, st, dir)
+                _mtl_flush!(mats, st, dir, missing)
                 name = String(_mtl_rest_of_line(line, tag))
                 isempty(name) && error("MTL newmtl requires a material name")
                 st = _MTLState(name)
@@ -4726,7 +4851,7 @@ function load_mtl(path::String)
     finally
         close(io)
     end
-    _mtl_flush!(mats, st, dir)
+    _mtl_flush!(mats, st, dir, missing)
     return mats
 end
 
@@ -4739,30 +4864,35 @@ end
 
 # three.js reads the whole statement value as one library name; the OBJ format
 # also allows a space-separated list, used when no single file matches.
-function _obj_load_mtllib!(materials, dir::String, value::AbstractString)
+function _obj_load_mtllib!(materials, dir::String, value::AbstractString,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     whole = joinpath(dir, value)
     paths = isfile(whole) ? [whole] : [joinpath(dir, name) for name in split(value)]
     for mp in paths
         isfile(mp) || error("OBJ mtllib file $mp does not exist")
-        merge!(materials, load_mtl(mp))
+        merge!(materials, _load_mtl(mp, missing))
     end
     return materials
 end
 
 """
-    load_obj_groups(path) -> (geometry, face_material_names, materials)
+    load_obj_groups(path; missing_textures=:error, missing_texture_report=nothing) -> (geometry, face_material_names, materials)
 
 Like [`load_obj`](@ref), and producing the same geometry for the same file,
 but also returns, per triangle, the active `usemtl` name (`""` before the first
 one) and the material dictionary parsed from any referenced `mtllib`. As in
 three.js `OBJLoader`, `usemtl` and `mtllib` values are the rest of the line; an
 `mtllib` value naming no file is read as a space-separated library list. A
-referenced library that does not exist is an error.
+referenced library that does not exist is an error. `missing_textures` and
+`missing_texture_report` apply to the libraries' texture maps as in
+[`load_mtl`](@ref).
 """
-load_obj_groups(path::String) = _obj_load(path, true)
+load_obj_groups(path::String; missing_textures=:error,
+                missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing) =
+    _obj_load(path, true, nothing, _missing_textures_context(missing_textures, missing_texture_report))
 
 """
-    load_obj_scene(path) -> Group
+    load_obj_scene(path; missing_textures=:error, missing_texture_report=nothing) -> Group
 
 Load a Wavefront OBJ file as a scene, like three.js `OBJLoader.parse`: a
 [`Group`](@ref) with one child per `o`/`g` object that has geometry, named
@@ -4789,10 +4919,16 @@ where `OBJLoader` builds one mesh with geometry groups and a material array:
 Diff3D's renderers and exporters draw a mesh with a single material (a
 material vector is rejected), so the split is what keeps each material.
 Smoothing groups (`s`) are ignored.
+
+`missing_textures` and `missing_texture_report` apply to the libraries'
+texture maps as in [`load_mtl`](@ref): with `missing_textures=:skip` a map
+whose file does not exist is left empty and recorded in the report vector.
 """
-function load_obj_scene(path::String)
+function load_obj_scene(path::String; missing_textures=:error,
+                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     rec = _OBJSceneRecords()
-    geo, face_mtl, materials = _obj_load(path, true, rec)
+    geo, face_mtl, materials = _obj_load(path, true, rec, missing)
     root = Group(name="")
     nobj = length(rec.object_names)
     has_colors = has_attribute(geo, :color)
@@ -8697,6 +8833,14 @@ _svg_linear_to_srgb(c::Float64) =
 # linear working color space (Color.js setRGB/setHSL/setHex ->
 # ColorManagement.colorSpaceToWorking). SVG paint colors are therefore stored
 # linear, like every other material color in Diff3D.
+# Fill and stroke paint. A paint server reference (`url(#gradient)`, with or
+# without a fallback) is painted white: SVGLoader skips Color.setStyle for a
+# fill starting with `url` and leaves the path's Color at its white default
+# (SVGLoader.js:243-245), and the stroke Color a consumer builds from
+# `style.stroke` (Color.setStyle) keeps that default too.
+_svg_paint(raw::AbstractString) =
+    startswith(lowercase(lstrip(String(raw))), "url") ? Color3(1.0, 1.0, 1.0) : _svg_color(raw)
+
 function _svg_color(raw::AbstractString)
     srgb = _svg_color_srgb(raw)
     srgb === nothing && return nothing
@@ -8782,8 +8926,8 @@ function _svg_style_from_attrs(parent::SVGStyle, attrs::AbstractDict,
                                viewport::Union{Nothing,NTuple{2,Float64}}=nothing)
     local_attrs = _svg_cascaded_style_attrs(attrs, css_rules, tag, context,
                                             _SVG_STYLE_KEYS)
-    fill = haskey(local_attrs, "fill") ? _svg_color(local_attrs["fill"]) : parent.fill
-    stroke = haskey(local_attrs, "stroke") ? _svg_color(local_attrs["stroke"]) : parent.stroke
+    fill = haskey(local_attrs, "fill") ? _svg_paint(local_attrs["fill"]) : parent.fill
+    stroke = haskey(local_attrs, "stroke") ? _svg_paint(local_attrs["stroke"]) : parent.stroke
     stroke_width = haskey(local_attrs, "stroke-width") ?
                    _svg_length(local_attrs, "stroke-width"; viewport) :
                    parent.stroke_width
@@ -8916,7 +9060,10 @@ function _svg_linecap(raw::AbstractString)
     value == "butt" && return :butt
     value == "round" && return :round
     value == "square" && return :square
-    error("unsupported SVG stroke-linecap $raw")
+    # SVGLoader copies any other value (such as an editor's "undefined") and
+    # strokes it as butt, the default branch of addCapGeometry
+    # (SVGLoader.js:3069-3073).
+    return :butt
 end
 
 function _svg_linejoin(raw::AbstractString)
@@ -8924,7 +9071,11 @@ function _svg_linejoin(raw::AbstractString)
     value == "miter" && return :miter
     value == "round" && return :round
     value == "bevel" && return :bevel
-    error("unsupported SVG stroke-linejoin $raw")
+    value == "miter-clip" && error("unsupported SVG stroke-linejoin $raw")
+    # SVGLoader copies any other value and joins it as a miter, the default
+    # branch of its join switch (SVGLoader.js:2509-2546); miter-clip, which it
+    # draws differently, is not implemented.
+    return :miter
 end
 
 function _svg_fill_rule(raw::AbstractString)
@@ -12389,7 +12540,29 @@ function _svg_parse(raw::AbstractString; curve_segments::Integer=16,
     return SVGDocument(width, height, paths)
 end
 
-"""Load common SVG path, primitive, bounded URL/basic-shape clip-path, and vector URL mask geometry into an `SVGDocument`."""
+"""
+    load_svg(path; curve_segments=16, circle_segments=32) -> SVGDocument
+
+Load common SVG path, primitive, bounded URL/basic-shape clip-path, and
+vector URL mask geometry into an `SVGDocument`.
+
+Paints are read as three.js `SVGLoader` (and the paths' consumers) read
+them: a paint server reference (`url(#gradient)`, `url(#pattern)`, with or
+without a fallback colour) paints white, the colour `SVGLoader` leaves when it
+skips it (SVGLoader.js:243-245), on fill and stroke alike; an unknown
+`stroke-linecap` is butt and an unknown `stroke-linejoin` is miter, the default
+branches of SVGLoader's cap and join code. Differences from `SVGLoader`:
+`currentColor`, `inherit`, `context-fill` and other values that are not a
+colour raise an error (SVGLoader warns and paints white); `miter-clip` joins
+raise an error; `clip-path` is applied and `<clipPath>` contents are not drawn
+(SVGLoader ignores `clip-path` and draws the contents as ordinary paths);
+lengths in a `style` attribute are read at full precision (SVGLoader reads the
+browser's style object, which keeps six significant digits); `rect`, `circle`,
+`ellipse` and `polygon` paths are marked closed (SVGLoader closes their points
+but leaves `autoClose` false); and curves and arcs are sampled into points
+here (`curve_segments`; `circle_segments` for circles and ellipses), where
+SVGLoader returns curves for the consumer to sample.
+"""
 load_svg(path::String; kwargs...) = _svg_parse(read(path, String); kwargs...)
 
 """Alias for [`load_svg`](@ref), matching three.js `SVGLoader` naming."""
@@ -13307,7 +13480,10 @@ const _GLTF_COMP_SIZE = Dict("SCALAR"=>1, "VEC2"=>2, "VEC3"=>3, "VEC4"=>4,
 struct GLTFAsset
     scene::Scene
     animations::Vector{AnimationClip}
+    missing_textures::Vector{MissingTexture}
 end
+# The two-field constructor of Diff3D 2.0, without missing textures.
+GLTFAsset(scene, animations) = GLTFAsset(scene, animations, MissingTexture[])
 
 function _gltf_uri_without_query_fragment(uri::AbstractString)
     return String(split(split(uri, '#', limit=2)[1], '?', limit=2)[1])
@@ -14217,7 +14393,8 @@ function _decode_jpeg(bytes::AbstractVector{UInt8}; label::AbstractString="glTF 
 end
 
 function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:srgb,
-                       texture_cache=nothing)
+                       texture_cache=nothing, missing::Union{Nothing,_MissingTextures}=nothing,
+                       slot::Union{Symbol,Tuple{Vararg{Symbol}}}=:map)
     texinfo === nothing && return nothing
     textures = get(gltf, "textures", Any[])
     ti = _gltf_checked_index(_gltf_required(texinfo, "index", "textureInfo"),
@@ -14255,6 +14432,16 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
          offset.x, offset.y, scale.x, scale.y, rotation, tex_coord)
     if texture_cache !== nothing && haskey(texture_cache, cache_key)
         return texture_cache[cache_key]
+    end
+    if missing !== nothing && haskey(imgdef, "uri") && !startswith(String(imgdef["uri"]), "data:")
+        # missing_textures=:skip: GLTFLoader's image load fails, the texture
+        # is null and the material slot is not set (assignTexture).
+        uri = String(imgdef["uri"])
+        path = _gltf_external_resource_path(dir, uri)
+        if !isfile(path)
+            foreach(s -> _record_missing_texture!(missing, s, uri, path), slot isa Symbol ? (slot,) : slot)
+            return nothing
+        end
     end
     bytes, mime = _gltf_image_bytes_and_mime(gltf, buffers, dir, imgdef)
     data = _gltf_decode_image(bytes, mime)
@@ -14299,7 +14486,8 @@ function _gltf_material_ior(ext)
     return ior
 end
 
-function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
+function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
+                        missing::Union{Nothing,_MissingTextures}=nothing)
     # An omitted reference is decoded as an empty glTF material with the
     # format's schema defaults.
     m = if mi === nothing
@@ -14329,7 +14517,8 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
     depth_write = !transparent
     side = _gltf_checked_bool(get(m, "doubleSided", false), "doubleSided") ? :double : :front
     base_color_texture = _gltf_texture(gltf, buffers, dir, get(pbr, "baseColorTexture", nothing);
-                                       colorspace=:srgb, texture_cache=texture_cache)
+                                       colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:map)
     if haskey(extensions, "KHR_materials_unlit")
         return MeshBasicMaterial(color=Color3(bc[1], bc[2], bc[3]),
                                   opacity=opacity,
@@ -14362,10 +14551,12 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
             get(specgloss_ext, "glossinessFactor", 1.0), "glossinessFactor")
         diffuse_texture = _gltf_texture(gltf, buffers, dir,
                                         get(specgloss_ext, "diffuseTexture", nothing);
-                                        colorspace=:srgb, texture_cache=texture_cache)
+                                        colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:map)
         specgloss_texture = _gltf_texture(gltf, buffers, dir,
                                           get(specgloss_ext, "specularGlossinessTexture", nothing);
-                                          colorspace=:srgb, texture_cache=texture_cache)
+                                          colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=(:specular_map, :glossiness_map))
         specgloss_opacity = (alpha_mode == "BLEND" || alpha_mode == "MASK") ?
                             diffuse[4] : 1.0
         return MeshPhongMaterial(color=Color3(diffuse[1], diffuse[2], diffuse[3]),
@@ -14382,18 +14573,22 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                  specular_map=specgloss_texture,
                                  glossiness_map=specgloss_texture,
                                  normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                          colorspace=:linear, texture_cache=texture_cache),
+                                                          colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                                  normal_scale=normal_scale,
                                  ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                                      colorspace=:linear, texture_cache=texture_cache),
+                                                      colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                                  emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                            colorspace=:srgb, texture_cache=texture_cache),
+                                                            colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                                  emissive_intensity=emissive_strength,
                                  ao_map_intensity=ao_strength)
     end
     metallic_roughness_texture = _gltf_texture(gltf, buffers, dir,
                                                get(pbr, "metallicRoughnessTexture", nothing);
-                                               colorspace=:linear, texture_cache=texture_cache)
+                                               colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=(:roughness_map, :metalness_map))
     physical_extension_keys = ("KHR_materials_clearcoat",
                                "KHR_materials_transmission",
                                "KHR_materials_ior",
@@ -14449,14 +14644,17 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                      side=side,
                                      map=base_color_texture,
                                      normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                              colorspace=:linear, texture_cache=texture_cache),
+                                                              colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                                      normal_scale=normal_scale,
                                      roughness_map=metallic_roughness_texture,
                                     metalness_map=metallic_roughness_texture,
                                     ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                                         colorspace=:linear, texture_cache=texture_cache),
+                                                         colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                                     emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                               colorspace=:srgb, texture_cache=texture_cache),
+                                                               colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                                     emissive_intensity=emissive_strength,
                                     ao_map_intensity=ao_strength,
                                     clearcoat=_gltf_checked_finite_number(
@@ -14465,21 +14663,26 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                         get(clearcoat_ext, "clearcoatRoughnessFactor", 0.0),
                                         "clearcoatRoughnessFactor"),
                                     clearcoat_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatTexture", nothing);
-                                                                colorspace=:linear, texture_cache=texture_cache),
+                                                                colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_map),
                                     clearcoat_roughness_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatRoughnessTexture", nothing);
-                                                                          colorspace=:linear, texture_cache=texture_cache),
+                                                                          colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_roughness_map),
                                     clearcoat_normal_map=_gltf_texture(gltf, buffers, dir, clearcoat_normal_info;
-                                                                       colorspace=:linear, texture_cache=texture_cache),
+                                                                       colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:clearcoat_normal_map),
                                     clearcoat_normal_scale=clearcoat_normal_scale,
                                     transmission=_gltf_checked_finite_number(
                                         get(transmission_ext, "transmissionFactor", 0.0),
                                         "transmissionFactor"),
                                     transmission_map=_gltf_texture(gltf, buffers, dir, get(transmission_ext, "transmissionTexture", nothing);
-                                                                   colorspace=:linear, texture_cache=texture_cache),
+                                                                   colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:transmission_map),
                                     thickness=_gltf_checked_finite_number(
                                         get(volume_ext, "thicknessFactor", 0.0), "thicknessFactor"),
                                     thickness_map=_gltf_texture(gltf, buffers, dir, get(volume_ext, "thicknessTexture", nothing);
-                                                                colorspace=:linear, texture_cache=texture_cache),
+                                                                colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:thickness_map),
                                     attenuation_distance=_gltf_checked_finite_number(
                                         get(volume_ext, "attenuationDistance", 0.0),
                                         "attenuationDistance"),
@@ -14491,13 +14694,20 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                     sheen_color=Color3(sheen_color_factor[1],
                                                        sheen_color_factor[2],
                                                        sheen_color_factor[3]),
-                                    sheen_roughness=_gltf_checked_finite_number(
-                                        get(sheen_ext, "sheenRoughnessFactor", 0.0),
-                                        "sheenRoughnessFactor"),
+                                    # KHR_materials_sheen defaults the factor to 0
+                                    # (GLTFLoader.js:1109); without the extension the
+                                    # material keeps three.js's 1.0
+                                    # (MeshPhysicalMaterial.js:246).
+                                    sheen_roughness=haskey(extensions, "KHR_materials_sheen") ?
+                                        _gltf_checked_finite_number(
+                                            get(sheen_ext, "sheenRoughnessFactor", 0.0),
+                                            "sheenRoughnessFactor") : 1.0,
                                     sheen_color_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenColorTexture", nothing);
-                                                                  colorspace=:srgb, texture_cache=texture_cache),
+                                                                  colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:sheen_color_map),
                                     sheen_roughness_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenRoughnessTexture", nothing);
-                                                                      colorspace=:linear, texture_cache=texture_cache),
+                                                                      colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:sheen_roughness_map),
                                     iridescence=_gltf_checked_finite_number(
                                         get(iridescence_ext, "iridescenceFactor", 0.0),
                                         "iridescenceFactor"),
@@ -14507,18 +14717,22 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                     iridescence_thickness=thickness_max,
                                     iridescence_thickness_min=thickness_min,
                                     iridescence_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceTexture", nothing);
-                                                                  colorspace=:linear, texture_cache=texture_cache),
+                                                                  colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:iridescence_map),
                                     iridescence_thickness_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceThicknessTexture", nothing);
-                                                                            colorspace=:linear, texture_cache=texture_cache),
+                                                                            colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:iridescence_thickness_map),
                                     specular_intensity=_gltf_checked_finite_number(
                                         get(specular_ext, "specularFactor", 1.0), "specularFactor"),
                                     specular_color=Color3(specular_color_factor[1],
                                                           specular_color_factor[2],
                                                           specular_color_factor[3]),
                                     specular_intensity_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularTexture", nothing);
-                                                                         colorspace=:linear, texture_cache=texture_cache),
+                                                                         colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:specular_intensity_map),
                                     specular_color_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularColorTexture", nothing);
-                                                                     colorspace=:srgb, texture_cache=texture_cache),
+                                                                     colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:specular_color_map),
                                     dispersion=_gltf_checked_finite_number(
                                         get(dispersion_ext, "dispersion", 0.0), "dispersion"),
                                     anisotropy=_gltf_checked_finite_number(
@@ -14528,7 +14742,8 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                                         get(anisotropy_ext, "anisotropyRotation", 0.0),
                                         "anisotropyRotation"),
                                     anisotropy_map=_gltf_texture(gltf, buffers, dir, get(anisotropy_ext, "anisotropyTexture", nothing);
-                                                                 colorspace=:linear, texture_cache=texture_cache))
+                                                                 colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:anisotropy_map))
     end
     MeshStandardMaterial(color=Color3(bc[1], bc[2], bc[3]),
                          emissive=Color3(emissive[1], emissive[2], emissive[3]),
@@ -14543,14 +14758,17 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing)
                           side=side,
                           map=base_color_texture,
                           normal_map=_gltf_texture(gltf, buffers, dir, normal_info;
-                                                   colorspace=:linear, texture_cache=texture_cache),
+                                                   colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:normal_map),
                           normal_scale=normal_scale,
                           roughness_map=metallic_roughness_texture,
                          metalness_map=metallic_roughness_texture,
                          ao_map=_gltf_texture(gltf, buffers, dir, occ;
-                                              colorspace=:linear, texture_cache=texture_cache),
+                                              colorspace=:linear, texture_cache=texture_cache,
+        missing=missing, slot=:ao_map),
                          emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
-                                                    colorspace=:srgb, texture_cache=texture_cache),
+                                                    colorspace=:srgb, texture_cache=texture_cache,
+        missing=missing, slot=:emissive_map),
                          emissive_intensity=emissive_strength,
                          ao_map_intensity=ao_strength)
 end
@@ -15279,7 +15497,8 @@ end
 # the BIN chunk is supplied as buffer 0). `buffers` must already contain the raw
 # bytes for every buffer referenced by the document.
 function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String="",
-                           custom_attributes::Bool=false)
+                           custom_attributes::Bool=false,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     _gltf_check_required_extensions(gltf)
     scene = Scene()
     node_count = length(get(gltf, "nodes", Any[]))
@@ -15302,7 +15521,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         if haskey(material_cache, material_key)
             return material_cache[material_key]
         end
-        mat = _gltf_material(gltf, buffers, dir, mi; texture_cache=texture_cache)
+        mat = _gltf_material(gltf, buffers, dir, mi; texture_cache=texture_cache, missing=missing)
         vertex_colors && (mat = _gltf_enable_vertex_colors(mat))
         mat = _gltf_named_material(mat, gltf, mi)
         material_cache[material_key] = mat
@@ -15446,6 +15665,25 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             _gltf_validate_attribute_shape(
                 gltf_name, item_size, attr_count, nverts,
                 valid_sizes, expected_type)
+            set_attribute!(geo, local_name, data, item_size)
+        end
+        # Texture coordinate sets after TEXCOORD_1. GLTFLoader keeps every
+        # attribute, named by ATTRIBUTES or lower-cased (GLTFLoader.js:2277-2288,
+        # addPrimitiveAttributes): uv2, uv3, texcoord_4, ... Diff3D names the
+        # n-th set :uvn (geo.uvs, :uv2, ...), as the FBX loader does, so
+        # TEXCOORD_k is :uv<k+1>; save_gltf writes it back as TEXCOORD_k.
+        for gltf_name in sort!([String(k) for k in keys(attrs)])
+            m = match(r"^TEXCOORD_(0|[1-9][0-9]{0,8})$", gltf_name)
+            m === nothing && continue
+            set_index = parse(Int, m.captures[1])
+            set_index <= 1 && continue
+            local_name = Symbol("uv", set_index + 1)
+            attr_accessor = _gltf_checked_zero_based_index(
+                attrs[gltf_name], length(gltf["accessors"]), "$gltf_name accessor")
+            _gltf_validate_attribute_format(
+                gltf, attr_accessor, gltf_name, _gltf_attribute_types(quantized, :texcoord)...)
+            data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
+            _gltf_validate_attribute_shape(gltf_name, item_size, attr_count, nverts, (2,), "VEC2")
             set_attribute!(geo, local_name, data, item_size)
         end
         if custom_attributes
@@ -15678,7 +15916,10 @@ end
 function _gltf_track_values(data::Vector{Float64}, ncomp::Int, count::Int, path::String)
     if path == "rotation"
         ncomp == 4 || error("glTF rotation animation accessor must be VEC4")
-        return [quat_normalize(Quaternion(data[4i-3], data[4i-2], data[4i-1], data[4i])) for i in 1:count]
+        # Kept as decoded, as GLTFLoader does (_createAnimationTracks): the
+        # mixer then interpolates the same quaternions as three.js
+        # AnimationMixer, and the object rotation is the normalized result.
+        return [Quaternion(data[4i-3], data[4i-2], data[4i-1], data[4i]) for i in 1:count]
     elseif path == "translation" || path == "scale"
         ncomp == 3 || error("glTF $path animation accessor must be VEC3")
         return [Vec3(data[3i-2], data[3i-1], data[3i]) for i in 1:count]
@@ -15739,7 +15980,7 @@ function _gltf_cubic_quat_values(data::Vector{Float64}, ncomp::Int, key_count::I
     for i in 1:key_count
         base = (i - 1) * 12
         push!(ins, Quaternion(data[base+1], data[base+2], data[base+3], data[base+4]))
-        push!(vals, quat_normalize(Quaternion(data[base+5], data[base+6], data[base+7], data[base+8])))
+        push!(vals, Quaternion(data[base+5], data[base+6], data[base+7], data[base+8]))
         push!(outs, Quaternion(data[base+9], data[base+10], data[base+11], data[base+12]))
     end
     return ins, vals, outs
@@ -15874,14 +16115,17 @@ function _gltf_animation_clips(gltf, buffers, node_objects)
     return clips
 end
 
-function _gltf_build_asset(gltf, buffers; dir::String="", custom_attributes::Bool=false)
+function _gltf_build_asset(gltf, buffers; dir::String="", custom_attributes::Bool=false,
+                           missing::Union{Nothing,_MissingTextures}=nothing)
     scene, node_objects = _gltf_build_scene(gltf, buffers; return_nodes=true, dir=dir,
-                                            custom_attributes=custom_attributes)
-    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects))
+                                            custom_attributes=custom_attributes, missing=missing)
+    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects),
+                     _missing_textures_list(missing))
 end
 
 """
-    load_gltf(path; custom_attributes=false) -> Scene
+    load_gltf(path; custom_attributes=false, missing_textures=:error,
+              missing_texture_report=nothing) -> Scene
 
 Load a text glTF 2.0 file into a `Scene`.
 
@@ -15896,36 +16140,81 @@ triangle's face normal.
 Use [`load_glb`](@ref) for binary `.glb` containers whose first buffer is stored
 in the GLB BIN chunk.
 
+Texture coordinate sets are geometry attributes named by their position, as
+the FBX loader names them: `TEXCOORD_0` is `geo.uvs`, `TEXCOORD_1` is `:uv2`
+(three.js `uv1`), and `TEXCOORD_k` is `:uv<k+1>` (`TEXCOORD_2` is `:uv3`,
+three.js `uv2`; `TEXCOORD_3` is `:uv4`, three.js `uv3`; `TEXCOORD_4` is
+`:uv5`, three.js `texcoord_4`). [`save_gltf`](@ref) writes a two-component
+`:uv<n>` back as `TEXCOORD_<n-1>`. Diff3D's renderers, raycaster and web export
+read `geo.uvs` and `:uv2` (a texture with `texCoord` 1 samples `:uv2`); the
+later sets are kept as data that none of them reads, and a texture that
+selects one with `texCoord` is rejected.
+
+Animation rotation keys are kept as decoded, as three.js keeps them: a
+quantised key is not re-normalised, so the sampled rotation follows three.js
+`AnimationMixer`'s interpolation of those keys. The object rotation is the
+normalised interpolated quaternion, while three.js composes the object matrix
+from the quaternion as interpolated; for a key of length `1 + ε` the two
+matrices differ by about `2ε` (as they did when the keys were normalised).
+
+The scene tree keeps one object per glTF node and differs from `GLTFLoader`'s
+in shape and names: the root is a `Scene` (three.js: a `Group` named after the
+glTF scene); a mesh node is a `Group` (a `Bone` for a skin joint, the camera or
+light itself for those nodes) whose primitives are child objects with their
+type's default name (three.js makes a node with one primitive that `Mesh`
+itself, and puts several primitives in a `Group`, each named after the glTF
+mesh, `mesh_<index>` when it has no name, with `_1`, `_2`, ... added to repeated
+names); node names are kept as written, `node_<index>` when absent (three.js
+removes the characters `PropertyBinding` reserves, such as `:` and `.`, adds
+`_1`, ... to repeated names and leaves unnamed nodes `""`). Geometry,
+materials, transforms and world matrices are the same either way.
+
 With `custom_attributes=true`, application-specific vertex attributes (names
 starting with `_`, such as the ones [`save_gltf`](@ref) writes for custom
 geometry attributes) are kept as geometry attributes under their lower-cased
 name, as three.js `GLTFLoader` keeps them (`_TEMPERATURE` becomes
 `:_temperature`). By default they are ignored.
+
+An external image file that does not exist raises the error reading it gives
+(a `SystemError`) by default (`missing_textures=:error`). With
+`missing_textures=:skip` the scene loads as `GLTFLoader` loads it after its
+"Couldn't load texture" error: every material slot using that image is left
+empty, and a [`MissingTexture`](@ref) per slot is appended to
+`missing_texture_report` when that is a `Vector{MissingTexture}`
+([`load_gltf_asset`](@ref) also lists them in the asset). Any other
+`missing_textures` value raises an `ArgumentError`.
 """
-function load_gltf(path::String; custom_attributes::Bool=false)
+function load_gltf(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 """
-    load_gltf_asset(path; custom_attributes=false) -> GLTFAsset
+    load_gltf_asset(path; custom_attributes=false, missing_textures=:error,
+                    missing_texture_report=nothing) -> GLTFAsset
 
 Load a glTF 2.0 file and return both the scene and parsed animation clips.
 Node `translation`, `rotation`, and `scale` channels are mapped to Diff3D.jl
 `KeyframeTrack` / `QuaternionKeyframeTrack` objects targeting the loaded scene
 nodes, and `weights` channels drive morph-target influences. Use
-[`load_glb_asset`](@ref) for binary `.glb` containers. `custom_attributes`
-is as for [`load_gltf`](@ref).
+[`load_glb_asset`](@ref) for binary `.glb` containers. The keywords are as
+for [`load_gltf`](@ref); the asset's `missing_textures` lists the
+[`MissingTexture`](@ref) records of the images left out under
+`missing_textures=:skip` (empty otherwise).
 """
-function load_gltf_asset(path::String; custom_attributes::Bool=false)
+function load_gltf_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 # Resolve one indexed glTF buffer definition in a GLB container. Only buffer 0
@@ -16003,29 +16292,36 @@ function _parse_glb(path::String)
 end
 
 """
-    load_glb(path; custom_attributes=false) -> Scene
+    load_glb(path; custom_attributes=false, missing_textures=:error,
+             missing_texture_report=nothing) -> Scene
 
 Load a binary glTF (`.glb`) container into a `Scene`. Parses the 12-byte header
 (magic `glTF`, version, total length) and the chunk list, extracts the JSON
 chunk (type `0x4E4F534A`) and the optional binary chunk (type `0x004E4942`),
 then reuses the glTF document logic. A buffer view without a `uri` reads from
 the embedded binary chunk (buffer 0). Mirrors [`load_gltf`](@ref) output,
-including its `custom_attributes` keyword.
+including its `custom_attributes`, `missing_textures` and
+`missing_texture_report` keywords.
 """
-function load_glb(path::String; custom_attributes::Bool=false)
+function load_glb(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 """
-    load_glb_asset(path; custom_attributes=false) -> GLTFAsset
+    load_glb_asset(path; custom_attributes=false, missing_textures=:error,
+                   missing_texture_report=nothing) -> GLTFAsset
 
 Load a binary glTF (`.glb`) and return both scene and animation clips, as
-[`load_gltf_asset`](@ref) does for `.gltf` files.
+[`load_gltf_asset`](@ref) does for `.gltf` files, with the same keywords.
 """
-function load_glb_asset(path::String; custom_attributes::Bool=false)
+function load_glb_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
+                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+    missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
 end
 
 # ============================ glTF export ============================
@@ -16620,6 +16916,17 @@ const _GLTFX_VERTEX_COLOR_MATERIALS = Union{MeshStandardMaterial, MeshPhysicalMa
 # attribute whose upper-case name is one of these is not prefixed with `_`.
 const _GLTFX_SEMANTIC = r"^(POSITION|NORMAL|TANGENT|TEXCOORD_\d+|COLOR_\d+|JOINTS_\d+|WEIGHTS_\d+)$"
 
+# The glTF set index k of a two-component `:uv<k+1>` attribute with k >= 2
+# (load_gltf's name for TEXCOORD_k), or nothing for any other attribute, which
+# is then written as a custom attribute.
+function _gltfx_uv_set(name::Symbol, attr)
+    attr.item_size == 2 || return nothing
+    m = match(r"^uv([1-9][0-9]{0,8})$", String(name))
+    m === nothing && return nothing
+    n = parse(Int, m.captures[1])
+    return n >= 3 ? n - 1 : nothing
+end
+
 function _gltfx_mode(obj)
     if obj isa InstancedMesh
         return Dict(:triangles => 4, :points => 0, :lines => 1, :line_loop => 2,
@@ -16703,6 +17010,14 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
             attr.item_size == 2 || _gltfx_error("uv2 attribute must have 2 components")
             attrs["TEXCOORD_1"] = _gltfx_float_accessor!(w, attr.data, 2, "TEXCOORD_1";
                                                          target=34962)
+        elseif (uv_set = _gltfx_uv_set(name, attr)) !== nothing
+            # The n-th texture coordinate set :uv<n> (load_gltf's name for
+            # TEXCOORD_<n-1>), written under that semantic as GLTFExporter
+            # writes three.js uv2/uv3 (GLTFExporter.js:1906-1914).
+            gltf_name = "TEXCOORD_$uv_set"
+            haskey(attrs, gltf_name) &&
+                _gltfx_error("geometry attributes map to the same glTF attribute $gltf_name")
+            attrs[gltf_name] = _gltfx_float_accessor!(w, attr.data, 2, gltf_name; target=34962)
         elseif name === :tangent
             attr.item_size == 4 || _gltfx_error("tangent attribute must have 4 components")
             attrs["TANGENT"] = _gltfx_float_accessor!(w, attr.data, 4, "TANGENT"; target=34962)
@@ -17083,6 +17398,7 @@ function _gltfx_merge_morph_tracks(w::_GLTFExportWriter, tracks)
         end
         track.interpolation === :cubic &&
             _gltfx_error("smooth (:cubic) morph influence tracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE")
+        track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
         k, count = _gltfx_morph_track_index(w, track)
         _gltfx_times(track.times)
         step = track.interpolation === :step
@@ -17119,6 +17435,14 @@ function _gltfx_merge_morph_tracks(w::_GLTFExportWriter, tracks)
                for t in out]
 end
 
+# three.js r186 GLTFExporter.processAnimation (GLTFExporter.js:2352-2374)
+# writes every track that is neither discrete nor a glTF cubic spline as
+# LINEAR with its key values, so a Bezier track's curve would silently become
+# a polyline; Diff3D raises instead, as it does for InterpolateSmooth.
+const _GLTFX_BEZIER_TRACK_MESSAGE =
+    "Bezier (:bezier) tracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE " *
+    "(three.js GLTFExporter writes them as LINEAR, dropping the tangents)"
+
 # glTF animation path, sampler interpolation, output values and their
 # component count for one track.
 function _gltfx_track_output(w::_GLTFExportWriter, track)
@@ -17127,6 +17451,7 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
             _gltfx_error("KeyframeTrack property :$(track.property) cannot be exported")
         track.interpolation === :cubic &&
             _gltfx_error("smooth (:cubic) KeyframeTracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE")
+        track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
         return track.property === :position ? "translation" : "scale",
                track.interpolation === :step ? "STEP" : "LINEAR",
                _gltfx_flat(track.values, _gltfx_vec3), 3
@@ -17150,6 +17475,7 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
         count > 0 || _gltfx_error("a morph weights track targets an object without morph targets")
         _gltfx_check_weights(track.values, count)
         if track isa MorphWeightsKeyframeTrack
+            track.interpolation === :bezier && _gltfx_error(_GLTFX_BEZIER_TRACK_MESSAGE)
             return "weights", track.interpolation === :step ? "STEP" : "LINEAR",
                    _gltfx_flat(track.values, identity), 1
         end
@@ -17159,6 +17485,8 @@ function _gltfx_track_output(w::_GLTFExportWriter, track)
                _gltfx_cubic(track.in_tangents, track.values, track.out_tangents, identity), 1
     elseif track isa NumberKeyframeTrack
         _gltfx_error("NumberKeyframeTrack property :$(track.property) cannot be exported; glTF animates translation, rotation, scale and morph weights")
+    elseif track isa Union{BooleanKeyframeTrack,StringKeyframeTrack}
+        _gltfx_error("$(nameof(typeof(track))) property :$(track.property) cannot be exported; glTF animates translation, rotation, scale and morph weights (three.js GLTFExporter skips the track with a warning)")
     end
     _gltfx_error("$(nameof(typeof(track))) cannot be exported")
 end
@@ -17342,6 +17670,10 @@ Exported:
   skins), and [`AnimationClip`](@ref)s with position, scale, rotation and
   morph-weight tracks (linear, step or cubic spline); scalar
   `morph_target_influences` tracks are merged per object as GLTFExporter does.
+  Smooth (`:cubic`) and Bezier (`:bezier`) tracks raise `ArgumentError`
+  (GLTFExporter writes them as LINEAR with the key values only), and so do
+  `BooleanKeyframeTrack`s and `StringKeyframeTrack`s (GLTFExporter skips
+  them with a warning).
 
 Anything else raises an `ArgumentError` instead of being dropped: other
 objects and lights, sprites, LODs, toon, normal and shader materials,
