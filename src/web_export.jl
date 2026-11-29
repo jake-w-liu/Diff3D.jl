@@ -201,7 +201,7 @@ function _validate_webgl_export_case(case::WebGLExportCase)
     _web_output_color_space_id(case.output_color_space)
     _web_validate_case_clipping_planes(case.clipping_planes)
     _web_validate_camera(case.camera)
-    foreach(clip -> _require_normal_blend_clip(clip, "the WebGL export"), case.animations)
+    foreach(_require_web_exportable_clip, case.animations)
     traverse(case.scene, o -> (o isa Union{LineObject,LineSegments,LineLoop,PointsObject} || (o isa InstancedMesh && !_instanced_triangle_drawable(o))) && o.cast_shadow && throw(ArgumentError("WebGL export does not support shadow-casting lines or points (cast_shadow=true); the CPU renderers draw them into shadow maps")))
     return nothing
 end

@@ -1,0 +1,466 @@
+using Test, Diff3D
+
+# Name-based animation binding, AnimationObjectGroup and Bezier wiring in the loaders,
+# against three.js r186 (0.186.0) under node; file:line references are to src/ and
+# examples/jsm/ of that tree.
+
+# ---- Name-based binding (PropertyBinding.bind, AnimationMixer) ----------------
+
+# The scene graph of the oracle, built the same way in three.js: duplicate node names
+# ("dup" under "arm" comes first in findNode's pre-order walk, PropertyBinding.js:262-296),
+# a mesh with a map, a two-material mesh, two morph meshes and a skinned mesh with the
+# bones hip -> hand. `tags` maps the oracle's userData tags to the objects.
+function _bind_scene()
+    tags = Dict{String,Any}()
+    tag(o, t) = (tags[t] = o; o)
+    root = tag(Group(), "root"); root.name = "root"
+    arm = tag(Group(), "arm"); arm.name = "arm"
+    deep = tag(Group(), "dupDeep"); deep.name = "dup"
+    top = tag(Group(), "dupTop"); top.name = "dup"
+    add!(root, arm); add!(arm, deep); add!(root, top)
+    cube = tag(Mesh(BoxGeometry(), MeshStandardMaterial(map=Texture(fill(0.5, 2, 2, 3))); name="cube"), "cube")
+    add!(root, cube)
+    multi = tag(Mesh(BoxGeometry(), Any[MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0)),
+                                        MeshBasicMaterial(color=Color3(0.0, 1.0, 0.0))]; name="multi"),
+                "multi")
+    add!(root, multi)
+    tri() = BufferGeometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Float64[], Float64[], Int[], 3, 0)
+    for name in ("face", "face2")
+        add!(root, tag(Mesh(tri(), MeshBasicMaterial(); name=name, morph_target_influences=[0.0, 0.0],
+                            morph_target_names=["smile", "frown"]), name))
+    end
+    hip = tag(Bone(name="hip"), "hip"); hand = tag(Bone(name="hand"), "hand")
+    add!(hip, hand); hand.position = Vec3(0.0, 1.0, 0.0)
+    skin = tag(SkinnedMesh(tri(), MeshBasicMaterial(), Skeleton([hip, hand]),
+                           [(1, 2, 1, 1), (2, 1, 1, 1), (1, 1, 1, 1)],
+                           [(0.5, 0.5, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)]; name="skin"),
+               "skin")
+    add!(skin, hip)
+    add!(root, skin)
+    return root, skin, tags
+end
+
+# The oracle's label of a bound track's target: the object, its material (a property
+# of the material), one entry of a material array, or the map.
+function _bind_target_tag(tr, tags)
+    t = tr.target
+    t isa Diff3D.MaterialSlot && return "mat:multi" * string(t.index - 1)
+    name = findfirst(o -> o === t, tags)
+    tr.property === :map_offset && return "tex:" * name * "Map"
+    hasproperty(t, tr.property) || tr.property in (:quaternion, :morph_target_influences) ||
+        return "mat:" * name * "Mat"
+    return "obj:" * name
+end
+
+# The largest difference between the scene and an oracle pose (objects' transforms,
+# visibility and morph influences, materials' opacity and colour, the map's offset), or
+# Inf when a visibility differs. three.js samples into Float32Array result buffers
+# (Interpolant.js:16, KeyframeTrack.ValueBufferType), so poses agree to about 1e-8.
+function _bind_pose_error(tags, pose)
+    err = 0.0
+    d(a, b) = maximum(abs.(Float64.(collect(a)) .- Float64.(collect(b))); init=0.0)
+    for (tg, o) in tags
+        p = pose["objs"][tg]
+        err = max(err, d((o.position.x, o.position.y, o.position.z), p["position"]))
+        q = Diff3D._target_rotation_quaternion(o)
+        qa = [q.x, q.y, q.z, q.w]
+        sum(qa .* Float64.(p["quaternion"])) < 0 && (qa = -qa)
+        err = max(err, d(qa, p["quaternion"]), d((o.scale.x, o.scale.y, o.scale.z), p["scale"]))
+        o.visible == p["visible"] || return Inf
+        p["morph"] === nothing || (err = max(err, d(o.morph_target_influences, p["morph"])))
+        hasproperty(o, :material) || continue
+        mats = o.material isa AbstractVector ? o.material : [o.material]
+        names = o.material isa AbstractVector ? [tg * string(i - 1) for i in eachindex(mats)] : [tg * "Mat"]
+        for (m, nm) in zip(mats, names)
+            pm = pose["mats"][nm]
+            err = max(err, d((m.opacity,), (pm["opacity"],)), d((m.color.r, m.color.g, m.color.b), pm["color"]))
+            m.map === nothing ||
+                (err = max(err, d((m.map.offset.x, m.map.offset.y), pose["texs"][tg * "Map"]["offset"])))
+        end
+    end
+    return err
+end
+
+# Oracle: bind_oracle.mjs under node (three.js r186): for each track of the clip, whether
+# PropertyBinding.bind leaves it available and the tag of its targetObject, the
+# clip as AnimationClip.toJSON wrote it (Float32 values), and the poses after the 1st,
+# 3rd and 6th mixer.update(dt) of an AnimationMixer playing the clip on the root.
+const _BIND_THREE_JSON = string(
+    raw"{\"cases\":{\"scene\":{\"resolution\":[{\"name\":\"dup.position\",\"available\":true,\"target\":\"obj:dupDeep\"}",
+    raw",{\"name\":\"cube.material.opacity\",\"available\":true,\"target\":\"mat:cubeMat\"},{\"name\":\"cube.material",
+    raw".color\",\"available\":true,\"target\":\"mat:cubeMat\"},{\"name\":\"cube.map.offset\",\"available\":true,\"tar",
+    raw"get\":\"tex:cubeMap\"},{\"name\":\"multi.material[1].opacity\",\"available\":true,\"target\":\"mat:multi1\"},",
+    raw"{\"name\":\"multi.material[0].color\",\"available\":true,\"target\":\"mat:multi0\"},{\"name\":\"skin.bones[ha",
+    raw"nd].position\",\"available\":true,\"target\":\"obj:hand\"},{\"name\":\"skin.bones[0].quaternion\",\"availabl",
+    raw"e\":true,\"target\":\"obj:hip\"},{\"name\":\"face.morphTargetInfluences[frown]\",\"available\":true,\"target",
+    raw"\":\"obj:face\"},{\"name\":\"face.morphTargetInfluences[0]\",\"available\":true,\"target\":\"obj:face\"},{\"na",
+    raw"me\":\"face2.morphTargetInfluences\",\"available\":true,\"target\":\"obj:face2\"},{\"name\":\"cube.position[",
+    raw"y]\",\"available\":true,\"target\":\"obj:cube\"},{\"name\":\".scale\",\"available\":true,\"target\":\"obj:root\"}",
+    raw",{\"name\":\"arm.quaternion\",\"available\":true,\"target\":\"obj:arm\"},{\"name\":\"cube.visible\",\"available",
+    raw"\":true,\"target\":\"obj:cube\"},{\"name\":\"arm.rotation[z]\",\"available\":true,\"target\":\"obj:arm\"},{\"nam",
+    raw"e\":\"root.position[x]\",\"available\":true,\"target\":\"obj:root\"},{\"name\":\"hip.scale\",\"available\":true",
+    raw",\"target\":\"obj:hip\"},{\"name\":\"cube.material.color[g]\",\"available\":true,\"target\":\"mat:cubeMat\"},{",
+    raw"\"name\":\"nobody.position\",\"available\":false,\"target\":null},{\"name\":\"cube.opacity\",\"available\":fal",
+    raw"se,\"target\":null},{\"name\":\"cube.materials[0].opacity\",\"available\":false,\"target\":null},{\"name\":\"",
+    raw"multi.material.opacity\",\"available\":false,\"target\":null},{\"name\":\"cube.material[0].opacity\",\"ava",
+    raw"ilable\":false,\"target\":null},{\"name\":\"multi.material[2].opacity\",\"available\":false,\"target\":null",
+    raw"},{\"name\":\"arm.bones[hand].position\",\"available\":false,\"target\":null},{\"name\":\"skin.bones[nope].",
+    raw"position\",\"available\":false,\"target\":null},{\"name\":\"multi.map.offset\",\"available\":false,\"target\"",
+    raw":null},{\"name\":\"face.material.map.offset\",\"available\":false,\"target\":null},{\"name\":\"cube.materia",
+    raw"l.nothing\",\"available\":false,\"target\":null}],\"dts\":[0,0.3,0.45,0.6,0.25,0.9],\"poses\":[{\"objs\":{\"",
+    raw"root\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.25,0.4000000059604645,0.550000011920",
+    raw"929],\"visible\":true,\"morph\":null},\"arm\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,",
+    raw"1],\"visible\":true,\"morph\":null},\"dupDeep\":{\"position\":[0.25,0.4000000059604645,0.550000011920929",
+    raw"],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dupTop\":{\"position\":[0,0,",
+    raw"0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"cube\":{\"position\":[0,0,0",
+    raw"],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"multi\":{\"position\":[0,0,0",
+    raw"],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"face\":{\"position\":[0,0,0]",
+    raw",\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0.30000001192092896,0]},\"face2\":",
+    raw"{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0.25,0.400000",
+    raw"0059604645]},\"skin\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"m",
+    raw"orph\":null},\"hip\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.25,0.4000000059604645,0.",
+    raw"550000011920929],\"visible\":true,\"morph\":null},\"hand\":{\"position\":[0.25,0.4000000059604645,0.5500",
+    raw"00011920929],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null}},\"mats\":{\"cubeM",
+    raw"at\":{\"opacity\":1,\"color\":[0.25,0.10000000149011612,0.550000011920929]},\"multi0\":{\"opacity\":1,\"co",
+    raw"lor\":[0.125,0.20000000298023224,0.2750000059604645]},\"multi1\":{\"opacity\":0.8999999761581421,\"col",
+    raw"or\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"face2Mat\":{\"opacity\":1,\"color\":[1,1,1]},\"s",
+    raw"kinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"cubeMap\":{\"offset\":[0.25,0.4000000059604645]}}},",
+    raw"{\"objs\":{\"root\":{\"position\":[1.5,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.625,1.149999976158142,1.",
+    raw"6749999523162842],\"visible\":true,\"morph\":null},\"arm\":{\"position\":[0,0,0],\"quaternion\":[-0.102415",
+    raw"45554819398,0.39519329590913166,0.19036238481274367,0.8928020473664574],\"scale\":[1,1,1],\"visible",
+    raw"\":true,\"morph\":null},\"dupDeep\":{\"position\":[0.625,1.149999976158142,1.6749999523162842],\"quatern",
+    raw"ion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dupTop\":{\"position\":[0,0,0],\"quater",
+    raw"nion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"cube\":{\"position\":[0,0.5,0],\"quate",
+    raw"rnion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":false,\"morph\":null},\"multi\":{\"position\":[0,0,0],\"quat",
+    raw"ernion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"face\":{\"position\":[0,0,0],\"quate",
+    raw"rnion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0.75,0.75]},\"face2\":{\"position\":[0,0,0]",
+    raw",\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0.625,1.149999976158142]},\"skin\"",
+    raw":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"hip\":{",
+    raw"\"position\":[0,0,0],\"quaternion\":[0.28867513459481287,0.28867513459481287,0.8660254037844386,0.28",
+    raw"867513459481287],\"scale\":[0.625,1.149999976158142,1.6749999523162842],\"visible\":true,\"morph\":nul",
+    raw"l},\"hand\":{\"position\":[0.625,1.149999976158142,1.6749999523162842],\"quaternion\":[0,0,0,1],\"scale",
+    raw"\":[1,1,1],\"visible\":true,\"morph\":null}},\"mats\":{\"cubeMat\":{\"opacity\":0.375,\"color\":[0.625,0.2500",
+    raw"000074505806,1.6749999523162842]},\"multi0\":{\"opacity\":1,\"color\":[0.3125,0.574999988079071,0.8374",
+    raw"999761581421]},\"multi1\":{\"opacity\":0.2500000037252903,\"color\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"c",
+    raw"olor\":[1,1,1]},\"face2Mat\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}}",
+    raw",\"texs\":{\"cubeMap\":{\"offset\":[0.625,1.149999976158142]}}},{\"objs\":{\"root\":{\"position\":[1,0,0],\"q",
+    raw"uaternion\":[0,0,0,1],\"scale\":[0.5,0.8999999761581421,1.2999999523162842],\"visible\":true,\"morph\":",
+    raw"null},\"arm\":{\"position\":[0,0,0],\"quaternion\":[0.5893679554825241,0.39069862176663683,0.589367955",
+    raw"482524,0.390698621766637],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dupDeep\":{\"position\":[0.",
+    raw"5,0.8999999761581421,1.2999999523162842],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"",
+    raw"morph\":null},\"dupTop\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,",
+    raw"\"morph\":null},\"cube\":{\"position\":[0,2,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":false,",
+    raw"\"morph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,",
+    raw"\"morph\":null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"",
+    raw"morph\":[0.6000000238418579,1]},\"face2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1",
+    raw"],\"visible\":true,\"morph\":[0.5,0.8999999761581421]},\"skin\":{\"position\":[0,0,0],\"quaternion\":[0,0,",
+    raw"0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"hip\":{\"position\":[0,0,0],\"quaternion\":[0.5,0.",
+    raw"5,0.5,0.5],\"scale\":[0.5,0.8999999761581421,1.2999999523162842],\"visible\":true,\"morph\":null},\"han",
+    raw"d\":{\"position\":[0.5,0.8999999761581421,1.2999999523162842],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1",
+    raw"],\"visible\":true,\"morph\":null}},\"mats\":{\"cubeMat\":{\"opacity\":0.5,\"color\":[0.5,0.2000000029802322",
+    raw"4,1.2999999523162842]},\"multi0\":{\"opacity\":1,\"color\":[0.25,0.44999998807907104,0.649999976158142",
+    raw"1]},\"multi1\":{\"opacity\":0.10000000149011612,\"color\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"color\":[1,1",
+    raw",1]},\"face2Mat\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"",
+    raw"cubeMap\":{\"offset\":[0.5,0.8999999761581421]}}}],\"clip\":{\"name\":\"c\",\"duration\":2,\"tracks\":[{\"name",
+    raw"\":\"dup.position\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.8",
+    raw"999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.899999976158142,",
+    raw"2.799999952316284],\"type\":\"vector\"},{\"name\":\"cube.material.opacity\",\"times\":[0,0.5,1,2],\"values\"",
+    raw":[1,0.5,0.25,0.75],\"type\":\"number\"},{\"name\":\"cube.material.color\",\"times\":[0,0.5,1,2],\"values\":[",
+    raw"0.25,0.4000000059604645,0.550000011920929,0.5,0.8999999761581421,1.2999999523162842,0.75,1.39999",
+    raw"9976158142,2.049999952316284,1,1.899999976158142,2.799999952316284],\"type\":\"color\"},{\"name\":\"cub",
+    raw"e.map.offset\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.5,0.8999999761581421,0.75,",
+    raw"1.399999976158142,1,1.899999976158142],\"type\":\"vector\"},{\"name\":\"multi.material[1].opacity\",\"tim",
+    raw"es\":[0,0.5,1,2],\"values\":[0.8999999761581421,0.10000000149011612,0.4000000059604645,0.3000000119",
+    raw"2092896],\"type\":\"number\"},{\"name\":\"multi.material[0].color\",\"times\":[0,0.5,1,2],\"values\":[0.125,",
+    raw"0.20000000298023224,0.2750000059604645,0.25,0.44999998807907104,0.6499999761581421,0.375,0.69999",
+    raw"9988079071,1.024999976158142,0.5,0.949999988079071,1.399999976158142],\"type\":\"color\"},{\"name\":\"s",
+    raw"kin.bones[hand].position\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.55000001192092",
+    raw"9,0.5,0.8999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.8999999",
+    raw"76158142,2.799999952316284],\"type\":\"vector\"},{\"name\":\"skin.bones[0].quaternion\",\"times\":[0,0.5,1",
+    raw",2],\"values\":[0,0,0,1,0.5,0.5,0.5,0.5,0,0,1,0,0.6000000238418579,0,0,0.800000011920929],\"type\":\"",
+    raw"quaternion\"},{\"name\":\"face.morphTargetInfluences[frown]\",\"times\":[0,0.5,1,2],\"values\":[0,1,0.5,0",
+    raw".20000000298023224],\"type\":\"number\"},{\"name\":\"face.morphTargetInfluences[0]\",\"times\":[0,0.5,1,2]",
+    raw",\"values\":[0.30000001192092896,0.6000000238418579,0.8999999761581421,0.10000000149011612],\"type\"",
+    raw":\"number\"},{\"name\":\"face2.morphTargetInfluences\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059",
+    raw"604645,0.5,0.8999999761581421,0.75,1.399999976158142,1,1.899999976158142],\"type\":\"number\"},{\"nam",
+    raw"e\":\"cube.position[y]\",\"times\":[0,0.5,1,2],\"values\":[0,2,-1,0.5],\"type\":\"number\"},{\"name\":\".scale",
+    raw"\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.8999999761581421",
+    raw",1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.899999976158142,2.7999999523162",
+    raw"84],\"type\":\"vector\"},{\"name\":\"arm.quaternion\",\"times\":[0,0.5,1,2],\"values\":[0,0,0,1,0.5,0.5,0.5,",
+    raw"0.5,0,0,1,0,0.6000000238418579,0,0,0.800000011920929],\"type\":\"quaternion\"},{\"name\":\"cube.visible",
+    raw"\",\"times\":[0,0.5,1,2],\"values\":[true,false,true,false],\"type\":\"bool\"},{\"name\":\"arm.rotation[z]\",",
+    raw"\"times\":[0,0.5,1,2],\"values\":[0,0.4000000059604645,0.800000011920929,1.2000000476837158],\"type\":",
+    raw"\"number\"},{\"name\":\"root.position[x]\",\"times\":[0,0.5,1,2],\"values\":[0,1,2,3],\"type\":\"number\"},{\"n",
+    raw"ame\":\"hip.scale\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.8",
+    raw"999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.899999976158142,",
+    raw"2.799999952316284],\"type\":\"vector\"},{\"name\":\"cube.material.color[g]\",\"times\":[0,0.5,1,2],\"values",
+    raw"\":[0.10000000149011612,0.20000000298023224,0.30000001192092896,0.4000000059604645],\"type\":\"numbe",
+    raw"r\"},{\"name\":\"nobody.position\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.5500000119",
+    raw"20929,0.5,0.8999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.899",
+    raw"999976158142,2.799999952316284],\"type\":\"vector\"},{\"name\":\"cube.opacity\",\"times\":[0,0.5,1,2],\"val",
+    raw"ues\":[1,0,1,0],\"type\":\"number\"},{\"name\":\"cube.materials[0].opacity\",\"times\":[0,0.5,1,2],\"values\"",
+    raw":[1,0,1,0],\"type\":\"number\"},{\"name\":\"multi.material.opacity\",\"times\":[0,0.5,1,2],\"values\":[1,0,1",
+    raw",0],\"type\":\"number\"},{\"name\":\"cube.material[0].opacity\",\"times\":[0,0.5,1,2],\"values\":[1,0,1,0],\"",
+    raw"type\":\"number\"},{\"name\":\"multi.material[2].opacity\",\"times\":[0,0.5,1,2],\"values\":[1,0,1,0],\"type",
+    raw"\":\"number\"},{\"name\":\"arm.bones[hand].position\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.400000005960",
+    raw"4645,0.550000011920929,0.5,0.8999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999",
+    raw"952316284,1,1.899999976158142,2.799999952316284],\"type\":\"vector\"},{\"name\":\"skin.bones[nope].posi",
+    raw"tion\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.899999976158",
+    raw"1421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.899999976158142,2.799999952",
+    raw"316284],\"type\":\"vector\"},{\"name\":\"multi.map.offset\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000",
+    raw"059604645,0.5,0.8999999761581421,0.75,1.399999976158142,1,1.899999976158142],\"type\":\"vector\"},{\"",
+    raw"name\":\"face.material.map.offset\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.5,0.899",
+    raw"9999761581421,0.75,1.399999976158142,1,1.899999976158142],\"type\":\"vector\"},{\"name\":\"cube.materia",
+    raw"l.nothing\",\"times\":[0,0.5,1,2],\"values\":[1,0,1,0],\"type\":\"number\"}],\"blendMode\":2500,\"userData\":",
+    raw"\"{}\"},\"steps\":[1,3,6]},\"skinroot\":{\"resolution\":[{\"name\":\"hand.position\",\"available\":true,\"targe",
+    raw"t\":\"obj:hand\"},{\"name\":\".bones[hip].scale\",\"available\":true,\"target\":\"obj:hip\"},{\"name\":\"hip.qua",
+    raw"ternion\",\"available\":true,\"target\":\"obj:hip\"},{\"name\":\"skin.bones[0].position[x]\",\"available\":tr",
+    raw"ue,\"target\":\"obj:hip\"},{\"name\":\".position\",\"available\":true,\"target\":\"obj:skin\"},{\"name\":\"cube.p",
+    raw"osition\",\"available\":false,\"target\":null}],\"dts\":[0,0.3,0.45,0.6,0.25,0.9],\"poses\":[{\"objs\":{\"ro",
+    raw"ot\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"arm",
+    raw"\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dupDe",
+    raw"ep\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"dup",
+    raw"Top\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"cu",
+    raw"be\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"mul",
+    raw"ti\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"fac",
+    raw"e\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0,0]},\"fac",
+    raw"e2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[0,0]},\"sk",
+    raw"in\":{\"position\":[0.25,0.4000000059604645,0.550000011920929],\"quaternion\":[0,0,0,1],\"scale\":[1,1,",
+    raw"1],\"visible\":true,\"morph\":null},\"hip\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[0.25,0",
+    raw".4000000059604645,0.550000011920929],\"visible\":true,\"morph\":null},\"hand\":{\"position\":[0.25,0.400",
+    raw"0000059604645,0.550000011920929],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":n",
+    raw"ull}},\"mats\":{\"cubeMat\":{\"opacity\":1,\"color\":[1,1,1]},\"multi0\":{\"opacity\":1,\"color\":[1,0,0]},\"mu",
+    raw"lti1\":{\"opacity\":1,\"color\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"face2Mat\":{\"opacity",
+    raw"\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"cubeMap\":{\"offset\":[0,0]}",
+    raw"}},{\"objs\":{\"root\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":null},\"arm\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morp",
+    raw"h\":null},\"dupDeep\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":null},\"dupTop\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"m",
+    raw"orph\":null},\"cube\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mor",
+    raw"ph\":[0,0]},\"face2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"mo",
+    raw"rph\":[0,0]},\"skin\":{\"position\":[0.625,1.149999976158142,1.6749999523162842],\"quaternion\":[0,0,0,",
+    raw"1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null},\"hip\":{\"position\":[1.5,0,0],\"quaternion\":[0.2886",
+    raw"7513459481287,0.28867513459481287,0.8660254037844386,0.28867513459481287],\"scale\":[0.625,1.14999",
+    raw"9976158142,1.6749999523162842],\"visible\":true,\"morph\":null},\"hand\":{\"position\":[0.625,1.14999997",
+    raw"6158142,1.6749999523162842],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":null}}",
+    raw",\"mats\":{\"cubeMat\":{\"opacity\":1,\"color\":[1,1,1]},\"multi0\":{\"opacity\":1,\"color\":[1,0,0]},\"multi1\"",
+    raw":{\"opacity\":1,\"color\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"face2Mat\":{\"opacity\":1,\"",
+    raw"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"cubeMap\":{\"offset\":[0,0]}}},{\"",
+    raw"objs\":{\"root\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"null},\"arm\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":nu",
+    raw"ll},\"dupDeep\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"null},\"dupTop\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\"",
+    raw":null},\"cube\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"null},\"multi\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"null},\"face\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":[",
+    raw"0,0]},\"face2\":{\"position\":[0,0,0],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visible\":true,\"morph\":",
+    raw"[0,0]},\"skin\":{\"position\":[0.5,0.8999999761581421,1.2999999523162842],\"quaternion\":[0,0,0,1],\"sc",
+    raw"ale\":[1,1,1],\"visible\":true,\"morph\":null},\"hip\":{\"position\":[1,0,0],\"quaternion\":[0.5,0.5,0.5,0.",
+    raw"5],\"scale\":[0.5,0.8999999761581421,1.2999999523162842],\"visible\":true,\"morph\":null},\"hand\":{\"pos",
+    raw"ition\":[0.5,0.8999999761581421,1.2999999523162842],\"quaternion\":[0,0,0,1],\"scale\":[1,1,1],\"visib",
+    raw"le\":true,\"morph\":null}},\"mats\":{\"cubeMat\":{\"opacity\":1,\"color\":[1,1,1]},\"multi0\":{\"opacity\":1,\"c",
+    raw"olor\":[1,0,0]},\"multi1\":{\"opacity\":1,\"color\":[0,1,0]},\"faceMat\":{\"opacity\":1,\"color\":[1,1,1]},\"f",
+    raw"ace2Mat\":{\"opacity\":1,\"color\":[1,1,1]},\"skinMat\":{\"opacity\":1,\"color\":[1,1,1]}},\"texs\":{\"cubeMap",
+    raw"\":{\"offset\":[0,0]}}}],\"clip\":{\"name\":\"c\",\"duration\":2,\"tracks\":[{\"name\":\"hand.position\",\"times\":",
+    raw"[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.8999999761581421,1.2999999",
+    raw"523162842,0.75,1.399999976158142,2.049999952316284,1,1.899999976158142,2.799999952316284],\"type\"",
+    raw":\"vector\"},{\"name\":\".bones[hip].scale\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.5",
+    raw"50000011920929,0.5,0.8999999761581421,1.2999999523162842,0.75,1.399999976158142,2.04999995231628",
+    raw"4,1,1.899999976158142,2.799999952316284],\"type\":\"vector\"},{\"name\":\"hip.quaternion\",\"times\":[0,0.",
+    raw"5,1,2],\"values\":[0,0,0,1,0.5,0.5,0.5,0.5,0,0,1,0,0.6000000238418579,0,0,0.800000011920929],\"type",
+    raw"\":\"quaternion\"},{\"name\":\"skin.bones[0].position[x]\",\"times\":[0,0.5,1,2],\"values\":[0,1,2,3],\"type",
+    raw"\":\"number\"},{\"name\":\".position\",\"times\":[0,0.5,1,2],\"values\":[0.25,0.4000000059604645,0.55000001",
+    raw"1920929,0.5,0.8999999761581421,1.2999999523162842,0.75,1.399999976158142,2.049999952316284,1,1.8",
+    raw"99999976158142,2.799999952316284],\"type\":\"vector\"},{\"name\":\"cube.position\",\"times\":[0,0.5,1,2],\"",
+    raw"values\":[0.25,0.4000000059604645,0.550000011920929,0.5,0.8999999761581421,1.2999999523162842,0.7",
+    raw"5,1.399999976158142,2.049999952316284,1,1.899999976158142,2.799999952316284],\"type\":\"vector\"}],\"",
+    raw"blendMode\":2500,\"userData\":\"{}\"},\"steps\":[1,3,6]}}}")
+
+_bind_oracle() = Diff3D._json_parse(_BIND_THREE_JSON)
+
+@testset "clip_bind resolves track names as three.js PropertyBinding does" begin
+    oracle = _bind_oracle()
+    for label in ("scene", "skinroot")
+        case = oracle["cases"][label]
+        root, skin, tags = _bind_scene()
+        r = label == "scene" ? root : skin
+        # three.js JSON clips are name-based (AnimationClip.parse, AnimationClip.js:167).
+        named = clip_from_json(case["clip"])
+        @test all(t -> t isa Diff3D.NamedKeyframeTrack, named.tracks)
+        res = Diff3D.clip_bind(named, r; on_unresolved=:skip)
+        # The tracks whose PropertyBinding.bind ends in _getValue_unavailable
+        # (PropertyBinding.js:516-636), in clip order.
+        @test res.unresolved == [x["name"] for x in case["resolution"] if !x["available"]]
+        # Every other track binds the object three.js binds: the first "dup" in
+        # pre-order, bones by name and by index through the skeleton, one material
+        # of a material array, the map, the root for an empty node name.
+        @test [_bind_target_tag(t, tags) for t in res.clip.tracks] ==
+              [x["target"] for x in case["resolution"] if x["available"]]
+        @test res.clip.duration == named.duration && res.clip.name == "c"
+        # Without :skip the first such track raises.
+        @test_throws ArgumentError Diff3D.clip_bind(named, r)
+    end
+    root, skin, tags = _bind_scene()
+    named = clip_from_json(_bind_oracle()["cases"]["scene"]["clip"])
+    res = Diff3D.clip_bind(named, root; on_unresolved=:skip)
+    multi = res.clip.tracks[5]
+    @test multi.target === Diff3D.MaterialSlot(tags["multi"], 2) && multi.property === :opacity
+    @test res.clip.tracks[7].target === tags["hand"] && res.clip.tracks[8].target === tags["hip"]
+    @test res.clip.tracks[9] isa NumberKeyframeTrack && res.clip.tracks[9].morph_name == "frown"
+    @test res.clip.tracks[11] isa MorphWeightsKeyframeTrack
+    @test res.clip.tracks[4] isa KeyframeTrack && res.clip.tracks[4].property === :map_offset
+    @test res.clip.tracks[15] isa BooleanKeyframeTrack
+    @test_throws ArgumentError Diff3D.clip_bind(named, root; on_unresolved=:warn)
+    # A track that resolves but whose values do not fit the property raises with :skip too.
+    wide = AnimationClip("w", AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("cube.position", :vector, [0.0], [1.0, 2.0, 3.0, 4.0])])
+    @test_throws ArgumentError Diff3D.clip_bind(wide, root; on_unresolved=:skip)
+    # Diff3D also leaves unbound what three.js binds to a new, unread key: a Vector3
+    # has no element "0" and a mesh no morph target "nope" (PropertyBinding.js:668-704).
+    for name in ("cube.position[0]", "face.morphTargetInfluences[nope]", "cube.material.color[x]")
+        c = AnimationClip("u", AbstractKeyframeTrack[Diff3D.NamedKeyframeTrack(name, :number, [0.0], [1.0])])
+        @test Diff3D.clip_bind(c, root; on_unresolved=:skip).unresolved == [name]
+    end
+end
+
+@testset "mixers bind name-based clips against their root and match three.js poses" begin
+    oracle = _bind_oracle()
+    for label in ("scene", "skinroot"), kind in (:single, :action, :positional)
+        case = oracle["cases"][label]
+        root, skin, tags = _bind_scene()
+        r = label == "scene" ? root : skin
+        named = clip_from_json(case["clip"])
+        unresolved = Set(x["name"] for x in case["resolution"] if !x["available"])
+        clip = AnimationClip(named.name, named.duration,
+                             AbstractKeyframeTrack[t for t in named.tracks if !(t.name in unresolved)])
+        update! = if kind === :single
+            m = AnimationMixer(clip; root=r)
+            dt -> mixer_update!(m, dt)
+        else
+            mixer = Diff3D.AnimationActionMixer(kind === :action ? r : nothing)
+            a = kind === :action ? Diff3D.mixer_clip_action(mixer, clip) :
+                Diff3D.mixer_clip_action(mixer, clip, r)
+            # The action keeps the name-based clip and is cached under it and the root.
+            @test a.clip === clip && Diff3D.mixer_existing_action(mixer, clip; root=kind === :action ? nothing : r) === a
+            Diff3D.action_play!(a)
+            dt -> mixer_update!(mixer, dt)
+        end
+        errs = Float64[]
+        step = 0
+        for (k, dt) in enumerate(case["dts"])
+            update!(dt)
+            j = findfirst(==(k), case["steps"])
+            j === nothing || push!(errs, _bind_pose_error(tags, case["poses"][j]))
+        end
+        @test length(errs) == 3 && maximum(errs) < 1e-7
+    end
+    # A name-based clip needs a root; an unresolved track raises at binding.
+    root, skin, tags = _bind_scene()
+    named = clip_from_json(oracle["cases"]["scene"]["clip"])
+    @test_throws ArgumentError AnimationMixer(named)
+    @test_throws ArgumentError AnimationMixer(named; root=root)
+    mixer = Diff3D.AnimationActionMixer()
+    @test_throws ArgumentError Diff3D.mixer_clip_action(mixer, named)
+    @test_throws ArgumentError Diff3D.mixer_clip_action(mixer, named, [named])
+    @test Diff3D.mixer_stats(mixer).actions.total == 0
+end
+
+@testset "name-based clips from three.js JSON, JSON writing and the track utilities" begin
+    oracle = _bind_oracle()
+    json = oracle["cases"]["scene"]["clip"]
+    named = clip_from_json(json)
+    # Written back as three.js wrote it (KeyframeTrack.toJSON, KeyframeTrack.js:65-97).
+    back = Diff3D.clip_to_json(named; uuid="u", user_data=Dict{String,Any}())
+    @test back["tracks"] == json["tracks"]
+    root, skin, tags = _bind_scene()
+    good = Dict{String,Any}(json)
+    good["tracks"] = Any[t for t in json["tracks"] if !(t["name"] in
+        [x["name"] for x in oracle["cases"]["scene"]["resolution"] if !x["available"]])]
+    a = clip_from_json(good; root=root)
+    b = clip_from_json(good, root)
+    @test [(t.target, t.property) for t in a.tracks] == [(t.target, t.property) for t in b.tracks]
+    @test_throws ArgumentError clip_from_json(json; root=root)
+    tr = track_from_json(json["tracks"][5])
+    @test tr isa Diff3D.NamedKeyframeTrack && tr.name == "multi.material[1].opacity"
+    @test track_from_json(json["tracks"][5], root).target === Diff3D.MaterialSlot(tags["multi"], 2)
+    # A track on one material of several is written with its material index.
+    @test track_to_json(a.tracks[5])["name"] == "multi.material[1].opacity"
+    @test track_to_json(a.tracks[6])["name"] == "multi.material[0].color"
+    slot_map = KeyframeTrack(Diff3D.MaterialSlot(tags["multi"], 1), :map_offset, [0.0], [Vec3(0.0, 0.0, 0.0)])
+    @test_throws ArgumentError track_to_json(slot_map)
+    # Utilities keep each key's values together.
+    pos = Diff3D.NamedKeyframeTrack("cube.position", "vector3", [0.0, 1.0, 2.0],
+                                    [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    @test pos.value_type === :vector && Diff3D.track_value_size(pos) == 3
+    @test track_trim(pos, 0.5, 2.0).values == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    @test track_optimize(Diff3D.NamedKeyframeTrack("c.x", :number, [0.0, 1.0, 2.0], [1.0, 1.0, 1.0])).times ==
+          [0.0, 2.0]
+    @test track_validate(pos) && clone(pos).values == pos.values && clone(pos).values !== pos.values
+    track_shift!(pos, 1.0)
+    @test pos.times == [1.0, 2.0, 3.0]
+    sub = clip_subclip(AnimationClip("s", AbstractKeyframeTrack[pos]), "t", 60, 90)
+    @test sub.tracks[1].times == [0.0] && sub.tracks[1].values == [1.0, 1.0, 1.0]
+    q = Diff3D.NamedKeyframeTrack(".quaternion", :quaternion, [0.0, 1.0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
+    @test q.interpolation === :slerp
+    @test Diff3D.track_create_interpolant(q) isa Diff3D.QuaternionLinearInterpolant
+    @test_throws ArgumentError sample_track(pos, 1.5)
+    @test_throws ArgumentError clip_make_additive(AnimationClip("p", AbstractKeyframeTrack[pos]))
+    for (args, kw) in ((("bad name", :number, [0.0], [1.0]), (;)),
+                       (("a.x", :number, [0.0, 0.0], [1.0, 2.0]), (;)),
+                       (("a.x", :number, [0.0, 1.0], [1.0, 2.0, 3.0]), (;)),
+                       (("a.x", :number, [0.0], [NaN]), (;)),
+                       (("a.x", :bool, [0.0], [1.0]), (;)),
+                       (("a.x", :quaternion, [0.0], [0.0, 0.0, 0.0, 1.0]), (interpolation=:cubic,)),
+                       (("a.x", :number, [0.0], [1.0]), (interpolation=:bezier,)),
+                       (("a.x", :matrix, [0.0], [1.0]), (;)))
+        @test_throws ArgumentError Diff3D.NamedKeyframeTrack(args...; kw...)
+    end
+end
+
+@testset "exporters refuse name-based tracks and one material of several" begin
+    root, skin, tags = _bind_scene()
+    scene = Scene(); add!(scene, root)
+    named = AnimationClip("n", AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("cube.position", :vector, [0.0, 1.0], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])])
+    slot = AnimationClip("s", AbstractKeyframeTrack[
+        NumberKeyframeTrack(Diff3D.MaterialSlot(tags["multi"], 2), "material.opacity", [0.0, 1.0], [1.0, 0.5])])
+    for clip in (named, slot)
+        @test_throws ArgumentError save_gltf(tempname() * ".gltf", scene; animations=[clip])
+        @test_throws ArgumentError save_webgl_html(tempname() * ".html",
+            [WebGLExportCase("c", "C", "", scene; camera=PerspectiveCamera(), animations=[clip])]; chrome=false)
+    end
+    # The slot track plays in the mixers: it replaces material 2 of the vector only.
+    m = AnimationMixer(slot)
+    mixer_set_time!(m, 0.5)
+    @test tags["multi"].material[2].opacity == 0.75 && tags["multi"].material[1].opacity == 1.0
+    @test_throws ArgumentError Diff3D.MaterialSlot(tags["cube"], 1)
+    @test_throws ArgumentError Diff3D.MaterialSlot(tags["multi"], 3)
+end
+
+function _bind_frames!(mixer, n)
+    for _ in 1:n
+        mixer_update!(mixer, 1 / 60)
+    end
+    return mixer
+end
+
+@testset "bound name-based clips update without allocating" begin
+    root, skin, tags = _bind_scene()
+    clip = AnimationClip("a", AbstractKeyframeTrack[
+        Diff3D.NamedKeyframeTrack("arm.position", :vector, [0.0, 1.0], [0.0, 0.0, 0.0, 1.0, 2.0, 3.0]),
+        Diff3D.NamedKeyframeTrack("skin.bones[hand].quaternion", :quaternion, [0.0, 1.0],
+                                  [0.0, 0.0, 0.0, 1.0, 0.0, 0.6, 0.0, 0.8]),
+        Diff3D.NamedKeyframeTrack("face.morphTargetInfluences[frown]", :number, [0.0, 1.0], [0.0, 1.0]),
+        Diff3D.NamedKeyframeTrack("face2.morphTargetInfluences", :number, [0.0, 1.0], [0.0, 1.0, 1.0, 0.0]),
+        Diff3D.NamedKeyframeTrack(".scale", :vector, [0.0, 1.0], [1.0, 1.0, 1.0, 2.0, 2.0, 2.0])])
+    mixer = Diff3D.AnimationActionMixer(root)
+    Diff3D.action_play!(Diff3D.mixer_clip_action(mixer, clip))
+    single = AnimationMixer(clip; root=root)
+    _bind_frames!(mixer, 10); _bind_frames!(single, 10)
+    if Base.JLOptions().opt_level > 0
+        @test (@allocated _bind_frames!(mixer, 100)) == 0
+        @test (@allocated _bind_frames!(single, 100)) == 0
+    end
+end

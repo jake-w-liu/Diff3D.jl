@@ -17457,6 +17457,14 @@ function _gltfx_animation(w::_GLTFExportWriter, clip::AnimationClip)
     isempty(clip.tracks) && _gltfx_error("animation $(repr(clip.name)) has no tracks")
     clip.blend_mode === :normal ||
         _gltfx_error("animation $(repr(clip.name)) is additive, which glTF cannot store")
+    for track in clip.tracks
+        track isa NamedKeyframeTrack && _gltfx_error(
+            "animation $(repr(clip.name)) has the name-based track $(repr(track.name)); " *
+            "bind the clip to the exported scene with clip_bind")
+        track.target isa MaterialSlot && _gltfx_error(
+            "animation $(repr(clip.name)) animates one material of a multi-material object " *
+            "(MaterialSlot), which glTF cannot address")
+    end
     samplers = Any[]
     channels = Any[]
     targeted = Set{Tuple{Int,String}}()
