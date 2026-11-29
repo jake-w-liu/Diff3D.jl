@@ -6207,6 +6207,8 @@ function _parse_collada(text::AbstractString, base_path::String, image_bytes::Un
     scene = visual.build
     up_axis == "Z_UP" && (scene.rotation = Euler(-π / 2, 0.0, 0.0))
     scene.scale = scene.scale * unit
+    # ColladaLoader.js:124 attaches the clips to the scene.
+    scene.animations = st.clip_list
     return ColladaAsset(scene, st.clip_list, kinematics)
 end
 

@@ -453,7 +453,15 @@ mutable struct AmbientLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+AmbientLight(args::Vararg{Any,13}) = AmbientLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -560,7 +568,15 @@ mutable struct DirectionalLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+DirectionalLight(args::Vararg{Any,20}) = DirectionalLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -631,7 +647,15 @@ mutable struct PointLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+PointLight(args::Vararg{Any,21}) = PointLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -704,7 +728,15 @@ mutable struct SpotLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+SpotLight(args::Vararg{Any,25}) = SpotLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -775,7 +807,15 @@ mutable struct HemisphereLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+HemisphereLight(args::Vararg{Any,14}) = HemisphereLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -826,7 +866,15 @@ mutable struct RectAreaLight <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+RectAreaLight(args::Vararg{Any,16}) = RectAreaLight(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -905,7 +953,15 @@ mutable struct LightProbe <: AbstractLight
     render_order::Float64  # three.js Object3D.renderOrder
     _world_cache::_LightWorldCache  # world matrix while a render is in progress
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LightProbe(args::Vararg{Any,14}) = LightProbe(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` (three.js default 0) and the
 # per-frame world-matrix cache were added.
@@ -1056,6 +1112,7 @@ const _PowerLight = Union{PointLight, SpotLight, RectAreaLight}
 @inline function Base.getproperty(light::_PowerLight, name::Symbol)
     name === :power &&
         return getfield(light, :intensity) * _light_power_scale(light)
+    _object3d_state_property(light, name) && return _object3d_property(light, name)
     return getfield(light, name)
 end
 
@@ -1067,6 +1124,8 @@ function Base.setproperty!(light::_PowerLight, name::Symbol, value)
             throw(ArgumentError("light power requires a finite, nonzero emitter area"))
         return setfield!(light, :intensity, _validated_light_intensity(power / scale))
     end
+    _object3d_state_property(light, name) &&
+        return _set_object3d_property!(light, name, value)
     return setfield!(light, name, convert(fieldtype(typeof(light), name), value))
 end
 

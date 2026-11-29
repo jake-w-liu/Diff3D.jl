@@ -13,6 +13,30 @@ mutable struct Layers
 end
 Layers() = Layers(UInt32(1))
 
+# Supertype of `AnimationClip` (defined with the animation system, after the
+# scene graph), so nodes can hold their clip list.
+abstract type _AbstractAnimationClip end
+
+# three.js Object3D.DEFAULT_UP, the initial `up` of every node.
+const _DEFAULT_OBJECT_UP = Vec3(0.0, 1.0, 0.0)
+
+# Object3D state that three.js keeps on every node but Diff3D nodes did not
+# have in 2.1. It lives out of line (one pointer, `nothing` until a property is
+# assigned or read) so nodes, which renderers also build per frame as proxies,
+# keep their 2.1 size and construction cost. Cameras keep their own `up` field.
+mutable struct _Object3DState
+    @atomic uuid::Union{Nothing,String}
+    @atomic user_data::Union{Nothing,Dict{String,Any}}
+    @atomic animations::Union{Nothing,Vector{_AbstractAnimationClip}}
+    up::Vec3{Float64}
+end
+
+_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP)
+
+# Value of the trailing `_object3d` field for a node built from an older
+# positional field list.
+const _OBJECT3D_FIELD_DEFAULTS = (nothing,)
+
 mutable struct Object3D <: AbstractObject3D
     position::Vec3{Float64}
     rotation::Euler{Float64}
@@ -24,7 +48,15 @@ mutable struct Object3D <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Object3D(args::Vararg{Any,10}) = Object3D(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -283,7 +315,15 @@ mutable struct Scene <: AbstractObject3D
     fog::Union{Nothing, AbstractFog}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Scene(args::Vararg{Any,12}) = Scene(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -320,7 +360,15 @@ mutable struct Group <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Group(args::Vararg{Any,10}) = Group(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -361,7 +409,15 @@ mutable struct Mesh <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     _render_group_order::Union{Nothing, Float64}  # group order of a render proxy's source
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Mesh(args::Vararg{Any,18}) = Mesh(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -415,7 +471,15 @@ mutable struct LineObject <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineObject(args::Vararg{Any,15}) = LineObject(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -476,7 +540,15 @@ mutable struct PointsObject <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+PointsObject(args::Vararg{Any,15}) = PointsObject(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -598,15 +670,199 @@ function traverse_ancestors(obj::AbstractObject3D, callback)
     return nothing
 end
 
+# ------------------------- Object3D state -------------------------
+
+# Properties held in `_Object3DState` rather than in fields of the node.
+const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up)
+
+# Whether `name` is read and set through the node's out-of-line state: a
+# state property the node type does not store as a field of its own (cameras
+# store `up`; a user-defined node type may store any of them).
+@inline _object3d_state_property(obj::AbstractObject3D, name::Symbol) =
+    (name === :uuid || name === :user_data || name === :animations || name === :up) &&
+    !hasfield(typeof(obj), name)
+
+@noinline _throw_object3d_state(obj::AbstractObject3D, name::Symbol) =
+    throw(ArgumentError("$(nameof(typeof(obj))) has no `$name` property; a user-defined " *
+                        "node type stores it in a field named `$name`, or holds " *
+                        "`@atomic _object3d::Union{Nothing,Diff3D._Object3DState}`"))
+
+# The node's state, or `nothing` while none has been created.
+@inline _object3d_state(obj::AbstractObject3D) =
+    hasfield(typeof(obj), :_object3d) ?
+        getfield(obj, :_object3d)::Union{Nothing,_Object3DState} : nothing
+
+# The node's state, created on first use (concurrent callers get one state).
+function _object3d_state!(obj::AbstractObject3D, name::Symbol)
+    hasfield(typeof(obj), :_object3d) || _throw_object3d_state(obj, name)
+    current = @atomic obj._object3d
+    current === nothing || return current
+    fresh = _Object3DState()
+    old, ok = @atomicreplace obj._object3d nothing => fresh
+    return ok ? fresh : old::_Object3DState
+end
+
+@inline function Base.getproperty(obj::AbstractObject3D, name::Symbol)
+    _object3d_state_property(obj, name) && return _object3d_property(obj, name)
+    return getfield(obj, name)
+end
+
+@inline function Base.setproperty!(obj::AbstractObject3D, name::Symbol, value)
+    _object3d_state_property(obj, name) && return _set_object3d_property!(obj, name, value)
+    return setfield!(obj, name, convert(fieldtype(typeof(obj), name), value))
+end
+
+function _object3d_property(obj::AbstractObject3D, name::Symbol)
+    name === :uuid && return object_uuid(obj)
+    name === :user_data && return object_user_data(obj)
+    name === :animations && return object_animations(obj)
+    return _object_up(obj)
+end
+
+function _set_object3d_property!(obj::AbstractObject3D, name::Symbol, value)
+    if name === :uuid
+        id = convert(String, value)
+        @atomic _object3d_state!(obj, name).uuid = id
+        return value
+    elseif name === :user_data
+        data = convert(Dict{String,Any}, value)
+        @atomic _object3d_state!(obj, name).user_data = data
+        return value
+    elseif name === :animations
+        clips = convert(Vector{_AbstractAnimationClip}, value)
+        @atomic _object3d_state!(obj, name).animations = clips
+        return value
+    end
+    up = convert(Vec3{Float64}, value)
+    _object3d_state!(obj, name).up = up
+    return value
+end
+
+# Copy the source's state into the destination as three.js Object3D.copy does
+# (Object3D.js:1605-1652): the destination keeps its uuid, `userData` is
+# copied deeply (a JSON round trip there), `animations` is sliced, `up` copied.
+function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
+    hasfield(typeof(dest), :_object3d) || return dest
+    from = _object3d_state(source)
+    to = _object3d_state(dest)
+    (from === nothing && to === nothing) && return dest
+    state = _Object3DState(to === nothing ? nothing : (@atomic to.uuid),
+                           from === nothing || (@atomic from.user_data) === nothing ?
+                               nothing : deepcopy(@atomic from.user_data),
+                           from === nothing || (@atomic from.animations) === nothing ?
+                               nothing : copy(@atomic from.animations),
+                           from === nothing ? _DEFAULT_OBJECT_UP : from.up)
+    @atomic dest._object3d = state
+    return dest
+end
+
+"""
+    object_uuid(object) -> String
+
+The node's UUID (three.js `Object3D.uuid`), also read as `object.uuid`. It is
+generated with [`generate_uuid`](@ref) on first use and stays the same
+afterwards; concurrent first calls agree on one value. [`copy!`](@ref Base.copy!)
+keeps the destination's UUID and [`clone`](@ref) gives the clone a new one, as
+in three.js. Assign a specific UUID with `object.uuid = id`.
+"""
+function object_uuid(obj::AbstractObject3D)
+    hasfield(typeof(obj), :uuid) && return getfield(obj, :uuid)
+    state = _object3d_state!(obj, :uuid)
+    current = @atomic state.uuid
+    current === nothing || return current
+    fresh = generate_uuid()
+    old, ok = @atomicreplace state.uuid nothing => fresh
+    return ok ? fresh : old::String
+end
+
+"""
+    object_user_data(object) -> Dict{String,Any}
+
+The node's user data dictionary (three.js `Object3D.userData`), also read as
+`object.user_data`, created empty on first use. Renderers, exporters and
+loaders other than the one that fills it (the FBX loader) do not read it.
+[`copy!`](@ref Base.copy!) and [`clone`](@ref) give the destination a deep copy
+(`deepcopy`), as three.js `Object3D.copy` copies `userData` through a JSON
+round trip. Replace it with `object.user_data = dict`.
+"""
+function object_user_data(obj::AbstractObject3D)
+    hasfield(typeof(obj), :user_data) && return getfield(obj, :user_data)
+    state = _object3d_state!(obj, :user_data)
+    current = @atomic state.user_data
+    current === nothing || return current
+    fresh = Dict{String,Any}()
+    old, ok = @atomicreplace state.user_data nothing => fresh
+    return ok ? fresh : old::Dict{String,Any}
+end
+
+"""
+    object_animations(object) -> Vector
+
+The animation clips attached to the node (three.js `Object3D.animations`),
+also read as `object.animations`, created empty on first use. As in three.js
+the list is metadata: loaders put the clips they parse on the root they return
+(the FBX and Collada loaders, as FBXLoader and ColladaLoader do), and nothing
+plays them unless they are given to an animation mixer or a `WebGLExportCase`.
+Elements are `AnimationClip`s; [`copy!`](@ref Base.copy!) and [`clone`](@ref)
+give the destination a new list of the same clips (three.js
+`animations.slice()`). Replace the list with `object.animations = clips`.
+"""
+function object_animations(obj::AbstractObject3D)
+    hasfield(typeof(obj), :animations) && return getfield(obj, :animations)
+    state = _object3d_state!(obj, :animations)
+    current = @atomic state.animations
+    current === nothing || return current
+    fresh = _AbstractAnimationClip[]
+    old, ok = @atomicreplace state.animations nothing => fresh
+    return ok ? fresh : old::Vector{_AbstractAnimationClip}
+end
+
+# The `up` vector `look_at!` uses (three.js Object3D.up, default (0, 1, 0)).
+@inline function _object_up(obj::AbstractObject3D)
+    hasfield(typeof(obj), :up) && return convert(Vec3{Float64}, getfield(obj, :up))
+    state = _object3d_state(obj)
+    return state === nothing ? _DEFAULT_OBJECT_UP : state.up
+end
+
+# Never mutated or handed out: the value a lazily created `user_data` or
+# `animations` stands for before it is created.
+const _EMPTY_OBJECT_USER_DATA = Dict{String,Any}()
+const _EMPTY_OBJECT_ANIMATIONS = _AbstractAnimationClip[]
+
+# Property match of the three.js getObjectByProperty / getObjectsByProperty
+# test. It reads the state without creating it: a uuid that was never read or
+# assigned matches no value (a later read generates a fresh random one), and
+# an uncreated `user_data` or `animations` compares as the empty collection it
+# stands for.
+function _object_property_matches(obj::AbstractObject3D, name::Symbol, value)
+    if _object3d_state_property(obj, name)
+        name === :up && return isequal(_object_up(obj), value)
+        state = _object3d_state(obj)
+        current = state === nothing ? nothing :
+                  name === :uuid ? (@atomic state.uuid) :
+                  name === :user_data ? (@atomic state.user_data) :
+                  (@atomic state.animations)
+        if current === nothing
+            name === :uuid && return false
+            return isequal(name === :user_data ? _EMPTY_OBJECT_USER_DATA :
+                           _EMPTY_OBJECT_ANIMATIONS, value)
+        end
+        return isequal(current, value)
+    end
+    return hasproperty(obj, name) && isequal(getproperty(obj, name), value)
+end
+
 """
     get_object_by_property(root, name::Symbol, value) -> object or nothing
 
 First node, in depth-first pre-order starting at `root` itself, whose
 property `name` is equal (`isequal`) to `value` (three.js
 `Object3D.getObjectByProperty`). Returns `nothing` when no node matches.
+`name = :uuid` matches the [`object_uuid`](@ref) of nodes whose UUID has been
+read or assigned.
 """
 function get_object_by_property(obj::AbstractObject3D, name::Symbol, value)
-    hasproperty(obj, name) && isequal(getproperty(obj, name), value) && return obj
+    _object_property_matches(obj, name, value) && return obj
     for child in get_children(obj)
         found = get_object_by_property(child, name, value)
         found === nothing || return found
@@ -631,6 +887,24 @@ Node with object id `id` in the subtree of `root` (three.js
 """
 get_object_by_id(obj::AbstractObject3D, id::Integer) =
     get_object_by_property(obj, :id, id)
+
+"""
+    get_objects_by_property(root, name::Symbol, value, result=AbstractObject3D[]) -> result
+
+Every node, in depth-first pre-order starting at `root` itself, whose property
+`name` is equal (`isequal`) to `value`, appended to `result` (three.js
+`Object3D.getObjectsByProperty`). The test is the one of
+[`get_object_by_property`](@ref); `get_objects_by_property(root, :name, "a")`
+finds every node named `"a"`.
+"""
+function get_objects_by_property(obj::AbstractObject3D, name::Symbol, value,
+                                 result::AbstractVector=AbstractObject3D[])
+    _object_property_matches(obj, name, value) && push!(result, obj)
+    for child in get_children(obj)
+        get_objects_by_property(child, name, value, result)
+    end
+    return result
+end
 
 """
     remove_from_parent!(object) -> object
@@ -868,18 +1142,84 @@ function _look_at_quaternion(obj::AbstractObject3D, target::Vec3, up::Vec3,
 end
 
 """
-    look_at!(object, target; up=Vec3(0, 1, 0)) -> object
+    look_at!(object, target; up=object.up) -> object
 
 Rotate `object` so that its local +z axis points at the world-space `target`
 (three.js `Object3D.lookAt`), accounting for the world transform of its
-parent. Lights point their -z axis at `target` as in three.js. Cameras have
-their own method that also aims their `target`.
+parent. The world up direction is the object's own `up` (three.js
+`Object3D.up`, default `Vec3(0, 1, 0)`) unless `up` is given. Lights point
+their -z axis at `target` as in three.js. Cameras have their own method that
+also aims their `target`.
 """
-function look_at!(obj::AbstractObject3D, target::Vec3; up::Vec3=Vec3(0.0, 1.0, 0.0))
+function look_at!(obj::AbstractObject3D, target::Vec3; up::Vec3=_object_up(obj))
     point = _validated_object_vector(target, "look_at! target")
     up_vector = _validated_object_vector(up, "look_at! up")
     eye = obj isa AbstractLight
     return _set_object_quaternion!(obj, _look_at_quaternion(obj, point, up_vector, eye))
+end
+
+@noinline _throw_object_apply(label::String, what::String) =
+    throw(ArgumentError("$label $what"))
+
+function _validated_object_quaternion(q, label::String)
+    q isa Quaternion || _throw_object_apply(label, "quaternion must be a Quaternion")
+    all(isfinite, (q.x, q.y, q.z, q.w)) ||
+        _throw_object_apply(label, "quaternion must have finite components")
+    iszero(q.x) && iszero(q.y) && iszero(q.z) && iszero(q.w) &&
+        _throw_object_apply(label, "quaternion must be non-zero")
+    return quat_normalize(convert(Quaternion{Float64}, q))
+end
+
+# Store a decomposed local transform, keeping the Euler order.
+function _set_object_trs!(obj::AbstractObject3D, position::Vec3, quaternion::Quaternion,
+                          scale::Vec3, label::String)
+    all(isfinite, (position.x, position.y, position.z, quaternion.x, quaternion.y,
+                   quaternion.z, quaternion.w, scale.x, scale.y, scale.z)) ||
+        _throw_object_apply(label, "produces a non-finite local transform")
+    _object_rotation_settable(obj)
+    rotation = euler_from_quaternion(quaternion, get_rotation(obj).order)
+    obj.position = position
+    obj.rotation = rotation
+    obj.scale = scale
+    return obj
+end
+
+"""
+    apply_matrix4!(object, matrix::Mat4) -> object
+
+Apply `matrix` to the node's local transform (three.js `Object3D.applyMatrix4`):
+the local matrix is premultiplied by `matrix` and decomposed into `position`,
+`rotation` (keeping its Euler order) and `scale`, so shear is dropped and a
+singular product gives the identity rotation and unit scale, as three.js
+`Matrix4.decompose` does. A camera aimed by `target` and `up` keeps that form:
+its position, aim and up are those of the decomposed matrix, with the target at
+the transformed target's distance. Raises `ArgumentError` for a matrix with
+non-finite entries or a non-finite result, leaving `object` unchanged.
+"""
+function apply_matrix4!(obj::AbstractObject3D, matrix::Mat4)
+    m = _validated_object_matrix(matrix, "apply_matrix4!")
+    position, quaternion, scale = mat4_decompose(m * compute_local_matrix(obj))
+    return _set_object_trs!(obj, position, quaternion, scale, "apply_matrix4!")
+end
+
+function _validated_object_matrix(matrix::Mat4, label::String)
+    all(isfinite, matrix.e) || _throw_object_apply(label, "matrix entries must be finite")
+    return convert(Mat4{Float64}, matrix)
+end
+
+"""
+    apply_quaternion!(object, q::Quaternion) -> object
+
+Premultiply the node's rotation by `q`, a rotation about the node's origin in
+its parent's frame (three.js `Object3D.applyQuaternion`). `q` is normalized
+first, since Diff3D stores the rotation as Euler angles; a camera aimed by
+`target` and `up` has both rotated about its position. Raises `ArgumentError`
+for a zero or non-finite `q`.
+"""
+function apply_quaternion!(obj::AbstractObject3D, q::Quaternion)
+    rotation = _validated_object_quaternion(q, "apply_quaternion!")
+    _validate_object_transform(obj)
+    return _set_object_quaternion!(obj, quat_multiply(rotation, _object_quaternion(obj)))
 end
 
 """

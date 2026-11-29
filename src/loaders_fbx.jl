@@ -2918,6 +2918,12 @@ function _fbx_parse_scene(st::_FBXState, deformers, geometry_map, material_map)
     for (light, pos) in targets
         light.target = mat4_transform_point(root_matrix, pos)
     end
+    # FBXLoader.js:1013-1025 attaches the clips to the returned root, and the
+    # userData it sets lives on each object.
+    root.animations = animations
+    for (object, data) in st.user_data
+        object.user_data = data
+    end
     return FBXAsset(root, animations, st.user_data, st.material_names, st.texture_names, st.geometry_names)
 end
 

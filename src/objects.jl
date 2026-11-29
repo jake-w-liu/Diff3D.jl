@@ -82,6 +82,10 @@ mutable struct InstancedMesh <: AbstractObject3D
     draw_mode::Symbol
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 
     function InstancedMesh(position::Vec3{Float64}, rotation::Euler{Float64},
                            scale::Vec3{Float64},
@@ -93,13 +97,13 @@ mutable struct InstancedMesh <: AbstractObject3D
                            instance_matrices::Vector{Mat4{Float64}},
                            instance_colors::Vector{Color3{Float64}},
                            draw_mode::Symbol, render_order::Real=0.0,
-                           layers::Layers=Layers())
+                           layers::Layers=Layers(), _object3d=nothing)
         _validate_instanced_data(instance_matrices, instance_colors,
                                  "InstancedMesh")
         new(position, rotation, scale, parent, children, visible, name, id,
             geometry, material, cast_shadow, receive_shadow, instance_matrices,
             instance_colors, _validate_instanced_draw_mode(draw_mode),
-            Float64(render_order), layers)
+            Float64(render_order), layers, _object3d)
     end
 end
 
@@ -244,7 +248,15 @@ mutable struct LineSegments <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineSegments(args::Vararg{Any,15}) = LineSegments(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -304,7 +316,15 @@ mutable struct LineLoop <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineLoop(args::Vararg{Any,15}) = LineLoop(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -367,7 +387,15 @@ mutable struct Sprite <: AbstractObject3D
     center::Vec2{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Sprite(args::Vararg{Any,12}) = Sprite(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -488,7 +516,15 @@ mutable struct LOD <: AbstractObject3D
     _manual_level::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LOD(args::Vararg{Any,14}) = LOD(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -707,7 +743,15 @@ mutable struct Bone <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Bone(args::Vararg{Any,10}) = Bone(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -771,7 +815,15 @@ mutable struct SkinnedMesh <: AbstractObject3D
     bind_matrix_inverse::Mat4{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+SkinnedMesh(args::Vararg{Any,22}) = SkinnedMesh(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -1673,7 +1725,8 @@ end
 
 # ========================== clone / copy ==========================
 # three.js Object3D.copy (src/core/Object3D.js:1605-1652) copies the name,
-# transform, layers, visibility, shadow flags and renderOrder, then adds a
+# up, transform, layers, visibility, shadow flags, renderOrder, animations
+# and userData (keeping the destination's uuid), then adds a
 # clone of every child when `recursive`; `clone(recursive)` is
 # `new this.constructor().copy(this, recursive)` (Object3D.js:1592-1596), so
 # the clone has a fresh id and no parent. Subclasses copy their own state and
@@ -1683,9 +1736,10 @@ end
 # and shared references.
 
 # Fields a copy never takes from its source: the scene-graph links and the
-# identity (three.js copy keeps `this.id`, `this.parent` and the children it
-# already has).
-const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id)
+# identity (three.js copy keeps `this.id`, `this.uuid`, `this.parent` and the
+# children it already has). `_copy_object3d_state!` copies the out-of-line
+# Object3D state, keeping the destination's uuid.
+const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id, :_object3d)
 
 # Per-object vectors three.js copies (Mesh.js:114-118 slices
 # morphTargetInfluences; InstancedMesh.js:186-189 copies instanceMatrix and
@@ -1709,6 +1763,7 @@ function _copy_object_fields!(dest::T, source::T) where {T<:AbstractObject3D}
         _object_copy_skips_field(dest, name) && continue
         setfield!(dest, name, _object_copy_value(name, getfield(source, name)))
     end
+    _copy_object3d_state!(dest, source)
     return dest
 end
 
@@ -1765,12 +1820,14 @@ end
     copy!(dest::T, source::T; recursive=true) where {T<:AbstractObject3D} -> dest
 
 Copy the state of `source` into `dest` of the same node type (three.js
-`Object3D.copy` and its subclass overrides): name, position, rotation, scale,
-layers, visibility, `render_order`, shadow flags and every type-specific
-setting such as camera projection parameters, light colours and shadow
-settings, or LOD `auto_update`. `dest` keeps its id, parent and existing
-children. Geometry, material and skeleton references are shared, as in
-three.js; morph influences and instance matrices and colours are copied.
+`Object3D.copy` and its subclass overrides): name, `up`, position, rotation,
+scale, layers, visibility, `render_order`, shadow flags and every
+type-specific setting such as camera projection parameters, light colours and
+shadow settings, or LOD `auto_update`. `dest` keeps its id,
+[`object_uuid`](@ref), parent and existing children. Geometry, material and
+skeleton references are shared, as in three.js; morph influences and instance
+matrices and colours are copied, [`object_user_data`](@ref) is deep-copied
+and [`object_animations`](@ref) becomes a new list of the same clips.
 
 With `recursive=true` a [`clone`](@ref) of every child of `source` is added to
 `dest`. An `LOD` copies like three.js `LOD.copy`: whatever `recursive` says,
@@ -1787,11 +1844,14 @@ end
 # A detached shell of `source`'s type with its own id and no children, built
 # from the full positional field list so inner-constructor validation runs.
 function _object_clone_shell(source::T) where {T<:AbstractObject3D}
-    values = ntuple(fieldcount(T)) do index
+    # `Val`: `ntuple` unrolls a constant length; a plain count above 10 builds
+    # the tuple dynamically.
+    values = ntuple(Val(fieldcount(T))) do index
         name = fieldname(T, index)
         name === :parent ? nothing :
         name === :children ? AbstractObject3D[] :
         name === :id ? _next_id() :
+        name === :_object3d ? nothing :
         _object_clone_shell_value(source, name, getfield(source, index))
     end
     return T(values...)
@@ -1821,6 +1881,7 @@ posed by the original bones, and geometry and materials are shared.
 """
 function clone(source::AbstractObject3D; recursive::Bool=true)
     dest = _object_clone_shell(source)
+    _copy_object3d_state!(dest, source)
     _copy_object_layers!(dest, source)
     _copy_object_children!(dest, source, recursive)
     return dest

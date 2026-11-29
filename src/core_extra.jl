@@ -1298,16 +1298,28 @@ function _parse_three_track_name(name::AbstractString)
             property_index=property_index === nothing ? nothing : String(property_index))
 end
 
-# PropertyBinding.findNode: the root (empty name or its own name), then a
-# bone of the root's skeleton, then the first node of the subtree in
-# depth-first pre-order (Diff3D objects have no uuid to match).
+# PropertyBinding.findNode (src/animation/PropertyBinding.js): the root
+# (empty name, its own name or uuid), then a bone of the root's skeleton, then
+# the first node of the subtree in depth-first pre-order whose name or uuid
+# matches.
 function _find_track_node(root::AbstractObject3D, name::String)
-    (isempty(name) || name == "." || name == root.name) && return root
+    (isempty(name) || name == "." || name == root.name ||
+     _object_property_matches(root, :uuid, name)) && return root
     if root isa SkinnedMesh
         bone = get_bone_by_name(root.skeleton, name)
         bone === nothing || return bone
     end
-    return get_object_by_name(root, name)
+    return _find_track_subtree_node(root, name)
+end
+
+function _find_track_subtree_node(node::AbstractObject3D, name::String)
+    for child in get_children(node)
+        (_object_property_matches(child, :name, name) ||
+         _object_property_matches(child, :uuid, name)) && return child
+        found = _find_track_subtree_node(child, name)
+        found === nothing || return found
+    end
+    return nothing
 end
 
 function _track_json_camel(s::AbstractString)
@@ -1553,8 +1565,8 @@ The track described by a three.js track JSON object (three.js
 `AnimationClip.parseKeyframeTrack`, as written by `KeyframeTrack.toJSON` or
 [`track_to_json`](@ref)), bound to the node its name addresses under `root`
 (three.js `PropertyBinding.findNode`: an empty node name or the root's name
-is the root, then a bone of a skinned root's skeleton, then the first node of
-that name in depth-first order). `number` tracks become `NumberKeyframeTrack`s,
+or [`object_uuid`](@ref) is the root, then a bone of a skinned root's
+skeleton, then the first node of that name or UUID in depth-first order). `number` tracks become `NumberKeyframeTrack`s,
 or a `MorphWeightsKeyframeTrack` on a whole `morphTargetInfluences` array;
 `vector` and `color` tracks become `KeyframeTrack`s (two values per key, as
 `track_to_json` writes them, only for a two-component property such as a

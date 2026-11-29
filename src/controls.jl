@@ -7920,7 +7920,7 @@ offsets to them. An [`AnimationActionMixer`](@ref) action plays a clip with
 the clip's blend mode by default; `AnimationMixer`, `save_gltf` and the WebGL
 export apply clip values directly and reject additive clips.
 """
-struct AnimationClip
+struct AnimationClip <: _AbstractAnimationClip
     name::String
     duration::Float64
     tracks::Vector{AbstractKeyframeTrack}
