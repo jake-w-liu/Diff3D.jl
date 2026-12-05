@@ -1103,8 +1103,10 @@ end
                     col = Color3(col.r - em.r * emi * layer, col.g - em.g * emi * layer,
                                  col.b - em.b * emi * layer)
                 end
+                # MeshDepthMaterial and MeshDistanceMaterial read only the
+                # map's alpha (depth/distance.glsl.js write no colour from it).
                 if has_albedo && !base_albedo_map &&
-                   !(material isa MeshDepthMaterial)
+                   !(material isa Union{MeshDepthMaterial,MeshDistanceMaterial})
                     tu, tv = _map_uv(albedo_map, u, v, u2, v2)
                     col = col * sample_texture_linear(albedo_map, tu, tv)
                 end
@@ -1278,7 +1280,9 @@ end
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
                 # one shared edge.
-                ops.color_write && _blend_pixel!(rt, py, px, col, frag_alpha, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, frag_alpha, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1411,7 +1415,9 @@ end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
             if blend
-                ops.color_write && _blend_pixel!(rt, py, px, col, alpha_base, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1447,9 +1453,10 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     W, H = rt.width, rt.height
     modelview = view * world_mat
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
-    mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat),
-                                                     _material_clip_intersection(mat))
+    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
+    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
+        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
+                                  _material_clip_intersection(mat))
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
@@ -1915,9 +1922,10 @@ the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
 so `render!` followed by `output_pass` equals three.js rendering into a linear
 render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
 three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
-`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
-writes them to the canvas, without tone mapping or colour-space conversion
-(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+`MeshDepthMaterial`, `MeshDistanceMaterial` and `MeshNormalMaterial` values are
+written as three.js writes them to the canvas, without tone mapping or colour-space
+conversion (depth.glsl.js, distance.glsl.js and meshnormal.glsl.js include neither),
+so compare them with a
 three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
 `output_pass`, encodes them).
 
@@ -2013,6 +2021,16 @@ end
 # :smooth frames read that scratch, so these stay empty.
 const _UNUSED_SHADE_VTX = ShadeVtx[]
 const _UNUSED_SHADE_IW = Float64[]
+
+# ShadowMaterial and MeshDistanceMaterial instances take the per-pixel path in
+# :flat frames too, whose uncached scratch is the shared unused sentinel: give
+# such a draw buffers of its own.
+@inline function _instance_smooth_scratch(tri, clipped, iw)
+    tri === _UNUSED_SHADE_VTX || return tri, clipped, iw
+    buffer = ShadeVtx[]
+    sizehint!(buffer, 6)
+    return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
+end
 
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
@@ -2788,7 +2806,10 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
                                             smooth_instance_iw, clipping_planes, xlo,
                                             xhi, ylo, yhi, log_depth, inv_log_far,
                                             ortho_dir, stamp, sid, cache)
-    if shading === :smooth
+    if shading === :smooth || _material_shaded_per_fragment(instance_material)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_smooth_geometry!(
             rt, geo, instance_material, world, lights,
             proj, view, near, camera_position, mesh_shadow_fn,
@@ -2928,6 +2949,10 @@ end
 # such a mesh takes the per-pixel path; an explicit `flat_shading = true`
 # cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    # ShadowMaterial evaluates its shadow mask, and MeshDistanceMaterial its
+    # distance, per fragment; neither has flat shading (three.js has no
+    # flatShading property on either).
+    _material_shaded_per_fragment(_mesh_material(mesh)) && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -2947,6 +2972,16 @@ end
         "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     _material_alpha_hash(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply alpha_hash"))
+    return nothing
+end
+
+# render_pooled! and render_tiled! shade InstancedMesh per face, and the
+# distance of a MeshDistanceMaterial varies across a face. (A ShadowMaterial
+# instance draws its constant colour there: both renderers skip it when it is
+# transparent and have no shadow maps.)
+@inline function _check_instanced_per_face(material, context::String)
+    material isa MeshDistanceMaterial && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot draw MeshDistanceMaterial; use render!"))
     return nothing
 end
 
@@ -3014,6 +3049,9 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     is_visible(obj) || return nothing
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
+        material isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+            !_fragment_material_drawable(obj) &&
+            _throw_fragment_material_object(material, obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
             (hasproperty(obj, :morph_target_influences) &&
@@ -3159,7 +3197,11 @@ function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
                          _instanced_materials!(cache.instanced_materials,
                                                instanced_slot, im, mat,
                                                im.instance_colors)
-    if shading === :smooth && !material_wireframe(mat)
+    if (shading === :smooth || _material_shaded_per_fragment(mat)) &&
+       !material_wireframe(mat)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_instanced_mesh_smooth!(
             rt, geo, mat, im.instance_colors, im.instance_matrices, base,
             instanced_slot, lights, proj, view, near, camera_position,
@@ -3598,6 +3640,11 @@ end
 end
 @inline _has_texture_alpha(tex) = _texture_alpha_channel(tex) != 0
 @inline _has_alpha_map(tex) = tex isa Texture
+# The blended alpha of a fragment whose material alpha is `alpha`; only
+# ShadowMaterial derives it from the shadow mask at the fragment.
+@inline _material_fragment_alpha(::AbstractMaterial, alpha, lights, shadow_fn, p, n) = alpha
+@inline _material_fragment_alpha(::ShadowMaterial, alpha, lights, shadow_fn, p, n) =
+    _shadow_material_alpha(Float64(alpha), lights, shadow_fn, p, n)
 @inline _needs_fragment_alpha(alpha_test::Float64, alpha_base::Float64, albedo_map, alpha_map) =
     alpha_test > 0.0 || alpha_base < 1.0 || _has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map)
 

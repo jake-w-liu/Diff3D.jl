@@ -10882,6 +10882,16 @@ function _write_material_value!(target, mat, property::Symbol, value)
     return _write_material_replacement!(target, mat, property, value)
 end
 
+# A vector track reaches the material writer as a colour (material vectors are
+# colours); MeshDistanceMaterial.reference_position is a position.
+function _write_material_value!(target, mat::MeshDistanceMaterial, property::Symbol,
+                                value::Color3)
+    property === :reference_position || return _write_material_replacement!(
+        target, mat, property, value)
+    return _write_material_replacement!(target, mat, property,
+                                        Vec3{Float64}(value.r, value.g, value.b))
+end
+
 function _write_material_replacement!(target, mat, property::Symbol, value)
     newmat = _replace_field_value(mat, property, value)
     newmat === nothing && return false

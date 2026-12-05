@@ -2998,6 +2998,60 @@ function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
     Color3(0.5, 0.5, 0.5)
 end
 
+# ShadowMaterial (shadow.glsl.js) colours every fragment with `color`; its
+# alpha, `opacity · (1 - shadow mask)`, is formed by the per-pixel rasterizer.
+function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
+                    material::ShadowMaterial, lights; shadow_fn=nothing)
+    _validate_material_parameters(material)
+    return material.color
+end
+
+# The shadow mask of shadowmask_pars_fragment.glsl.js: the product of the
+# shadow visibilities of the shadow-casting directional, spot and point lights
+# (three.js has no rect-area or fill-light shadows). Built-in light vectors are
+# narrowed per light so the product stays unboxed.
+@inline _shadow_mask_term(light::Union{DirectionalLight,PointLight,SpotLight}, shadow_fn,
+                          p::Vec3, n::Vec3) =
+    Float64(_shadow_fn_visibility(shadow_fn, light, p, n))
+@inline _shadow_mask_term(light, shadow_fn, p::Vec3, n::Vec3) = 1.0
+
+@inline function _shadow_material_mask(lights::Vector{SceneLight}, shadow_fn, p::Vec3,
+                                       n::Vec3)
+    mask = 1.0
+    @inbounds for i in eachindex(lights)
+        mask *= _dispatch_scene_light(_shadow_mask_term, lights[i], shadow_fn, p, n)
+    end
+    return mask
+end
+@inline function _shadow_material_mask(lights, shadow_fn, p::Vec3, n::Vec3)
+    mask = 1.0
+    for light in lights
+        mask *= _shadow_mask_term(light, shadow_fn, p, n)
+    end
+    return mask
+end
+
+# shadow.glsl.js: `gl_FragColor = vec4(color, opacity * (1.0 - getShadowMask()))`.
+# Without shadow maps (shadows off, or a mesh that does not receive them) the
+# mask is 1: three.js getShadowMask returns 1 without USE_SHADOWMAP.
+@inline _shadow_material_alpha(opacity::Float64, lights, ::Nothing, p::Vec3, n::Vec3) = 0.0
+@inline _shadow_material_alpha(opacity::Float64, lights, shadow_fn, p::Vec3, n::Vec3) =
+    opacity * (1.0 - _shadow_material_mask(lights, shadow_fn, p, n))
+
+# MeshDistanceMaterial (distance.glsl.js:44-50): the normalised distance of the
+# world position to the reference position, in the red channel.
+function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
+                    material::MeshDistanceMaterial, lights; shadow_fn=nothing)
+    near, far = _validated_distance_material_range(material.near_distance,
+                                                   material.far_distance)
+    r = material.reference_position
+    dx = position.x - r.x
+    dy = position.y - r.y
+    dz = position.z - r.z
+    d = clamp((sqrt(dx * dx + dy * dy + dz * dz) - near) / (far - near), 0.0, 1.0)
+    return Color3(d, zero(d), zero(d))
+end
+
 # ShaderMaterial: run the user-supplied CPU fragment program (the engine's
 # analog of a GLSL fragment shader). Signature: (normal, view_dir, position,
 # uniforms) -> Color3. Without a program, falls back to mid-gray.

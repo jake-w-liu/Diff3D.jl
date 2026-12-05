@@ -558,6 +558,9 @@ export
     # Animation binding
     NamedKeyframeTrack, MaterialSlot, clip_bind, AnimationObjectGroup,
     animation_group_add!, animation_group_remove!, animation_group_uncache!,
-    animation_group_stats
+    animation_group_stats,
+
+    # Shadow and distance materials
+    ShadowMaterial, MeshDistanceMaterial
 
 end # module Diff3D

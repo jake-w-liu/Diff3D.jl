@@ -159,6 +159,7 @@ MaterialState
 Mesh
 MeshBasicMaterial
 MeshDepthMaterial
+MeshDistanceMaterial
 MeshLambertMaterial
 MeshMatcapMaterial
 MeshNormalMaterial
@@ -226,6 +227,7 @@ Scene
 SelectionBox
 ShaderMaterial
 ShadowMap
+ShadowMaterial
 Shape
 ShapeGeometry
 ShapePath

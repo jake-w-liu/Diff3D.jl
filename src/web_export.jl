@@ -1252,11 +1252,13 @@ _web_material_depth_test(mat) =
 _web_material_depth_write(mat) =
     hasproperty(mat, :depth_write) ? Bool(getproperty(mat, :depth_write)) : true
 function _web_material_depth_near(mat)
+    mat isa MeshDistanceMaterial && return mat.near_distance
     mat isa MeshDepthMaterial || return 0.1
     near, _ = _validated_depth_material_params(mat.near, mat.far)
     return near
 end
 function _web_material_depth_far(mat)
+    mat isa MeshDistanceMaterial && return mat.far_distance
     mat isa MeshDepthMaterial || return 100.0
     _, far = _validated_depth_material_params(mat.near, mat.far)
     return far
@@ -2773,6 +2775,8 @@ function _web_material_type(mat)
     mat isa MeshDepthMaterial && return "depth"
     mat isa MeshToonMaterial && return "toon"
     mat isa MeshMatcapMaterial && return "matcap"
+    mat isa ShadowMaterial && return "shadow"
+    mat isa MeshDistanceMaterial && return "distance"
     mat isa MeshLambertMaterial && return "lambert"
     mat isa MeshPhongMaterial && return "phong"
     return "lit"
@@ -3021,6 +3025,13 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     mat = obj.material
     mat isa ShaderMaterial &&
         throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
+    # The CPU renderers draw ShadowMaterial and MeshDistanceMaterial only on
+    # meshes, skinned meshes and triangle instanced meshes.
+    mat isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+        (mode != "triangles" || wireframe || !_fragment_material_drawable(obj) ||
+         !_fragment_material_drawable(transform_obj)) &&
+        _throw_fragment_material_object(mat,
+            _fragment_material_drawable(transform_obj) ? obj : transform_obj)
     # Validate before writing so positional constructors cannot cause a partial
     # JSON object when they bypass the keyword-constructor checks.
     hasproperty(mat, :side) && _validated_material_side(getproperty(mat, :side))
@@ -3164,6 +3175,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_depth_near(mat), num_buf)
     write(io, ",\"depthFar\":")
     _js_write_num(io, _web_material_depth_far(mat), num_buf)
+    if mat isa MeshDistanceMaterial
+        write(io, ",\"distanceRef\":")
+        _js_write_vec(io, mat.reference_position, num_buf)
+    end
     write(io, ",\"depthPacking\":")
     _js_write_str(io, _web_material_depth_packing(mat))
     write(io, ",\"depthPackingMode\":")
@@ -3711,7 +3726,8 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
                                       visibility_extra_value=obj_visible,
                                       lod_path=lod_path)
                     else
-                        ov = ic === nothing ? nothing :
+                        # shadow.glsl.js reads no vertex or instance colour.
+                        ov = (ic === nothing || obj.material isa ShadowMaterial) ? nothing :
                              _web_color_mul(_web_material_color(obj.material), ic)
                         emit_drawable(obj, parent * im; mode=draw_mode,
                                       color_override=ov,
@@ -3867,6 +3883,9 @@ function _web_track_property_name(prop::Symbol)
     prop === :gradient_steps && return "toonSteps"
     prop === :near && return "depthNear"
     prop === :far && return "depthFar"
+    prop === :near_distance && return "depthNear"
+    prop === :far_distance && return "depthFar"
+    prop === :reference_position && return "distanceRef"
     prop === :specular && return "specularColor"
     prop === :emissive_intensity && return "emissiveIntensity"
     prop === :ao_map_intensity && return "aoIntensity"
@@ -6446,6 +6465,13 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
         (all_rewrites = (all_rewrites..., _WEB_SHADOW_SETTING_REWRITES...))
+    get(viewer_features, :shadow_material, false) &&
+        (all_rewrites = (all_rewrites...,
+                         _web_shadow_material_rewrites(viewer_features.shadow_settings)...))
+    get(viewer_features, :distance_material, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_DISTANCE_MATERIAL_REWRITES...))
+    get(viewer_features, :point_shadows, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_POINT_SHADOW_CELL_REWRITES...))
     viewer_features.camera_offsets &&
         (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
     viewer_features.srgb_textures &&
@@ -6899,14 +6925,68 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
     "if(d<=0) return 0; let time=x" => "if(d<=0) return reps>=0&&!clamp?null:0; let time=x",
 )
 
+# ShadowMaterial (shadow.glsl.js), for exports that use it: material mode 8
+# draws `color` with alpha `opacity * (1 - getShadowMask())`, the mask being the
+# product of the object's shadow lookups (shadowmask_pars_fragment.glsl.js), after
+# tone mapping, output encoding and fog as the other modes. shadow.glsl.js has no
+# clipping chunk, so the mode skips the clip test. With the shadow-setting group,
+# the normal-bias offset takes the interpolated normal, as render! does.
+function _web_shadow_material_rewrites(shadow_settings::Bool)
+    normal = shadow_settings ?
+        "vec3 shadowN=safeNormal(vNormal); if(!gl_FrontFacing) shadowN=-shadowN; gShadowN=shadowN; " : ""
+    return (
+        "void main(){ if(clipped(vWorld)) discard; vec2 uv=" =>
+            "void main(){ if(uMaterialMode!=8&&clipped(vWorld)) discard; vec2 uv=",
+        "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){" =>
+            "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==8){ " * normal *
+            "float shadowMask=1.0; if(uShadowCount>0) shadowMask*=shadowFor(uShadowKind[0],uShadowLightIndex[0],vWorld); " *
+            "if(uShadowCount>1) shadowMask*=shadowFor(uShadowKind[1],uShadowLightIndex[1],vWorld); " *
+            "gl_FragColor=vec4(fogOutput(uColor,viewDistance),uOpacity*(1.0-shadowMask)); return; } if(uMaterialMode==1){",
+        "(o.materialType===\"phong\"?7:0)" =>
+            "(o.materialType===\"phong\"?7:(o.materialType===\"shadow\"?8:0))",
+    )
+end
+
+# MeshDistanceMaterial (distance.glsl.js:32-54), for exports that use it:
+# material mode 9 writes vec4(d, 0, 0, 1), d the normalised distance of the
+# fragment's world position to `distanceRef` over [depthNear, depthFar], after
+# the clip test and the alpha test of map_fragment/alphamap_fragment/
+# alphatest_fragment on diffuseColor = vec4(1) (as mode 2 does for
+# MeshDepthMaterial with opacity 1), and before any lighting, tone mapping,
+# encoding or fog.
+const _WEB_DISTANCE_MATERIAL_REWRITES = (
+    "uniform float uOpacity,uAlphaTest," => "uniform vec3 uDistanceRef; uniform float uOpacity,uAlphaTest,",
+    "if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; }" =>
+        "if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; } if(uMaterialMode==9){ float distanceAlpha=mix(1.0,colorTex(uMap,uv,uMapColorSpace).a,uUseMap)*mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); if(distanceAlpha<uAlphaTest) discard; gl_FragColor=vec4(clamp((length(vWorld-uDistanceRef)-uDepthNear)/(uDepthFar-uDepthNear),0.0,1.0),0.0,0.0,1.0); return; }",
+    "uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);" =>
+        "if(o.materialType===\"distance\"){ uniform1i(p,\"uMaterialMode\",9); uniform3v(p,\"uDistanceRef\",o.distanceRef); } uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);",
+)
+
+# Point-light shadow lookups, for exports with a shadow-casting PointLight: the
+# six faces share one 4 x 2 atlas, and the bilinear depth taps and PCF offsets
+# of a lookup near a face edge were clamped to the whole atlas only, so they
+# read the neighbouring face's texels (a lit pixel on a face seam inside a
+# shadow). Each tap is clamped to the half-texel-inset cell of its face, as
+# the CPU lookup clamps to the face (shadows.jl `_shadow_lookup`) and a cube
+# face is sampled with clamp-to-edge.
+const _WEB_POINT_SHADOW_CELL_REWRITES = Tuple(
+    "float stored=shadowDepth$k(clamp(uv+off,0.0,1.0),vec2(uShadowTexel[$k]*0.25,uShadowTexel[$k]*0.5));" =>
+        "float stored=shadowDepth$k(clamp(uv+off,pointAtlasOffset(i)/vec2(4.0,2.0)+vec2(uShadowTexel[$k]*0.125,uShadowTexel[$k]*0.25),(pointAtlasOffset(i)+1.0)/vec2(4.0,2.0)-vec2(uShadowTexel[$k]*0.125,uShadowTexel[$k]*0.25)),vec2(uShadowTexel[$k]*0.25,uShadowTexel[$k]*0.5));"
+    for k in 0:1)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, bezier_tracks=false,
-                                 zero_length_clips=false, pingpong_finish=false)
+                                 zero_length_clips=false, pingpong_finish=false,
+                                 shadow_material=false, distance_material=false,
+                                 point_shadows=false)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
     shadow_settings::Bool
     dfg_lut::Bool
+    shadow_material::Bool
+    distance_material::Bool
+    point_shadows::Bool
     const textures::_WebTextureRegistry
 end
 
@@ -6915,7 +6995,8 @@ end
 # including LOD levels, so it may include a group the page leaves unused but never
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
-    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry())
+    scan = _WebViewerFeatureScan(false, false, false, false, false, false,
+                                 _web_texture_registry())
     camera_offsets = false
     bezier = zero_length = pingpong = false
     for case in cases
@@ -6934,7 +7015,9 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
-            bezier_tracks=bezier, zero_length_clips=zero_length, pingpong_finish=pingpong)
+            bezier_tracks=bezier, zero_length_clips=zero_length, pingpong_finish=pingpong,
+            shadow_material=scan.shadow_material, distance_material=scan.distance_material,
+            point_shadows=scan.point_shadows)
 end
 
 _web_clamped_pingpong_clip(loop, repetitions, clamp) =
@@ -6951,6 +7034,7 @@ _web_bezier_track(::AbstractKeyframeTrack) = false
 
 function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
     node isa LightProbe && (scan.light_probes = true)
+    node isa PointLight && node.cast_shadow && (scan.point_shadows = true)
     if node isa Union{DirectionalLight,PointLight,SpotLight}
         (_light_shadow_intensity(node) != 1.0 || !iszero(_light_shadow_normal_bias(node))) &&
             (scan.shadow_settings = true)
@@ -6982,6 +7066,8 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         end
     elseif mat isa AbstractMaterial
         triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        mat isa ShadowMaterial && (scan.shadow_material = true)
+        mat isa MeshDistanceMaterial && (scan.distance_material = true)
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -7001,6 +7087,7 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = pingpong = false
+    shadow_material = distance_material = point_shadows = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7008,6 +7095,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         for light in _web_json_list(case, "lights")
             light isa AbstractDict || continue
             get(light, "type", nothing) == "lightProbe" && (probes = true)
+            get(light, "type", nothing) == "point" && get(light, "castShadow", false) === true &&
+                (point_shadows = true)
             shadow = get(light, "shadow", nothing)
             shadow isa AbstractDict && (haskey(shadow, "intensity") || haskey(shadow, "normalBias")) &&
                 (shadow_settings = true)
@@ -7020,6 +7109,10 @@ function _web_data_viewer_features(data_json::AbstractString)
         for obj in _web_json_list(case, "objects")
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
+                (shadow_material = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "distance" &&
+                (distance_material = true)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
@@ -7037,7 +7130,9 @@ function _web_data_viewer_features(data_json::AbstractString)
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
-            zero_length_clips=zero_length, pingpong_finish=pingpong)
+            zero_length_clips=zero_length, pingpong_finish=pingpong,
+            shadow_material=shadow_material, distance_material=distance_material,
+            point_shadows=point_shadows)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
