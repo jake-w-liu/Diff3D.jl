@@ -968,8 +968,10 @@ end
                 elseif material isa MeshPhysicalMaterial &&
                        (has_roughness || has_metalness || has_physical_pbr || geo_g > 0)
                     terms = _with_geometry_roughness(
-                        _physical_mapped_terms(material, roughness_map, metalness_map,
-                                               u, v, u2, v2), geo_g)
+                        _pixel_physical_terms(material,
+                                              has_roughness || has_metalness || has_physical_pbr,
+                                              roughness_map, metalness_map, u, v, u2, v2),
+                        geo_g)
                     physical_clearcoat = terms.clearcoat
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
@@ -1067,9 +1069,11 @@ end
                                (has_roughness || has_metalness ||
                                 has_physical_pbr || geo_g > 0)
                             terms = _with_geometry_roughness(
-                                _physical_mapped_terms(
-                                    material, roughness_map, metalness_map,
-                                    u, v, u2, v2), geo_g)
+                                _pixel_physical_terms(
+                                    material,
+                                    has_roughness || has_metalness || has_physical_pbr,
+                                    roughness_map, metalness_map, u, v, u2, v2),
+                                geo_g)
                             use_surface_color ?
                                 _shade_physical_mapped_vertex_color(
                                     wn, direct_view, wp, material,
@@ -1168,9 +1172,11 @@ end
                            (has_roughness || has_metalness ||
                             has_physical_pbr || geo_g > 0)
                         physical_terms = _with_geometry_roughness(
-                            _physical_mapped_terms(
-                                material, roughness_map, metalness_map,
-                                u, v, u2, v2), geo_g)
+                            _pixel_physical_terms(
+                                material,
+                                has_roughness || has_metalness || has_physical_pbr,
+                                roughness_map, metalness_map, u, v, u2, v2),
+                            geo_g)
                         mapped_kind = 3
                     elseif has_roughness || has_metalness ||
                            has_physical_pbr

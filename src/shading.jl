@@ -2544,6 +2544,15 @@ end
                          m.iridescence, m.iridescence_thickness,
                          m.specular_intensity, m.specular_color, m.anisotropy)
 
+# The physical terms of a pixel. `has_maps` is false when the renderer samples no physical map
+# for the mesh (none set, or the mesh has no UVs); the terms are then the material's constants,
+# as on pixels shaded without the mapped forms, so pixels that take those forms only for
+# geometryRoughness skip `_physical_mapped_terms`' per-pixel map lookups.
+@inline _pixel_physical_terms(m::MeshPhysicalMaterial, has_maps::Bool, roughness_map,
+                              metalness_map, u, v, u2, v2) =
+    has_maps ? _physical_mapped_terms(m, roughness_map, metalness_map, u, v, u2, v2) :
+               _physical_terms(m)
+
 @inline _physical_mapped_roughness(t::_PhysicalMappedTerms) =
     _anisotropic_effective_roughness(t.roughness, t.anisotropy)
 

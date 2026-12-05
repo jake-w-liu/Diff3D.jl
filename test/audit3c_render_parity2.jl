@@ -476,6 +476,33 @@ end
     @test Diff3D._render_msaa_target(target, 3).view_state.pixel_scale == 3.0
 end
 
+@testset "geometryRoughness pixels of a UV-less mesh ignore physical maps" begin
+    # The renderer samples no texture map on a mesh without UVs; geometryRoughness changes
+    # only the roughness, so a clearcoat map must not reach those pixels either (it did on
+    # the environment-mapped path, which built per-pixel mapped terms).
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=20.0)
+    camera.position = Vec3(0.3, 0.5, 3.2)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    env = CubeTexture(ntuple(i -> Texture(fill(0.1 * i, 2, 2, 3); filter=:nearest), 6))
+    function uvless_render(material)
+        scene = Scene()
+        add!(scene, DirectionalLight(position=Vec3(1.0, 2.0, 1.5), intensity=2.0))
+        geometry = SphereGeometry(width_segments=16, height_segments=12)
+        geometry.uvs = Float64[]
+        mesh = Mesh(geometry, material)
+        mesh.flat_shading = false
+        add!(scene, mesh)
+        rt = RenderTarget(32, 32)
+        render!(rt, scene, camera; shading=:smooth)
+        return rt.color
+    end
+    common = (color=Color3(0.3, 0.5, 0.7), roughness=0.3, clearcoat=0.8,
+              clearcoat_roughness=0.1, envmap=env)
+    mapped = uvless_render(MeshPhysicalMaterial(; common...,
+                                                clearcoat_map=Texture(zeros(2, 2, 3))))
+    @test mapped == uvless_render(MeshPhysicalMaterial(; common...))
+end
+
 @testset "exported viewer runs without OES_standard_derivatives" begin
     scene = Scene()
     add!(scene, Mesh(SphereGeometry(), MeshStandardMaterial()))
