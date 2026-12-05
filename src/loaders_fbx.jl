@@ -445,8 +445,6 @@ function _fbx_match_prefix(bytes, n::Int, indent::Int)
     return (i - 1, i + 1)
 end
 
-_fbx_all_space(bytes, i, n) = (while i <= n; k = _js_space_len(bytes, i, n); k == 0 && return false; i += k; end; true)
-
 function _fbx_strip_quotes(s::AbstractString)
     t = String(s)
     startswith(t, '"') && (t = t[2:end])

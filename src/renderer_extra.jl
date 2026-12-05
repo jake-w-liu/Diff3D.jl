@@ -1115,12 +1115,6 @@ function _render_cache_wire_stamp!(cache::RenderCache, H::Int, W::Int, edges::In
     return cache.wire_stamp, first_id
 end
 
-function _collect_meshes_into!(out::Vector{Mesh}, root::AbstractObject3D)
-    empty!(out)
-    _collect_meshes!(out, root)
-    return out
-end
-
 @inline function _render_parent_world(root::AbstractObject3D)::Mat4{Float64}
     parent = get_parent(root)
     return parent === nothing ? Mat4{Float64}() : compute_world_matrix(parent)

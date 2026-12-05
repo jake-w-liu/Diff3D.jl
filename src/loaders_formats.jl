@@ -709,7 +709,6 @@ _xml_sub(src::String, first::Int, last::Int) =
 _fmt_snippet(s::AbstractString, first::Int, last::Int) =
     String(codeunits(s)[max(first, 1):min(last, ncodeunits(s))])
 
-@inline _xml_is_element(doc::_XMLDoc, node::Int) = doc.kind[node] == _XML_ELEMENT
 _xml_node_name(doc::_XMLDoc, node::Int) =
     doc.kind[node] == _XML_ELEMENT ? doc.names[doc.name[node]] :
     doc.kind[node] == _XML_TEXT ? "#text" : "#cdata-section"
@@ -1084,14 +1083,6 @@ _js_parse_int(::Nothing; auto_hex::Bool=false) = NaN
     return (i, j - 1)
 end
 
-# An integer index read as a JavaScript number, checked to be a whole number
-# representable as Int.
-function _fmt_checked_int(value::Float64, context::AbstractString)
-    (isfinite(value) && isinteger(value) && abs(value) <= 2.0^53) ||
-        _fmt_error("$context must be an integer (got $value)")
-    return Int(value)
-end
-
 # JavaScript object key order (OrdinaryOwnPropertyKeys): array-index keys in
 # ascending numeric order, then the other keys in insertion order.
 function _js_key_order(keys::Vector{String})
@@ -1108,8 +1099,6 @@ end
 # looks at the first 250 bytes (VTKLoader.js:1273): a first line holding
 # "xml" selects the XML reader, a third line holding "ASCII" the legacy ASCII
 # reader, anything else the legacy binary reader.
-
-const _VTK_CONTEXT = "VTK"
 
 _vtk_error(msg::AbstractString) = _fmt_error("VTK: " * msg)
 

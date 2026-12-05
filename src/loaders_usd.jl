@@ -105,23 +105,6 @@ function _usd_utf16_length(s::String)
     return n
 end
 
-# `v.length` as a number, or undefined.
-function _usd_js_length(v)
-    _usd_is_arraylike(v) && return Float64(length(v))
-    v isa String && return Float64(_usd_utf16_length(v))
-    return _USD_UNDEF
-end
-
-# v[i] for a 0-based integer index of an array (undefined past the end).
-@inline function _usd_at(v, i::Integer)
-    if _usd_is_arraylike(v)
-        0 <= i < length(v) || return _USD_UNDEF
-        x = @inbounds v[i + 1]
-        return x isa Real && !(x isa Bool) ? Float64(x) : x
-    end
-    return _USD_UNDEF
-end
-
 # String(value) for the values the USDA parser stores (strings and objects).
 _usd_js_string(v::String) = v
 _usd_js_string(::_USDObj) = "[object Object]"
@@ -267,18 +250,6 @@ function _usd_trim(s::AbstractString)
     f, l = _js_trim_range(codeunits(t), 1, ncodeunits(t))
     return (f == 1 && l == ncodeunits(t)) ? t : _xml_sub(t, f, l)
 end
-function _usd_trim_end(s::AbstractString)
-    t = String(s)
-    bytes = codeunits(t)
-    l = ncodeunits(t)
-    while l >= 1
-        k = _js_space_len_before(bytes, 1, l)
-        k == 0 && break
-        l -= k
-    end
-    return _xml_sub(t, 1, l)
-end
-
 # ============================== USDA ==============================
 # three.js USDAParser.js reads USDA line by line. It throws a TypeError on
 # valid files whose structure it misreads (empty prim metadata `()` on a

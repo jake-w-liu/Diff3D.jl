@@ -16702,8 +16702,6 @@ function _gltfx_ext!(w::_GLTFExportWriter, def::Dict{String,Any}, name::String, 
     return def
 end
 
-_gltfx_material_name(mat) = String(nameof(typeof(mat)))
-
 # glTF normalTexture.scale is one factor for both tangent axes, so a per-axis
 # normal scale with different components has no glTF form.
 function _gltfx_normal_scale(scale, what::AbstractString)
