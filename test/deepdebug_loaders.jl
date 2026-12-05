@@ -66,16 +66,17 @@ end
     catch
     end
     @test allocated < 300_000_000
-    # One `use` per marker is ordinary: the limit grows with the document.
+    # One `use` per marker is ordinary: the limit grows with the document
+    # (4500 instances are past the fixed floor of 4096).
     io = IOBuffer()
     print(io, """<svg xmlns="http://www.w3.org/2000/svg"><defs><rect id="m" width="1" height="1"/></defs>""")
-    for i in 1:6000
+    for i in 1:4500
         print(io, "<use href=\"#m\" x=\"$i\"/>")
     end
     print(io, "</svg>")
     markers = tempname() * ".svg"
     write(markers, take!(io))
-    @test length(svg_shapes(load_svg(markers))) == 6000
+    @test length(svg_shapes(load_svg(markers))) == 4500
 end
 
 @testset "parse_ies reads headers that are not valid UTF-8" begin
