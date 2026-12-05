@@ -460,3 +460,20 @@ end
         @test frame(three, cache_three, shading) == frame(one, cache_one, shading)
     end
 end
+
+# WebGLRenderer.js:2210: a material without an envMap shaded with
+# scene.environment samples it along scene.environmentRotation; its own
+# envMapRotation is not used.
+@testset "env_map_rotation does not rotate scene.environment" begin
+    camera = _mm_camera()
+    function lit(material)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        scene.environment = _mm_faces_cube()
+        add!(scene, Mesh(PlaneGeometry(width=2.0, height=2.0), material))
+        render!(RenderTarget(32, 32), scene, camera; shading=:smooth).color
+    end
+    plain = lit(MeshStandardMaterial(metalness=1.0, roughness=0.0))
+    @test lit(MeshStandardMaterial(metalness=1.0, roughness=0.0,
+                                   env_map_rotation=Euler(0.0, pi / 2, 0.0))) == plain
+    @test maximum(plain) > 0.0
+end
