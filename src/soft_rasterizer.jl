@@ -1629,7 +1629,12 @@ same workspace and dimensions; copy the image to retain it.
 function soft_render_scene(scene::Scene, camera::AbstractCamera,
                            width::Int, height::Int;
                            sigma=1.0, gamma=1.0, workspace=nothing)
-    config = SoftRasterizerConfig(sigma=sigma, gamma=gamma, bg_color=scene.background)
+    # The soft rasterizer blends every pixel with one background colour.
+    _scene_background_texture(scene) === nothing || throw(ArgumentError(
+        "soft_render_scene composites over a single background colour and does not draw a " *
+        "texture or CubeTexture scene background; set scene.background to a Color3"))
+    config = SoftRasterizerConfig(sigma=sigma, gamma=gamma,
+                                  bg_color=getfield(scene, :background))
 
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
@@ -1664,6 +1669,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
             layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes)
+    _prepare_scene_environment!(meshes, scene)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     for object in instanced
         _validate_instanced_mesh(object,"soft_render_scene")
@@ -1677,6 +1683,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     end
     resize!(instanced, kept)
     resize!(instanced_worlds, kept)
+    _prepare_scene_environment!(instanced, scene)
     instance_materials = scene_workspace === nothing ? _InstancedMaterialState[] : scene_workspace.instanced_materials
     _prepare_instanced_material_states!(instance_materials, instanced)
     lights = scene_workspace === nothing ? _collect_lights_into!(SceneLight[], scene, layer_mask) :

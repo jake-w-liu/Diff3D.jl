@@ -1759,10 +1759,12 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                         cache::RenderCache; shading::Symbol=:flat,
                         logarithmic_depth::Bool=false)
     shading === :flat || throw(ArgumentError("render_pooled! supports only :flat shading"))
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
     view = view_matrix(camera)
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,
                             _camera_log_depth_factor(camera, logarithmic_depth))
@@ -1778,12 +1780,14 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(cache.meshes, cache.mesh_worlds, layer_mask)
     _filter_object_layers!(cache.instanced, cache.instanced_worlds, layer_mask)
+    _prepare_scene_environment!(cache.instanced, scene)
     _prepare_instanced_material_states!(cache.instanced_materials, cache.instanced)
     _prepare_morph_render_meshes!(cache.meshes, cache.morph_meshes, cache.morph_positions)
     _append_skinned_render_meshes_worlds!(cache.meshes, cache.mesh_worlds, scene,
                                           cache.skinned, cache.skinned_meshes,
                                           cache.skinned_matrices, cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(cache.meshes, scene)
+    _prepare_scene_environment!(cache.meshes, scene)
     _collect_lights_into!(cache.lights, scene, layer_mask)
     try
         _arm_light_world_cache!(cache.lights)
@@ -4626,9 +4630,11 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         end
         cache
     end
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
+    _fill_scene_background!(rt, scene, proj, view_matrix(camera), camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     view = view_matrix(camera)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,
@@ -4662,6 +4668,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
+    _prepare_scene_environment!(instanced, scene)
     _prepare_instanced_material_states!(shared_cache.instanced_materials, instanced)
     _prepare_morph_render_meshes!(meshes, shared_cache.morph_meshes, shared_cache.morph_positions)
     _append_skinned_render_meshes_worlds!(meshes, mesh_worlds, scene,
@@ -4669,6 +4676,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                                           shared_cache.skinned_matrices,
                                           shared_cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(meshes, scene)
+    _prepare_scene_environment!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     instanced_material_states = shared_cache.instanced_materials

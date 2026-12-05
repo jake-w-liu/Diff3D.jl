@@ -73,10 +73,66 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     manage hierarchy.
     """,
     :Scene => """
-        Scene(; background=Color3(0,0,0), fog=nothing, name="Scene")
+        Scene(; background=Color3(0,0,0), fog=nothing, name="Scene",
+              environment=nothing, environment_intensity=1.0,
+              environment_rotation=Euler(), background_intensity=1.0,
+              background_blurriness=0.0, background_rotation=Euler())
 
     Root render container. Stores children plus background and optional `Fog` or
     `FogExp2` configuration.
+
+    `scene.environment` (three.js `Scene.environment`, a [`CubeTexture`](@ref) or
+    `nothing`) lights every material three.js gives it (WebGLRenderer.js:2205-2210,
+    :2377, :2736-2740) when that material's `envmap` is `nothing`.
+    `scene.environment_intensity` (three.js `environmentIntensity`, finite, default
+    1) takes the place of the material's env-map intensity, and every lookup is
+    taken along directions rotated by the inverse of `scene.environment_rotation`
+    (three.js `environmentRotation`, an [`Euler`](@ref), default zero;
+    WebGLMaterials.js:245) instead of the material's own rotation. A
+    `MeshStandardMaterial` or `MeshPhysicalMaterial` is shaded exactly as if its
+    `envmap` were the scene environment. A `MeshLambertMaterial` or
+    `MeshPhongMaterial` receives, as three.js does through PMREM, the indirect
+    diffuse light `color · textureCubeUV(pmrem, n, 1) · intensity` (attenuated by its
+    ambient-occlusion map) and no cube-map reflection; the PMREM is a CPU port of
+    three.js `PMREMGenerator.fromCubemap` (GGX VNDF prefilter, half-float atlas),
+    built once per cube content and cached. As in three.js r186, faces narrower
+    than 16 texels give a black PMREM lookup (the lookups read 16-texel tiles
+    that the atlas, 4 · face height tall, does not hold), and faces narrower
+    than 4 texels raise an `ArgumentError`. Other materials and materials with their own `envmap` ignore all
+    three. `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!`,
+    `soft_render_scene` and `save_webgl_html` honour them (the viewer uploads the
+    PMREM atlas as 8-bit texels, clipping values above 1 as it does for cube
+    maps). Convert an equirectangular map with [`equirectangular_to_cubemap`](@ref)
+    before assigning it. `copy!` and `clone` copy the intensity and rotation and a
+    clone of the environment, as three.js `Scene.copy` does.
+
+    `scene.background` is a `Color3`, or a [`Texture`](@ref) or [`CubeTexture`](@ref)
+    drawn behind the scene as WebGLBackground does (assigning a colour removes a
+    texture background). A `CubeTexture` is seen along each pixel's camera ray, with
+    the lookup direction rotated by the inverse of `scene.background_rotation` (an
+    `Euler`), its base level filtered seamlessly across faces and sRGB faces decoded
+    before filtering, as WebGL 2 samples it. For `scene.background_blurriness > 0`
+    (any finite real; three.js `backgroundBlurriness`, default 0) the cube's PMREM
+    is sampled with textureCubeUV at roughness `background_blurriness`, which
+    clamps the mip, so values above 1 blur as 1 does and values `<= 0` draw the
+    sharp cube (the same 16-texel limit applies). Like `scene.environment` and Diff3D's Standard materials, the cube
+    is not mirrored in X (three.js mirrors it). An orthographic camera sees the
+    camera-centred unit box three.js draws, with the clear colour (black) around
+    it. A `Texture` fills the viewport, sampled through its UV transform (blurriness
+    does not apply to it, as in three.js). Both are scaled by
+    `scene.background_intensity`, are not fogged, neither depth-tested nor written
+    to depth, and the frame under them is cleared to black. `render!`,
+    `render_msaa!`, `render_pooled!`, `render_tiled!` and `save_webgl_html` draw it
+    (the viewer tone maps it unless it samples an sRGB texture directly, as three.js
+    does); `soft_render_scene` raises an `ArgumentError` for a texture background.
+    The CPU renderers sample the base level of a cube or texture background without
+    minification filtering. `copy!` and `clone` copy a clone of the texture and the
+    intensity, blurriness and rotation.
+
+    Assigning a non-finite intensity or blurriness, a rotation that is not an
+    `Euler` with finite angles, an environment that is not a `CubeTexture`, or a
+    background texture with no texels or fewer than 3 channels raises an
+    `ArgumentError`.
     """,
     :Group => """
         Group(; name="Group")

@@ -542,8 +542,11 @@ const _ENVMAP_MODES = (:reflection, :refraction)
 @noinline _throw_classic_envmap() = throw(ArgumentError(
     "envmap must be a CubeTexture or nothing; three.js envmap_fragment samples only cube maps here"))
 
+# The renderers' material copies under a scene environment hold an internal
+# `_SceneIrradiance` (shading.jl) here for Lambert and Phong.
 @inline function _validated_classic_envmap(envmap)
-    envmap === nothing || envmap isa CubeTexture || _throw_classic_envmap()
+    envmap === nothing || envmap isa CubeTexture || envmap isa _SceneIrradiance ||
+        _throw_classic_envmap()
     return envmap
 end
 
