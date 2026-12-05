@@ -1291,6 +1291,359 @@ function sample_pmrem(pmrem::PMREM, dir::Vec3, roughness)
     return _stable_color_lerp(c0, c1, frac)
 end
 
+# ==================== Seamless cube sampling and three.js CubeUV PMREM ====================
+
+# A texel of cube face `face` at integer coordinates (x from the left, y from
+# the top row). Coordinates past the face edge resolve to the neighbouring
+# face, as seamless cube-map filtering (OpenGL ES 3.0 §3.8.10.1; WebGL 2 is
+# always seamless) does: past one edge, the neighbouring face's texel at the
+# same position along that edge (the direction just across the edge through
+# the texel's position along it selects the face and texel); past a corner,
+# the average of the three texels that meet there.
+function _cube_seamless_texel(ct::CubeTexture, face::Int, x::Int, y::Int, decode::Bool)
+    data = ct.faces[face].data
+    H, W, _ = size(data)
+    inside_x = 0 <= x < W
+    inside_y = 0 <= y < H
+    (inside_x && inside_y) && return _texel_data(data, :clamp, :clamp, x, y, decode)
+    if !inside_x && !inside_y
+        cx = clamp(x, 0, W - 1)
+        cy = clamp(y, 0, H - 1)
+        corner = _texel_data(data, :clamp, :clamp, cx, cy, decode)
+        across_x = _cube_seamless_texel(ct, face, x, cy, decode)
+        across_y = _cube_seamless_texel(ct, face, cx, y, decode)
+        return (corner + across_x + across_y) * (1 / 3)
+    end
+    # A point just past the edge (1e-6 of the face) keeps the texel's position
+    # along the edge when projected onto the neighbouring face.
+    u = inside_x ? (x + 0.5) / W : (x < 0 ? -1e-6 : 1 + 1e-6)
+    v = 1.0 - (inside_y ? (y + 0.5) / H : (y < 0 ? -1e-6 : 1 + 1e-6))
+    d = face == 1 ? Vec3(1.0, 2v - 1, 1 - 2u) :
+        face == 2 ? Vec3(-1.0, 2v - 1, 2u - 1) :
+        face == 3 ? Vec3(2u - 1, 1.0, 1 - 2v) :
+        face == 4 ? Vec3(2u - 1, -1.0, 2v - 1) :
+        face == 5 ? Vec3(2u - 1, 2v - 1, 1.0) : Vec3(1 - 2u, 2v - 1, -1.0)
+    other, u2, v2 = _cube_face_uv(d)
+    data2 = ct.faces[other].data
+    H2, W2, _ = size(data2)
+    ix = clamp(floor(Int, _sanitize_uv(u2) * W2), 0, W2 - 1)
+    iy = clamp(floor(Int, (1 - _sanitize_uv(v2)) * H2), 0, H2 - 1)
+    return _texel_data(data2, :clamp, :clamp, ix, iy, decode)
+end
+
+# A cube-map lookup as WebGL 2 performs it: base level, the face's
+# magnification filter, sRGB faces decoded before filtering, and bilinear
+# footprints that cross a face edge completed from the neighbouring faces.
+# (`sample_cube` clamps each face separately.)
+function _sample_cube_seamless(ct::CubeTexture, dir::Vec3)
+    face, u, v = _cube_face_uv(dir)
+    tex = ct.faces[face]
+    decode = _texture_decodes_srgb(tex)
+    u = _sanitize_uv(u)
+    v = _sanitize_uv(v)
+    if _texture_filter_symbol(tex.filter) === :nearest
+        return _sample_texture_data(tex.data, :clamp, :clamp, :nearest, u, v, "sample_cube",
+                                    true, decode)
+    end
+    H, W, _ = size(tex.data)
+    fx = u * W - 0.5
+    fy = (1 - v) * H - 0.5
+    x0 = floor(Int, fx); y0 = floor(Int, fy)
+    tx = fx - x0; ty = fy - y0
+    c00 = _cube_seamless_texel(ct, face, x0, y0, decode)
+    c10 = _cube_seamless_texel(ct, face, x0 + 1, y0, decode)
+    c01 = _cube_seamless_texel(ct, face, x0, y0 + 1, decode)
+    c11 = _cube_seamless_texel(ct, face, x0 + 1, y0 + 1, decode)
+    return _stable_color_lerp(_stable_color_lerp(c00, c10, tx),
+                              _stable_color_lerp(c01, c11, tx), ty)
+end
+
+# three.js r186 PMREMGenerator.fromCubemap (src/extras/PMREMGenerator.js) and
+# the CubeUV lookups of cube_uv_reflection_fragment.glsl.js, computed on the
+# CPU. The PMREM is a half-float RGBA atlas `3 * max(cubeSize, 112)` texels wide
+# and `4 * cubeSize` high (`_allocateTargets`). Level 0 holds the source cube
+# at `cubeSize = 2^floor(log2(face width))` (`_setSize`, `_textureToCubeUV`);
+# each further level is the GGX VNDF prefilter of the level before it
+# (`_applyGGXFilter`, 256 Hammersley samples, then the copy pass back from the
+# ping-pong target). Each face tile carries a one-texel border holding the
+# directions just past the face (`_createPlanes`). `data[y + 1, x + 1, c]` is the
+# texel at GL coordinates (x, y), rows counted from the bottom. `texture` is
+# the atlas as a top-down `Texture`, made on first use by the WebGL export.
+mutable struct _CubeUVMap
+    const data::Array{Float32,3}
+    const lod_max::Int
+    const cube_size::Int
+    texture::Union{Nothing,Texture}
+end
+
+_CubeUVMap(data::Array{Float32,3}, lod_max::Int, cube_size::Int) =
+    _CubeUVMap(data, lod_max, cube_size, nothing)
+
+# The atlas as a linear, bilinear, clamp-to-edge `Texture` whose first row is
+# the top row, so `sample_texture(tex, u, v)` reads GL texture coordinate (u, v).
+function _cube_uv_texture(map::_CubeUVMap)
+    tex = map.texture
+    tex === nothing || return tex
+    H, W, _ = size(map.data)
+    data = Array{Float64}(undef, H, W, 3)
+    @inbounds for c in 1:3, x in 1:W, y in 1:H
+        data[y, x, c] = map.data[H - y + 1, x, c]
+    end
+    tex = Texture(data; colorspace=:linear, filter=:bilinear, min_filter=:linear,
+                  wrap_s=:clamp, wrap_t=:clamp)
+    map.texture = tex
+    return tex
+end
+
+const _CUBEUV_LOD_MIN = 4          # PMREMGenerator.js LOD_MIN
+const _CUBEUV_EXTRA_LODS = 6       # PMREMGenerator.js EXTRA_LODS
+const _CUBEUV_GGX_SAMPLES = 256    # PMREMGenerator.js GGX_SAMPLES
+
+# cube_uv_reflection_fragment.glsl.js getFace: 0 +x, 1 +y, 2 +z, 3 -x, 4 -y, 5 -z.
+@inline function _cube_uv_face(d::Vec3)
+    ax = abs(_primal_value(d.x)); ay = abs(_primal_value(d.y)); az = abs(_primal_value(d.z))
+    if ax > az
+        ax > ay && return _primal_value(d.x) > 0 ? 0 : 3
+        return _primal_value(d.y) > 0 ? 1 : 4
+    end
+    az > ay && return _primal_value(d.z) > 0 ? 2 : 5
+    return _primal_value(d.y) > 0 ? 1 : 4
+end
+
+# cube_uv_reflection_fragment.glsl.js getUV.
+@inline function _cube_uv_coordinates(d::Vec3, face::Int)
+    u, v = face == 0 ? (d.z / abs(d.x), d.y / abs(d.x)) :
+           face == 1 ? (-d.x / abs(d.y), -d.z / abs(d.y)) :
+           face == 2 ? (-d.x / abs(d.z), d.y / abs(d.z)) :
+           face == 3 ? (-d.z / abs(d.x), d.y / abs(d.x)) :
+           face == 4 ? (-d.x / abs(d.y), d.z / abs(d.y)) :
+                       (d.x / abs(d.z), d.y / abs(d.z))
+    return 0.5 * (u + 1), 0.5 * (v + 1)
+end
+
+# PMREMGenerator.js _createPlanes: the direction a face plane carries at (u, v).
+@inline _cube_uv_plane_direction(face::Int, u::Float64, v::Float64) =
+    face == 0 ? Vec3(1.0, v, u) :
+    face == 1 ? Vec3(-u, 1.0, -v) :
+    face == 2 ? Vec3(-u, v, 1.0) :
+    face == 3 ? Vec3(-1.0, v, -u) :
+    face == 4 ? Vec3(-u, -1.0, v) : Vec3(u, v, -1.0)
+
+# texture2D with LinearFilter and ClampToEdgeWrapping at texel coordinates
+# (x, y) of the atlas (texel centres at half-integers).
+@inline function _cube_uv_texel_bilinear(data::Array{Float32,3}, x, y)
+    H, W, _ = size(data)
+    fx = x - 0.5
+    fy = y - 0.5
+    x0 = floor(Int, _primal_value(fx)); y0 = floor(Int, _primal_value(fy))
+    tx = fx - x0; ty = fy - y0
+    xa = clamp(x0, 0, W - 1) + 1; xb = clamp(x0 + 1, 0, W - 1) + 1
+    ya = clamp(y0, 0, H - 1) + 1; yb = clamp(y0 + 1, 0, H - 1) + 1
+    @inbounds begin
+        c00 = Color3(Float64(data[ya, xa, 1]), Float64(data[ya, xa, 2]), Float64(data[ya, xa, 3]))
+        c10 = Color3(Float64(data[ya, xb, 1]), Float64(data[ya, xb, 2]), Float64(data[ya, xb, 3]))
+        c01 = Color3(Float64(data[yb, xa, 1]), Float64(data[yb, xa, 2]), Float64(data[yb, xa, 3]))
+        c11 = Color3(Float64(data[yb, xb, 1]), Float64(data[yb, xb, 2]), Float64(data[yb, xb, 3]))
+    end
+    return _stable_color_lerp(_stable_color_lerp(c00, c10, tx),
+                              _stable_color_lerp(c01, c11, tx), ty)
+end
+
+# cube_uv_reflection_fragment.glsl.js bilinearCubeUV, with CUBEUV_MAX_MIP =
+# `lod_max` and the texel size of `data`.
+function _bilinear_cube_uv(data::Array{Float32,3}, lod_max::Int, d::Vec3, mip_int::Int)
+    face = _cube_uv_face(d)
+    filter_int = max(_CUBEUV_LOD_MIN - mip_int, 0)
+    mip_int = max(mip_int, _CUBEUV_LOD_MIN)
+    face_size = Float64(1 << mip_int)
+    u, v = _cube_uv_coordinates(d, face)
+    x = u * (face_size - 2) + 1          # #25071
+    y = v * (face_size - 2) + 1
+    if face > 2
+        y += face_size
+        face -= 3
+    end
+    x += face * face_size
+    x += filter_int * 3 * 16             # cubeUV_minTileSize
+    y += 4 * (Float64(1 << lod_max) - face_size)
+    return _cube_uv_texel_bilinear(data, x, y)
+end
+
+# cube_uv_reflection_fragment.glsl.js roughnessToMip.
+function _cube_uv_roughness_to_mip(roughness::Float64)
+    roughness >= 0.8 && return (1.0 - roughness) * (-1.0 + 2.0) / (1.0 - 0.8) - 2.0
+    roughness >= 0.4 && return (0.8 - roughness) * (2.0 + 1.0) / (0.8 - 0.4) - 1.0
+    roughness >= 0.305 && return (0.4 - roughness) * (3.0 - 2.0) / (0.4 - 0.305) + 2.0
+    roughness >= 0.21 && return (0.305 - roughness) * (4.0 - 3.0) / (0.305 - 0.21) + 3.0
+    return -2.0 * log2(1.16 * roughness)
+end
+
+# cube_uv_reflection_fragment.glsl.js textureCubeUV.
+function _texture_cube_uv(map::_CubeUVMap, d::Vec3, roughness::Float64)
+    mip = clamp(_cube_uv_roughness_to_mip(roughness), -2.0, Float64(map.lod_max))
+    mip_int = floor(mip)
+    mip_f = mip - mip_int
+    c0 = _bilinear_cube_uv(map.data, map.lod_max, d, Int(mip_int))
+    mip_f == 0 && return c0
+    c1 = _bilinear_cube_uv(map.data, map.lod_max, d, Int(mip_int) + 1)
+    return _stable_color_lerp(c0, c1, mip_f)
+end
+
+@inline _half_float(x::Float64) = Float32(Float16(x))
+
+# Draw one PMREM level: the six face planes of `size` texels (with their
+# one-texel border) into the viewport at (`x0`, `y0`), each texel set to
+# `shade(direction)` and stored as a half float.
+function _cube_uv_draw_level!(shade::F, target::Array{Float32,3}, x0::Int, y0::Int,
+                              size::Int) where {F}
+    texel = 1.0 / (size - 2)
+    span = 1.0 + 2texel
+    for face in 0:5
+        tile_x = x0 + (face % 3) * size
+        tile_y = y0 + (face > 2 ? size : 0)
+        for j in 0:(size - 1), i in 0:(size - 1)
+            u = (-texel + (i + 0.5) / size * span) * 2 - 1
+            v = (-texel + (j + 0.5) / size * span) * 2 - 1
+            c = shade(_cube_uv_plane_direction(face, u, v))
+            @inbounds begin
+                target[tile_y + j + 1, tile_x + i + 1, 1] = _half_float(c.r)
+                target[tile_y + j + 1, tile_x + i + 1, 2] = _half_float(c.g)
+                target[tile_y + j + 1, tile_x + i + 1, 3] = _half_float(c.b)
+            end
+        end
+    end
+    return target
+end
+
+# PMREMGenerator.js _getGGXShader importanceSampleGGX_VNDF for V = (0, 0, 1)
+# (Heitz 2018): the tangent-space half vectors of the Hammersley points.
+function _cube_uv_ggx_half_vectors(roughness::Float64)
+    alpha = roughness * roughness
+    halves = Vector{Vec3{Float64}}(undef, _CUBEUV_GGX_SAMPLES)
+    for k in 1:_CUBEUV_GGX_SAMPLES
+        i = k - 1
+        xi1 = i / _CUBEUV_GGX_SAMPLES
+        xi2 = _radical_inverse_vdc(UInt32(i))
+        r = sqrt(xi1)
+        phi = 2pi * xi2
+        t1 = r * cos(phi)
+        t2 = r * sin(phi)            # s = 0.5 (1 + V.z) = 1 leaves t2 unchanged
+        nz = sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2))
+        halves[k] = normalize(Vec3(alpha * t1, alpha * t2, max(0.0, nz)))
+    end
+    return halves
+end
+
+# The GGX convolution fragment of one texel (`main()` of _getGGXShader).
+function _cube_uv_ggx_texel(source::Array{Float32,3}, lod_max::Int, mip_int::Int,
+                            direction::Vec3, roughness::Float64, halves::Vector{Vec3{Float64}})
+    N = normalize(direction)
+    roughness < 0.001 && return _bilinear_cube_uv(source, lod_max, N, mip_int)
+    up = abs(N.z) < 0.999 ? Vec3(0.0, 0.0, 1.0) : Vec3(1.0, 0.0, 0.0)
+    tangent = normalize(cross(up, N))
+    bitangent = cross(N, tangent)
+    r = 0.0; g = 0.0; b = 0.0
+    total = 0.0
+    for h in halves
+        H = normalize(tangent * h.x + bitangent * h.y + N * h.z)
+        L = normalize(H * (2 * dot(N, H)) - N)
+        ndl = max(dot(N, L), 0.0)
+        if ndl > 0
+            c = _bilinear_cube_uv(source, lod_max, L, mip_int)
+            r += c.r * ndl; g += c.g * ndl; b += c.b * ndl
+            total += ndl
+        end
+    end
+    total > 0 || return Color3(0.0, 0.0, 0.0)
+    return Color3(r / total, g / total, b / total)
+end
+
+@noinline _throw_cube_uv_size(width) = throw(ArgumentError(
+    "a prefiltered (PMREM) environment needs cube faces at least 4 texels wide; got $width " *
+    "(three.js PMREMGenerator builds face planes with a one-texel border, whose texel " *
+    "size 1 / (size - 2) is undefined below that)"))
+
+# PMREMGenerator.fromCubemap of `cube` (Diff3D convention: the lookup along a
+# direction samples the cube along that direction; three.js mirrors x for a
+# CubeTexture in both the PMREM source pass and its own lookups, see
+# docs/src/compatibility.md).
+function _build_cube_uv_map(cube::CubeTexture)
+    width = size(cube.faces[1].data, 2)
+    width >= 4 || _throw_cube_uv_size(width)
+    lod_max = 8 * sizeof(Int) - 1 - leading_zeros(width)       # floor(log2(width))
+    cube_size = 1 << lod_max
+    total = lod_max - _CUBEUV_LOD_MIN + 1 + _CUBEUV_EXTRA_LODS
+    size_lods = Vector{Int}(undef, total)
+    lod = lod_max
+    for i in 1:total
+        size_lods[i] = 1 << lod
+        lod > _CUBEUV_LOD_MIN && (lod -= 1)
+    end
+    atlas_width = 3 * max(cube_size, 16 * 7)
+    atlas_height = 4 * cube_size
+    target = zeros(Float32, atlas_height, atlas_width, 3)
+    pingpong = zeros(Float32, atlas_height, atlas_width, 3)
+    _cube_uv_draw_level!(d -> _sample_cube_seamless(cube, d), target, 0, 0, cube_size)
+    for lod_out in 1:(total - 1)
+        lod_in = lod_out - 1
+        target_roughness = lod_out / (total - 1)
+        source_roughness = lod_in / (total - 1)
+        incremental = sqrt(target_roughness^2 - source_roughness^2)
+        roughness = incremental * (target_roughness * 1.25)
+        out_size = size_lods[lod_out + 1]
+        x0 = 3 * out_size * (lod_out > lod_max - _CUBEUV_LOD_MIN ?
+                             lod_out - lod_max + _CUBEUV_LOD_MIN : 0)
+        y0 = 4 * (cube_size - out_size)
+        halves = _cube_uv_ggx_half_vectors(roughness)
+        _cube_uv_draw_level!(pingpong, x0, y0, out_size) do d
+            _cube_uv_ggx_texel(target, lod_max, lod_max - lod_in, d, roughness, halves)
+        end
+        # The copy back reads the level just written at roughness 0.
+        _cube_uv_draw_level!(target, x0, y0, out_size) do d
+            _bilinear_cube_uv(pingpong, lod_max, normalize(d), lod_max - lod_out)
+        end
+    end
+    return _CubeUVMap(target, lod_max, cube_size)
+end
+
+# The PMREM of a cube is computed once per cube and pixel content, like
+# WebGLEnvironments caches it per texture (and rebuilds it on a new version).
+const _CUBE_UV_LOCK = ReentrantLock()
+const _CUBE_UV_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,Texture},UInt64,_CubeUVMap}}()
+
+# FNV-1a over every texel bit pattern, the size, filter and colour space of
+# the six faces, so an edited face invalidates the cached PMREM.
+@inline _fnv1a(h::UInt64, x::UInt64) = (h ⊻ x) * 0x00000100000001b3
+
+function _cube_content_key(cube::CubeTexture)
+    h = 0xcbf29ce484222325
+    for face in cube.faces
+        h = _fnv1a(h, UInt64(objectid(face.filter)))
+        h = _fnv1a(h, UInt64(objectid(face.colorspace)))
+        for n in size(face.data)
+            h = _fnv1a(h, UInt64(n))
+        end
+        @inbounds for x in face.data
+            h = _fnv1a(h, reinterpret(UInt64, x))
+        end
+    end
+    return h
+end
+
+function _cube_uv_map(cube::CubeTexture)
+    key = _cube_content_key(cube)
+    cached = lock(() -> get(_CUBE_UV_CACHE, cube.faces[1], nothing), _CUBE_UV_LOCK)
+    if cached !== nothing
+        faces, cached_key, map = cached
+        faces === cube.faces && cached_key == key && return map
+    end
+    map = _build_cube_uv_map(cube)
+    lock(_CUBE_UV_LOCK) do
+        _CUBE_UV_CACHE[cube.faces[1]] = (cube.faces, key, map)
+    end
+    return map
+end
+
 # ========================== Procedural textures ==========================
 
 """`n`×`n`-cell checkerboard texture (each cell `cell` pixels) as an H×W×3 Texture."""

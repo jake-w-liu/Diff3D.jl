@@ -2065,10 +2065,12 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
 
     # Clear: full frame normally, or only the scissor box under scissor testing.
     if use_scissor
-        clear_rect!(rt, scene.background, xlo, xhi, ylo, yhi)
+        clear_rect!(rt, _scene_clear_color(scene), xlo, xhi, ylo, yhi)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, viewport, xlo, xhi, ylo, yhi)
 
     # Orthographic cameras project along a constant direction, so back-face
     # culling must test against that direction (the camera's backward axis)
@@ -2114,6 +2116,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     _filter_object_layers!(primitives, primitive_worlds, layer_mask)
+    _prepare_scene_environment!(instanced, scene)
     cache === nothing || _prepare_instanced_material_states!(cache.instanced_materials, instanced)
     if cache === nothing
         _prepare_morph_render_meshes!(meshes)
@@ -2126,6 +2129,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                               cache.morph_positions; layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes, scene)
+    _prepare_scene_environment!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -2881,9 +2885,9 @@ function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
         throw(ArgumentError("ArrayCamera cameras and viewports lengths must match"))
     outer_scissor = scissor_test && scissor !== nothing
     if outer_scissor
-        clear_rect!(rt, scene.background, _scissor_bounds(rt, scissor)...)
+        clear_rect!(rt, _scene_clear_color(scene), _scissor_bounds(rt, scissor)...)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
     for (subcamera, viewport) in zip(camera.cameras, camera.viewports)
         sx, sy, sw, sh = viewport
@@ -3068,6 +3072,221 @@ end
 function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
     _check_alpha_hash_undeformed(scene)
     return _prepare_displaced_render_meshes!(meshes)
+end
+
+# ------------------------- Scene environment -------------------------
+# WebGLRenderer.js:2205-2210 and :2736-2740 (setProgram :2377-2380): a
+# MeshStandardMaterial (and so MeshPhysicalMaterial) without an envMap is
+# shaded with scene.environment, its envMapIntensity uniform set to
+# scene.environmentIntensity and its envMapRotation to
+# scene.environmentRotation. The renderers draw such a material as a copy whose
+# `envmap` and `env_map_intensity` hold those values, through render proxies
+# like the displaced meshes above.
+
+# The environment a scene hands to materials: `nothing`, its CubeTexture, or a
+# `_RotatedEnvironmentMap` when the rotation is not zero.
+function _scene_render_environment(scene::Scene)
+    environment = _scene_environment(scene)
+    environment === nothing && return nothing
+    rotation = _scene_environment_rotation(scene)
+    _scene_default_rotation(rotation) && return environment::CubeTexture
+    return _RotatedEnvironmentMap(environment::CubeTexture, rotation)
+end
+
+# A copy of `material` with `envmap` and `env_map_intensity` replaced. The
+# scene rotation replaces the material's own envMapRotation (WebGLRenderer.js:
+# 2210), so a material type with an `env_map_rotation` field gets zero there
+# and the rotation travels in `environment`.
+@generated function _material_with_environment(material::M, environment,
+                                               intensity::Float64) where {M<:AbstractMaterial}
+    args = map(fieldnames(M)) do name
+        name === :envmap ? :environment :
+        name === :env_map_intensity ? :intensity :
+        name === :env_map_rotation ? :(Euler()) :
+        :(getfield(material, $(QuoteNode(name))))
+    end
+    return :(M($(args...)))
+end
+
+# The Lambert/Phong form of the scene environment (`_SceneIrradiance`), built
+# on first use in a frame: its PMREM is cached per cube, but the cache lookup
+# hashes the cube's texels.
+mutable struct _LazySceneIrradiance
+    scene::Scene
+    value::Union{Nothing,_SceneIrradiance}
+end
+
+function Base.getindex(lazy::_LazySceneIrradiance)
+    value = lazy.value
+    value === nothing || return value
+    scene = lazy.scene
+    value = _SceneIrradiance(_scene_environment(scene)::CubeTexture,
+                             _scene_environment_rotation(scene),
+                             _scene_environment_intensity(scene))
+    lazy.value = value
+    return value
+end
+
+# WebGLRenderer.js:2205-2210: Standard/Physical materials without an envMap
+# take the environment as their envmap; Lambert/Phong without one take it
+# through PMREM as indirect diffuse light (`_SceneIrradiance`). Other
+# materials do not use it.
+_scene_environment_material(material, environment, intensity::Float64, irradiance) =
+    material
+function _scene_environment_material(material::Union{MeshStandardMaterial,MeshPhysicalMaterial},
+                                     environment, intensity::Float64, irradiance)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, environment, intensity)
+end
+function _scene_environment_material(material::Union{MeshLambertMaterial,MeshPhongMaterial},
+                                     environment, intensity::Float64,
+                                     irradiance::_LazySceneIrradiance)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, irradiance[], intensity)
+end
+
+# A render proxy of `object` drawn with `material`: the same node state
+# (identity, transform, flags, layers, Object3D state) without children.
+@generated function _with_object_material(object::T, material) where {T<:AbstractObject3D}
+    args = map(fieldnames(T)) do name
+        name === :material ? :material :
+        name === :children ? :(AbstractObject3D[]) :
+        :(getfield(object, $(QuoteNode(name))))
+    end
+    return :(T($(args...)))
+end
+
+# ------------------------- Scene background textures -------------------------
+# WebGLBackground.js (r186). A CubeTexture background is a unit box centred on
+# the camera (BoxGeometry(1, 1, 1), BackSide, depthTest and depthWrite off,
+# gl_Position.z = w, so nothing clips it): each pixel shows the cube along the
+# box point it sees, rotated by backgroundRotation (`textureCube(envMap,
+# backgroundRotation * vWorldDirection)`, the transpose of
+# makeRotationFromEuler), filtered seamlessly across faces as WebGL 2 does.
+# With backgroundBlurriness > 0 the cube's PMREM (PMREMGenerator, `_cube_uv_map`)
+# is sampled with textureCubeUV at roughness = blurriness (backgroundCube.glsl.js;
+# the mip clamps, so values above 1 blur as 1 does). A Texture
+# background is a full-viewport quad sampling the texture at the viewport
+# coordinates through the texture's UV transform (background.glsl.js). Both
+# multiply by backgroundIntensity; neither is fogged, depth-tested or writes
+# depth. The colour buffer is cleared first with the renderer's clear colour,
+# black, which only an orthographic camera can see around the small box.
+
+# The colour the frame is cleared with: the background colour, or the
+# renderer's clear colour (black, WebGLBackground.js `setClear( clearColor )`)
+# under a texture background.
+@inline _scene_clear_color(scene::Scene) =
+    _scene_background_texture(scene) === nothing ? getfield(scene, :background) :
+    Color3(0.0, 0.0, 0.0)
+
+# Fill the scissor box [xlo:xhi, ylo:yhi] with the scene's texture background
+# for a view drawn with `proj` (which includes any viewport mapping) and
+# `view` into the pixel rectangle `viewport` (`nothing`: the whole target).
+function _fill_scene_background!(rt::RenderTarget, scene::Scene, proj::Mat4, view::Mat4,
+                                 camera_position::Vec3, orthographic::Bool, viewport,
+                                 xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    background = _scene_background_texture(scene)
+    background === nothing && return rt
+    (xhi < xlo || yhi < ylo) && return rt
+    return _fill_background_texture!(rt, background, scene, proj, view, camera_position,
+                                      orthographic, viewport, xlo, xhi, ylo, yhi)
+end
+
+@inline function _write_background_pixel!(rt::RenderTarget, px::Int, py::Int, c::Color3)
+    @inbounds begin
+        rt.color[py, px, 1] = c.r
+        rt.color[py, px, 2] = c.g
+        rt.color[py, px, 3] = c.b
+    end
+    return nothing
+end
+
+function _fill_background_texture!(rt::RenderTarget, tex::Texture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    vx, vy, vw, vh = viewport === nothing ? (0, 0, rt.width, rt.height) : viewport
+    # background.glsl.js: the PlaneGeometry(2, 2) quad at gl_Position = (xy, 1, 1)
+    # covers the viewport with uv (0, 0) at its bottom-left corner.
+    for py in ylo:yhi, px in xlo:xhi
+        u = (px - 0.5 - vx) / vw
+        v = 1.0 - (py - 0.5 - vy) / vh
+        (0.0 <= u <= 1.0 && 0.0 <= v <= 1.0) || continue
+        _write_background_pixel!(rt, px, py, sample_texture_linear(tex, u, v) * intensity)
+    end
+    return rt
+end
+
+function _fill_background_texture!(rt::RenderTarget, cube::CubeTexture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    blurriness = _scene_background_blurriness(scene)
+    rotation = _scene_background_rotation(scene)
+    # WebGLBackground.js getBackground: `usePMREM = backgroundBlurriness > 0`.
+    blurred = blurriness > 0
+    cube_uv = blurred ? _cube_uv_map(cube) : nothing
+    rotated = _scene_default_rotation(rotation) ? nothing :
+              _RotatedEnvironmentMap(cube, rotation)
+    inverse = mat4_inverse(proj * view)
+    forward = -_camera_backward_from_view(view)
+    W, H = rt.width, rt.height
+    for py in ylo:yhi, px in xlo:xhi
+        nx = 2.0 * (px - 0.5) / W - 1.0
+        ny = 1.0 - 2.0 * (py - 0.5) / H
+        q = mat4_transform_vec4(inverse, Vec4(nx, ny, -1.0, 1.0))
+        near_point = Vec3(q.x / q.w, q.y / q.w, q.z / q.w)
+        dir = orthographic ?
+            _background_box_exit(near_point - camera_position, forward) :
+            near_point - camera_position
+        dir === nothing && continue
+        rotated === nothing || (dir = _environment_lookup(rotated, dir))
+        c = blurred ? _texture_cube_uv(cube_uv::_CubeUVMap, dir, blurriness) :
+                      _sample_cube_seamless(cube, dir)
+        _write_background_pixel!(rt, px, py, c * intensity)
+    end
+    return rt
+end
+
+# An orthographic view ray (origin `o` relative to the box centre, direction
+# `d`) and the camera-centred unit box: the point where the ray's line leaves
+# the box, which is the back face the BackSide box draws there, or `nothing`
+# where the line misses the box.
+function _background_box_exit(o::Vec3, d::Vec3)
+    t_enter = -Inf
+    t_exit = Inf
+    for (oc, dc) in ((o.x, d.x), (o.y, d.y), (o.z, d.z))
+        if dc == 0
+            abs(oc) <= 0.5 || return nothing
+        else
+            t1 = (-0.5 - oc) / dc
+            t2 = (0.5 - oc) / dc
+            t_enter = max(t_enter, min(t1, t2))
+            t_exit = min(t_exit, max(t1, t2))
+        end
+    end
+    t_enter <= t_exit || return nothing
+    return o + d * t_exit
+end
+
+# Replace the drawables whose material takes the scene environment by render
+# proxies. A scene without an environment returns at once, allocation free.
+# `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
+function _prepare_scene_environment!(objects::AbstractVector, scene::Scene)
+    _scene_environment(scene) === nothing && return objects
+    environment = _scene_render_environment(scene)
+    intensity = _scene_environment_intensity(scene)
+    irradiance = _LazySceneIrradiance(scene, nothing)
+    for i in eachindex(objects)
+        object = objects[i]
+        material = object.material
+        material isa AbstractMaterial || continue
+        replaced = _scene_environment_material(material, environment, intensity, irradiance)
+        replaced === material || (objects[i] = _with_object_material(object, replaced))
+    end
+    return objects
 end
 
 # The InstancedMesh material is untyped. A dynamic call with this many
