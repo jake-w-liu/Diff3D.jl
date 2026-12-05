@@ -1,12 +1,13 @@
 using Test, Diff3D
 
-# Per-frame hierarchy costs (Diff3D 2.1): render-order keys, shadow-map world
-# matrices and the WebGL export must cost O(1) per node on a deep hierarchy,
-# as one top-down traversal (three.js WebGLRenderer.projectObject passes
-# groupOrder down the traversal, src/renderers/WebGLRenderer.js:1860-1975;
-# Object3D.updateMatrixWorld forms each world matrix once from its parent's,
-# src/core/Object3D.js:1201-1240). Timings compare inputs 16x apart and accept
-# up to 4x the linear ratio; the quadratic cost these replace is 6x-16x over it.
+# Per-frame hierarchy costs (Diff3D 2.1): render-order keys and shadow-map
+# world matrices (also those of the WebGL export's shadow maps) must cost O(1)
+# per node on a deep hierarchy, as one top-down traversal (three.js
+# WebGLRenderer.projectObject passes groupOrder down the traversal,
+# src/renderers/WebGLRenderer.js:1860-1975; Object3D.updateMatrixWorld forms
+# each world matrix once from its parent's, src/core/Object3D.js:1201-1240).
+# Timings compare inputs 16x apart and accept up to 4x the linear ratio (< 64);
+# the O(n * depth) cost these replace measured 135x-476x on release-2.1.
 
 const _HIER_TRIANGLE = BufferGeometry([0.0, 0, 0, 0.01, 0, 0, 0, 0.01, 0],
                                       [0.0, 0, 1, 0, 0, 1, 0, 0, 1], Float64[],
@@ -109,7 +110,7 @@ end
             () -> render!(target, small_scene, camera; cache=small_cache),
             () -> render!(target, large_scene, camera; cache=large_cache))
         # 16x the drawables: linear cost is 16x; the ancestor walk per drawable
-        # made it ~100x on release-2.1 (24 ms vs 0.23 ms).
+        # made it quadratic on release-2.1.
         @test large_time / small_time < 64
         small_time, large_time = _hier_min_times(
             () -> render_pooled!(target, small_scene, camera, small_cache),
