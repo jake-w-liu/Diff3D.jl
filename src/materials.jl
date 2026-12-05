@@ -597,6 +597,131 @@ end
     return nothing
 end
 
+# ---------------- Environment-map rotation ----------------
+# three.js Material.envMapRotation (MeshBasic/Lambert/Phong/Standard/Physical):
+# an Euler rotation of the environment map, sampled along R^T times the
+# reflected ray (envmap_fragment.glsl.js:39, envmap_physical_pars_fragment.glsl.js:10,33).
+const _EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
+const _DEFAULT_ENV_MAP_ROTATION = Euler(0.0, 0.0, 0.0, :XYZ)
+
+@noinline _throw_env_map_rotation() = throw(ArgumentError(
+    "env_map_rotation must be an Euler with finite real (Float64-convertible) angles and an order among $(_EULER_ORDERS)"))
+
+# The field is typed `Any`, so a material stores one reference to its
+# Euler{Float64} (+8 bytes, as `state` does) and boxed materials stay in their
+# allocation size class; every default material shares one Euler.
+_default_env_map_rotation() = Base.inferencebarrier(_DEFAULT_ENV_MAP_ROTATION)
+
+@inline _env_map_rotation_valid(x::Float64, y::Float64, z::Float64, order::Symbol) =
+    isfinite(x) && isfinite(y) && isfinite(z) && order in _EULER_ORDERS
+
+# Keyword constructors take any finite Euler and store it as Euler{Float64},
+# with -0.0 stored as 0.0. The keyword default is the concrete constant (a
+# default behind an inference barrier would make the keyword call dispatch
+# dynamically); it comes back here as the shared reference, behind the barrier
+# like `_material_state_keywords`, so the field stores it without boxing a copy.
+@inline function _validated_env_map_rotation(rotation)
+    rotation === _DEFAULT_ENV_MAP_ROTATION && return _default_env_map_rotation()
+    return _validated_env_map_rotation_value(rotation)
+end
+
+@noinline function _validated_env_map_rotation_value(@nospecialize(rotation))
+    if rotation isa Euler{Float64}
+        _env_map_rotation_valid(rotation.x, rotation.y, rotation.z, rotation.order) ||
+            _throw_env_map_rotation()
+        rotation.x === -0.0 || rotation.y === -0.0 || rotation.z === -0.0 ||
+            return Base.inferencebarrier(rotation)
+    end
+    # The angles are stored as Float64, so only plain real numbers convert
+    # (a ForwardDiff.Dual or other number type is rejected, not a MethodError).
+    rotation isa Euler{<:Union{AbstractFloat,Integer,Rational}} || _throw_env_map_rotation()
+    x = Float64(rotation.x) + 0.0
+    y = Float64(rotation.y) + 0.0
+    z = Float64(rotation.z) + 0.0
+    _env_map_rotation_valid(x, y, z, rotation.order) || _throw_env_map_rotation()
+    return Base.inferencebarrier(Euler(x, y, z, rotation.order))
+end
+
+# Keyword rebuilds of a material (vertex colours, per-texel maps in shading.jl)
+# pass the keywords they passed before `env_map_rotation` and the MeshBasic/
+# Lambert `specular_map` existed; `old`'s values of those two fields are put
+# back positionally, and only when they are not the defaults the keyword call
+# gave `new`. A rebuild of a material that leaves them unset therefore makes the
+# same keyword call, with the same allocation, as before they were added.
+@inline function _carry_added_material_fields(new::M, old::M) where {M<:AbstractMaterial}
+    if hasfield(M, :env_map_rotation)
+        rotation = getfield(old, :env_map_rotation)
+        rotation === getfield(new, :env_map_rotation) ||
+            (new = _with_material_field(new, Val(:env_map_rotation), rotation::Euler{Float64}))
+    end
+    if M === MeshBasicMaterial || M === MeshLambertMaterial
+        specular_map = getfield(old, :specular_map)
+        specular_map === nothing ||
+            (new = _with_material_field(new, Val(:specular_map), specular_map::Texture))
+    end
+    return new
+end
+
+@generated function _with_material_field(m::M, ::Val{name}, value) where {M<:AbstractMaterial,name}
+    args = [field === name ? :value : :(getfield(m, $(QuoteNode(field))))
+            for field in fieldnames(M)]
+    return :($M($(args...)))
+end
+
+# The positional constructors store the field as given; renderers check it.
+@inline function _check_stored_env_map_rotation(@nospecialize(rotation))
+    rotation isa Euler{Float64} &&
+        _env_map_rotation_valid(rotation.x, rotation.y, rotation.z, rotation.order) &&
+        return nothing
+    _throw_env_map_rotation()
+end
+
+@inline _env_map_rotation_active(rotation::Euler) =
+    !(iszero(rotation.x) && iszero(rotation.y) && iszero(rotation.z))
+
+# WebGLMaterials.js:245 uploads transpose(makeRotationFromEuler(envMapRotation)),
+# premultiplied by the x mirror diag(-1, 1, 1) for a CubeTexture (:247-251),
+# and the shaders sample envMapRotation * ray. Every Diff3D path already
+# applies that mirror (or none, for the PMREM-like PBR lookup) to the world ray,
+# so the rotation is R^T applied to the unmirrored ray first. Column-major 3x3.
+function _env_map_rotation_matrix(rotation::Euler)
+    e = mat4_rotation_from_euler(rotation).e
+    # Column j of R^T is row j of R; `e` is column-major 4x4.
+    return (e[1], e[5], e[9], e[2], e[6], e[10], e[3], e[7], e[11])
+end
+
+# The environment lookup direction with the material's envMapRotation applied.
+# Without a rotation the direction is returned unchanged (bit for bit).
+@inline function _env_map_rotate(material, direction::Vec3)
+    hasfield(typeof(material), :env_map_rotation) || return direction
+    rotation = getfield(material, :env_map_rotation)::Euler{Float64}
+    _env_map_rotation_active(rotation) || return direction
+    return _env_map_rotate_active(rotation, direction)
+end
+
+@noinline _env_map_rotate_active(rotation::Euler{Float64}, d::Vec3) =
+    _env_map_apply(_env_map_rotation_matrix(rotation), d)
+
+@inline function _env_map_apply(m::NTuple{9,Float64}, d::Vec3)
+    return Vec3(m[1] * d.x + m[4] * d.y + m[7] * d.z,
+                m[2] * d.x + m[5] * d.y + m[8] * d.z,
+                m[3] * d.x + m[6] * d.y + m[9] * d.z)
+end
+
+# ---------------- Specular maps on MeshBasic/Lambert ----------------
+# three.js specularMap (specularmap_fragment.glsl.js): the red channel of the
+# texel is `specularStrength`, which scales the environment-map contribution
+# (envmap_fragment.glsl.js: `specularStrength * reflectivity`). MeshBasic and
+# MeshLambert have no specular lighting, so without an `envmap` the map has no
+# effect (MeshPhong also scales its specular highlight by it).
+@noinline _throw_specular_map() =
+    throw(ArgumentError("specular_map must be a Texture or nothing"))
+
+@inline function _validated_specular_map(specular_map)
+    specular_map === nothing || specular_map isa Texture || _throw_specular_map()
+    return specular_map
+end
+
 # ---------------- Displacement maps on the lit mesh materials ----------------
 # three.js displacementMap / displacementScale / displacementBias
 # (displacementmap_vertex.glsl.js): every vertex moves along its normalized
@@ -679,6 +804,8 @@ struct MeshBasicMaterial <: AbstractMaterial
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -698,7 +825,8 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -720,7 +848,9 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -745,12 +875,18 @@ MeshBasicMaterial(args::Vararg{Any,22}) =
     MeshBasicMaterial(args..., false)
 MeshBasicMaterial(args::Vararg{Any,23}) =
     MeshBasicMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshBasicMaterial(args::Vararg{Any,24}) =
+    MeshBasicMaterial(args..., nothing)
+MeshBasicMaterial(args::Vararg{Any,25}) =
+    MeshBasicMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validate_classic_env_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 
@@ -853,6 +989,8 @@ struct MeshLambertMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -867,6 +1005,10 @@ MeshLambertMaterial(args::Vararg{Any,32}) =
     MeshLambertMaterial(args..., false)
 MeshLambertMaterial(args::Vararg{Any,33}) =
     MeshLambertMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshLambertMaterial(args::Vararg{Any,34}) =
+    MeshLambertMaterial(args..., nothing)
+MeshLambertMaterial(args::Vararg{Any,35}) =
+    MeshLambertMaterial(args..., _default_env_map_rotation())
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -890,7 +1032,8 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -919,7 +1062,9 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -988,6 +1133,7 @@ function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transpare
 end
 
 @inline function _validate_material_parameters(material::MeshLambertMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_normal_scale(material.normal_scale)
@@ -997,6 +1143,7 @@ end
     _validate_classic_env_fields(material)
     _validate_bump_fields(material)
     _validate_displacement_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 
@@ -1114,6 +1261,7 @@ struct MeshPhongMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
@@ -1128,6 +1276,8 @@ MeshPhongMaterial(args::Vararg{Any,37}) =
     MeshPhongMaterial(args..., false)
 MeshPhongMaterial(args::Vararg{Any,38}) =
     MeshPhongMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshPhongMaterial(args::Vararg{Any,39}) =
+    MeshPhongMaterial(args..., _default_env_map_rotation())
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -1158,7 +1308,8 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -1192,7 +1343,8 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -1325,6 +1477,7 @@ function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3,
 end
 
 @inline function _validate_material_parameters(material::MeshPhongMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.specular, :specular)
     _validated_material_color(material.emissive, :emissive)
@@ -1381,6 +1534,7 @@ struct MeshStandardMaterial <: AbstractMaterial
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1405,7 +1559,8 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1433,7 +1588,8 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
@@ -1450,8 +1606,11 @@ MeshStandardMaterial(args::Vararg{Any,33}) =
     MeshStandardMaterial(args..., false)
 MeshStandardMaterial(args::Vararg{Any,34}) =
     MeshStandardMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshStandardMaterial(args::Vararg{Any,35}) =
+    MeshStandardMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_metalness(material.metalness)
@@ -1808,6 +1967,7 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
     state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -1847,7 +2007,8 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1909,7 +2070,8 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _validated_alpha_hash(alpha_hash, wireframe), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
@@ -1928,8 +2090,11 @@ MeshPhysicalMaterial(args::Vararg{Any,65}) =
     MeshPhysicalMaterial(args..., false)
 MeshPhysicalMaterial(args::Vararg{Any,66}) =
     MeshPhysicalMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshPhysicalMaterial(args::Vararg{Any,67}) =
+    MeshPhysicalMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_color(material.sheen_color, :sheen_color)

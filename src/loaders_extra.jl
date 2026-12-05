@@ -16820,6 +16820,12 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         _gltfx_error("$(nameof(T)) clipping planes cannot be exported")
     hasfield(T, :wireframe) && mat.wireframe &&
         _gltfx_error("wireframe materials cannot be exported")
+    # glTF materials have no environment-map rotation (GLTFExporter.js writes none).
+    if hasfield(T, :env_map_rotation)
+        _check_stored_env_map_rotation(mat.env_map_rotation)
+        _env_map_rotation_active(mat.env_map_rotation) &&
+            _gltfx_error("$(nameof(T)).env_map_rotation is set; glTF has no slot for it")
+    end
     # glTF materials carry only their name of the three.js Material base state.
     _web_material_state_renders_default(mat) ||
         _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering or fog) other than the default, which glTF cannot represent")

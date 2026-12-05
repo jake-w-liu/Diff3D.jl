@@ -1588,18 +1588,10 @@ function _fbx_build_material(st::_FBXState, id::Int64, node::_FBXObj, kind::Symb
             kw[:specular] = color_of("SpecularColor")
         end
     end
-    lambert_envmap = kind === :lambert && any(s -> first(s) === :envmap, slots)
     for (slot, t) in slots
         if slot === :envmap
             env = _fbx_env_texture(st, t)
             env === nothing || (kw[:envmap] = env)
-        elseif kind === :lambert && slot === :specular_map
-            # MeshLambertMaterial reads specularMap only to scale the
-            # environment reflection (envmap_fragment); its lighting
-            # (RE_Direct_Lambert) ignores it. Without an envMap it has no
-            # effect and is dropped.
-            lambert_envmap &&
-                _fbx_error("$what is a Lambert material with a specular map and an environment map, which Diff3D's MeshLambertMaterial cannot draw")
         else
             tex = _fbx_texture(st, t, slot)
             tex === nothing || (kw[slot] = tex)

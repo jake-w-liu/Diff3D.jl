@@ -850,6 +850,9 @@ end
     has_metalness = metalness_map !== nothing
     has_specular = specular_map !== nothing
     has_glossiness = glossiness_map !== nothing
+    # Only MeshPhong shades its highlight with these maps; MeshBasic and
+    # MeshLambert read a specular map for the environment term alone.
+    phong_maps = material isa MeshPhongMaterial && (has_specular || has_glossiness)
     has_physical_pbr = physical_pbr_map !== nothing
     has_ao = ao_map !== nothing
     has_emissive = emissive_map !== nothing
@@ -1032,7 +1035,7 @@ end
                 if material isa MeshDepthMaterial
                     col = _depth_material_fragment_color(
                         material, fragment_view_depth, orthographic)
-                elseif has_specular || has_glossiness
+                elseif phong_maps
                     specular, shininess = _phong_mapped_terms(
                         material, specular_map, glossiness_map, u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
@@ -1119,7 +1122,7 @@ end
                     if material isa LitMaterial
                         direct_lights = _DirectLightView(lights)
                         direct_view = _direction_between(wp, cam_pos)
-                        direct_col = if has_specular || has_glossiness
+                        direct_col = if phong_maps
                             specular, shininess = _phong_mapped_terms(
                                 material, specular_map, glossiness_map,
                                 u, v, u2, v2)
@@ -1560,6 +1563,35 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                          nothing, nothing, ao_map, nothing, nothing,
                                          normal_scale, true, uv2_attr, nothing, false)
     end
+    # With no texture map but (at most) the colour map, the environment map and
+    # vertex colours, the loop is called with concrete arguments, so the call
+    # is static and the material is not boxed for a dynamic dispatch (the
+    # general call below boxes a copy of it, whose size grows with every
+    # material field).
+    if alpha_map === nothing && normal_map === nothing && roughness_map === nothing &&
+       metalness_map === nothing && specular_map === nothing &&
+       glossiness_map === nothing && physical_pbr_map === nothing &&
+       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
+       uv2_attr === nothing &&
+       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
+        if albedo_map === nothing
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, nothing, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        elseif albedo_map isa Texture
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        end
+    end
     return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
                                      mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
                                      xlo, xhi, ylo, yhi, log_depth, inv_log_far,
@@ -1571,6 +1603,41 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                      glossiness_map, physical_pbr_map, ao_map,
                                      emissive_map, light_map, normal_scale,
                                      has_mapped_inputs, uv2_attr, color_attr,
+                                     use_vertex_colors)
+end
+
+# `_render_smooth_mesh_loop!` with only the colour map `albedo_map` (a Texture
+# or nothing), splitting the vertex-colour attribute into a concrete type so
+# the call is static.
+@inline function _render_smooth_mesh_loop_static!(
+        rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+        clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+        ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+        mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+        has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+        color_attr, use_vertex_colors)
+    if color_attr === nothing
+        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                         modelview, normal_mat, mesh_clipping_planes,
+                                         depth_test, depth_write, side, face_flip, has_normals,
+                                         has_uvs, albedo_map, nothing, nothing, nothing,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, normal_scale, has_mapped_inputs,
+                                         nothing, nothing, use_vertex_colors)
+    end
+    return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                     mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                     ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                     modelview, normal_mat, mesh_clipping_planes,
+                                     depth_test, depth_write, side, face_flip, has_normals,
+                                     has_uvs, albedo_map, nothing, nothing, nothing,
+                                     nothing, nothing, nothing, nothing, nothing,
+                                     nothing, nothing, normal_scale, has_mapped_inputs,
+                                     nothing, color_attr::BufferAttribute{Float64},
                                      use_vertex_colors)
 end
 
@@ -3096,13 +3163,14 @@ end
 # A copy of `material` with `envmap` and `env_map_intensity` replaced. The
 # scene rotation replaces the material's own envMapRotation (WebGLRenderer.js:
 # 2210), so a material type with an `env_map_rotation` field gets zero there
-# and the rotation travels in `environment`.
+# (the shared default reference, so building the copy boxes no Euler) and the
+# rotation travels in `environment`.
 @generated function _material_with_environment(material::M, environment,
                                                intensity::Float64) where {M<:AbstractMaterial}
     args = map(fieldnames(M)) do name
         name === :envmap ? :environment :
         name === :env_map_intensity ? :intensity :
-        name === :env_map_rotation ? :(Euler()) :
+        name === :env_map_rotation ? :(_default_env_map_rotation()) :
         :(getfield(material, $(QuoteNode(name))))
     end
     return :(M($(args...)))
