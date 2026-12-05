@@ -15,6 +15,7 @@ AnimationAction
 AnimationActionMixer
 AnimationClip
 AnimationMixer
+AnimationObjectGroup
 ArcCurve
 ArcballControls
 ArcballState
@@ -153,6 +154,7 @@ Mat2
 Mat3
 Mat4
 MaterialBlending
+MaterialSlot
 MaterialState
 Mesh
 MeshBasicMaterial
@@ -172,6 +174,7 @@ NURBSCurveGeometry
 NURBSSurface
 NURBSSurfaceGeometry
 NURBSVolume
+NamedKeyframeTrack
 NumberKeyframeTrack
 OBB
 Object3D
@@ -310,6 +313,10 @@ add_event_listener!
 add_group!
 add_lod_level!
 add_pass!
+animation_group_add!
+animation_group_remove!
+animation_group_stats
+animation_group_uncache!
 apply_bone_transform
 apply_matrix4!
 apply_morph_normals
@@ -431,6 +438,7 @@ clear_children!
 clear_draw_range!
 clear_groups!
 clear_view_offset!
+clip_bind
 clip_find_by_name
 clip_from_json
 clip_from_morph_target_sequence

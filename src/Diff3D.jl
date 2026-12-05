@@ -553,6 +553,11 @@ export
     skeleton_pose!, skinned_mesh_pose!, get_bone_by_name, lod_remove_level!,
     lod_current_level, shape_uuid, get_curve_lengths, curve_to_json,
     curve_from_json, texture_uuid, texture_user_data, track_value_size,
-    track_to_json, track_from_json, clip_to_json, clip_from_json
+    track_to_json, track_from_json, clip_to_json, clip_from_json,
+
+    # Animation binding
+    NamedKeyframeTrack, MaterialSlot, clip_bind, AnimationObjectGroup,
+    animation_group_add!, animation_group_remove!, animation_group_uncache!,
+    animation_group_stats
 
 end # module Diff3D

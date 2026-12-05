@@ -17542,7 +17542,65 @@ end
 # a polyline; Diff3D raises instead, as it does for InterpolateSmooth.
 const _GLTFX_BEZIER_TRACK_MESSAGE =
     "Bezier (:bezier) tracks cannot be exported; glTF has LINEAR, STEP and CUBICSPLINE " *
-    "(three.js GLTFExporter writes them as LINEAR, dropping the tangents)"
+    "(three.js GLTFExporter writes them as LINEAR, dropping the tangents); pass " *
+    "bezier=:resample to write them as linear keys sampled 30 times a second"
+
+# save_gltf(...; bezier=:resample): a Bezier track sampled into a linear one.
+# Each segment between keys is cut into ceil(dt * 30) equal steps, so the keys
+# stay and samples are at most 1/30 s apart. The tangents are not written:
+# glTF has no Bezier interpolation.
+const _GLTFX_BEZIER_SAMPLES_PER_SECOND = 30
+
+# A resampled track holds at most this many keys (2^24, over six days at 30
+# keys a second): a guard against key times far apart, whose samples would
+# otherwise fill memory before the export fails.
+const _GLTFX_BEZIER_MAX_SAMPLES = 2^24
+
+function _gltfx_resample_times(times::Vector{Float64})
+    total = 1.0
+    for i in 2:length(times)
+        total += max(1.0, ceil((times[i] - times[i - 1]) * _GLTFX_BEZIER_SAMPLES_PER_SECOND))
+    end
+    total <= _GLTFX_BEZIER_MAX_SAMPLES || _gltfx_error(
+        "bezier=:resample would write $(total) keys for one track (at most " *
+        "$(_GLTFX_BEZIER_MAX_SAMPLES)); its keys span $(times[end] - times[1]) seconds")
+    out = Float64[times[1]]
+    for i in 2:length(times)
+        t0, t1 = times[i - 1], times[i]
+        n = max(1, ceil(Int, (t1 - t0) * _GLTFX_BEZIER_SAMPLES_PER_SECOND))
+        for k in 1:(n - 1)
+            push!(out, t0 + (t1 - t0) * k / n)
+        end
+        push!(out, t1)
+    end
+    return out
+end
+
+_gltfx_resample_track(track) = track
+_gltfx_resample_track(track::KeyframeTrack) = track.interpolation === :bezier ?
+    (ts = _gltfx_resample_times(track.times);
+     KeyframeTrack(track.target, track.property, ts,
+                   Vec3{Float64}[sample_track(track, t) for t in ts], :linear)) : track
+_gltfx_resample_track(track::NumberKeyframeTrack) = track.interpolation === :bezier ?
+    (ts = _gltfx_resample_times(track.times);
+     NumberKeyframeTrack(track.target, track.property, track.component, ts,
+                         Float64[sample_track(track, t) for t in ts], :linear,
+                         track.morph_name)) : track
+_gltfx_resample_track(track::MorphWeightsKeyframeTrack) = track.interpolation === :bezier ?
+    (ts = _gltfx_resample_times(track.times);
+     MorphWeightsKeyframeTrack(track.target, track.property, ts,
+                               Vector{Float64}[collect(Float64, sample_track(track, t)) for t in ts];
+                               interpolation=:linear)) : track
+
+function _gltfx_bezier_clips(animations::AbstractVector{AnimationClip}, bezier)
+    bezier === :error && return animations
+    bezier === :resample || _gltfx_error("bezier must be :error or :resample, got $(repr(bezier))")
+    return AnimationClip[any(t -> !(t isa NamedKeyframeTrack) && hasproperty(t, :interpolation) &&
+                                  t.interpolation === :bezier, clip.tracks) ?
+                         _clip_with(clip, clip.name, clip.duration,
+                                    AbstractKeyframeTrack[_gltfx_resample_track(t) for t in clip.tracks]) :
+                         clip for clip in animations]
+end
 
 # glTF animation path, sampler interpolation, output values and their
 # component count for one track.
@@ -17596,6 +17654,14 @@ function _gltfx_animation(w::_GLTFExportWriter, clip::AnimationClip)
     isempty(clip.tracks) && _gltfx_error("animation $(repr(clip.name)) has no tracks")
     clip.blend_mode === :normal ||
         _gltfx_error("animation $(repr(clip.name)) is additive, which glTF cannot store")
+    for track in clip.tracks
+        track isa NamedKeyframeTrack && _gltfx_error(
+            "animation $(repr(clip.name)) has the name-based track $(repr(track.name)); " *
+            "bind the clip to the exported scene with clip_bind")
+        track.target isa MaterialSlot && _gltfx_error(
+            "animation $(repr(clip.name)) animates one material of a multi-material object " *
+            "(MaterialSlot), which glTF cannot address")
+    end
     samplers = Any[]
     channels = Any[]
     targeted = Set{Tuple{Int,String}}()
@@ -17763,7 +17829,8 @@ function _gltfx_document(root::AbstractObject3D, animations; binary::Bool=false)
 end
 
 """
-    save_gltf(path, object; animations=AnimationClip[], binary=endswith(lowercase(path), ".glb"))
+    save_gltf(path, object; animations=AnimationClip[], binary=endswith(lowercase(path), ".glb"),
+              bezier=:error)
 
 Write `object` as a glTF 2.0 file, like three.js `GLTFExporter.parse`. A
 [`Scene`](@ref) gives the glTF scene its visible children as root nodes; any
@@ -17805,10 +17872,16 @@ Exported:
   skins), and [`AnimationClip`](@ref)s with position, scale, rotation and
   morph-weight tracks (linear, step or cubic spline); scalar
   `morph_target_influences` tracks are merged per object as GLTFExporter does.
-  Smooth (`:cubic`) and Bezier (`:bezier`) tracks raise `ArgumentError`
-  (GLTFExporter writes them as LINEAR with the key values only), and so do
-  `BooleanKeyframeTrack`s and `StringKeyframeTrack`s (GLTFExporter skips
-  them with a warning).
+  Smooth (`:cubic`) tracks raise `ArgumentError` (GLTFExporter writes them as
+  LINEAR with the key values only), and so do `BooleanKeyframeTrack`s and
+  `StringKeyframeTrack`s (GLTFExporter skips them with a warning). Bezier
+  (`:bezier`) tracks, which GLTFExporter also writes as LINEAR with the key
+  values only, raise `ArgumentError` with the default `bezier=:error`; with
+  `bezier=:resample` each is written as a LINEAR track sampled from its curve
+  ([`sample_track`](@ref)) at its keys and at equal steps between them, at
+  least 30 keys a second (a segment of `dt` seconds gets `ceil(30 * dt)` steps),
+  its tangents not kept; a track that would get more than 2^24 keys raises
+  `ArgumentError`. Any other `bezier` value raises `ArgumentError`.
 - Object3D state: a node's `pivot` as GLTFExporter's pivot container
   (GLTFExporter.js:2570-2685: a node at `position + pivot` with the rotation,
   scale, name and `extras.pivot`, whose one child at `-pivot` holds the mesh or
@@ -17835,8 +17908,8 @@ not written.
 """
 function save_gltf(path::AbstractString, object::AbstractObject3D;
                    animations::AbstractVector{AnimationClip}=AnimationClip[],
-                   binary::Bool=endswith(lowercase(path), ".glb"))
-    doc, bin = _gltfx_document(object, animations; binary=binary)
+                   binary::Bool=endswith(lowercase(path), ".glb"), bezier=:error)
+    doc, bin = _gltfx_document(object, _gltfx_bezier_clips(animations, bezier); binary=binary)
     if binary
         io = IOBuffer()
         _gltfx_json(io, doc)
@@ -17865,13 +17938,14 @@ function save_gltf(path::AbstractString, object::AbstractObject3D;
 end
 
 """
-    save_glb(path, object; animations=AnimationClip[])
+    save_glb(path, object; animations=AnimationClip[], bezier=:error)
 
 Write `object` as a binary glTF (`.glb`) container: [`save_gltf`](@ref) with
 `binary=true`, as three.js `GLTFExporter.parse` with `{ binary: true }`. The
 JSON chunk is padded with spaces and the BIN chunk (vertex data and PNG
-images) with zeros to 4-byte boundaries. Returns `path`.
+images) with zeros to 4-byte boundaries. `bezier` is that of `save_gltf`.
+Returns `path`.
 """
 save_glb(path::AbstractString, object::AbstractObject3D;
-         animations::AbstractVector{AnimationClip}=AnimationClip[]) =
-    save_gltf(path, object; animations=animations, binary=true)
+         animations::AbstractVector{AnimationClip}=AnimationClip[], bezier=:error) =
+    save_gltf(path, object; animations=animations, binary=true, bezier=bezier)
