@@ -2747,16 +2747,95 @@ end
 @inline _direct_response(o::_AlbedoOverride, n, v, lc, li, ldir) =
     _direct_response_vertex_color(o.material, n, v, lc, li, ldir, o.albedo)
 
-# Blinn-Phong with texture-resolved specular colour and shininess.
-struct _PhongMapped{C<:Color3,S<:Color3}
+# Blinn-Phong with texture-resolved specular colour and shininess;
+# `environment` is the material's scene environment (`_SceneIrradiance`) or nothing.
+struct _PhongMapped{C<:Color3,S<:Color3,E}
     albedo::C
     specular::S
     shininess::Float64
+    environment::E
 end
 
 @inline _fill_response(p::_PhongMapped, n, fc) = _brdf_lambert(p.albedo * fc)
 @inline _direct_response(p::_PhongMapped, n, v, lc, li, ldir) =
     shade_phong(n, ldir, v, lc, li, p.albedo, p.specular, p.shininess)
+
+# The scene environment of a MeshLambertMaterial or MeshPhongMaterial without
+# an envMap (WebGLRenderer.js:2205-2210 give it scene.environment through
+# PMREM, `usePMREM`; :2736-2740 set envMapIntensity to
+# scene.environmentIntensity). The program then has ENVMAP_TYPE_CUBE_UV, so
+# envmap_fragment.glsl.js adds no reflection; lights_fragment_maps.glsl.js adds
+# getIBLIrradiance (envmap_physical_pars_fragment.glsl.js: PI ·
+# textureCubeUV(envMap, envMapRotation · worldNormal, 1.0) · envMapIntensity)
+# to the irradiance (lights_fragment_end.glsl.js, LAMBERT/PHONG), which
+# RE_IndirectDiffuse turns into indirect diffuse light, so ambient occlusion
+# attenuates it like the ambient and probe light. The renderers put it in the
+# material copy's `envmap`. `rotation` holds the columns of the rotation R as
+# `_RotatedEnvironmentMap` does (envMapRotation = Rᵀ; the PMREM is a render
+# target, so it is not mirrored, WebGLMaterials.js:248).
+struct _SceneIrradiance
+    map::_CubeUVMap
+    rotation::NTuple{9,Float64}
+    intensity::Float64
+end
+
+function _SceneIrradiance(cube::CubeTexture, rotation::Euler, intensity::Float64)
+    m = mat4_rotation_from_euler(rotation)
+    columns = ntuple(i -> mat4_get(m, (i - 1) % 3 + 1, (i - 1) ÷ 3 + 1), 9)
+    return _SceneIrradiance(_cube_uv_map(cube), columns, intensity)
+end
+
+# The irradiance PI · textureCubeUV(envMap, Rᵀ n, 1) · intensity at world normal `n`.
+function _scene_irradiance(env::_SceneIrradiance, n::Vec3)
+    r = env.rotation
+    d = Vec3(r[1] * n.x + r[2] * n.y + r[3] * n.z,
+             r[4] * n.x + r[5] * n.y + r[6] * n.z,
+             r[7] * n.x + r[8] * n.y + r[9] * n.z)
+    return _texture_cube_uv(env.map, d, 1.0) * (π * env.intensity)
+end
+
+# The indirect diffuse light the scene environment adds to a Lambert or Phong
+# lighting model (a material, `_AlbedoOverride` or `_PhongMapped`) whose
+# material carries a `_SceneIrradiance`; `result` unchanged otherwise and for
+# the direct-light view the ambient-occlusion split evaluates.
+@inline _with_scene_irradiance(model, result, normal::Vec3, lights) = result
+@inline _with_scene_irradiance(model, result, normal::Vec3, ::_DirectLightView) = result
+@inline function _with_scene_irradiance(model::Union{MeshLambertMaterial,MeshPhongMaterial},
+                                        result, normal::Vec3, lights)
+    env = model.envmap
+    env isa _SceneIrradiance || return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+@inline function _with_scene_irradiance(model::_AlbedoOverride{<:Union{MeshLambertMaterial,
+                                                                       MeshPhongMaterial}},
+                                        result, normal::Vec3, lights)
+    env = model.material.envmap
+    env isa _SceneIrradiance || return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+@inline function _with_scene_irradiance(model::_PhongMapped, result, normal::Vec3, lights)
+    env = model.environment
+    env === nothing && return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+# Disambiguation for the direct-light view.
+@inline _with_scene_irradiance(model::Union{MeshLambertMaterial,MeshPhongMaterial}, result,
+                               normal::Vec3, ::_DirectLightView) = result
+@inline _with_scene_irradiance(model::_AlbedoOverride{<:Union{MeshLambertMaterial,
+                                                              MeshPhongMaterial}},
+                               result, normal::Vec3, ::_DirectLightView) = result
+@inline _with_scene_irradiance(model::_PhongMapped, result, normal::Vec3,
+                               ::_DirectLightView) = result
+
+@inline _scene_irradiance_of(material) =
+    (env = material.envmap; env isa _SceneIrradiance ? env : nothing)
+
+# A scene environment on Lambert/Phong is a CubeUV map: envmap_fragment.glsl.js
+# combines only ENVMAP_TYPE_CUBE maps, and the irradiance it adds enters the
+# light loop (`_with_scene_irradiance`).
+_classic_env_combine(color::Color3, env::_SceneIrradiance, normal::Vec3, view_dir::Vec3,
+                     material::_ClassicEnvMaterial, specular_strength) = color
+
 
 function _accumulate_light(result, m, normal::Vec3, view_dir::Vec3,
                            position::Vec3, light::RectAreaLight, shadow_fn)
@@ -2789,6 +2868,7 @@ end
 # unboxed; `_DirectLightView` skips fill lights.
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights::Vector{SceneLight}, shadow_fn)
+    result = _with_scene_irradiance(model, result, normal, lights)
     @inbounds for i in eachindex(lights)
         result = _dispatch_scene_light(_dispatch_accumulate_light, lights[i], result,
                                        model, normal, view_dir, position, shadow_fn)
@@ -2810,6 +2890,7 @@ end
 
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights, shadow_fn)
+    result = _with_scene_irradiance(model, result, normal, lights)
     for light in lights
         result = _accumulate_light(result, model, normal, view_dir, position, light,
                                    shadow_fn)
@@ -2827,7 +2908,12 @@ function _shade_phong_mapped_color(normal::Vec3, view_dir::Vec3,
                                    material::MeshPhongMaterial, lights, shadow_fn,
                                    specular::Color3, shininess::Float64,
                                    albedo::Color3)
-    return _shade_model(_PhongMapped(albedo, specular, shininess), _emitted(material),
+    # Two concrete models, so the common no-environment case stays as before.
+    env = _scene_irradiance_of(material)
+    env === nothing &&
+        return _shade_model(_PhongMapped(albedo, specular, shininess, nothing),
+                            _emitted(material), normal, view_dir, position, lights, shadow_fn)
+    return _shade_model(_PhongMapped(albedo, specular, shininess, env), _emitted(material),
                         normal, view_dir, position, lights, shadow_fn)
 end
 

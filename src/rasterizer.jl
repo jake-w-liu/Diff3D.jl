@@ -2097,7 +2097,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     _filter_object_layers!(primitives, primitive_worlds, layer_mask)
-    _prepare_scene_environment!(instanced, scene, "render!")
+    _prepare_scene_environment!(instanced, scene)
     cache === nothing || _prepare_instanced_material_states!(cache.instanced_materials, instanced)
     if cache === nothing
         _prepare_morph_render_meshes!(meshes)
@@ -2110,7 +2110,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                               cache.morph_positions; layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes, scene)
-    _prepare_scene_environment!(meshes, scene, "render!")
+    _prepare_scene_environment!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -3062,22 +3062,41 @@ end
     return :(M($(args...)))
 end
 
-@noinline _throw_classic_scene_environment(material, label::String) = throw(ArgumentError(
-    "$label: $(nameof(typeof(material))) without an envmap in a scene with an environment " *
-    "is lit by three.js r186 through a prefiltered (PMREM) irradiance lookup that Diff3D " *
-    "does not implement; give the material its own envmap or clear scene.environment"))
+# The Lambert/Phong form of the scene environment (`_SceneIrradiance`), built
+# on first use in a frame: its PMREM is cached per cube, but the cache lookup
+# hashes the cube's texels.
+mutable struct _LazySceneIrradiance
+    scene::Scene
+    value::Union{Nothing,_SceneIrradiance}
+end
 
-_scene_environment_material(material, environment, intensity::Float64, label::String) =
+function Base.getindex(lazy::_LazySceneIrradiance)
+    value = lazy.value
+    value === nothing || return value
+    scene = lazy.scene
+    value = _SceneIrradiance(_scene_environment(scene)::CubeTexture,
+                             _scene_environment_rotation(scene),
+                             _scene_environment_intensity(scene))
+    lazy.value = value
+    return value
+end
+
+# WebGLRenderer.js:2205-2210: Standard/Physical materials without an envMap
+# take the environment as their envmap; Lambert/Phong without one take it
+# through PMREM as indirect diffuse light (`_SceneIrradiance`). Other
+# materials do not use it.
+_scene_environment_material(material, environment, intensity::Float64, irradiance) =
     material
 function _scene_environment_material(material::Union{MeshStandardMaterial,MeshPhysicalMaterial},
-                                     environment, intensity::Float64, label::String)
+                                     environment, intensity::Float64, irradiance)
     material.envmap === nothing || return material
     return _material_with_environment(material, environment, intensity)
 end
 function _scene_environment_material(material::Union{MeshLambertMaterial,MeshPhongMaterial},
-                                     environment, intensity::Float64, label::String)
-    material.envmap === nothing && _throw_classic_scene_environment(material, label)
-    return material
+                                     environment, intensity::Float64,
+                                     irradiance::_LazySceneIrradiance)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, irradiance[], intensity)
 end
 
 # A render proxy of `object` drawn with `material`: the same node state
@@ -3091,69 +3110,21 @@ end
     return :(T($(args...)))
 end
 
-# Replace the drawables whose material takes the scene environment by render
-# proxies. A scene without an environment returns at once, allocation free.
-# `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
 # ------------------------- Scene background textures -------------------------
 # WebGLBackground.js (r186). A CubeTexture background is a unit box centred on
 # the camera (BoxGeometry(1, 1, 1), BackSide, depthTest and depthWrite off,
 # gl_Position.z = w, so nothing clips it): each pixel shows the cube along the
 # box point it sees, rotated by backgroundRotation (`textureCube(envMap,
 # backgroundRotation * vWorldDirection)`, the transpose of
-# makeRotationFromEuler). With backgroundBlurriness > 0 the cube is
-# prefiltered (PMREM) and sampled at roughness = blurriness. A Texture
+# makeRotationFromEuler), filtered seamlessly across faces as WebGL 2 does.
+# With backgroundBlurriness > 0 the cube's PMREM (PMREMGenerator, `_cube_uv_map`)
+# is sampled with textureCubeUV at roughness = blurriness (backgroundCube.glsl.js;
+# the mip clamps, so values above 1 blur as 1 does). A Texture
 # background is a full-viewport quad sampling the texture at the viewport
 # coordinates through the texture's UV transform (background.glsl.js). Both
 # multiply by backgroundIntensity; neither is fogged, depth-tested or writes
 # depth. The colour buffer is cleared first with the renderer's clear colour,
 # black, which only an orthographic camera can see around the small box.
-
-# Levels of the prefiltered background, as `generate_pmrem` builds by default.
-const _BACKGROUND_PMREM_LEVELS = 5
-
-# The prefiltered background is computed once per cube and its pixel content.
-const _BACKGROUND_BLUR_LOCK = ReentrantLock()
-const _BACKGROUND_BLUR_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,Texture},UInt64,CubeTexture}}()
-
-# FNV-1a over every texel bit pattern and the filters of the six faces, so an
-# edited face invalidates the cached prefilter.
-function _background_cube_content_key(cube::CubeTexture)
-    h = 0xcbf29ce484222325
-    for face in cube.faces
-        h = (h ⊻ UInt64(objectid(face.filter))) * 0x00000100000001b3
-        @inbounds for x in face.data
-            h = (h ⊻ reinterpret(UInt64, x)) * 0x00000100000001b3
-        end
-    end
-    return h
-end
-
-# A CubeTexture whose faces hold PMREM level 0 with the rougher levels as
-# their mip chain, so `sample_cube_lod(cube, dir, r * (levels - 1))` equals
-# `sample_pmrem(pmrem, dir, r)` and the browser export can upload it as a
-# mipmapped cube map.
-function _background_blur_cube(cube::CubeTexture)
-    key = _background_cube_content_key(cube)
-    cached = lock(_BACKGROUND_BLUR_LOCK) do
-        get(_BACKGROUND_BLUR_CACHE, cube.faces[1], nothing)
-    end
-    if cached !== nothing
-        faces, cached_key, blurred = cached
-        faces === cube.faces && cached_key == key && return blurred
-    end
-    pmrem = generate_pmrem(cube; levels=_BACKGROUND_PMREM_LEVELS)
-    blurred = CubeTexture(ntuple(face -> begin
-        base = pmrem.levels[1].faces[face]
-        Texture(copy(base.data); wrap_s=:clamp, wrap_t=:clamp, filter=:bilinear,
-                min_filter=:linear_mipmap_linear, colorspace=base.colorspace,
-                mipmaps=Array{Float64,3}[pmrem.levels[l].faces[face].data
-                                         for l in 2:length(pmrem.levels)])
-    end, 6))
-    lock(_BACKGROUND_BLUR_LOCK) do
-        _BACKGROUND_BLUR_CACHE[cube.faces[1]] = (cube.faces, key, blurred)
-    end
-    return blurred
-end
 
 # The colour the frame is cleared with: the background colour, or the
 # renderer's clear colour (black, WebGLBackground.js `setClear( clearColor )`)
@@ -3208,8 +3179,9 @@ function _fill_background_texture!(rt::RenderTarget, cube::CubeTexture, scene::S
     intensity = _scene_background_intensity(scene)
     blurriness = _scene_background_blurriness(scene)
     rotation = _scene_background_rotation(scene)
-    source = blurriness > 0 ? _background_blur_cube(cube) : cube
-    lod = blurriness * (_BACKGROUND_PMREM_LEVELS - 1)
+    # WebGLBackground.js getBackground: `usePMREM = backgroundBlurriness > 0`.
+    blurred = blurriness > 0
+    cube_uv = blurred ? _cube_uv_map(cube) : nothing
     rotated = _scene_default_rotation(rotation) ? nothing :
               _RotatedEnvironmentMap(cube, rotation)
     inverse = mat4_inverse(proj * view)
@@ -3225,7 +3197,8 @@ function _fill_background_texture!(rt::RenderTarget, cube::CubeTexture, scene::S
             near_point - camera_position
         dir === nothing && continue
         rotated === nothing || (dir = _environment_lookup(rotated, dir))
-        c = blurriness > 0 ? sample_cube_lod(source, dir, lod) : sample_cube(source, dir)
+        c = blurred ? _texture_cube_uv(cube_uv::_CubeUVMap, dir, blurriness) :
+                      _sample_cube_seamless(cube, dir)
         _write_background_pixel!(rt, px, py, c * intensity)
     end
     return rt
@@ -3252,16 +3225,19 @@ function _background_box_exit(o::Vec3, d::Vec3)
     return o + d * t_exit
 end
 
-function _prepare_scene_environment!(objects::AbstractVector, scene::Scene,
-                                     label::String)
+# Replace the drawables whose material takes the scene environment by render
+# proxies. A scene without an environment returns at once, allocation free.
+# `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
+function _prepare_scene_environment!(objects::AbstractVector, scene::Scene)
     _scene_environment(scene) === nothing && return objects
     environment = _scene_render_environment(scene)
     intensity = _scene_environment_intensity(scene)
+    irradiance = _LazySceneIrradiance(scene, nothing)
     for i in eachindex(objects)
         object = objects[i]
         material = object.material
         material isa AbstractMaterial || continue
-        replaced = _scene_environment_material(material, environment, intensity, label)
+        replaced = _scene_environment_material(material, environment, intensity, irradiance)
         replaced === material || (objects[i] = _with_object_material(object, replaced))
     end
     return objects

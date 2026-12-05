@@ -501,10 +501,11 @@ function _set_scene_property!(scene::Scene, name::Symbol, value)
         _scene_state!(scene).background_intensity =
             _validated_scene_intensity(value, "Scene background_intensity")
     elseif name === :background_blurriness
-        blurriness = _validated_scene_intensity(value, "Scene background_blurriness")
-        0 <= blurriness <= 1 ||
-            throw(ArgumentError("Scene background_blurriness must be in [0, 1]"))
-        _scene_state!(scene).background_blurriness = blurriness
+        # three.js stores any number: values <= 0 draw the sharp background
+        # (WebGLBackground.js `backgroundBlurriness > 0`) and textureCubeUV
+        # clamps the mip of larger ones, so values above 1 blur as 1 does.
+        _scene_state!(scene).background_blurriness =
+            _validated_scene_intensity(value, "Scene background_blurriness")
     else
         _scene_state!(scene).background_rotation =
             _validated_scene_rotation(value, "Scene background_rotation")

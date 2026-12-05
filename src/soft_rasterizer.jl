@@ -1662,7 +1662,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
             layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes)
-    _prepare_scene_environment!(meshes, scene, "soft_render_scene")
+    _prepare_scene_environment!(meshes, scene)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     for object in instanced
         _validate_instanced_mesh(object,"soft_render_scene")
@@ -1676,7 +1676,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     end
     resize!(instanced, kept)
     resize!(instanced_worlds, kept)
-    _prepare_scene_environment!(instanced, scene, "soft_render_scene")
+    _prepare_scene_environment!(instanced, scene)
     instance_materials = scene_workspace === nothing ? _InstancedMaterialState[] : scene_workspace.instanced_materials
     _prepare_instanced_material_states!(instance_materials, instanced)
     lights = scene_workspace === nothing ? _collect_lights_into!(SceneLight[], scene, layer_mask) :
