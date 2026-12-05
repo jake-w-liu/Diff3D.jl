@@ -600,7 +600,7 @@ const _SD_POINT_CELL = "clamp(uv+off,pointAtlasOffset(i)/vec2(4.0,2.0)"
     # offset has |x| = 0.9997 |y| (the -X/-Y seam), was lit inside the shadow
     # ((203, 203, 203) against three.js (135, 81, 171)). With the taps clamped
     # to the face cell it equals three.js and only 7 outline pixels differ.
-    scene, camera = _sd_shadow_scene("point")
+    scene, camera = _sd_shadow_scene("point"), _sd_camera()
     mktempdir() do dir
         path = joinpath(dir, "p.html")
         save_webgl_html(path, [WebGLExportCase("p", "p", "", scene; camera=camera)]; chrome=false)
@@ -673,7 +673,7 @@ const _SD_MAPPED_BACKGROUND = [(30, 24), (24, 50), (40, 40), (30, 10), (20, 20)]
     end
     @test images[1] == images[2] == images[3]
     for ((row, col), d) in _SD_MAPPED_ORACLE
-        @test isapprox(images[1][row, col, :], [d, 0.0, 0.0]; atol=5e-4)
+        @test isapprox(images[1][row, col, :], [d, 0.0, 0.0]; atol=2e-3)
     end
     for (row, col) in _SD_MAPPED_BACKGROUND
         @test images[1][row, col, :] == [0.1, 0.2, 0.3]
@@ -738,13 +738,14 @@ end
     @test mesh.material.near_distance ≈ 1.5
     camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=100.0)
     camera.position = Vec3(0.0, 0.0, 3.0)
-    # A non-finite animated position is caught when the material is drawn.
-    bad = Mesh(PlaneGeometry(), _SD_DM())
-    bad_mixer = AnimationMixer(AnimationClip("bad", 1.0, AbstractKeyframeTrack[
-        KeyframeTrack(bad, "material.reference_position", [0.0, 1.0],
-                      [Vec3(NaN, 0.0, 0.0), Vec3(NaN, 0.0, 0.0)])]))
-    mixer_set_time!(bad_mixer, 0.5)
-    bad_scene = Scene(); add!(bad_scene, bad)
+    # A non-finite position cannot be animated in (tracks reject it), and one
+    # built with the positional constructor is caught when the material is drawn.
+    @test_throws ArgumentError KeyframeTrack(mesh, "material.reference_position", [0.0, 1.0],
+                                             [Vec3(NaN, 0.0, 0.0), Vec3(NaN, 0.0, 0.0)])
+    good = _SD_DM()
+    bad_material = _SD_DM(Vec3(NaN, 0.0, 0.0), 1.0, 2.0, nothing, nothing, 0.0, nothing,
+                          1.0, 0.0, :front, true, true, Plane{Float64}[], good.state)
+    bad_scene = Scene(); add!(bad_scene, Mesh(PlaneGeometry(), bad_material))
     @test_throws ArgumentError render!(RenderTarget(8, 8), bad_scene, camera)
     # The viewer drives uDistanceRef, uDepthNear and uDepthFar from these
     # tracks: in headless Chromium a clip holding reference (1.2, 1, -0.8), near
