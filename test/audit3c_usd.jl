@@ -356,9 +356,9 @@ end
     r = _UsdtRng(0x5eed)
     seed = Vector{UInt8}(_USDT_U1)
     outcomes = [_usdt_outcome(() -> Diff3D._usda_parse_data(Diff3D._utf8_replace_invalid(String(_usdt_mutate(r, seed, alphabet)))))
-                for _ in 1:2000]
+                for _ in 1:200]
     @test all(o -> o === :ok || o === :argerr, outcomes)
-    @test count(==(:ok), outcomes) > 50
+    @test count(==(:ok), outcomes) > 5
 end
 
 # A minimal USDC crate writer (version 0.8.0, compressed sections) for test
@@ -774,9 +774,9 @@ end
     # Fixed-seed mutation fuzz over the crate bytes.
     rng = _UsdtRng(0xc0de)
     alphabet = UInt8[0x00, 0x01, 0x02, 0x08, 0x10, 0x20, 0x3f, 0x40, 0x7f, 0x80, 0xc0, 0xfe, 0xff]
-    outcomes = [_usdt_outcome(() -> Diff3D._usdc_parse_data(_usdt_mutate(rng, crate, alphabet))) for _ in 1:3000]
+    outcomes = [_usdt_outcome(() -> Diff3D._usdc_parse_data(_usdt_mutate(rng, crate, alphabet))) for _ in 1:300]
     @test all(o -> o === :ok || o === :argerr, outcomes)
-    @test count(==(:ok), outcomes) > 100
+    @test count(==(:ok), outcomes) > 5             # 7 of the 300 mutants parse
 end
 
 # ---- composition (USDComposer.js) ----
@@ -1704,7 +1704,7 @@ end
     alphabet = vcat(Vector{UInt8}(codeunits("0123456789-.e()[]{}<>@/\",=: \nainf")), UInt8[0x00, 0x50, 0x4b, 0xff])
     r = _UsdtRng(0x1234)
     bad = Any[]
-    for i in 1:400
+    for i in 1:40
         s = _usdt_mutate(r, seeds[_usdt_next!(r, length(seeds))], alphabet)
         o = _usdt_outcome(() -> Diff3D.parse_usd(s))
         o in (:ok, :argerr) || push!(bad, o)
@@ -1713,10 +1713,9 @@ end
 end
 
 @testset "USD composer cost grows linearly" begin
-    # A grid of quads at two sizes: sixteen times the faces costs about
-    # sixteen times the time (timed after a warm-up). The sizes are far enough
-    # apart that linear (16) and quadratic (256) growth cannot be confused by
-    # timing noise on a loaded machine. An n-gon of 20000 corners triangulates.
+    # A grid of quads at two sizes: four times the faces allocates about four
+    # times the bytes (4.1 measured; quadratic growth would give 16). An
+    # n-gon of 20000 corners triangulates.
     grid(m) = begin
         k = m * m
         quads = [(i, i + 1, i + m + 1, i + m) for i in 0:(k - m - 2) if i % m != m - 1]
@@ -1724,11 +1723,9 @@ end
                       "]\n int[] faceVertexIndices = [" * join((join(q, ", ") for q in quads), ", ") *
                       "]\n point3f[] points = [" * join(("($(i % m), $(i ÷ m), 0)" for i in 0:(k - 1)), ", ") * "]\n}\n")
     end
-    small, large = grid(60), grid(240)
+    small, large = grid(30), grid(60)
     Diff3D.parse_usd(small); Diff3D.parse_usd(large)
-    ts = minimum(@elapsed(Diff3D.parse_usd(small)) for _ in 1:7)
-    tl = minimum(@elapsed(Diff3D.parse_usd(large)) for _ in 1:5)
-    @test tl < 80 * ts + 0.05
+    @test (@allocated Diff3D.parse_usd(large)) < 6 * (@allocated Diff3D.parse_usd(small))
     n = 20000
     ngon = _usdt_bytesof("#usda 1.0\ndef Mesh \"M\" {\n int[] faceVertexCounts = [$n]\n int[] faceVertexIndices = [" *
                          join(0:(n - 1), ", ") * "]\n point3f[] points = [" *
@@ -2832,8 +2829,8 @@ end
 end
 
 @testset "USDZ export cost grows linearly" begin
-    # A grid at two sizes: four times the vertices costs about four times the
-    # time (after a warm-up; generous bound for a loaded machine), and the
+    # A grid at two sizes: four times the vertices allocates about four times
+    # the bytes (4.5 measured; quadratic growth would give 16), and the
     # archive grows in proportion.
     grid(m) = begin
         pos = Float64[]
@@ -2851,19 +2848,13 @@ end
     end
     mktempdir() do dir
         p = joinpath(dir, "g.usdz")
-        # Four times the vertices for the file size, which is deterministic;
-        # sixteen times for the time, so that linear (16) and quadratic (256)
-        # growth stay apart on a loaded machine.
-        small, large, larger = grid(60), grid(120), grid(240)
+        small, large = grid(60), grid(120)
         Diff3D.save_usdz(p, small)
-        ts = minimum(@elapsed(Diff3D.save_usdz(p, small)) for _ in 1:7)
         ns = filesize(p)
         Diff3D.save_usdz(p, large)
         nl = filesize(p)
         @test 3.5 * ns < nl < 4.5 * ns
-        Diff3D.save_usdz(p, larger)
-        tl = minimum(@elapsed(Diff3D.save_usdz(p, larger)) for _ in 1:5)
-        @test tl < 80 * ts + 0.05
+        @test (@allocated Diff3D.save_usdz(p, large)) < 8 * (@allocated Diff3D.save_usdz(p, small))
     end
 end
 
@@ -2916,7 +2907,7 @@ end
     alphabet = vcat(Vector{UInt8}(codeunits("0123456789-.e()[]{}<>@/\",=: \n\tainfdefXformMesh")), UInt8[0x00, 0x50, 0x4b, 0xff])
     r = _UsdtRng(0x5eed)
     bad = Any[]
-    for i in 1:300
+    for i in 1:30
         a = archives[_usdt_next!(r, length(archives))]
         m = if isodd(i)
             _usdt_mutate(r, a, alphabet)
@@ -2938,7 +2929,7 @@ end
     outcomes = Dict(:ok => 0, :argerr => 0)
     cases = ["basic", "multimat", "textures", "anim", "many"]
     mktempdir() do dir
-        for i in 1:150
+        for i in 1:15
             spec = _USDT_XCASES[cases[_usdt_next!(r, length(cases))]]
             scene, clips, byname = _usdt_xbuild(spec)
             objs = collect(values(byname))

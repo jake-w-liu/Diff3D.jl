@@ -13,6 +13,51 @@ mutable struct Layers
 end
 Layers() = Layers(UInt32(1))
 
+# Supertype of `AnimationClip` (defined with the animation system, after the
+# scene graph), so nodes can hold their clip list.
+abstract type _AbstractAnimationClip end
+
+# three.js Object3D.DEFAULT_UP, the initial `up` of every node.
+const _DEFAULT_OBJECT_UP = Vec3(0.0, 1.0, 0.0)
+
+# Object3D state that three.js keeps on every node but Diff3D nodes did not
+# have in 2.1. It lives out of line (one pointer, `nothing` until a property is
+# assigned or read) so nodes, which renderers also build per frame as proxies,
+# keep their 2.1 size and construction cost. Cameras keep their own `up` field.
+mutable struct _Object3DState
+    @atomic uuid::Union{Nothing,String}
+    @atomic user_data::Union{Nothing,Dict{String,Any}}
+    @atomic animations::Union{Nothing,Vector{_AbstractAnimationClip}}
+    up::Vec3{Float64}
+    pivot::Union{Nothing,Vec3{Float64}}
+end
+
+_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP, nothing)
+
+# Value of the trailing `_object3d` field for a node built from an older
+# positional field list.
+const _OBJECT3D_FIELD_DEFAULTS = (nothing,)
+
+# three.js Scene state that Diff3D scenes did not have before 2.1 (Scene.js:
+# `environment`, `environmentIntensity`, `environmentRotation`, a texture
+# `background`, `backgroundIntensity`, `backgroundBlurriness`,
+# `backgroundRotation`). Like `_Object3DState` it lives out of line and is
+# created on first assignment. `environment` is a `CubeTexture` or `nothing`
+# and `background_texture` a `Texture`, a `CubeTexture` or `nothing` (typed
+# `Any`: textures load after the scene graph; the setters validate them). A
+# colour background stays in the Scene's `background` field.
+mutable struct _SceneState
+    environment::Any
+    environment_intensity::Float64
+    environment_rotation::Euler{Float64}
+    background_texture::Any
+    background_intensity::Float64
+    background_blurriness::Float64
+    background_rotation::Euler{Float64}
+end
+
+_SceneState() = _SceneState(nothing, 1.0, Euler(), nothing, 1.0, 0.0, Euler())
+
 mutable struct Object3D <: AbstractObject3D
     position::Vec3{Float64}
     rotation::Euler{Float64}
@@ -24,7 +69,15 @@ mutable struct Object3D <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Object3D(args::Vararg{Any,10}) = Object3D(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -112,7 +165,18 @@ end
     scale = get_scale(obj)
     isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z) ||
         _throw_object_transform(kind, :scale)
+    pivot = _object_pivot(obj)
+    pivot === nothing || (isfinite(pivot.x) && isfinite(pivot.y) && isfinite(pivot.z)) ||
+        _throw_object_transform(kind, :pivot)
     return nothing
+end
+
+# three.js Object3D.pivot: `nothing` (three.js null) or the point rotation and
+# scale act about, read from the node's state without creating it.
+@inline function _object_pivot(obj::AbstractObject3D)
+    hasfield(typeof(obj), :pivot) && return getfield(obj, :pivot)
+    state = _object3d_state(obj)
+    return state === nothing ? nothing : state.pivot
 end
 
 # `_validate_object_transform` without raising.
@@ -120,11 +184,22 @@ end
     position = get_position(obj)
     rotation = get_rotation(obj)
     scale = get_scale(obj)
+    pivot = _object_pivot(obj)
     return isfinite(position.x) && isfinite(position.y) && isfinite(position.z) &&
            isfinite(rotation.x) && isfinite(rotation.y) && isfinite(rotation.z) &&
-           isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z)
+           isfinite(scale.x) && isfinite(scale.y) && isfinite(scale.z) &&
+           (pivot === nothing || (isfinite(pivot.x) && isfinite(pivot.y) && isfinite(pivot.z)))
 end
 
+"""
+    compute_local_matrix(object) -> Mat4
+
+The node's matrix in its parent's frame (three.js `Object3D.updateMatrix`):
+`T(position) * R(rotation) * S(scale)`, or with a `pivot`
+`T(position) * T(pivot) * R * S * T(-pivot)`, so rotation and scale act about
+the pivot point (three.js r186 `Object3D.pivot`). Every world matrix the
+renderers, raycasting, bounds and exports use is built from it.
+"""
 function compute_local_matrix(obj::AbstractObject3D)
     _validate_object_transform(obj)
     pos = get_position(obj)
@@ -132,11 +207,25 @@ function compute_local_matrix(obj::AbstractObject3D)
     scl = get_scale(obj)
     q = quat_from_euler(rot.x, rot.y, rot.z; order=rot.order)
     composed = mat4_compose(pos, q, scl)
-    _compose_matches_product(composed, quat_to_mat4(q), scl) && return composed
-    T = mat4_translation(pos.x, pos.y, pos.z)
-    R = quat_to_mat4(q)
-    S = mat4_scaling(scl.x, scl.y, scl.z)
-    T * R * S
+    # One body (no out-of-line composition call): Julia 1.10 does not inline
+    # a separate helper here, which cost 10-25% per node matrix.
+    local_matrix = _compose_matches_product(composed, quat_to_mat4(q), scl) ? composed :
+        mat4_translation(pos.x, pos.y, pos.z) * quat_to_mat4(q) *
+        mat4_scaling(scl.x, scl.y, scl.z)
+    return _apply_pivot(local_matrix, _object_pivot(obj))
+end
+
+@inline _apply_pivot(m::Mat4, ::Nothing) = m
+
+# Object3D.updateMatrix (Object3D.js:1148-1160): the translation column gains
+# pivot - (R*S) * pivot, with the same operation order as three.js.
+@inline function _apply_pivot(m::Mat4, pivot::Vec3)
+    e = m.e
+    px, py, pz = pivot.x, pivot.y, pivot.z
+    e = Base.setindex(e, e[13] + (px - e[1] * px - e[5] * py - e[9] * pz), 13)
+    e = Base.setindex(e, e[14] + (py - e[2] * px - e[6] * py - e[10] * pz), 14)
+    e = Base.setindex(e, e[15] + (pz - e[3] * px - e[7] * py - e[11] * pz), 15)
+    return typeof(m)(e)
 end
 
 # The direct composition equals T * R * S bit for bit unless a scaled rotation
@@ -283,21 +372,63 @@ mutable struct Scene <: AbstractObject3D
     fog::Union{Nothing, AbstractFog}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
+    # three.js Scene state added in 2.1 (`environment`, `environment_intensity`,
+    # `environment_rotation`), out of line like `_object3d` and read and set
+    # as properties.
+    @atomic _scene::Union{Nothing,_SceneState}
 end
+
+# Field layout before the out-of-line Scene state was added (three.js defaults).
+Scene(args::Vararg{Any,13}) = Scene(args..., nothing)
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Scene(args::Vararg{Any,12}) = Scene(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
 Scene(args::Vararg{Any,10}) = Scene(args..., 0.0, Layers())
 Scene(args::Vararg{Any,11}) = Scene(args..., Layers())
 
-function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene")
+function Scene(; background=Color3(0.0, 0.0, 0.0), fog=nothing, name="Scene",
+               environment=nothing, environment_intensity=1.0,
+               environment_rotation=Euler(), background_intensity=1.0,
+               background_blurriness=0.0, background_rotation=Euler())
     fog === nothing || fog isa AbstractFog ||
         throw(ArgumentError("Scene fog must be nothing, Fog, or FogExp2"))
     _validate_fog(fog)
-    Scene(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
-          nothing, AbstractObject3D[], true, name, _next_id(),
-          _validated_scene_color(background, "Scene background"), fog)
+    textured = _scene_texture_background(background)
+    color = textured ? Color3(0.0, 0.0, 0.0) :
+            _validated_scene_color(background, "Scene background")
+    scene = Scene(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0),
+                  nothing, AbstractObject3D[], true, name, _next_id(), color, fog)
+    textured && (scene.background = background)
+    environment === nothing || (scene.environment = environment)
+    _scene_default_intensity(environment_intensity) ||
+        (scene.environment_intensity = environment_intensity)
+    _scene_default_rotation(environment_rotation) ||
+        (scene.environment_rotation = environment_rotation)
+    _scene_default_intensity(background_intensity) ||
+        (scene.background_intensity = background_intensity)
+    (background_blurriness isa Real && !(background_blurriness isa Bool) &&
+     iszero(background_blurriness)) ||
+        (scene.background_blurriness = background_blurriness)
+    _scene_default_rotation(background_rotation) ||
+        (scene.background_rotation = background_rotation)
+    return scene
 end
+
+_scene_texture_background(value) = value isa Texture || value isa CubeTexture
+
+# A keyword equal to the three.js default leaves the out-of-line state uncreated.
+_scene_default_intensity(value) = value isa Real && !(value isa Bool) && value == 1
+_scene_default_rotation(value) =
+    value isa Euler && iszero(value.x) && iszero(value.y) && iszero(value.z) &&
+    value.order === :XYZ
 
 get_position(o::Scene) = o.position
 get_rotation(o::Scene) = o.rotation
@@ -306,6 +437,214 @@ get_children(o::Scene) = o.children
 get_parent(o::Scene) = o.parent
 is_visible(o::Scene) = o.visible
 set_parent!(o::Scene, p) = (o.parent = p)
+
+# ------------------------- Scene state -------------------------
+
+# Scene properties held in `_SceneState` (three.js Scene.js).
+const _SCENE_STATE_PROPERTIES = (:environment, :environment_intensity, :environment_rotation,
+                                 :background_intensity, :background_blurriness,
+                                 :background_rotation)
+
+@inline _scene_state_property(name::Symbol) =
+    name === :environment || name === :environment_intensity ||
+    name === :environment_rotation || name === :background_intensity ||
+    name === :background_blurriness || name === :background_rotation
+
+@inline _scene_state(scene::Scene) = getfield(scene, :_scene)::Union{Nothing,_SceneState}
+
+function _scene_state!(scene::Scene)
+    current = @atomic scene._scene
+    current === nothing || return current
+    fresh = _SceneState()
+    old, ok = @atomicreplace scene._scene nothing => fresh
+    return ok ? fresh : old::_SceneState
+end
+
+Base.propertynames(scene::Scene, private::Bool=false) =
+    (_object3d_propertynames(Scene)..., _SCENE_STATE_PROPERTIES...)
+
+@inline function Base.getproperty(scene::Scene, name::Symbol)
+    _scene_state_property(name) && return _scene_property(scene, name)
+    name === :background && return _scene_background(scene)
+    _object3d_state_property(scene, name) && return _object3d_property(scene, name)
+    return getfield(scene, name)
+end
+
+@inline function Base.setproperty!(scene::Scene, name::Symbol, value)
+    _scene_state_property(name) && return _set_scene_property!(scene, name, value)
+    name === :background && return _set_scene_background!(scene, value)
+    _object3d_state_property(scene, name) && return _set_object3d_property!(scene, name, value)
+    return setfield!(scene, name, convert(fieldtype(Scene, name), value))
+end
+
+@inline function _scene_property(scene::Scene, name::Symbol)
+    name === :environment && return _scene_environment(scene)
+    name === :environment_intensity && return _scene_environment_intensity(scene)
+    name === :environment_rotation && return _scene_environment_rotation(scene)
+    name === :background_intensity && return _scene_background_intensity(scene)
+    name === :background_blurriness && return _scene_background_blurriness(scene)
+    return _scene_background_rotation(scene)
+end
+
+function _set_scene_property!(scene::Scene, name::Symbol, value)
+    if name === :environment
+        environment = _validated_scene_environment(value)
+        (environment === nothing && _scene_state(scene) === nothing) && return value
+        _scene_state!(scene).environment = environment
+    elseif name === :environment_intensity
+        _scene_state!(scene).environment_intensity =
+            _validated_scene_intensity(value, "Scene environment_intensity")
+    elseif name === :environment_rotation
+        _scene_state!(scene).environment_rotation =
+            _validated_scene_rotation(value, "Scene environment_rotation")
+    elseif name === :background_intensity
+        _scene_state!(scene).background_intensity =
+            _validated_scene_intensity(value, "Scene background_intensity")
+    elseif name === :background_blurriness
+        # three.js stores any number: values <= 0 draw the sharp background
+        # (WebGLBackground.js `backgroundBlurriness > 0`) and textureCubeUV
+        # clamps the mip of larger ones, so values above 1 blur as 1 does.
+        _scene_state!(scene).background_blurriness =
+            _validated_scene_intensity(value, "Scene background_blurriness")
+    else
+        _scene_state!(scene).background_rotation =
+            _validated_scene_rotation(value, "Scene background_rotation")
+    end
+    return value
+end
+
+# `scene.background`: the texture background when one is set (three.js
+# `Scene.background` holding a Texture or CubeTexture), else the colour.
+function _scene_background(scene::Scene)
+    texture = _scene_background_texture(scene)
+    return texture === nothing ? getfield(scene, :background) : texture
+end
+
+# Assigning a Texture or CubeTexture sets the texture background; assigning a
+# colour sets the colour and removes any texture background.
+function _set_scene_background!(scene::Scene, value)
+    if _scene_texture_background(value)
+        _validated_scene_background_texture(value)
+        _scene_state!(scene).background_texture = value
+        return value
+    end
+    setfield!(scene, :background, convert(fieldtype(Scene, :background), value))
+    state = _scene_state(scene)
+    state === nothing || (state.background_texture = nothing)
+    return value
+end
+
+function _validated_scene_background_texture(texture)
+    faces = texture isa CubeTexture ? texture.faces : (texture,)
+    for face in faces
+        data = face.data
+        (size(data, 1) > 0 && size(data, 2) > 0 && size(data, 3) >= 3) ||
+            throw(ArgumentError("Scene background texture data must be non-empty with at least 3 channels"))
+    end
+    return texture
+end
+
+@noinline _throw_scene_environment() = throw(ArgumentError(
+    "Scene environment must be a CubeTexture or nothing (convert an equirectangular " *
+    "Texture with equirectangular_to_cubemap)"))
+
+function _validated_scene_environment(value)
+    value === nothing && return nothing
+    value isa CubeTexture || _throw_scene_environment()
+    return value
+end
+
+function _validated_scene_intensity(value, label::String)
+    (value isa Real && !(value isa Bool)) ||
+        throw(ArgumentError("$label must be a finite real number"))
+    intensity = Float64(value)
+    isfinite(intensity) || throw(ArgumentError("$label must be a finite real number"))
+    return intensity
+end
+
+const _SCENE_EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
+
+function _validated_scene_rotation(value, label::String)
+    value isa Euler ||
+        throw(ArgumentError("$label must be an Euler with finite angles"))
+    rotation = Euler(Float64(value.x), Float64(value.y), Float64(value.z), value.order)
+    (isfinite(rotation.x) && isfinite(rotation.y) && isfinite(rotation.z)) ||
+        throw(ArgumentError("$label must be an Euler with finite angles"))
+    rotation.order in _SCENE_EULER_ORDERS ||
+        throw(ArgumentError("$label order must be one of $(_SCENE_EULER_ORDERS); got $(repr(rotation.order))"))
+    return rotation
+end
+
+# The scene's environment map (three.js `Scene.environment`), read and set as
+# `scene.environment`; the Scene docstring describes how renderers use it.
+function _scene_environment(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? nothing : state.environment
+end
+
+@inline function _scene_environment_intensity(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 1.0 : state.environment_intensity
+end
+
+@inline function _scene_environment_rotation(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? Euler() : state.environment_rotation
+end
+
+@inline function _scene_background_texture(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? nothing : state.background_texture
+end
+
+@inline function _scene_background_intensity(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 1.0 : state.background_intensity
+end
+
+@inline function _scene_background_blurriness(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? 0.0 : state.background_blurriness
+end
+
+@inline function _scene_background_rotation(scene::Scene)
+    state = _scene_state(scene)
+    return state === nothing ? Euler() : state.background_rotation
+end
+
+# Object3D.copy, then the Scene part of three.js Scene.copy.
+function _copy_object3d_state!(dest::Scene, source::Scene)
+    invoke(_copy_object3d_state!, Tuple{AbstractObject3D,AbstractObject3D}, dest, source)
+    return _copy_scene_state!(dest, source)
+end
+
+# three.js Scene.copy (Scene.js): a source background and environment are
+# cloned into the destination (a destination keeps its own environment when
+# the source has none; the colour background field is copied with the other
+# fields), and the intensities, blurriness and rotations are copied.
+function _copy_scene_state!(dest::Scene, source::Scene)
+    from = _scene_state(source)
+    (from === nothing && _scene_state(dest) === nothing) && return dest
+    to = _scene_state!(dest)
+    if from === nothing
+        to.environment_intensity = 1.0
+        to.environment_rotation = Euler()
+        to.background_texture = nothing
+        to.background_intensity = 1.0
+        to.background_blurriness = 0.0
+        to.background_rotation = Euler()
+        return dest
+    end
+    from.environment === nothing || (to.environment = clone(from.environment))
+    to.environment_intensity = from.environment_intensity
+    to.environment_rotation = from.environment_rotation
+    to.background_texture = from.background_texture === nothing ? nothing :
+                            clone(from.background_texture)
+    to.background_intensity = from.background_intensity
+    to.background_blurriness = from.background_blurriness
+    to.background_rotation = from.background_rotation
+    return dest
+end
 
 # ========================== Group ==========================
 
@@ -320,7 +659,15 @@ mutable struct Group <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Group(args::Vararg{Any,10}) = Group(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -361,7 +708,15 @@ mutable struct Mesh <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     _render_group_order::Union{Nothing, Float64}  # group order of a render proxy's source
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Mesh(args::Vararg{Any,18}) = Mesh(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -415,7 +770,15 @@ mutable struct LineObject <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineObject(args::Vararg{Any,15}) = LineObject(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -476,7 +839,15 @@ mutable struct PointsObject <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+PointsObject(args::Vararg{Any,15}) = PointsObject(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -598,15 +969,226 @@ function traverse_ancestors(obj::AbstractObject3D, callback)
     return nothing
 end
 
+# ------------------------- Object3D state -------------------------
+
+# Properties held in `_Object3DState` rather than in fields of the node.
+const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up, :pivot)
+
+# Whether `name` is read and set through the node's out-of-line state: a
+# state property the node type does not store as a field of its own (cameras
+# store `up`; a user-defined node type may store any of them).
+@inline _object3d_state_property(obj::AbstractObject3D, name::Symbol) =
+    (name === :uuid || name === :user_data || name === :animations || name === :up ||
+     name === :pivot) &&
+    !hasfield(typeof(obj), name)
+
+# A node's property names: its fields, then the state properties it reads
+# through `getproperty` without a field of its own (`up` and `pivot` read as
+# their defaults on a node type without the state field; `uuid`, `user_data`
+# and `animations` need it). One constant tuple per type, so
+# `hasproperty(node, name)` with a literal `name` still folds when compiled.
+@generated function _object3d_propertynames(::Type{T}) where {T<:AbstractObject3D}
+    names = fieldnames(T)
+    state = hasfield(T, :_object3d) ? _OBJECT3D_STATE_PROPERTIES : (:up, :pivot)
+    return (names..., Tuple(name for name in state if !(name in names))...)
+end
+
+Base.propertynames(obj::AbstractObject3D, private::Bool=false) =
+    _object3d_propertynames(typeof(obj))
+
+@noinline _throw_object3d_state(obj::AbstractObject3D, name::Symbol) =
+    throw(ArgumentError("$(nameof(typeof(obj))) has no `$name` property; a user-defined " *
+                        "node type stores it in a field named `$name`, or holds " *
+                        "`@atomic _object3d::Union{Nothing,Diff3D._Object3DState}`"))
+
+# The node's state, or `nothing` while none has been created.
+@inline _object3d_state(obj::AbstractObject3D) =
+    hasfield(typeof(obj), :_object3d) ?
+        getfield(obj, :_object3d)::Union{Nothing,_Object3DState} : nothing
+
+# The node's state, created on first use (concurrent callers get one state).
+function _object3d_state!(obj::AbstractObject3D, name::Symbol)
+    hasfield(typeof(obj), :_object3d) || _throw_object3d_state(obj, name)
+    current = @atomic obj._object3d
+    current === nothing || return current
+    fresh = _Object3DState()
+    old, ok = @atomicreplace obj._object3d nothing => fresh
+    return ok ? fresh : old::_Object3DState
+end
+
+@inline function Base.getproperty(obj::AbstractObject3D, name::Symbol)
+    _object3d_state_property(obj, name) && return _object3d_property(obj, name)
+    return getfield(obj, name)
+end
+
+@inline function Base.setproperty!(obj::AbstractObject3D, name::Symbol, value)
+    _object3d_state_property(obj, name) && return _set_object3d_property!(obj, name, value)
+    return setfield!(obj, name, convert(fieldtype(typeof(obj), name), value))
+end
+
+function _object3d_property(obj::AbstractObject3D, name::Symbol)
+    name === :uuid && return object_uuid(obj)
+    name === :user_data && return object_user_data(obj)
+    name === :animations && return object_animations(obj)
+    name === :pivot && return _object_pivot(obj)
+    return _object_up(obj)
+end
+
+function _set_object3d_property!(obj::AbstractObject3D, name::Symbol, value)
+    if name === :uuid
+        id = convert(String, value)
+        @atomic _object3d_state!(obj, name).uuid = id
+        return value
+    elseif name === :user_data
+        data = convert(Dict{String,Any}, value)
+        @atomic _object3d_state!(obj, name).user_data = data
+        return value
+    elseif name === :animations
+        clips = convert(Vector{_AbstractAnimationClip}, value)
+        @atomic _object3d_state!(obj, name).animations = clips
+        return value
+    elseif name === :pivot
+        pivot = value === nothing ? nothing : convert(Vec3{Float64}, value)
+        _object3d_state!(obj, name).pivot = pivot
+        return value
+    end
+    up = convert(Vec3{Float64}, value)
+    _object3d_state!(obj, name).up = up
+    return value
+end
+
+# Copy the source's state into the destination as three.js Object3D.copy does
+# (Object3D.js:1605-1652): the destination keeps its uuid, `userData` is
+# copied deeply (a JSON round trip there), `animations` is sliced, `up` and
+# `pivot` are copied.
+function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
+    hasfield(typeof(dest), :_object3d) || return dest
+    from = _object3d_state(source)
+    to = _object3d_state(dest)
+    (from === nothing && to === nothing) && return dest
+    state = _Object3DState(to === nothing ? nothing : (@atomic to.uuid),
+                           from === nothing || (@atomic from.user_data) === nothing ?
+                               nothing : deepcopy(@atomic from.user_data),
+                           from === nothing || (@atomic from.animations) === nothing ?
+                               nothing : copy(@atomic from.animations),
+                           from === nothing ? _DEFAULT_OBJECT_UP : from.up,
+                           from === nothing ? nothing : from.pivot)
+    @atomic dest._object3d = state
+    return dest
+end
+
+"""
+    object_uuid(object) -> String
+
+The node's UUID (three.js `Object3D.uuid`), also read as `object.uuid`. It is
+generated with [`generate_uuid`](@ref) on first use and stays the same
+afterwards; concurrent first calls agree on one value. [`copy!`](@ref Base.copy!)
+keeps the destination's UUID and [`clone`](@ref) gives the clone a new one, as
+in three.js; `deepcopy` copies it, as it copies `id`. Assign a specific UUID
+with `object.uuid = id`.
+"""
+function object_uuid(obj::AbstractObject3D)
+    hasfield(typeof(obj), :uuid) && return getfield(obj, :uuid)
+    state = _object3d_state!(obj, :uuid)
+    current = @atomic state.uuid
+    current === nothing || return current
+    fresh = generate_uuid()
+    old, ok = @atomicreplace state.uuid nothing => fresh
+    return ok ? fresh : old::String
+end
+
+"""
+    object_user_data(object) -> Dict{String,Any}
+
+The node's user data dictionary (three.js `Object3D.userData`), also read as
+`object.user_data`, created empty on first use. Renderers do not read it; the
+FBX loader fills it, and [`save_gltf`](@ref) and [`load_gltf`](@ref) carry it
+as node `extras` (GLTFExporter `serializeUserData`, GLTFLoader
+`assignExtrasToUserData`); the WebGL and USDZ exports leave it out, as the
+three.js USDZExporter does.
+[`copy!`](@ref Base.copy!) and [`clone`](@ref) give the destination a deep copy
+(`deepcopy`), as three.js `Object3D.copy` copies `userData` through a JSON
+round trip. Replace it with `object.user_data = dict`.
+"""
+function object_user_data(obj::AbstractObject3D)
+    hasfield(typeof(obj), :user_data) && return getfield(obj, :user_data)
+    state = _object3d_state!(obj, :user_data)
+    current = @atomic state.user_data
+    current === nothing || return current
+    fresh = Dict{String,Any}()
+    old, ok = @atomicreplace state.user_data nothing => fresh
+    return ok ? fresh : old::Dict{String,Any}
+end
+
+"""
+    object_animations(object) -> Vector
+
+The animation clips attached to the node (three.js `Object3D.animations`),
+also read as `object.animations`, created empty on first use. As in three.js
+the list is metadata: loaders put the clips they parse on the root they return
+(the FBX and Collada loaders, as FBXLoader and ColladaLoader do), and nothing
+plays them unless they are given to an animation mixer or a `WebGLExportCase`.
+Elements are `AnimationClip`s; [`copy!`](@ref Base.copy!) and [`clone`](@ref)
+give the destination a new list of the same clips (three.js
+`animations.slice()`). Replace the list with `object.animations = clips`.
+"""
+function object_animations(obj::AbstractObject3D)
+    hasfield(typeof(obj), :animations) && return getfield(obj, :animations)
+    state = _object3d_state!(obj, :animations)
+    current = @atomic state.animations
+    current === nothing || return current
+    fresh = _AbstractAnimationClip[]
+    old, ok = @atomicreplace state.animations nothing => fresh
+    return ok ? fresh : old::Vector{_AbstractAnimationClip}
+end
+
+# The `up` vector `look_at!` uses (three.js Object3D.up, default (0, 1, 0)).
+@inline function _object_up(obj::AbstractObject3D)
+    hasfield(typeof(obj), :up) && return convert(Vec3{Float64}, getfield(obj, :up))
+    state = _object3d_state(obj)
+    return state === nothing ? _DEFAULT_OBJECT_UP : state.up
+end
+
+# Never mutated or handed out: the value a lazily created `user_data` or
+# `animations` stands for before it is created.
+const _EMPTY_OBJECT_USER_DATA = Dict{String,Any}()
+const _EMPTY_OBJECT_ANIMATIONS = _AbstractAnimationClip[]
+
+# Property match of the three.js getObjectByProperty / getObjectsByProperty
+# test. It reads the state without creating it: a uuid that was never read or
+# assigned matches no value (a later read generates a fresh random one), and
+# an uncreated `user_data` or `animations` compares as the empty collection it
+# stands for.
+function _object_property_matches(obj::AbstractObject3D, name::Symbol, value)
+    if _object3d_state_property(obj, name)
+        name === :up && return isequal(_object_up(obj), value)
+        name === :pivot && return isequal(_object_pivot(obj), value)
+        state = _object3d_state(obj)
+        current = state === nothing ? nothing :
+                  name === :uuid ? (@atomic state.uuid) :
+                  name === :user_data ? (@atomic state.user_data) :
+                  (@atomic state.animations)
+        if current === nothing
+            name === :uuid && return false
+            return isequal(name === :user_data ? _EMPTY_OBJECT_USER_DATA :
+                           _EMPTY_OBJECT_ANIMATIONS, value)
+        end
+        return isequal(current, value)
+    end
+    return hasproperty(obj, name) && isequal(getproperty(obj, name), value)
+end
+
 """
     get_object_by_property(root, name::Symbol, value) -> object or nothing
 
 First node, in depth-first pre-order starting at `root` itself, whose
 property `name` is equal (`isequal`) to `value` (three.js
 `Object3D.getObjectByProperty`). Returns `nothing` when no node matches.
+`name = :uuid` matches the [`object_uuid`](@ref) of nodes whose UUID has been
+read or assigned.
 """
 function get_object_by_property(obj::AbstractObject3D, name::Symbol, value)
-    hasproperty(obj, name) && isequal(getproperty(obj, name), value) && return obj
+    _object_property_matches(obj, name, value) && return obj
     for child in get_children(obj)
         found = get_object_by_property(child, name, value)
         found === nothing || return found
@@ -631,6 +1213,24 @@ Node with object id `id` in the subtree of `root` (three.js
 """
 get_object_by_id(obj::AbstractObject3D, id::Integer) =
     get_object_by_property(obj, :id, id)
+
+"""
+    get_objects_by_property(root, name::Symbol, value, result=AbstractObject3D[]) -> result
+
+Every node, in depth-first pre-order starting at `root` itself, whose property
+`name` is equal (`isequal`) to `value`, appended to `result` (three.js
+`Object3D.getObjectsByProperty`). The test is the one of
+[`get_object_by_property`](@ref); `get_objects_by_property(root, :name, "a")`
+finds every node named `"a"`.
+"""
+function get_objects_by_property(obj::AbstractObject3D, name::Symbol, value,
+                                 result::AbstractVector=AbstractObject3D[])
+    _object_property_matches(obj, name, value) && push!(result, obj)
+    for child in get_children(obj)
+        get_objects_by_property(child, name, value, result)
+    end
+    return result
+end
 
 """
     remove_from_parent!(object) -> object
@@ -868,18 +1468,88 @@ function _look_at_quaternion(obj::AbstractObject3D, target::Vec3, up::Vec3,
 end
 
 """
-    look_at!(object, target; up=Vec3(0, 1, 0)) -> object
+    look_at!(object, target; up=object.up) -> object
 
 Rotate `object` so that its local +z axis points at the world-space `target`
 (three.js `Object3D.lookAt`), accounting for the world transform of its
-parent. Lights point their -z axis at `target` as in three.js. Cameras have
-their own method that also aims their `target`.
+parent. The world up direction is the object's own `up` (three.js
+`Object3D.up`, default `Vec3(0, 1, 0)`) unless `up` is given. Lights point
+their -z axis at `target` as in three.js. Cameras have their own method that
+also aims their `target`.
 """
-function look_at!(obj::AbstractObject3D, target::Vec3; up::Vec3=Vec3(0.0, 1.0, 0.0))
+function look_at!(obj::AbstractObject3D, target::Vec3; up::Vec3=_object_up(obj))
     point = _validated_object_vector(target, "look_at! target")
     up_vector = _validated_object_vector(up, "look_at! up")
     eye = obj isa AbstractLight
     return _set_object_quaternion!(obj, _look_at_quaternion(obj, point, up_vector, eye))
+end
+
+@noinline _throw_object_apply(label::String, what::String) =
+    throw(ArgumentError("$label $what"))
+
+function _validated_object_quaternion(q, label::String)
+    q isa Quaternion || _throw_object_apply(label, "quaternion must be a Quaternion")
+    all(isfinite, (q.x, q.y, q.z, q.w)) ||
+        _throw_object_apply(label, "quaternion must have finite components")
+    iszero(q.x) && iszero(q.y) && iszero(q.z) && iszero(q.w) &&
+        _throw_object_apply(label, "quaternion must be non-zero")
+    return quat_normalize(convert(Quaternion{Float64}, q))
+end
+
+# Store a decomposed local transform, keeping the Euler order.
+function _set_object_trs!(obj::AbstractObject3D, position::Vec3, quaternion::Quaternion,
+                          scale::Vec3, label::String)
+    all(isfinite, (position.x, position.y, position.z, quaternion.x, quaternion.y,
+                   quaternion.z, quaternion.w, scale.x, scale.y, scale.z)) ||
+        _throw_object_apply(label, "produces a non-finite local transform")
+    _object_rotation_settable(obj)
+    rotation = euler_from_quaternion(quaternion, get_rotation(obj).order)
+    obj.position = position
+    obj.rotation = rotation
+    obj.scale = scale
+    return obj
+end
+
+"""
+    apply_matrix4!(object, matrix::Mat4) -> object
+
+Apply `matrix` to the node's local transform (three.js `Object3D.applyMatrix4`):
+the local matrix is premultiplied by `matrix` and decomposed into `position`,
+`rotation` (keeping its Euler order) and `scale`, so shear is dropped and a
+singular product gives the identity rotation and unit scale, as three.js
+`Matrix4.decompose` does. As in three.js the decomposed matrix includes a
+`pivot`'s offset, which stays set and is applied again. Where the product has
+shear three.js keeps the non-unit quaternion it extracts; Diff3D stores Euler
+angles of the normalized rotation, so such results differ slightly. A camera
+aimed by `target` and `up` (not allowed with a `pivot`) keeps that form:
+its position, aim and up are those of the decomposed matrix, with the target at
+the transformed target's distance. Raises `ArgumentError` for a matrix with
+non-finite entries or a non-finite result, leaving `object` unchanged.
+"""
+function apply_matrix4!(obj::AbstractObject3D, matrix::Mat4)
+    m = _validated_object_matrix(matrix, "apply_matrix4!")
+    position, quaternion, scale = mat4_decompose(m * compute_local_matrix(obj))
+    return _set_object_trs!(obj, position, quaternion, scale, "apply_matrix4!")
+end
+
+function _validated_object_matrix(matrix::Mat4, label::String)
+    all(isfinite, matrix.e) || _throw_object_apply(label, "matrix entries must be finite")
+    return convert(Mat4{Float64}, matrix)
+end
+
+"""
+    apply_quaternion!(object, q::Quaternion) -> object
+
+Premultiply the node's rotation by `q`, a rotation about the node's origin in
+its parent's frame (three.js `Object3D.applyQuaternion`). `q` is normalized
+first, since Diff3D stores the rotation as Euler angles; a camera aimed by
+`target` and `up` has both rotated about its position. Raises `ArgumentError`
+for a zero or non-finite `q`.
+"""
+function apply_quaternion!(obj::AbstractObject3D, q::Quaternion)
+    rotation = _validated_object_quaternion(q, "apply_quaternion!")
+    _validate_object_transform(obj)
+    return _set_object_quaternion!(obj, quat_multiply(rotation, _object_quaternion(obj)))
 end
 
 """

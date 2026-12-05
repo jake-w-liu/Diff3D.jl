@@ -195,7 +195,7 @@ function _web_output_color_space_id(output_color_space::Symbol)
 end
 
 function _validate_webgl_export_case(case::WebGLExportCase)
-    _validated_scene_color(case.scene.background, "Scene background")
+    _validated_scene_color(getfield(case.scene, :background), "Scene background")
     _validate_fog(case.scene.fog)
     _web_case_vec3(case.target, "target")
     _web_case_positive(case.radius, "radius")
@@ -207,7 +207,8 @@ function _validate_webgl_export_case(case::WebGLExportCase)
     _web_output_color_space_id(case.output_color_space)
     _web_validate_case_clipping_planes(case.clipping_planes)
     _web_validate_camera(case.camera)
-    foreach(clip -> _require_normal_blend_clip(clip, "the WebGL export"), case.animations)
+    foreach(_require_web_exportable_clip, case.animations)
+    foreach(_web_validate_pivot_tracks, case.animations)
     traverse(case.scene, o -> (o isa Union{LineObject,LineSegments,LineLoop,PointsObject} || (o isa InstancedMesh && !_instanced_triangle_drawable(o))) && o.cast_shadow && throw(ArgumentError("WebGL export does not support shadow-casting lines or points (cast_shadow=true); the CPU renderers draw them into shadow maps")))
     return nothing
 end
@@ -815,8 +816,24 @@ _web_material_glossiness_packed(mat) =
     _web_material_glossiness_texture(mat) === _web_material_specular_color_texture(mat)
 _web_material_anisotropy_texture(mat) =
     hasproperty(mat, :anisotropy_map) && getproperty(mat, :anisotropy_map) isa Texture ? getproperty(mat, :anisotropy_map) : nothing
-_web_material_env_texture(mat) =
-    hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa CubeTexture ? getproperty(mat, :envmap) : nothing
+function _web_material_env_texture(mat)
+    hasproperty(mat, :envmap) || return nothing
+    env = getproperty(mat, :envmap)
+    env isa CubeTexture && return env
+    # A rotated scene environment (`_prepare_scene_environment!`).
+    env isa _RotatedEnvironmentMap && return env.cube
+    return nothing
+end
+# A Lambert/Phong scene environment (`_SceneIrradiance`) and its PMREM atlas.
+function _web_material_irradiance(mat)
+    hasproperty(mat, :envmap) || return nothing
+    env = getproperty(mat, :envmap)
+    return env isa _SceneIrradiance ? env : nothing
+end
+function _web_material_irradiance_texture(mat)
+    irradiance = _web_material_irradiance(mat)
+    return irradiance === nothing ? nothing : _cube_uv_texture(irradiance.map)
+end
 function _web_material_clipping_planes(mat)
     hasproperty(mat, :clipping_planes) || return _NO_PLANES
     planes = getproperty(mat, :clipping_planes)
@@ -1257,11 +1274,13 @@ _web_material_depth_test(mat) =
 _web_material_depth_write(mat) =
     hasproperty(mat, :depth_write) ? Bool(getproperty(mat, :depth_write)) : true
 function _web_material_depth_near(mat)
+    mat isa MeshDistanceMaterial && return mat.near_distance
     mat isa MeshDepthMaterial || return 0.1
     near, _ = _validated_depth_material_params(mat.near, mat.far)
     return near
 end
 function _web_material_depth_far(mat)
+    mat isa MeshDistanceMaterial && return mat.far_distance
     mat isa MeshDepthMaterial || return 100.0
     _, far = _validated_depth_material_params(mat.near, mat.far)
     return far
@@ -1591,6 +1610,7 @@ function _web_register_material_textures!(registry::_WebTextureRegistry, mat)
     _web_register_texture!(registry, _web_material_specular_intensity_texture(mat))
     _web_register_texture!(registry, _web_material_specular_color_texture(mat))
     _web_register_texture!(registry, _web_material_anisotropy_texture(mat))
+    _web_register_texture!(registry, _web_material_irradiance_texture(mat))
     return nothing
 end
 
@@ -2441,6 +2461,30 @@ function _web_memo_world_matrix!(worlds::IdDict{AbstractObject3D,Mat4{Float64}},
     return world
 end
 
+# The viewer composes a node's matrix as T(basePosition) R S. A node with a
+# three.js `pivot` exports the translation of its local matrix,
+# position + pivot - R S pivot (Object3D.updateMatrix), which gives the same
+# matrix; `_web_validate_pivot_tracks` refuses animating its transform.
+function _web_base_position(obj::AbstractObject3D)
+    _object_pivot(obj) === nothing && return get_position(obj)
+    local_matrix = compute_local_matrix(obj)
+    return Vec3(local_matrix.e[13], local_matrix.e[14], local_matrix.e[15])
+end
+
+# An animated position, rotation or scale would move a pivoted node's
+# translation every frame, which the viewer's T R S composition cannot follow.
+function _web_validate_pivot_tracks(clip)
+    for track in clip.tracks
+        target = hasproperty(track, :target) ? track.target : nothing
+        target isa AbstractObject3D && hasproperty(track, :property) || continue
+        _object_pivot(target) === nothing && continue
+        track.property in (:position, :rotation, :quaternion, :scale) &&
+            throw(ArgumentError("WebGL export cannot animate the $(track.property) of an object " *
+                                "with a pivot (clip $(repr(clip.name))); the CPU renderers can"))
+    end
+    return nothing
+end
+
 function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
                               worlds::IdDict{AbstractObject3D,Mat4{Float64}}=
                                   IdDict{AbstractObject3D,Mat4{Float64}}())
@@ -2459,7 +2503,7 @@ function _web_write_bone_json(io::IO, bone::Bone, num_buf::Vector{UInt8},
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_matrix, num_buf)
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(bone), num_buf)
+    _js_write_vec(io, _web_base_position(bone), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")
@@ -2754,6 +2798,8 @@ function _web_material_type(mat)
     mat isa MeshDepthMaterial && return "depth"
     mat isa MeshToonMaterial && return "toon"
     mat isa MeshMatcapMaterial && return "matcap"
+    mat isa ShadowMaterial && return "shadow"
+    mat isa MeshDistanceMaterial && return "distance"
     mat isa MeshLambertMaterial && return "lambert"
     mat isa MeshPhongMaterial && return "phong"
     return "lit"
@@ -2796,7 +2842,7 @@ function _web_write_transform_node_json(io::IO, obj::AbstractObject3D,
     write(io, ",\"parentMatrix\":")
     _js_write_mat(io, parent_world, num_buf)
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(obj), num_buf)
+    _js_write_vec(io, _web_base_position(obj), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")
@@ -3002,6 +3048,13 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     mat = obj.material
     mat isa ShaderMaterial &&
         throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
+    # The CPU renderers draw ShadowMaterial and MeshDistanceMaterial only on
+    # meshes, skinned meshes and triangle instanced meshes.
+    mat isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+        (mode != "triangles" || wireframe || !_fragment_material_drawable(obj) ||
+         !_fragment_material_drawable(transform_obj)) &&
+        _throw_fragment_material_object(mat,
+            _fragment_material_drawable(transform_obj) ? obj : transform_obj)
     # Validate before writing so positional constructors cannot cause a partial
     # JSON object when they bypass the keyword-constructor checks.
     hasproperty(mat, :side) && _validated_material_side(getproperty(mat, :side))
@@ -3130,7 +3183,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         write(io, ']')
     end
     write(io, ",\"basePosition\":")
-    _js_write_vec(io, get_position(transform_obj), num_buf)
+    _js_write_vec(io, _web_base_position(transform_obj), num_buf)
     write(io, ",\"baseEuler\":")
     _js_write_vec(io, Vec3(rot.x, rot.y, rot.z), num_buf)
     write(io, ",\"baseEulerOrder\":")
@@ -3145,6 +3198,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_depth_near(mat), num_buf)
     write(io, ",\"depthFar\":")
     _js_write_num(io, _web_material_depth_far(mat), num_buf)
+    if mat isa MeshDistanceMaterial
+        write(io, ",\"distanceRef\":")
+        _js_write_vec(io, mat.reference_position, num_buf)
+    end
     write(io, ",\"depthPacking\":")
     _js_write_str(io, _web_material_depth_packing(mat))
     write(io, ",\"depthPackingMode\":")
@@ -3167,6 +3224,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, _web_material_depth_test(mat) ? "true" : "false")
     write(io, ",\"depthWrite\":")
     write(io, _web_material_depth_write(mat) ? "true" : "false")
+    _web_write_material_state(io, blend_material, num_buf)
     write(io, ",\"clippingPlanes\":[")
     for (i, plane) in enumerate(_web_material_clipping_planes(mat))
         i == 1 || write(io, ',')
@@ -3266,6 +3324,29 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, ",\"envTexture\":")
     _web_write_env_or_ref_json(io, _web_material_env_texture(mat), num_buf,
                                env_texture_registry)
+    if hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa _RotatedEnvironmentMap
+        # three.js envMapRotation (WebGLMaterials.js:245): the transpose of the
+        # rotation, column-major as uniformMatrix3fv reads it (the rows of R).
+        r = getproperty(mat, :envmap).rotation
+        write(io, ",\"envRotation\":")
+        _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
+    end
+    irradiance = _web_material_irradiance(mat)
+    if irradiance !== nothing
+        # Lambert/Phong under scene.environment: the PMREM atlas, CUBEUV_MAX_MIP,
+        # envMapIntensity and envMapRotation (transposed, column-major).
+        write(io, ",\"envIrradianceTexture\":")
+        _web_write_texture_or_ref_json(io, _cube_uv_texture(irradiance.map), num_buf,
+                                       texture_registry)
+        write(io, ",\"envIrradiance\":{\"intensity\":")
+        _js_write_num(io, irradiance.intensity, num_buf)
+        write(io, ",\"maxMip\":")
+        _web_print_int(io, irradiance.map.lod_max)
+        r = irradiance.rotation
+        write(io, ",\"rotation\":")
+        _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
+        write(io, '}')
+    end
     write(io, ",\"emissive\":")
     _js_write_color(io, _web_material_emissive_color(mat), num_buf)
     write(io, ",\"emissiveIntensity\":")
@@ -3280,6 +3361,15 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_metalness(mat), num_buf)
     write(io, ",\"envMapIntensity\":")
     _js_write_num(io, _web_material_env_intensity(mat), num_buf)
+    env_rotation = _web_material_env_map_rotation(mat)
+    if env_rotation !== nothing
+        write(io, ",\"envMapRotation\":[")
+        for (i, value) in enumerate(env_rotation)
+            i == 1 || write(io, ',')
+            _js_write_num(io, value, num_buf)
+        end
+        write(io, ']')
+    end
     if _material_bump_active(mat)
         write(io, ",\"bumpScale\":")
         _js_write_num(io, mat.bump_scale, num_buf)
@@ -3593,6 +3683,10 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
     ancestor_ids = Int[]
     ancestor_visibility = Bool[]
     lod_path = Tuple{Int,Int}[]
+    # three.js Scene.environment (WebGLRenderer.js:2205-2210, :2736-2740).
+    environment = root isa Scene ? _scene_render_environment(root) : nothing
+    environment_intensity = root isa Scene ? _scene_environment_intensity(root) : 1.0
+    irradiance = environment === nothing ? nothing : _LazySceneIrradiance(root, nothing)
     function visit(obj::AbstractObject3D, parent_world::Mat4, managed_visibility::Bool=false,
                    ancestor_forced::Bool=false)
         obj_visible = managed_visibility || is_visible(obj)
@@ -3624,7 +3718,9 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
             return
         end
         emit_drawable(drawable, drawable_world; kwargs...) =
-            emit(drawable, drawable_world; kwargs..., parent_world=parent_world)
+            emit(_web_environment_drawable(drawable, environment, environment_intensity,
+                                           irradiance),
+                 drawable_world; kwargs..., parent_world=parent_world)
         if obj isa Mesh || obj isa SkinnedMesh
             if material_wireframe(obj.material)
                 emit_drawable(obj, world; mode="lines", wireframe=true,
@@ -3691,7 +3787,8 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
                                       visibility_extra_value=obj_visible,
                                       lod_path=lod_path)
                     else
-                        ov = ic === nothing ? nothing :
+                        # shadow.glsl.js reads no vertex or instance colour.
+                        ov = (ic === nothing || obj.material isa ShadowMaterial) ? nothing :
                              _web_color_mul(_web_material_color(obj.material), ic)
                         emit_drawable(obj, parent * im; mode=draw_mode,
                                       color_override=ov,
@@ -3790,6 +3887,19 @@ function _web_visit_drawables(emit::F, root::AbstractObject3D,
     return nothing
 end
 
+# The drawable as the viewer draws it under the scene environment: a render
+# proxy whose Standard/Physical material carries the environment, or whose
+# Lambert/Phong material carries its irradiance, as the CPU renderers'
+# `_prepare_scene_environment!` builds.
+function _web_environment_drawable(drawable, environment, intensity::Float64, irradiance)
+    environment === nothing && return drawable
+    hasproperty(drawable, :material) || return drawable
+    material = getproperty(drawable, :material)
+    material isa AbstractMaterial || return drawable
+    replaced = _scene_environment_material(material, environment, intensity, irradiance)
+    return replaced === material ? drawable : _with_object_material(drawable, replaced)
+end
+
 function _web_collect_drawables(root::AbstractObject3D,
                                 force_ids::Set{Int}=_WEB_EMPTY_ID_SET,
                                 camera_distance::Real=0.0;
@@ -3847,6 +3957,9 @@ function _web_track_property_name(prop::Symbol)
     prop === :gradient_steps && return "toonSteps"
     prop === :near && return "depthNear"
     prop === :far && return "depthFar"
+    prop === :near_distance && return "depthNear"
+    prop === :far_distance && return "depthFar"
+    prop === :reference_position && return "distanceRef"
     prop === :specular && return "specularColor"
     prop === :emissive_intensity && return "emissiveIntensity"
     prop === :ao_map_intensity && return "aoIntensity"
@@ -4433,7 +4546,8 @@ function _web_write_case_json_parts(io::IO, case::WebGLExportCase,
     write(io, ",\"subtitle\":")
     _js_write_str(io, case.subtitle)
     write(io, ",\"background\":")
-    _js_write_color(io, case.scene.background, num_buf)
+    _js_write_color(io, _scene_clear_color(case.scene), num_buf)
+    _web_write_background_texture_json(io, case.scene, num_buf)
     write(io, ",\"fog\":")
     write(io, _web_fog_json(case.scene.fog))
     write(io, ",\"target\":")
@@ -4703,7 +4817,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                extra_rewrites=(), chrome::Bool=true,
                                render_order::Bool=false,
                                material_features::Bool=false,
-                               viewer_features=_WEB_NO_VIEWER_FEATURES)
+                               basic_specular_map::Bool=false,
+                               env_map_rotation::Bool=false,
+                               phong_specular_strength::Bool=false,
+                               viewer_features=_WEB_NO_VIEWER_FEATURES,
+                               material_state::Bool=false)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
@@ -6436,11 +6554,26 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     all_rewrites = isempty(extra_rewrites) ? rewrites : (rewrites..., extra_rewrites...)
     render_order && (all_rewrites = (all_rewrites..., _WEB_RENDER_ORDER_REWRITES...))
     material_features &&
-        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_FEATURE_REWRITES...))
+        (all_rewrites = (all_rewrites...,
+                         _web_material_feature_rewrites(basic_specular_map,
+                                                        env_map_rotation)...))
+    env_map_rotation &&
+        (all_rewrites = (all_rewrites..., _WEB_ENV_MAP_ROTATION_REWRITES...))
+    phong_specular_strength &&
+        (all_rewrites = (all_rewrites..., _WEB_PHONG_SPECULAR_STRENGTH_REWRITES...))
+    material_state &&
+        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
     viewer_features.light_probes &&
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
         (all_rewrites = (all_rewrites..., _WEB_SHADOW_SETTING_REWRITES...))
+    get(viewer_features, :shadow_material, false) &&
+        (all_rewrites = (all_rewrites...,
+                         _web_shadow_material_rewrites(viewer_features.shadow_settings)...))
+    get(viewer_features, :distance_material, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_DISTANCE_MATERIAL_REWRITES...))
+    get(viewer_features, :point_shadows, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_POINT_SHADOW_CELL_REWRITES...))
     viewer_features.camera_offsets &&
         (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
     viewer_features.srgb_textures &&
@@ -6455,6 +6588,14 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
     get(viewer_features, :zero_length_clips, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
+    get(viewer_features, :pingpong_finish, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_PINGPONG_FINISH_REWRITES...))
+    get(viewer_features, :environment_rotation, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_ENVIRONMENT_ROTATION_REWRITES...))
+    get(viewer_features, :background_texture, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_BACKGROUND_TEXTURE_REWRITES...))
+    get(viewer_features, :scene_irradiance, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_SCENE_IRRADIANCE_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6524,6 +6665,223 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "uniform3v(p,\"uCamera\",state.eye);" =>
         "uniform3v(p,\"uCamera\",state.eye); uniform3v(p,\"uClassicEnvCamera\",state.eye);",
 )
+
+# gl.depthFunc values of `_DEPTH_FUNCS` (NEVER, ALWAYS, LESS, LEQUAL, EQUAL,
+# GEQUAL, GREATER, NOTEQUAL), as WebGLState.setFunc maps three.js's constants.
+const _WEB_GL_DEPTH_FUNCS = (0x0200, 0x0207, 0x0201, 0x0203, 0x0202, 0x0206, 0x0204, 0x0205)
+
+# Whether a material's MaterialState draws as the default state does: every
+# field but `name`, which does not render, equals the default (fog off for the
+# materials three.js gives no fog).
+function _web_material_state_renders_default(mat)
+    mat isa AbstractMaterial || return true
+    s = material_state(mat)
+    d = mat isa Union{MeshNormalMaterial,MeshDepthMaterial} ? _NO_FOG_MATERIAL_STATE :
+        _DEFAULT_MATERIAL_STATE
+    return s.visible == d.visible && s.tone_mapped == d.tone_mapped &&
+           s.color_write == d.color_write && s.depth_func === d.depth_func &&
+           s.polygon_offset == d.polygon_offset &&
+           (!s.polygon_offset || (s.polygon_offset_factor == 0 && s.polygon_offset_units == 0)) &&
+           s.shadow_side === d.shadow_side && s.clip_intersection == d.clip_intersection &&
+           s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog
+end
+
+# The material state the viewer applies per draw (`_WEB_MATERIAL_STATE_REWRITES`),
+# written only for a material whose state does not draw as the default, so other
+# exports keep their data byte for byte.
+function _web_write_material_state(io::IO, mat, num_buf)
+    _web_material_state_renders_default(mat) && return nothing
+    s = material_state(mat)
+    s.visible || write(io, ",\"materialVisible\":false")
+    write(io, ",\"materialState\":{\"depthFunc\":")
+    _web_print_int(io, Int(_WEB_GL_DEPTH_FUNCS[findfirst(==(s.depth_func), _DEPTH_FUNCS)]))
+    write(io, ",\"colorWrite\":", s.color_write ? "true" : "false")
+    if s.polygon_offset
+        write(io, ",\"polygonOffset\":[")
+        _js_write_num(io, s.polygon_offset_factor, num_buf)
+        write(io, ',')
+        _js_write_num(io, s.polygon_offset_units, num_buf)
+        write(io, ']')
+    end
+    write(io, ",\"toneMapped\":", s.tone_mapped ? "true" : "false")
+    write(io, ",\"fog\":", s.fog && !(mat isa Union{MeshNormalMaterial,MeshDepthMaterial}) ? "true" : "false")
+    write(io, ",\"dithering\":", _material_dithers(mat) ? "true" : "false")
+    if s.shadow_side !== nothing
+        write(io, ",\"shadowSide\":")
+        _js_write_str(io, String(s.shadow_side))
+    end
+    write(io, ",\"clipShadows\":", s.clip_shadows ? "true" : "false")
+    write(io, ",\"clipIntersection\":", s.clip_intersection ? "true" : "false")
+    write(io, '}')
+    return nothing
+end
+
+# A node's material or material array (a function barrier: no per-node tuple).
+function _web_material_slot_has_state(mats::AbstractVector)
+    for m in mats
+        _web_material_state_renders_default(m) || return true
+    end
+    return false
+end
+_web_material_slot_has_state(mat) = !_web_material_state_renders_default(mat)
+
+# Whether any node of the export cases, visible or not (including LOD levels),
+# has a material whose state needs `_WEB_MATERIAL_STATE_REWRITES`.
+function _web_node_has_material_state(node::AbstractObject3D)
+    hasproperty(node, :material) &&
+        _web_material_slot_has_state(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_has_material_state(level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_has_material_state(child) && return true
+    end
+    return false
+end
+
+# Viewer code for MaterialState (WebGLState.setMaterial and the material
+# shader chunks): the depth function, colour mask and polygon offset of each
+# draw (restored after it), per-material tone mapping, fog and dithering
+# (tonemapping_fragment, fog_fragment, dithering_pars_fragment.glsl.js with
+# common.glsl.js rand), invisible materials, clipIntersection for the material
+# planes, and shadowSide and clipShadows in the dynamic shadow pass. Spliced in
+# only for exports that use it, so other pages stay byte for byte.
+const _WEB_MATERIAL_STATE_REWRITES = (
+    "vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;" =>
+        "uniform float uMatToneMapped,uMatFog,uMatDither; vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;",
+    "vec3 fogOutput(vec3 c,float d){ return mix(outputColor(toneMap(c)),uFogColor,fogFactor(d)); }" =>
+        "highp float ditherRand(const in vec2 uv){ const highp float a=12.9898, b=78.233, c=43758.5453; highp float dt=dot(uv.xy,vec2(a,b)), sn=mod(dt,3.141592653589793); return fract(sin(sn)*c); } " *
+        "vec3 fogOutput(vec3 c,float d){ vec3 o=mix(outputColor(toneMap(c)),uFogColor,uMatFog>0.5?fogFactor(d):0.0); if(uMatDither>0.5){ vec3 s=vec3(0.25/255.0,-0.25/255.0,0.25/255.0); o+=mix(2.0*s,-2.0*s,ditherRand(gl_FragCoord.xy)); } return o; }",
+    "bool clipped(vec3 p){ for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
+        "uniform int uClipIntersectFrom; bool clipped(vec3 p){ bool inter=uClipIntersectFrom<uClipCount; for(int i=0;i<MAX_CLIP;i++){ if(i>=uClipCount) break; vec4 pl=uClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
+    "function objectVisibleInCase(o,lod){ if(o.instanceCount===0||" =>
+        "function objectVisibleInCase(o,lod){ if(o.materialVisible===false||o.instanceCount===0||",
+    "  function draw(o,state,light,clip,fg,tm){" =>
+        "  // A clipIntersection material's planes follow the renderer planes in the uniform array.\n" *
+        "  function clipIntersectFrom(o,clip,objClip){ const s=o.materialState; return s&&s.clipIntersection&&objClip.count-clip.count>1?clip.count:objClip.count; }\n" *
+        "  function applyMaterialState(p,o){ const s=o.materialState; uniform1f(p,\"uMatToneMapped\",s&&s.toneMapped===false?0:1); uniform1f(p,\"uMatFog\",s&&s.fog===false?0:1); uniform1f(p,\"uMatDither\",s&&s.dithering?1:0); if(!s) return; gl.depthFunc(s.depthFunc); if(s.colorWrite===false) gl.colorMask(false,false,false,false); if(s.polygonOffset&&(o.mode===\"triangles\"||o.mode===\"sprite\")){ gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(s.polygonOffset[0],s.polygonOffset[1]); } }\n" *
+        "  function resetMaterialState(o){ if(!o.materialState) return; gl.depthFunc(gl.LEQUAL); gl.colorMask(true,true,true,true); gl.disable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(0,0); }\n" *
+        "  function applyShadowSide(o){ const s=o.materialState; if(!(s&&s.shadowSide)) return applySide(o); const view=Object.create(o); view.side=s.shadowSide; applySide(view); }\n" *
+        "  function shadowClipping(o,clip){ const s=o.materialState; return s&&s.clipShadows===false?clip:objectClipping(o,clip); }\n" *
+        "  function draw(o,state,light,clip,fg,tm){",
+    "linkedProgramInfo(p);\n    useProgram(p);\n" =>
+        "linkedProgramInfo(p);\n    useProgram(p);\n    applyMaterialState(p,o);\n",
+    "uniform1i(p,\"uClipCount\",objClip.count);" =>
+        "uniform1i(p,\"uClipCount\",objClip.count); uniform1i(p,\"uClipIntersectFrom\",clipIntersectFrom(o,clip,objClip));",
+    "gl.drawElements(mode,o.count,o.indexType,offset);\n    }\n  }\n  const nav=document" =>
+        "gl.drawElements(mode,o.count,o.indexType,offset);\n    }\n    resetMaterialState(o);\n  }\n  const nav=document",
+    "if(o.mode!==\"triangles\"||o.castShadow!==true) return; applySide(o);" =>
+        "if(o.mode!==\"triangles\"||o.castShadow!==true) return; applyShadowSide(o);",
+    "const objClip=objectClipping(o,clip||{count:0,planes:new Array(16).fill(0)}); uniform1i(p,\"uShadowClipCount\",objClip.count);" =>
+        "const baseClip=clip||{count:0,planes:new Array(16).fill(0)}, objClip=shadowClipping(o,baseClip); uniform1i(p,\"uShadowClipCount\",objClip.count); uniform1i(p,\"uShadowClipIntersectFrom\",clipIntersectFrom(o,baseClip,objClip));",
+    "bool shadowDepthClipped(vec3 p){ for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
+        "uniform int uShadowClipIntersectFrom; bool shadowDepthClipped(vec3 p){ bool inter=uShadowClipIntersectFrom<uShadowClipCount; for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uShadowClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
+)
+
+# `_WEB_MATERIAL_FEATURE_REWRITES` with its replacement text adjusted for two
+# optional features, so exports without them keep the group as it was:
+# - `basic_specular`: MeshBasic's env term takes the specular map's red channel
+#   as specularStrength (specularmap_fragment.glsl.js, envmap_fragment.glsl.js),
+#   as the lit path's `classicEnv` already does;
+# - `env_rotation`: the classic env ray is rotated by uEnvMapRotation before the
+#   cube-map x mirror (envmap_fragment.glsl.js:39).
+function _web_material_feature_variant(basic_specular::Bool, env_rotation::Bool)
+    edits = Pair{String,String}[]
+    basic_specular && push!(edits,
+        "bc=classicEnvRay(bc,vClassicReflect,1.0);" =>
+            "bc=classicEnvRay(bc,vClassicReflect,uUseSpecularColorMap>0.5?colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).r:1.0);")
+    env_rotation && push!(edits,
+        "vec3 e=envColor(vec3(-d.x,d.y,d.z),0.0);" =>
+            "vec3 rd=uEnvMapRotation*d; vec3 e=envColor(vec3(-rd.x,rd.y,rd.z),0.0);")
+    for edit in edits
+        hits = count(r -> last(r) isa AbstractString && occursin(first(edit), last(r)),
+                     _WEB_MATERIAL_FEATURE_REWRITES)
+        hits == 1 || error("viewer material-feature edit matches $hits rewrites: $(first(edit))")
+    end
+    return map(_WEB_MATERIAL_FEATURE_REWRITES) do rewrite
+        replacement = last(rewrite)
+        replacement isa AbstractString || return rewrite
+        return first(rewrite) => foldl(replace, edits; init=replacement)
+    end
+end
+
+const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR = _web_material_feature_variant(true, false)
+const _WEB_MATERIAL_FEATURE_REWRITES_ENV_ROTATION = _web_material_feature_variant(false, true)
+const _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR_ENV_ROTATION = _web_material_feature_variant(true, true)
+
+_web_material_feature_rewrites(basic_specular::Bool, env_rotation::Bool) =
+    basic_specular ?
+        (env_rotation ? _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR_ENV_ROTATION :
+                        _WEB_MATERIAL_FEATURE_REWRITES_BASIC_SPECULAR) :
+        (env_rotation ? _WEB_MATERIAL_FEATURE_REWRITES_ENV_ROTATION :
+                        _WEB_MATERIAL_FEATURE_REWRITES)
+
+# Environment-map rotation (three.js envMapRotation), for exports with a
+# material that has an environment map and a non-zero rotation. Every env
+# lookup direction is multiplied by the uploaded matrix (envmap_fragment.glsl.js:39,
+# envmap_physical_pars_fragment.glsl.js getIBLIrradiance/getIBLRadiance); the
+# classic ray's rotation is in `_web_material_feature_variant`. The transmission
+# stand-in `behind` is not an env lookup in three.js (it samples the
+# transmission render target), so it stays unrotated.
+const _WEB_ENV_MAP_ROTATION_REWRITES = (
+    "  vec3 envColor(vec3 dir,float rough){ if(" =>
+        "  uniform mat3 uEnvMapRotation;\n  vec3 envColor(vec3 dir,float rough){ if(",
+    "uUseEnvMap*envColor(normalize(mix(reflect(-v,n),n," =>
+        "uUseEnvMap*envColor(uEnvMapRotation*normalize(mix(reflect(-v,n),n,",
+    "uUseEnvMap*PI_*envColor(n,1.0)" =>
+        "uUseEnvMap*PI_*envColor(uEnvMapRotation*n,1.0)",
+    "uUseEnvMap*envColor(normalize(mix(reflect(-v,clearcoatN),clearcoatN," =>
+        "uUseEnvMap*envColor(uEnvMapRotation*normalize(mix(reflect(-v,clearcoatN),clearcoatN,",
+    "uniform1f(p,\"uLightMapIntensity\",o.lightMapIntensity==null?1:o.lightMapIntensity);" =>
+        "uniform1f(p,\"uLightMapIntensity\",o.lightMapIntensity==null?1:o.lightMapIntensity); uniformMat3(p,\"uEnvMapRotation\",o.envMapRotation||IDENTITY3);",
+)
+
+# The column-major matrix the viewer multiplies env lookup directions by, or
+# `nothing` when the material samples its environment map unrotated.
+function _web_material_env_map_rotation(mat)
+    mat isa AbstractMaterial && hasfield(typeof(mat), :env_map_rotation) || return nothing
+    _envmap_field(mat) === nothing && return nothing
+    rotation = mat.env_map_rotation
+    _check_stored_env_map_rotation(rotation)
+    _env_map_rotation_active(rotation) || return nothing
+    return _env_map_rotation_matrix(rotation)
+end
+
+# MeshPhong's specular map scales the highlight by its red channel alone
+# (specularmap_fragment.glsl.js; lights_phong_pars_fragment.glsl.js:20), as the
+# CPU renderers do (`_phong_mapped_specular`). A specular map packed with the
+# glossiness map (KHR_materials_pbrSpecularGlossiness, `glossinessPacked`)
+# keeps its RGB specular colour. Spliced only for exports with such a
+# MeshPhong, so every other export keeps its page.
+const _WEB_PHONG_SPECULAR_STRENGTH_REWRITES = (
+    "vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap);" =>
+        "vec4 specularTexel=colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace); vec3 specColor=uSpecularColor*mix(vec3(1.0),uMaterialMode==7&&uUseGlossinessMap<0.5?specularTexel.rrr:specularTexel.rgb,uUseSpecularColorMap);",
+)
+
+_web_phong_specular_strength(mat) =
+    mat isa MeshPhongMaterial && mat.specular_map isa Texture &&
+    !_web_material_glossiness_packed(mat)
+
+_web_basic_specular_env(mat) =
+    mat isa MeshBasicMaterial && mat.specular_map isa Texture &&
+    _web_material_env_combine(mat) != 0
+
+# Whether any node of a scene, visible or not (including LOD levels), carries a
+# material for which `predicate` holds. The walk creates no objects.
+function _web_node_any_material(predicate, node::AbstractObject3D)
+    hasproperty(node, :material) && predicate(getproperty(node, :material)) && return true
+    if node isa LOD
+        for level in node.levels
+            _web_node_any_material(predicate, level.object) && return true
+        end
+    end
+    for child in get_children(node)
+        _web_node_any_material(predicate, child) && return true
+    end
+    return false
+end
 
 # Whether a material needs `_WEB_MATERIAL_FEATURE_REWRITES`: exactly the
 # materials for which `_web_write_drawable_json` writes a blend, premultiply,
@@ -6804,6 +7162,21 @@ const _WEB_BEZIER_TRACK_REWRITES = (
         "if(tr.interpolation===\"step\") return tr.values.slice(i*stride,i*stride+stride); if(tr.interpolation===\"bezier\") return bezierSample(tr,stride,i,t);",
 )
 
+# On the frame where a clamped pingpong clip finishes, three.js mirrors the held
+# time by the finishing step's loop count, the frames after it by the count from
+# before the final wrap (AnimationAction.js:815-856; _animation_loop_time with
+# `previous`). The player passes each case's previous frame time to clipTime;
+# only pages with such a clip get it, so other pages keep their bytes.
+const _WEB_PINGPONG_FINISH_REWRITES = (
+    "  function clipTime(clip,t){ const d=clip.duration||0," =>
+        "  function clipFinished(clip,t){ const d=clip.duration||0, x=t*(clip.timeScale==null?1:clip.timeScale), reps=clip.repetitions==null?-1:clip.repetitions; if(x===0||reps<0||!(d>0)||(x>=0&&x<d)) return false; const q=Math.floor(x/d), ld=Math.max(-9007199254740992,Math.min(9007199254740992,q)); return reps-((x>0?0:-1)+Math.abs(ld))<=0; }\n" *
+        "  function clipTime(clip,t,prev){ const d=clip.duration||0,",
+    "const kept=(x>0?Math.max(reps,1):reps)-1;" =>
+        "const kept=prev!==undefined&&!clipFinished(clip,prev)?lc:(x>0?Math.max(reps,1):reps)-1;",
+    "  function applyAnimations(c,t){ " => "  function applyAnimations(c,t){ const prevT=c.prevAnimTime; c.prevAnimTime=t; ",
+    "const ct=clipTime(clip,t)," => "const ct=clipTime(clip,t,prevT),",
+)
+
 # A zero-length clip with finite repetitions finishes on its first frame
 # (AnimationAction._updateTime; _animation_loop_time): disabled, or held at time
 # 0 when clamped.
@@ -6811,15 +7184,221 @@ const _WEB_ZERO_LENGTH_CLIP_REWRITES = (
     "if(d<=0) return 0; let time=x" => "if(d<=0) return reps>=0&&!clamp?null:0; let time=x",
 )
 
+# ShadowMaterial (shadow.glsl.js), for exports that use it: material mode 8
+# draws `color` with alpha `opacity * (1 - getShadowMask())`, the mask being the
+# product of the object's shadow lookups (shadowmask_pars_fragment.glsl.js), after
+# tone mapping, output encoding and fog as the other modes. shadow.glsl.js has no
+# clipping chunk, so the mode skips the clip test. With the shadow-setting group,
+# the normal-bias offset takes the interpolated normal, as render! does.
+function _web_shadow_material_rewrites(shadow_settings::Bool)
+    normal = shadow_settings ?
+        "vec3 shadowN=safeNormal(vNormal); if(!gl_FrontFacing) shadowN=-shadowN; gShadowN=shadowN; " : ""
+    return (
+        "void main(){ if(clipped(vWorld)) discard; vec2 uv=" =>
+            "void main(){ if(uMaterialMode!=8&&clipped(vWorld)) discard; vec2 uv=",
+        "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==1){" =>
+            "float viewDistance=max(-vViewZ,0.0); if(uMaterialMode==8){ " * normal *
+            "float shadowMask=1.0; if(uShadowCount>0) shadowMask*=shadowFor(uShadowKind[0],uShadowLightIndex[0],vWorld); " *
+            "if(uShadowCount>1) shadowMask*=shadowFor(uShadowKind[1],uShadowLightIndex[1],vWorld); " *
+            "gl_FragColor=vec4(fogOutput(uColor,viewDistance),uOpacity*(1.0-shadowMask)); return; } if(uMaterialMode==1){",
+        "(o.materialType===\"phong\"?7:0)" =>
+            "(o.materialType===\"phong\"?7:(o.materialType===\"shadow\"?8:0))",
+    )
+end
+
+# MeshDistanceMaterial (distance.glsl.js:32-54), for exports that use it:
+# material mode 9 writes vec4(d, 0, 0, 1), d the normalised distance of the
+# fragment's world position to `distanceRef` over [depthNear, depthFar], after
+# the clip test and the alpha test of map_fragment/alphamap_fragment/
+# alphatest_fragment on diffuseColor = vec4(1) (as mode 2 does for
+# MeshDepthMaterial with opacity 1), and before any lighting, tone mapping,
+# encoding or fog.
+const _WEB_DISTANCE_MATERIAL_REWRITES = (
+    "uniform float uOpacity,uAlphaTest," => "uniform vec3 uDistanceRef; uniform float uOpacity,uAlphaTest,",
+    "if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; }" =>
+        "if(depthAlpha<uAlphaTest) discard; gl_FragColor=depthColor(vViewZ); return; } if(uMaterialMode==9){ float distanceAlpha=mix(1.0,colorTex(uMap,uv,uMapColorSpace).a,uUseMap)*mix(1.0,texture2D(uAlphaMap,alphaUv).g,uUseAlphaMap); if(distanceAlpha<uAlphaTest) discard; gl_FragColor=vec4(clamp((length(vWorld-uDistanceRef)-uDepthNear)/(uDepthFar-uDepthNear),0.0,1.0),0.0,0.0,1.0); return; }",
+    "uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);" =>
+        "if(o.materialType===\"distance\"){ uniform1i(p,\"uMaterialMode\",9); uniform3v(p,\"uDistanceRef\",o.distanceRef); } uniform1f(p,\"uDepthNear\",o.depthNear==null?0.1:o.depthNear);",
+)
+
+# Point-light shadow lookups, for exports with a shadow-casting PointLight: the
+# six faces share one 4 x 2 atlas, and the bilinear depth taps and PCF offsets
+# of a lookup near a face edge were clamped to the whole atlas only, so they
+# read the neighbouring face's texels (a lit pixel on a face seam inside a
+# shadow). Each tap is clamped to the half-texel-inset cell of its face, as
+# the CPU lookup clamps to the face (shadows.jl `_shadow_lookup`) and a cube
+# face is sampled with clamp-to-edge.
+const _WEB_POINT_SHADOW_CELL_REWRITES = Tuple(
+    "float stored=shadowDepth$k(clamp(uv+off,0.0,1.0),vec2(uShadowTexel[$k]*0.25,uShadowTexel[$k]*0.5));" =>
+        "float stored=shadowDepth$k(clamp(uv+off,pointAtlasOffset(i)/vec2(4.0,2.0)+vec2(uShadowTexel[$k]*0.125,uShadowTexel[$k]*0.25),(pointAtlasOffset(i)+1.0)/vec2(4.0,2.0)-vec2(uShadowTexel[$k]*0.125,uShadowTexel[$k]*0.25)),vec2(uShadowTexel[$k]*0.25,uShadowTexel[$k]*0.5));"
+    for k in 0:1)
+
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
                                  srgb_textures=false, dfg_lut=false, normal_maps=false,
                                  three_tone_mapping=false, bezier_tracks=false,
-                                 zero_length_clips=false)
+                                 zero_length_clips=false, pingpong_finish=false,
+                                 shadow_material=false, distance_material=false,
+                                 point_shadows=false, environment_rotation=false,
+                                 background_texture=false, scene_irradiance=false)
+
+
+# cube_uv_reflection_fragment.glsl.js (getFace, getUV, bilinearCubeUV,
+# roughnessToMip, textureCubeUV) in GLSL ES 1.00, for the PMREM atlas the
+# export writes (`_cube_uv_texture`): CUBEUV_MAX_MIP is the `maxMip` argument
+# and the texel size follows from it as WebGLPrograms generateCubeUVSize derives
+# it. It holds no double quote, so it can sit inside the viewer's JS strings.
+const _WEB_CUBE_UV_GLSL =
+    "float cubeUVFace(vec3 d){ vec3 a=abs(d); if(a.x>a.z){ if(a.x>a.y) return d.x>0.0?0.0:3.0; return d.y>0.0?1.0:4.0; } if(a.z>a.y) return d.z>0.0?2.0:5.0; return d.y>0.0?1.0:4.0; } " *
+    "vec2 cubeUVCoord(vec3 d,float f){ vec2 uv; if(f==0.0) uv=vec2(d.z,d.y)/abs(d.x); else if(f==1.0) uv=vec2(-d.x,-d.z)/abs(d.y); else if(f==2.0) uv=vec2(-d.x,d.y)/abs(d.z); else if(f==3.0) uv=vec2(-d.z,d.y)/abs(d.x); else if(f==4.0) uv=vec2(-d.x,d.z)/abs(d.y); else uv=vec2(d.x,d.y)/abs(d.z); return 0.5*(uv+1.0); } " *
+    "vec3 cubeUVBilinear(sampler2D m,vec3 d,float mipInt,float maxMip){ float f=cubeUVFace(d); float filterInt=max(4.0-mipInt,0.0); mipInt=max(mipInt,4.0); float faceSize=exp2(mipInt); vec2 uv=cubeUVCoord(d,f)*(faceSize-2.0)+1.0; if(f>2.0){ uv.y+=faceSize; f-=3.0; } uv.x+=f*faceSize+filterInt*48.0; uv.y+=4.0*(exp2(maxMip)-faceSize); return texture2D(m,uv*vec2(1.0/(3.0*max(exp2(maxMip),112.0)),1.0/(4.0*exp2(maxMip)))).rgb; } " *
+    "float cubeUVMip(float r){ if(r>=0.8) return (1.0-r)/0.2-2.0; if(r>=0.4) return (0.8-r)*3.0/0.4-1.0; if(r>=0.305) return (0.4-r)/0.095+2.0; if(r>=0.21) return (0.305-r)/0.095+3.0; return -2.0*log2(1.16*r); } " *
+    "vec3 cubeUVTexture(sampler2D m,vec3 d,float r,float maxMip){ float mip=clamp(cubeUVMip(r),-2.0,maxMip); float mipF=fract(mip), mipInt=floor(mip); vec3 c0=cubeUVBilinear(m,d,mipInt,maxMip); if(mipF==0.0) return c0; return mix(c0,cubeUVBilinear(m,d,mipInt+1.0,maxMip),mipF); } "
+
+# Scene.environment on MeshLambertMaterial/MeshPhongMaterial (WebGLRenderer.js:
+# 2205-2210, :2736-2740; lights_fragment_maps.glsl.js, lights_fragment_end.glsl.js):
+# a drawable with `envIrradiance` adds PI · textureCubeUV(atlas, rotation · n, 1)
+# · intensity to the irradiance its indirect diffuse light is made of, so
+# ambient occlusion attenuates it. The atlas (`envIrradianceTexture`, a
+# texture field resolved and re-uploaded like the others) is bound to unit 5,
+# which only the roughness map and the matcap/gradient textures use, none of
+# which a Lambert or Phong material has. Only exports with a scene environment
+# get these rewrites.
+const _WEB_SCENE_IRRADIANCE_REWRITES = (
+    "  // An occluded sample passes no light" =>
+        "  uniform sampler2D uSceneIrrMap; uniform float uUseSceneIrr, uSceneIrrIntensity, uSceneIrrMaxMip; uniform mat3 uSceneIrrRotation;\n" *
+        "  " * _WEB_CUBE_UV_GLSL * "\n" *
+        "  vec3 sceneIrradiance(vec3 n){ if(uUseSceneIrr<0.5) return vec3(0.0); return 3.141592653589793*cubeUVTexture(uSceneIrrMap,uSceneIrrRotation*n,1.0,uSceneIrrMaxMip)*uSceneIrrIntensity; }\n" *
+        "  // An occluded sample passes no light",
+    "if(!physical) indirectDiffuse=irradiance*gDiffuse*RECIPROCAL_PI;" =>
+        "if(!physical) indirectDiffuse=(irradiance+sceneIrradiance(n))*gDiffuse*RECIPROCAL_PI;",
+    "\"anisotropyTexture\"];" => "\"anisotropyTexture\",\"envIrradianceTexture\"];",
+    "o.boneTex=o.textureSkin?makeBoneTexture(o):null;" =>
+        "o.boneTex=o.textureSkin?makeBoneTexture(o):null; o.envIrradianceTex=makeTexture(o.envIrradianceTexture);",
+    "function bindObjectTextures(o,objShadows){\n    if(o.mode===\"triangles\"){\n" =>
+        "function bindObjectTextures(o,objShadows){\n    if(o.mode===\"triangles\"){\n" *
+        "      if(o.envIrradianceTex) bindTextureUnit(5,gl.TEXTURE_2D,o.envIrradianceTex);\n",
+    "if(o.tex) uniform1i(p,\"uMap\",0);" =>
+        "uniform1f(p,\"uUseSceneIrr\",o.envIrradianceTex?1:0); if(o.envIrradianceTex){ uniform1i(p,\"uSceneIrrMap\",5); uniformMat3(p,\"uSceneIrrRotation\",o.envIrradiance.rotation); uniform1f(p,\"uSceneIrrIntensity\",o.envIrradiance.intensity); uniform1f(p,\"uSceneIrrMaxMip\",o.envIrradiance.maxMip); }\n      if(o.tex) uniform1i(p,\"uMap\",0);",
+)
+
+# Scene texture backgrounds (WebGLBackground.js, backgroundCube.glsl.js,
+# background.glsl.js): after each view's clear, a full-viewport triangle draws
+# the case's `backgroundTexture` with depth test and depth writes off. A cube
+# is sampled along the camera ray through the pixel (for an orthographic
+# camera, where that ray's line leaves the camera-centred unit box, the back
+# face three.js's BackSide box shows; pixels the box misses keep the clear
+# colour) times `rotation`; when blurred, its PMREM atlas `cubeUV` is sampled
+# with textureCubeUV at roughness `blurriness`. A texture is sampled at the
+# viewport coordinate through its UV transform.
+# Both are scaled by the intensity and tone mapped only when the texture is
+# not sRGB (material.toneMapped = getTransfer(colorSpace) !== SRGBTransfer).
+# Only exports with a texture background get these rewrites.
+const _WEB_BACKGROUND_TEXTURE_REWRITES = (
+    "  function initGLResources(){\n" =>
+        "  let backgroundProgram=null, backgroundQuad=null;\n" *
+        "  const BACKGROUND_VSH=\"attribute vec2 aPosition; varying vec2 vNdc; void main(){ vNdc=aPosition; gl_Position=vec4(aPosition,1.0,1.0); }\";\n" *
+        "  function backgroundFragmentShader(){ return \"#ifdef GL_FRAGMENT_PRECISION_HIGH\\nprecision highp float;\\n#else\\nprecision mediump float;\\n#endif\\n\"+\n" *
+        "    \"varying vec2 vNdc; uniform float uKind, uOrtho, uIntensity, uBlur, uCubeUVMaxMip, uSrgb, uToneMapped, uToneExposure; uniform int uToneMapping, uOutputColorSpace; uniform samplerCube uCube; uniform sampler2D uTex, uCubeUV; uniform mat4 uInvPV; uniform vec3 uEye, uForward; uniform mat3 uRot, uUvTransform;\"+\n" *
+        "    \"$(_WEB_CUBE_UV_GLSL)\"+\n" *
+        "    \"vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c; c*=uToneExposure; if(uToneMapping==2) c=c/(vec3(1.0)+c); else if(uToneMapping==3) c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); return clamp(c,0.0,1.0); }\"+\n" *
+        "    \"vec3 outputColor(vec3 c){ return uOutputColorSpace==1?mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)):c; }\"+\n" *
+        "    \"vec3 srgbToLinear(vec3 c){ return mix(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),step(vec3(0.04045),c)); }\"+\n" *
+        "    \"void main(){ vec3 c; if(uKind<1.5){ vec4 q=uInvPV*vec4(vNdc,-1.0,1.0); vec3 o=q.xyz/q.w-uEye, d=o; if(uOrtho>0.5){ vec3 f=uForward+vec3(1e-9)*vec3(equal(uForward,vec3(0.0))); vec3 t1=(vec3(-0.5)-o)/f, t2=(vec3(0.5)-o)/f, lo=min(t1,t2), hi=max(t1,t2); float tin=max(max(lo.x,lo.y),lo.z), tout=min(min(hi.x,hi.y),hi.z); if(tin>tout) discard; d=o+f*tout; } d=uRot*d;\"+\n" *
+        "    \" c=uBlur>0.0?cubeUVTexture(uCubeUV,d,uBlur,uCubeUVMaxMip):textureCube(uCube,d).rgb;\"+\n" *
+        "    \" } else { vec2 uv=(uUvTransform*vec3((vNdc+1.0)*0.5,1.0)).xy; c=texture2D(uTex,uv).rgb; } if(uSrgb>0.5) c=srgbToLinear(c); c*=uIntensity; if(uToneMapped>0.5) c=toneMap(c); gl_FragColor=vec4(outputColor(c),1.0); }\"; }\n" *
+        "  function drawBackgroundTexture(b,state,tm){\n" *
+        "    const cube=b.kind===\"cube\", blurred=cube&&!!b.cubeUV, ct=cube&&!blurred?makeCubeTexture(b.env):null, atlas=blurred?makeTexture(b.cubeUV):null, tex=cube?null:makeTexture(b.texture);\n" *
+        "    if(cube?(blurred?!atlas:!ct):!tex) return;\n" *
+        "    if(!backgroundProgram){ backgroundProgram=program(BACKGROUND_VSH,backgroundFragmentShader()); backgroundQuad=buf([-1,-1,3,-1,-1,3]); }\n" *
+        "    const p=backgroundProgram, v=state.view, ortho=!!(state.camera&&state.camera.type===\"orthographic\");\n" *
+        "    useProgram(p); setBlending(false); setDepthTest(false); setDepthMask(false);\n" *
+        "    initAttribs(); attrib(p,\"aPosition\",backgroundQuad,2); disableUnusedAttribs();\n" *
+        "    // The cube and 2D samplers stay on different units (WebGL rejects a draw whose samplers of\n" *
+        "    // two types share one).\n" *
+        "    uniform1i(p,\"uCube\",0); uniform1i(p,\"uTex\",1); uniform1i(p,\"uCubeUV\",2);\n" *
+        "    if(blurred) bindTextureUnit(2,gl.TEXTURE_2D,atlas); else if(cube) bindTextureUnit(0,gl.TEXTURE_CUBE_MAP,ct.texture); else { bindTextureUnit(1,gl.TEXTURE_2D,tex); uniformTexMatrix(p,\"uUvTransform\",b.texture); }\n" *
+        "    uniform1f(p,\"uKind\",cube?1:2); uniform1f(p,\"uOrtho\",ortho?1:0); uniform1f(p,\"uIntensity\",b.intensity); uniform1f(p,\"uBlur\",blurred?b.blurriness:0); uniform1f(p,\"uCubeUVMaxMip\",blurred?b.maxMip:0);\n" *
+        "    // The PMREM is linear (PMREMGenerator decodes an sRGB cube when it samples it).\n" *
+        "    const srgbSource=cube?(blurred?\"linear\":(b.env.faces[0]&&b.env.faces[0].colorspace)):b.texture.colorspace; uniform1f(p,\"uSrgb\",srgbSource===\"srgb\"?1:0);\n" *
+        "    uniform1f(p,\"uToneMapped\",b.toneMapped?1:0); uniform1i(p,\"uToneMapping\",tm.mode); uniform1f(p,\"uToneExposure\",tm.exposure); uniform1i(p,\"uOutputColorSpace\",tm.output);\n" *
+        "    uniformMat4(p,\"uInvPV\",M4.inv(M4.mul(state.proj,v))); uniform3v(p,\"uEye\",state.eye); uniform3v(p,\"uForward\",[-v[2],-v[6],-v[10]]);\n" *
+        "    uniformMat3(p,\"uRot\",b.rotation||[1,0,0,0,1,0,0,0,1]);\n" *
+        "    gl.drawArrays(gl.TRIANGLES,0,3); setDepthMask(true); setDepthTest(true);\n" *
+        "  }\n" *
+        "  function initGLResources(){\n    backgroundProgram=null; backgroundQuad=null;\n",
+    "  function resetTextureUploads(c){\n" =>
+        "  function resetTextureUploads(c){\n" *
+        "    const bt=c.backgroundTexture; if(bt){ if(bt.env) delete bt.env.__webglCubeTexture; if(bt.texture) delete bt.texture.__webglTexture; if(bt.cubeUV) delete bt.cubeUV.__webglTexture; }\n",
+    "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); currentDrawCamera=state.camera;" =>
+        "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); if(active.backgroundTexture) drawBackgroundTexture(active.backgroundTexture,state,tm); currentDrawCamera=state.camera;",
+)
+
+# The texture background of a case (`Scene.background` holding a Texture or
+# CubeTexture), written only when the scene has one.
+function _web_write_background_texture_json(io::IO, scene::Scene, num_buf::Vector{UInt8})
+    background = _scene_background_texture(scene)
+    background === nothing && return nothing
+    write(io, ",\"backgroundTexture\":{\"intensity\":")
+    _js_write_num(io, _scene_background_intensity(scene), num_buf)
+    # material.toneMapped = getTransfer(background.colorSpace) !== SRGBTransfer,
+    # where a blurred background is its PMREM render target (linear).
+    tone_mapped = true
+    if background isa CubeTexture
+        blurriness = _scene_background_blurriness(scene)
+        write(io, ",\"kind\":\"cube\"")
+        if blurriness > 0
+            # WebGLBackground.js: the PMREM, sampled with textureCubeUV at
+            # roughness = backgroundBlurriness.
+            cube_uv = _cube_uv_map(background)
+            write(io, ",\"cubeUV\":")
+            _web_write_texture_json(io, _cube_uv_texture(cube_uv), num_buf)
+            write(io, ",\"maxMip\":")
+            _web_print_int(io, cube_uv.lod_max)
+            write(io, ",\"blurriness\":")
+            _js_write_num(io, blurriness, num_buf)
+        else
+            write(io, ",\"env\":")
+            _web_write_env_json(io, background, num_buf)
+            tone_mapped = _texture_colorspace_symbol(background.faces[1].colorspace) !== :srgb
+        end
+        # backgroundRotation: the transpose of the rotation, column-major.
+        r = _RotatedEnvironmentMap(background, _scene_background_rotation(scene)).rotation
+        write(io, ",\"rotation\":")
+        _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
+    else
+        write(io, ",\"kind\":\"2d\",\"texture\":")
+        _web_write_texture_json(io, background, num_buf)
+        tone_mapped = _texture_colorspace_symbol(background.colorspace) !== :srgb
+    end
+    write(io, ",\"toneMapped\":")
+    write(io, tone_mapped ? "true" : "false")
+    write(io, '}')
+    return nothing
+end
+
+# Scene.environmentRotation (WebGLMaterials.js:245, envmap_physical_pars_fragment
+# `envMapRotation * reflectVec`): every environment lookup of the mesh program
+# goes along `uEnvRotation * dir`, the transpose of the rotation each drawable
+# carries as `envRotation` (identity without one). The wrapper is defined after
+# envColor and the preprocessor renames the later calls, so the definition the
+# other rewrite groups match stays as it is. Only exports with a rotated scene
+# environment get it.
+const _WEB_ENVIRONMENT_ROTATION_REWRITES = (
+    "  float rectWeight(int i){ return i==1?0.8888889:0.5555556; }" =>
+        "  uniform mat3 uEnvRotation; vec3 envColorRotated(vec3 dir,float rough){ return envColor(uEnvRotation*dir,rough); }\n" *
+        "#define envColor envColorRotated\n" *
+        "  float rectWeight(int i){ return i==1?0.8888889:0.5555556; }",
+    "uniform1f(p,\"uUseEnvCubeMap\",o.envCubeTex?1:0);" =>
+        "uniform1f(p,\"uUseEnvCubeMap\",o.envCubeTex?1:0); uniformMat3(p,\"uEnvRotation\",o.envRotation||(o.envRotation=[1,0,0,0,1,0,0,0,1]));",
+)
 
 mutable struct _WebViewerFeatureScan
     light_probes::Bool
     shadow_settings::Bool
     dfg_lut::Bool
+    shadow_material::Bool
+    distance_material::Bool
+    point_shadows::Bool
     const textures::_WebTextureRegistry
     normal_maps::Bool
 end
@@ -6829,15 +7408,21 @@ end
 # including LOD levels, so it may include a group the page leaves unused but never
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
-    scan = _WebViewerFeatureScan(false, false, false, _web_texture_registry(), false)
+    scan = _WebViewerFeatureScan(false, false, false, false, false, false,
+                                 _web_texture_registry(), false)
     camera_offsets = three_tone_mapping = false
-    bezier = zero_length = false
+    bezier = zero_length = pingpong = environment_rotation = background_texture = false
+    scene_irradiance = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
+        environment_rotation |= _scene_render_environment(case.scene) isa _RotatedEnvironmentMap
+        scene_irradiance |= _scene_environment(case.scene) !== nothing
+        background_texture |= _scene_background_texture(case.scene) !== nothing
         camera_offsets |= _web_camera_has_offset(case.camera)
         three_tone_mapping |= _web_tone_mapping_id(case.tone_mapping) > 3
         for clip in case.animations
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
+            pingpong |= _web_clamped_pingpong_clip(clip.loop, clip.repetitions, clip.clamp_when_finished)
             for track in clip.tracks
                 bezier |= _web_bezier_track(track)
             end
@@ -6849,8 +7434,16 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
             normal_maps=scan.normal_maps, three_tone_mapping=three_tone_mapping,
-            bezier_tracks=bezier, zero_length_clips=zero_length)
+            bezier_tracks=bezier, zero_length_clips=zero_length, pingpong_finish=pingpong,
+            shadow_material=scan.shadow_material, distance_material=scan.distance_material,
+            point_shadows=scan.point_shadows,
+            environment_rotation=environment_rotation, background_texture=background_texture,
+            scene_irradiance=scene_irradiance)
 end
+
+_web_clamped_pingpong_clip(loop, repetitions, clamp) =
+    (loop === :pingpong || loop == "pingpong") && repetitions isa Real && repetitions >= 0 &&
+    clamp === true
 
 _web_zero_length_finite_clip(duration, loop, repetitions) =
     duration isa Real && duration <= 0 && loop != :once && loop != "once" &&
@@ -6862,6 +7455,7 @@ _web_bezier_track(::AbstractKeyframeTrack) = false
 
 function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractObject3D)
     node isa LightProbe && (scan.light_probes = true)
+    node isa PointLight && node.cast_shadow && (scan.point_shadows = true)
     if node isa Union{DirectionalLight,PointLight,SpotLight}
         (_light_shadow_intensity(node) != 1.0 || !iszero(_light_shadow_normal_bias(node))) &&
             (scan.shadow_settings = true)
@@ -6896,6 +7490,8 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         triangles && (_web_material_normal_texture(mat) !== nothing ||
                       _web_material_clearcoat_normal_texture(mat) !== nothing) &&
             (scan.normal_maps = true)
+        mat isa ShadowMaterial && (scan.shadow_material = true)
+        mat isa MeshDistanceMaterial && (scan.distance_material = true)
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -6915,7 +7511,9 @@ _web_camera_has_offset(camera) = false
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
     probes = shadow_settings = offsets = srgb = dfg = normal_maps = three_tm = false
-    bezier = zero_length = false
+    bezier = zero_length = pingpong = false
+    shadow_material = distance_material = point_shadows = false
+    environment_rotation = background_texture = scene_irradiance = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -6923,6 +7521,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         for light in _web_json_list(case, "lights")
             light isa AbstractDict || continue
             get(light, "type", nothing) == "lightProbe" && (probes = true)
+            get(light, "type", nothing) == "point" && get(light, "castShadow", false) === true &&
+                (point_shadows = true)
             shadow = get(light, "shadow", nothing)
             shadow isa AbstractDict && (haskey(shadow, "intensity") || haskey(shadow, "normalBias")) &&
                 (shadow_settings = true)
@@ -6940,12 +7540,24 @@ function _web_data_viewer_features(data_json::AbstractString)
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 ((get(obj, "normalTexture", nothing) !== nothing && !haskey(obj, "bumpScale")) ||
                  get(obj, "clearcoatNormalTexture", nothing) !== nothing) && (normal_maps = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
+                (shadow_material = true)
+            obj isa AbstractDict && get(obj, "materialType", nothing) == "distance" &&
+                (distance_material = true)
+            obj isa AbstractDict && haskey(obj, "envRotation") && (environment_rotation = true)
+            obj isa AbstractDict && haskey(obj, "envIrradiance") && (scene_irradiance = true)
+        end
+        if case isa AbstractDict && get(case, "backgroundTexture", nothing) isa AbstractDict
+            background_texture = true
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
             zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
                                                         get(clip, "loop", "repeat"),
                                                         get(clip, "repetitions", -1))
+            pingpong |= _web_clamped_pingpong_clip(get(clip, "loop", "repeat"),
+                                                   get(clip, "repetitions", -1),
+                                                   get(clip, "clampWhenFinished", false))
             for track in _web_json_list(clip, "tracks")
                 track isa AbstractDict && get(track, "interpolation", nothing) == "bezier" &&
                     (bezier = true)
@@ -6955,7 +7567,10 @@ function _web_data_viewer_features(data_json::AbstractString)
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
             srgb_textures=srgb, dfg_lut=dfg, normal_maps=normal_maps,
             three_tone_mapping=three_tm, bezier_tracks=bezier,
-            zero_length_clips=zero_length)
+            zero_length_clips=zero_length, pingpong_finish=pingpong,
+            shadow_material=shadow_material, distance_material=distance_material,
+            point_shadows=point_shadows, environment_rotation=environment_rotation,
+            background_texture=background_texture, scene_irradiance=scene_irradiance)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
@@ -6989,7 +7604,8 @@ end
 function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=4, spot=4, hemi=4, rect=4), chrome::Bool=true,
                      viewer_features=_web_data_viewer_features(data_json))
     io = IOBuffer(sizehint=170_000 + sizeof(data_json))
-    _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features)
+    _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features,
+                          material_state=occursin("\"materialState\":", data_json))
     return String(take!(io))
 end
 
@@ -7046,7 +7662,14 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                               extra_rewrites=(data_rewrite,),
                               render_order=_web_cases_have_render_order(cases),
                               material_features=_web_cases_have_material_features(cases),
-                              viewer_features=_web_cases_viewer_features(cases))
+                              basic_specular_map=any(case -> _web_node_any_material(
+                                  _web_basic_specular_env, case.scene), cases),
+                              env_map_rotation=any(case -> _web_node_any_material(
+                                  m -> _web_material_env_map_rotation(m) !== nothing, case.scene), cases),
+                              phong_specular_strength=any(case -> _web_node_any_material(
+                                  _web_phong_specular_strength, case.scene), cases),
+                              viewer_features=_web_cases_viewer_features(cases),
+                              material_state=any(case -> _web_node_has_material_state(case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)

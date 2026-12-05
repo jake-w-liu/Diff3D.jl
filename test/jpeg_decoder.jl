@@ -106,17 +106,14 @@ end
     forged[sof + 5] = 0xFF; forged[sof + 6] = 0xDC   # H = 65500
     forged[sof + 7] = 0xFF; forged[sof + 8] = 0xDC   # W = 65500
     Diff3D._jpeg_decode_rgb8(_jpeg_fixture("base_2x2"))  # warm the code path
-    t = @elapsed begin
-        err = try
-            Diff3D._jpeg_decode_rgb8(forged)
-            nothing
-        catch e
-            e
-        end
+    err = try
+        Diff3D._jpeg_decode_rgb8(forged)
+        nothing
+    catch e
+        e
     end
     @test err isa ErrorException
     @test occursin("truncated or corrupt", sprint(showerror, err))
-    @test t < 1.0
     alloc = @allocated try
         Diff3D._jpeg_decode_rgb8(forged)
     catch

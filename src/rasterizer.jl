@@ -3,32 +3,85 @@
 # Produces an H×W×3 Float64 image array (RGB, values in [0,1]).
 # --------------------------------------------------------------------------
 
+# The per-material fragment operations of MaterialState that the CPU kernels
+# apply (WebGLState.setMaterial): the depth comparison (index into
+# `_DEPTH_FUNCS` minus one; 3 is LessEqualDepth), the colour mask, three.js
+# dithering and the polygon offset. `offset_units` is already `r·units` with
+# `r = 2^-24` in window depth. `sample_scale` is the supersampling factor of
+# the target (`render_msaa!`, `render_aa`): a GPU runs the fragment shader once
+# per output pixel, so dithering hashes the output pixel's gl_FragCoord and the
+# polygon offset's slope is per output pixel.
+struct _FragmentOps
+    depth_func::UInt8
+    color_write::Bool
+    dithering::Bool
+    polygon_offset::Bool
+    offset_factor::Float64
+    offset_units::Float64
+    sample_scale::Int
+end
+_FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+             offset_units) =
+    _FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+                 offset_units, 1)
+
+const _DEPTH_FUNC_LEQUAL = 0x03
+const _DEFAULT_FRAGMENT_OPS = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0)
+# Smallest resolvable window-depth difference: three.js requests a 24-bit depth
+# buffer (WebGLRenderer `depth: true`), whose r is 2^-24 (GL ES 3.0 §3.6.5).
+const _POLYGON_OFFSET_R = 2.0^-24
+
+function _material_fragment_ops(state::MaterialState, dithers::Bool=true)
+    func = UInt8(findfirst(==(state.depth_func), _DEPTH_FUNCS)::Int - 1)
+    return _FragmentOps(func, state.color_write, state.dithering && dithers,
+                        state.polygon_offset,
+                        state.polygon_offset ? state.polygon_offset_factor : 0.0,
+                        state.polygon_offset ? state.polygon_offset_units * _POLYGON_OFFSET_R : 0.0)
+end
+
+@inline _default_fragment_ops(ops::_FragmentOps) =
+    ops.depth_func === _DEPTH_FUNC_LEQUAL && ops.color_write && !ops.dithering &&
+    !ops.polygon_offset
+
 # Shared only by the internal target wrapper for one render. These values are
 # fixed after construction; a reference keeps ordinary targets compact.
 # `pixel_scale` is the target pixels per output pixel (render_msaa!'s supersampling
 # factor; its cached target sets it per call): screen derivatives formed per target pixel
-# are scaled by it to the output pixel a GPU differentiates over.
-mutable struct _RenderViewState
+# are scaled by it to the output pixel a GPU differentiates over. A material's
+# non-default fragment operations ride in `ops`; the per-frame state stores `nothing`
+# there.
+mutable struct _RenderViewState{O<:Union{Nothing,_FragmentOps}}
     model::Union{Nothing,Fog,FogExp2}
     view::Mat4{Float64}
     inv_log_far::Float64
     pixel_scale::Float64
+    ops::O
 end
-_RenderViewState(model, view, inv_log_far) = _RenderViewState(model, view, inv_log_far, 1.0)
+_RenderViewState(model, view, inv_log_far, pixel_scale::Real=1.0) =
+    _RenderViewState{Nothing}(model, view, inv_log_far, Float64(pixel_scale), nothing)
+_RenderViewState(model, view, inv_log_far, ops::_FragmentOps) =
+    _RenderViewState{_FragmentOps}(model, view, inv_log_far, 1.0, ops)
 
 @inline _render_pixel_scale(::Nothing) = 1.0
 @inline _render_pixel_scale(state::_RenderViewState) = state.pixel_scale
+
+# The two concrete states a target can carry (a small union the compiler splits).
+const _ViewStates = Union{_RenderViewState{Nothing},_RenderViewState{_FragmentOps}}
+
+@inline _fragment_ops(::Nothing) = _DEFAULT_FRAGMENT_OPS
+@inline _fragment_ops(::_RenderViewState{Nothing}) = _DEFAULT_FRAGMENT_OPS
+@inline _fragment_ops(state::_RenderViewState{_FragmentOps}) = state.ops
 
 struct RenderTarget{T<:Real}
     width::Int
     height::Int
     color::Array{T, 3}    # H × W × 3 (RGB)
     depth::Matrix{T}      # H × W
-    view_state::Union{Nothing,_RenderViewState}
+    view_state::Union{Nothing,_ViewStates}
 
     function RenderTarget{T}(width::Int, height::Int, color::Array{T,3},
                              depth::Matrix{T},
-                             view_state::Union{Nothing,_RenderViewState}=nothing) where {T<:Real}
+                             view_state::Union{Nothing,_ViewStates}=nothing) where {T<:Real}
         (width > 0 && height > 0) ||
             throw(ArgumentError("RenderTarget dimensions must be positive"))
         size(color) == (height, width, 3) ||
@@ -52,8 +105,25 @@ end
                                     inv_log_far::Float64=0.0) where {T}
     model === nothing && iszero(inv_log_far) && return target
     model === nothing || _validate_fog(model)
-    state = _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far,
-                             _render_pixel_scale(target.view_state))
+    # A supersampled target (`_supersampled_target`, `_render_msaa_target`) keeps its
+    # fragment scale and pixel scale.
+    prior = target.view_state
+    scale = _render_pixel_scale(prior)
+    state = prior isa _RenderViewState{_FragmentOps} ?
+        _RenderViewState{_FragmentOps}(model, convert(Mat4{Float64}, view), inv_log_far,
+                                       scale, prior.ops) :
+        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far, scale)
+    return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
+end
+
+# `target`, a frame `scale`× the output resolution in each direction, marked so
+# that dithering and the polygon offset slope follow the output pixels
+# (`_FragmentOps.sample_scale`).
+function _supersampled_target(target::RenderTarget{T}, scale::Int) where {T}
+    ops = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0, scale)
+    # The geometryRoughness pixel scale stays what the caller set (`_render_msaa_target`).
+    state = _RenderViewState{_FragmentOps}(nothing, Mat4{Float64}(), 0.0,
+                                           _render_pixel_scale(target.view_state), ops)
     return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 end
 
@@ -64,19 +134,114 @@ end
 # WebGLPrograms sets useFog false and their shaders (depth.glsl.js,
 # meshnormal.glsl.js) include no fog chunk: scene fog never reaches them. Their
 # meshes draw into the target without the fog model, keeping its depth encoding.
-@inline _material_has_no_fog(mat) = mat isa Union{MeshDepthMaterial,MeshNormalMaterial}
+# A material with `fog = false` is drawn the same way (WebGLPrograms.js:
+# `fog: !!fog && material.fog`).
+@inline _material_has_no_fog(mat) =
+    mat isa Union{MeshDepthMaterial,MeshNormalMaterial} || !_material_fog_flag(mat)
 
-@inline _material_fog_target(rt::RenderTarget, mat) =
-    _material_has_no_fog(mat) ? _fogless_target(rt) : rt
+@noinline _material_fog_flag(mat::AbstractMaterial) = material_state(mat).fog
+@inline _material_fog_flag(_) = true
+
+# The target a material draws into: without the scene fog when the material has
+# none, and carrying the material's fragment operations when they differ from
+# the defaults. Materials with the default state reuse `rt` unchanged.
+@inline function _material_fog_target(rt::RenderTarget, mat)
+    target = _material_has_no_fog(mat) ? _fogless_target(rt) : rt
+    _material_has_fragment_ops(mat) || return target
+    return _with_fragment_ops(target, _material_ops(mat))
+end
+
+@noinline _material_has_fragment_ops(mat::AbstractMaterial) =
+    !_default_fragment_ops(_material_ops(mat))
+@inline _material_has_fragment_ops(_) = false
+@inline _material_ops(mat::AbstractMaterial) =
+    _material_fragment_ops(material_state(mat), _material_shader_dithers(mat))
+
+function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
+    state = rt.view_state
+    # The target's supersampling factor applies to the material's operations.
+    scale = _fragment_ops(state).sample_scale
+    scale == ops.sample_scale ||
+        (ops = _FragmentOps(ops.depth_func, ops.color_write, ops.dithering,
+                            ops.polygon_offset, ops.offset_factor, ops.offset_units,
+                            scale))
+    new_state = state === nothing ?
+        _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
+        _RenderViewState{_FragmentOps}(state.model, state.view, state.inv_log_far,
+                                       state.pixel_scale, ops)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state)
+end
+
+# GL polygon offset (GL ES 3.0 §3.6.5) for one filled triangle: every fragment
+# depth moves by `factor·DZ + r·units` in window depth, with DZ the largest
+# window-space depth slope per pixel, and the result is clamped to the depth
+# range (window [0, 1], NDC [-1, 1]) after the far-plane clip, which tests the
+# depth without the offset. The CPU depth is NDC z (window depth `(z + 1)/2`),
+# so the returned offset, constant per triangle, is twice the window offset.
+# On a supersampled target the slope per output pixel is `sample_scale` times
+# the slope per sample. With the logarithmic depth encoding (perspective
+# cameras) three.js writes gl_FragDepth in logdepthbuf_fragment.glsl.js, which
+# replaces the offset rasterized depth, so the offset has no effect there.
+@inline function _polygon_offset(state, s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3)
+    ops = _fragment_ops(state)
+    ops.polygon_offset || return 0.0
+    state !== nothing && !iszero(state.inv_log_far) && return 0.0
+    area = (s2x - s1x) * (s3y - s1y) - (s3x - s1x) * (s2y - s1y)
+    (isfinite(area) && !iszero(area)) || return 0.0
+    dzdx = ((z2 - z1) * (s3y - s1y) - (z3 - z1) * (s2y - s1y)) / area
+    dzdy = ((z3 - z1) * (s2x - s1x) - (z2 - z1) * (s3x - s1x)) / area
+    # dz/dx and dz/dy are NDC slopes (twice the window slopes), so the slope
+    # term needs no rescaling and the units term doubles.
+    offset = ops.offset_factor * ops.sample_scale * max(abs(dzdx), abs(dzdy)) +
+             2.0 * ops.offset_units
+    isfinite(offset) || return 0.0
+    return Float64(offset)
+end
+
+@inline _offset_depth(z, offset::Float64) =
+    iszero(offset) ? z : clamp(z + offset, -one(z), one(z))
+
+# three.js dithering (dithering_pars_fragment.glsl.js) on an output colour: the
+# hash `rand(gl_FragCoord.xy)` (common.glsl.js) in single precision, as the GPU
+# evaluates it, picks a shift between ±(0.5, -0.5, 0.5)/255. three.js adds it
+# to the sRGB-encoded fragment colour (it runs after colorspace_fragment), so a
+# linear CPU colour is encoded, shifted and decoded again.
+@inline function _dither_rand(x::Float32, y::Float32)
+    dt = x * 12.9898f0 + y * 78.233f0
+    pi32 = Float32(π)
+    sn = dt - pi32 * floor(dt / pi32)
+    v = sin(sn) * 43758.5453f0
+    return v - floor(v)
+end
+
+@inline function _dither_color(c::Color3, px::Int, py::Int, height::Int)
+    g = Float64(_dither_rand(Float32(px - 0.5), Float32(height - py + 0.5)))
+    shift = (1.0 - 2.0 * g) * (0.5 / 255.0)
+    return Color3(srgb_to_linear(linear_to_srgb(c.r) + shift),
+                  srgb_to_linear(linear_to_srgb(c.g) - shift),
+                  srgb_to_linear(linear_to_srgb(c.b) + shift))
+end
+
+# On a supersampled target every sample of an output pixel takes that pixel's
+# gl_FragCoord (the GPU shades once per pixel under multisampling).
+@inline function _fragment_color(ops::_FragmentOps, c::Color3, px::Int, py::Int,
+                                 height::Int)
+    ops.dithering || return c
+    s = ops.sample_scale
+    s == 1 && return _dither_color(c, px, py, height)
+    return _dither_color(c, (px - 1) ÷ s + 1, (py - 1) ÷ s + 1, height ÷ s)
+end
 
 # `rt` without its fog model, keeping its depth encoding.
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
-    # Only MeshDepthMaterial and MeshNormalMaterial draw fogless, and neither reads the
-    # pixel scale (geometryRoughness), so a target without log depth needs no state.
-    unfogged = iszero(state.inv_log_far) ? nothing :
-        _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale)
+    # A lit material with `fog = false` draws fogless too and reads the pixel scale
+    # (geometryRoughness), so the state stays unless it carries nothing but the fog.
+    unfogged = iszero(state.inv_log_far) && state.ops === nothing &&
+               state.pixel_scale == 1.0 ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale,
+                         state.ops)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
 end
 
@@ -287,12 +452,32 @@ const _EMPTY_INT_STAMP = zeros(Int, 0, 0)
 # use this one test.
 @inline _depth_passes(depth::AbstractMatrix{T}, z, py::Int, px::Int) where {T} =
     convert(T, z) <= @inbounds(depth[py, px])
+# A material's `depth_func` (WebGLState.setFunc): `func` indexes `_DEPTH_FUNCS`
+# from 0 (never, always, less, lequal, equal, gequal, greater, notequal).
+@inline function _depth_passes(depth::AbstractMatrix{T}, z, py::Int, px::Int,
+                               func::UInt8) where {T}
+    func === _DEPTH_FUNC_LEQUAL && return _depth_passes(depth, z, py, px)
+    zt = convert(T, z)
+    stored = @inbounds depth[py, px]
+    func === 0x00 && return false
+    func === 0x01 && return true
+    func === 0x02 && return zt < stored
+    func === 0x04 && return zt == stored
+    func === 0x05 && return zt >= stored
+    func === 0x06 && return zt > stored
+    return zt != stored
+end
 @inline _inside_near_clip(z) = isfinite(z) && z >= -one(z)
 
 struct _CombinedClippingPlanes{G,M}
     global_planes::G
     material_planes::M
+    # MaterialState.clip_intersection: the material planes clip a fragment
+    # only when it is outside all of them (clipping_planes_fragment.glsl.js).
+    intersection::Bool
 end
+_CombinedClippingPlanes(global_planes, material_planes) =
+    _CombinedClippingPlanes(global_planes, material_planes, false)
 
 Base.isempty(planes::_CombinedClippingPlanes) =
     isempty(planes.global_planes) && isempty(planes.material_planes)
@@ -309,8 +494,12 @@ Base.isempty(planes::_CombinedClippingPlanes) =
 end
 
 @inline function _clip_keep(planes::_CombinedClippingPlanes, wp::Vec3)
-    return _clip_keep(planes.global_planes, wp) &&
-           _clip_keep(planes.material_planes, wp)
+    _clip_keep(planes.global_planes, wp) || return false
+    planes.intersection || return _clip_keep(planes.material_planes, wp)
+    @inbounds for pl in planes.material_planes
+        plane_distance_to_point(pl, wp) < 0 || return true
+    end
+    return false
 end
 
 # Rasterize one screen-space triangle (flat color) with z-buffer. `ylo`/`yhi`
@@ -333,6 +522,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     # Skip triangles with non-finite screen coords, and clamp extreme-but-finite
     # extents into the buffer (in float) before the Int conversion, so an
     # off-screen/degenerate vertex contributes nothing instead of an InexactError.
@@ -361,7 +553,8 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
+                z = _offset_depth(z, zoff)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     if has_clip || has_alpha || has_fog
                         # Perspective-correct world position (weight by 1/w).
                         iw = w0*iw1 + w1*iw2 + w2*iw3
@@ -383,9 +576,12 @@ end
                         end
                     end
                     depth_write && (rt.depth[py, px] = z)
-                    rt.color[py, px, 1] = fragment_color.r
-                    rt.color[py, px, 2] = fragment_color.g
-                    rt.color[py, px, 3] = fragment_color.b
+                    if ops.color_write
+                        fragment_color = _fragment_color(ops, fragment_color, px, py, H)
+                        rt.color[py, px, 1] = fragment_color.r
+                        rt.color[py, px, 2] = fragment_color.g
+                        rt.color[py, px, 3] = fragment_color.b
+                    end
                 end
             end
         end
@@ -405,6 +601,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -429,7 +628,8 @@ end
                 fragment_color = fc
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
+                z = _offset_depth(z, zoff)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
                     iw = w0*iw1 + w1*iw2 + w2*iw3
                     a0 = w0*iw1/iw; a1 = w1*iw2/iw; a2 = w2*iw3/iw
                     if has_clip || has_fog
@@ -446,9 +646,12 @@ end
                     _fragment_alpha(alpha_base, albedo_map, alpha_map, u, v, u2, v2) >= alpha_test ||
                         continue
                     depth_write && (rt.depth[py, px] = z)
-                    rt.color[py, px, 1] = fragment_color.r
-                    rt.color[py, px, 2] = fragment_color.g
-                    rt.color[py, px, 3] = fragment_color.b
+                    if ops.color_write
+                        fragment_color = _fragment_color(ops, fragment_color, px, py, H)
+                        rt.color[py, px, 1] = fragment_color.r
+                        rt.color[py, px, 2] = fragment_color.g
+                        rt.color[py, px, 3] = fragment_color.b
+                    end
                 end
             end
         end
@@ -681,6 +884,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -700,6 +906,9 @@ end
     has_metalness = metalness_map !== nothing
     has_specular = specular_map !== nothing
     has_glossiness = glossiness_map !== nothing
+    # Only MeshPhong shades its highlight with these maps; MeshBasic and
+    # MeshLambert read a specular map for the environment term alone.
+    phong_maps = material isa MeshPhongMaterial && (has_specular || has_glossiness)
     has_physical_pbr = physical_pbr_map !== nothing
     has_ao = ao_map !== nothing
     has_emissive = emissive_map !== nothing
@@ -813,7 +1022,8 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            z = _offset_depth(z, zoff)
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             frag_alpha = alpha_base
             # Perspective-correct interpolation: weight by 1/w.
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
@@ -940,7 +1150,7 @@ end
                 if material isa MeshDepthMaterial
                     col = _depth_material_fragment_color(
                         material, fragment_view_depth, orthographic)
-                elseif has_specular || has_glossiness
+                elseif phong_maps
                     specular, shininess = _phong_mapped_terms(
                         material, specular_map, glossiness_map, u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
@@ -1022,8 +1232,10 @@ end
                     col = Color3(col.r - em.r * emi * layer, col.g - em.g * emi * layer,
                                  col.b - em.b * emi * layer)
                 end
+                # MeshDepthMaterial and MeshDistanceMaterial read only the
+                # map's alpha (depth/distance.glsl.js write no colour from it).
                 if has_albedo && !base_albedo_map &&
-                   !(material isa MeshDepthMaterial)
+                   !(material isa Union{MeshDepthMaterial,MeshDistanceMaterial})
                     tu, tv = _map_uv(albedo_map, u, v, u2, v2)
                     col = col * sample_texture_linear(albedo_map, tu, tv)
                 end
@@ -1036,7 +1248,7 @@ end
                     if material isa LitMaterial
                         direct_lights = _DirectLightView(lights)
                         direct_view = _direction_between(wp, cam_pos)
-                        direct_col = if has_specular || has_glossiness
+                        direct_col = if phong_maps
                             specular, shininess = _phong_mapped_terms(
                                 material, specular_map, glossiness_map,
                                 u, v, u2, v2)
@@ -1220,17 +1432,22 @@ end
                     camera_view, shadow_fn)
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
+            col = _fragment_color(ops, col, px, py, H)
             if blend
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
                 # one shared edge.
-                _blend_pixel!(rt, py, px, col, frag_alpha, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, frag_alpha, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
-                rt.color[py, px, 1] = col.r
-                rt.color[py, px, 2] = col.g
-                rt.color[py, px, 3] = col.b
+                if ops.color_write
+                    rt.color[py, px, 1] = col.r
+                    rt.color[py, px, 2] = col.g
+                    rt.color[py, px, 3] = col.b
+                end
             end
         end
     end
@@ -1285,6 +1502,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -1337,7 +1557,8 @@ end
             end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            z = _offset_depth(z, zoff)
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             alpha_base < alpha_test && continue
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
             a0 = b0 * iw1 / iw; a1 = b1 * iw2 / iw; a2 = b2 * iw3 / iw
@@ -1380,14 +1601,19 @@ end
                     camera_view, shadow_fn)
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
+            col = _fragment_color(ops, col, px, py, H)
             if blend
-                _blend_pixel!(rt, py, px, col, alpha_base, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
-                rt.color[py, px, 1] = col.r
-                rt.color[py, px, 2] = col.g
-                rt.color[py, px, 3] = col.b
+                if ops.color_write
+                    rt.color[py, px, 1] = col.r
+                    rt.color[py, px, 2] = col.g
+                    rt.color[py, px, 3] = col.b
+                end
             end
         end
     end
@@ -1415,8 +1641,10 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     W, H = rt.width, rt.height
     modelview = view * world_mat
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
-    mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
+    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
+        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
+                                  _material_clip_intersection(mat))
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
@@ -1520,6 +1748,35 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                          nothing, nothing, ao_map, nothing, nothing,
                                          normal_scale, true, uv2_attr, nothing, false)
     end
+    # With no texture map but (at most) the colour map, the environment map and
+    # vertex colours, the loop is called with concrete arguments, so the call
+    # is static and the material is not boxed for a dynamic dispatch (the
+    # general call below boxes a copy of it, whose size grows with every
+    # material field).
+    if alpha_map === nothing && normal_map === nothing && roughness_map === nothing &&
+       metalness_map === nothing && specular_map === nothing &&
+       glossiness_map === nothing && physical_pbr_map === nothing &&
+       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
+       uv2_attr === nothing &&
+       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
+        if albedo_map === nothing
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, nothing, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        elseif albedo_map isa Texture
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        end
+    end
     return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
                                      mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
                                      xlo, xhi, ylo, yhi, log_depth, inv_log_far,
@@ -1531,6 +1788,41 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                      glossiness_map, physical_pbr_map, ao_map,
                                      emissive_map, light_map, normal_scale,
                                      has_mapped_inputs, uv2_attr, color_attr,
+                                     use_vertex_colors)
+end
+
+# `_render_smooth_mesh_loop!` with only the colour map `albedo_map` (a Texture
+# or nothing), splitting the vertex-colour attribute into a concrete type so
+# the call is static.
+@inline function _render_smooth_mesh_loop_static!(
+        rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+        clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+        ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+        mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+        has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+        color_attr, use_vertex_colors)
+    if color_attr === nothing
+        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                         modelview, normal_mat, mesh_clipping_planes,
+                                         depth_test, depth_write, side, face_flip, has_normals,
+                                         has_uvs, albedo_map, nothing, nothing, nothing,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, normal_scale, has_mapped_inputs,
+                                         nothing, nothing, use_vertex_colors)
+    end
+    return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                     mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                     ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                     modelview, normal_mat, mesh_clipping_planes,
+                                     depth_test, depth_write, side, face_flip, has_normals,
+                                     has_uvs, albedo_map, nothing, nothing, nothing,
+                                     nothing, nothing, nothing, nothing, nothing,
+                                     nothing, nothing, normal_scale, has_mapped_inputs,
+                                     nothing, color_attr::BufferAttribute{Float64},
                                      use_vertex_colors)
 end
 
@@ -1837,7 +2129,8 @@ function _render_instanced_mesh_flat!(rt::RenderTarget, geo, mat, instance_mater
                                       stamp_cache, frustum, bounds_cache)
     wireframe = material_wireframe(mat)
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     material_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     use_pooled_flat_path = colorbuf isa Vector{Color3{Float64}} &&
                            !wireframe && shadow_fn === nothing &&
                            isempty(mesh_clipping_planes) && !log_depth &&
@@ -1904,9 +2197,10 @@ the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
 so `render!` followed by `output_pass` equals three.js rendering into a linear
 render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
 three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
-`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
-writes them to the canvas, without tone mapping or colour-space conversion
-(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+`MeshDepthMaterial`, `MeshDistanceMaterial` and `MeshNormalMaterial` values are
+written as three.js writes them to the canvas, without tone mapping or colour-space
+conversion (depth.glsl.js, distance.glsl.js and meshnormal.glsl.js include neither),
+so compare them with a
 three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
 `output_pass`, encodes them).
 
@@ -2003,6 +2297,16 @@ end
 const _UNUSED_SHADE_VTX = ShadeVtx[]
 const _UNUSED_SHADE_IW = Float64[]
 
+# ShadowMaterial and MeshDistanceMaterial instances take the per-pixel path in
+# :flat frames too, whose uncached scratch is the shared unused sentinel: give
+# such a draw buffers of its own.
+@inline function _instance_smooth_scratch(tri, clipped, iw)
+    tri === _UNUSED_SHADE_VTX || return tri, clipped, iw
+    buffer = ShadeVtx[]
+    sizehint!(buffer, 6)
+    return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
+end
+
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
                          light_buffer::Vector{SceneLight};
@@ -2036,10 +2340,12 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
 
     # Clear: full frame normally, or only the scissor box under scissor testing.
     if use_scissor
-        clear_rect!(rt, scene.background, xlo, xhi, ylo, yhi)
+        clear_rect!(rt, _scene_clear_color(scene), xlo, xhi, ylo, yhi)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, viewport, xlo, xhi, ylo, yhi)
 
     # Orthographic cameras project along a constant direction, so back-face
     # culling must test against that direction (the camera's backward axis)
@@ -2060,19 +2366,20 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         primitive_flags = _RenderPrimitiveFlags()
         primitives = AbstractObject3D[]
         primitive_worlds = Mat4{Float64}[]
-        _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
-                                               instanced_worlds, scene,
-                                               primitive_flags, primitives,
-                                               primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                                              instanced_worlds, scene,
+                                                              primitive_flags, primitives,
+                                                              primitive_worlds)
         lights = _collect_lights_into!(light_buffer, scene, layer_mask)
     else
         primitive_flags = cache.primitive_flags
-        meshes = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
-                                                        cache.instanced,
-                                                        cache.instanced_worlds,
-                                                        scene, primitive_flags,
-                                                        cache.primitives,
-                                                        cache.primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
+                                                              cache.instanced,
+                                                              cache.instanced_worlds,
+                                                              scene, primitive_flags,
+                                                              cache.primitives,
+                                                              cache.primitive_worlds)
+        meshes = cache.meshes
         mesh_worlds = cache.mesh_worlds
         instanced = cache.instanced
         instanced_worlds = cache.instanced_worlds
@@ -2084,6 +2391,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     _filter_object_layers!(primitives, primitive_worlds, layer_mask)
+    _prepare_scene_environment!(instanced, scene)
     cache === nothing || _prepare_instanced_material_states!(cache.instanced_materials, instanced)
     if cache === nothing
         _prepare_morph_render_meshes!(meshes)
@@ -2096,6 +2404,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                               cache.morph_positions; layer_mask=layer_mask)
     end
     _prepare_displaced_render_meshes!(meshes, scene)
+    _prepare_scene_environment!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
     for mesh in meshes
@@ -2226,7 +2535,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # is free again once the sorts above are done.
     order_count, order_keys = sort_objects ?
         _render_order_buckets(cache === nothing ? nothing : cache.mesh_depths,
-                              meshes, instanced, primitives) :
+                              meshes, instanced, primitives, group_orders) :
         (1, _DEFAULT_RENDER_ORDER_KEYS)
 
     # Concretely typed even for :flat frames, which never read them: union-typed
@@ -2381,7 +2690,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
             smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, W, H, log_depth,
             inv_log_far, ortho_dir, cache, frustum_cull, bounds_cache, sort_objects,
-            primitive_stamp, sprite_state)
+            primitive_stamp, sprite_state, group_orders)
 
     return original_target
 end
@@ -2415,7 +2724,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                                    smooth_instance_iw, clipping_planes, xlo, xhi, ylo,
                                    yhi, W, H, log_depth, inv_log_far, ortho_dir, cache,
                                    frustum_cull::Bool, bounds_cache, sort_objects,
-                                   primitive_stamp, sprite_state)
+                                   primitive_stamp, sprite_state, group_orders::Bool)
     # The view-projection and frustum are rebuilt here from the same matrices
     # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`).
     vp = proj * view
@@ -2434,7 +2743,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 transparent_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_MESH_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for (instanced_slot, im) in pairs(instanced)
         _instanced_in_transparent_pass(im) || continue
@@ -2457,7 +2766,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
             push!(transparent_items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 kind, instanced_slot,
-                instance_index, im.id, _render_order_key(im, sort_objects)...))
+                instance_index, im.id, _render_order_key(im, sort_objects, group_orders)...))
         end
     end
     @inbounds for index in eachindex(wireframe_meshes)
@@ -2469,7 +2778,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 wireframe_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_WIREFRAME_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for primitive_index in eachindex(primitives)
         object = primitives[primitive_index]
@@ -2478,25 +2787,32 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
         # matrix, the bounds cache and the order key for every primitive.
         if object isa Sprite
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineSegments
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineLoop
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa PointsObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa InstancedMesh
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         else
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         end
     end
     if !isempty(transparent_items)
@@ -2618,10 +2934,10 @@ end
 function _push_transparent_primitive!(transparent_items::Vector,
                                       object::AbstractObject3D, primitive_index::Int,
                                       base::Mat4{Float64}, view::Mat4, bounds_cache,
-                                      sort_objects::Bool)
+                                      sort_objects::Bool, group_orders::Bool)
     _render_primitive_blends(object) || return nothing
     center = _render_primitive_sort_center(object, bounds_cache)
-    group_order, render_order = _render_order_key(object, sort_objects)
+    group_order, render_order = _render_order_key(object, sort_objects, group_orders)
     if object isa InstancedMesh
         kind = _instanced_line_drawable(object) ?
                _TRANSPARENT_INSTANCED_LINE_ITEM :
@@ -2769,7 +3085,10 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
                                             smooth_instance_iw, clipping_planes, xlo,
                                             xhi, ylo, yhi, log_depth, inv_log_far,
                                             ortho_dir, stamp, sid, cache)
-    if shading === :smooth
+    if shading === :smooth || _material_shaded_per_fragment(instance_material)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_smooth_geometry!(
             rt, geo, instance_material, world, lights,
             proj, view, near, camera_position, mesh_shadow_fn,
@@ -2783,7 +3102,8 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
         return nothing
     end
     mesh_clipping_planes = _combined_clipping_planes(
-        clipping_planes, material_clipping_planes(instance_material))
+        clipping_planes, material_clipping_planes(instance_material),
+        _material_clip_intersection(instance_material))
     # The combined plane list is a union too; resolve it before the keyword call.
     if mesh_clipping_planes isa Vector{Plane{Float64}}
         _draw_transparent_instance_flat!(
@@ -2840,9 +3160,9 @@ function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
         throw(ArgumentError("ArrayCamera cameras and viewports lengths must match"))
     outer_scissor = scissor_test && scissor !== nothing
     if outer_scissor
-        clear_rect!(rt, scene.background, _scissor_bounds(rt, scissor)...)
+        clear_rect!(rt, _scene_clear_color(scene), _scissor_bounds(rt, scissor)...)
     else
-        clear!(rt, scene.background)
+        clear!(rt, _scene_clear_color(scene))
     end
     for (subcamera, viewport) in zip(camera.cameras, camera.viewports)
         sx, sy, sw, sh = viewport
@@ -2908,6 +3228,10 @@ end
 # such a mesh takes the per-pixel path; an explicit `flat_shading = true`
 # cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    # ShadowMaterial evaluates its shadow mask, and MeshDistanceMaterial its
+    # distance, per fragment; neither has flat shading (three.js has no
+    # flatShading property on either).
+    _material_shaded_per_fragment(_mesh_material(mesh)) && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -2927,6 +3251,16 @@ end
         "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     _material_alpha_hash(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply alpha_hash"))
+    return nothing
+end
+
+# render_pooled! and render_tiled! shade InstancedMesh per face, and the
+# distance of a MeshDistanceMaterial varies across a face. (A ShadowMaterial
+# instance draws its constant colour there: both renderers skip it when it is
+# transparent and have no shadow maps.)
+@inline function _check_instanced_per_face(material, context::String)
+    material isa MeshDistanceMaterial && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot draw MeshDistanceMaterial; use render!"))
     return nothing
 end
 
@@ -2980,7 +3314,8 @@ function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
                          _displaced_geometry(_mesh_geometry(mesh), material), material,
                          mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
                          Float64[], String[], mesh.render_order,
-                         mesh._render_group_order)
+                         mesh._render_group_order, Layers(),
+                         getfield(mesh, :_object3d))
     end
     return meshes
 end
@@ -2993,6 +3328,9 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     is_visible(obj) || return nothing
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
+        material isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+            !_fragment_material_drawable(obj) &&
+            _throw_fragment_material_object(material, obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
             (hasproperty(obj, :morph_target_influences) &&
@@ -3009,6 +3347,222 @@ end
 function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
     _check_alpha_hash_undeformed(scene)
     return _prepare_displaced_render_meshes!(meshes)
+end
+
+# ------------------------- Scene environment -------------------------
+# WebGLRenderer.js:2205-2210 and :2736-2740 (setProgram :2377-2380): a
+# MeshStandardMaterial (and so MeshPhysicalMaterial) without an envMap is
+# shaded with scene.environment, its envMapIntensity uniform set to
+# scene.environmentIntensity and its envMapRotation to
+# scene.environmentRotation. The renderers draw such a material as a copy whose
+# `envmap` and `env_map_intensity` hold those values, through render proxies
+# like the displaced meshes above.
+
+# The environment a scene hands to materials: `nothing`, its CubeTexture, or a
+# `_RotatedEnvironmentMap` when the rotation is not zero.
+function _scene_render_environment(scene::Scene)
+    environment = _scene_environment(scene)
+    environment === nothing && return nothing
+    rotation = _scene_environment_rotation(scene)
+    _scene_default_rotation(rotation) && return environment::CubeTexture
+    return _RotatedEnvironmentMap(environment::CubeTexture, rotation)
+end
+
+# A copy of `material` with `envmap` and `env_map_intensity` replaced. The
+# scene rotation replaces the material's own envMapRotation (WebGLRenderer.js:
+# 2210), so a material type with an `env_map_rotation` field gets zero there
+# (the shared default reference, so building the copy boxes no Euler) and the
+# rotation travels in `environment`.
+@generated function _material_with_environment(material::M, environment,
+                                               intensity::Float64) where {M<:AbstractMaterial}
+    args = map(fieldnames(M)) do name
+        name === :envmap ? :environment :
+        name === :env_map_intensity ? :intensity :
+        name === :env_map_rotation ? :(_default_env_map_rotation()) :
+        :(getfield(material, $(QuoteNode(name))))
+    end
+    return :(M($(args...)))
+end
+
+# The Lambert/Phong form of the scene environment (`_SceneIrradiance`), built
+# on first use in a frame: its PMREM is cached per cube, but the cache lookup
+# hashes the cube's texels.
+mutable struct _LazySceneIrradiance
+    scene::Scene
+    value::Union{Nothing,_SceneIrradiance}
+end
+
+function Base.getindex(lazy::_LazySceneIrradiance)
+    value = lazy.value
+    value === nothing || return value
+    scene = lazy.scene
+    value = _SceneIrradiance(_scene_environment(scene)::CubeTexture,
+                             _scene_environment_rotation(scene),
+                             _scene_environment_intensity(scene))
+    lazy.value = value
+    return value
+end
+
+# WebGLRenderer.js:2205-2210: Standard/Physical materials without an envMap
+# take the environment as their envmap; Lambert/Phong without one take it
+# through PMREM as indirect diffuse light (`_SceneIrradiance`). Other
+# materials do not use it.
+_scene_environment_material(material, environment, intensity::Float64, irradiance) =
+    material
+function _scene_environment_material(material::Union{MeshStandardMaterial,MeshPhysicalMaterial},
+                                     environment, intensity::Float64, irradiance)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, environment, intensity)
+end
+function _scene_environment_material(material::Union{MeshLambertMaterial,MeshPhongMaterial},
+                                     environment, intensity::Float64,
+                                     irradiance::_LazySceneIrradiance)
+    material.envmap === nothing || return material
+    return _material_with_environment(material, irradiance[], intensity)
+end
+
+# A render proxy of `object` drawn with `material`: the same node state
+# (identity, transform, flags, layers, Object3D state) without children.
+@generated function _with_object_material(object::T, material) where {T<:AbstractObject3D}
+    args = map(fieldnames(T)) do name
+        name === :material ? :material :
+        name === :children ? :(AbstractObject3D[]) :
+        :(getfield(object, $(QuoteNode(name))))
+    end
+    return :(T($(args...)))
+end
+
+# ------------------------- Scene background textures -------------------------
+# WebGLBackground.js (r186). A CubeTexture background is a unit box centred on
+# the camera (BoxGeometry(1, 1, 1), BackSide, depthTest and depthWrite off,
+# gl_Position.z = w, so nothing clips it): each pixel shows the cube along the
+# box point it sees, rotated by backgroundRotation (`textureCube(envMap,
+# backgroundRotation * vWorldDirection)`, the transpose of
+# makeRotationFromEuler), filtered seamlessly across faces as WebGL 2 does.
+# With backgroundBlurriness > 0 the cube's PMREM (PMREMGenerator, `_cube_uv_map`)
+# is sampled with textureCubeUV at roughness = blurriness (backgroundCube.glsl.js;
+# the mip clamps, so values above 1 blur as 1 does). A Texture
+# background is a full-viewport quad sampling the texture at the viewport
+# coordinates through the texture's UV transform (background.glsl.js). Both
+# multiply by backgroundIntensity; neither is fogged, depth-tested or writes
+# depth. The colour buffer is cleared first with the renderer's clear colour,
+# black, which only an orthographic camera can see around the small box.
+
+# The colour the frame is cleared with: the background colour, or the
+# renderer's clear colour (black, WebGLBackground.js `setClear( clearColor )`)
+# under a texture background.
+@inline _scene_clear_color(scene::Scene) =
+    _scene_background_texture(scene) === nothing ? getfield(scene, :background) :
+    Color3(0.0, 0.0, 0.0)
+
+# Fill the scissor box [xlo:xhi, ylo:yhi] with the scene's texture background
+# for a view drawn with `proj` (which includes any viewport mapping) and
+# `view` into the pixel rectangle `viewport` (`nothing`: the whole target).
+function _fill_scene_background!(rt::RenderTarget, scene::Scene, proj::Mat4, view::Mat4,
+                                 camera_position::Vec3, orthographic::Bool, viewport,
+                                 xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    background = _scene_background_texture(scene)
+    background === nothing && return rt
+    (xhi < xlo || yhi < ylo) && return rt
+    return _fill_background_texture!(rt, background, scene, proj, view, camera_position,
+                                      orthographic, viewport, xlo, xhi, ylo, yhi)
+end
+
+@inline function _write_background_pixel!(rt::RenderTarget, px::Int, py::Int, c::Color3)
+    @inbounds begin
+        rt.color[py, px, 1] = c.r
+        rt.color[py, px, 2] = c.g
+        rt.color[py, px, 3] = c.b
+    end
+    return nothing
+end
+
+function _fill_background_texture!(rt::RenderTarget, tex::Texture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    vx, vy, vw, vh = viewport === nothing ? (0, 0, rt.width, rt.height) : viewport
+    # background.glsl.js: the PlaneGeometry(2, 2) quad at gl_Position = (xy, 1, 1)
+    # covers the viewport with uv (0, 0) at its bottom-left corner.
+    for py in ylo:yhi, px in xlo:xhi
+        u = (px - 0.5 - vx) / vw
+        v = 1.0 - (py - 0.5 - vy) / vh
+        (0.0 <= u <= 1.0 && 0.0 <= v <= 1.0) || continue
+        _write_background_pixel!(rt, px, py, sample_texture_linear(tex, u, v) * intensity)
+    end
+    return rt
+end
+
+function _fill_background_texture!(rt::RenderTarget, cube::CubeTexture, scene::Scene,
+                                   proj::Mat4, view::Mat4, camera_position::Vec3,
+                                   orthographic::Bool, viewport,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int)
+    intensity = _scene_background_intensity(scene)
+    blurriness = _scene_background_blurriness(scene)
+    rotation = _scene_background_rotation(scene)
+    # WebGLBackground.js getBackground: `usePMREM = backgroundBlurriness > 0`.
+    blurred = blurriness > 0
+    cube_uv = blurred ? _cube_uv_map(cube) : nothing
+    rotated = _scene_default_rotation(rotation) ? nothing :
+              _RotatedEnvironmentMap(cube, rotation)
+    inverse = mat4_inverse(proj * view)
+    forward = -_camera_backward_from_view(view)
+    W, H = rt.width, rt.height
+    for py in ylo:yhi, px in xlo:xhi
+        nx = 2.0 * (px - 0.5) / W - 1.0
+        ny = 1.0 - 2.0 * (py - 0.5) / H
+        q = mat4_transform_vec4(inverse, Vec4(nx, ny, -1.0, 1.0))
+        near_point = Vec3(q.x / q.w, q.y / q.w, q.z / q.w)
+        dir = orthographic ?
+            _background_box_exit(near_point - camera_position, forward) :
+            near_point - camera_position
+        dir === nothing && continue
+        rotated === nothing || (dir = _environment_lookup(rotated, dir))
+        c = blurred ? _texture_cube_uv(cube_uv::_CubeUVMap, dir, blurriness) :
+                      _sample_cube_seamless(cube, dir)
+        _write_background_pixel!(rt, px, py, c * intensity)
+    end
+    return rt
+end
+
+# An orthographic view ray (origin `o` relative to the box centre, direction
+# `d`) and the camera-centred unit box: the point where the ray's line leaves
+# the box, which is the back face the BackSide box draws there, or `nothing`
+# where the line misses the box.
+function _background_box_exit(o::Vec3, d::Vec3)
+    t_enter = -Inf
+    t_exit = Inf
+    for (oc, dc) in ((o.x, d.x), (o.y, d.y), (o.z, d.z))
+        if dc == 0
+            abs(oc) <= 0.5 || return nothing
+        else
+            t1 = (-0.5 - oc) / dc
+            t2 = (0.5 - oc) / dc
+            t_enter = max(t_enter, min(t1, t2))
+            t_exit = min(t_exit, max(t1, t2))
+        end
+    end
+    t_enter <= t_exit || return nothing
+    return o + d * t_exit
+end
+
+# Replace the drawables whose material takes the scene environment by render
+# proxies. A scene without an environment returns at once, allocation free.
+# `objects` is a renderer's `Vector{Mesh}` or `Vector{InstancedMesh}`.
+function _prepare_scene_environment!(objects::AbstractVector, scene::Scene)
+    _scene_environment(scene) === nothing && return objects
+    environment = _scene_render_environment(scene)
+    intensity = _scene_environment_intensity(scene)
+    irradiance = _LazySceneIrradiance(scene, nothing)
+    for i in eachindex(objects)
+        object = objects[i]
+        material = object.material
+        material isa AbstractMaterial || continue
+        replaced = _scene_environment_material(material, environment, intensity, irradiance)
+        replaced === material || (objects[i] = _with_object_material(object, replaced))
+    end
+    return objects
 end
 
 # The InstancedMesh material is untyped. A dynamic call with this many
@@ -3138,7 +3692,11 @@ function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
                          _instanced_materials!(cache.instanced_materials,
                                                instanced_slot, im, mat,
                                                im.instance_colors)
-    if shading === :smooth && !material_wireframe(mat)
+    if (shading === :smooth || _material_shaded_per_fragment(mat)) &&
+       !material_wireframe(mat)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_instanced_mesh_smooth!(
             rt, geo, mat, im.instance_colors, im.instance_matrices, base,
             instanced_slot, lights, proj, view, near, camera_position,
@@ -3531,6 +4089,10 @@ function material_clipping_planes(m::AbstractMaterial)
     return planes
 end
 
+# The material planes that clip its shadow caster (MaterialState.clip_shadows).
+@inline _material_shadow_clipping_planes(m::AbstractMaterial) =
+    material_state(m).clip_shadows ? material_clipping_planes(m) : _NO_PLANES
+
 @inline function _shade_flat_shader_face(geo, fi::Int, world_mat::Mat4,
                                          mat::ShaderMaterial, lights,
                                          cam_pos::Vec3, normal_mat::Mat4,
@@ -3556,7 +4118,11 @@ end
         mat, lights; shadow_fn=shadow_fn))
 end
 
-function _combined_clipping_planes(global_planes, material_planes)
+function _combined_clipping_planes(global_planes, material_planes,
+                                   intersection::Bool=false)
+    # One plane clips the same as a union or an intersection.
+    intersection && length(material_planes) > 1 &&
+        return _CombinedClippingPlanes(global_planes, material_planes, true)
     isempty(material_planes) && return global_planes
     isempty(global_planes) && return material_planes
     return _CombinedClippingPlanes(global_planes, material_planes)
@@ -3569,6 +4135,11 @@ end
 end
 @inline _has_texture_alpha(tex) = _texture_alpha_channel(tex) != 0
 @inline _has_alpha_map(tex) = tex isa Texture
+# The blended alpha of a fragment whose material alpha is `alpha`; only
+# ShadowMaterial derives it from the shadow mask at the fragment.
+@inline _material_fragment_alpha(::AbstractMaterial, alpha, lights, shadow_fn, p, n) = alpha
+@inline _material_fragment_alpha(::ShadowMaterial, alpha, lights, shadow_fn, p, n) =
+    _shadow_material_alpha(Float64(alpha), lights, shadow_fn, p, n)
 @inline _needs_fragment_alpha(alpha_test::Float64, alpha_base::Float64, albedo_map, alpha_map) =
     alpha_test > 0.0 || alpha_base < 1.0 || _has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map)
 
@@ -3880,6 +4451,9 @@ end
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     (isfinite(s1x) && isfinite(s1y) && isfinite(s2x) && isfinite(s2y) &&
      isfinite(s3x) && isfinite(s3y)) || return nothing
     fW, fH = Float64(W), Float64(H)
@@ -3928,8 +4502,10 @@ end
                 end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
-                if !depth_test || _depth_passes(rt.depth, z, py, px)
-                    _blend_pixel!(rt, py, px, fragment_color, frag_alpha, blending)
+                z = _offset_depth(z, zoff)
+                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                    ops.color_write && _blend_pixel!(rt, py, px,
+                        _fragment_color(ops, fragment_color, px, py, H), frag_alpha, blending)
                     depth_write && (rt.depth[py, px] = z)
                 end
             end

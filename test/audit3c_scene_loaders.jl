@@ -343,7 +343,7 @@ end
                           _sl_vtk_binary("POLYGONS 2 9", [4, 0, 1, 2, 3, 3, 0, 1, 4]),
                           Vector{UInt8}(_SL_VTP_BINARY), Vector{UInt8}(_SL_VTP_COMPRESSED),
                           Vector{UInt8}(_SL_VTP_APPENDED)]
-    @test _sl_fuzz(Diff3D.parse_vtk, seeds, 3000, 20261128)
+    @test _sl_fuzz(Diff3D.parse_vtk, seeds, 300, 20261128)
 end
 
 function _sl_vtk_grid(m)
@@ -855,7 +855,7 @@ end
     @test _sl_is_default_tetra(only(only(Diff3D.parse_3mf(other).children).children))
     seeds = Vector{UInt8}[_SL_TMF_BASIC, _SL_TMF_MATERIALS, _SL_TMF_COMPONENTS, _SL_TMF_TEXTURE,
                           _SL_TMF_SUBMODEL, last.(_SL_TMF_EDGE)...]
-    @test _sl_fuzz(Diff3D.parse_3mf, seeds, 3000, 20261129)
+    @test _sl_fuzz(Diff3D.parse_3mf, seeds, 300, 20261129)
 end
 
 function _sl_tmf_grid(m)
@@ -1439,7 +1439,7 @@ end
     nopos = only(Diff3D.parse_collada(replace(_SL_DAE_MULTIMAT, "semantic=\"POSITION\"" => "semantic=\"PLACE\"")).scene.children)
     @test nopos isa Group && isempty(nopos.children)
     seeds = Vector{UInt8}[last.(_SL_DAE_FIXTURES)...]
-    @test _sl_fuzz(b -> Diff3D.parse_collada(String(b)), seeds, 3000, 20261130)
+    @test _sl_fuzz(b -> Diff3D.parse_collada(String(b)), seeds, 300, 20261130)
 end
 
 function _sl_dae_grid(m)

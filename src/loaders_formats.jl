@@ -709,7 +709,6 @@ _xml_sub(src::String, first::Int, last::Int) =
 _fmt_snippet(s::AbstractString, first::Int, last::Int) =
     String(codeunits(s)[max(first, 1):min(last, ncodeunits(s))])
 
-@inline _xml_is_element(doc::_XMLDoc, node::Int) = doc.kind[node] == _XML_ELEMENT
 _xml_node_name(doc::_XMLDoc, node::Int) =
     doc.kind[node] == _XML_ELEMENT ? doc.names[doc.name[node]] :
     doc.kind[node] == _XML_TEXT ? "#text" : "#cdata-section"
@@ -1084,14 +1083,6 @@ _js_parse_int(::Nothing; auto_hex::Bool=false) = NaN
     return (i, j - 1)
 end
 
-# An integer index read as a JavaScript number, checked to be a whole number
-# representable as Int.
-function _fmt_checked_int(value::Float64, context::AbstractString)
-    (isfinite(value) && isinteger(value) && abs(value) <= 2.0^53) ||
-        _fmt_error("$context must be an integer (got $value)")
-    return Int(value)
-end
-
 # JavaScript object key order (OrdinaryOwnPropertyKeys): array-index keys in
 # ascending numeric order, then the other keys in insertion order.
 function _js_key_order(keys::Vector{String})
@@ -1108,8 +1099,6 @@ end
 # looks at the first 250 bytes (VTKLoader.js:1273): a first line holding
 # "xml" selects the XML reader, a third line holding "ASCII" the legacy ASCII
 # reader, anything else the legacy binary reader.
-
-const _VTK_CONTEXT = "VTK"
 
 _vtk_error(msg::AbstractString) = _fmt_error("VTK: " * msg)
 
@@ -3528,6 +3517,7 @@ end
 mutable struct _DAEMaterial
     url::Union{Nothing,String}
     build::Union{Nothing,AbstractMaterial}
+    name::String          # ColladaParser parseMaterial `name` attribute
 end
 
 mutable struct _DAECamera
@@ -4065,7 +4055,8 @@ end
 # parseMaterial (ColladaParser.js:983-1007).
 function _dae_parse_material!(st::_DAEState, node::Int)
     doc = st.doc
-    material = _DAEMaterial(nothing, nothing)
+    name = _xml_attr(doc, node, "name")
+    material = _DAEMaterial(nothing, nothing, name === nothing ? "" : name)
     for c in _xml_children(doc, node)
         (doc.kind[c] == _XML_ELEMENT && _dae_tag(doc, c) == "instance_effect") || continue
         material.url = _dae_ref(_xml_attr(doc, c, "url"), "an instance_effect")
@@ -4743,15 +4734,15 @@ function _dae_build_material(st::_DAEState, key::String, material::_DAEMaterial)
                               shininess=shininess, opacity=opacity, transparent=transparent,
                               side=side, map=map, specular_map=specular_map,
                               normal_map=normal_map, light_map=light_map,
-                              emissive_map=emissive_map)
+                              emissive_map=emissive_map, name=material.name)
         elseif kind == :lambert
             MeshLambertMaterial(; color=color, emissive=emissive, opacity=opacity,
                                 transparent=transparent, side=side, map=map,
                                 normal_map=normal_map, light_map=light_map,
-                                emissive_map=emissive_map)
+                                emissive_map=emissive_map, name=material.name)
         else
             MeshBasicMaterial(; color=color, opacity=opacity, transparent=transparent,
-                              side=side, map=map, light_map=light_map)
+                              side=side, map=map, light_map=light_map, name=material.name)
         end
     end
 end
@@ -5536,9 +5527,19 @@ function _dae_interpolation(channels::_DAEChannels, whole::Bool)
     return :linear
 end
 
-# The KeyframeTrack interpolation for a mode of _dae_interpolation: Diff3D has
-# no Bezier keyframe interpolant, so a :bezier track is linear.
-_dae_track_interpolation(mode::Symbol) = mode === :bezier ? :linear : mode
+# applyInterpolation's InterpolateBezier (ColladaComposer.js:712-734): the
+# default component's tangent arrays become the track's settings, which
+# BezierInterpolant reads as one (time, value) pair per component and key
+# (BezierInterpolant.js:13-16, 50-66), so they need 2 * 3 numbers per key.
+# Shorter arrays make three.js read past their end and sample NaN; the track
+# stays linear then. Extra numbers are never read, as in three.js.
+function _dae_bezier_tangents(d::_DAEComponent, n::Int)
+    m = 6n
+    tin, tout = d.in_tangent, d.out_tangent
+    (tin === nothing || tout === nothing || length(tin) < m || length(tout) < m) &&
+        return nothing
+    return (tin[1:m], tout[1:m])
+end
 
 # getTimesForAllAxes (ColladaComposer.js:540-554).
 function _dae_all_times(channels::_DAEChannels)
@@ -5568,8 +5569,15 @@ function _dae_vector_track!(tracks, target::AbstractObject3D, property::Symbol,
     if d !== nothing && d.stride == 3
         times = copy(d.times)
         values = _dae_vec3s(d.values, length(times), label)
-        mode = _dae_track_interpolation(_dae_interpolation(channels, true))
-        push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, mode)))
+        mode = _dae_interpolation(channels, true)
+        tangents = mode === :bezier ? _dae_bezier_tangents(d, length(times)) : nothing
+        if tangents === nothing
+            mode = mode === :bezier ? :linear : mode
+            push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values, mode)))
+        else
+            push!(tracks, _dae_track(label, () -> KeyframeTrack(target, property, times, values,
+                                                               :bezier, tangents...)))
+        end
         return tracks
     end
     step = _dae_interpolation(channels, false)
@@ -6167,7 +6175,9 @@ its defaults:
 - `library_animations` / `library_animation_clips`: tracks for animated
   `matrix`, `translate`, `rotate` and `scale` transforms (whole values, `X`,
   `Y`, `Z` and `ANGLE` members, matrix elements by index), with `STEP`
-  interpolation kept and `BEZIER` evaluated where three.js resamples.
+  interpolation kept, whole-value `BEZIER` translate and scale tracks
+  `:bezier` with their `IN_TANGENT`/`OUT_TANGENT` control points (three.js
+  `InterpolateBezier`), and `BEZIER` evaluated where three.js resamples.
 
 Where three.js would throw, return `null`, recurse without end or produce NaN
 data, an `ArgumentError` is raised: malformed XML or a `parsererror` element,
@@ -6188,8 +6198,7 @@ levels or more than 250000 objects. Other differences from three.js:
   one object per material group instead of one mesh with a material array;
 - line primitives get [`LineBasicMaterial`](@ref)s for constant materials
   too; material names and specular maps of Lambert and constant materials
-  are not kept; a whole-value track three.js gives `InterpolateBezier` is
-  linear; opacities are clamped to [0, 1];
+  are not kept; opacities are clamped to [0, 1];
 - a skinned geometry under `instance_geometry` is a [`Mesh`](@ref); images
   that cannot be decoded raise instead of leaving an empty texture, and so do
   image files that do not exist, unless `missing_textures=:skip`.
@@ -6222,10 +6231,17 @@ Morph controllers are not built, as in three.js r186 (`ColladaParser` warns
 morph controller raises an `ArgumentError` where three.js throws a
 `TypeError`.
 
-Whole-value `BEZIER` translate and scale tracks keep their parsed
-`IN_TANGENT`/`OUT_TANGENT` data but are interpolated linearly, since
-Diff3D has no Bezier keyframe interpolant (three.js uses
-`InterpolateBezier`).
+Whole-value `BEZIER` translate and scale tracks are `:bezier`
+[`KeyframeTrack`](@ref)s whose `in_tangents` and `out_tangents` are the
+first `6 * length(times)` numbers of the `IN_TANGENT` and `OUT_TANGENT`
+sources, one `(time, value)` pair per component and key, as three.js gives
+them to `InterpolateBezier` (ColladaComposer.js:712-734). Tangent sources
+with fewer numbers (for example one value per component) make three.js sample
+NaN; Diff3D keeps such a track linear, as earlier versions built every
+whole-value track. Tracks three.js resamples (separate `X`, `Y`, `Z` members,
+rotations, matrices) and tracks whose keys mix interpolations stay linear in
+both, and three.js stores the tangents as `Float32` where Diff3D keeps them as
+parsed.
 """
 function parse_collada(text::AbstractString; base_path::AbstractString=".", missing_textures=:error,
                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
@@ -6319,6 +6335,8 @@ function _parse_collada(text::AbstractString, base_path::String, image_bytes::Un
     scene = visual.build
     up_axis == "Z_UP" && (scene.rotation = Euler(-π / 2, 0.0, 0.0))
     scene.scale = scene.scale * unit
+    # ColladaLoader.js:124 attaches the clips to the scene.
+    scene.animations = st.clip_list
     return ColladaAsset(scene, st.clip_list, kinematics, _missing_textures_list(missing))
 end
 

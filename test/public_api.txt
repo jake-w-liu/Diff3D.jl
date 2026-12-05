@@ -15,6 +15,7 @@ AnimationAction
 AnimationActionMixer
 AnimationClip
 AnimationMixer
+AnimationObjectGroup
 ArcCurve
 ArcballControls
 ArcballState
@@ -153,9 +154,12 @@ Mat2
 Mat3
 Mat4
 MaterialBlending
+MaterialSlot
+MaterialState
 Mesh
 MeshBasicMaterial
 MeshDepthMaterial
+MeshDistanceMaterial
 MeshLambertMaterial
 MeshMatcapMaterial
 MeshNormalMaterial
@@ -171,6 +175,7 @@ NURBSCurveGeometry
 NURBSSurface
 NURBSSurfaceGeometry
 NURBSVolume
+NamedKeyframeTrack
 NumberKeyframeTrack
 OBB
 Object3D
@@ -222,6 +227,7 @@ Scene
 SelectionBox
 ShaderMaterial
 ShadowMap
+ShadowMaterial
 Shape
 ShapeGeometry
 ShapePath
@@ -309,6 +315,10 @@ add_event_listener!
 add_group!
 add_lod_level!
 add_pass!
+animation_group_add!
+animation_group_remove!
+animation_group_stats
+animation_group_uncache!
 apply_bone_transform
 apply_matrix4!
 apply_morph_normals
@@ -430,6 +440,7 @@ clear_children!
 clear_draw_range!
 clear_groups!
 clear_view_offset!
+clip_bind
 clip_find_by_name
 clip_from_json
 clip_from_morph_target_sequence
@@ -608,6 +619,7 @@ get_normal
 get_object_by_id
 get_object_by_name
 get_object_by_property
+get_objects_by_property
 get_parent
 get_point
 get_point_at
@@ -824,6 +836,7 @@ material_depth_test
 material_depth_write
 material_opacity
 material_side
+material_state
 material_transparent
 material_wireframe
 merge_attributes
@@ -873,7 +886,10 @@ obb_intersects_plane
 obb_intersects_ray
 obb_intersects_sphere
 obb_size
+object_animations
 object_layers
+object_user_data
+object_uuid
 octree_add_triangle!
 octree_box_intersect
 octree_box_triangles

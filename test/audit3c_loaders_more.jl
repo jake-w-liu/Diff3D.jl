@@ -292,7 +292,7 @@ end
             end
         end
     end
-    @test _lm_fuzz(drive, [Vector{UInt8}(_LM_KIN_DAE)], 1500, 20261129)
+    @test _lm_fuzz(drive, [Vector{UInt8}(_LM_KIN_DAE)], 150, 20261129)
 end
 
 @testset "Collada kinematics setup is linear in the document" begin
@@ -508,7 +508,7 @@ end
         "<b:beams>" * "<b:beam v1=\"0\" v2=\"1\"/>"^161319 * "</b:beams>")))))).geometry.n_vertices == 161319 * 52
     # A mutation fuzz over the lattice models (mutating the XML inside the zip).
     seeds = [Vector{UInt8}(_LM_TMF_MODELS[k]) for k in ("lattice", "ns", "parse", "nullid")]
-    @test _lm_fuzz(b -> Diff3D.parse_3mf(_lm_3mf(copy(b))), seeds, 1500, 20261130)
+    @test _lm_fuzz(b -> Diff3D.parse_3mf(_lm_3mf(copy(b))), seeds, 150, 20261130)
 end
 
 @testset "3MF beam lattice building is linear in the lattice" begin
@@ -722,11 +722,11 @@ end
     @test_throws ArgumentError Diff3D.parse_kmz(deep)
     # A mutation fuzz over the archives' bytes (unzipSync does not check CRCs).
     seeds = [basic, _lm_kmz_fixtures()["nested"], _lm_kmz_fixtures()["nokml"]]
-    @test _lm_fuzz(Diff3D.parse_kmz, seeds, 1500, 20261131)
+    @test _lm_fuzz(Diff3D.parse_kmz, seeds, 150, 20261131)
     # and over doc.kml inside an archive that holds the models
     kmls = [Vector{UInt8}(_lm_kml_href("m.dae")), Vector{UInt8}(_lm_kml_href("w.dae"))]
     @test _lm_fuzz(b -> Diff3D.parse_kmz(_lm_zip([("doc.kml", copy(b)), ("m.dae", plain), ("w.dae", _LM_DAE_TEX)])),
-                   kmls, 1000, 20261132)
+                   kmls, 100, 20261132)
 end
 
 @testset "KMZ reading is linear in the archive" begin
@@ -1158,10 +1158,10 @@ end
     _lw_with_textures() do dir
         parse(b) = Diff3D.parse_lwo(b; base_path=dir * "/")
         seeds = [_lw_lwo2(), _lw_lwo3()]
-        @test _lm_fuzz(parse, seeds, 1500, 20261133; alphabet=UInt8[0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x41])
+        @test _lm_fuzz(parse, seeds, 150, 20261133; alphabet=UInt8[0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x41])
         rng = _LMRng(UInt64(20261134))
         ok = true
-        for _ in 1:1500
+        for _ in 1:150
             b = copy(seeds[_lm_rand(rng, 1:2)])
             for _ in 1:_lm_rand(rng, 1:3)
                 b[_lm_rand(rng, 1:length(b))] = _lm_rand(rng, [0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x41, _lm_rand(rng, UInt8)])

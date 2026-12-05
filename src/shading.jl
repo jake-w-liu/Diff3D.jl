@@ -236,30 +236,30 @@ end
 @inline _with_vertex_color(m::AbstractMaterial, vc::Color3) = m
 function _with_vertex_color(m::LineBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
+    _carry_material_state(LineBasicMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                       opacity=m.opacity, depth_test=m.depth_test,
                       depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::LineDashedMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
+    _carry_material_state(LineDashedMaterial(color=_modulate(m.color, vc), linewidth=m.linewidth,
                        scale=m.scale, dash_size=m.dash_size,
                        gap_size=m.gap_size, opacity=m.opacity,
                        depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::PointsMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
+    _carry_material_state(PointsMaterial(color=_modulate(m.color, vc), size=m.size, opacity=m.opacity,
                    transparent=m.transparent, map=m.map, alpha_map=m.alpha_map,
                    alpha_test=m.alpha_test, size_attenuation=m.size_attenuation,
                    depth_test=m.depth_test, depth_write=m.depth_write,
-                      blending=m.blending)
+                      blending=m.blending), m)
 end
 function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
+    _carry_added_material_fields(_carry_material_state(MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
                       side=m.side, map=m.map, alpha_map=m.alpha_map,
                       ao_map=m.ao_map, light_map=m.light_map,
@@ -271,11 +271,11 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       clipping_planes=m.clipping_planes,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash)
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash), m), m)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                         opacity=m.opacity, transparent=m.transparent,
                         wireframe=m.wireframe, side=m.side,
                         map=m.map, normal_map=m.normal_map,
@@ -296,11 +296,11 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m), m)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
+    _carry_added_material_fields(_carry_material_state(MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
                       emissive=m.emissive, shininess=m.shininess,
                       glossiness=m.glossiness,
                       opacity=m.opacity, transparent=m.transparent,
@@ -323,11 +323,11 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m), m)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          opacity=m.opacity, transparent=m.transparent, side=m.side,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
@@ -346,12 +346,12 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending)
+                      blending=m.blending), m), m)
 end
 
 function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
     g = clamp(Float64(glossiness), 0.0, 1.0)
-    MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
                       shininess=_phong_shininess_from_glossiness(g),
                       glossiness=g, opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
@@ -373,14 +373,25 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       alpha_hash=m.alpha_hash,
                       blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode)
+                      envmap_mode=m.envmap_mode), m), m)
+end
+
+# specularmap_fragment.glsl.js: three.js takes only the specular map's red
+# channel (specularStrength) and scales the highlight by it
+# (lights_phong_pars_fragment.glsl.js:20). A specular map that is also the
+# glossiness map is a KHR_materials_pbrSpecularGlossiness texture (the glTF
+# loader's spec-gloss path, which three.js r186 no longer loads): its RGB is the
+# specular colour, so that pairing keeps the per-channel product.
+@inline function _phong_mapped_specular(m::MeshPhongMaterial, s::Color3)
+    if m.specular_map === m.glossiness_map
+        return Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
+    end
+    return m.specular * s.r
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, u, v)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
-    end
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, u, v))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, u, v, 4)
     return _phong_with_maps(m, specular, glossiness)
@@ -389,10 +400,8 @@ end
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v, u2, v2)
     su, sv = specular_map === nothing ? (u, v) : _map_uv(specular_map, u, v, u2, v2)
     gu, gv = glossiness_map === nothing ? (u, v) : _map_uv(glossiness_map, u, v, u2, v2)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, su, sv)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
-    end
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, su, sv))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, gu, gv, 4)
     return _phong_with_maps(m, specular, glossiness)
@@ -402,17 +411,15 @@ function _phong_mapped_terms(m::MeshPhongMaterial, specular_map, glossiness_map,
                              u, v, u2, v2)
     su, sv = specular_map === nothing ? (u, v) : _map_uv(specular_map, u, v, u2, v2)
     gu, gv = glossiness_map === nothing ? (u, v) : _map_uv(glossiness_map, u, v, u2, v2)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, su, sv)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
-    end
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, su, sv))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, gu, gv, 4)
     return specular, _phong_shininess_from_glossiness(glossiness)
 end
 function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          clearcoat=m.clearcoat, clearcoat_roughness=m.clearcoat_roughness,
                          transmission=m.transmission, ior=m.ior, opacity=m.opacity,
@@ -459,7 +466,7 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending)
+                      blending=m.blending), m), m)
 end
 
 # Per-face average of the three vertices' RGB colors from the geometry's :color
@@ -760,7 +767,7 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                 m.roughness * _sample_texture_unit_channel(roughness_map, u, v, 2)
     metalness = metalness_map === nothing ? m.metalness :
                 m.metalness * _sample_texture_unit_channel(metalness_map, u, v, 3)
-    MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, opacity=m.opacity, transparent=m.transparent,
                           side=m.side, map=m.map, normal_map=m.normal_map,
                           normal_scale=m.normal_scale,
@@ -773,7 +780,7 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, u, v, u2, v2)
     ru, rv = roughness_map === nothing ? (u, v) : _map_uv(roughness_map, u, v, u2, v2)
@@ -782,7 +789,7 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                 m.roughness * _sample_texture_unit_channel(roughness_map, ru, rv, 2)
     metalness = metalness_map === nothing ? m.metalness :
                 m.metalness * _sample_texture_unit_channel(metalness_map, mu, mv, 3)
-    MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, opacity=m.opacity, transparent=m.transparent,
                          side=m.side, map=m.map, normal_map=m.normal_map,
                          normal_scale=m.normal_scale,
@@ -795,7 +802,7 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _standard_mapped_terms(m::MeshStandardMaterial, roughness_map, metalness_map,
                                 u, v, u2, v2)
@@ -835,7 +842,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
         Color3(m.specular_color.r * c.r, m.specular_color.g * c.g, m.specular_color.b * c.b)
     end
     anisotropy = m.anisotropy_map === nothing ? m.anisotropy : m.anisotropy * _sample_texture_unit_channel(m.anisotropy_map, u, v, 3)
-    MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                           roughness=roughness, clearcoat=clearcoat, clearcoat_roughness=clearcoat_roughness,
                           transmission=transmission, ior=m.ior, opacity=m.opacity,
                           transparent=m.transparent, side=m.side, envmap=m.envmap,
@@ -874,7 +881,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
                           attenuation_distance=m.attenuation_distance,
                          attenuation_color=m.attenuation_color,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, u, v, u2, v2)
     uv_for(tex) = tex === nothing ? (u, v) : _map_uv(tex, u, v, u2, v2)
@@ -912,7 +919,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
         Color3(m.specular_color.r * c.r, m.specular_color.g * c.g, m.specular_color.b * c.b)
     end
     anisotropy = m.anisotropy_map === nothing ? m.anisotropy : m.anisotropy * _sample_texture_unit_channel(m.anisotropy_map, au, av, 3)
-    MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, clearcoat=clearcoat,
                          clearcoat_roughness=clearcoat_roughness,
                          transmission=transmission, ior=m.ior, opacity=m.opacity,
@@ -952,7 +959,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
                          attenuation_distance=m.attenuation_distance,
                          attenuation_color=m.attenuation_color,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 
 # MeshPhysicalMaterial scalars after their texture maps (or the material's own
@@ -1167,19 +1174,19 @@ function _mapped_environment_contribution(
     env_albedo = use_surface_color ?
         _modulate(material.color, surface_color) : eff_mat.color
     if mapped_kind == 2
-        return _envmap_reflection(
-            env_map, normal, view_dir, env_albedo,
+        return _material_envmap_reflection(
+            material, env_map, normal, view_dir, env_albedo,
             standard_metalness, standard_roughness) *
             material.env_map_intensity
     elseif mapped_kind == 3
-        return _envmap_reflection(
-            env_map, normal, view_dir, env_albedo,
+        return _material_envmap_reflection(
+            material, env_map, normal, view_dir, env_albedo,
             physical_terms.metalness,
             _physical_mapped_roughness(physical_terms)) *
             material.env_map_intensity
     end
-    return _envmap_reflection(
-        env_map, normal, view_dir, env_albedo,
+    return _material_envmap_reflection(
+        material, env_map, normal, view_dir, env_albedo,
         eff_mat.metalness, eff_mat.roughness) *
         _material_scalar(eff_mat, :env_map_intensity)
 end
@@ -1285,9 +1292,10 @@ end
 end
 
 # specularmap_fragment.glsl.js: specularStrength is the specular map's red
-# channel (1 without a map). Only MeshPhongMaterial carries a specular map here.
+# channel (1 without a map). MeshBasic, MeshLambert and MeshPhong carry a
+# specular map (MeshBasicMaterial.js:115, MeshLambertMaterial.js:248).
 @inline _env_specular_strength(material, specular_map, u, v, u2, v2) = 1.0
-@inline function _env_specular_strength(material::MeshPhongMaterial, specular_map,
+@inline function _env_specular_strength(material::_ClassicEnvMaterial, specular_map,
                                         u, v, u2, v2)
     specular_map === nothing && return 1.0
     su, sv = _map_uv(specular_map, u, v, u2, v2)
@@ -1342,6 +1350,7 @@ end
 
 function _classic_env_combine_ray(color::Color3, env::CubeTexture, ray::Vec3,
                                   material::_ClassicEnvMaterial, specular_strength)
+    ray = _env_map_rotate(material, ray)
     texel = sample_cube(env, Vec3(-ray.x, ray.y, ray.z))
     k = specular_strength * material.reflectivity
     combine = material.combine
@@ -1684,6 +1693,33 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                          ortho_dir=ortho_dir)
     end
 
+    # With no texture map but (at most) the colour map, the environment map and
+    # vertex colours, the call is made with concrete arguments, so it is static
+    # and the material is not boxed for a dynamic dispatch (the general call
+    # below boxes a copy of it, whose size grows with every material field).
+    if ao_map === nothing && emissive_map === nothing &&
+       normal_map === nothing && roughness_map === nothing &&
+       metalness_map === nothing && specular_map === nothing &&
+       glossiness_map === nothing && physical_pbr_map === nothing &&
+       light_map === nothing && clearcoat_normal_map === nothing &&
+       uv2_attr === nothing &&
+       (env_map === nothing || env_map isa _StaticFaceEnvironment) &&
+       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
+        if albedo_map === nothing
+            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side,
+                                             flip, use_maps, nothing, normal_scale,
+                                             color_attr, use_vertex_colors, env_map,
+                                             shadow_fn, camera_view, ortho_dir)
+        elseif albedo_map isa Texture
+            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side,
+                                             flip, use_maps, albedo_map, normal_scale,
+                                             color_attr, use_vertex_colors, env_map,
+                                             shadow_fn, camera_view, ortho_dir)
+        end
+    end
+
     return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
                                      normal_mat, has_normals, side, flip, use_maps,
                                      albedo_map, ao_map, emissive_map, normal_map,
@@ -1694,6 +1730,63 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                      shadow_fn=shadow_fn,
                                      camera_view=camera_view,
                                      ortho_dir=ortho_dir)
+end
+
+# `_shade_mesh_faces_mapped!` with only the colour map `albedo_map` (a Texture
+# or nothing), splitting the environment (a material's CubeTexture or the scene
+# environment forms the renderers substitute) and the vertex-colour attribute
+# into concrete types so each call is static.
+@inline function _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                           cam_pos, normal_mat, has_normals, side,
+                                           flip, use_maps, albedo_map, normal_scale,
+                                           color_attr, use_vertex_colors, env_map,
+                                           shadow_fn, camera_view, ortho_dir)
+    env_map === nothing &&
+        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side, flip,
+                                             use_maps, albedo_map, normal_scale, color_attr,
+                                             use_vertex_colors, nothing, shadow_fn,
+                                             camera_view, ortho_dir)
+    env_map isa CubeTexture &&
+        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side, flip,
+                                             use_maps, albedo_map, normal_scale, color_attr,
+                                             use_vertex_colors, env_map, shadow_fn,
+                                             camera_view, ortho_dir)
+    env_map isa _RotatedEnvironmentMap &&
+        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side, flip,
+                                             use_maps, albedo_map, normal_scale, color_attr,
+                                             use_vertex_colors, env_map, shadow_fn,
+                                             camera_view, ortho_dir)
+    return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
+                                         cam_pos, normal_mat, has_normals, side, flip,
+                                         use_maps, albedo_map, normal_scale, color_attr,
+                                         use_vertex_colors, env_map::_SceneIrradiance,
+                                         shadow_fn, camera_view, ortho_dir)
+end
+
+@inline function _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
+                                               cam_pos, normal_mat, has_normals, side,
+                                               flip, use_maps, albedo_map, normal_scale,
+                                               color_attr, use_vertex_colors, env,
+                                               shadow_fn, camera_view, ortho_dir)
+    if color_attr === nothing
+        return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                         normal_mat, has_normals, side, flip, use_maps,
+                                         albedo_map, nothing, nothing, nothing, normal_scale,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, nothing, use_vertex_colors,
+                                         env; shadow_fn=shadow_fn,
+                                         camera_view=camera_view, ortho_dir=ortho_dir)
+    end
+    return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                     normal_mat, has_normals, side, flip, use_maps,
+                                     albedo_map, nothing, nothing, nothing, normal_scale,
+                                     nothing, nothing, nothing, nothing, nothing,
+                                     nothing, nothing, color_attr::BufferAttribute{Float64},
+                                     use_vertex_colors, env; shadow_fn=shadow_fn,
+                                     camera_view=camera_view, ortho_dir=ortho_dir)
 end
 
 function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
@@ -2034,10 +2127,15 @@ end
 # CPU shading instead of always sampling the sharp base face.
 # `view_dir` points from the surface toward the camera, so the incident ray is
 # `-view_dir`; its reflection about `normal` is `2(N·V)N - V`.
+# `rotation` is the material's envMapRotation as `_env_map_rotation_matrix`
+# gives it, or `nothing`; `_material_envmap_reflection` passes it only for a
+# non-zero rotation, so unrotated materials make the same call as before.
 function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
-                            albedo::Color3, metalness, roughness)
+                            albedo::Color3, metalness, roughness,
+                            rotation::Union{Nothing,NTuple{9,Float64}}=nothing)
     ndotv = dot(normal, view_dir)
     refl = normal * (2 * ndotv) - view_dir            # mirror reflection direction
+    rotation === nothing || (refl = _env_map_apply(rotation, refl))
     max_lod = maximum(length(face.mipmaps) for face in env.faces)
     env_c = if max_lod > 0
         lod = clamp(Float64(roughness), 0.0, 1.0) * max_lod
@@ -2057,6 +2155,52 @@ function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
     Color3(env_c.r * Fr * spec_scale,
            env_c.g * Fg * spec_scale,
            env_c.b * Fb * spec_scale)
+end
+
+@inline function _material_envmap_reflection(material, env, normal, view_dir,
+                                             albedo, metalness, roughness)
+    hasfield(typeof(material), :env_map_rotation) ||
+        return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness)
+    rotation = getfield(material, :env_map_rotation)::Euler{Float64}
+    _env_map_rotation_active(rotation) ||
+        return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness)
+    return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness,
+                              _env_map_rotation_matrix(rotation))
+end
+
+# A scene environment looked up along rotated directions (three.js
+# Scene.environmentRotation). three.js uploads envMapRotation as the transpose
+# of makeRotationFromEuler (WebGLMaterials.js:245) and samples
+# `envMapRotation * reflectVec`. `rotation` holds the rotation R of
+# `mat4_rotation_from_euler` column by column, so the lookup direction
+# R^T v has the dot products of v with those columns as its components.
+# Renderers put it in a material's `envmap` only for a non-zero rotation, so
+# an unrotated environment samples exactly as the material's own map would.
+struct _RotatedEnvironmentMap
+    cube::CubeTexture
+    rotation::NTuple{9,Float64}
+end
+
+function _RotatedEnvironmentMap(cube::CubeTexture, rotation::Euler)
+    m = mat4_rotation_from_euler(rotation)
+    columns = ntuple(i -> mat4_get(m, (i - 1) % 3 + 1, (i - 1) ÷ 3 + 1), 9)
+    return _RotatedEnvironmentMap(cube, columns)
+end
+
+@inline function _environment_lookup(env::_RotatedEnvironmentMap, v::Vec3)
+    r = env.rotation
+    return Vec3(r[1] * v.x + r[2] * v.y + r[3] * v.z,
+                r[4] * v.x + r[5] * v.y + r[6] * v.z,
+                r[7] * v.x + r[8] * v.y + r[9] * v.z)
+end
+
+# A rotation is orthonormal, so rotating the normal and the view direction
+# rotates the reflection vector and keeps N·V (the Fresnel term) unchanged.
+function _envmap_reflection(env::_RotatedEnvironmentMap, normal::Vec3, view_dir::Vec3,
+                            albedo::Color3, metalness, roughness)
+    return _envmap_reflection(env.cube, _environment_lookup(env, normal),
+                              _environment_lookup(env, view_dir), albedo, metalness,
+                              roughness)
 end
 
 # The material's environment cube map (MeshStandard/Physical and, combined by
@@ -3053,16 +3197,99 @@ end
 @inline _direct_response(o::_AlbedoOverride, n, v, lc, li, ldir) =
     _direct_response_vertex_color(o.material, n, v, lc, li, ldir, o.albedo)
 
-# Blinn-Phong with texture-resolved specular colour and shininess.
-struct _PhongMapped{C<:Color3,S<:Color3}
+# Blinn-Phong with texture-resolved specular colour and shininess;
+# `environment` is the material's scene environment (`_SceneIrradiance`) or nothing.
+struct _PhongMapped{C<:Color3,S<:Color3,E}
     albedo::C
     specular::S
     shininess::Float64
+    environment::E
 end
 
 @inline _fill_response(p::_PhongMapped, n, fc) = _brdf_lambert(p.albedo * fc)
 @inline _direct_response(p::_PhongMapped, n, v, lc, li, ldir) =
     shade_phong(n, ldir, v, lc, li, p.albedo, p.specular, p.shininess)
+
+# The scene environment of a MeshLambertMaterial or MeshPhongMaterial without
+# an envMap (WebGLRenderer.js:2205-2210 give it scene.environment through
+# PMREM, `usePMREM`; :2736-2740 set envMapIntensity to
+# scene.environmentIntensity). The program then has ENVMAP_TYPE_CUBE_UV, so
+# envmap_fragment.glsl.js adds no reflection; lights_fragment_maps.glsl.js adds
+# getIBLIrradiance (envmap_physical_pars_fragment.glsl.js: PI ·
+# textureCubeUV(envMap, envMapRotation · worldNormal, 1.0) · envMapIntensity)
+# to the irradiance (lights_fragment_end.glsl.js, LAMBERT/PHONG), which
+# RE_IndirectDiffuse turns into indirect diffuse light, so ambient occlusion
+# attenuates it like the ambient and probe light. The renderers put it in the
+# material copy's `envmap`. `rotation` holds the columns of the rotation R as
+# `_RotatedEnvironmentMap` does (envMapRotation = Rᵀ; the PMREM is a render
+# target, so it is not mirrored, WebGLMaterials.js:248).
+struct _SceneIrradiance
+    map::_CubeUVMap
+    rotation::NTuple{9,Float64}
+    intensity::Float64
+end
+
+# The environment forms `_shade_mesh_faces_static!` passes to the face shader
+# with a concrete type.
+const _StaticFaceEnvironment = Union{CubeTexture,_RotatedEnvironmentMap,_SceneIrradiance}
+
+function _SceneIrradiance(cube::CubeTexture, rotation::Euler, intensity::Float64)
+    m = mat4_rotation_from_euler(rotation)
+    columns = ntuple(i -> mat4_get(m, (i - 1) % 3 + 1, (i - 1) ÷ 3 + 1), 9)
+    return _SceneIrradiance(_cube_uv_map(cube), columns, intensity)
+end
+
+# The irradiance PI · textureCubeUV(envMap, Rᵀ n, 1) · intensity at world normal `n`.
+function _scene_irradiance(env::_SceneIrradiance, n::Vec3)
+    r = env.rotation
+    d = Vec3(r[1] * n.x + r[2] * n.y + r[3] * n.z,
+             r[4] * n.x + r[5] * n.y + r[6] * n.z,
+             r[7] * n.x + r[8] * n.y + r[9] * n.z)
+    return _texture_cube_uv(env.map, d, 1.0) * (π * env.intensity)
+end
+
+# The indirect diffuse light the scene environment adds to a Lambert or Phong
+# lighting model (a material, `_AlbedoOverride` or `_PhongMapped`) whose
+# material carries a `_SceneIrradiance`; `result` unchanged otherwise and for
+# the direct-light view the ambient-occlusion split evaluates.
+@inline _with_scene_irradiance(model, result, normal::Vec3, lights) = result
+@inline _with_scene_irradiance(model, result, normal::Vec3, ::_DirectLightView) = result
+@inline function _with_scene_irradiance(model::Union{MeshLambertMaterial,MeshPhongMaterial},
+                                        result, normal::Vec3, lights)
+    env = model.envmap
+    env isa _SceneIrradiance || return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+@inline function _with_scene_irradiance(model::_AlbedoOverride{<:Union{MeshLambertMaterial,
+                                                                       MeshPhongMaterial}},
+                                        result, normal::Vec3, lights)
+    env = model.material.envmap
+    env isa _SceneIrradiance || return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+@inline function _with_scene_irradiance(model::_PhongMapped, result, normal::Vec3, lights)
+    env = model.environment
+    env === nothing && return result
+    return result + _fill_response(model, normal, _scene_irradiance(env, normal))
+end
+# Disambiguation for the direct-light view.
+@inline _with_scene_irradiance(model::Union{MeshLambertMaterial,MeshPhongMaterial}, result,
+                               normal::Vec3, ::_DirectLightView) = result
+@inline _with_scene_irradiance(model::_AlbedoOverride{<:Union{MeshLambertMaterial,
+                                                              MeshPhongMaterial}},
+                               result, normal::Vec3, ::_DirectLightView) = result
+@inline _with_scene_irradiance(model::_PhongMapped, result, normal::Vec3,
+                               ::_DirectLightView) = result
+
+@inline _scene_irradiance_of(material) =
+    (env = material.envmap; env isa _SceneIrradiance ? env : nothing)
+
+# A scene environment on Lambert/Phong is a CubeUV map: envmap_fragment.glsl.js
+# combines only ENVMAP_TYPE_CUBE maps, and the irradiance it adds enters the
+# light loop (`_with_scene_irradiance`).
+_classic_env_combine(color::Color3, env::_SceneIrradiance, normal::Vec3, view_dir::Vec3,
+                     material::_ClassicEnvMaterial, specular_strength) = color
+
 
 function _accumulate_light(result, m, normal::Vec3, view_dir::Vec3,
                            position::Vec3, light::RectAreaLight, shadow_fn)
@@ -3095,6 +3322,7 @@ end
 # unboxed; `_DirectLightView` skips fill lights.
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights::Vector{SceneLight}, shadow_fn)
+    result = _with_scene_irradiance(model, result, normal, lights)
     @inbounds for i in eachindex(lights)
         result = _dispatch_scene_light(_dispatch_accumulate_light, lights[i], result,
                                        model, normal, view_dir, position, shadow_fn)
@@ -3122,6 +3350,7 @@ end
 
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights, shadow_fn)
+    result = _with_scene_irradiance(model, result, normal, lights)
     for light in lights
         result = _accumulate_light(result, model, normal, view_dir, position, light,
                                    shadow_fn)
@@ -3139,7 +3368,12 @@ function _shade_phong_mapped_color(normal::Vec3, view_dir::Vec3,
                                    material::MeshPhongMaterial, lights, shadow_fn,
                                    specular::Color3, shininess::Float64,
                                    albedo::Color3)
-    return _shade_model(_PhongMapped(albedo, specular, shininess), _emitted(material),
+    # Two concrete models, so the common no-environment case stays as before.
+    env = _scene_irradiance_of(material)
+    env === nothing &&
+        return _shade_model(_PhongMapped(albedo, specular, shininess, nothing),
+                            _emitted(material), normal, view_dir, position, lights, shadow_fn)
+    return _shade_model(_PhongMapped(albedo, specular, shininess, env), _emitted(material),
                         normal, view_dir, position, lights, shadow_fn)
 end
 
@@ -3343,6 +3577,60 @@ end
 function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
                     material::MeshDepthMaterial, lights; shadow_fn=nothing)
     Color3(0.5, 0.5, 0.5)
+end
+
+# ShadowMaterial (shadow.glsl.js) colours every fragment with `color`; its
+# alpha, `opacity · (1 - shadow mask)`, is formed by the per-pixel rasterizer.
+function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
+                    material::ShadowMaterial, lights; shadow_fn=nothing)
+    _validate_material_parameters(material)
+    return material.color
+end
+
+# The shadow mask of shadowmask_pars_fragment.glsl.js: the product of the
+# shadow visibilities of the shadow-casting directional, spot and point lights
+# (three.js has no rect-area or fill-light shadows). Built-in light vectors are
+# narrowed per light so the product stays unboxed.
+@inline _shadow_mask_term(light::Union{DirectionalLight,PointLight,SpotLight}, shadow_fn,
+                          p::Vec3, n::Vec3) =
+    Float64(_shadow_fn_visibility(shadow_fn, light, p, n))
+@inline _shadow_mask_term(light, shadow_fn, p::Vec3, n::Vec3) = 1.0
+
+@inline function _shadow_material_mask(lights::Vector{SceneLight}, shadow_fn, p::Vec3,
+                                       n::Vec3)
+    mask = 1.0
+    @inbounds for i in eachindex(lights)
+        mask *= _dispatch_scene_light(_shadow_mask_term, lights[i], shadow_fn, p, n)
+    end
+    return mask
+end
+@inline function _shadow_material_mask(lights, shadow_fn, p::Vec3, n::Vec3)
+    mask = 1.0
+    for light in lights
+        mask *= _shadow_mask_term(light, shadow_fn, p, n)
+    end
+    return mask
+end
+
+# shadow.glsl.js: `gl_FragColor = vec4(color, opacity * (1.0 - getShadowMask()))`.
+# Without shadow maps (shadows off, or a mesh that does not receive them) the
+# mask is 1: three.js getShadowMask returns 1 without USE_SHADOWMAP.
+@inline _shadow_material_alpha(opacity::Float64, lights, ::Nothing, p::Vec3, n::Vec3) = 0.0
+@inline _shadow_material_alpha(opacity::Float64, lights, shadow_fn, p::Vec3, n::Vec3) =
+    opacity * (1.0 - _shadow_material_mask(lights, shadow_fn, p, n))
+
+# MeshDistanceMaterial (distance.glsl.js:44-50): the normalised distance of the
+# world position to the reference position, in the red channel.
+function shade_face(normal::Vec3, view_dir::Vec3, position::Vec3,
+                    material::MeshDistanceMaterial, lights; shadow_fn=nothing)
+    near, far = _validated_distance_material_range(material.near_distance,
+                                                   material.far_distance)
+    r = material.reference_position
+    dx = position.x - r.x
+    dy = position.y - r.y
+    dz = position.z - r.z
+    d = clamp((sqrt(dx * dx + dy * dy + dz * dz) - near) / (far - near), 0.0, 1.0)
+    return Color3(d, zero(d), zero(d))
 end
 
 # ShaderMaterial: run the user-supplied CPU fragment program (the engine's

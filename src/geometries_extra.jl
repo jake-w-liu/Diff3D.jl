@@ -3250,19 +3250,6 @@ function _nurbs_basis_with_status!(scratch::Vector{Float64}, span::Int,
     return scratch, needs_precise
 end
 
-function _nurbs_basis!(scratch::Vector{Float64}, span::Int, u::Float64,
-                       degree::Int, knots::Vector{Float64})
-    basis, _ = _nurbs_basis_with_status!(
-        scratch, span, u, degree, knots)
-    return basis
-end
-
-function _nurbs_basis(span::Int, u::Float64, degree::Int, knots::Vector{Float64})
-    scratch = _nurbs_basis_scratch(degree)
-    _nurbs_basis!(scratch, span, u, degree, knots)
-    return scratch[1:(degree + 1)]
-end
-
 function _nurbs_parameter(t, knots::Vector{Float64}, degree::Int, npoints::Int,
                           label::String)
     tf = _geometry_finite_scalar(t, label)

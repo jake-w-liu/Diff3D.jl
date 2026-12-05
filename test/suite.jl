@@ -18509,7 +18509,12 @@ end
             # The documented positional form actually works as described.
             @test Euler(0.1, 0.2, 0.3, :ZYX).order == :ZYX
             @test Euler(0.1, 0.2, 0.3).order == :XYZ
-            @test fieldnames(GLTFAsset) == (:scene, :animations)
+            # The two documented fields come first; 2.1 appended the textures
+            # skipped under `missing_textures=:skip`, and the two-argument
+            # constructor still works.
+            @test fieldnames(GLTFAsset)[1:2] == (:scene, :animations)
+            @test fieldnames(GLTFAsset) == (:scene, :animations, :missing_textures)
+            @test isempty(GLTFAsset(Scene(), AnimationClip[]).missing_textures)
             # collect_* docstrings describe the skip-invisible-subtree semantics.
             @test occursin("visible == false", string(@doc collect_meshes))
             @test occursin("visible == false", string(@doc collect_lights))
@@ -34332,3 +34337,10 @@ include("audit3c_core_data.jl")
 include("deepdebug_cpu_pipeline.jl")
 include("audit3c_animation_complete.jl")
 include("deepdebug_loader_fixes.jl")
+include("audit3c_material_state.jl")
+include("audit3c_object_scene.jl")
+include("audit3c_animation_binding.jl")
+include("deepdebug_hierarchy_cost.jl")
+include("audit3c_shadow_distance_materials.jl")
+include("audit3c_scene_environment.jl")
+include("audit3c_material_maps.jl")

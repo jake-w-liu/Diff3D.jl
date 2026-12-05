@@ -345,6 +345,8 @@ function render_aa(scene::Scene, camera::AbstractCamera, width::Int, height::Int
     big_w = _render_checked_mul(width, ss, "render_aa supersampled width")
     big_h = _render_checked_mul(height, ss, "render_aa supersampled height")
     rt = RenderTarget(big_w, big_h)
+    # Dithering and the polygon offset slope follow the output pixels.
+    _object_tree_has_per_pixel_state(scene) && (rt = _supersampled_target(rt, ss))
     render!(rt, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth)
     return downsample(rt.color, ss)
@@ -381,12 +383,33 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     # derivatives (geometryRoughness) span one output pixel, as the GPU's do under MSAA.
     big = cache === nothing ? _render_msaa_target(RenderTarget(big_w, big_h), ss) :
           _render_cache_msaa_target!(cache, big_w, big_h, ss)
+    # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
+    # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
+    # the supersampled frame takes both from the output pixel.
+    _object_tree_has_per_pixel_state(scene) && (big = _supersampled_target(big, ss))
     render!(big, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth,
             cache=cache === nothing ? nothing : cache)
     downsample!(rt.color, big.color, ss)
     _resolve_min_depth!(rt.depth, big.depth, ss)
     return rt
+end
+
+@noinline function _material_per_pixel_state(material::AbstractMaterial)
+    state = material_state(material)
+    return _material_dithers(material) ||
+           (state.polygon_offset && state.polygon_offset_factor != 0)
+end
+
+function _object_tree_has_per_pixel_state(object)
+    if hasproperty(object, :material)
+        material = getproperty(object, :material)
+        material isa AbstractMaterial && _material_per_pixel_state(material) && return true
+    end
+    for child in object.children
+        _object_tree_has_per_pixel_state(child) && return true
+    end
+    return false
 end
 
 function _object_tree_has_bump(object)
@@ -492,10 +515,16 @@ struct _TiledFlatDraw
     # The material draws without scene fog (MeshDepthMaterial and
     # MeshNormalMaterial, see `_material_fog_target`).
     fogless::Bool
+    # The material's depth function, colour mask, dithering and polygon offset.
+    ops::_FragmentOps
+    # MaterialState.clip_intersection with more than one plane: `planes` clip
+    # only where a fragment is outside all of them.
+    clip_intersection::Bool
 end
 
 _TiledFlatDraw() = _TiledFlatDraw(1, 1, 0, _TILED_PLAIN_DRAW, true, true, 0.0, 1.0,
-                                  _NO_PLANES, nothing, nothing, false)
+                                  _NO_PLANES, nothing, nothing, false,
+                                  _DEFAULT_FRAGMENT_OPS, false)
 
 """
 Reusable scratch buffers for the flat opaque path, so repeated frames allocate a
@@ -748,7 +777,8 @@ function _rasterize_flat_mesh_cached!(rt::RenderTarget, geo::BufferGeometry,
                                       flat_iw=nothing)
     mesh_shadow_fn = shadow_fn === nothing ? nothing : (mesh.receive_shadow ? shadow_fn : nothing)
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat))
+                                                     material_clipping_planes(mat),
+                                                     _material_clip_intersection(mat))
     _rasterize_geo_flat!(rt, geo, world, _world_mirrors_faces(world), mat, lights,
                          proj, view, near, cam_pos,
                          tri, clipped, sx, sy, sz; alpha=alpha, stamp=stamp,
@@ -1106,12 +1136,6 @@ function _render_cache_wire_stamp!(cache::RenderCache, H::Int, W::Int, edges::In
     return cache.wire_stamp, first_id
 end
 
-function _collect_meshes_into!(out::Vector{Mesh}, root::AbstractObject3D)
-    empty!(out)
-    _collect_meshes!(out, root)
-    return out
-end
-
 @inline function _render_parent_world(root::AbstractObject3D)::Mat4{Float64}
     parent = get_parent(root)
     return parent === nothing ? Mat4{Float64}() : compute_world_matrix(parent)
@@ -1146,6 +1170,10 @@ function _collect_meshes_worlds_visit!(out::Vector{Mesh},
     return nothing
 end
 
+# Collects the drawables and their world matrices in one traversal. Returns
+# whether a Group that could be a collected drawable's nearest has a render
+# order other than 0 (`group_orders` of `_render_order_buckets`), so the
+# render-order keys need the walk to the nearest Group only then.
 function _collect_render_drawables_worlds_into!(meshes::Vector{Mesh},
                                                 mesh_worlds::Vector{Mat4{Float64}},
                                                 instanced::Vector{InstancedMesh},
@@ -1161,10 +1189,10 @@ function _collect_render_drawables_worlds_into!(meshes::Vector{Mesh},
     primitive_flags === nothing || _reset_render_primitive_flags!(primitive_flags)
     primitives === nothing || empty!(primitives)
     primitive_worlds === nothing || empty!(primitive_worlds)
-    _collect_render_drawables_worlds_visit!(meshes, mesh_worlds, instanced,
-                                            instanced_worlds, root, _render_parent_world(root),
-                                            primitive_flags, primitives, primitive_worlds)
-    return meshes
+    group_orders = _collect_render_drawables_worlds_visit!(
+        meshes, mesh_worlds, instanced, instanced_worlds, root, _render_parent_world(root),
+        primitive_flags, primitives, primitive_worlds)
+    return group_orders || _ancestor_group_order_nonzero(root)
 end
 
 @inline _is_render_primitive(obj::AbstractObject3D) =
@@ -1203,20 +1231,27 @@ function _collect_render_drawables_worlds_visit!(meshes::Vector{Mesh},
                                                  primitive_flags::Union{Nothing,_RenderPrimitiveFlags},
                                                  primitives::Union{Nothing,Vector{AbstractObject3D}},
                                                  primitive_worlds::Union{Nothing,Vector{Mat4{Float64}}})
-    is_visible(obj) || return nothing
+    is_visible(obj) || return false
     children = get_children(obj)
     _mark_render_primitive_flags!(primitive_flags, obj)
     primitive = primitives !== nothing && _is_render_primitive(obj)
     if !(obj isa Mesh) && !(obj isa InstancedMesh) && !primitive && isempty(children)
-        return nothing
+        return false
     end
+    group_orders = obj isa Group && !(obj.render_order == 0.0)
     world = parent_world * compute_local_matrix(obj)
+    material_visible = _object_material_visible(obj)
+    primitive &= material_visible
     if obj isa Mesh
-        push!(meshes, obj)
-        push!(mesh_worlds, world)
+        if material_visible
+            push!(meshes, obj)
+            push!(mesh_worlds, world)
+        end
     elseif obj isa InstancedMesh
-        push!(instanced, obj)
-        push!(instanced_worlds, world)
+        if material_visible
+            push!(instanced, obj)
+            push!(instanced_worlds, world)
+        end
     end
     if primitive
         push!(primitives, obj)
@@ -1224,58 +1259,58 @@ function _collect_render_drawables_worlds_visit!(meshes::Vector{Mesh},
     end
     @inbounds for child in children
         if child isa Mesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa InstancedMesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Group
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Object3D
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Scene
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineObject
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineSegments
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa LineLoop
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa PointsObject
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa Sprite
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif child isa SkinnedMesh
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         elseif isempty(get_children(child))
             continue
         else
-            _collect_render_drawables_worlds_visit!(
+            group_orders |= _collect_render_drawables_worlds_visit!(
                 meshes, mesh_worlds, instanced, instanced_worlds, child,
                 world, primitive_flags, primitives, primitive_worlds)
         end
     end
-    return nothing
+    return group_orders
 end
 
 function _append_skinned_render_meshes_worlds!(meshes::Vector{Mesh},
@@ -1367,6 +1402,22 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
     if _has_render_fog(rt.view_state) || !isempty(planes) ||
        _render_pooled_uses_fragment_alpha(geo, mat)
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
+        # MaterialState.clip_intersection: several material planes clip only
+        # where a fragment is outside all of them.
+        if _material_clip_intersection(mat) && length(planes) > 1
+            return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj,
+                                        view, near, cam_pos,
+                                        tri, clipped, sx, sy, sz; colorbuf=colorbuf,
+                                        clipping_planes=_CombinedClippingPlanes(
+                                            _NO_PLANES, planes, true),
+                                        log_depth=!iszero(inv_log_far),
+                                        inv_log_far=inv_log_far,
+                                        xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
+                                        ortho_dir=ortho_dir,
+                                        flat_attr_tri=flat_attr_tri,
+                                        flat_attr_clipped=flat_attr_clipped,
+                                        flat_iw=flat_iw)
+        end
         return _rasterize_geo_flat!(rt, geo, world_mat, face_flip, mat, lights, proj, view,
                                     near, cam_pos,
                                     tri, clipped, sx, sy, sz; colorbuf=colorbuf,
@@ -1729,10 +1780,12 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                         cache::RenderCache; shading::Symbol=:flat,
                         logarithmic_depth::Bool=false)
     shading === :flat || throw(ArgumentError("render_pooled! supports only :flat shading"))
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
     view = view_matrix(camera)
+    _fill_scene_background!(rt, scene, proj, view, camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,
                             _camera_log_depth_factor(camera, logarithmic_depth))
@@ -1742,18 +1795,20 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
         _camera_backward_from_view(view) : nothing
     _reset_render_cache_scene_refs!(cache)
     _update_scene_lods!(scene, camera)
-    _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
-                                           cache.instanced, cache.instanced_worlds,
-                                           scene)
+    group_orders = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
+                                                          cache.instanced,
+                                                          cache.instanced_worlds, scene)
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(cache.meshes, cache.mesh_worlds, layer_mask)
     _filter_object_layers!(cache.instanced, cache.instanced_worlds, layer_mask)
+    _prepare_scene_environment!(cache.instanced, scene)
     _prepare_instanced_material_states!(cache.instanced_materials, cache.instanced)
     _prepare_morph_render_meshes!(cache.meshes, cache.morph_meshes, cache.morph_positions)
     _append_skinned_render_meshes_worlds!(cache.meshes, cache.mesh_worlds, scene,
                                           cache.skinned, cache.skinned_meshes,
                                           cache.skinned_matrices, cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(cache.meshes, scene)
+    _prepare_scene_environment!(cache.meshes, scene)
     _collect_lights_into!(cache.lights, scene, layer_mask)
     try
         _arm_light_world_cache!(cache.lights)
@@ -1762,7 +1817,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
         # Ascending (group order, render order) as `render!` draws them, each
         # bucket front to back.
         order_count, order_keys = _render_order_buckets(cache.mesh_depths, cache.meshes,
-                                                        cache.instanced)
+                                                        cache.instanced, (), group_orders)
         for order_bucket in 1:order_count
             for i in eachindex(opaque_flat)
                 mesh = opaque_flat[i]
@@ -1779,6 +1834,7 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
             for (instanced_slot, im) in pairs(cache.instanced)
                 _validate_instanced_mesh(im, "render_pooled!")
                 _check_instanced_bump(_instanced_material(im), "render_pooled!")
+                _check_instanced_per_face(_instanced_material(im), "render_pooled!")
                 _in_render_order_bucket(im, order_keys, order_bucket, order_count) ||
                     continue
                 mat = _instanced_material(im)
@@ -1809,9 +1865,12 @@ end
                              blending::_BlendState=_DEFAULT_BLEND_STATE)
     (1 <= x <= rt.width && 1 <= y <= rt.height && xlo <= x <= xhi && ylo <= y <= yhi) || return false
     (_inside_near_clip(z) && _inside_far_clip(z)) || return false
-    @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x)
+    ops = _fragment_ops(rt.view_state)
+    @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x, ops.depth_func)
         depth_write && (rt.depth[y, x] = z)
-        if !_default_blending(blending)
+        col = _fragment_color(ops, col, x, y, rt.height)
+        if !ops.color_write
+        elseif !_default_blending(blending)
             # A non-default blend always runs its equation: unlike source-over,
             # it can change the pixel at alpha 0 or 1.
             _blend_pixel_general!(rt, y, x, col.r, col.g, col.b, alpha, blending)
@@ -2094,6 +2153,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
                                       distance_attribute::D=material isa LineDashedMaterial ?
                                           _geometry_attribute_for_components(geo, :lineDistance, 1) : nothing) where {C,D}
     _validate_material_parameters(material)
+    rt = _material_fog_target(rt, material)
     col = _point_material_color(material, instance_color)
     linewidth = hasfield(typeof(material), :linewidth) ?
         _line_material_width(getfield(material, :linewidth)) : 1.0
@@ -2585,6 +2645,9 @@ end
     min_y = max(floor(Int, clamp(min(s1y, s2y, s3y), 1.0, fH)), 1, ylo)
     max_y = min(ceil(Int,  clamp(max(s1y, s2y, s3y), 1.0, fH)), H, yhi)
     (min_x <= max_x && min_y <= max_y) || return nothing
+    ops = _fragment_ops(rt.view_state)
+    zoff = _polygon_offset(rt.view_state, s1x, s1y, z1, s2x, s2y, z2,
+                           s3x, s3y, z3)
     has_tex = tex !== nothing
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
@@ -2601,7 +2664,8 @@ end
             stamp !== nothing && stamp[py, px] == stamp_id && continue
             z = b0 * z1 + b1 * z2 + b2 * z3
             (_inside_near_clip(z) && _inside_far_clip(z)) || continue
-            (!depth_test || _depth_passes(rt.depth, z, py, px)) || continue
+            z = _offset_depth(z, zoff)
+            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
             a0 = b0; a1 = b1; a2 = b2
             if has_clip || needs_uv || has_fog
                 iw = b0*iw1 + b1*iw2 + b2*iw3
@@ -2626,9 +2690,11 @@ end
             end
             col = clamp_color(col)
             has_fog && (col = _render_fog_color(rt.view_state,col,wp))
+            col = _fragment_color(ops, col, px, py, H)
             depth_write && (rt.depth[py, px] = z)
             blend || (frag_alpha = 1.0)
-            if !_default_blending(blending)
+            if !ops.color_write
+            elseif !_default_blending(blending)
                 _blend_pixel_general!(rt, py, px, col.r, col.g, col.b, frag_alpha, blending)
             elseif frag_alpha >= 1.0
                 rt.color[py, px, 1] = col.r; rt.color[py, px, 2] = col.g; rt.color[py, px, 3] = col.b
@@ -2671,6 +2737,7 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
                                        state::_SpriteRenderState)
     _validate_sprite_center(obj, "Sprite render")
     _validate_material_parameters(mat)
+    rt = _material_fog_target(rt, mat)
     state.stamp_id += 1
     stamp_id = state.stamp_id
     tint = _material_field(mat, :color)
@@ -2929,6 +2996,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
                                 instance_color::Color3,
                                 color_attribute::C=_geometry_attribute_for_components(geo, :color, 3)) where {C}
     _validate_material_parameters(material)
+    rt = _material_fog_target(rt, material)
     base_color = _point_material_color(material, instance_color)
     alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
     blend = _primitive_transparent(material)
@@ -3681,6 +3749,8 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     attr_tris = scratch.tiled_attr_tris
     fogless = _material_has_no_fog(mat)
     fogless && (rt = _fogless_target(rt))
+    ops = _material_ops(mat)
+    _default_fragment_ops(ops) || (rt = _with_fragment_ops(rt, ops))
     W, H = rt.width, rt.height
     state = rt.view_state
     inv_log_far = state === nothing ? 0.0 : state.inv_log_far
@@ -3714,9 +3784,11 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     mode = use_fragment_alpha ? _TILED_ALPHA_DRAW :
            generic ? _TILED_WORLD_DRAW : _TILED_PLAIN_DRAW
     first = mode === _TILED_PLAIN_DRAW ? length(tris) + 1 : length(attr_tris) + 1
+    clip_intersection = _material_clip_intersection(mat) && length(planes) > 1
     empty_draw = _TiledFlatDraw(worker, first, first - 1, mode, depth_test,
                                 depth_write, alpha_test, alpha_base, planes,
-                                alpha_albedo_map, alpha_alpha_map, fogless)
+                                alpha_albedo_map, alpha_alpha_map, fogless, ops,
+                                clip_intersection)
     use_fragment_alpha || alpha_base >= alpha_test || return empty_draw
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     attr_tri = scratch.smooth_tri
@@ -3809,7 +3881,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
     last = mode === _TILED_PLAIN_DRAW ? length(tris) : length(attr_tris)
     return _TiledFlatDraw(worker, first, last, mode, depth_test, depth_write,
                           alpha_test, alpha_base, planes, alpha_albedo_map,
-                          alpha_alpha_map, fogless)
+                          alpha_alpha_map, fogless, ops, clip_intersection)
 end
 
 # A material's clipping planes as the concrete vector a draw record stores.
@@ -3824,6 +3896,7 @@ function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
                              thread_caches::Vector{RenderCache}, ylo::Int, yhi::Int)
     draw.first > draw.last && return nothing
     draw.fogless && (rt = _fogless_target(rt))
+    _default_fragment_ops(draw.ops) || (rt = _with_fragment_ops(rt, draw.ops))
     owner = thread_caches[draw.worker]
     xhi = rt.width
     depth_test = draw.depth_test
@@ -3841,7 +3914,19 @@ function _replay_tiled_draw!(rt::RenderTarget, draw::_TiledFlatDraw,
         return nothing
     end
     attr_tris = owner.tiled_attr_tris
-    planes = draw.planes
+    draw.clip_intersection &&
+        return _replay_tiled_attr_draw!(rt, draw, attr_tris,
+                                        _CombinedClippingPlanes(_NO_PLANES, draw.planes, true),
+                                        ylo, yhi, xhi, depth_test, depth_write)
+    return _replay_tiled_attr_draw!(rt, draw, attr_tris, draw.planes, ylo, yhi, xhi,
+                                    depth_test, depth_write)
+end
+
+# The world-position and alpha-tested records of one draw, clipped by `planes`
+# (the material planes as a union, or a `_CombinedClippingPlanes` intersection).
+function _replay_tiled_attr_draw!(rt::RenderTarget, draw::_TiledFlatDraw, attr_tris,
+                                  planes, ylo::Int, yhi::Int, xhi::Int,
+                                  depth_test::Bool, depth_write::Bool)
     if draw.mode === _TILED_WORLD_DRAW
         @inbounds for index in draw.first:draw.last
             a = attr_tris[index]
@@ -4492,7 +4577,8 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
                                              instanced_worlds::Vector{Mat4{Float64}},
                                              view::Mat4, frustum::Frustum,
                                              bounds_cache::Tuple{Vector{BufferGeometry},
-                                                                 Vector{BoundingSphere{Float64}}})
+                                                                 Vector{BoundingSphere{Float64}}},
+                                             group_orders::Bool=true)
     empty!(items)
     @inbounds for (instanced_slot, im) in pairs(instanced)
         _instanced_triangle_drawable(im) || continue
@@ -4507,7 +4593,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
             push!(items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 _TRANSPARENT_INSTANCED_WIREFRAME_ITEM, instanced_slot,
-                instance_index, im.id, _render_order_key(im)...))
+                instance_index, im.id, _render_order_key(im, true, group_orders)...))
         end
     end
     @inbounds for index in eachindex(meshes)
@@ -4521,7 +4607,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
                 mesh_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_WIREFRAME_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh)...))
+            _render_order_key(mesh, true, group_orders)...))
     end
     isempty(items) || _sort_transparent_items!(items)
     return items
@@ -4565,9 +4651,11 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         end
         cache
     end
-    clear!(rt, scene.background)
+    clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
+    _fill_scene_background!(rt, scene, proj, view_matrix(camera), camera_position,
+                            camera isa OrthographicCamera, nothing, 1, rt.width, 1, rt.height)
     view = view_matrix(camera)
     original_target = rt
     rt = _with_render_state(rt, _scene_render_fog(scene), view,
@@ -4596,11 +4684,12 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         end
     end
     _update_scene_lods!(scene, camera)
-    _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
-                                           instanced_worlds, scene)
+    group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                                          instanced_worlds, scene)
     layer_mask = _object_layer_mask(camera)
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
+    _prepare_scene_environment!(instanced, scene)
     _prepare_instanced_material_states!(shared_cache.instanced_materials, instanced)
     _prepare_morph_render_meshes!(meshes, shared_cache.morph_meshes, shared_cache.morph_positions)
     _append_skinned_render_meshes_worlds!(meshes, mesh_worlds, scene,
@@ -4608,12 +4697,14 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                                           shared_cache.skinned_matrices,
                                           shared_cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(meshes, scene)
+    _prepare_scene_environment!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")
         _check_instanced_bump(_instanced_material(im), "render_tiled!")
+        _check_instanced_per_face(_instanced_material(im), "render_tiled!")
         (_visible_in_tree(im) && _instanced_triangle_drawable(im)) || continue
         mat = _instanced_material(im)
         (is_transparent_material(mat) && !material_wireframe(mat)) && continue
@@ -4625,9 +4716,9 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     wireframe_items = _tiled_transparent_wireframe_items!(
         shared_cache.transparent_items, meshes, mesh_worlds, instanced,
         instanced_worlds, view, frustum_from_matrix(proj * view),
-        (shared_cache.bound_geometries, shared_cache.bounds))
+        (shared_cache.bound_geometries, shared_cache.bounds), group_orders)
     order_count, order_keys = _render_order_buckets(shared_cache.mesh_depths, meshes,
-                                                    instanced)
+                                                    instanced, (), group_orders)
     try
         _arm_light_world_cache!(lights)
         if active_tiles == 1 || cache === nothing

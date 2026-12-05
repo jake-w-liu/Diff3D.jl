@@ -105,23 +105,6 @@ function _usd_utf16_length(s::String)
     return n
 end
 
-# `v.length` as a number, or undefined.
-function _usd_js_length(v)
-    _usd_is_arraylike(v) && return Float64(length(v))
-    v isa String && return Float64(_usd_utf16_length(v))
-    return _USD_UNDEF
-end
-
-# v[i] for a 0-based integer index of an array (undefined past the end).
-@inline function _usd_at(v, i::Integer)
-    if _usd_is_arraylike(v)
-        0 <= i < length(v) || return _USD_UNDEF
-        x = @inbounds v[i + 1]
-        return x isa Real && !(x isa Bool) ? Float64(x) : x
-    end
-    return _USD_UNDEF
-end
-
 # String(value) for the values the USDA parser stores (strings and objects).
 _usd_js_string(v::String) = v
 _usd_js_string(::_USDObj) = "[object Object]"
@@ -267,18 +250,6 @@ function _usd_trim(s::AbstractString)
     f, l = _js_trim_range(codeunits(t), 1, ncodeunits(t))
     return (f == 1 && l == ncodeunits(t)) ? t : _xml_sub(t, f, l)
 end
-function _usd_trim_end(s::AbstractString)
-    t = String(s)
-    bytes = codeunits(t)
-    l = ncodeunits(t)
-    while l >= 1
-        k = _js_space_len_before(bytes, 1, l)
-        k == 0 && break
-        l -= k
-    end
-    return _xml_sub(t, 1, l)
-end
-
 # ============================== USDA ==============================
 # three.js USDAParser.js reads USDA line by line. It throws a TypeError on
 # valid files whose structure it misreads (empty prim metadata `()` on a
@@ -4718,7 +4689,15 @@ function _uz_transform!(w::_UZExport, node::_UZNode, obj)
     p, s = get_position(obj), get_scale(obj)
     q = _uz_quaternion(obj)
     tracks = get(w.tracks, obj, nothing)
-    if tracks === nothing
+    # USDZExporter.js:635-693: a pivot is written as static
+    # `translate:pivot` ops around the orient and scale ops.
+    pivot = _object_pivot(obj)
+    if pivot !== nothing
+        all(isfinite, (pivot.x, pivot.y, pivot.z)) ||
+            _uz_error("$(nameof(typeof(obj))) $(repr(_uz_get(obj, :name, ""))) has a pivot that is not finite")
+        obj isa AbstractCamera && !obj.rotation_driven && _throw_camera_aim_pivot(obj)
+    end
+    if tracks === nothing && pivot === nothing
         e = _uz_compose(p, q, s)
         row(o) = "($(_uz_num(e[o + 1])), $(_uz_num(e[o + 2])), $(_uz_num(e[o + 3])), $(_uz_num(e[o + 4])))"
         _uz_prop!(node, "matrix4d xformOp:transform = ( $(row(0)), $(row(4)), $(row(8)), $(row(12)) )")
@@ -4726,13 +4705,20 @@ function _uz_transform!(w::_UZExport, node::_UZNode, obj)
         return node
     end
     fps = w.fps
+    tracks === nothing && (tracks = Dict{String,Any}())
     haskey(tracks, "position") ? _uz_prop!(node, _uz_vec3_samples("xformOp:translate", tracks["position"], fps)) :
         _uz_prop!(node, "float3 xformOp:translate = ($(_uz_p7(p.x)), $(_uz_p7(p.y)), $(_uz_p7(p.z)))")
+    pivot === nothing ||
+        _uz_prop!(node, "float3 xformOp:translate:pivot = ($(_uz_p7(pivot.x)), $(_uz_p7(pivot.y)), $(_uz_p7(pivot.z)))")
     haskey(tracks, "quaternion") ? _uz_prop!(node, _uz_quat_samples(tracks["quaternion"], fps)) :
         _uz_prop!(node, "quatf xformOp:orient = ($(_uz_p7(q.w)), $(_uz_p7(q.x)), $(_uz_p7(q.y)), $(_uz_p7(q.z)))")
     haskey(tracks, "scale") ? _uz_prop!(node, _uz_vec3_samples("xformOp:scale", tracks["scale"], fps)) :
         _uz_prop!(node, "float3 xformOp:scale = ($(_uz_p7(s.x)), $(_uz_p7(s.y)), $(_uz_p7(s.z)))")
-    _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+    if pivot === nothing
+        _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+    else
+        _uz_prop!(node, "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:translate:pivot\", \"xformOp:orient\", \"xformOp:scale\", \"!invert!xformOp:translate:pivot\"]")
+    end
     return node
 end
 
@@ -5183,6 +5169,26 @@ function _uz_zip(files::Vector{Pair{String,Vector{UInt8}}})
     return take!(io)
 end
 
+# A name-based track as buildAnimationTracks reads it (USDZExporter.js:463-487):
+# the node PropertyBinding.findNode finds under the exported scene and the
+# property name; tracks of other properties and of nodes it does not find are
+# skipped, as three.js skips them. Names with an object or a property index,
+# whose values three.js would write to the node's own position, quaternion
+# or scale, and value types that do not fit raise.
+function _uz_named_track(root, t::NamedKeyframeTrack)
+    parts = parse_track_name(t.name)
+    parts.property_name in ("position", "quaternion", "scale") || return nothing
+    target = find_node(root, parts.node_name)
+    target === nothing && return nothing
+    (parts.object_name === nothing && parts.property_index === nothing) || throw(ArgumentError(
+        "save_usdz: three.js would write the track $(repr(t.name)) to the node's own " *
+        "$(parts.property_name); bind its clip with clip_bind to animate what it names"))
+    want = parts.property_name == "quaternion" ? :quaternion : :vector
+    t.value_type === want || throw(ArgumentError(
+        "save_usdz: the track $(repr(t.name)) holds $(t.value_type) values, not $want values"))
+    return _named_typed_track(t, target, Symbol(parts.property_name), 0, "")
+end
+
 # buildAnimationTracks (USDZExporter.js:463): position, quaternion and scale
 # tracks of the clips whose target is in the exported subtree; a later track
 # of a channel replaces an earlier one.
@@ -5196,7 +5202,11 @@ function _uz_tracks(root, clips)
     end
     out = IdDict{Any,Dict{String,Any}}()
     for clip in clips, t in clip.tracks
-        prop = if t isa QuaternionKeyframeTrack && t.property === :rotation
+        if t isa NamedKeyframeTrack
+            t = _uz_named_track(root, t)
+            t === nothing && continue
+        end
+        prop = if t isa QuaternionKeyframeTrack && _rotation_track_property(t.property)
             "quaternion"
         elseif t isa KeyframeTrack && t.property in (:position, :scale)
             String(t.property)
@@ -5245,7 +5255,13 @@ reads them as sRGB and so darkens them on a round trip. Hidden objects are left 
 `only_visible=false`; `include_anchoring_properties` writes the AR anchoring
 type and plane alignment on the scene prim. Animated channels are
 `KeyframeTrack`s of `:position` and `:scale` and `QuaternionKeyframeTrack`s of
-`:rotation` whose target is in `scene`; other tracks are not written.
+`:rotation` or `:quaternion` whose target is in `scene`, and name-based
+[`NamedKeyframeTrack`](@ref)s `"node.position"`, `"node.quaternion"` and
+`"node.scale"` whose node `find_node(scene, node)` finds, as three.js reads
+track names; other tracks are not written, as in three.js. A name-based
+track of those properties with an object or a property index in its name
+(three.js would write it to the node's own transform) or with values of
+another type raises `ArgumentError`.
 
 Every entry is stored uncompressed and starts on a 64-byte boundary.
 Differences from three.js: the creator in

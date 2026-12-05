@@ -297,6 +297,241 @@ material_blending(m::AbstractMaterial) =
 @inline _material_forces_blending(m::AbstractMaterial) =
     material_blending(m).mode !== :normal
 
+# ========================== Material base state ==========================
+
+# three.js depth-function constants (NeverDepth … NotEqualDepth, constants.js)
+# in the order of their numeric values 0…7; WebGLState.setFunc maps each to the
+# gl.depthFunc of the same name.
+const _DEPTH_FUNCS = (:never, :always, :less, :lequal, :equal, :gequal, :greater,
+                      :notequal)
+const _SHADOW_SIDES = (:front, :back, :double)
+
+# A material's `state` field holds a reference to its MaterialState rather
+# than the state inline: the abstract field type keeps it one pointer wide, so
+# a material (and the box of an immutable one such as LineBasicMaterial) grows
+# by 8 bytes, which the GC size classes absorb, instead of by the state's 64.
+# Materials with the default state share `_DEFAULT_MATERIAL_STATE`; `===`,
+# `hash` and `==` of materials still compare the state by value.
+abstract type _MaterialStateRef end
+
+"""
+    MaterialState(; name="", visible=true, tone_mapped=true, color_write=true,
+                  depth_func=:lequal, polygon_offset=false,
+                  polygon_offset_factor=0.0, polygon_offset_units=0.0,
+                  shadow_side=nothing, clip_intersection=false,
+                  clip_shadows=true, dithering=false, fog=true)
+
+The three.js `Material` base properties (src/materials/Material.js) that a
+Diff3D material keeps in its `state` field. Every material keyword constructor
+except `ShaderMaterial`'s accepts these keywords and stores them here;
+[`material_state`](@ref) reads them.
+
+- `name`: the material's name (`Material.name`); glTF files carry it both ways.
+- `visible`: an invisible material draws nothing and casts no shadow
+  (WebGLRenderer.projectObject and WebGLShadowMap.renderObject skip it);
+  raycasting does not read it, as in three.js.
+- `tone_mapped`: whether the browser export's tone mapping applies to this
+  material's fragments (three.js `toneMapped`, WebGLPrograms.js:179). three.js
+  tone-maps per material only when drawing to the screen; the CPU renderers
+  draw to a `RenderTarget`, where three.js applies no tone mapping either
+  (WebGLPrograms.js:181), and [`tone_map`](@ref) and [`output_pass`](@ref)
+  tone-map the whole image as three.js's `OutputPass` does, whatever the
+  materials' `toneMapped`.
+- `color_write`: `false` keeps the colour buffer unchanged while depth is still
+  tested and written (`gl.colorMask`).
+- `depth_func`: the depth comparison, one of `:never`, `:always`, `:less`,
+  `:lequal` (three.js default `LessEqualDepth`), `:equal`, `:gequal`,
+  `:greater` and `:notequal`, comparing the fragment depth with the stored one.
+- `polygon_offset`, `polygon_offset_factor`, `polygon_offset_units`: the GL
+  polygon offset `factor·DZ + r·units` added to every fragment depth of a
+  filled triangle or sprite (not lines or points, as `POLYGON_OFFSET_FILL`),
+  with `DZ` the triangle's largest window-space depth slope per output pixel
+  and `r = 2^-24`, the smallest resolvable window-depth difference of the
+  24-bit depth buffer three.js's WebGL context requests; the CPU depth buffers
+  use the same `r`. The offset depth is clamped to the depth range, and the
+  far-plane clip uses the depth before the offset. Under `logarithmic_depth`
+  with a perspective camera the offset has no effect, as in three.js, whose
+  logarithmic depth writes `gl_FragDepth`.
+- `shadow_side`: which faces the shadow pass rasterizes, `:front`, `:back`,
+  `:double` or `nothing`. `nothing` keeps Diff3D's shadow pass, which draws
+  every face of a caster (three.js draws the side opposite `side` instead).
+- `clip_intersection`: `true` clips a fragment only when it is outside all of
+  the material's `clipping_planes`, instead of outside any
+  (clipping_planes_fragment.glsl.js); renderer planes always clip as a union.
+- `clip_shadows`: whether the material's `clipping_planes` also clip its shadow
+  caster. Diff3D's shadow pass has always applied them, so the default is
+  `true` (three.js: `false`).
+- `dithering`: adds three.js's dithering shift (dithering_pars_fragment.glsl.js:
+  `±0.5/255` in output-encoded colour, chosen by the hash `rand(gl_FragCoord.xy)`
+  of common.glsl.js, evaluated in `Float32` with an accurate `sin`). Which
+  pixel gets which shift depends on the GPU's `sin`, whose precision GLSL does
+  not specify (SwiftShader's differs by up to 2e-4, which the hash amplifies
+  past 1), so only the amplitude and the uniform distribution of the shift
+  match a given browser. It has no effect on `LineDashedMaterial`,
+  `PointsMaterial`, `SpriteMaterial`, `MeshNormalMaterial` and
+  `MeshDepthMaterial`, whose three.js shaders have no dithering.
+- `fog`: `false` keeps the scene fog off this material. `MeshNormalMaterial` and
+  `MeshDepthMaterial` have no fog in three.js and always store `false`.
+"""
+struct MaterialState <: _MaterialStateRef
+    name::String
+    visible::Bool
+    tone_mapped::Bool
+    color_write::Bool
+    depth_func::Symbol
+    polygon_offset::Bool
+    polygon_offset_factor::Float64
+    polygon_offset_units::Float64
+    shadow_side::Union{Nothing,Symbol}
+    clip_intersection::Bool
+    clip_shadows::Bool
+    dithering::Bool
+    fog::Bool
+
+    function MaterialState(name::AbstractString, visible::Bool, tone_mapped::Bool,
+                           color_write::Bool, depth_func::Symbol,
+                           polygon_offset::Bool, polygon_offset_factor,
+                           polygon_offset_units,
+                           shadow_side::Union{Nothing,Symbol},
+                           clip_intersection::Bool, clip_shadows::Bool,
+                           dithering::Bool, fog::Bool)
+        depth_func in _DEPTH_FUNCS ||
+            throw(ArgumentError("depth_func must be one of $(join(_DEPTH_FUNCS, ", "))"))
+        shadow_side === nothing || shadow_side in _SHADOW_SIDES ||
+            throw(ArgumentError("shadow_side must be nothing or one of :front, :back, :double"))
+        polygon_offset_factor isa Real ||
+            throw(ArgumentError("polygon_offset_factor must be a finite real number"))
+        polygon_offset_units isa Real ||
+            throw(ArgumentError("polygon_offset_units must be a finite real number"))
+        # `+ 0.0` stores -0.0 as 0.0, so `==` and `hash` agree.
+        factor = _validated_material_finite(polygon_offset_factor, :polygon_offset_factor) + 0.0
+        units = _validated_material_finite(polygon_offset_units, :polygon_offset_units) + 0.0
+        return new(String(name), visible, tone_mapped, color_write, depth_func,
+                   polygon_offset, factor, units, shadow_side, clip_intersection,
+                   clip_shadows, dithering, fog)
+    end
+end
+
+@noinline _throw_material_state_bool(name::Symbol) =
+    throw(ArgumentError("material $name must be a Bool"))
+
+function MaterialState(; name="", visible=true, tone_mapped=true, color_write=true,
+                       depth_func=:lequal, polygon_offset=false,
+                       polygon_offset_factor=0.0, polygon_offset_units=0.0,
+                       shadow_side=nothing, clip_intersection=false,
+                       clip_shadows=true, dithering=false, fog=true)
+    return _material_state_keywords(name, visible, tone_mapped, color_write,
+                                    depth_func, polygon_offset,
+                                    polygon_offset_factor, polygon_offset_units,
+                                    shadow_side, clip_intersection, clip_shadows,
+                                    dithering, fog)::MaterialState
+end
+
+Base.:(==)(a::MaterialState, b::MaterialState) =
+    a.name == b.name && a.visible == b.visible && a.tone_mapped == b.tone_mapped &&
+    a.color_write == b.color_write && a.depth_func === b.depth_func &&
+    a.polygon_offset == b.polygon_offset &&
+    a.polygon_offset_factor == b.polygon_offset_factor &&
+    a.polygon_offset_units == b.polygon_offset_units &&
+    a.shadow_side === b.shadow_side && a.clip_intersection == b.clip_intersection &&
+    a.clip_shadows == b.clip_shadows && a.dithering == b.dithering && a.fog == b.fog
+Base.hash(s::MaterialState, h::UInt) =
+    hash((s.name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
+          s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
+          s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog),
+         hash(MaterialState, h))
+
+const _DEFAULT_MATERIAL_STATE =
+    MaterialState("", true, true, true, :lequal, false, 0.0, 0.0, nothing, false,
+                  true, false, true)
+# MeshNormalMaterial and MeshDepthMaterial have no `fog` (WebGLPrograms useFog).
+const _NO_FOG_MATERIAL_STATE =
+    MaterialState("", true, true, true, :lequal, false, 0.0, 0.0, nothing, false,
+                  true, false, false)
+
+# Keyword front end shared by the material constructors; the default keywords
+# return the shared default state without building a new one. The result is
+# typed as the abstract `_MaterialStateRef` (behind an inference barrier), so
+# it travels as the reference the material's field stores: a concretely typed
+# MaterialState may be passed unboxed and boxed again into the field.
+function _material_state_keywords(name, visible, tone_mapped, color_write, depth_func,
+                                  polygon_offset, polygon_offset_factor,
+                                  polygon_offset_units, shadow_side,
+                                  clip_intersection, clip_shadows, dithering, fog)
+    fog isa Bool || _throw_material_state_bool(:fog)
+    if name isa AbstractString && isempty(name) && visible === true &&
+       tone_mapped === true && color_write === true &&
+       depth_func === :lequal && polygon_offset === false &&
+       polygon_offset_factor isa Real && iszero(polygon_offset_factor) &&
+       polygon_offset_units isa Real && iszero(polygon_offset_units) &&
+       shadow_side === nothing && clip_intersection === false &&
+       clip_shadows === true && dithering === false
+        # One return per constant: a phi of the two would be boxed again.
+        fog && return Base.inferencebarrier(_DEFAULT_MATERIAL_STATE)::_MaterialStateRef
+        return Base.inferencebarrier(_NO_FOG_MATERIAL_STATE)::_MaterialStateRef
+    end
+    name isa AbstractString || throw(ArgumentError("material name must be a string"))
+    for (label, value) in ((:visible, visible), (:tone_mapped, tone_mapped),
+                           (:color_write, color_write), (:polygon_offset, polygon_offset),
+                           (:clip_intersection, clip_intersection),
+                           (:clip_shadows, clip_shadows), (:dithering, dithering))
+        value isa Bool || _throw_material_state_bool(label)
+    end
+    depth_func isa Symbol || throw(ArgumentError("depth_func must be a Symbol"))
+    shadow_side === nothing || shadow_side isa Symbol ||
+        throw(ArgumentError("shadow_side must be nothing or a Symbol"))
+    return Base.inferencebarrier(
+        MaterialState(name, visible, tone_mapped, color_write, depth_func,
+                      polygon_offset, polygon_offset_factor, polygon_offset_units,
+                      shadow_side, clip_intersection, clip_shadows, dithering,
+                      fog))::_MaterialStateRef
+end
+
+"""
+    material_state(material) -> MaterialState
+
+Return the three.js `Material` base state of `material` (see
+[`MaterialState`](@ref)). `ShaderMaterial`, which has no `state` field, reports
+the default state.
+"""
+material_state(m::AbstractMaterial) =
+    hasfield(typeof(m), :state) ? getfield(m, :state)::MaterialState :
+    _DEFAULT_MATERIAL_STATE
+
+# Per-frame reads behind a function barrier: each returns an isbits value, so a
+# call through an abstractly typed material does not box its result.
+@noinline _material_visible(m::AbstractMaterial) = material_state(m).visible
+@inline _material_visible(_) = true
+@noinline _material_clip_intersection(m::AbstractMaterial) =
+    material_state(m).clip_intersection
+
+# `hasproperty` for a Diff3D material, whose properties are its fields (none of
+# these types overloads getproperty or propertynames). Base scans the
+# `propertynames` tuple, which past its 32-element tuple limit is not folded and
+# allocates a copy on every call from a dynamic site; the unrolled test does
+# not, so the `state` field adds no per-call cost to the larger materials. The
+# method is defined for the package's own material types only (end of this
+# file), so a user material type keeps Base's propertynames-based answer.
+@generated function _material_field_check(m::AbstractMaterial, name::Symbol)
+    checks = [:(name === $(QuoteNode(field)) && return true) for field in fieldnames(m)]
+    return Expr(:block, checks..., :(return false))
+end
+
+# Rebuild `new` (a copy of `old` made through a keyword constructor that does
+# not forward the base state) with `old`'s state.
+@inline function _carry_material_state(new::M, old::M) where {M<:AbstractMaterial}
+    hasfield(M, :state) || return new
+    state = getfield(old, :state)::_MaterialStateRef
+    getfield(new, :state) === state && return new
+    return _with_material_state(new, state)
+end
+
+@generated function _with_material_state(m::M, state::_MaterialStateRef) where {M<:AbstractMaterial}
+    args = [name === :state ? :state : :(getfield(m, $(QuoteNode(name))))
+            for name in fieldnames(M)]
+    return :($M($(args...)))
+end
+
 # ---------------- Environment maps on MeshBasic/Lambert/Phong ----------------
 # three.js envmap_fragment.glsl.js: the cube-map texel along the reflected (or
 # refracted) view ray is combined with the outgoing light by `combine`
@@ -307,8 +542,11 @@ const _ENVMAP_MODES = (:reflection, :refraction)
 @noinline _throw_classic_envmap() = throw(ArgumentError(
     "envmap must be a CubeTexture or nothing; three.js envmap_fragment samples only cube maps here"))
 
+# The renderers' material copies under a scene environment hold an internal
+# `_SceneIrradiance` (shading.jl) here for Lambert and Phong.
 @inline function _validated_classic_envmap(envmap)
-    envmap === nothing || envmap isa CubeTexture || _throw_classic_envmap()
+    envmap === nothing || envmap isa CubeTexture || envmap isa _SceneIrradiance ||
+        _throw_classic_envmap()
     return envmap
 end
 
@@ -357,6 +595,131 @@ end
     _validated_bump_map(material.bump_map)
     _validated_env_scalar(material.bump_scale, :bump_scale)
     return nothing
+end
+
+# ---------------- Environment-map rotation ----------------
+# three.js Material.envMapRotation (MeshBasic/Lambert/Phong/Standard/Physical):
+# an Euler rotation of the environment map, sampled along R^T times the
+# reflected ray (envmap_fragment.glsl.js:39, envmap_physical_pars_fragment.glsl.js:10,33).
+const _EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
+const _DEFAULT_ENV_MAP_ROTATION = Euler(0.0, 0.0, 0.0, :XYZ)
+
+@noinline _throw_env_map_rotation() = throw(ArgumentError(
+    "env_map_rotation must be an Euler with finite real (Float64-convertible) angles and an order among $(_EULER_ORDERS)"))
+
+# The field is typed `Any`, so a material stores one reference to its
+# Euler{Float64} (+8 bytes, as `state` does) and boxed materials stay in their
+# allocation size class; every default material shares one Euler.
+_default_env_map_rotation() = Base.inferencebarrier(_DEFAULT_ENV_MAP_ROTATION)
+
+@inline _env_map_rotation_valid(x::Float64, y::Float64, z::Float64, order::Symbol) =
+    isfinite(x) && isfinite(y) && isfinite(z) && order in _EULER_ORDERS
+
+# Keyword constructors take any finite Euler and store it as Euler{Float64},
+# with -0.0 stored as 0.0. The keyword default is the concrete constant (a
+# default behind an inference barrier would make the keyword call dispatch
+# dynamically); it comes back here as the shared reference, behind the barrier
+# like `_material_state_keywords`, so the field stores it without boxing a copy.
+@inline function _validated_env_map_rotation(rotation)
+    rotation === _DEFAULT_ENV_MAP_ROTATION && return _default_env_map_rotation()
+    return _validated_env_map_rotation_value(rotation)
+end
+
+@noinline function _validated_env_map_rotation_value(@nospecialize(rotation))
+    if rotation isa Euler{Float64}
+        _env_map_rotation_valid(rotation.x, rotation.y, rotation.z, rotation.order) ||
+            _throw_env_map_rotation()
+        rotation.x === -0.0 || rotation.y === -0.0 || rotation.z === -0.0 ||
+            return Base.inferencebarrier(rotation)
+    end
+    # The angles are stored as Float64, so only plain real numbers convert
+    # (a ForwardDiff.Dual or other number type is rejected, not a MethodError).
+    rotation isa Euler{<:Union{AbstractFloat,Integer,Rational}} || _throw_env_map_rotation()
+    x = Float64(rotation.x) + 0.0
+    y = Float64(rotation.y) + 0.0
+    z = Float64(rotation.z) + 0.0
+    _env_map_rotation_valid(x, y, z, rotation.order) || _throw_env_map_rotation()
+    return Base.inferencebarrier(Euler(x, y, z, rotation.order))
+end
+
+# Keyword rebuilds of a material (vertex colours, per-texel maps in shading.jl)
+# pass the keywords they passed before `env_map_rotation` and the MeshBasic/
+# Lambert `specular_map` existed; `old`'s values of those two fields are put
+# back positionally, and only when they are not the defaults the keyword call
+# gave `new`. A rebuild of a material that leaves them unset therefore makes the
+# same keyword call, with the same allocation, as before they were added.
+@inline function _carry_added_material_fields(new::M, old::M) where {M<:AbstractMaterial}
+    if hasfield(M, :env_map_rotation)
+        rotation = getfield(old, :env_map_rotation)
+        rotation === getfield(new, :env_map_rotation) ||
+            (new = _with_material_field(new, Val(:env_map_rotation), rotation::Euler{Float64}))
+    end
+    if M === MeshBasicMaterial || M === MeshLambertMaterial
+        specular_map = getfield(old, :specular_map)
+        specular_map === nothing ||
+            (new = _with_material_field(new, Val(:specular_map), specular_map::Texture))
+    end
+    return new
+end
+
+@generated function _with_material_field(m::M, ::Val{name}, value) where {M<:AbstractMaterial,name}
+    args = [field === name ? :value : :(getfield(m, $(QuoteNode(field))))
+            for field in fieldnames(M)]
+    return :($M($(args...)))
+end
+
+# The positional constructors store the field as given; renderers check it.
+@inline function _check_stored_env_map_rotation(@nospecialize(rotation))
+    rotation isa Euler{Float64} &&
+        _env_map_rotation_valid(rotation.x, rotation.y, rotation.z, rotation.order) &&
+        return nothing
+    _throw_env_map_rotation()
+end
+
+@inline _env_map_rotation_active(rotation::Euler) =
+    !(iszero(rotation.x) && iszero(rotation.y) && iszero(rotation.z))
+
+# WebGLMaterials.js:245 uploads transpose(makeRotationFromEuler(envMapRotation)),
+# premultiplied by the x mirror diag(-1, 1, 1) for a CubeTexture (:247-251),
+# and the shaders sample envMapRotation * ray. Every Diff3D path already
+# applies that mirror (or none, for the PMREM-like PBR lookup) to the world ray,
+# so the rotation is R^T applied to the unmirrored ray first. Column-major 3x3.
+function _env_map_rotation_matrix(rotation::Euler)
+    e = mat4_rotation_from_euler(rotation).e
+    # Column j of R^T is row j of R; `e` is column-major 4x4.
+    return (e[1], e[5], e[9], e[2], e[6], e[10], e[3], e[7], e[11])
+end
+
+# The environment lookup direction with the material's envMapRotation applied.
+# Without a rotation the direction is returned unchanged (bit for bit).
+@inline function _env_map_rotate(material, direction::Vec3)
+    hasfield(typeof(material), :env_map_rotation) || return direction
+    rotation = getfield(material, :env_map_rotation)::Euler{Float64}
+    _env_map_rotation_active(rotation) || return direction
+    return _env_map_rotate_active(rotation, direction)
+end
+
+@noinline _env_map_rotate_active(rotation::Euler{Float64}, d::Vec3) =
+    _env_map_apply(_env_map_rotation_matrix(rotation), d)
+
+@inline function _env_map_apply(m::NTuple{9,Float64}, d::Vec3)
+    return Vec3(m[1] * d.x + m[4] * d.y + m[7] * d.z,
+                m[2] * d.x + m[5] * d.y + m[8] * d.z,
+                m[3] * d.x + m[6] * d.y + m[9] * d.z)
+end
+
+# ---------------- Specular maps on MeshBasic/Lambert ----------------
+# three.js specularMap (specularmap_fragment.glsl.js): the red channel of the
+# texel is `specularStrength`, which scales the environment-map contribution
+# (envmap_fragment.glsl.js: `specularStrength * reflectivity`). MeshBasic and
+# MeshLambert have no specular lighting, so without an `envmap` the map has no
+# effect (MeshPhong also scales its specular highlight by it).
+@noinline _throw_specular_map() =
+    throw(ArgumentError("specular_map must be a Texture or nothing"))
+
+@inline function _validated_specular_map(specular_map)
+    specular_map === nothing || specular_map isa Texture || _throw_specular_map()
+    return specular_map
 end
 
 # ---------------- Displacement maps on the lit mesh materials ----------------
@@ -440,6 +803,9 @@ struct MeshBasicMaterial <: AbstractMaterial
     refraction_ratio::Float64
     envmap_mode::Symbol       # :reflection | :refraction (Cube*Mapping)
     alpha_hash::Bool          # alphahash_fragment.glsl.js
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
@@ -455,7 +821,12 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                            blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
                            premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
-        envmap_mode=:reflection, alpha_hash=false)
+        envmap_mode=:reflection, alpha_hash=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
                       _validated_material_side(side), map, alpha_map,
@@ -474,7 +845,12 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         _validated_env_scalar(reflectivity, :reflectivity),
         _validated_env_scalar(refraction_ratio, :refraction_ratio),
         _validated_envmap_mode(envmap_mode),
-        _validated_alpha_hash(alpha_hash, wireframe))
+        _validated_alpha_hash(alpha_hash, wireframe),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshBasicMaterial(color::Color3, opacity, transparent::Bool, wireframe::Bool,
@@ -497,12 +873,20 @@ MeshBasicMaterial(args::Vararg{Any,17}) =
     MeshBasicMaterial(args..., _CLASSIC_ENV_DEFAULTS...)
 MeshBasicMaterial(args::Vararg{Any,22}) =
     MeshBasicMaterial(args..., false)
+MeshBasicMaterial(args::Vararg{Any,23}) =
+    MeshBasicMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshBasicMaterial(args::Vararg{Any,24}) =
+    MeshBasicMaterial(args..., nothing)
+MeshBasicMaterial(args::Vararg{Any,25}) =
+    MeshBasicMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshBasicMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_ao_map_intensity(material.ao_map_intensity)
     _validated_material_light_map_intensity(material.light_map_intensity)
     _validate_classic_env_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 
@@ -518,9 +902,11 @@ struct SpriteMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 SpriteMaterial(args::Vararg{Any,10}) = SpriteMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+SpriteMaterial(args::Vararg{Any,11}) = SpriteMaterial(args..., _DEFAULT_MATERIAL_STATE)
 
 function SpriteMaterial(color::Color3, opacity, transparent::Bool, map,
                         rotation, size_attenuation::Bool, depth_test::Bool,
@@ -541,7 +927,11 @@ function SpriteMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     SpriteMaterial(_validated_material_color(color, :color),
                    _validated_material_opacity(opacity), transparent, map, alpha_map,
                    _validated_material_sprite_rotation(rotation), size_attenuation,
@@ -549,7 +939,10 @@ function SpriteMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
                    depth_test, depth_write,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 @inline function _validate_material_parameters(material::SpriteMaterial)
@@ -595,6 +988,9 @@ struct MeshLambertMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    specular_map::Any         # Texture or nothing (specularmap_fragment.glsl.js)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 MeshLambertMaterial(args::Vararg{Any,21}) =
@@ -607,6 +1003,12 @@ MeshLambertMaterial(args::Vararg{Any,29}) =
     MeshLambertMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 MeshLambertMaterial(args::Vararg{Any,32}) =
     MeshLambertMaterial(args..., false)
+MeshLambertMaterial(args::Vararg{Any,33}) =
+    MeshLambertMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshLambertMaterial(args::Vararg{Any,34}) =
+    MeshLambertMaterial(args..., nothing)
+MeshLambertMaterial(args::Vararg{Any,35}) =
+    MeshLambertMaterial(args..., _default_env_map_rotation())
 
 function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
                               emissive=Color3(0.0, 0.0, 0.0),
@@ -626,7 +1028,12 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
         envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
                         _validated_material_opacity(opacity),
@@ -652,7 +1059,12 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, wireframe))
+        _validated_alpha_hash(alpha_hash, wireframe),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_specular_map(specular_map),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transparent::Bool,
@@ -721,6 +1133,7 @@ function MeshLambertMaterial(color::Color3, emissive::Color3, opacity, transpare
 end
 
 @inline function _validate_material_parameters(material::MeshLambertMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_normal_scale(material.normal_scale)
@@ -730,6 +1143,7 @@ end
     _validate_classic_env_fields(material)
     _validate_bump_fields(material)
     _validate_displacement_fields(material)
+    _validated_specular_map(material.specular_map)
     return nothing
 end
 
@@ -846,6 +1260,8 @@ struct MeshPhongMaterial <: AbstractMaterial
     displacement_scale::Float64
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 MeshPhongMaterial(args::Vararg{Any,26}) =
@@ -858,6 +1274,10 @@ MeshPhongMaterial(args::Vararg{Any,34}) =
     MeshPhongMaterial(args..., _DISPLACEMENT_DEFAULTS...)
 MeshPhongMaterial(args::Vararg{Any,37}) =
     MeshPhongMaterial(args..., false)
+MeshPhongMaterial(args::Vararg{Any,38}) =
+    MeshPhongMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshPhongMaterial(args::Vararg{Any,39}) =
+    MeshPhongMaterial(args..., _default_env_map_rotation())
 
 function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
                             # three.js `new Color(0x111111)` in the linear
@@ -884,7 +1304,12 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         premultiplied_alpha=false,
         envmap=nothing, combine=:multiply, reflectivity=1.0, refraction_ratio=0.98,
         envmap_mode=:reflection, bump_map=nothing, bump_scale=1.0,
-        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false)
+        displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
     MeshPhongMaterial(_validated_material_color(color, :color),
@@ -915,7 +1340,11 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, wireframe))
+        _validated_alpha_hash(alpha_hash, wireframe),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3, shininess,
@@ -1048,6 +1477,7 @@ function MeshPhongMaterial(color::Color3, specular::Color3, emissive::Color3,
 end
 
 @inline function _validate_material_parameters(material::MeshPhongMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.specular, :specular)
     _validated_material_color(material.emissive, :emissive)
@@ -1103,6 +1533,8 @@ struct MeshStandardMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
@@ -1124,7 +1556,11 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
         displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
-        wireframe=false)
+        wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1149,7 +1585,11 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, wireframe), wireframe)
+        _validated_alpha_hash(alpha_hash, wireframe), wireframe,
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 MeshStandardMaterial(args::Vararg{Any,25}) =
@@ -1164,8 +1604,13 @@ MeshStandardMaterial(args::Vararg{Any,32}) =
     MeshStandardMaterial(args..., false)
 MeshStandardMaterial(args::Vararg{Any,33}) =
     MeshStandardMaterial(args..., false)
+MeshStandardMaterial(args::Vararg{Any,34}) =
+    MeshStandardMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshStandardMaterial(args::Vararg{Any,35}) =
+    MeshStandardMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshStandardMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_metalness(material.metalness)
@@ -1192,6 +1637,7 @@ struct MeshNormalMaterial <: AbstractMaterial
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
     wireframe::Bool
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
@@ -1201,14 +1647,21 @@ function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false, wireframe=false)
+        premultiplied_alpha=false, wireframe=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false)
     MeshNormalMaterial(_validated_material_opacity(opacity), transparent,
                        _validated_material_side(side),
                        depth_test, depth_write,
                        _material_clipping_planes(clipping_planes),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha), wireframe)
+            blend_alpha, premultiplied_alpha), wireframe,
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, false))
 end
 
 MeshNormalMaterial(args::Vararg{Any,5}) =
@@ -1217,6 +1670,8 @@ MeshNormalMaterial(args::Vararg{Any,6}) =
     MeshNormalMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
 MeshNormalMaterial(args::Vararg{Any,7}) =
     MeshNormalMaterial(args..., false)
+MeshNormalMaterial(args::Vararg{Any,8}) =
+    MeshNormalMaterial(args..., _NO_FOG_MATERIAL_STATE)
 
 # ========================== LineBasicMaterial ==========================
 
@@ -1227,10 +1682,13 @@ struct LineBasicMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 LineBasicMaterial(args::Vararg{Any,5}) =
     LineBasicMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+LineBasicMaterial(args::Vararg{Any,6}) =
+    LineBasicMaterial(args..., _DEFAULT_MATERIAL_STATE)
 
 function LineBasicMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0, opacity=1.0,
                            depth_test=true, depth_write=true,
@@ -1238,14 +1696,21 @@ function LineBasicMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0, opacity
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     LineBasicMaterial(_validated_material_color(color, :color),
                       _line_material_width(linewidth),
                       _validated_material_opacity(opacity),
                       depth_test, depth_write,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 @inline function _validate_material_parameters(material::LineBasicMaterial)
@@ -1297,10 +1762,13 @@ struct LineDashedMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 LineDashedMaterial(args::Vararg{Any,8}) =
     LineDashedMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+LineDashedMaterial(args::Vararg{Any,9}) =
+    LineDashedMaterial(args..., _DEFAULT_MATERIAL_STATE)
 
 function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
                             scale=1.0, dash_size=nothing, gap_size=nothing,
@@ -1310,7 +1778,11 @@ function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     scale, dash, gap = _line_dash_parameters(scale,
         _line_material_alias(dash_size, dashSize, 3.0, :dash_size, :dashSize),
         _line_material_alias(gap_size, gapSize, 1.0, :gap_size, :gapSize))
@@ -1321,7 +1793,10 @@ function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
                        depth_test, depth_write,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 function _line_dash_parameters(scale, dash_size, gap_size)
@@ -1352,10 +1827,13 @@ struct PointsMaterial <: AbstractMaterial
     depth_test::Bool
     depth_write::Bool
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 PointsMaterial(args::Vararg{Any,10}) =
     PointsMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+PointsMaterial(args::Vararg{Any,11}) =
+    PointsMaterial(args..., _DEFAULT_MATERIAL_STATE)
 
 function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
                         transparent=false, map=nothing, alpha_map=nothing,
@@ -1365,7 +1843,11 @@ function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     PointsMaterial(_validated_material_color(color, :color),
                    _point_material_size(size),
                    _validated_material_opacity(opacity), transparent,
@@ -1373,7 +1855,10 @@ function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
                    depth_test, depth_write,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 function PointsMaterial(color::Color3, size, opacity, transparent::Bool, map,
@@ -1481,6 +1966,8 @@ struct MeshPhysicalMaterial <: AbstractMaterial
     displacement_bias::Float64
     alpha_hash::Bool          # alphahash_fragment.glsl.js
     wireframe::Bool           # draw triangle edges as lines (three.js wireframe)
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+    env_map_rotation::Any     # Euler{Float64}, three.js envMapRotation
 end
 
 function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0.0),
@@ -1517,7 +2004,11 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
         premultiplied_alpha=false, bump_map=nothing, bump_scale=1.0,
         displacement_map=nothing, displacement_scale=1.0, displacement_bias=0.0, alpha_hash=false,
-        wireframe=false)
+        wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true,
+        env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
                          _validated_material_metalness(metalness),
@@ -1576,7 +2067,11 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _validated_displacement_map(displacement_map),
         _validated_env_scalar(displacement_scale, :displacement_scale),
         _validated_env_scalar(displacement_bias, :displacement_bias),
-        _validated_alpha_hash(alpha_hash, wireframe), wireframe)
+        _validated_alpha_hash(alpha_hash, wireframe), wireframe,
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+        _validated_env_map_rotation(env_map_rotation))
 end
 
 MeshPhysicalMaterial(args::Vararg{Any,56}) =
@@ -1593,8 +2088,13 @@ MeshPhysicalMaterial(args::Vararg{Any,64}) =
     MeshPhysicalMaterial(args..., false)
 MeshPhysicalMaterial(args::Vararg{Any,65}) =
     MeshPhysicalMaterial(args..., false)
+MeshPhysicalMaterial(args::Vararg{Any,66}) =
+    MeshPhysicalMaterial(args..., _DEFAULT_MATERIAL_STATE)
+MeshPhysicalMaterial(args::Vararg{Any,67}) =
+    MeshPhysicalMaterial(args..., _default_env_map_rotation())
 
 @inline function _validate_material_parameters(material::MeshPhysicalMaterial)
+    _check_stored_env_map_rotation(material.env_map_rotation)
     _validated_material_color(material.color, :color)
     _validated_material_color(material.emissive, :emissive)
     _validated_material_color(material.sheen_color, :sheen_color)
@@ -1711,6 +2211,7 @@ struct MeshToonMaterial <: AbstractMaterial
     vertex_colors::Bool   # modulate by geometry :color attribute when true
     blending::MaterialBlending
     wireframe::Bool
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 
     function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
                               gradient_map, map, normal_map, normal_scale,
@@ -1721,7 +2222,8 @@ struct MeshToonMaterial <: AbstractMaterial
                               depth_write::Bool, clipping_planes,
                               vertex_colors::Bool=false,
                               blending::MaterialBlending=_DEFAULT_MATERIAL_BLENDING,
-                              wireframe=false)
+                              wireframe=false,
+                              state::MaterialState=_DEFAULT_MATERIAL_STATE)
         new(_validated_material_color(color, :color),
             _validated_material_color(emissive, :emissive),
             _toon_stored_gradient_steps(gradient_steps), _toon_gradient_map(gradient_map),
@@ -1734,7 +2236,7 @@ struct MeshToonMaterial <: AbstractMaterial
             _validated_material_opacity(opacity),
             transparent, _validated_material_side(side), depth_test, depth_write,
             _material_clipping_planes(clipping_planes), vertex_colors, blending,
-            wireframe)
+            wireframe, state)
     end
 end
 
@@ -1752,7 +2254,11 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false, wireframe=false)
+        premultiplied_alpha=false, wireframe=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     MeshToonMaterial(color, emissive, _toon_gradient_steps(gradient_steps),
                      gradient_map, map, normal_map,
                      normal_scale, alpha_map, ao_map, light_map, emissive_map,
@@ -1761,7 +2267,10 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
                      clipping_planes, vertex_colors,
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha), wireframe)
+            blend_alpha, premultiplied_alpha), wireframe,
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
@@ -1855,6 +2364,7 @@ struct MeshMatcapMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
@@ -1867,7 +2377,11 @@ function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
     MeshMatcapMaterial(_validated_material_color(color, :color), matcap, map, normal_map,
                        _validated_material_normal_scale(normal_scale), alpha_map,
                        _validated_material_alpha_test(alpha_test),
@@ -1876,7 +2390,10 @@ function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
                        _material_clipping_planes(clipping_planes),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
 end
 
 function MeshMatcapMaterial(color::Color3, matcap, map, normal_map, normal_scale,
@@ -1908,6 +2425,8 @@ MeshMatcapMaterial(args::Vararg{Any,13}) =
     MeshMatcapMaterial(args..., Plane{Float64}[])
 MeshMatcapMaterial(args::Vararg{Any,14}) =
     MeshMatcapMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshMatcapMaterial(args::Vararg{Any,15}) =
+    MeshMatcapMaterial(args..., _DEFAULT_MATERIAL_STATE)
 
 @inline function _validate_material_parameters(material::MeshMatcapMaterial)
     _validated_material_color(material.color, :color)
@@ -1964,6 +2483,7 @@ struct MeshDepthMaterial <: AbstractMaterial
     depth_write::Bool
     clipping_planes::Vector{Plane{Float64}}
     blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
 end
 
 function MeshDepthMaterial(near::Real, far::Real, opacity::Real, transparent::Bool,
@@ -1996,7 +2516,11 @@ function MeshDepthMaterial(; near=0.1, far=100.0, depth_packing=:basic,
         blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
         blend_src_alpha=nothing, blend_dst_alpha=nothing,
         blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
-        premultiplied_alpha=false)
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false)
     n, fr = _validated_depth_material_params(near, far)
     MeshDepthMaterial(n, fr, _depth_packing_symbol(depth_packing),
                       map, alpha_map, _validated_material_alpha_test(alpha_test), wireframe,
@@ -2006,13 +2530,18 @@ function MeshDepthMaterial(; near=0.1, far=100.0, depth_packing=:basic,
                       _material_clipping_planes(clipping_planes),
         _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
             blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
-            blend_alpha, premultiplied_alpha))
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, false))
 end
 
 MeshDepthMaterial(args::Vararg{Any,12}) =
     MeshDepthMaterial(args..., Plane{Float64}[])
 MeshDepthMaterial(args::Vararg{Any,13}) =
     MeshDepthMaterial(args..., _DEFAULT_MATERIAL_BLENDING)
+MeshDepthMaterial(args::Vararg{Any,14}) =
+    MeshDepthMaterial(args..., _NO_FOG_MATERIAL_STATE)
 
 @inline _validate_depth_material(_) = nothing
 
@@ -2020,6 +2549,215 @@ MeshDepthMaterial(args::Vararg{Any,13}) =
     _validated_depth_material_params(material.near, material.far)
     return nothing
 end
+
+# ========================== ShadowMaterial ==========================
+
+"""
+    ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=true,
+                   side=:front, depth_test=true, depth_write=true, blending=:normal,
+                   ..., name="", visible=true, fog=true, ...)
+
+A transparent shadow receiver (three.js `ShadowMaterial`, src/materials/ShadowMaterial.js):
+every fragment has the colour `color` and the alpha `opacity · (1 - shadow)`, where
+`shadow` is the product of the shadow visibilities of every shadow-casting
+`DirectionalLight`, `SpotLight` and `PointLight` at the fragment (three.js
+`getShadowMask`, shadowmask_pars_fragment.glsl.js), so the surface shows only where
+shadows fall on it. Lighting, light intensity and the surface orientation do not enter;
+`LightShadow.intensity` does, through each visibility. A mesh with
+`receive_shadow = false`, and every mesh when shadows are off (`render!(...;
+shadows=false)`, the default), has visibility 1 and draws nothing visible.
+
+The defaults are three.js's: black, `transparent = true` (drawn in the blended pass),
+`fog = true` (the scene fog mixes into the colour, the alpha is kept). The blend
+keywords of [`MaterialBlending`](@ref) and the base-state keywords of
+[`MaterialState`](@ref) apply; `dithering` has no effect, as shadow.glsl.js has no
+dithering chunk. As in three.js, whose shadow shader includes no clipping chunk,
+neither material nor renderer clipping planes clip this material, and it has no map,
+alpha test or wireframe. With `transparent = false` (and `:normal` blending) the alpha
+is unused and the surface is drawn in `color` like an opaque material.
+
+Every CPU renderer shades it per pixel whatever the mesh's `flat_shading` (the shadow is
+evaluated per fragment). `render!`, `render_msaa!` and `save_webgl_html` draw it on a
+`Mesh`, `SkinnedMesh` or triangle `InstancedMesh` (instance colours do not apply: the
+shader reads no colour attribute); `render_pooled!` and `render_tiled!`, which have no
+shadow maps, skip it, as they skip every transparent mesh, and draw it in `color` when it
+is opaque. A line, point or sprite object with this material, `soft_render_scene` (which
+has no shadow maps) and `save_gltf` (glTF has no shadow-catcher material) raise
+`ArgumentError`. A `ShadowMaterial` mesh casts shadows like any other mesh when
+`cast_shadow` is set (WebGLShadowMap.js renderObject draws every visible caster).
+"""
+struct ShadowMaterial <: AbstractMaterial
+    color::Color3{Float64}
+    opacity::Float64
+    transparent::Bool
+    side::Symbol
+    depth_test::Bool
+    depth_write::Bool
+    blending::MaterialBlending
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+end
+
+function ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=true,
+                        side=:front, depth_test=true, depth_write=true,
+        blending=:normal, blend_equation=:add, blend_src=:src_alpha,
+        blend_dst=:one_minus_src_alpha, blend_equation_alpha=nothing,
+        blend_src_alpha=nothing, blend_dst_alpha=nothing,
+        blend_color=Color3(0.0, 0.0, 0.0), blend_alpha=0.0,
+        premultiplied_alpha=false,
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false, fog=true)
+    transparent isa Bool || throw(ArgumentError("ShadowMaterial transparent must be a Bool"))
+    depth_test isa Bool || throw(ArgumentError("ShadowMaterial depth_test must be a Bool"))
+    depth_write isa Bool || throw(ArgumentError("ShadowMaterial depth_write must be a Bool"))
+    ShadowMaterial(_validated_material_color(color, :color),
+                   _validated_material_opacity(opacity), transparent,
+                   _validated_material_side(side), depth_test, depth_write,
+        _material_blending_keywords(blending, blend_equation, blend_src, blend_dst,
+            blend_equation_alpha, blend_src_alpha, blend_dst_alpha, blend_color,
+            blend_alpha, premultiplied_alpha),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+end
+
+@inline function _validate_material_parameters(material::ShadowMaterial)
+    _validated_material_color(material.color, :color)
+    return nothing
+end
+
+# ========================== MeshDistanceMaterial ==========================
+
+@noinline _throw_distance_material_range() = throw(ArgumentError(
+    "MeshDistanceMaterial near_distance and far_distance must be finite reals with near_distance < far_distance"))
+
+function _validated_distance_material_range(near, far)
+    (near isa Real && !(near isa Bool) && far isa Real && !(far isa Bool)) ||
+        _throw_distance_material_range()
+    n = Float64(near)
+    f = Float64(far)
+    (isfinite(n) && isfinite(f) && n < f) || _throw_distance_material_range()
+    return n, f
+end
+
+"""
+    MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0), near_distance=1.0,
+                         far_distance=1000.0, map=nothing, alpha_map=nothing,
+                         alpha_test=0.0, displacement_map=nothing,
+                         displacement_scale=1.0, displacement_bias=0.0, side=:front,
+                         depth_test=true, depth_write=true,
+                         clipping_planes=Plane{Float64}[], name="", visible=true, ...)
+
+The material three.js draws point-light shadow maps with (src/materials/MeshDistanceMaterial.js,
+ShaderLib distance.glsl.js:32-54): every fragment writes `(d, 0, 0)` with alpha 1, where
+`d = clamp((|p - reference_position| - near_distance) / (far_distance - near_distance), 0, 1)`
+is the normalised distance of the fragment's world position `p` to the reference position
+(world units; `near_distance < far_distance`, both finite). three.js takes the reference
+position and the distances from the light whose shadow it renders (WebGLMaterials.js
+refreshUniformsDistance: the light's world position and its shadow camera's `near` and
+`far`); Diff3D stores them on the material so the material can be drawn in any pass. The
+defaults are three.js's uniform defaults (ShaderLib.js: the origin, 1 and 1000).
+
+`map` and `alpha_map` (a [`Texture`](@ref) or `nothing`) only cut the surface: as in
+distance.glsl.js, the fragment alpha is `map.a · alpha_map.g` (each factor 1 without its
+map) and a fragment whose alpha is below `alpha_test` (in `[0, 1]`) is discarded; the
+texture colours never reach the output. `displacement_map` moves each vertex along its
+normal by `map.r · displacement_scale + displacement_bias` before the distance is taken
+(displacementmap_vertex.glsl.js), as for the other mesh materials, and is rejected on
+instanced meshes as they are. Casters with this material cut and displace their shadows
+by the same values.
+
+The value is written as is: distance.glsl.js has no tone mapping, colour-space, fog or
+dithering chunk, so neither scene fog nor `dithering` affects it (the material has no `fog`).
+Material and renderer clipping planes clip it (the shader has the clipping chunks). The
+base-state keywords of [`MaterialState`](@ref) apply.
+
+Every CPU renderer evaluates it per pixel whatever the mesh's `flat_shading`. It is drawn on
+a `Mesh` or `SkinnedMesh` by `render!`, `render_msaa!`, `render_pooled!`, `render_tiled!`
+and `save_webgl_html`, and on a triangle `InstancedMesh` by `render!`, `render_msaa!` and
+`save_webgl_html` (instance colours do not apply, as the shader reads no colour).
+`render_pooled!` and `render_tiled!`, which shade instanced meshes per face, a line,
+point or sprite object with it, `soft_render_scene` (which shades per face) and
+`save_gltf` (glTF has no such material) raise `ArgumentError`. A mesh with this material
+casts shadows like any other mesh.
+"""
+struct MeshDistanceMaterial <: AbstractMaterial
+    reference_position::Vec3{Float64}
+    near_distance::Float64
+    far_distance::Float64
+    map::Any                  # Texture or nothing (map_fragment: alpha only)
+    alpha_map::Any            # Texture or nothing (alphamap_fragment)
+    alpha_test::Float64
+    displacement_map::Any     # height Texture or nothing (displacementmap_vertex)
+    displacement_scale::Float64
+    displacement_bias::Float64
+    side::Symbol
+    depth_test::Bool
+    depth_write::Bool
+    clipping_planes::Vector{Plane{Float64}}
+    state::_MaterialStateRef  # three.js Material base properties (MaterialState)
+end
+
+@noinline _throw_distance_material_texture(name::Symbol) = throw(ArgumentError(
+    "MeshDistanceMaterial $name must be a Texture or nothing"))
+
+function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
+                              near_distance=1.0, far_distance=1000.0, map=nothing,
+                              alpha_map=nothing, alpha_test=0.0, displacement_map=nothing,
+                              displacement_scale=1.0, displacement_bias=0.0, side=:front,
+                              depth_test=true, depth_write=true,
+                              clipping_planes=Plane{Float64}[],
+        name="", visible=true, tone_mapped=true, color_write=true,
+        depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
+        polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
+        clip_shadows=true, dithering=false)
+    reference_position isa Vec3 ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be a Vec3"))
+    reference = Vec3{Float64}(reference_position.x, reference_position.y, reference_position.z)
+    (isfinite(reference.x) && isfinite(reference.y) && isfinite(reference.z)) ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be finite"))
+    near, far = _validated_distance_material_range(near_distance, far_distance)
+    (map === nothing || map isa Texture) || _throw_distance_material_texture(:map)
+    (alpha_map === nothing || alpha_map isa Texture) ||
+        _throw_distance_material_texture(:alpha_map)
+    depth_test isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_test must be a Bool"))
+    depth_write isa Bool || throw(ArgumentError("MeshDistanceMaterial depth_write must be a Bool"))
+    MeshDistanceMaterial(reference, near, far, map, alpha_map,
+                         _validated_material_alpha_test(alpha_test),
+                         _validated_displacement_map(displacement_map),
+                         _validated_env_scalar(displacement_scale, :displacement_scale),
+                         _validated_env_scalar(displacement_bias, :displacement_bias),
+                         _validated_material_side(side),
+                         depth_test, depth_write, _material_clipping_planes(clipping_planes),
+        _material_state_keywords(name, visible, tone_mapped, color_write,
+            depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
+            shadow_side, clip_intersection, clip_shadows, dithering, false))
+end
+
+@inline function _validate_material_parameters(material::MeshDistanceMaterial)
+    _validated_distance_material_range(material.near_distance, material.far_distance)
+    r = material.reference_position
+    (isfinite(r.x) && isfinite(r.y) && isfinite(r.z)) ||
+        throw(ArgumentError("MeshDistanceMaterial reference_position must be finite"))
+    (material.map === nothing || material.map isa Texture) ||
+        _throw_distance_material_texture(:map)
+    (material.alpha_map === nothing || material.alpha_map isa Texture) ||
+        _throw_distance_material_texture(:alpha_map)
+    _validated_material_alpha_test(material.alpha_test)
+    _validate_displacement_fields(material)
+    return nothing
+end
+
+# The CPU renderers evaluate ShadowMaterial and MeshDistanceMaterial per
+# fragment of a triangle mesh (or triangle InstancedMesh) only.
+@noinline _throw_fragment_material_object(material, object) = throw(ArgumentError(
+    "$(nameof(typeof(material))) is drawn only on a Mesh, SkinnedMesh or triangle InstancedMesh; got a $(nameof(typeof(object)))"))
+@inline _material_shaded_per_fragment(::AbstractMaterial) = false
+@inline _material_shaded_per_fragment(::Union{ShadowMaterial,MeshDistanceMaterial}) = true
+@inline _fragment_material_drawable(object) =
+    object isa Union{Mesh,SkinnedMesh} ||
+    (object isa InstancedMesh && object.draw_mode === :triangles)
 
 # ========================== ShaderMaterial ==========================
 # GLSL strings are metadata; CPU shading executes `program` when supplied.
@@ -2041,3 +2779,22 @@ function ShaderMaterial(; vertex_shader="", fragment_shader="", uniforms=Dict{St
                    _validated_material_side(side),
                    depth_test, depth_write)
 end
+
+Base.hasproperty(m::Union{MeshBasicMaterial,SpriteMaterial,MeshLambertMaterial,
+                          MeshPhongMaterial,MeshStandardMaterial,MeshNormalMaterial,
+                          LineBasicMaterial,LineDashedMaterial,PointsMaterial,
+                          MeshPhysicalMaterial,MeshToonMaterial,MeshMatcapMaterial,
+                          MeshDepthMaterial,ShaderMaterial,ShadowMaterial,
+                          MeshDistanceMaterial},
+                 name::Symbol) = _material_field_check(m, name)
+
+# Whether the material's three.js shader includes dithering_fragment: the
+# basic (also LineBasicMaterial), lambert, phong, standard/physical, toon and
+# matcap shaders do; the dashed-line, points, sprite, normal and depth shaders
+# do not (ShaderLib/*.glsl.js), so `dithering` has no effect on those materials.
+_material_shader_dithers(::AbstractMaterial) = true
+_material_shader_dithers(::Union{LineDashedMaterial,PointsMaterial,SpriteMaterial,
+                                 MeshNormalMaterial,MeshDepthMaterial,
+                                 ShadowMaterial,MeshDistanceMaterial}) = false
+@noinline _material_dithers(m::AbstractMaterial) =
+    material_state(m).dithering && _material_shader_dithers(m)

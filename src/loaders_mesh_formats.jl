@@ -672,6 +672,7 @@ function _tds_material(bytes::Vector{UInt8}, c::_TDSChunk, base::String,
             set_map!(:specular_map, sub)
         end
     end
+    kw[:name] = name                          # material.name (TDSLoader.js:267)
     material = try
         MeshPhongMaterial(; kw...)
     catch err
@@ -2197,12 +2198,6 @@ end
 # uses the name).
 @inline _amf_is(doc::_XMLDoc, node::Int, id::Int) =
     id != 0 && doc.kind[node] == _XML_ELEMENT && doc.name[node] == id
-
-function _amf_child_number(doc::_XMLDoc, e::Int, name::String, what::String)
-    d = _amf_first_descendant(doc, e, _xml_id(doc, name))
-    d == 0 && _amf_error("<$(_xml_node_name(doc, e))> has no <$name>")
-    return _amf_number(doc, d, what, name)
-end
 
 # metadata elements: attributes.type.value (AMFLoader.js:191).
 _amf_metadata_is(doc::_XMLDoc, e::Int, type::String) = _xml_attr(doc, e, "type") == type
