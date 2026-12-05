@@ -1563,6 +1563,35 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                          nothing, nothing, ao_map, nothing, nothing,
                                          normal_scale, true, uv2_attr, nothing, false)
     end
+    # With no texture map but (at most) the colour map, the environment map and
+    # vertex colours, the loop is called with concrete arguments, so the call
+    # is static and the material is not boxed for a dynamic dispatch (the
+    # general call below boxes a copy of it, whose size grows with every
+    # material field).
+    if alpha_map === nothing && normal_map === nothing && roughness_map === nothing &&
+       metalness_map === nothing && specular_map === nothing &&
+       glossiness_map === nothing && physical_pbr_map === nothing &&
+       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
+       uv2_attr === nothing &&
+       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
+        if albedo_map === nothing
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, nothing, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        elseif albedo_map isa Texture
+            return _render_smooth_mesh_loop_static!(
+                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+                has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+                color_attr, use_vertex_colors)
+        end
+    end
     return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
                                      mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
                                      xlo, xhi, ylo, yhi, log_depth, inv_log_far,
@@ -1574,6 +1603,41 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                      glossiness_map, physical_pbr_map, ao_map,
                                      emissive_map, light_map, normal_scale,
                                      has_mapped_inputs, uv2_attr, color_attr,
+                                     use_vertex_colors)
+end
+
+# `_render_smooth_mesh_loop!` with only the colour map `albedo_map` (a Texture
+# or nothing), splitting the vertex-colour attribute into a concrete type so
+# the call is static.
+@inline function _render_smooth_mesh_loop_static!(
+        rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
+        clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+        ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+        mesh_clipping_planes, depth_test, depth_write, side, face_flip,
+        has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
+        color_attr, use_vertex_colors)
+    if color_attr === nothing
+        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                         modelview, normal_mat, mesh_clipping_planes,
+                                         depth_test, depth_write, side, face_flip, has_normals,
+                                         has_uvs, albedo_map, nothing, nothing, nothing,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, normal_scale, has_mapped_inputs,
+                                         nothing, nothing, use_vertex_colors)
+    end
+    return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                                     mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
+                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                     ortho_dir, stamp, stamp_id, W, H, world_mat,
+                                     modelview, normal_mat, mesh_clipping_planes,
+                                     depth_test, depth_write, side, face_flip, has_normals,
+                                     has_uvs, albedo_map, nothing, nothing, nothing,
+                                     nothing, nothing, nothing, nothing, nothing,
+                                     nothing, nothing, normal_scale, has_mapped_inputs,
+                                     nothing, color_attr::BufferAttribute{Float64},
                                      use_vertex_colors)
 end
 

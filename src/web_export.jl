@@ -4753,6 +4753,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                material_features::Bool=false,
                                basic_specular_map::Bool=false,
                                env_map_rotation::Bool=false,
+                               phong_specular_strength::Bool=false,
                                viewer_features=_WEB_NO_VIEWER_FEATURES,
                                material_state::Bool=false)
     _web_validate_title(title)
@@ -6474,6 +6475,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                                         env_map_rotation)...))
     env_map_rotation &&
         (all_rewrites = (all_rewrites..., _WEB_ENV_MAP_ROTATION_REWRITES...))
+    phong_specular_strength &&
+        (all_rewrites = (all_rewrites..., _WEB_PHONG_SPECULAR_STRENGTH_REWRITES...))
     material_state &&
         (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
     viewer_features.light_probes &&
@@ -6683,10 +6686,6 @@ const _WEB_MATERIAL_STATE_REWRITES = (
         "uniform int uShadowClipIntersectFrom; bool shadowDepthClipped(vec3 p){ bool inter=uShadowClipIntersectFrom<uShadowClipCount; for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uShadowClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
 )
 
-# `_WEB_MATERIAL_FEATURE_REWRITES` for exports with a MeshBasicMaterial whose
-# environment map is scaled by a specular map: MeshBasic's env term takes the
-# specular map's red channel as specularStrength (specularmap_fragment.glsl.js,
-# envmap_fragment.glsl.js), as the lit path's `classicEnv` already does.
 # `_WEB_MATERIAL_FEATURE_REWRITES` with its replacement text adjusted for two
 # optional features, so exports without them keep the group as it was:
 # - `basic_specular`: MeshBasic's env term takes the specular map's red channel
@@ -6755,6 +6754,21 @@ function _web_material_env_map_rotation(mat)
     _env_map_rotation_active(rotation) || return nothing
     return _env_map_rotation_matrix(rotation)
 end
+
+# MeshPhong's specular map scales the highlight by its red channel alone
+# (specularmap_fragment.glsl.js; lights_phong_pars_fragment.glsl.js:20), as the
+# CPU renderers do (`_phong_mapped_specular`). A specular map packed with the
+# glossiness map (KHR_materials_pbrSpecularGlossiness, `glossinessPacked`)
+# keeps its RGB specular colour. Spliced only for exports with such a
+# MeshPhong, so every other export keeps its page.
+const _WEB_PHONG_SPECULAR_STRENGTH_REWRITES = (
+    "vec3 specColor=uSpecularColor*mix(vec3(1.0),colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace).rgb,uUseSpecularColorMap);" =>
+        "vec4 specularTexel=colorTex(uSpecularColorMap,specularColorUv,uSpecularColorSpace); vec3 specColor=uSpecularColor*mix(vec3(1.0),uMaterialMode==7&&uUseGlossinessMap<0.5?specularTexel.rrr:specularTexel.rgb,uUseSpecularColorMap);",
+)
+
+_web_phong_specular_strength(mat) =
+    mat isa MeshPhongMaterial && mat.specular_map isa Texture &&
+    !_web_material_glossiness_packed(mat)
 
 _web_basic_specular_env(mat) =
     mat isa MeshBasicMaterial && mat.specular_map isa Texture &&
@@ -7335,6 +7349,8 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                                   _web_basic_specular_env, case.scene), cases),
                               env_map_rotation=any(case -> _web_node_any_material(
                                   m -> _web_material_env_map_rotation(m) !== nothing, case.scene), cases),
+                              phong_specular_strength=any(case -> _web_node_any_material(
+                                  _web_phong_specular_strength, case.scene), cases),
                               viewer_features=_web_cases_viewer_features(cases),
                               material_state=any(case -> _web_node_has_material_state(case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")

@@ -179,6 +179,50 @@ end
     end
 end
 
+# three.js r186 bytes for a black MeshPhongMaterial (specular (1, 0.8, 0.6),
+# shininess 4) lit by DirectionalLight(intensity 2) from +Z, with the specular
+# map above: specularmap_fragment.glsl.js takes texelSpecular.r and
+# lights_phong_pars_fragment.glsl.js:20 scales the highlight by it, so the right
+# column is the left one times 64/255 in every channel.
+@testset "MeshPhong specular_map scales the highlight by its red channel (three.js r186)" begin
+    camera = _mm_camera()
+    phong(; kw...) = begin
+        local lit = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(lit, Mesh(PlaneGeometry(width=2.0, height=2.0),
+                       MeshPhongMaterial(; color=Color3(0.0, 0.0, 0.0), shininess=4.0, kw...)))
+        add!(lit, DirectionalLight(position=Vec3(0.0, 0.0, 1.0), intensity=2.0))
+        lit
+    end
+    map = _mm_specular_map()
+    scene = phong(specular=Color3(1.0, 0.8, 0.6), specular_map=map)
+    for shading in (:flat, :smooth)
+        rt = render!(RenderTarget(64, 64), scene, camera; shading=shading)
+        @test _mm_close(_mm_pixel(rt, 32, 16), (182, 164, 144)) || (shading, _mm_pixel(rt, 32, 16))
+        @test _mm_close(_mm_pixel(rt, 32, 48), (96, 86, 75)) || (shading, _mm_pixel(rt, 32, 48))
+    end
+    # A specular map that is also the glossiness map is a KHR spec-gloss texture
+    # (Diff3D's glTF spec-gloss path; three.js r186 no longer loads it): its RGB
+    # multiplies the specular colour per channel.
+    white = Texture(ones(2, 2, 3); filter=:nearest, colorspace=:linear)
+    packed = render!(RenderTarget(64, 64), phong(specular=Color3(1.0, 0.8, 0.6), specular_map=map,
+                                                 glossiness_map=map), camera)
+    expected = render!(RenderTarget(64, 64), phong(specular=Color3(64 / 255, 0.8, 0.6),
+                                                   specular_map=white, glossiness_map=white), camera)
+    @test packed.color[32, 48, :] == expected.color[32, 48, :]
+    @test packed.color[32, 48, 2] > packed.color[32, 48, 1]
+    # The viewer takes the red channel only when an export has such a MeshPhong.
+    mktempdir() do dir
+        page(exported) = begin
+            path = joinpath(dir, "p.html")
+            save_webgl_html(path, [WebGLExportCase("c", "C", "", exported; camera=camera)]; chrome=false)
+            read(path, String)
+        end
+        @test occursin("specularTexel.rrr", page(scene))
+        @test !occursin("specularTexel", page(phong(specular_map=map, glossiness_map=map)))
+        @test !occursin("specularTexel", page(phong()))
+    end
+end
+
 # ---------------------------------------------------------------- env_map_rotation
 
 # The oracle page's cube: one 8-bit colour per face, in the order
@@ -296,6 +340,10 @@ const _MM_ROTATION_ORACLES = [
     @test _mm_close(_mm_pixel(rt, 32, 32), _MM_R)
 end
 
+struct _MMReal <: Real
+    v::Float64
+end
+
 @testset "env_map_rotation construction, compatibility and export" begin
     for M in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial,
               MeshStandardMaterial, MeshPhysicalMaterial)
@@ -310,6 +358,8 @@ end
         @test_throws ArgumentError M(env_map_rotation=(0.1, 0.2, 0.3))
         @test_throws ArgumentError M(env_map_rotation=Euler(NaN, 0.0, 0.0, :XYZ))
         @test_throws ArgumentError M(env_map_rotation=Euler(0.0, 0.0, 0.0, :XXY))
+        # A Real that does not convert to Float64 (as ForwardDiff.Dual) is an ArgumentError.
+        @test_throws ArgumentError M(env_map_rotation=Euler(_MMReal(0.1), _MMReal(0.0), _MMReal(0.0), :XYZ))
         # The positional constructor of the previous field list keeps working.
         n = fieldcount(M) - 1
         source = M(color=Color3(0.2, 0.3, 0.4))
@@ -373,5 +423,40 @@ end
         standard = page(MeshStandardMaterial(envmap=_mm_faces_cube(),
                                              env_map_rotation=Euler(0.0, 0.5, 0.0, :XYZ)))
         @test occursin(uniform, standard) && occursin("envColor(uEnvMapRotation*n,1.0)", standard)
+    end
+end
+
+# Adding `specular_map` and `env_map_rotation` grew MeshBasic/MeshLambert into a
+# larger heap size class, and the renderers boxed a copy of the material once
+# per mesh for the dynamic dispatch into their mapped loops. Without texture
+# maps (environment map and/or vertex colours only) those calls are static, so
+# a frame allocates the same whatever the number of such meshes.
+@testset "env-mapped and vertex-coloured MeshBasic/MeshLambert meshes allocate nothing per mesh" begin
+    camera = _mm_camera()
+    env = _mm_faces_cube()
+    function scene_of(n)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, DirectionalLight(position=Vec3(1.0, 2.0, 3.0)))
+        for k in 1:n, vertex_colors in (false, true)
+            geo = SphereGeometry(radius=0.3, width_segments=8, height_segments=6)
+            set_attribute!(geo, :color, fill(0.5, 3 * geo.n_vertices), 3)
+            for material in (MeshBasicMaterial(envmap=env, combine=:mix, reflectivity=0.5,
+                                               vertex_colors=vertex_colors),
+                             MeshLambertMaterial(envmap=env, combine=:add, reflectivity=0.5,
+                                                 vertex_colors=vertex_colors))
+                mesh = Mesh(geo, material)
+                mesh.position = Vec3(0.4k - 1.0, vertex_colors ? 0.4 : -0.4, 0.0)
+                add!(scene, mesh)
+            end
+        end
+        return scene
+    end
+    rt = RenderTarget(32, 32)
+    frame(scene, cache, shading) = @allocated render!(rt, scene, camera; cache=cache, shading=shading)
+    for shading in (:flat, :smooth)
+        one, three = scene_of(1), scene_of(3)
+        cache_one, cache_three = RenderCache(), RenderCache()
+        frame(one, cache_one, shading); frame(three, cache_three, shading)
+        @test frame(three, cache_three, shading) == frame(one, cache_one, shading)
     end
 end

@@ -602,7 +602,7 @@ const _EULER_ORDERS = (:XYZ, :YXZ, :ZXY, :ZYX, :YZX, :XZY)
 const _DEFAULT_ENV_MAP_ROTATION = Euler(0.0, 0.0, 0.0, :XYZ)
 
 @noinline _throw_env_map_rotation() = throw(ArgumentError(
-    "env_map_rotation must be an Euler with finite angles and an order among $(_EULER_ORDERS)"))
+    "env_map_rotation must be an Euler with finite real (Float64-convertible) angles and an order among $(_EULER_ORDERS)"))
 
 # The field is typed `Any`, so a material stores one reference to its
 # Euler{Float64} (+8 bytes, as `state` does) and boxed materials stay in their
@@ -629,7 +629,9 @@ end
         rotation.x === -0.0 || rotation.y === -0.0 || rotation.z === -0.0 ||
             return Base.inferencebarrier(rotation)
     end
-    rotation isa Euler || _throw_env_map_rotation()
+    # The angles are stored as Float64, so only plain real numbers convert
+    # (a ForwardDiff.Dual or other number type is rejected, not a MethodError).
+    rotation isa Euler{<:Union{AbstractFloat,Integer,Rational}} || _throw_env_map_rotation()
     x = Float64(rotation.x) + 0.0
     y = Float64(rotation.y) + 0.0
     z = Float64(rotation.z) + 0.0

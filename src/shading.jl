@@ -376,11 +376,22 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       envmap_mode=m.envmap_mode), m), m)
 end
 
-function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, u, v)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
+# specularmap_fragment.glsl.js: three.js takes only the specular map's red
+# channel (specularStrength) and scales the highlight by it
+# (lights_phong_pars_fragment.glsl.js:20). A specular map that is also the
+# glossiness map is a KHR_materials_pbrSpecularGlossiness texture (the glTF
+# loader's spec-gloss path, which three.js r186 no longer loads): its RGB is the
+# specular colour, so that pairing keeps the per-channel product.
+@inline function _phong_mapped_specular(m::MeshPhongMaterial, s::Color3)
+    if m.specular_map === m.glossiness_map
+        return Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
     end
+    return m.specular * s.r
+end
+
+function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, u, v))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, u, v, 4)
     return _phong_with_maps(m, specular, glossiness)
@@ -389,10 +400,8 @@ end
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v, u2, v2)
     su, sv = specular_map === nothing ? (u, v) : _map_uv(specular_map, u, v, u2, v2)
     gu, gv = glossiness_map === nothing ? (u, v) : _map_uv(glossiness_map, u, v, u2, v2)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, su, sv)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
-    end
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, su, sv))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, gu, gv, 4)
     return _phong_with_maps(m, specular, glossiness)
@@ -402,10 +411,8 @@ function _phong_mapped_terms(m::MeshPhongMaterial, specular_map, glossiness_map,
                              u, v, u2, v2)
     su, sv = specular_map === nothing ? (u, v) : _map_uv(specular_map, u, v, u2, v2)
     gu, gv = glossiness_map === nothing ? (u, v) : _map_uv(glossiness_map, u, v, u2, v2)
-    specular = specular_map === nothing ? m.specular : begin
-        s = sample_texture_linear(specular_map, su, sv)
-        Color3(m.specular.r * s.r, m.specular.g * s.g, m.specular.b * s.b)
-    end
+    specular = specular_map === nothing ? m.specular :
+               _phong_mapped_specular(m, sample_texture_linear(specular_map, su, sv))
     glossiness = glossiness_map === nothing ? m.glossiness :
                  m.glossiness * _sample_texture_unit_channel(glossiness_map, gu, gv, 4)
     return specular, _phong_shininess_from_glossiness(glossiness)
@@ -1555,6 +1562,33 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                          ortho_dir=ortho_dir)
     end
 
+    # With no texture map but (at most) the colour map, the environment map and
+    # vertex colours, the call is made with concrete arguments, so it is static
+    # and the material is not boxed for a dynamic dispatch (the general call
+    # below boxes a copy of it, whose size grows with every material field).
+    if ao_map === nothing && emissive_map === nothing &&
+       normal_map === nothing && roughness_map === nothing &&
+       metalness_map === nothing && specular_map === nothing &&
+       glossiness_map === nothing && physical_pbr_map === nothing &&
+       light_map === nothing && clearcoat_normal_map === nothing &&
+       uv2_attr === nothing &&
+       (env_map === nothing || env_map isa CubeTexture) &&
+       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
+        if albedo_map === nothing
+            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side,
+                                             flip, use_maps, nothing, normal_scale,
+                                             color_attr, use_vertex_colors, env_map,
+                                             shadow_fn, camera_view, ortho_dir)
+        elseif albedo_map isa Texture
+            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                             cam_pos, normal_mat, has_normals, side,
+                                             flip, use_maps, albedo_map, normal_scale,
+                                             color_attr, use_vertex_colors, env_map,
+                                             shadow_fn, camera_view, ortho_dir)
+        end
+    end
+
     return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
                                      normal_mat, has_normals, side, flip, use_maps,
                                      albedo_map, ao_map, emissive_map, normal_map,
@@ -1565,6 +1599,51 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                      shadow_fn=shadow_fn,
                                      camera_view=camera_view,
                                      ortho_dir=ortho_dir)
+end
+
+# `_shade_mesh_faces_mapped!` with only the colour map `albedo_map` (a Texture
+# or nothing), splitting the environment map and vertex-colour attribute into
+# concrete types so each call is static.
+@inline function _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
+                                           cam_pos, normal_mat, has_normals, side,
+                                           flip, use_maps, albedo_map, normal_scale,
+                                           color_attr, use_vertex_colors, env_map,
+                                           shadow_fn, camera_view, ortho_dir)
+    if env_map === nothing
+        if color_attr === nothing
+            return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                             normal_mat, has_normals, side, flip, use_maps,
+                                             albedo_map, nothing, nothing, nothing, normal_scale,
+                                             nothing, nothing, nothing, nothing, nothing,
+                                             nothing, nothing, nothing, use_vertex_colors,
+                                             nothing; shadow_fn=shadow_fn,
+                                             camera_view=camera_view, ortho_dir=ortho_dir)
+        end
+        return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                         normal_mat, has_normals, side, flip, use_maps,
+                                         albedo_map, nothing, nothing, nothing, normal_scale,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, color_attr::BufferAttribute{Float64},
+                                         use_vertex_colors, nothing; shadow_fn=shadow_fn,
+                                         camera_view=camera_view, ortho_dir=ortho_dir)
+    end
+    env = env_map::CubeTexture
+    if color_attr === nothing
+        return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                         normal_mat, has_normals, side, flip, use_maps,
+                                         albedo_map, nothing, nothing, nothing, normal_scale,
+                                         nothing, nothing, nothing, nothing, nothing,
+                                         nothing, nothing, nothing, use_vertex_colors,
+                                         env; shadow_fn=shadow_fn,
+                                         camera_view=camera_view, ortho_dir=ortho_dir)
+    end
+    return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
+                                     normal_mat, has_normals, side, flip, use_maps,
+                                     albedo_map, nothing, nothing, nothing, normal_scale,
+                                     nothing, nothing, nothing, nothing, nothing,
+                                     nothing, nothing, color_attr::BufferAttribute{Float64},
+                                     use_vertex_colors, env; shadow_fn=shadow_fn,
+                                     camera_view=camera_view, ortho_dir=ortho_dir)
 end
 
 function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
