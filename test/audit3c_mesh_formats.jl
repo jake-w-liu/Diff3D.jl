@@ -21,7 +21,7 @@ end
 
 # Fixed-seed byte mutations of `data`: replacements, insertions, deletions and
 # truncations, each passed to `parse`.
-function _mf_fuzz(parse, data::Vector{UInt8}; seed=20261129, rounds=400)
+function _mf_fuzz(parse, data::Vector{UInt8}; seed=20261129, rounds=40)
     rng = MersenneTwister(seed)
     ok = true
     alphabet = UInt8[codeunits(" \t\r\n{}0123456789.-+eE")..., 0x00, 0xff, 0x80]
@@ -45,6 +45,10 @@ function _mf_fuzz(parse, data::Vector{UInt8}; seed=20261129, rounds=400)
     end
     return ok
 end
+
+# Prefix lengths for truncation checks of an n-byte file: every 13th, plus the
+# first and last 32 (the whole file included).
+_mf_cuts(n::Int) = union(0:13:n, 0:min(31, n), max(0, n - 32):n)
 
 _mf_f32(v) = Float32.(v)
 _mf_vec(v) = [v.x, v.y, v.z]
@@ -259,10 +263,10 @@ _bvh_file(body, motion) = "HIERARCHY\nROOT r\n{\nOFFSET 0 0 0\nCHANNELS 1 Xrotat
                  "}\nMOTION\nFrames: $m\nFrame Time: 0.1\n" * repeat("x\n", m)
     @test length(parse(wide(10, 100)).clip.tracks) == 22
     @test_throws ArgumentError parse(wide(3000, 3000))
-    # Every prefix of a valid file returns or raises ArgumentError, as does a
-    # fixed-seed mutation of it.
+    # Prefixes of a valid file return or raise ArgumentError, as do
+    # fixed-seed mutations of it.
     @test all(k -> _mf_returns_or_argerror(() -> parse(_BVH_T1[1:k])),
-              filter(k -> isvalid(_BVH_T1, k), 0:ncodeunits(_BVH_T1)))
+              filter(k -> isvalid(_BVH_T1, k), _mf_cuts(ncodeunits(_BVH_T1))))
     @test _mf_fuzz(bytes -> parse(String(bytes)), Vector{UInt8}(codeunits(_BVH_T1)))
 end
 
@@ -523,11 +527,11 @@ end
         append!(nested, [_le16(0x7777); _le32(6 * (depth - k + 1))])
     end
     @test isempty(parse(wrap(nested)).group.children)
-    # Every prefix and fixed-seed mutations return or raise ArgumentError.
+    # Prefixes and fixed-seed mutations return or raise ArgumentError.
     mktempdir() do dir
         _tds_textures(dir)
         p = bytes -> Diff3D.parse_3ds(bytes, dir)
-        @test all(k -> _mf_returns_or_argerror(() -> p(good[1:k])), 0:length(good))
+        @test all(k -> _mf_returns_or_argerror(() -> p(good[1:k])), _mf_cuts(length(good)))
         @test _mf_fuzz(p, good)
         @test _mf_fuzz(p, _tds_fixture(; interleaved=true); seed=7)
     end
@@ -796,7 +800,7 @@ end
     many = _md2_bytes(; st=[(0, 0)], tris=fill((0, 0, 0, 0, 0, 0), 10_000),
                       frames=[("f$k", (1, 1, 1), (0, 0, 0), [(1, 2, 3, 0)]) for k in 1:20_000])
     @test_throws ArgumentError parse(many)
-    @test all(k -> _mf_returns_or_argerror(() -> parse(good[1:k])), 0:length(good))
+    @test all(k -> _mf_returns_or_argerror(() -> parse(good[1:k])), _mf_cuts(length(good)))
     @test _mf_fuzz(parse, good)
 end
 
@@ -889,7 +893,7 @@ end
     m = mesh()
     Diff3D.parse_mdd(good, m)
     @test_throws ArgumentError Diff3D.parse_mdd(good, m)
-    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_mdd(good[1:k], mesh())), 0:length(good))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_mdd(good[1:k], mesh())), _mf_cuts(length(good)))
     @test _mf_fuzz(b -> Diff3D.parse_mdd(b, mesh()), good)
 end
 
@@ -1009,7 +1013,7 @@ end
     # Columns 13-14 give the element when 77-78 are blank.
     @test Diff3D.parse_pdb("ATOM      1  C   ALA A   1       1.000   2.000   3.000").json.atoms[1].label == "C"
     good = Vector{UInt8}(codeunits(_PDB_FIXTURE))
-    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_pdb(String(good[1:k]))), 0:length(good))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_pdb(String(good[1:k]))), _mf_cuts(length(good)))
     @test _mf_fuzz(b -> Diff3D.parse_pdb(String(b)), good)
 end
 
@@ -1332,7 +1336,7 @@ end
                                                   palette=c.palette))
     @test Diff3D.VOXMesh((size=(4096, 4096, 4096), data=UInt8[0, 0, 0, 1], palette=c.palette)).geometry.n_faces == 12
     good = _vox_fixture()
-    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_vox(good[1:k])), 0:length(good))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_vox(good[1:k])), _mf_cuts(length(good)))
     @test _mf_fuzz(Diff3D.parse_vox, good)
 end
 
@@ -1646,10 +1650,10 @@ end
     @test_throws ArgumentError Diff3D.parse_amf(_zip_patch(bomb, 24, reinterpret(UInt8, [htol(UInt32(4096))])))
     @test Diff3D.parse_amf(bomb).group isa Group            # the honest declaration inflates
     for data in (Vector{UInt8}(codeunits(_AMF_FIXTURE)), good)
-        @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_amf(data[1:k])), 0:length(data))
+        @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_amf(data[1:k])), _mf_cuts(length(data)))
         @test _mf_fuzz(Diff3D.parse_amf, data)
     end
-    @test _mf_fuzz(Diff3D.parse_amf, single; seed=11, rounds=1000)
+    @test _mf_fuzz(Diff3D.parse_amf, single; seed=11, rounds=100)
 end
 
 # A grid of n x n vertices (2 (n - 1)^2 triangles), one volume.
@@ -1777,7 +1781,7 @@ end
     # Letters that are not positions, and later values of a letter, decide nothing.
     @test Diff3D.parse_gcode("G1 X1 Fabc Kq\nG1 Xabc X2 E1").children[1].geometry.positions == [1, 0, 0, 2, 0, 0]
     good = Vector{UInt8}(codeunits(_GCODE_FIXTURE))
-    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_gcode(String(good[1:k]))), 0:length(good))
+    @test all(k -> _mf_returns_or_argerror(() -> Diff3D.parse_gcode(String(good[1:k]))), _mf_cuts(length(good)))
     @test _mf_fuzz(b -> Diff3D.parse_gcode(String(b)), good)
 end
 

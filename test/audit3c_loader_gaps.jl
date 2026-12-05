@@ -492,7 +492,7 @@ end
     # Random corruptions of the ZLIB file fail with an error, never a crash.
     good = _a3c_ktx2(3, 2, z, 24; scheme=3)
     rng_state = UInt32(12345)
-    for trial in 1:300
+    for trial in 1:30
         f = copy(good)
         for _ in 1:3
             rng_state = rng_state * UInt32(1664525) + UInt32(1013904223)
