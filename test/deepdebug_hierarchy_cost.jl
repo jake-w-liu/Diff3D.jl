@@ -6,8 +6,9 @@ using Test, Diff3D
 # WebGLRenderer.projectObject passes groupOrder down the traversal,
 # src/renderers/WebGLRenderer.js:1860-1975; Object3D.updateMatrixWorld forms
 # each world matrix once from its parent's, src/core/Object3D.js:1201-1240).
-# Timings compare inputs 16x apart and accept up to 4x the linear ratio (< 64);
-# the O(n * depth) cost these replace measured 135x-476x on release-2.1.
+# Processor times compare inputs 16x apart and accept up to 4x the linear
+# ratio (< 64); the O(n * depth) cost these replace measured 135x-476x (wall
+# time) on release-2.1.
 
 const _HIER_TRIANGLE = BufferGeometry([0.0, 0, 0, 0.01, 0, 0, 0, 0.01, 0],
                                       [0.0, 0, 1, 0, 0, 1, 0, 0, 1], Float64[],
@@ -39,15 +40,39 @@ function _hier_scene(n; chain=true, Material=MeshBasicMaterial, shadows=false,
     return scene, light
 end
 
-# Minimum of interleaved runs of `small` and `large`, so load on a shared
-# machine affects both alike.
-function _hier_min_times(small, large; runs=7)
+# Processor time of this process in clock ticks (C `clock()`). Unlike wall
+# time it does not count time spent preempted, which on a loaded machine
+# inflates a long call far more than a short one (Windows' clock() is wall
+# time, so there it is no better than @elapsed). Ratios of tick counts need
+# no CLOCKS_PER_SEC (10^6 on POSIX, 10^3 on Windows).
+_hier_clock() = ccall(:clock, Clong, ())
+
+# Ticks per call of `f`, repeating it for at least 50 ticks and 50 ms; capped
+# at 5 s so a clock that does not advance fails the comparison (0 ticks)
+# instead of hanging.
+function _hier_ticks_per_call(f)
+    calls = 0
+    start_ticks = _hier_clock()
+    start_ns = time_ns()
+    while true
+        f()
+        calls += 1
+        ticks = _hier_clock() - start_ticks
+        wall = time_ns() - start_ns
+        done = (ticks >= 50 && wall >= 50_000_000) || wall >= 5_000_000_000
+        done && return ticks / calls
+    end
+end
+
+# Minimum over interleaved rounds of the processor time per call of `small`
+# and `large`.
+function _hier_cpu_times(small, large; rounds=3)
     small(); large()
     best_small = Inf
     best_large = Inf
-    for _ in 1:runs
-        best_small = min(best_small, @elapsed small())
-        best_large = min(best_large, @elapsed large())
+    for _ in 1:rounds
+        best_small = min(best_small, _hier_ticks_per_call(small))
+        best_large = min(best_large, _hier_ticks_per_call(large))
     end
     return best_small, best_large
 end
@@ -106,19 +131,19 @@ end
         large_scene, _ = _hier_scene(2000; orders)
         small_cache = RenderCache()
         large_cache = RenderCache()
-        small_time, large_time = _hier_min_times(
+        small_time, large_time = _hier_cpu_times(
             () -> render!(target, small_scene, camera; cache=small_cache),
             () -> render!(target, large_scene, camera; cache=large_cache))
         # 16x the drawables: linear cost is 16x; the ancestor walk per drawable
         # made it quadratic on release-2.1.
         @test large_time / small_time < 64
-        small_time, large_time = _hier_min_times(
+        small_time, large_time = _hier_cpu_times(
             () -> render_pooled!(target, small_scene, camera, small_cache),
             () -> render_pooled!(target, large_scene, camera, large_cache))
         @test large_time / small_time < 64
         small_tiles = [RenderCache()]
         large_tiles = [RenderCache()]
-        small_time, large_time = _hier_min_times(
+        small_time, large_time = _hier_cpu_times(
             () -> render_tiled!(target, small_scene, camera; tiles=1, cache=small_tiles),
             () -> render_tiled!(target, large_scene, camera; tiles=1, cache=large_tiles))
         @test large_time / small_time < 64
@@ -130,7 +155,7 @@ end
     # caster to the root, twice (bounds and raster): O(n * depth).
     small_scene, small_light = _hier_scene(125; Material=MeshStandardMaterial, shadows=true)
     large_scene, large_light = _hier_scene(2000; Material=MeshStandardMaterial, shadows=true)
-    small_time, large_time = _hier_min_times(
+    small_time, large_time = _hier_cpu_times(
         () -> compute_shadow_map(small_scene, small_light; resolution=16),
         () -> compute_shadow_map(large_scene, large_light; resolution=16))
     @test large_time / small_time < 64
