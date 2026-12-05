@@ -161,6 +161,16 @@ end
         @test !occursin("threeToneMap", _rp2_page([case])) && occursin("threeToneMap", agx)
         @test !Diff3D._web_cases_viewer_features([case]).three_tone_mapping
     end
+    # Material state (toneMapped, fog, dithering) rewrites the same head of toneMap, and the
+    # page writer applies one rewrite per anchor, so an export needing both gets a combined
+    # rewrite: the operators, skipped for a toneMapped = false material.
+    for state in ((polygon_offset=true, polygon_offset_factor=1.0), (tone_mapped=false,))
+        state_scene = Scene()
+        add!(state_scene, Mesh(SphereGeometry(), MeshStandardMaterial(; state...)))
+        page = _rp2_page([WebGLExportCase("t", "T", "", state_scene; tone_mapping=:agx)])
+        @test occursin("\"materialState\":", page)
+        @test count("vec3 toneMap(vec3 c){ if(uToneMapping>3&&uMatToneMapped>0.5) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;", page) == 4
+    end
     # Headless Chromium against three.js r186 (a lit MeshStandard sphere, exposures 0.7 and
     # 1.6): the four modes, which WebGLExportCase rejected in 2.1, are within 1/255 of
     # three.js (mean 0.0).

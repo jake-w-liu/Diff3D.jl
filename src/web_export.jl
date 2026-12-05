@@ -6561,8 +6561,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_ENV_MAP_ROTATION_REWRITES...))
     phong_specular_strength &&
         (all_rewrites = (all_rewrites..., _WEB_PHONG_SPECULAR_STRENGTH_REWRITES...))
+    three_tone_mapping = get(viewer_features, :three_tone_mapping, false)
     material_state &&
-        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
+        (all_rewrites = (all_rewrites...,
+                         (three_tone_mapping ? _WEB_MATERIAL_STATE_THREE_TONE_REWRITES :
+                                               _WEB_MATERIAL_STATE_REWRITES)...))
     viewer_features.light_probes &&
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
@@ -6582,7 +6585,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     get(viewer_features, :normal_maps, false) &&
         (all_rewrites = (all_rewrites..., _WEB_NORMAL_MAP_REWRITES...))
-    get(viewer_features, :three_tone_mapping, false) &&
+    three_tone_mapping && !material_state &&
         (all_rewrites = (all_rewrites..., _WEB_THREE_TONE_MAPPING_REWRITES...))
     get(viewer_features, :bezier_tracks, false) &&
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
@@ -7140,6 +7143,17 @@ const _WEB_THREE_TONE_MAPPING_REWRITES = (
     "vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;" =>
         _WEB_THREE_TONE_MAPPING_GLSL *
             "vec3 toneMap(vec3 c){ if(uToneMapping>3) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0) return c;",
+)
+
+# `_WEB_MATERIAL_STATE_REWRITES` with the group above folded in, for exports that need both:
+# the two rewrite the same head of toneMap, and `_web_write_rewritten` applies only one
+# rewrite per anchor. A material with toneMapped = false skips every operator, as three.js
+# compiles it with NoToneMapping.
+const _WEB_MATERIAL_STATE_THREE_TONE_REWRITES = (
+    first(_WEB_MATERIAL_STATE_REWRITES[1]) =>
+        _WEB_THREE_TONE_MAPPING_GLSL *
+            "uniform float uMatToneMapped,uMatFog,uMatDither; vec3 toneMap(vec3 c){ if(uToneMapping>3&&uMatToneMapped>0.5) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;",
+    Base.tail(_WEB_MATERIAL_STATE_REWRITES)...,
 )
 
 # three.js InterpolateBezier keyframe tracks (BezierInterpolant.js), for exports
