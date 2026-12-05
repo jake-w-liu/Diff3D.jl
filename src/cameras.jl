@@ -64,7 +64,15 @@ mutable struct PerspectiveCamera <: AbstractCamera
     view::Union{Nothing, CameraView}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+PerspectiveCamera(args::Vararg{Any,23}) = PerspectiveCamera(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layout before `render_order` was added (three.js default 0).
 PerspectiveCamera(args::Vararg{Any,21}) = PerspectiveCamera(args..., 0.0)
@@ -178,6 +186,7 @@ function _camera_world_pose(camera::AbstractCamera)
         return position, position + direction, up
     end
     kind = nameof(typeof(camera))
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
     position, target, up = _validated_camera_view_vectors(camera, kind)
     parent = get_parent(camera)
     parent === nothing && return position, target, up
@@ -207,6 +216,12 @@ function _camera_world_pose(camera::AbstractCamera)
     return world_position, world_target, world_up
 end
 
+# A camera aimed by `target` and `up` has no local rotation for a pivot to
+# act about (its `rotation` is not its view; see `look_at!`).
+@noinline _throw_camera_aim_pivot(camera::AbstractCamera) =
+    throw(ArgumentError("$(nameof(typeof(camera))) pivot needs rotation_driven=true; " *
+                        "a camera aimed by target and up has no rotation to pivot"))
+
 function _rotation_without_scale(object::AbstractObject3D)
     quaternion = Quaternion()
     node::Union{Nothing, AbstractObject3D} = object
@@ -225,7 +240,12 @@ function _camera_rotation_pose(camera::AbstractCamera)
     _validate_object_transform(camera)
     parent = get_parent(camera)
     parent_world = parent === nothing ? Mat4() : _node_world_matrix(parent)
-    position = mat4_transform_point(parent_world, camera.position)
+    # With a pivot the camera origin is the translation of its local matrix
+    # (Object3D.updateMatrix), position + pivot - R * S * pivot.
+    local_origin = _object_pivot(camera) === nothing ? camera.position :
+        (local_matrix = compute_local_matrix(camera);
+         Vec3(local_matrix.e[13], local_matrix.e[14], local_matrix.e[15]))
+    position = mat4_transform_point(parent_world, local_origin)
     rotation = camera.rotation
     local_rotation = quat_to_mat4(quat_from_euler(
         rotation.x, rotation.y, rotation.z; order=rotation.order))
@@ -277,6 +297,8 @@ end
 # otherwise the stale node rotation silently keeps the old aim. Cameras that
 # are only rotation_driven treat rotation as the sole orientation contract.
 function Base.setproperty!(camera::AbstractCamera, name::Symbol, value)
+    _object3d_state_property(camera, name) &&
+        return _set_object3d_property!(camera, name, value)
     setfield!(camera, name, convert(fieldtype(typeof(camera), name), value))
     if (name === :target || name === :up) &&
        hasfield(typeof(camera), :ignore_parent_scale) &&
@@ -630,7 +652,15 @@ mutable struct OrthographicCamera <: AbstractCamera
     view::Union{Nothing, CameraView}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+OrthographicCamera(args::Vararg{Any,22}) = OrthographicCamera(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layout before `render_order` was added (three.js default 0).
 OrthographicCamera(args::Vararg{Any,20}) = OrthographicCamera(args..., 0.0)
@@ -800,6 +830,58 @@ function _camera_local_aim(camera::AbstractCamera, world_target::Vec3, world_up:
     inverse = mat4_inverse(parent_world)
     return mat4_transform_point(inverse, world_target),
            normalize(mat4_transform_direction(inverse, world_up))
+end
+
+# The local transform of a target-aimed camera's aim: its position, the
+# rotation whose -z axis points at `target` with `up`, and its scale.
+function _camera_aim_quaternion(camera::AbstractCamera, label::String)
+    position, target, up = _validated_camera_view_vectors(camera, nameof(typeof(camera)))
+    q = quat_from_rotation_matrix(mat4_transpose(mat4_look_at(position, target, up)))
+    all(isfinite, (q.x, q.y, q.z, q.w)) ||
+        _throw_object_apply(label, "needs a camera target distinct from its position")
+    return position, target, quat_normalize(q)
+end
+
+# Store a rotation for a target-aimed camera as its aim (target at `distance`
+# along -z, up along +y) and as `rotation`, so both orientations agree.
+function _set_camera_aim!(camera::AbstractCamera, position::Vec3, q::Quaternion,
+                          scale::Vec3, distance::Float64, label::String)
+    all(isfinite, (position.x, position.y, position.z, q.x, q.y, q.z, q.w,
+                   scale.x, scale.y, scale.z, distance)) ||
+        _throw_object_apply(label, "produces a non-finite local transform")
+    rotation = euler_from_quaternion(q, camera.rotation.order)
+    camera.position = position
+    camera.scale = scale
+    camera.rotation = rotation
+    camera.target = position + quat_rotate_vector(q, Vec3(0.0, 0.0, -distance))
+    camera.up = quat_rotate_vector(q, Vec3(0.0, 1.0, 0.0))
+    return camera
+end
+
+function apply_matrix4!(camera::AbstractCamera, matrix::Mat4)
+    camera.rotation_driven &&
+        return invoke(apply_matrix4!, Tuple{AbstractObject3D,Mat4}, camera, matrix)
+    label = "apply_matrix4!"
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
+    m = _validated_object_matrix(matrix, label)
+    _validate_object_transform(camera)
+    position, target, q = _camera_aim_quaternion(camera, label)
+    p, rotation, scale = mat4_decompose(m * mat4_compose(position, q, camera.scale))
+    distance = norm(mat4_transform_point(m, target) - p)
+    distance > 0.0 || (distance = norm(target - position))
+    return _set_camera_aim!(camera, p, rotation, scale, distance, label)
+end
+
+function apply_quaternion!(camera::AbstractCamera, q::Quaternion)
+    camera.rotation_driven &&
+        return invoke(apply_quaternion!, Tuple{AbstractObject3D,Quaternion}, camera, q)
+    label = "apply_quaternion!"
+    _object_pivot(camera) === nothing || _throw_camera_aim_pivot(camera)
+    rotation = _validated_object_quaternion(q, label)
+    _validate_object_transform(camera)
+    position, target, aim = _camera_aim_quaternion(camera, label)
+    return _set_camera_aim!(camera, position, quat_normalize(quat_multiply(rotation, aim)),
+                            camera.scale, norm(target - position), label)
 end
 
 """

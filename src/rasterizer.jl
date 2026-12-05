@@ -1106,8 +1106,10 @@ end
                     col = Color3(col.r - em.r * emi * layer, col.g - em.g * emi * layer,
                                  col.b - em.b * emi * layer)
                 end
+                # MeshDepthMaterial and MeshDistanceMaterial read only the
+                # map's alpha (depth/distance.glsl.js write no colour from it).
                 if has_albedo && !base_albedo_map &&
-                   !(material isa MeshDepthMaterial)
+                   !(material isa Union{MeshDepthMaterial,MeshDistanceMaterial})
                     tu, tv = _map_uv(albedo_map, u, v, u2, v2)
                     col = col * sample_texture_linear(albedo_map, tu, tv)
                 end
@@ -1281,7 +1283,9 @@ end
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
                 # one shared edge.
-                ops.color_write && _blend_pixel!(rt, py, px, col, frag_alpha, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, frag_alpha, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1414,7 +1418,9 @@ end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
             if blend
-                ops.color_write && _blend_pixel!(rt, py, px, col, alpha_base, blending)
+                ops.color_write && _blend_pixel!(rt, py, px, col,
+                    _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
+                    blending)
                 depth_write && (rt.depth[py, px] = z)
             else
                 depth_write && (rt.depth[py, px] = z)
@@ -1450,9 +1456,10 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     W, H = rt.width, rt.height
     modelview = view * world_mat
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
-    mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
-                                                     material_clipping_planes(mat),
-                                                     _material_clip_intersection(mat))
+    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
+    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
+        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
+                                  _material_clip_intersection(mat))
     depth_test = material_depth_test(mat)
     depth_write = material_depth_write(mat)
     # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
@@ -1918,9 +1925,10 @@ the sRGB encoding. Scene fog is mixed into that linear radiance per fragment,
 so `render!` followed by `output_pass` equals three.js rendering into a linear
 render target followed by `OutputPass`. Drawing straight to an sRGB canvas,
 three.js r186 mixes fog after the output conversion instead (see [`Fog`](@ref)).
-`MeshDepthMaterial` and `MeshNormalMaterial` values are written as three.js
-writes them to the canvas, without tone mapping or colour-space conversion
-(depth.glsl.js and meshnormal.glsl.js include neither), so compare them with a
+`MeshDepthMaterial`, `MeshDistanceMaterial` and `MeshNormalMaterial` values are
+written as three.js writes them to the canvas, without tone mapping or colour-space
+conversion (depth.glsl.js, distance.glsl.js and meshnormal.glsl.js include neither),
+so compare them with a
 three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
 `output_pass`, encodes them).
 
@@ -2017,6 +2025,16 @@ end
 const _UNUSED_SHADE_VTX = ShadeVtx[]
 const _UNUSED_SHADE_IW = Float64[]
 
+# ShadowMaterial and MeshDistanceMaterial instances take the per-pixel path in
+# :flat frames too, whose uncached scratch is the shared unused sentinel: give
+# such a draw buffers of its own.
+@inline function _instance_smooth_scratch(tri, clipped, iw)
+    tri === _UNUSED_SHADE_VTX || return tri, clipped, iw
+    buffer = ShadeVtx[]
+    sizehint!(buffer, 6)
+    return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
+end
+
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
                          light_buffer::Vector{SceneLight};
@@ -2074,19 +2092,20 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         primitive_flags = _RenderPrimitiveFlags()
         primitives = AbstractObject3D[]
         primitive_worlds = Mat4{Float64}[]
-        _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
-                                               instanced_worlds, scene,
-                                               primitive_flags, primitives,
-                                               primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
+                                                              instanced_worlds, scene,
+                                                              primitive_flags, primitives,
+                                                              primitive_worlds)
         lights = _collect_lights_into!(light_buffer, scene, layer_mask)
     else
         primitive_flags = cache.primitive_flags
-        meshes = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
-                                                        cache.instanced,
-                                                        cache.instanced_worlds,
-                                                        scene, primitive_flags,
-                                                        cache.primitives,
-                                                        cache.primitive_worlds)
+        group_orders = _collect_render_drawables_worlds_into!(cache.meshes, cache.mesh_worlds,
+                                                              cache.instanced,
+                                                              cache.instanced_worlds,
+                                                              scene, primitive_flags,
+                                                              cache.primitives,
+                                                              cache.primitive_worlds)
+        meshes = cache.meshes
         mesh_worlds = cache.mesh_worlds
         instanced = cache.instanced
         instanced_worlds = cache.instanced_worlds
@@ -2240,7 +2259,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # is free again once the sorts above are done.
     order_count, order_keys = sort_objects ?
         _render_order_buckets(cache === nothing ? nothing : cache.mesh_depths,
-                              meshes, instanced, primitives) :
+                              meshes, instanced, primitives, group_orders) :
         (1, _DEFAULT_RENDER_ORDER_KEYS)
 
     # Concretely typed even for :flat frames, which never read them: union-typed
@@ -2395,7 +2414,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
             smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, W, H, log_depth,
             inv_log_far, ortho_dir, cache, frustum_cull, bounds_cache, sort_objects,
-            primitive_stamp, sprite_state)
+            primitive_stamp, sprite_state, group_orders)
 
     return original_target
 end
@@ -2429,7 +2448,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                                    smooth_instance_iw, clipping_planes, xlo, xhi, ylo,
                                    yhi, W, H, log_depth, inv_log_far, ortho_dir, cache,
                                    frustum_cull::Bool, bounds_cache, sort_objects,
-                                   primitive_stamp, sprite_state)
+                                   primitive_stamp, sprite_state, group_orders::Bool)
     # The view-projection and frustum are rebuilt here from the same matrices
     # as the caller's (`vp = proj * view`, `frustum_from_matrix(proj * view)`).
     vp = proj * view
@@ -2448,7 +2467,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 transparent_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_MESH_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for (instanced_slot, im) in pairs(instanced)
         _instanced_in_transparent_pass(im) || continue
@@ -2471,7 +2490,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
             push!(transparent_items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 kind, instanced_slot,
-                instance_index, im.id, _render_order_key(im, sort_objects)...))
+                instance_index, im.id, _render_order_key(im, sort_objects, group_orders)...))
         end
     end
     @inbounds for index in eachindex(wireframe_meshes)
@@ -2483,7 +2502,7 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 wireframe_worlds[index], view,
                 _render_sort_center(_mesh_geometry(mesh), bounds_cache)),
             _TRANSPARENT_WIREFRAME_ITEM, index, 0, mesh.id,
-            _render_order_key(mesh, sort_objects)...))
+            _render_order_key(mesh, sort_objects, group_orders)...))
     end
     @inbounds for primitive_index in eachindex(primitives)
         object = primitives[primitive_index]
@@ -2492,25 +2511,32 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
         # matrix, the bounds cache and the order key for every primitive.
         if object isa Sprite
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineSegments
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa LineLoop
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa PointsObject
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         elseif object isa InstancedMesh
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         else
             _push_transparent_primitive!(transparent_items, object, primitive_index,
-                                         base, view, bounds_cache, sort_objects)
+                                         base, view, bounds_cache, sort_objects,
+                                         group_orders)
         end
     end
     if !isempty(transparent_items)
@@ -2632,10 +2658,10 @@ end
 function _push_transparent_primitive!(transparent_items::Vector,
                                       object::AbstractObject3D, primitive_index::Int,
                                       base::Mat4{Float64}, view::Mat4, bounds_cache,
-                                      sort_objects::Bool)
+                                      sort_objects::Bool, group_orders::Bool)
     _render_primitive_blends(object) || return nothing
     center = _render_primitive_sort_center(object, bounds_cache)
-    group_order, render_order = _render_order_key(object, sort_objects)
+    group_order, render_order = _render_order_key(object, sort_objects, group_orders)
     if object isa InstancedMesh
         kind = _instanced_line_drawable(object) ?
                _TRANSPARENT_INSTANCED_LINE_ITEM :
@@ -2783,7 +2809,10 @@ function _draw_transparent_instance_shaded!(rt, geo, instance_material, world, b
                                             smooth_instance_iw, clipping_planes, xlo,
                                             xhi, ylo, yhi, log_depth, inv_log_far,
                                             ortho_dir, stamp, sid, cache)
-    if shading === :smooth
+    if shading === :smooth || _material_shaded_per_fragment(instance_material)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_smooth_geometry!(
             rt, geo, instance_material, world, lights,
             proj, view, near, camera_position, mesh_shadow_fn,
@@ -2923,6 +2952,10 @@ end
 # such a mesh takes the per-pixel path; an explicit `flat_shading = true`
 # cannot honour them and is rejected.
 function _mesh_is_flat(mesh::Mesh, default_shading::Symbol)
+    # ShadowMaterial evaluates its shadow mask, and MeshDistanceMaterial its
+    # distance, per fragment; neither has flat shading (three.js has no
+    # flatShading property on either).
+    _material_shaded_per_fragment(_mesh_material(mesh)) && return false
     if _material_needs_pixel_derivatives(_mesh_material(mesh))
         mesh.flat_shading === true && _throw_flat_bump()
         return false
@@ -2942,6 +2975,16 @@ end
         "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     _material_alpha_hash(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply alpha_hash"))
+    return nothing
+end
+
+# render_pooled! and render_tiled! shade InstancedMesh per face, and the
+# distance of a MeshDistanceMaterial varies across a face. (A ShadowMaterial
+# instance draws its constant colour there: both renderers skip it when it is
+# transparent and have no shadow maps.)
+@inline function _check_instanced_per_face(material, context::String)
+    material isa MeshDistanceMaterial && throw(ArgumentError(
+        "$context shades InstancedMesh per face and cannot draw MeshDistanceMaterial; use render!"))
     return nothing
 end
 
@@ -2995,7 +3038,8 @@ function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
                          _displaced_geometry(_mesh_geometry(mesh), material), material,
                          mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
                          Float64[], String[], mesh.render_order,
-                         mesh._render_group_order)
+                         mesh._render_group_order, Layers(),
+                         getfield(mesh, :_object3d))
     end
     return meshes
 end
@@ -3008,6 +3052,9 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     is_visible(obj) || return nothing
     if hasproperty(obj, :material)
         material = getproperty(obj, :material)
+        material isa Union{ShadowMaterial,MeshDistanceMaterial} &&
+            !_fragment_material_drawable(obj) &&
+            _throw_fragment_material_object(material, obj)
         if material isa AbstractMaterial && _material_alpha_hash(material) &&
            (obj isa SkinnedMesh || _material_displacement_active(material) ||
             (hasproperty(obj, :morph_target_influences) &&
@@ -3153,7 +3200,11 @@ function _render_opaque_instanced!(mat, rt::RenderTarget, im, base::Mat4,
                          _instanced_materials!(cache.instanced_materials,
                                                instanced_slot, im, mat,
                                                im.instance_colors)
-    if shading === :smooth && !material_wireframe(mat)
+    if (shading === :smooth || _material_shaded_per_fragment(mat)) &&
+       !material_wireframe(mat)
+        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw =
+            _instance_smooth_scratch(smooth_instance_tri, smooth_instance_clipped,
+                                     smooth_instance_iw)
         _render_instanced_mesh_smooth!(
             rt, geo, mat, im.instance_colors, im.instance_matrices, base,
             instanced_slot, lights, proj, view, near, camera_position,
@@ -3592,6 +3643,11 @@ end
 end
 @inline _has_texture_alpha(tex) = _texture_alpha_channel(tex) != 0
 @inline _has_alpha_map(tex) = tex isa Texture
+# The blended alpha of a fragment whose material alpha is `alpha`; only
+# ShadowMaterial derives it from the shadow mask at the fragment.
+@inline _material_fragment_alpha(::AbstractMaterial, alpha, lights, shadow_fn, p, n) = alpha
+@inline _material_fragment_alpha(::ShadowMaterial, alpha, lights, shadow_fn, p, n) =
+    _shadow_material_alpha(Float64(alpha), lights, shadow_fn, p, n)
 @inline _needs_fragment_alpha(alpha_test::Float64, alpha_base::Float64, albedo_map, alpha_map) =
     alpha_test > 0.0 || alpha_base < 1.0 || _has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map)
 

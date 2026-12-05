@@ -82,6 +82,10 @@ mutable struct InstancedMesh <: AbstractObject3D
     draw_mode::Symbol
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 
     function InstancedMesh(position::Vec3{Float64}, rotation::Euler{Float64},
                            scale::Vec3{Float64},
@@ -93,13 +97,13 @@ mutable struct InstancedMesh <: AbstractObject3D
                            instance_matrices::Vector{Mat4{Float64}},
                            instance_colors::Vector{Color3{Float64}},
                            draw_mode::Symbol, render_order::Real=0.0,
-                           layers::Layers=Layers())
+                           layers::Layers=Layers(), _object3d=nothing)
         _validate_instanced_data(instance_matrices, instance_colors,
                                  "InstancedMesh")
         new(position, rotation, scale, parent, children, visible, name, id,
             geometry, material, cast_shadow, receive_shadow, instance_matrices,
             instance_colors, _validate_instanced_draw_mode(draw_mode),
-            Float64(render_order), layers)
+            Float64(render_order), layers, _object3d)
     end
 end
 
@@ -244,7 +248,15 @@ mutable struct LineSegments <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineSegments(args::Vararg{Any,15}) = LineSegments(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -304,7 +316,15 @@ mutable struct LineLoop <: AbstractObject3D
     render_order::Float64  # three.js Object3D.renderOrder
     cast_shadow::Bool      # three.js Object3D.castShadow (default false)
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LineLoop(args::Vararg{Any,15}) = LineLoop(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order`, `cast_shadow` and `layers` were added
 # (three.js defaults 0, false and channel 0 only).
@@ -367,7 +387,15 @@ mutable struct Sprite <: AbstractObject3D
     center::Vec2{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Sprite(args::Vararg{Any,12}) = Sprite(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -488,7 +516,15 @@ mutable struct LOD <: AbstractObject3D
     _manual_level::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+LOD(args::Vararg{Any,14}) = LOD(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -707,7 +743,15 @@ mutable struct Bone <: AbstractObject3D
     id::Int
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+Bone(args::Vararg{Any,10}) = Bone(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -771,7 +815,15 @@ mutable struct SkinnedMesh <: AbstractObject3D
     bind_matrix_inverse::Mat4{Float64}
     render_order::Float64  # three.js Object3D.renderOrder
     layers::Layers         # three.js Object3D.layers
+    # three.js Object3D state added after 2.1 (`uuid`, `user_data`,
+    # `animations`, `up`, `pivot`), held out of line and created on first assignment so
+    # nodes keep their 2.1 size; read and set it as properties.
+    @atomic _object3d::Union{Nothing,_Object3DState}
 end
+
+# Field layout before the out-of-line Object3D state (`uuid`, `user_data`,
+# `animations`, `up`) was added (three.js defaults).
+SkinnedMesh(args::Vararg{Any,22}) = SkinnedMesh(args..., _OBJECT3D_FIELD_DEFAULTS...)
 
 # Field layouts before `render_order` and `layers` were added (three.js
 # defaults 0 and channel 0 only).
@@ -1458,12 +1510,13 @@ function _update_morph_render_geometry!(posed::BufferGeometry, mesh::Mesh, scrat
 end
 
 function _morph_render_mesh(mesh::Mesh, scratch)
+    # The proxy shares the mesh's Object3D state (its pivot among it).
     return Mesh(mesh.position, mesh.rotation, mesh.scale, mesh.parent,
                 AbstractObject3D[], mesh.visible, mesh.name, mesh.id,
                 _morph_render_geometry(mesh, scratch), mesh.material,
                 mesh.flat_shading, mesh.cast_shadow, mesh.receive_shadow,
                 Float64[], String[], mesh.render_order, mesh._render_group_order,
-                mesh.layers)
+                mesh.layers, getfield(mesh, :_object3d))
 end
 
 function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)
@@ -1482,6 +1535,9 @@ function _update_morph_render_mesh!(posed::Mesh, mesh::Mesh, scratch)
     posed.render_order = mesh.render_order
     posed._render_group_order = mesh._render_group_order
     posed.layers = mesh.layers
+    # The cached proxy shares the mesh's Object3D state (its pivot among it),
+    # which the mesh may have created since the proxy was built.
+    @atomic posed._object3d = getfield(mesh, :_object3d)
     return posed
 end
 
@@ -1583,35 +1639,54 @@ end
     return _checked_render_order(value, nameof(typeof(obj)))
 end
 
+# Whether the nearest Group above `root` has a render order other than 0 (NaN
+# included); drawables collected under `root` without a nearer Group inherit it.
+function _ancestor_group_order_nonzero(root::AbstractObject3D)
+    parent = get_parent(root)
+    while parent !== nothing
+        parent isa Group && return !(parent.render_order == 0.0)
+        parent = get_parent(parent)
+    end
+    return false
+end
+
 # A posed-skin render proxy has no parent; it records its source's group order.
-@inline function _render_group_order(obj::AbstractObject3D)
+# `group_orders = false` asserts that no Group which could be the object's
+# nearest has an order other than 0 (the frame's drawable collection records
+# this), so the group order is 0 without the walk to the ancestors.
+@inline function _render_group_order(obj::AbstractObject3D, group_orders::Bool=true)
     if obj isa Mesh
         group = obj._render_group_order
         group === nothing || return _checked_render_order(group, :Mesh)
     end
-    return _ancestor_group_order(obj)
+    return group_orders ? _ancestor_group_order(obj) : 0.0
 end
 
-@inline _render_order_key_of(obj::AbstractObject3D) =
-    (_render_group_order(obj), _node_render_order(obj))
+@inline _render_order_key_of(obj::AbstractObject3D, group_orders::Bool=true) =
+    (_render_group_order(obj, group_orders), _node_render_order(obj))
 
 # Drawable lists such as render!'s primitives are abstractly typed; branching
 # over the drawable types keeps the key tuple from being boxed by a dynamic
 # call per object.
-@inline function _render_order_key(obj::AbstractObject3D)
-    obj isa Mesh && return _render_order_key_of(obj)
-    obj isa InstancedMesh && return _render_order_key_of(obj)
-    obj isa Sprite && return _render_order_key_of(obj)
-    obj isa LineObject && return _render_order_key_of(obj)
-    obj isa LineSegments && return _render_order_key_of(obj)
-    obj isa LineLoop && return _render_order_key_of(obj)
-    obj isa PointsObject && return _render_order_key_of(obj)
-    obj isa SkinnedMesh && return _render_order_key_of(obj)
-    return _render_order_key_of(obj)::NTuple{2,Float64}
+@inline function _render_order_key_in(obj::AbstractObject3D, group_orders::Bool)
+    obj isa Mesh && return _render_order_key_of(obj, group_orders)
+    obj isa InstancedMesh && return _render_order_key_of(obj, group_orders)
+    obj isa Sprite && return _render_order_key_of(obj, group_orders)
+    obj isa LineObject && return _render_order_key_of(obj, group_orders)
+    obj isa LineSegments && return _render_order_key_of(obj, group_orders)
+    obj isa LineLoop && return _render_order_key_of(obj, group_orders)
+    obj isa PointsObject && return _render_order_key_of(obj, group_orders)
+    obj isa SkinnedMesh && return _render_order_key_of(obj, group_orders)
+    return _render_order_key_of(obj, group_orders)::NTuple{2,Float64}
 end
+
+@inline _render_order_key(obj::AbstractObject3D) = _render_order_key_in(obj, true)
 
 @inline _render_order_key(obj::AbstractObject3D, sorted::Bool) =
     sorted ? _render_order_key(obj) : (0.0, 0.0)
+
+@inline _render_order_key(obj::AbstractObject3D, sorted::Bool, group_orders::Bool) =
+    sorted ? _render_order_key_in(obj, group_orders) : (0.0, 0.0)
 
 const _DEFAULT_RENDER_ORDER_KEYS = Float64[]
 
@@ -1638,21 +1713,23 @@ function _insert_render_order_key!(keys::Vector{Float64}, count::Int,
     return count + 1
 end
 
-function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects)
+function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects,
+                                     group_orders::Bool=true)
     @inbounds for object in objects
-        count = _insert_render_order_key!(keys, count, _render_order_key(object))
+        count = _insert_render_order_key!(keys, count,
+                                          _render_order_key_in(object, group_orders))
     end
     return count
 end
 
 # A function barrier for abstractly typed object lists: a dynamically dispatched
 # call that returned the key tuple would box it for every object.
-@noinline _has_nonzero_render_order(object::AbstractObject3D) =
-    _render_order_key(object) != (0.0, 0.0)
+@noinline _has_nonzero_render_order(object::AbstractObject3D, group_orders::Bool=true) =
+    _render_order_key_in(object, group_orders) != (0.0, 0.0)
 
-function _has_render_order(objects)
+function _has_render_order(objects, group_orders::Bool=true)
     @inbounds for object in objects
-        _has_nonzero_render_order(object) && return true
+        _has_nonzero_render_order(object, group_orders) && return true
     end
     return false
 end
@@ -1662,25 +1739,37 @@ Distinct `(group order, render order)` keys of the drawables in ascending
 order, as `(count, keys)` with key `i` at `keys[2i-1:2i]`. Scenes whose keys are
 all zero return `(1, _DEFAULT_RENDER_ORDER_KEYS)` without touching `scratch`;
 `scratch === nothing` allocates only when a non-zero key exists.
+
+`group_orders = false` records that no Group which could be a drawable's
+nearest has an order other than 0 (`_collect_render_drawables_worlds_into!`
+returns this), so every key is found without walking the drawable's
+ancestors. With more than one key, `keys[2count+1]` keeps the flag (1.0 when
+the walk is needed) for `_in_render_order_bucket`.
 """
 function _render_order_buckets(scratch::Union{Nothing,Vector{Float64}},
-                               meshes, instanced, primitives=())
-    (_has_render_order(meshes) || _has_render_order(instanced) ||
-     _has_render_order(primitives)) || return (1, _DEFAULT_RENDER_ORDER_KEYS)
+                               meshes, instanced, primitives=(),
+                               group_orders::Bool=true)
+    (_has_render_order(meshes, group_orders) || _has_render_order(instanced, group_orders) ||
+     _has_render_order(primitives, group_orders)) || return (1, _DEFAULT_RENDER_ORDER_KEYS)
     keys = scratch === nothing ? Float64[] : scratch
-    count = _collect_render_order_keys!(keys, 0, meshes)
-    count = _collect_render_order_keys!(keys, count, instanced)
-    count = _collect_render_order_keys!(keys, count, primitives)
+    count = _collect_render_order_keys!(keys, 0, meshes, group_orders)
+    count = _collect_render_order_keys!(keys, count, instanced, group_orders)
+    count = _collect_render_order_keys!(keys, count, primitives, group_orders)
+    length(keys) < 2count + 1 && resize!(keys, 2count + 1)
+    @inbounds keys[2count + 1] = group_orders ? 1.0 : 0.0
     return (count, keys)
 end
 
 @inline _in_render_order_bucket(obj::AbstractObject3D, keys::Vector{Float64},
                                 bucket::Int, count::Int) =
-    count == 1 || @inbounds(_render_order_key(obj) == (keys[2bucket - 1], keys[2bucket]))
+    count == 1 ||
+    @inbounds(_render_order_key_in(obj, keys[2count + 1] != 0.0) ==
+              (keys[2bucket - 1], keys[2bucket]))
 
 # ========================== clone / copy ==========================
 # three.js Object3D.copy (src/core/Object3D.js:1605-1652) copies the name,
-# transform, layers, visibility, shadow flags and renderOrder, then adds a
+# up, transform, layers, visibility, shadow flags, renderOrder, animations
+# and userData (keeping the destination's uuid), then adds a
 # clone of every child when `recursive`; `clone(recursive)` is
 # `new this.constructor().copy(this, recursive)` (Object3D.js:1592-1596), so
 # the clone has a fresh id and no parent. Subclasses copy their own state and
@@ -1690,9 +1779,10 @@ end
 # and shared references.
 
 # Fields a copy never takes from its source: the scene-graph links and the
-# identity (three.js copy keeps `this.id`, `this.parent` and the children it
-# already has).
-const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id)
+# identity (three.js copy keeps `this.id`, `this.uuid`, `this.parent` and the
+# children it already has). `_copy_object3d_state!` copies the out-of-line
+# Object3D state, keeping the destination's uuid.
+const _OBJECT_COPY_LINK_FIELDS = (:parent, :children, :id, :_object3d)
 
 # Per-object vectors three.js copies (Mesh.js:114-118 slices
 # morphTargetInfluences; InstancedMesh.js:186-189 copies instanceMatrix and
@@ -1716,6 +1806,7 @@ function _copy_object_fields!(dest::T, source::T) where {T<:AbstractObject3D}
         _object_copy_skips_field(dest, name) && continue
         setfield!(dest, name, _object_copy_value(name, getfield(source, name)))
     end
+    _copy_object3d_state!(dest, source)
     return dest
 end
 
@@ -1728,7 +1819,7 @@ end
 
 function _copy_object_layers!(dest::AbstractObject3D, source::AbstractObject3D)
     mask = _object_layer_mask(source)
-    if hasproperty(dest, :layers)
+    if hasfield(typeof(dest), :layers)
         getfield(dest, :layers).mask = mask
     elseif mask != _DEFAULT_OBJECT_LAYER_MASK || _object_has_layer_state(dest)
         object_layers(dest).mask = mask
@@ -1772,12 +1863,14 @@ end
     copy!(dest::T, source::T; recursive=true) where {T<:AbstractObject3D} -> dest
 
 Copy the state of `source` into `dest` of the same node type (three.js
-`Object3D.copy` and its subclass overrides): name, position, rotation, scale,
-layers, visibility, `render_order`, shadow flags and every type-specific
-setting such as camera projection parameters, light colours and shadow
-settings, or LOD `auto_update`. `dest` keeps its id, parent and existing
-children. Geometry, material and skeleton references are shared, as in
-three.js; morph influences and instance matrices and colours are copied.
+`Object3D.copy` and its subclass overrides): name, `up`, position, rotation,
+scale, layers, visibility, `render_order`, shadow flags and every
+type-specific setting such as camera projection parameters, light colours and
+shadow settings, or LOD `auto_update`. `dest` keeps its id,
+[`object_uuid`](@ref), parent and existing children. Geometry, material and
+skeleton references are shared, as in three.js; morph influences and instance
+matrices and colours are copied, [`object_user_data`](@ref) is deep-copied
+and [`object_animations`](@ref) becomes a new list of the same clips.
 
 With `recursive=true` a [`clone`](@ref) of every child of `source` is added to
 `dest`. An `LOD` copies like three.js `LOD.copy`: whatever `recursive` says,
@@ -1793,15 +1886,18 @@ end
 
 # A detached shell of `source`'s type with its own id and no children, built
 # from the full positional field list so inner-constructor validation runs.
-function _object_clone_shell(source::T) where {T<:AbstractObject3D}
-    values = ntuple(fieldcount(T)) do index
+# Generated so each argument is a typed expression for its field (a tuple
+# built field by field holds unions, which the constructor call boxes).
+@generated function _object_clone_shell(source::T) where {T<:AbstractObject3D}
+    args = map(1:fieldcount(T)) do index
         name = fieldname(T, index)
-        name === :parent ? nothing :
-        name === :children ? AbstractObject3D[] :
-        name === :id ? _next_id() :
-        _object_clone_shell_value(source, name, getfield(source, index))
+        name === :parent ? :nothing :
+        name === :children ? :(AbstractObject3D[]) :
+        name === :id ? :(_next_id()) :
+        name === :_object3d ? :nothing :
+        :(_object_clone_shell_value(source, $(QuoteNode(name)), getfield(source, $index)))
     end
-    return T(values...)
+    return :(T($(args...)))
 end
 
 _object_clone_shell_value(::AbstractObject3D, name::Symbol, value) =
@@ -1828,6 +1924,7 @@ posed by the original bones, and geometry and materials are shared.
 """
 function clone(source::AbstractObject3D; recursive::Bool=true)
     dest = _object_clone_shell(source)
+    _copy_object3d_state!(dest, source)
     _copy_object_layers!(dest, source)
     _copy_object_children!(dest, source, recursive)
     return dest

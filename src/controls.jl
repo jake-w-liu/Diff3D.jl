@@ -7718,6 +7718,196 @@ StringKeyframeTrack(target::AbstractObject3D, property::Union{Symbol,AbstractStr
 
 const _DiscreteTrack = Union{BooleanKeyframeTrack,StringKeyframeTrack}
 
+# three.js AnimationClip.parse's getTrackTypeForValueTypeName: the accepted
+# value type names, lower case, and the track family each makes.
+function _named_track_value_type(type::Union{Symbol,AbstractString})
+    t = lowercase(String(type))
+    t in ("scalar", "double", "float", "number", "integer") && return :number
+    t in ("vector", "vector2", "vector3", "vector4") && return :vector
+    t == "color" && return :color
+    t == "quaternion" && return :quaternion
+    t in ("bool", "boolean") && return :bool
+    t == "string" && return :string
+    throw(ArgumentError("NamedKeyframeTrack: unsupported value type $(repr(type))"))
+end
+
+_named_track_default_interpolation(value_type::Symbol) =
+    value_type === :quaternion ? :slerp :
+    (value_type === :bool || value_type === :string) ? :step : :linear
+
+function _named_track_interpolation(value_type::Symbol, interpolation::Symbol)
+    if value_type === :quaternion
+        # InterpolateLinear is slerp on a QuaternionKeyframeTrack.
+        (interpolation === :slerp || interpolation === :linear) && return :slerp
+        interpolation === :step && return :step
+    elseif value_type === :bool || value_type === :string
+        interpolation === :step && return :step
+    else
+        interpolation in (:linear, :step, :cubic, :bezier) && return interpolation
+    end
+    throw(ArgumentError("NamedKeyframeTrack: a $value_type track does not support " *
+                        ":$interpolation interpolation"))
+end
+
+"""
+    NamedKeyframeTrack(name, value_type, times, values; interpolation=default,
+                       in_tangents=Float64[], out_tangents=Float64[])
+
+A keyframe track that addresses its property by a three.js track name instead
+of an object (three.js `KeyframeTrack`, whose `name` an `AnimationMixer`
+resolves against its root with `PropertyBinding`): for example
+`"arm.position"`, `".quaternion"` (the root), `"rig.bones[hand].quaternion"`,
+`"face.morphTargetInfluences[smile]"`, `"cube.material.opacity"`,
+`"cube.material[1].opacity"` or `"cube.map.offset"`; see
+[`parse_track_name`](@ref). [`clip_bind`](@ref) turns a clip of these tracks
+into one whose tracks reference the objects their names address, and
+[`mixer_clip_action`](@ref) and [`AnimationMixer`](@ref) bind them against a
+root themselves. [`clip_from_json`](@ref) without a root reads three.js clip
+JSON into such tracks.
+
+`value_type` is the three.js `ValueTypeName` (`:number`, `:vector`, `:color`,
+`:quaternion`, `:bool` or `:string`, as a Symbol or string; `"vector2"`,
+`"scalar"`, `"boolean"` and the other names `AnimationClip.parse` accepts are
+read as their family). `values` holds the keys' values flat, the same count
+for every key as in three.js (three numbers per key for a position, four for a
+quaternion, one weight per morph target for a whole `morphTargetInfluences`
+track), as numbers, or one `Bool` / string per key for `:bool` / `:string`.
+`interpolation` defaults to `:linear` (`:slerp` for `:quaternion`, `:step` for
+`:bool` and `:string`); number, vector and colour tracks also take `:step`,
+`:cubic` and `:bezier`, whose `in_tangents`/`out_tangents` hold one `(time,
+value)` pair per value and key (three.js `settings.inTangents` /
+`settings.outTangents`), quaternion tracks `:step`, and bool and string tracks
+only `:step`. A name `parse_track_name` rejects, times that are not finite and
+strictly increasing, a value count that is not a positive multiple of the key
+count and non-finite numbers throw `ArgumentError`.
+
+The track utilities ([`clone`](@ref), [`track_trim`](@ref),
+[`track_optimize`](@ref), [`track_shift!`](@ref), [`track_scale!`](@ref),
+[`track_validate`](@ref), [`clip_subclip`](@ref), [`track_create_interpolant`](@ref),
+[`track_to_json`](@ref)) work on these tracks; [`sample_track`](@ref),
+[`clip_make_additive`](@ref), `save_gltf` and `save_webgl_html` need bound
+tracks and throw `ArgumentError` for them.
+"""
+struct NamedKeyframeTrack{V} <: AbstractKeyframeTrack
+    name::String
+    value_type::Symbol
+    times::Vector{Float64}
+    values::Vector{V}
+    interpolation::Symbol
+    in_tangents::Vector{Float64}
+    out_tangents::Vector{Float64}
+
+    function NamedKeyframeTrack{V}(name::String, value_type::Symbol, times::Vector{Float64},
+                                   values::Vector{V}, interpolation::Symbol,
+                                   in_tangents::Vector{Float64},
+                                   out_tangents::Vector{Float64}) where {V}
+        kind = "NamedKeyframeTrack"
+        parse_track_name(name)
+        type = _named_track_value_type(value_type)
+        mode = _named_track_interpolation(type, interpolation)
+        if type === :bool
+            V === Bool || throw(ArgumentError("$kind: a bool track holds Bool values"))
+        elseif type === :string
+            V === String || throw(ArgumentError("$kind: a string track holds string values"))
+        else
+            V === Float64 || throw(ArgumentError("$kind: a $type track holds numbers"))
+            _validate_finite_keyframe_values(kind, values)
+        end
+        _validate_keyframe_times(kind, times)
+        n = length(times)
+        (!isempty(values) && length(values) % n == 0) || throw(ArgumentError(
+            "$kind: the value count $(length(values)) is not a positive multiple of the " *
+            "key count $n"))
+        (type === :bool || type === :string) && length(values) != n && throw(ArgumentError(
+            "$kind: a $type track holds one value per key"))
+        _validate_bezier_tangents(kind, mode, n, length(values) ÷ n, in_tangents, out_tangents)
+        new{V}(name, type, times, values, mode, in_tangents, out_tangents)
+    end
+end
+
+_named_track_values(type::Symbol, values::AbstractVector) =
+    type === :bool ? collect(Bool, values) :
+    type === :string ? String[String(v) for v in values] : collect(Float64, values)
+
+function NamedKeyframeTrack(name::AbstractString, value_type::Union{Symbol,AbstractString},
+                            times::AbstractVector{<:Real}, values::AbstractVector;
+                            interpolation::Union{Symbol,Nothing}=nothing,
+                            in_tangents::AbstractVector{<:Real}=Float64[],
+                            out_tangents::AbstractVector{<:Real}=Float64[])
+    type = _named_track_value_type(value_type)
+    if type === :bool
+        all(v -> v isa Bool, values) ||
+            throw(ArgumentError("NamedKeyframeTrack: a bool track holds Bool values"))
+    elseif type === :string
+        all(v -> v isa AbstractString, values) ||
+            throw(ArgumentError("NamedKeyframeTrack: a string track holds string values"))
+    else
+        all(v -> v isa Real && !(v isa Bool), values) ||
+            throw(ArgumentError("NamedKeyframeTrack: a $type track holds numbers"))
+    end
+    vals = _named_track_values(type, values)
+    mode = interpolation === nothing ? _named_track_default_interpolation(type) : interpolation
+    return NamedKeyframeTrack{eltype(vals)}(String(name), type, collect(Float64, times), vals,
+                                            mode, collect(Float64, in_tangents),
+                                            collect(Float64, out_tangents))
+end
+
+"""
+    MaterialSlot(object, index)
+
+Material `index` (1-based) of an object whose `material` is a vector of
+materials (a multi-material mesh), as the target of an animation track: three.js
+binds the track name `"node.material[i].property"` to `node.material[i]`
+(`PropertyBinding.bind`), and [`clip_bind`](@ref) binds it to
+`MaterialSlot(node, i + 1)`. A track on a slot takes material property paths
+(`"material.opacity"`, `"material.color"`, ...) and writes the slot's material:
+Diff3D materials are immutable, so a changed value replaces element `index` of
+`object.material` (other objects holding the same vector see the change, as
+objects sharing a three.js material do). `slot.object` and `slot.index` are the
+two parts; two slots with the same object and index are `===`, so the mixers
+blend their tracks on one property. `save_gltf` and `save_webgl_html` cannot
+address one material of several and throw `ArgumentError` for a track on a slot.
+"""
+struct MaterialSlot <: AbstractObject3D
+    object::AbstractObject3D
+    index::Int
+
+    function MaterialSlot(object::AbstractObject3D, index::Integer)
+        hasproperty(object, :material) || throw(ArgumentError(
+            "MaterialSlot: the object has no material"))
+        materials = getproperty(object, :material)
+        materials isa AbstractVector || throw(ArgumentError(
+            "MaterialSlot: the object's material is not a vector of materials"))
+        1 <= index <= length(materials) || throw(ArgumentError(
+            "MaterialSlot: index $index is outside the object's $(length(materials)) materials"))
+        new(object, Int(index))
+    end
+end
+
+function Base.getproperty(slot::MaterialSlot, name::Symbol)
+    name === :material && return getfield(slot, :object).material[getfield(slot, :index)]
+    return getfield(slot, name)
+end
+
+function Base.setproperty!(slot::MaterialSlot, name::Symbol, value)
+    name === :material || throw(ArgumentError(
+        "MaterialSlot: only its material can be set, not $name"))
+    getfield(slot, :object).material[getfield(slot, :index)] = value
+    return value
+end
+
+# Animation code sees the slot's material only, so no track reaches the
+# slot's own fields.
+Base.propertynames(::MaterialSlot, private::Bool=false) = (:material,)
+
+const _MATERIAL_SLOT_CHILDREN = AbstractObject3D[]
+get_children(::MaterialSlot) = _MATERIAL_SLOT_CHILDREN
+get_parent(::MaterialSlot) = nothing
+
+Base.show(io::IO, slot::MaterialSlot) =
+    print(io, "MaterialSlot(", repr(getfield(slot, :object).name), ", ",
+          getfield(slot, :index), ")")
+
 struct CubicSplineKeyframeTrack <: AbstractKeyframeTrack
     target::AbstractObject3D
     property::Symbol
@@ -8822,8 +9012,27 @@ index `"hand"`, property `"position"`). A name the expression does not match
 throws `ArgumentError` (three.js throws an Error).
 """
 function parse_track_name(name::AbstractString)
+    parts = _track_name_parts(name)
+    parts === nothing &&
+        throw(ArgumentError("parse_track_name: cannot parse track name $(repr(name))"))
+    return parts
+end
+
+# PropertyBinding.js: the track-name grammar (directory, node, object and
+# accessor, property and accessor; `[].:/` are reserved) and parseTrackName's
+# allowlist of object names that may follow the node name after a dot. The
+# accessors' `.+` is JavaScript's `.`, which excludes the line terminators
+# `\n`, `\r`, U+2028 and U+2029 (PCRE's excludes `\n` only), and the end is
+# `\z` because PCRE's `$` also matches before a final newline (Julia's
+# PCRE options take `\u` escapes).
+const _TRACK_NAME_RE =
+    r"^((?:[^\[\]\.:\/]+[\/:])*)([^\[\]:\/]+)?(?:\.([^\[\]\.:\/]+)(?:\[([^\n\r  ]+)\])?)?\.([^\[\]\.:\/]+)(?:\[([^\n\r  ]+)\])?\z"
+const _TRACK_OBJECT_NAMES = ("material", "materials", "bones", "map")
+
+# parse_track_name's parts, or nothing when the expression does not match.
+function _track_name_parts(name::AbstractString)
     m = match(_TRACK_NAME_RE, name)
-    m === nothing && throw(ArgumentError("parse_track_name: cannot parse track name $(repr(name))"))
+    m === nothing && return nothing
     s(x) = x === nothing ? nothing : String(x)
     node, object, object_index, property, property_index = s.(m.captures[2:6])
     if node !== nothing
@@ -8870,11 +9079,12 @@ end
     find_node(root, node_name) -> object or nothing
 
 The object a track's node name addresses under `root` (three.js
-`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."` or
-`root`'s name; else the bone of that name in a `SkinnedMesh` root's
-skeleton; else the first object of that name in a depth-first, pre-order
-walk of `root`'s descendants; else `nothing`. Diff3D objects have no uuid,
-so three.js's uuid matches have no counterpart.
+`PropertyBinding.findNode`): `root` itself for `nothing`, `""`, `"."`,
+`root`'s name or its [`object_uuid`](@ref); else the bone of that name in a
+`SkinnedMesh` root's skeleton; else the first object of that name or UUID in
+a depth-first, pre-order walk of `root`'s descendants; else `nothing`. A node
+whose UUID was never read or assigned matches no UUID (the search does not
+create one).
 """
 find_node(root::AbstractObject3D, node_name::Union{Nothing,AbstractString}) =
     node_name === nothing ? root : _find_track_node(root, String(node_name))
@@ -8895,7 +9105,7 @@ offsets to them. An [`AnimationActionMixer`](@ref) action plays a clip with
 the clip's blend mode by default; `AnimationMixer`, `save_gltf` and the WebGL
 export apply clip values directly and reject additive clips.
 """
-struct AnimationClip
+struct AnimationClip <: _AbstractAnimationClip
     name::String
     duration::Float64
     tracks::Vector{AbstractKeyframeTrack}
@@ -9555,11 +9765,405 @@ function clips_from_morph_target_sequences(target::AbstractObject3D, fps::Real;
                          for (key, names) in groups]
 end
 
+# ---- Name-based tracks: utilities and binding (three.js PropertyBinding) ----
+
+_named_value_size(tr::NamedKeyframeTrack) = length(tr.values) ÷ length(tr.times)
+track_value_size(tr::NamedKeyframeTrack) = _named_value_size(tr)
+_bezier_stride(tr::NamedKeyframeTrack) = _named_value_size(tr)
+_has_bezier_tangents(tr::NamedKeyframeTrack) = tr.interpolation === :bezier
+_track_smooth(tr::NamedKeyframeTrack) =
+    tr.interpolation === :cubic || tr.interpolation === :bezier
+
+function _track_subset(tr::NamedKeyframeTrack{V}, idx) where {V}
+    s = _named_value_size(tr)
+    values = Vector{V}(undef, s * length(idx))
+    for (j, i) in enumerate(idx)
+        copyto!(values, (j - 1) * s + 1, tr.values, (i - 1) * s + 1, s)
+    end
+    return NamedKeyframeTrack{V}(tr.name, tr.value_type, tr.times[idx], values,
+                                 tr.interpolation, _tangent_subset(tr.in_tangents, idx, s),
+                                 _tangent_subset(tr.out_tangents, idx, s))
+end
+
+function _track_keys_equal(tr::NamedKeyframeTrack, i::Int, j::Int)
+    s = _named_value_size(tr)
+    a = (i - 1) * s
+    b = (j - 1) * s
+    for k in 1:s
+        tr.values[a + k] == tr.values[b + k] || return false
+    end
+    return true
+end
+
+function track_validate(tr::NamedKeyframeTrack)
+    times = tr.times
+    n = length(times)
+    n == 0 && return false
+    for i in eachindex(times)
+        isfinite(times[i]) || return false
+        i > 1 && !(times[i] > times[i - 1]) && return false
+    end
+    (!isempty(tr.values) && length(tr.values) % n == 0) || return false
+    for v in tr.values
+        _finite_keyframe_value(v) || return false
+    end
+    if _has_bezier_tangents(tr)
+        expected = 2 * length(tr.values)
+        length(tr.in_tangents) == expected && length(tr.out_tangents) == expected ||
+            return false
+        (all(isfinite, tr.in_tangents) && all(isfinite, tr.out_tangents)) || return false
+    end
+    return true
+end
+
+@noinline _throw_unbound_track(tr::NamedKeyframeTrack, user::AbstractString) =
+    throw(ArgumentError(
+        "$user needs tracks bound to objects, and $(repr(tr.name)) is a NamedKeyframeTrack; " *
+        "bind its clip to a root with clip_bind"))
+
+_track_value(tr::NamedKeyframeTrack, t) = _throw_unbound_track(tr, "sample_track")
+_additive_value_type(tr::NamedKeyframeTrack) = _throw_unbound_track(tr, "clip_make_additive")
+
+function _require_bound_clip(clip::AnimationClip, user::AbstractString)
+    for tr in clip.tracks
+        tr isa NamedKeyframeTrack && _throw_unbound_track(tr, user)
+    end
+    return nothing
+end
+
+_clip_has_named_tracks(clip::AnimationClip) = any(tr -> tr isa NamedKeyframeTrack, clip.tracks)
+
+# The checks the WebGL export makes on a clip: a normal clip of tracks bound
+# to scene objects, none of them on one material of several (the exported
+# page has no per-material animation target).
+function _require_web_exportable_clip(clip::AnimationClip)
+    _require_normal_blend_clip(clip, "the WebGL export")
+    _require_bound_clip(clip, "the WebGL export")
+    for tr in clip.tracks
+        tr.target isa MaterialSlot && throw(ArgumentError(
+            "the WebGL export cannot animate one material of a multi-material object " *
+            "(a track on a MaterialSlot in clip $(repr(clip.name)))"))
+    end
+    return nothing
+end
+
+# A reason a track name does not bind (three.js PropertyBinding.bind logs an
+# error and leaves the binding unavailable).
+struct _UnresolvedTrack
+    reason::String
+end
+
+# The integer a JavaScript property key names when it is an array index: its
+# canonical decimal form (no sign, no leading zero), or nothing.
+function _js_array_index(s::AbstractString)
+    (!isempty(s) && all(c -> '0' <= c <= '9', s)) || return nothing
+    length(s) > 1 && first(s) == '0' && return nothing
+    return tryparse(Int, s)
+end
+
+# PropertyBinding.bind's object step: the object that holds the property and
+# the Diff3D path of the property on it, with whether the property must be
+# the object's own (three.js reads `targetObject[propertyName]` on that
+# object alone). `.material` and `.map` reach the node's material and its
+# map, `.material[i]` one material of a material vector, `.bones[name|i]` a
+# bone of a skinned node's skeleton (by name first, as three.js resolves the
+# index), and `.children[i]` a child (three.js's default case).
+function _resolve_named_object(root::AbstractObject3D, parts)
+    node = _find_track_node(root, something(parts.node_name, ""))
+    node === nothing &&
+        return _UnresolvedTrack("no node named $(repr(parts.node_name)) under the root")
+    property = parts.property_index === nothing ? parts.property_name :
+               parts.property_name * "[" * parts.property_index * "]"
+    object = parts.object_name
+    index = parts.object_index
+    object === nothing && return (node, property, true)
+    if object == "materials"
+        _animation_material(node) === nothing &&
+            return _UnresolvedTrack("the node has no material")
+        return _UnresolvedTrack("the node's material has no `materials` array " *
+                                "(three.js reads node.material.materials)")
+    elseif object == "bones"
+        node isa SkinnedMesh || return _UnresolvedTrack("the node has no skeleton")
+        index === nothing && return _UnresolvedTrack("`bones` needs a bone name or index")
+        bone = get_bone_by_name(node.skeleton, index)
+        if bone === nothing
+            i = _js_array_index(index)
+            bones = node.skeleton.bones
+            (i !== nothing && i < length(bones)) ||
+                return _UnresolvedTrack("the skeleton has no bone $(repr(index))")
+            bone = bones[i + 1]
+        end
+        return (bone, property, true)
+    elseif object == "map"
+        material = _animation_material(node)
+        material === nothing && return _UnresolvedTrack("the node has no material")
+        (!(material isa AbstractVector) && hasproperty(material, :map) &&
+         getproperty(material, :map) isa Texture) ||
+            return _UnresolvedTrack("the node's material has no map")
+        index === nothing || return _UnresolvedTrack("the map has no element $(repr(index))")
+        return (node, "map." * property, false)
+    elseif object == "material"
+        material = _animation_material(node)
+        material === nothing && return _UnresolvedTrack("the node has no material")
+        if index === nothing
+            material isa AbstractVector && return _UnresolvedTrack(
+                "the node holds a vector of materials, which has no property " *
+                "$(repr(parts.property_name)); address one as material[i]")
+            return (node, "material." * property, false)
+        end
+        material isa AbstractVector ||
+            return _UnresolvedTrack("the node's material is not an array of materials")
+        i = _js_array_index(index)
+        (i !== nothing && i < length(material)) ||
+            return _UnresolvedTrack("the node has no material $(repr(index))")
+        return (MaterialSlot(node, i + 1), "material." * property, false)
+    elseif object == "children"
+        children = get_children(node)
+        i = index === nothing ? nothing : _js_array_index(index)
+        (i !== nothing && i < length(children)) ||
+            return _UnresolvedTrack("the node has no child $(repr(index))")
+        return (children[i + 1], property, true)
+    end
+    return _UnresolvedTrack("the object name $(repr(object)) is not supported")
+end
+
+# Whether a morph track on some node with this `morph_name` (a
+# NumberKeyframeTrack's; empty for an index or a whole vector) would also
+# drive `node`, a descendant of that node: Diff3D's morph tracks drive every
+# descendant whose influences they address (as GLTFLoader's node.traverse
+# makes them), where a three.js track name drives its node alone.
+function _morph_track_reaches(node, morph_name::String)
+    if hasproperty(node, :morph_target_influences)
+        isempty(morph_name) && return true
+        _node_morph_name_index(node, morph_name) == 0 || return true
+    end
+    for child in get_children(node)
+        _morph_track_reaches(child, morph_name) && return true
+    end
+    return false
+end
+
+# PropertyBinding.bind for morphTargetInfluences: the node's own influences
+# (three.js reads node.morphTargetInfluences and node.morphTargetDictionary,
+# PropertyBinding.js:603-704), the index a name of the node's morph targets
+# or an array index inside them.
+function _named_morph_unresolved(target, index::Union{Nothing,String})
+    influences = hasproperty(target, :morph_target_influences) ?
+        getproperty(target, :morph_target_influences) : nothing
+    (influences isa AbstractVector && !isempty(influences)) ||
+        return _UnresolvedTrack("the node has no morph targets")
+    index === nothing && return nothing
+    names = hasproperty(target, :morph_target_names) ? getproperty(target, :morph_target_names) : String[]
+    findlast(==(index), names) === nothing || return nothing
+    i = _js_array_index(index)
+    (i !== nothing && i < length(influences)) ||
+        return _UnresolvedTrack("the node has no morph target $(repr(index))")
+    return nothing
+end
+
+# The accessors three.js ArrayElement bindings write through: a vector's,
+# Euler's or quaternion's x/y/z(/w), a colour's r/g/b and an array's indices.
+# Any other key writes a new, unread JavaScript property.
+function _three_component_accessor_ok(value, index::String)
+    value isa Vec2 && return index in ("x", "y")
+    value isa Union{Vec3,Euler} && return index in ("x", "y", "z")
+    value isa Quaternion && return index in ("x", "y", "z", "w")
+    value isa Color3 && return index in ("r", "g", "b")
+    value isa AbstractVector && return _js_array_index(index) !== nothing
+    return false
+end
+
+# The bound track of `tr` under `root`, or the reason it does not bind.
+function _bind_named_track(tr::NamedKeyframeTrack, root::AbstractObject3D)
+    parts = parse_track_name(tr.name)
+    resolved = _resolve_named_object(root, parts)
+    resolved isa _UnresolvedTrack && return resolved
+    target, path, own = resolved
+    parsed = try
+        _parse_animation_property_path_named(target, path)
+    catch err
+        err isa ArgumentError || rethrow()
+        return _UnresolvedTrack(sprint(showerror, err))
+    end
+    property, component, morph_name = parsed
+    if own && !(property === :quaternion || property === :morph_target_influences ||
+                hasproperty(target, property))
+        return _UnresolvedTrack("the node has no property $(repr(parts.property_name)) " *
+                                "(three.js does not look for it on the node's material)")
+    end
+    if property === :morph_target_influences
+        unresolved = _named_morph_unresolved(target, parts.property_index)
+        unresolved === nothing || return unresolved
+        for child in get_children(target)
+            _morph_track_reaches(child, morph_name) && throw(ArgumentError(
+                "the morph track $(repr(tr.name)) would also drive the morph targets of a " *
+                "descendant of its node: Diff3D morph tracks drive a node's descendants, a " *
+                "three.js track name its node alone"))
+        end
+    elseif parts.property_index !== nothing
+        property === :quaternion && throw(ArgumentError(
+            "the track $(repr(tr.name)) sets one quaternion component: three.js writes it " *
+            "without normalizing, which a Diff3D rotation cannot hold"))
+        value = _original_property_value(target, property)
+        _three_component_accessor_ok(value, parts.property_index) ||
+            return _UnresolvedTrack("$(repr(parts.property_name)) has no element " *
+                                    "$(repr(parts.property_index))")
+    end
+    return _named_typed_track(tr, target, property, component, morph_name)
+end
+
+# Two-component tangent pairs widened to Diff3D's three components per key:
+# the zero third component gets flat control points at its own key time.
+function _vec2_bezier_tangents(tangents::Vector{Float64}, times::Vector{Float64})
+    out = Vector{Float64}(undef, 6 * length(times))
+    for (i, t) in enumerate(times)
+        o = 6 * (i - 1)
+        copyto!(out, o + 1, tangents, 4 * (i - 1) + 1, 4)
+        out[o + 5] = t
+        out[o + 6] = 0.0
+    end
+    return out
+end
+
+# The Diff3D track for a bound name: the track family follows the value
+# type and the property, as AnimationClip.parseKeyframeTrack picks the
+# three.js class (a whole morphTargetInfluences number track is a
+# MorphWeightsKeyframeTrack, a two-number vector track a Vec2 property).
+function _named_typed_track(tr::NamedKeyframeTrack, target, property::Symbol,
+                            component::Int, morph_name::String)
+    times = copy(tr.times)
+    n = length(times)
+    size = _named_value_size(tr)
+    type = tr.value_type
+    mode = tr.interpolation
+    ins = copy(tr.in_tangents)
+    outs = copy(tr.out_tangents)
+    label = repr(tr.name)
+    if type === :bool || type === :string
+        component == 0 || throw(ArgumentError(
+            "the $type track $label addresses a component; $type tracks set whole values"))
+        return type === :bool ?
+            BooleanKeyframeTrack(target, property, times, copy(tr.values), :step) :
+            StringKeyframeTrack(target, property, times, copy(tr.values), :step)
+    elseif type === :number
+        if property === :morph_target_influences && component == 0
+            return MorphWeightsKeyframeTrack(target, property, times,
+                                             [tr.values[(i - 1) * size + 1:i * size] for i in 1:n],
+                                             mode, ins, outs)
+        end
+        size == 1 || throw(ArgumentError("the number track $label holds $size values per key; " *
+                                         "it needs one"))
+        return NumberKeyframeTrack(target, property, component, times, copy(tr.values), mode,
+                                   morph_name, ins, outs)
+    end
+    component == 0 || throw(ArgumentError(
+        "the $type track $label addresses a component; component tracks are number tracks"))
+    v = tr.values
+    if type === :quaternion
+        size == 4 || throw(ArgumentError("the quaternion track $label holds $size values per key"))
+        return QuaternionKeyframeTrack(target, property, times,
+                                       [Quaternion{Float64}(v[4i - 3], v[4i - 2], v[4i - 1], v[4i])
+                                        for i in 1:n], mode)
+    end
+    if size == 2 && _original_property_value(target, property) isa Vec2
+        vecs = [Vec3{Float64}(v[2i - 1], v[2i], 0.0) for i in 1:n]
+        if mode === :bezier
+            ins = _vec2_bezier_tangents(ins, times)
+            outs = _vec2_bezier_tangents(outs, times)
+        end
+    elseif size == 3
+        vecs = [Vec3{Float64}(v[3i - 2], v[3i - 1], v[3i]) for i in 1:n]
+    else
+        throw(ArgumentError("the $type track $label holds $size values per key, which " *
+                            "$(repr(property)) does not take"))
+    end
+    return KeyframeTrack(target, property, times, vecs, mode, ins, outs)
+end
+
+"""
+    clip_bind(clip, root; on_unresolved=:error) -> AnimationClip
+    clip_bind(clip, root; on_unresolved=:skip) -> (clip=AnimationClip, unresolved=Vector{String})
+
+A copy of `clip` whose [`NamedKeyframeTrack`](@ref)s are replaced by tracks on
+the objects their names address under `root`, resolved as three.js
+`PropertyBinding` binds a track of an `AnimationMixer` whose root is `root`;
+tracks already bound to objects are kept as they are, and the clip's
+duration, loop settings and blend mode are kept.
+
+The node part of the name is found with [`find_node`](@ref) (the root for an
+empty name or the root's own name or UUID, then a bone of a skinned root's
+skeleton, then the first object of that name or UUID in depth-first pre-order,
+so with duplicate names the first one in that order binds, as in three.js). Then
+`.material` addresses the node's material, `.material[i]` material `i`
+(0-based) of a node whose material is a vector, bound as
+[`MaterialSlot`](@ref)`(node, i + 1)`, `.map` the map of the node's material,
+`.bones[b]` the bone named `b` of a skinned node's skeleton (else bone number
+`b`) and `.children[i]` a child. The property must belong to that object
+(three.js does not fall back from a node to its material); a property index
+is a component (`position[x]`, `rotation[z]`, `color[r]`), an array index,
+or for `morphTargetInfluences` a name of the node's own morph targets (the
+last of duplicates, as `morphTargetDictionary`) or an index inside them.
+Number tracks on a whole `morphTargetInfluences` become
+`MorphWeightsKeyframeTrack`s, two-number vector tracks on a texture offset,
+repeat or center become `KeyframeTrack`s with a zero third component.
+
+A track three.js cannot bind (it logs an error and the track has no effect)
+throws `ArgumentError` by default: no such node, no such object (a node
+without material, skeleton or map, `.materials`, which needs a three.js
+`material.materials` array, an index outside the array), no such property,
+or an index three.js would write as a new, unread key (`position[0]`, an
+unknown morph target name). With `on_unresolved=:skip` such tracks are
+dropped instead, and the result is the named tuple `(clip, unresolved)`
+whose `unresolved` lists the dropped tracks' names in clip order. A morph
+track on a node without morph targets of its own is such a track (three.js
+reads the node's `morphTargetInfluences` only). Tracks that resolve but that
+Diff3D cannot play as three.js does throw `ArgumentError` either way: values
+that do not fit the property (for example four numbers per key on a
+position), one quaternion component (`quaternion[w]`, which three.js writes
+without normalizing), and a morph track whose node has descendants it would
+also drive (a Diff3D morph track drives every descendant mesh it addresses,
+as GLTFLoader's tracks do, where a three.js track name drives its node alone).
+"""
+function clip_bind(clip::AnimationClip, root::AbstractObject3D; on_unresolved::Symbol=:error)
+    on_unresolved === :error || on_unresolved === :skip || throw(ArgumentError(
+        "clip_bind: on_unresolved must be :error or :skip, not :$on_unresolved"))
+    tracks = AbstractKeyframeTrack[]
+    unresolved = String[]
+    for tr in clip.tracks
+        if tr isa NamedKeyframeTrack
+            bound = _bind_named_track(tr, root)
+            if bound isa _UnresolvedTrack
+                on_unresolved === :skip || throw(ArgumentError(
+                    "clip_bind: the track $(repr(tr.name)) of clip $(repr(clip.name)) does " *
+                    "not bind: $(bound.reason)"))
+                push!(unresolved, tr.name)
+                continue
+            end
+            push!(tracks, bound)
+        else
+            push!(tracks, tr)
+        end
+    end
+    bound_clip = _clip_with(clip, clip.name, clip.duration, tracks)
+    return on_unresolved === :skip ? (clip=bound_clip, unresolved=unresolved) : bound_clip
+end
+
+# The clip a mixer plays for `clip` and `root`: `clip` itself when every track
+# is bound, else its tracks bound against `root`.
+function _mixer_bound_clip(clip::AnimationClip, root, user::AbstractString)
+    _clip_has_named_tracks(clip) || return clip
+    root isa AbstractObject3D || throw(ArgumentError(
+        "$user: clip $(repr(clip.name)) has name-based tracks (NamedKeyframeTrack), which " *
+        "need a root object to bind against" *
+        (root === nothing ? "" : ", not a $(typeof(root))")))
+    return clip_bind(clip, root)
+end
+
 """
     AnimationMixer(clip; loop=clip.loop, repetitions=clip.repetitions,
                    clamp_when_finished=clip.clamp_when_finished,
                    time_scale=clip.time_scale, zero_slope_at_start=true,
-                   zero_slope_at_end=true)
+                   zero_slope_at_end=true, root=nothing)
 
 Plays `clip` on its tracks' targets like a three.js `AnimationMixer` driving
 the one action of `clipAction(clip).play()` (src/animation/AnimationAction.js,
@@ -9594,6 +10198,12 @@ change since the previous frame.
 `clip` must be a `:normal` clip; an additive clip (see `clip_make_additive`)
 throws `ArgumentError`. To play several clips at once, with weights, fades
 and additive layers, use [`AnimationActionMixer`](@ref).
+
+A clip with name-based tracks ([`NamedKeyframeTrack`](@ref), as
+[`clip_from_json`](@ref) reads three.js JSON without a root) is bound against
+`root` with [`clip_bind`](@ref), as three.js binds a mixer's tracks against
+its root, and the mixer's `clip` is the bound clip; a track that does not bind
+throws `ArgumentError`, and so does a name-based clip without a `root`.
 """
 mutable struct AnimationMixer
     clip::AnimationClip
@@ -9638,6 +10248,7 @@ function _new_animation_mixer(clip::AnimationClip, loop::Symbol, repetitions::In
                               clamp_when_finished::Bool, time_scale::Float64,
                               zero_slope_at_start::Bool, zero_slope_at_end::Bool)
     _require_normal_blend_clip(clip, "AnimationMixer")
+    _require_bound_clip(clip, "AnimationMixer without a root")
     n = length(clip.tracks)
     mixer = AnimationMixer(clip, 0.0, loop, repetitions, clamp_when_finished,
                            time_scale, 0.0,
@@ -9673,7 +10284,9 @@ function AnimationMixer(clip::AnimationClip; loop::Union{Symbol,Nothing}=nothing
                         clamp_when_finished::Union{Bool,Nothing}=nothing,
                         time_scale::Union{Real,Nothing}=nothing,
                         zero_slope_at_start::Bool=true,
-                        zero_slope_at_end::Bool=true)
+                        zero_slope_at_end::Bool=true,
+                        root=nothing)
+    clip = _mixer_bound_clip(clip, root, "AnimationMixer")
     _new_animation_mixer(clip,
                          loop === nothing ? clip.loop : _animation_loop_mode(loop),
                          repetitions === nothing ? clip.repetitions :
@@ -9718,6 +10331,11 @@ mutable struct _AnimationBinding
     # The six regions of a string binding (three.js PropertyMixer's Array
     # buffer for 'string'); empty for numeric bindings.
     strings::Vector{String}
+    # A composite binding of an AnimationObjectGroup (`node` is the group):
+    # the bindings of each member, aligned with the group's objects, and the
+    # name-based track they resolve. Empty and `nothing` for other bindings.
+    group_members::Vector{Vector{_AnimationBinding}}
+    group_track::Union{Nothing,NamedKeyframeTrack}
 end
 
 # Weight and time-scale ramps: three.js LinearInterpolant over two
@@ -9794,6 +10412,9 @@ mutable struct AnimationAction{M}
     track_bindings::Vector{Vector{_AnimationBinding}}
     bindings::Vector{_AnimationBinding}
     vector_samples::Vector{Vector{Float64}}
+    # The tracks the action samples: the clip's, with name-based tracks
+    # bound against the action's root.
+    tracks::Vector{AbstractKeyframeTrack}
 end
 
 """
@@ -9832,13 +10453,13 @@ The fields `time` (mixer time) and `time_scale` may be changed between
 updates. Fade and warp ramps store their times and values as `Float32`, as
 three.js does.
 
-`root` is three.js `AnimationMixer`'s root object ([`mixer_root`](@ref)).
-Diff3D tracks are already bound to their targets, so a root does not
-resolve track names: it is the object whose `animations` vector (for
-example a `GLTFAsset`, or a vector of clips) [`mixer_clip_action`](@ref)
-searches for a clip given by name, and the key under which a clip's actions
-are cached. Actions of one clip made for different roots therefore drive the
-same properties and blend there. The mixer dispatches the three.js
+`root` is three.js `AnimationMixer`'s root object ([`mixer_root`](@ref)). It
+is the object that name-based tracks ([`NamedKeyframeTrack`](@ref)) are
+bound against, the object whose `animations` vector (for example a
+`GLTFAsset`, or a vector of clips) [`mixer_clip_action`](@ref) searches for a
+clip given by name, and the key under which a clip's actions are cached.
+Tracks bound to objects ignore it: actions of such a clip made for different
+roots drive the same properties and blend there. The mixer dispatches the three.js
 `:finished` and `:loop` events to the listeners of
 [`mixer_add_event_listener!`](@ref), and [`mixer_uncache_clip!`](@ref),
 [`mixer_uncache_root!`](@ref) and [`mixer_uncache_action!`](@ref) release
@@ -10060,8 +10681,13 @@ end
 # finish three.js keeps the loop count from before the final wrap
 # (AnimationAction.js:815-829 leaves `_loopCount` unchanged), so later frames
 # mirror a pingpong clip by that count, not by the finishing step's count.
+# The finishing step itself returns its own count's mirror (the local
+# `loopCount`, AnimationAction.js:851-856): given the previous frame's scaled
+# time `previous`, a frame whose step finishes the action (`previous` had not)
+# is that step. Without `previous` every finished frame is a later one.
 function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
-                              repetitions::Int, clamp_when_finished::Bool)
+                              repetitions::Int, clamp_when_finished::Bool;
+                              previous::Union{Nothing,Real}=nothing)
     duration isa Bool &&
         throw(ArgumentError("animation duration must be finite and non-negative"))
     d = Float64(duration)
@@ -10094,11 +10720,20 @@ function _animation_loop_time(t::Real, duration::Real, loop::Symbol,
             # finishing count minus one: forward max(repetitions, 1) - 1,
             # backward (from -1, first wrap free) repetitions - 1. A kept
             # count of -1 returns the time unmirrored (_updateTime, deltaTime 0).
-            kept = (x > 0.0 ? max(repetitions, 1) : repetitions) - 1
+            kept = previous !== nothing && !_animation_loop_finished(Float64(previous), d, repetitions) ?
+                loop_count : (x > 0.0 ? max(repetitions, 1) : repetitions) - 1
             return loop === :pingpong && kept >= 0 && isodd(kept) ? d - time : time
         end
     end
     return loop === :pingpong && isodd(loop_count) ? d - time : time
+end
+
+# Whether a repeat or pingpong action of a clip of positive duration `d` has
+# finished by scaled time `x` (the wrap test of _animation_loop_time).
+function _animation_loop_finished(x::Float64, d::Float64, repetitions::Int)
+    (x == 0.0 || repetitions < 0 || 0.0 <= x < d) && return false
+    _, wraps = _action_loop_delta(x / d)
+    return repetitions - _action_add_loops(x > 0.0 ? 0 : -1, wraps) <= 0
 end
 
 # Write an interpolated value to a track target. Quaternion samples targeting the
@@ -10245,6 +10880,16 @@ end
 function _write_material_value!(target, mat, property::Symbol, value)
     _material_noop_update(mat, property, value) && return true
     return _write_material_replacement!(target, mat, property, value)
+end
+
+# A vector track reaches the material writer as a colour (material vectors are
+# colours); MeshDistanceMaterial.reference_position is a position.
+function _write_material_value!(target, mat::MeshDistanceMaterial, property::Symbol,
+                                value::Color3)
+    property === :reference_position || return _write_material_replacement!(
+        target, mat, property, value)
+    return _write_material_replacement!(target, mat, property,
+                                        Vec3{Float64}(value.r, value.g, value.b))
 end
 
 function _write_material_replacement!(target, mat, property::Symbol, value)
@@ -11196,6 +11841,7 @@ end
 # vector of another width gets that vector's values back, and a quaternion
 # binding the original Euler angles, as AnimationMixer restores them.
 function _binding_restore_original!(b::_AnimationBinding)
+    b.node isa AnimationObjectGroup && return _group_restore_original!(b.node, b)
     if b.kind == _BINDING_VECTOR && !isempty(b.original_vector)
         original = b.original_vector
         values = getproperty(b.node, b.property)
@@ -11214,6 +11860,303 @@ function _binding_restore_original!(b::_AnimationBinding)
     end
     b.apply_offset = 3 * b.stride
     _binding_set!(b.node, b)
+    return nothing
+end
+
+# ---- AnimationObjectGroup (three.js AnimationObjectGroup, PropertyBinding.Composite) ----
+
+"""
+    AnimationObjectGroup(objects...)
+
+A set of objects that one [`AnimationAction`](@ref) animates together (three.js
+`AnimationObjectGroup`): pass the group as the root of
+[`mixer_clip_action`](@ref) on an [`AnimationActionMixer`](@ref), and each
+name-based track ([`NamedKeyframeTrack`](@ref)) of the clip is resolved against
+every member, as if each member were the root (`".position"` is the member,
+`"arm.position"` its descendant called `arm`). The mixer blends each track once
+and writes the result to every active member (three.js
+`PropertyBinding.Composite`): the original value that fills a missing weight
+and that stopping restores is read from the first active member and written to
+all of them. Tracks bound to objects drive their own targets as with any root.
+
+[`animation_group_add!`](@ref) adds objects (or reactivates removed ones), which
+playing actions drive from then on; [`animation_group_remove!`](@ref) deactivates
+members, which keep their last values; [`animation_group_uncache!`](@ref)
+forgets members and their bindings; [`animation_group_stats`](@ref) counts
+them. Members are told apart by identity, where three.js keys them by uuid
+(two objects given the same [`object_uuid`](@ref) are one member there and two
+here).
+A group needs an active member when an action is made for it, to type the
+action's property mixers, and `mixer_clip_action` throws `ArgumentError` for a
+group without one (three.js types them from the track alone, so its
+`clipAction` accepts an empty group and drives members added later); every
+member must resolve each track to a property of the same kind; a track that
+does not resolve on a member throws `ArgumentError` (three.js logs an error and
+leaves that part of the member unanimated). `AnimationMixer` does not take a group.
+[`mixer_uncache_root!`](@ref) with a group forgets its actions and bindings;
+three.js r186 throws a `TypeError` there, as `PropertyBinding.Composite` has no
+`rootNode` (AnimationMixer.js:443-447). Values agree with three.js to about
+1e-8, the rounding of three.js's `Float32Array` key times and values
+(KeyframeTrack.js:655-663). A group and the mixers that animate it share
+state without locks: change membership and update them from one thread at a
+time.
+"""
+mutable struct AnimationObjectGroup
+    # Cached (removed) objects first, then the active ones (three.js _objects
+    # and nCachedObjects_).
+    objects::Vector{AbstractObject3D}
+    n_cached_objects::Int
+    indices::IdDict{AbstractObject3D,Int}
+    # Track names subscribed by a mixer (three.js _paths; never shrinks, as
+    # three.js r186 never unsubscribes).
+    paths::Vector{String}
+    # The composite bindings of the mixers that animate the group; each holds
+    # one member binding vector per object, aligned with `objects`.
+    subscribers::Vector{_AnimationBinding}
+end
+
+function AnimationObjectGroup(objects::AbstractObject3D...)
+    group = AnimationObjectGroup(AbstractObject3D[], 0, IdDict{AbstractObject3D,Int}(),
+                                 String[], _AnimationBinding[])
+    animation_group_add!(group, objects...)
+    return group
+end
+
+Base.show(io::IO, g::AnimationObjectGroup) =
+    print(io, "AnimationObjectGroup(", length(g.objects) - g.n_cached_objects, " active, ",
+          g.n_cached_objects, " cached)")
+
+# The member bindings of `object` for the composite `comp`: its track bound
+# against the object, one binding per property it drives, sharing the
+# composite's buffers.
+function _group_member_bindings(comp::_AnimationBinding, object::AbstractObject3D)
+    named = comp.group_track::NamedKeyframeTrack
+    bound = _bind_named_track(named, object)
+    bound isa _UnresolvedTrack && throw(ArgumentError(
+        "AnimationObjectGroup: the track $(repr(named.name)) does not bind on a member: " *
+        bound.reason))
+    out = _AnimationBinding[]
+    for (node, property, component, kind, stride) in _track_binding_specs(bound)
+        (kind == comp.kind && stride == comp.stride) || throw(ArgumentError(
+            "AnimationObjectGroup: the track $(repr(named.name)) addresses a different kind of " *
+            "property on a member than on the first member"))
+        push!(out, _AnimationBinding(node, property, component, kind, stride, comp.buffer,
+                                     0.0, 0.0, 0, 0, 0, 0, Float64[], nothing,
+                                     comp.vector_tracks, comp.strings,
+                                     Vector{_AnimationBinding}[], nothing))
+    end
+    return out
+end
+
+"""
+    animation_group_add!(group, objects...) -> group
+
+Add `objects` to `group`, or make removed members active again (three.js
+`AnimationObjectGroup.add`); actions playing on the group drive them from the
+next update that changes a value. Objects already active are left as they
+are. An object on which a subscribed track does not resolve throws
+`ArgumentError`; the objects before it in the call stay added.
+"""
+function animation_group_add!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        subscribers = group.subscribers
+        if index == 0
+            # Bind first, so a member that does not bind leaves the group as it was.
+            members = [_group_member_bindings(comp, object) for comp in subscribers]
+            push!(group.objects, object)
+            group.indices[object] = length(group.objects)
+            for (comp, m) in zip(subscribers, members)
+                push!(comp.group_members, m)
+            end
+        elseif index <= group.n_cached_objects
+            first_active = group.n_cached_objects
+            # Members cached before a path was subscribed have no bindings
+            # for it yet (three.js binds only active members on subscribe_).
+            members = [isempty(comp.group_members[index]) ?
+                       _group_member_bindings(comp, object) : comp.group_members[index]
+                       for comp in subscribers]
+            group.n_cached_objects -= 1
+            last_cached = group.objects[first_active]
+            group.indices[last_cached] = index
+            group.objects[index] = last_cached
+            group.indices[object] = first_active
+            group.objects[first_active] = object
+            for (comp, m) in zip(subscribers, members)
+                bindings = comp.group_members
+                bindings[index] = bindings[first_active]
+                bindings[first_active] = m
+            end
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_remove!(group, objects...) -> group
+
+Deactivate the members `objects` of `group` (three.js
+`AnimationObjectGroup.remove`): actions stop writing them, so they keep the
+values they last received, and the group remembers them and their bindings
+for a later [`animation_group_add!`](@ref). Objects that are not active
+members are ignored.
+"""
+function animation_group_remove!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        (index != 0 && index > group.n_cached_objects) || continue
+        group.n_cached_objects += 1
+        last_cached = group.n_cached_objects
+        first_active = group.objects[last_cached]
+        group.indices[first_active] = index
+        group.objects[index] = first_active
+        group.indices[object] = last_cached
+        group.objects[last_cached] = object
+        for comp in group.subscribers
+            bindings = comp.group_members
+            bindings[index], bindings[last_cached] = bindings[last_cached], bindings[index]
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_uncache!(group, objects...) -> group
+
+Forget the members `objects` of `group`, active or removed, with their
+bindings (three.js `AnimationObjectGroup.uncache`): actions no longer write
+them and the group no longer holds them. Unknown objects are ignored.
+"""
+function animation_group_uncache!(group::AnimationObjectGroup, objects::AbstractObject3D...)
+    for object in objects
+        index = get(group.indices, object, 0)
+        index == 0 && continue
+        delete!(group.indices, object)
+        objs = group.objects
+        if index <= group.n_cached_objects
+            first_active = group.n_cached_objects
+            group.n_cached_objects -= 1
+            last_cached = objs[first_active]
+            last_index = length(objs)
+            last_object = objs[last_index]
+            index != first_active && (group.indices[last_cached] = index)
+            objs[index] = last_cached
+            first_active != last_index && (group.indices[last_object] = first_active)
+            objs[first_active] = last_object
+            pop!(objs)
+            for comp in group.subscribers
+                bindings = comp.group_members
+                bindings[index] = bindings[first_active]
+                bindings[first_active] = bindings[last_index]
+                pop!(bindings)
+            end
+        else
+            last_index = length(objs)
+            last_object = objs[last_index]
+            index != last_index && (group.indices[last_object] = index)
+            objs[index] = last_object
+            pop!(objs)
+            for comp in group.subscribers
+                bindings = comp.group_members
+                bindings[index] = bindings[last_index]
+                pop!(bindings)
+            end
+        end
+    end
+    return group
+end
+
+"""
+    animation_group_stats(group) -> NamedTuple
+
+three.js `AnimationObjectGroup.stats`: `(objects=(total, in_use),
+bindings_per_object)`, where `total` counts the members the group remembers,
+`in_use` the active ones and `bindings_per_object` the track names mixers
+have bound on the group.
+"""
+animation_group_stats(group::AnimationObjectGroup) =
+    (objects=(total=length(group.objects),
+              in_use=length(group.objects) - group.n_cached_objects),
+     bindings_per_object=length(group.paths))
+
+# The sampler of each track of `clip` on a group root: name-based tracks bound
+# against the first active member (the sampled values do not depend on the
+# member), object tracks as they are.
+function _group_sampler_tracks(clip::AnimationClip, group::AnimationObjectGroup)
+    _clip_has_named_tracks(clip) || return clip.tracks
+    first = group.n_cached_objects + 1
+    first <= length(group.objects) || throw(ArgumentError(
+        "mixer_clip_action: the AnimationObjectGroup has no active member to bind clip " *
+        "$(repr(clip.name)) against"))
+    return clip_bind(clip, group.objects[first]).tracks
+end
+
+# A composite binding of the group for the name-based track `named`, whose
+# property mixer has `kind` and `stride` (PropertyBinding.Composite over
+# AnimationObjectGroup.subscribe_).
+function _group_composite_binding(group::AnimationObjectGroup, named::NamedKeyframeTrack,
+                                  kind::Int, stride::Int)
+    comp = _AnimationBinding(group, Symbol(named.name), 0, kind, stride, zeros(6 * stride),
+                             0.0, 0.0, 0, 0, 0, 0, Float64[], nothing, AbstractKeyframeTrack[],
+                             kind == _BINDING_STRING ? fill("", 6) : String[],
+                             Vector{_AnimationBinding}[], named)
+    for (i, object) in enumerate(group.objects)
+        push!(comp.group_members,
+              i <= group.n_cached_objects ? _AnimationBinding[] :
+                                            _group_member_bindings(comp, object))
+    end
+    return comp
+end
+
+function _group_subscribe!(group::AnimationObjectGroup, comp::_AnimationBinding)
+    push!(group.subscribers, comp)
+    name = String(comp.property)
+    name in group.paths || push!(group.paths, name)
+    return nothing
+end
+
+function _group_unsubscribe!(group::AnimationObjectGroup, comp::_AnimationBinding)
+    k = findfirst(b -> b === comp, group.subscribers)
+    k === nothing || deleteat!(group.subscribers, k)
+    return nothing
+end
+
+# Composite.getValue: the first active member's value.
+function _binding_get!(group::AnimationObjectGroup, b::_AnimationBinding)
+    first = group.n_cached_objects + 1
+    first <= length(b.group_members) || return nothing
+    members = b.group_members[first]
+    isempty(members) || _binding_get!(members[1].node, members[1])
+    return nothing
+end
+
+# Composite.setValue: every active member, from the same region.
+function _binding_set!(group::AnimationObjectGroup, b::_AnimationBinding)
+    o = b.apply_offset
+    members = b.group_members
+    for i in (group.n_cached_objects + 1):length(members)
+        for mb in members[i]
+            mb.apply_offset = o
+            _binding_set!(mb.node, mb)
+        end
+    end
+    return nothing
+end
+
+# restoreOriginalState through the Composite: the first active member's
+# original, written to every active member.
+function _group_restore_original!(group::AnimationObjectGroup, b::_AnimationBinding)
+    members = b.group_members
+    first = group.n_cached_objects + 1
+    first <= length(members) || return nothing
+    reference = isempty(members[first]) ? nothing : members[first][1]
+    for i in first:length(members), mb in members[i]
+        if reference !== nothing
+            mb.original_vector = reference.original_vector
+            mb.original_rotation = reference.original_rotation
+        end
+        _binding_restore_original!(mb)
+    end
     return nothing
 end
 
@@ -11508,12 +12451,22 @@ _binding_matches(b::_AnimationBinding, spec::_BindingSpec) =
 # mixer's existing PropertyMixer or a new one. New bindings are read once
 # (so an unreadable property fails here) and join the mixer only after every
 # track of the clip has bound.
-function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
+function _bind_action_tracks!(mixer::AnimationActionMixer,
+                              tracks::Vector{AbstractKeyframeTrack},
+                              clip::AnimationClip, root)
     added = _AnimationBinding[]
     track_bindings = Vector{_AnimationBinding}[]
-    for tr in clip.tracks
+    for (i, tr) in enumerate(tracks)
         bound = _AnimationBinding[]
-        for spec in _track_binding_specs(tr)
+        specs = _track_binding_specs(tr)
+        # A name-based track on a group root binds once for the whole group
+        # (three.js PropertyBinding.Composite).
+        group_track = root isa AnimationObjectGroup ? clip.tracks[i] : nothing
+        if group_track isa NamedKeyframeTrack
+            _, _, _, kind, stride = specs[1]
+            specs = _BindingSpec[(root, Symbol(group_track.name), 0, kind, stride)]
+        end
+        for spec in specs
             k = findfirst(b -> _binding_matches(b, spec), mixer.bindings)
             b = k === nothing ? nothing : mixer.bindings[k]
             if b === nothing
@@ -11522,10 +12475,13 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
             end
             if b === nothing
                 node, property, component, kind, stride = spec
-                b = _AnimationBinding(node, property, component, kind, stride,
+                b = group_track isa NamedKeyframeTrack ?
+                    _group_composite_binding(root, group_track, kind, stride) :
+                    _AnimationBinding(node, property, component, kind, stride,
                                       zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
                                       nothing, AbstractKeyframeTrack[],
-                                      kind == _BINDING_STRING ? fill("", 6) : String[])
+                                      kind == _BINDING_STRING ? fill("", 6) : String[],
+                                      Vector{_AnimationBinding}[], nothing)
                 _binding_get!(node, b)
                 push!(added, b)
             end
@@ -11539,6 +12495,7 @@ function _bind_action_tracks!(mixer::AnimationActionMixer, clip::AnimationClip)
     for b in added
         push!(mixer.bindings, b)
         b.cache_index = length(mixer.bindings)
+        b.node isa AnimationObjectGroup && _group_subscribe!(b.node, b)
     end
     for bound in track_bindings, b in bound
         b.reference_count += 1
@@ -11599,6 +12556,7 @@ function _remove_inactive_binding!(mixer::AnimationActionMixer, b::_AnimationBin
     bindings[index] = last_inactive
     pop!(bindings)
     b.cache_index = 0
+    b.node isa AnimationObjectGroup && _group_unsubscribe!(b.node, b)
     return nothing
 end
 
@@ -11966,7 +12924,7 @@ function _action_update!(action::_MixerAction, time::Float64, delta::Float64,
     if weight > 0
         action.sample_time = clip_time
         additive = action.blend_mode === :additive
-        tracks = action.clip.tracks
+        tracks = action.tracks
         for j in eachindex(tracks)
             action.track_index = j
             _action_sample!(tracks[j], action)
@@ -12068,6 +13026,7 @@ end
     mixer_clip_action(mixer, clip; root=nothing, blend_mode=clip.blend_mode) -> AnimationAction
     mixer_clip_action(mixer, name::AbstractString; root=nothing, blend_mode=nothing)
         -> Union{AnimationAction,Nothing}
+    mixer_clip_action(mixer, clip_or_name, root; blend_mode=nothing)
 
 The action that plays `clip` on `mixer` for `root` (three.js
 `AnimationMixer.clipAction(clip, optionalRoot, blendMode)`; `root=nothing`
@@ -12082,14 +13041,27 @@ Given a `name`, the clip is the first clip of that name in the root's
 vector such as a `GLTFAsset`), as three.js `AnimationClip.findByName` looks it
 up; without a matching clip the result is `nothing`, as three.js returns
 `null`. `blend_mode=nothing` takes the found clip's blend mode. A name with
-neither `root` nor a mixer root throws `ArgumentError`.
+neither `root` nor a mixer root throws `ArgumentError`. The three-argument
+form passes `root` positionally, as `clipAction(clip, root)` does.
+
+A clip with name-based tracks ([`NamedKeyframeTrack`](@ref)) is bound against
+`root`, or the mixer's root when `root` is `nothing`, with
+[`clip_bind`](@ref), as three.js binds an action's tracks against its root;
+the action keeps `clip` (it is cached under that clip and root) and plays the
+bound tracks. A track that does not bind, and a name-based clip without a root
+object, throw `ArgumentError` (three.js logs an error and leaves the track
+without effect). An [`AnimationObjectGroup`](@ref) root binds each name-based
+track against every member of the group, and the action drives them all.
 """
 function mixer_clip_action(mixer::AnimationActionMixer, clip::AnimationClip;
                            root=nothing, blend_mode::Symbol=clip.blend_mode)
     mode = _animation_blend_mode(blend_mode)
     existing = mixer_existing_action(mixer, clip; root=root)
     existing !== nothing && existing.blend_mode === mode && return existing
-    track_bindings = _bind_action_tracks!(mixer, clip)
+    r = root === nothing ? mixer.root : root
+    tracks = r isa AnimationObjectGroup ? _group_sampler_tracks(clip, r) :
+        _mixer_bound_clip(clip, r, "mixer_clip_action").tracks
+    track_bindings = _bind_action_tracks!(mixer, tracks, clip, r)
     n = length(clip.tracks)
     flat = _AnimationBinding[]
     for bound in track_bindings
@@ -12103,10 +13075,17 @@ function mixer_clip_action(mixer::AnimationActionMixer, clip::AnimationClip;
                           # ZeroCurvatureEnding until its first time step.
                           :zero_curvature, :zero_curvature, 0.0, 0, zeros(Int, n),
                           fill(:zero_curvature, n), fill(:zero_curvature, n),
-                          track_bindings, flat, [Float64[] for _ in 1:n])
+                          track_bindings, flat, [Float64[] for _ in 1:n], tracks)
     _add_inactive_action!(mixer, action)
     return action
 end
+
+mixer_clip_action(mixer::AnimationActionMixer, clip::Union{AnimationClip,AbstractString},
+                  root; blend_mode=nothing) =
+    clip isa AnimationClip ?
+        mixer_clip_action(mixer, clip; root=root,
+                          blend_mode=blend_mode === nothing ? clip.blend_mode : blend_mode) :
+        mixer_clip_action(mixer, clip; root=root, blend_mode=blend_mode)
 
 function mixer_clip_action(mixer::AnimationActionMixer, name::AbstractString;
                            root=nothing, blend_mode::Union{Symbol,Nothing}=nothing)
@@ -12363,7 +13342,8 @@ function action_play!(action::_MixerAction)
     mixer = action.mixer
     if action.cache_index == 0
         # AnimationMixer._activateAction: rebind a forgotten action.
-        track_bindings = _bind_action_tracks!(mixer, action.clip)
+        track_bindings = _bind_action_tracks!(mixer, action.tracks, action.clip,
+                                              _action_root_key(action))
         flat = _AnimationBinding[]
         for bound in track_bindings
             append!(flat, bound)
