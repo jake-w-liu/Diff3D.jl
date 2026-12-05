@@ -259,7 +259,7 @@ function _with_vertex_color(m::PointsMaterial, vc::Color3)
 end
 function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    _carry_material_state(MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
+    _carry_added_material_fields(_carry_material_state(MeshBasicMaterial(color=_modulate(m.color, vc), opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
                       side=m.side, map=m.map, alpha_map=m.alpha_map,
                       ao_map=m.ao_map, light_map=m.light_map,
@@ -269,14 +269,13 @@ function _with_vertex_color(m::MeshBasicMaterial, vc::Color3)
                       alpha_test=m.alpha_test, depth_test=m.depth_test,
                       depth_write=m.depth_write,
                       clipping_planes=m.clipping_planes,
-                      blending=m.blending, envmap=m.envmap, env_map_rotation=m.env_map_rotation, combine=m.combine,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash,
-                      specular_map=m.specular_map), m)
+                      envmap_mode=m.envmap_mode, alpha_hash=m.alpha_hash), m), m)
 end
 function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    _carry_material_state(MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshLambertMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                         opacity=m.opacity, transparent=m.transparent,
                         wireframe=m.wireframe, side=m.side,
                         map=m.map, normal_map=m.normal_map,
@@ -295,13 +294,13 @@ function _with_vertex_color(m::MeshLambertMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending, envmap=m.envmap, env_map_rotation=m.env_map_rotation, combine=m.combine,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode, specular_map=m.specular_map), m)
+                      envmap_mode=m.envmap_mode), m), m)
 end
 function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    _carry_material_state(MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
+    _carry_added_material_fields(_carry_material_state(MeshPhongMaterial(color=_modulate(m.color, vc), specular=m.specular,
                       emissive=m.emissive, shininess=m.shininess,
                       glossiness=m.glossiness,
                       opacity=m.opacity, transparent=m.transparent,
@@ -322,20 +321,20 @@ function _with_vertex_color(m::MeshPhongMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending, envmap=m.envmap, env_map_rotation=m.env_map_rotation, combine=m.combine,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode), m)
+                      envmap_mode=m.envmap_mode), m), m)
 end
 function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    _carry_material_state(MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshStandardMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          opacity=m.opacity, transparent=m.transparent, side=m.side,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          alpha_map=m.alpha_map, ao_map=m.ao_map,
                          emissive_map=m.emissive_map, vertex_colors=m.vertex_colors,
-                         alpha_test=m.alpha_test, envmap=m.envmap, env_map_rotation=m.env_map_rotation,
+                         alpha_test=m.alpha_test, envmap=m.envmap,
                          light_map=m.light_map, emissive_intensity=m.emissive_intensity,
                          ao_map_intensity=m.ao_map_intensity,
                          light_map_intensity=m.light_map_intensity,
@@ -347,12 +346,12 @@ function _with_vertex_color(m::MeshStandardMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending), m)
+                      blending=m.blending), m), m)
 end
 
 function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
     g = clamp(Float64(glossiness), 0.0, 1.0)
-    _carry_material_state(MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshPhongMaterial(color=m.color, specular=specular, emissive=m.emissive,
                       shininess=_phong_shininess_from_glossiness(g),
                       glossiness=g, opacity=m.opacity,
                       transparent=m.transparent, wireframe=m.wireframe,
@@ -372,9 +371,9 @@ function _phong_with_maps(m::MeshPhongMaterial, specular::Color3, glossiness)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending, envmap=m.envmap, env_map_rotation=m.env_map_rotation, combine=m.combine,
+                      blending=m.blending, envmap=m.envmap, combine=m.combine,
                       reflectivity=m.reflectivity, refraction_ratio=m.refraction_ratio,
-                      envmap_mode=m.envmap_mode), m)
+                      envmap_mode=m.envmap_mode), m), m)
 end
 
 function _apply_phong_maps(m::MeshPhongMaterial, specular_map, glossiness_map, u, v)
@@ -413,11 +412,11 @@ function _phong_mapped_terms(m::MeshPhongMaterial, specular_map, glossiness_map,
 end
 function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
     _is_identity_vertex_color(vc) && return m
-    _carry_material_state(MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
+    _carry_added_material_fields(_carry_material_state(MeshPhysicalMaterial(color=_modulate(m.color, vc), emissive=m.emissive,
                          metalness=m.metalness, roughness=m.roughness,
                          clearcoat=m.clearcoat, clearcoat_roughness=m.clearcoat_roughness,
                          transmission=m.transmission, ior=m.ior, opacity=m.opacity,
-                         transparent=m.transparent, side=m.side, envmap=m.envmap, env_map_rotation=m.env_map_rotation,
+                         transparent=m.transparent, side=m.side, envmap=m.envmap,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          ao_map=m.ao_map, emissive_map=m.emissive_map, alpha_map=m.alpha_map,
@@ -460,7 +459,7 @@ function _with_vertex_color(m::MeshPhysicalMaterial, vc::Color3)
                       displacement_scale=m.displacement_scale,
                       displacement_bias=m.displacement_bias,
                       alpha_hash=m.alpha_hash,
-                      blending=m.blending), m)
+                      blending=m.blending), m), m)
 end
 
 # Per-face average of the three vertices' RGB colors from the geometry's :color
@@ -630,20 +629,20 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                 m.roughness * _sample_texture_unit_channel(roughness_map, u, v, 2)
     metalness = metalness_map === nothing ? m.metalness :
                 m.metalness * _sample_texture_unit_channel(metalness_map, u, v, 3)
-    MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, opacity=m.opacity, transparent=m.transparent,
                           side=m.side, map=m.map, normal_map=m.normal_map,
                           normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          alpha_map=m.alpha_map, ao_map=m.ao_map, emissive_map=m.emissive_map,
                          vertex_colors=m.vertex_colors, alpha_test=m.alpha_test,
-                         envmap=m.envmap, env_map_rotation=m.env_map_rotation, light_map=m.light_map,
+                         envmap=m.envmap, light_map=m.light_map,
                          emissive_intensity=m.emissive_intensity,
                          ao_map_intensity=m.ao_map_intensity,
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, u, v, u2, v2)
     ru, rv = roughness_map === nothing ? (u, v) : _map_uv(roughness_map, u, v, u2, v2)
@@ -652,20 +651,20 @@ function _apply_pbr_maps(m::MeshStandardMaterial, roughness_map, metalness_map, 
                 m.roughness * _sample_texture_unit_channel(roughness_map, ru, rv, 2)
     metalness = metalness_map === nothing ? m.metalness :
                 m.metalness * _sample_texture_unit_channel(metalness_map, mu, mv, 3)
-    MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshStandardMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, opacity=m.opacity, transparent=m.transparent,
                          side=m.side, map=m.map, normal_map=m.normal_map,
                          normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          alpha_map=m.alpha_map, ao_map=m.ao_map, emissive_map=m.emissive_map,
                          vertex_colors=m.vertex_colors, alpha_test=m.alpha_test,
-                         envmap=m.envmap, env_map_rotation=m.env_map_rotation, light_map=m.light_map,
+                         envmap=m.envmap, light_map=m.light_map,
                          emissive_intensity=m.emissive_intensity,
                          ao_map_intensity=m.ao_map_intensity,
                          light_map_intensity=m.light_map_intensity,
                          env_map_intensity=m.env_map_intensity,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _standard_mapped_terms(m::MeshStandardMaterial, roughness_map, metalness_map,
                                 u, v, u2, v2)
@@ -705,10 +704,10 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
         Color3(m.specular_color.r * c.r, m.specular_color.g * c.g, m.specular_color.b * c.b)
     end
     anisotropy = m.anisotropy_map === nothing ? m.anisotropy : m.anisotropy * _sample_texture_unit_channel(m.anisotropy_map, u, v, 3)
-    MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                           roughness=roughness, clearcoat=clearcoat, clearcoat_roughness=clearcoat_roughness,
                           transmission=transmission, ior=m.ior, opacity=m.opacity,
-                          transparent=m.transparent, side=m.side, envmap=m.envmap, env_map_rotation=m.env_map_rotation,
+                          transparent=m.transparent, side=m.side, envmap=m.envmap,
                           map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
                           roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                           ao_map=m.ao_map, emissive_map=m.emissive_map, alpha_map=m.alpha_map,
@@ -744,7 +743,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
                           attenuation_distance=m.attenuation_distance,
                          attenuation_color=m.attenuation_color,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, u, v, u2, v2)
     uv_for(tex) = tex === nothing ? (u, v) : _map_uv(tex, u, v, u2, v2)
@@ -782,11 +781,11 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
         Color3(m.specular_color.r * c.r, m.specular_color.g * c.g, m.specular_color.b * c.b)
     end
     anisotropy = m.anisotropy_map === nothing ? m.anisotropy : m.anisotropy * _sample_texture_unit_channel(m.anisotropy_map, au, av, 3)
-    MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
+    _carry_added_material_fields(MeshPhysicalMaterial(color=m.color, emissive=m.emissive, metalness=metalness,
                          roughness=roughness, clearcoat=clearcoat,
                          clearcoat_roughness=clearcoat_roughness,
                          transmission=transmission, ior=m.ior, opacity=m.opacity,
-                         transparent=m.transparent, side=m.side, envmap=m.envmap, env_map_rotation=m.env_map_rotation,
+                         transparent=m.transparent, side=m.side, envmap=m.envmap,
                          map=m.map, normal_map=m.normal_map, normal_scale=m.normal_scale,
                          roughness_map=m.roughness_map, metalness_map=m.metalness_map,
                          ao_map=m.ao_map, emissive_map=m.emissive_map, alpha_map=m.alpha_map,
@@ -822,7 +821,7 @@ function _apply_pbr_maps(m::MeshPhysicalMaterial, roughness_map, metalness_map, 
                          attenuation_distance=m.attenuation_distance,
                          attenuation_color=m.attenuation_color,
                          depth_test=m.depth_test, depth_write=m.depth_write,
-                         clipping_planes=m.clipping_planes)
+                         clipping_planes=m.clipping_planes), m)
 end
 
 # MeshPhysicalMaterial scalars after their texture maps (or the material's own
@@ -1037,20 +1036,20 @@ function _mapped_environment_contribution(
     env_albedo = use_surface_color ?
         _modulate(material.color, surface_color) : eff_mat.color
     if mapped_kind == 2
-        return _envmap_reflection(
-            env_map, normal, view_dir, env_albedo,
-            standard_metalness, standard_roughness, material) *
+        return _material_envmap_reflection(
+            material, env_map, normal, view_dir, env_albedo,
+            standard_metalness, standard_roughness) *
             material.env_map_intensity
     elseif mapped_kind == 3
-        return _envmap_reflection(
-            env_map, normal, view_dir, env_albedo,
+        return _material_envmap_reflection(
+            material, env_map, normal, view_dir, env_albedo,
             physical_terms.metalness,
-            _physical_mapped_roughness(physical_terms), material) *
+            _physical_mapped_roughness(physical_terms)) *
             material.env_map_intensity
     end
-    return _envmap_reflection(
-        env_map, normal, view_dir, env_albedo,
-        eff_mat.metalness, eff_mat.roughness, material) *
+    return _material_envmap_reflection(
+        material, env_map, normal, view_dir, env_albedo,
+        eff_mat.metalness, eff_mat.roughness) *
         _material_scalar(eff_mat, :env_map_intensity)
 end
 
@@ -1882,11 +1881,15 @@ end
 # CPU shading instead of always sampling the sharp base face.
 # `view_dir` points from the surface toward the camera, so the incident ray is
 # `-view_dir`; its reflection about `normal` is `2(N·V)N - V`.
+# `rotation` is the material's envMapRotation as `_env_map_rotation_matrix`
+# gives it, or `nothing`; `_material_envmap_reflection` passes it only for a
+# non-zero rotation, so unrotated materials make the same call as before.
 function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
-                            albedo::Color3, metalness, roughness, material=nothing)
+                            albedo::Color3, metalness, roughness,
+                            rotation::Union{Nothing,NTuple{9,Float64}}=nothing)
     ndotv = dot(normal, view_dir)
     refl = normal * (2 * ndotv) - view_dir            # mirror reflection direction
-    refl = _env_map_rotate(material, refl)
+    rotation === nothing || (refl = _env_map_apply(rotation, refl))
     max_lod = maximum(length(face.mipmaps) for face in env.faces)
     env_c = if max_lod > 0
         lod = clamp(Float64(roughness), 0.0, 1.0) * max_lod
@@ -1906,6 +1909,17 @@ function _envmap_reflection(env::CubeTexture, normal::Vec3, view_dir::Vec3,
     Color3(env_c.r * Fr * spec_scale,
            env_c.g * Fg * spec_scale,
            env_c.b * Fb * spec_scale)
+end
+
+@inline function _material_envmap_reflection(material, env, normal, view_dir,
+                                             albedo, metalness, roughness)
+    hasfield(typeof(material), :env_map_rotation) ||
+        return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness)
+    rotation = getfield(material, :env_map_rotation)::Euler{Float64}
+    _env_map_rotation_active(rotation) ||
+        return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness)
+    return _envmap_reflection(env, normal, view_dir, albedo, metalness, roughness,
+                              _env_map_rotation_matrix(rotation))
 end
 
 # The material's environment cube map (MeshStandard/Physical and, combined by

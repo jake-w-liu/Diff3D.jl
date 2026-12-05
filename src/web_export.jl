@@ -6698,6 +6698,7 @@ function _web_material_env_map_rotation(mat)
     mat isa AbstractMaterial && hasfield(typeof(mat), :env_map_rotation) || return nothing
     _envmap_field(mat) === nothing && return nothing
     rotation = mat.env_map_rotation
+    _check_stored_env_map_rotation(rotation)
     _env_map_rotation_active(rotation) || return nothing
     return _env_map_rotation_matrix(rotation)
 end

@@ -147,6 +147,11 @@ end
         @test old.specular_map === nothing
     end
     @test clone(basic).specular_map === map && clone(lambert).specular_map === map
+    # A per-fragment vertex-colour rebuild keeps the specular map.
+    for mat in (basic, lambert)
+        rebuilt = Diff3D._with_vertex_color(mat, Color3(0.5, 0.25, 0.75))
+        @test rebuilt.specular_map === map && rebuilt.color != mat.color
+    end
     # glTF has no specular-map slot (GLTFExporter.js writes none).
     for mat in (basic, lambert)
         scene = Scene()
@@ -310,6 +315,30 @@ end
         source = M(color=Color3(0.2, 0.3, 0.4))
         old = M(ntuple(i -> getfield(source, i), n)...)
         @test all(i -> isequal(getfield(old, i), getfield(source, i)), 1:fieldcount(M))
+        # The full positional constructor stores the field as given; renderers
+        # reject anything but a finite Euler{Float64}.
+        bad = M(ntuple(i -> getfield(source, i), n)..., (0.1, 0.2, 0.3))
+        @test_throws ArgumentError render!(RenderTarget(8, 8), _mm_plane_scene(bad), _mm_camera())
+        bad_scene = Scene()
+        add!(bad_scene, Mesh(BoxGeometry(), bad))
+        @test_throws ArgumentError save_gltf(tempname() * ".glb", bad_scene)
+        @test_throws ArgumentError save_webgl_html(tempname() * ".html",
+            [WebGLExportCase("c", "C", "", bad_scene; camera=_mm_camera())]; chrome=false)
+        # A per-fragment rebuild (vertex colours) keeps the rotation.
+        rebuilt = Diff3D._with_vertex_color(M(env_map_rotation=Euler(0.0, 0.5, 0.0, :YXZ)),
+                                            Color3(0.5, 0.25, 0.75))
+        @test rebuilt.env_map_rotation == Euler(0.0, 0.5, 0.0, :YXZ)
+        # So do the per-texel rebuilds of the mapped PBR and Phong paths.
+        rotated = M(env_map_rotation=Euler(0.0, 0.5, 0.0, :YXZ))
+        if M <: Union{MeshStandardMaterial,MeshPhysicalMaterial}
+            @test Diff3D._apply_pbr_maps(rotated, nothing, nothing, 0.5, 0.5).env_map_rotation ==
+                  rotated.env_map_rotation
+            @test Diff3D._apply_pbr_maps(rotated, nothing, nothing, 0.5, 0.5, 0.5, 0.5).env_map_rotation ==
+                  rotated.env_map_rotation
+        elseif M === MeshPhongMaterial
+            @test Diff3D._phong_with_maps(rotated, Color3(0.2, 0.2, 0.2), 1.0).env_map_rotation ==
+                  rotated.env_map_rotation
+        end
         # glTF has no environment-map rotation (GLTFExporter.js writes none);
         # an unrotated material still exports.
         scene = Scene()
