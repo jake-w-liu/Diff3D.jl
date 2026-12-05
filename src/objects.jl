@@ -1639,35 +1639,54 @@ end
     return _checked_render_order(value, nameof(typeof(obj)))
 end
 
+# Whether the nearest Group above `root` has a render order other than 0 (NaN
+# included); drawables collected under `root` without a nearer Group inherit it.
+function _ancestor_group_order_nonzero(root::AbstractObject3D)
+    parent = get_parent(root)
+    while parent !== nothing
+        parent isa Group && return !(parent.render_order == 0.0)
+        parent = get_parent(parent)
+    end
+    return false
+end
+
 # A posed-skin render proxy has no parent; it records its source's group order.
-@inline function _render_group_order(obj::AbstractObject3D)
+# `group_orders = false` asserts that no Group which could be the object's
+# nearest has an order other than 0 (the frame's drawable collection records
+# this), so the group order is 0 without the walk to the ancestors.
+@inline function _render_group_order(obj::AbstractObject3D, group_orders::Bool=true)
     if obj isa Mesh
         group = obj._render_group_order
         group === nothing || return _checked_render_order(group, :Mesh)
     end
-    return _ancestor_group_order(obj)
+    return group_orders ? _ancestor_group_order(obj) : 0.0
 end
 
-@inline _render_order_key_of(obj::AbstractObject3D) =
-    (_render_group_order(obj), _node_render_order(obj))
+@inline _render_order_key_of(obj::AbstractObject3D, group_orders::Bool=true) =
+    (_render_group_order(obj, group_orders), _node_render_order(obj))
 
 # Drawable lists such as render!'s primitives are abstractly typed; branching
 # over the drawable types keeps the key tuple from being boxed by a dynamic
 # call per object.
-@inline function _render_order_key(obj::AbstractObject3D)
-    obj isa Mesh && return _render_order_key_of(obj)
-    obj isa InstancedMesh && return _render_order_key_of(obj)
-    obj isa Sprite && return _render_order_key_of(obj)
-    obj isa LineObject && return _render_order_key_of(obj)
-    obj isa LineSegments && return _render_order_key_of(obj)
-    obj isa LineLoop && return _render_order_key_of(obj)
-    obj isa PointsObject && return _render_order_key_of(obj)
-    obj isa SkinnedMesh && return _render_order_key_of(obj)
-    return _render_order_key_of(obj)::NTuple{2,Float64}
+@inline function _render_order_key_in(obj::AbstractObject3D, group_orders::Bool)
+    obj isa Mesh && return _render_order_key_of(obj, group_orders)
+    obj isa InstancedMesh && return _render_order_key_of(obj, group_orders)
+    obj isa Sprite && return _render_order_key_of(obj, group_orders)
+    obj isa LineObject && return _render_order_key_of(obj, group_orders)
+    obj isa LineSegments && return _render_order_key_of(obj, group_orders)
+    obj isa LineLoop && return _render_order_key_of(obj, group_orders)
+    obj isa PointsObject && return _render_order_key_of(obj, group_orders)
+    obj isa SkinnedMesh && return _render_order_key_of(obj, group_orders)
+    return _render_order_key_of(obj, group_orders)::NTuple{2,Float64}
 end
+
+@inline _render_order_key(obj::AbstractObject3D) = _render_order_key_in(obj, true)
 
 @inline _render_order_key(obj::AbstractObject3D, sorted::Bool) =
     sorted ? _render_order_key(obj) : (0.0, 0.0)
+
+@inline _render_order_key(obj::AbstractObject3D, sorted::Bool, group_orders::Bool) =
+    sorted ? _render_order_key_in(obj, group_orders) : (0.0, 0.0)
 
 const _DEFAULT_RENDER_ORDER_KEYS = Float64[]
 
@@ -1694,21 +1713,23 @@ function _insert_render_order_key!(keys::Vector{Float64}, count::Int,
     return count + 1
 end
 
-function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects)
+function _collect_render_order_keys!(keys::Vector{Float64}, count::Int, objects,
+                                     group_orders::Bool=true)
     @inbounds for object in objects
-        count = _insert_render_order_key!(keys, count, _render_order_key(object))
+        count = _insert_render_order_key!(keys, count,
+                                          _render_order_key_in(object, group_orders))
     end
     return count
 end
 
 # A function barrier for abstractly typed object lists: a dynamically dispatched
 # call that returned the key tuple would box it for every object.
-@noinline _has_nonzero_render_order(object::AbstractObject3D) =
-    _render_order_key(object) != (0.0, 0.0)
+@noinline _has_nonzero_render_order(object::AbstractObject3D, group_orders::Bool=true) =
+    _render_order_key_in(object, group_orders) != (0.0, 0.0)
 
-function _has_render_order(objects)
+function _has_render_order(objects, group_orders::Bool=true)
     @inbounds for object in objects
-        _has_nonzero_render_order(object) && return true
+        _has_nonzero_render_order(object, group_orders) && return true
     end
     return false
 end
@@ -1718,21 +1739,32 @@ Distinct `(group order, render order)` keys of the drawables in ascending
 order, as `(count, keys)` with key `i` at `keys[2i-1:2i]`. Scenes whose keys are
 all zero return `(1, _DEFAULT_RENDER_ORDER_KEYS)` without touching `scratch`;
 `scratch === nothing` allocates only when a non-zero key exists.
+
+`group_orders = false` records that no Group which could be a drawable's
+nearest has an order other than 0 (`_collect_render_drawables_worlds_into!`
+returns this), so every key is found without walking the drawable's
+ancestors. With more than one key, `keys[2count+1]` keeps the flag (1.0 when
+the walk is needed) for `_in_render_order_bucket`.
 """
 function _render_order_buckets(scratch::Union{Nothing,Vector{Float64}},
-                               meshes, instanced, primitives=())
-    (_has_render_order(meshes) || _has_render_order(instanced) ||
-     _has_render_order(primitives)) || return (1, _DEFAULT_RENDER_ORDER_KEYS)
+                               meshes, instanced, primitives=(),
+                               group_orders::Bool=true)
+    (_has_render_order(meshes, group_orders) || _has_render_order(instanced, group_orders) ||
+     _has_render_order(primitives, group_orders)) || return (1, _DEFAULT_RENDER_ORDER_KEYS)
     keys = scratch === nothing ? Float64[] : scratch
-    count = _collect_render_order_keys!(keys, 0, meshes)
-    count = _collect_render_order_keys!(keys, count, instanced)
-    count = _collect_render_order_keys!(keys, count, primitives)
+    count = _collect_render_order_keys!(keys, 0, meshes, group_orders)
+    count = _collect_render_order_keys!(keys, count, instanced, group_orders)
+    count = _collect_render_order_keys!(keys, count, primitives, group_orders)
+    length(keys) < 2count + 1 && resize!(keys, 2count + 1)
+    @inbounds keys[2count + 1] = group_orders ? 1.0 : 0.0
     return (count, keys)
 end
 
 @inline _in_render_order_bucket(obj::AbstractObject3D, keys::Vector{Float64},
                                 bucket::Int, count::Int) =
-    count == 1 || @inbounds(_render_order_key(obj) == (keys[2bucket - 1], keys[2bucket]))
+    count == 1 ||
+    @inbounds(_render_order_key_in(obj, keys[2count + 1] != 0.0) ==
+              (keys[2bucket - 1], keys[2bucket]))
 
 # ========================== clone / copy ==========================
 # three.js Object3D.copy (src/core/Object3D.js:1605-1652) copies the name,
