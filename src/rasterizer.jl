@@ -1371,36 +1371,31 @@ end
                     standard_metalness = 0.0
                     standard_roughness = 0.0
                     physical_terms = _PHYSICAL_MAPPED_TERMS_ZERO
+                    # The environment term takes the material's roughness without
+                    # geometryRoughness: the CPU image-based term (`_envmap_reflection`)
+                    # is not three.js's PMREM/DFG one and dims with roughness where
+                    # three.js's does not (a mirror metal under a uniform environment is
+                    # roughness-independent there), so geometryRoughness moved it away
+                    # from three.js r186 (audit3c_scene_environment.jl's oracles).
                     if material isa MeshStandardMaterial &&
-                       (has_roughness || has_metalness ||
-                        (geo_g > 0 && !has_physical_pbr))
+                       (has_roughness || has_metalness)
                         standard_metalness, standard_roughness =
                             _standard_mapped_terms(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
-                        standard_roughness = _geometry_rough(standard_roughness, geo_g)
                         mapped_kind = 2
                     elseif material isa MeshPhysicalMaterial &&
                            (has_roughness || has_metalness ||
-                            has_physical_pbr || geo_g > 0)
-                        physical_terms = _with_geometry_roughness(
-                            _pixel_physical_terms(
-                                material,
-                                has_roughness || has_metalness || has_physical_pbr,
-                                roughness_map, metalness_map, u, v, u2, v2),
-                            geo_g)
+                            has_physical_pbr)
+                        physical_terms = _physical_mapped_terms(
+                            material, roughness_map, metalness_map,
+                            u, v, u2, v2)
                         mapped_kind = 3
                     elseif has_roughness || has_metalness ||
                            has_physical_pbr
                         env_material = _apply_pbr_maps(
                             material, roughness_map, metalness_map,
                             u, v, u2, v2)
-                        if geo_g > 0 && env_material isa MeshStandardMaterial
-                            standard_metalness = env_material.metalness
-                            standard_roughness =
-                                _geometry_rough(env_material.roughness, geo_g)
-                            mapped_kind = 2
-                        end
                     end
                     col = basic_env ?
                         _classic_env_combine_ray(
