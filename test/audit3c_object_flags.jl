@@ -504,3 +504,29 @@ end
     sprite.material = _OF.SpriteMaterial()
     @test render!(rt, sprite_scene, camera; shadows=true) === rt
 end
+
+@testset "A sprite receiving shadows with a ShadowMaterial raises in the export" begin
+    # shadow.glsl.js (ShadowMaterial) writes `opacity * (1.0 - getShadowMask())`
+    # and getShadowMask() reads `receiveShadow`, so three.js draws a receiving
+    # object's shadows with it whatever the object type. three.js r186 in
+    # headless Chromium (64x64, antialias off, orthographic view of a Line and
+    # of Points with a ShadowMaterial under a box casting a directional-light
+    # shadow): with receiveShadow the shadowed pixels read 255 (the line row
+    # 0 0 0 ... 255 x17 ... 0), without it every pixel reads 0. The viewer draws
+    # a sprite unlit, so it cannot draw those shadows and must not drop the flag.
+    camera = _of_flag_camera()
+    scene = Scene()
+    light = DirectionalLight(cast_shadow=true)
+    light.position = Vec3(0.0, 4.0, 2.0)
+    add!(scene, light)
+    sprite = _OF.Sprite(ShadowMaterial())
+    add!(scene, sprite)
+    path = tempname() * ".html"
+    case() = [WebGLExportCase("c", "C", "", scene; camera=camera)]
+    sprite.receive_shadow = true
+    @test_throws ArgumentError save_webgl_html(path, case(); chrome=false)
+    sprite.receive_shadow = false
+    save_webgl_html(path, case(); chrome=false)
+    @test isfile(path)
+    rm(path; force=true)
+end

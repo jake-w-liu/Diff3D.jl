@@ -172,7 +172,8 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
     `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
     one that receives shadows with a lit material (Lambert, Phong, Standard,
-    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    Physical or Toon, or a `ShadowMaterial`), which three.js would shade. `copy!`
+    and `clone` copy it.
     """,
     :PointsObject => """
         PointsObject(geometry, material; name="Points", cast_shadow=false, morph_target_influences, morph_target_names)
@@ -184,7 +185,8 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
     `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
     one that receives shadows with a lit material (Lambert, Phong, Standard,
-    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    Physical or Toon, or a `ShadowMaterial`), which three.js would shade. `copy!`
+    and `clone` copy it.
     """,
     :LineSegments => "Line object rendered as independent segment pairs; its `cast_shadow` and `receive_shadow` behave as `LineObject`'s.",
     :LineLoop => "Line object rendered as a closed polyline; its `cast_shadow` and `receive_shadow` behave as `LineObject`'s.",
@@ -202,7 +204,8 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
     `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
     one that receives shadows with a lit material (Lambert, Phong, Standard,
-    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    Physical or Toon, or a `ShadowMaterial`), which three.js would shade. `copy!`
+    and `clone` copy it.
     """,
     :Bone => "Scene-graph bone node used by `Skeleton` and `SkinnedMesh`.",
     :SkinnedMesh => "Mesh whose vertices are transformed by weighted skeleton bones, with optional morph-target influences and attached/detached bind matrices.",

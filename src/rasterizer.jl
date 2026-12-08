@@ -3345,14 +3345,15 @@ end
 
 # three.js applies a receiver's shadows only in the lit shaders
 # (lights_fragment_begin.glsl.js:97-197 reads `receiveShadow` in the Lambert,
-# Phong, Standard, Physical and Toon programs; the line, points and sprite
-# shaders have no shadow terms). The CPU renderers and the viewer draw lines,
-# points and sprites unlit, so a receiving one with a lit material cannot be
-# shaded as three.js shades it; with an unlit material its flag has no effect,
-# as in three.js.
+# Phong, Standard, Physical and Toon programs, and shadow.glsl.js's
+# getShadowMask() draws a ShadowMaterial's shadows on any object; the line,
+# points and sprite shaders have no shadow terms). The CPU renderers and the
+# viewer draw lines, points and sprites unlit, so a receiving one with such a
+# material cannot be shaded as three.js shades it; with an unlit material its
+# flag has no effect, as in three.js.
 const _ShadowReceivingMaterial = Union{MeshLambertMaterial,MeshPhongMaterial,
                                        MeshStandardMaterial,MeshPhysicalMaterial,
-                                       MeshToonMaterial}
+                                       MeshToonMaterial,ShadowMaterial}
 
 @inline _receives_lit_shadow(material) =
     material isa _ShadowReceivingMaterial ||
@@ -3364,8 +3365,10 @@ const _ShadowReceivingMaterial = Union{MeshLambertMaterial,MeshPhongMaterial,
     "applied as three.js applies them in the lit shaders; use receive_shadow = false " *
     "or an unlit material (LineBasicMaterial, PointsMaterial, SpriteMaterial)"))
 
+# These primitives keep `receive_shadow` in their Object3D state; reading it
+# there is a `Bool` (`getproperty` infers the union of all state properties).
 @inline function _check_receive_shadow_material(object, context)
-    object.receive_shadow && _object_material_visible(object) &&
+    _object_state_receive_shadow(object) && _object_material_visible(object) &&
         _receives_lit_shadow(object.material) &&
         _throw_primitive_receive_shadow(object, context)
     return nothing
