@@ -483,104 +483,6 @@ end
         _mean3_scaled(d[b1+3], d[b2+3], d[b3+3]))
 end
 
-# Perturb a face normal by a tangent-space normal map. The tangent frame is
-# derived from the triangle's world positions and UV gradients (standard
-# tangent-from-UV), then the sampled normal `2·texel-1` is rotated into world.
-function _normal_map_tangent_seed(p1::Vec3, p2::Vec3, p3::Vec3, uv1, uv2, uv3)
-    e1 = p2 - p1; e2 = p3 - p1
-    du1 = uv2[1]-uv1[1]; dv1 = uv2[2]-uv1[2]
-    du2 = uv3[1]-uv1[1]; dv2 = uv3[2]-uv1[2]
-    z = zero(e1.x + e1.y + e1.z + du1 + dv1 + du2 + dv2)
-    fallback = Vec3(z, z, z)
-    det = du1*dv2 - du2*dv1
-    abs(det) < 1e-12 && return false, fallback, z
-    r = 1.0 / det
-    T = (e1*dv2 - e2*dv1) * r
-    tl = norm(T); tl < 1e-12 && return false, fallback, z
-    return true, T / tl, sign(det)
-end
-
-function _normal_map_tangent_seed(
-        p1::Vec3{Float64}, p2::Vec3{Float64}, p3::Vec3{Float64},
-        uv1::NTuple{2,Float64}, uv2::NTuple{2,Float64},
-        uv3::NTuple{2,Float64})
-    e1 = p2 - p1
-    e2 = p3 - p1
-    du1 = uv2[1] - uv1[1]
-    dv1 = uv2[2] - uv1[2]
-    du2 = uv3[1] - uv1[1]
-    dv2 = uv3[2] - uv1[2]
-    det = du1 * dv2 - du2 * dv1
-    fallback = Vec3(0.0, 0.0, 0.0)
-    if isfinite(det) && abs(det) >= 1e-12
-        tangent = (e1 * dv2 - e2 * dv1) * (1.0 / det)
-        tangent_length = norm(tangent)
-        if isfinite(tangent_length) &&
-           isfinite(tangent.x) && isfinite(tangent.y) &&
-           isfinite(tangent.z) && tangent_length >= 1e-12
-            return true, tangent / tangent_length, sign(det)
-        end
-    end
-
-    # Extreme finite positions or UVs can overflow the ordinary determinant
-    # and tangent products even when their normalized tangent is well-defined.
-    # Retain each product as a mantissa and binary exponent until the final
-    # unit direction is formed.
-    edge1 = _float_vector_difference(p1, p2)
-    edge2 = _float_vector_difference(p1, p3)
-    du1_rep = _float_difference_representation(uv1[1], uv2[1])
-    dv1_rep = _float_difference_representation(uv1[2], uv2[2])
-    du2_rep = _float_difference_representation(uv1[1], uv3[1])
-    dv2_rep = _float_difference_representation(uv1[2], uv3[2])
-    determinant = _float_representation_add(
-        _float_representation_multiply(du1_rep, dv2_rep),
-        _float_representation_negate(
-            _float_representation_multiply(du2_rep, dv1_rep)),
-    )
-    determinant.nonzero ||
-        return false, fallback, 0.0
-    determinant_value = _float_representation_value(determinant)
-    abs(determinant_value) < 1e-12 &&
-        return false, fallback, 0.0
-
-    tangent = ntuple(3) do axis
-        _float_representation_add(
-            _float_representation_multiply(edge1[axis], dv2_rep),
-            _float_representation_negate(
-                _float_representation_multiply(edge2[axis], dv1_rep)),
-        )
-    end
-    tangent_exponent = typemin(Int)
-    for component in tangent
-        component.nonzero &&
-            (tangent_exponent = max(
-                tangent_exponent, component.exponent))
-    end
-    tangent_exponent == typemin(Int) &&
-        return false, fallback, 0.0
-    scaled_tangent = Vec3(
-        tangent[1].nonzero ? ldexp(
-            tangent[1].mantissa,
-            tangent[1].exponent - tangent_exponent) : 0.0,
-        tangent[2].nonzero ? ldexp(
-            tangent[2].mantissa,
-            tangent[2].exponent - tangent_exponent) : 0.0,
-        tangent[3].nonzero ? ldexp(
-            tangent[3].mantissa,
-            tangent[3].exponent - tangent_exponent) : 0.0,
-    )
-    scaled_length = norm(scaled_tangent)
-    tangent_length = ldexp(
-        scaled_length / abs(determinant.mantissa),
-        tangent_exponent - determinant.exponent)
-    tangent_length < 1e-12 &&
-        return false, fallback, 0.0
-    handedness = sign(determinant.mantissa)
-    return true,
-           (scaled_tangent / scaled_length) * handedness,
-           handedness
-end
-
 # Tangent-space (x, y) scale of a material normal map: a Real scales both axes.
 @inline _normal_scale_xy(scale::Real) = (Float64(scale), Float64(scale))
 @inline _normal_scale_xy(scale::Vec2) = (Float64(scale.x), Float64(scale.y))
@@ -588,30 +490,7 @@ end
     hasfield(typeof(m), :normal_scale) ?
     Vec2{Float64}(_normal_scale_xy(getfield(m, :normal_scale))...) : Vec2(1.0, 1.0)
 
-function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
-                                        handedness,
-                                        normal_scale::Union{Real,Vec2}=1.0)
-    T = tangent - face_n * dot(face_n, tangent)       # Gram-Schmidt orthonormalize
-    tl2 = norm(T); tl2 < 1e-12 && return face_n
-    T = T / tl2
-    # Bitangent handedness follows the UV winding (sign of det), matching three.js
-    # getTangentFrame; otherwise mirrored UVs perturb the normal the wrong way.
-    B = cross(face_n, T) * handedness
-    s = sample_texture(nmap, u, v)
-    nsx, nsy = _normal_scale_xy(normal_scale)
-    tn = Vec3((s.r*2 - 1) * nsx, (s.g*2 - 1) * nsy, s.b*2 - 1)
-    return normalize(T*tn.x + B*tn.y + face_n*tn.z)
-end
-
-function _apply_normal_map(face_n::Vec3, nmap, u, v, p1::Vec3, p2::Vec3, p3::Vec3,
-                           uv1, uv2, uv3, normal_scale::Union{Real,Vec2}=1.0)
-    ok, tangent, handedness = _normal_map_tangent_seed(p1, p2, p3, uv1, uv2, uv3)
-    ok || return face_n
-    return _apply_normal_map_tangent_seed(face_n, nmap, u, v, tangent, handedness,
-                                          normal_scale)
-end
-
-# three.js r186 tangent frames for front faces (normal_fragment_begin.glsl.js:27-45).
+# three.js r186 tangent frames (normal_fragment_begin.glsl.js:22-70).
 #
 # Without a tangent attribute, getTangentFrame (normalmap_pars_fragment.glsl.js:16-37)
 # builds T = q1perp·st0.x + q0perp·st1.x and B = q1perp·st0.y + q0perp·st1.y from the

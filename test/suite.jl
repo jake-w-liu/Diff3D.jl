@@ -11861,12 +11861,13 @@ end
         toon_zero_scale = shade_mesh_faces(geo, wm, mk_toon(tiltmap; scale=0.0), light, campos)
         @test toon_zero_scale[1].r ≈ toon_base[1].r atol=1e-9
         n0 = Vec3(0.0, 0.0, 1.0)
-        n_half = Diff3D._apply_normal_map(n0, tiltmap, 0.5, 0.5,
-                                         Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0), Vec3(-1.0,1.0,0.0),
-                                         (0.0,0.0), (1.0,0.0), (0.0,1.0), 0.5)
-        n_full = Diff3D._apply_normal_map(n0, tiltmap, 0.5, 0.5,
-                                         Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0), Vec3(-1.0,1.0,0.0),
-                                         (0.0,0.0), (1.0,0.0), (0.0,1.0), 1.0)
+        # The r186 cotangent frame every CPU path uses (normalmap_pars_fragment.glsl.js
+        # getTangentFrame); normalScale scales mapN.xy (normal_fragment_maps.glsl.js:31).
+        tilt_seed = Diff3D._cotangent_frame_seed(Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0),
+                                                 Vec3(-1.0,1.0,0.0), (0.0,0.0), (1.0,0.0),
+                                                 (0.0,1.0))
+        n_half = Diff3D._apply_normal_map_cotangent(n0, tiltmap, 0.5, 0.5, tilt_seed, 1.0, 0.5)
+        n_full = Diff3D._apply_normal_map_cotangent(n0, tiltmap, 0.5, 0.5, tilt_seed, 1.0, 1.0)
         @test dot(n_half, n0) > dot(n_full, n0)
         # Roughness map overrides the material roughness per face (PBR result moves).
         rmap = DataTexture(fill(0.9, 4, 4, 3))
@@ -18576,39 +18577,40 @@ end
         @test tone_map_reinhard([Inf])[1] == 1.0
         @test tone_map_reinhard([1.0])[1] == 0.5
 
-        # Normal-map bitangent handedness follows UV winding; a flat texel
-        # (0.5,0.5,1.0) must preserve the face normal for either winding.
-        let data = zeros(Float64, 2, 2, 4)
+        # Normal-map frame handedness follows the UV winding; a flat texel
+        # (0.5,0.5,1.0) must preserve the face normal for either winding. getTangentFrame
+        # (normalmap_pars_fragment.glsl.js:20-40) of the triangle (0,0,0), (1,0,0),
+        # (0,1,0) about N = +z: with u along x and v along y, T = +x and B = +y; with the
+        # UVs swapped (mirrored), T = +y and B = +x. Degenerate UVs give det = 0, scale 0,
+        # so tbn·mapN = mapN.z·N keeps the normal.
+        let data = zeros(Float64, 2, 2, 4), tilt = zeros(Float64, 2, 2, 4)
             data[:, :, 1] .= 0.5; data[:, :, 2] .= 0.5
             data[:, :, 3] .= 1.0; data[:, :, 4] .= 1.0
+            tilt[:, :, 1] .= 0.8; tilt[:, :, 2] .= 0.35
+            tilt[:, :, 3] .= 0.9; tilt[:, :, 4] .= 1.0
             flat = DataTexture(data)
+            tilted = DataTexture(tilt)
             fn = Vec3(0.0, 0.0, 1.0)
             p1 = Vec3(0.0, 0.0, 0.0); p2 = Vec3(1.0, 0.0, 0.0); p3 = Vec3(0.0, 1.0, 0.0)
-            r_ccw = Diff3D._apply_normal_map(fn, flat, 0.5, 0.5, p1, p2, p3,
-                                             (0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
-            r_cw = Diff3D._apply_normal_map(fn, flat, 0.5, 0.5, p1, p2, p3,
-                                            (0.0, 0.0), (0.0, 1.0), (1.0, 0.0))
+            seed_ccw = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (1.0, 0.0),
+                                                    (0.0, 1.0))
+            seed_cw = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (0.0, 1.0),
+                                                   (1.0, 0.0))
+            r_ccw = Diff3D._apply_normal_map_cotangent(fn, flat, 0.5, 0.5, seed_ccw, 1.0, 1.0)
+            r_cw = Diff3D._apply_normal_map_cotangent(fn, flat, 0.5, 0.5, seed_cw, 1.0, 1.0)
             @test isapprox(r_ccw.z, 1.0; atol = 1e-9)
             @test isapprox(r_cw.z, 1.0; atol = 1e-9)
-            ok_ccw, tangent_ccw, handedness_ccw =
-                Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                (0.0, 0.0), (1.0, 0.0),
-                                                (0.0, 1.0))
-            ok_cw, _, handedness_cw =
-                Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                (0.0, 0.0), (0.0, 1.0),
-                                                (1.0, 0.0))
-            @test ok_ccw && ok_cw
-            @test handedness_ccw == 1.0
-            @test handedness_cw == -1.0
-            @test Diff3D._apply_normal_map_tangent_seed(fn, flat, 0.5, 0.5,
-                                                        tangent_ccw,
-                                                        handedness_ccw) == r_ccw
-            bad_ok, _, _ = Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                           (0.0, 0.0),
-                                                           (0.0, 0.0),
-                                                           (0.0, 0.0))
-            @test !bad_ok
+            m = (2 * 0.8 - 1, 2 * 0.35 - 1, 2 * 0.9 - 1)
+            @test norm(Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, seed_ccw,
+                                                          1.0, 1.0) -
+                       normalize(Vec3(m...))) < 1e-12
+            @test norm(Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, seed_cw,
+                                                          1.0, 1.0) -
+                       normalize(Vec3(m[2], m[1], m[3]))) < 1e-12
+            bad_seed = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (0.0, 0.0),
+                                                    (0.0, 0.0))
+            @test Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, bad_seed, 1.0,
+                                                     1.0) == fn
         end
 
         # transform_geometry must deepcopy custom attributes (copy(Dict) aliased
@@ -23396,20 +23398,28 @@ end
     end
 
     @testset "fresh audit round 148 fixes" begin
+        # Extreme finite positions and UVs: the cotangent frame seed rescales by powers of
+        # two, so the frame stays finite. u = x + y and v = x - y (scaled), so
+        # getTangentFrame gives T = (1, 1, 0)/sqrt(2) and B = (1, -1, 0)/sqrt(2) about +z.
         largest = floatmax(Float64)
-        ok, tangent, handedness =
-            Diff3D._normal_map_tangent_seed(
-                Vec3(0.0, 0.0, 0.0),
-                Vec3(largest, 0.0, 0.0),
-                Vec3(0.0, largest, 0.0),
-                (0.0, 0.0),
-                (largest, largest),
-                (largest, -largest))
-        @test ok
-        @test norm(
-            tangent - normalize(Vec3(1.0, 1.0, 0.0))) < 1e-15
-        @test handedness == -1.0
-        @test_opt_alloc 0 Diff3D._normal_map_tangent_seed(
+        seed = Diff3D._cotangent_frame_seed(
+            Vec3(0.0, 0.0, 0.0),
+            Vec3(largest, 0.0, 0.0),
+            Vec3(0.0, largest, 0.0),
+            (0.0, 0.0),
+            (largest, largest),
+            (largest, -largest))
+        @test all(isfinite, (seed[1].x, seed[1].y, seed[2].x, seed[2].y,
+                             seed[3], seed[4], seed[5], seed[6]))
+        tilt = DataTexture(cat(fill(0.8, 2, 2), fill(0.35, 2, 2), fill(0.9, 2, 2);
+                               dims=3); colorspace=:linear)
+        m = (2 * 0.8 - 1, 2 * 0.35 - 1, 2 * 0.9 - 1)
+        expected = normalize(Vec3(1.0, 1.0, 0.0) * (m[1] / sqrt(2)) +
+                             Vec3(1.0, -1.0, 0.0) * (m[2] / sqrt(2)) +
+                             Vec3(0.0, 0.0, m[3]))
+        @test norm(Diff3D._apply_normal_map_cotangent(Vec3(0.0, 0.0, 1.0), tilt, 0.5, 0.5,
+                                                      seed, 1.0, 1.0) - expected) < 1e-15
+        @test_opt_alloc 0 Diff3D._cotangent_frame_seed(
             Vec3(0.0, 0.0, 0.0),
             Vec3(largest, 0.0, 0.0),
             Vec3(0.0, largest, 0.0),
@@ -32785,9 +32795,12 @@ end
     base_normal = normalize(
         get_normal(plane, i1) + get_normal(plane, i2) +
         get_normal(plane, i3))
-    mapped_normal = Diff3D._apply_normal_map(
+    # The camera on +z sees the front face: three.js r186's cotangent frame with
+    # counter-clockwise window winding (normal_fragment_begin.glsl.js:30).
+    mapped_normal = Diff3D._apply_normal_map_cotangent(
         base_normal, normal_map, centroid_u, centroid_v,
-        p1, p2, p3, uv1, uv2, uv3, normal_material.normal_scale)
+        Diff3D._cotangent_frame_seed(p1, p2, p3, uv1, uv2, uv3), 1.0,
+        normal_material.normal_scale)
     center = (p1 + p2 + p3) / 3
     expected_mapped = shade_face(
         mapped_normal, normalize(rolled.position - center), center,

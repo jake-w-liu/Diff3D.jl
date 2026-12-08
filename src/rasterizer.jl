@@ -818,8 +818,8 @@ end
 # perspective-correctly, then the shading model is evaluated per pixel. When the
 # material carries UV-indexed material maps, the texture coordinate is also
 # interpolated perspective-correctly and the maps are applied per pixel using the
-# same helpers (`sample_texture_linear`, `_apply_normal_map`) as the flat path — so a
-# textured surface looks identical under flat and smooth shading. `clipping_planes`
+# same helpers (`sample_texture_linear`, `_apply_normal_map_cotangent`) as the flat
+# path — so a textured surface looks identical under flat and smooth shading. `clipping_planes`
 # discards fragments on the negative side of any plane (interpolated world pos).
 @inline function _rasterize_tri_smooth!(rt::RenderTarget,
         s1x, s1y, z1, iw1, view_depth1, wp1::Vec3, wn1::Vec3, uv1::Vec2, uv2_1::Vec2, vc1::Color3,
