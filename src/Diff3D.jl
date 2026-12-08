@@ -563,6 +563,10 @@ export
     animation_group_stats,
 
     # Shadow and distance materials
-    ShadowMaterial, MeshDistanceMaterial
+    ShadowMaterial, MeshDistanceMaterial,
+
+    # LDraw and VRML loaders
+    LDrawAsset, parse_ldraw, load_ldraw, LDrawLoader, VRMLAsset, parse_vrml,
+    load_vrml, VRMLLoader
 
 end # module Diff3D
