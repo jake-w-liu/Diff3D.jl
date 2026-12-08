@@ -16736,6 +16736,11 @@ empty, and a [`MissingTexture`](@ref) per slot is appended to
 `missing_texture_report` when that is a `Vector{MissingTexture}`
 ([`load_gltf_asset`](@ref) also lists them in the asset). Any other
 `missing_textures` value raises an `ArgumentError`.
+
+A JSON value of a type the glTF 2.0 schema does not allow at its place (a
+string where an object, array or number belongs, an object where an array
+belongs, ...) raises an `ArgumentError` naming its JSON path, such as
+`glTF meshes[0].primitives must be a JSON array`.
 """
 function load_gltf(path::String; custom_attributes::Bool=false, missing_textures=:error,
                    missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
