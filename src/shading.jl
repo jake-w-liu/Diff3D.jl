@@ -611,6 +611,137 @@ function _apply_normal_map(face_n::Vec3, nmap, u, v, p1::Vec3, p2::Vec3, p3::Vec
                                           normal_scale)
 end
 
+# three.js r186 tangent frames for front faces (normal_fragment_begin.glsl.js:27-45).
+#
+# Without a tangent attribute, getTangentFrame (normalmap_pars_fragment.glsl.js:16-37)
+# builds T = q1perp·st0.x + q0perp·st1.x and B = q1perp·st0.y + q0perp·st1.y from the
+# screen derivatives q0, q1 of the position and st0, st1 of the UV, with
+# q1perp = q1 × N and q0perp = N × q0, and scales both by 1/sqrt(max(T·T, B·B)): the
+# frame is neither orthogonal nor of unit length. Position and UV are both affine in the
+# barycentrics of the triangle, so with e1 = p2 - p1, e2 = p3 - p1 and the UV deltas
+# (du1, dv1), (du2, dv2) the derivatives cancel to
+#     T = det(J)·(du1·(e2 × N) - du2·(e1 × N)),  B = det(J)·(dv1·(e2 × N) - dv2·(e1 × N)),
+# where J is the barycentric-from-window Jacobian (for GPU finite differences too). Its
+# magnitude cancels in the scale and its sign is the window-space winding of the triangle,
+# `winding` (+1 counter-clockwise, -1 for the visible faces of a mirrored mesh). N is the
+# per-pixel shading normal. The deltas are kept as a per-triangle seed.
+@inline _cotangent_frame_seed(p1::Vec3, p2::Vec3, p3::Vec3, uv1, uv2, uv3) =
+    (p2 - p1, p3 - p1, uv2[1] - uv1[1], uv2[2] - uv1[2], uv3[1] - uv1[1], uv3[2] - uv1[2])
+
+# Float64 positions and UVs are rescaled by powers of two (exact; the frame is invariant
+# to a common positive scale of the edges and of the UV deltas), so extreme finite inputs
+# neither overflow nor underflow the cross products.
+@inline _seed_maxabs(v::Vec3{Float64}) = max(abs(v.x), abs(v.y), abs(v.z))
+@inline function _seed_power2(m::Float64)
+    (isfinite(m) && m > 0.0) || return 0
+    return exponent(m)
+end
+function _cotangent_frame_seed(p1::Vec3{Float64}, p2::Vec3{Float64}, p3::Vec3{Float64},
+                               uv1::Union{NTuple{2,Float64},Vec2{Float64}},
+                               uv2::Union{NTuple{2,Float64},Vec2{Float64}},
+                               uv3::Union{NTuple{2,Float64},Vec2{Float64}})
+    e1 = p2 - p1
+    e2 = p3 - p1
+    if !(isfinite(_seed_maxabs(e1)) && isfinite(_seed_maxabs(e2)))
+        k = _seed_power2(max(_seed_maxabs(p1), _seed_maxabs(p2), _seed_maxabs(p3)))
+        q1 = p1 * ldexp(1.0, -k); q2 = p2 * ldexp(1.0, -k); q3 = p3 * ldexp(1.0, -k)
+        e1 = q2 - q1
+        e2 = q3 - q1
+    end
+    ke = _seed_power2(max(_seed_maxabs(e1), _seed_maxabs(e2)))
+    e1 = e1 * ldexp(1.0, -ke)
+    e2 = e2 * ldexp(1.0, -ke)
+    du1 = uv2[1] - uv1[1]; dv1 = uv2[2] - uv1[2]
+    du2 = uv3[1] - uv1[1]; dv2 = uv3[2] - uv1[2]
+    if !isfinite(max(abs(du1), abs(dv1), abs(du2), abs(dv2)))
+        ku = _seed_power2(max(abs(uv1[1]), abs(uv1[2]), abs(uv2[1]), abs(uv2[2]),
+                              abs(uv3[1]), abs(uv3[2])))
+        s = ldexp(1.0, -ku)
+        du1 = uv2[1] * s - uv1[1] * s; dv1 = uv2[2] * s - uv1[2] * s
+        du2 = uv3[1] * s - uv1[1] * s; dv2 = uv3[2] * s - uv1[2] * s
+    end
+    s = ldexp(1.0, -_seed_power2(max(abs(du1), abs(dv1), abs(du2), abs(dv2))))
+    return (e1, e2, du1 * s, dv1 * s, du2 * s, dv2 * s)
+end
+
+# getTangentFrame differentiates vNormalMapUv, the UV after the map's transform
+# (uv_vertex.glsl.js), so the seed takes the vertex UVs through it (an affine map).
+@inline _transformed_uvs(tex::Texture, uvs) =
+    (texture_transform_uv(tex, uvs[1][1], uvs[1][2]),
+     texture_transform_uv(tex, uvs[2][1], uvs[2][2]),
+     texture_transform_uv(tex, uvs[3][1], uvs[3][2]))
+
+# normal_fragment_maps.glsl.js: mapN = texel·2 - 1, mapN.xy *= normalScale,
+# normal = normalize(tbn · mapN). A zero result (a degenerate frame with mapN.z = 0)
+# keeps the shading normal instead of GLSL's undefined normalize(0).
+@inline function _normal_from_frame(n::Vec3, T::Vec3, B::Vec3, nmap, u, v, normal_scale)
+    s = sample_texture(nmap, u, v)
+    nsx, nsy = _normal_scale_xy(normal_scale)
+    p = T * ((s.r * 2 - 1) * nsx) + B * ((s.g * 2 - 1) * nsy) + n * (s.b * 2 - 1)
+    l2 = dot(p, p)
+    return l2 > 0 ? p / sqrt(l2) : n
+end
+
+@inline function _apply_normal_map_cotangent(n::Vec3, nmap, u, v, seed, winding,
+                                             normal_scale)
+    e1, e2, du1, dv1, du2, dv2 = seed
+    a = cross(e2, n)
+    b = cross(e1, n)
+    T = a * du1 - b * du2
+    B = a * dv1 - b * dv2
+    det = max(dot(T, T), dot(B, B))
+    scale = det == 0 ? zero(det) : winding / sqrt(det)
+    return _normal_from_frame(n, T * scale, B * scale, nmap, u, v, normal_scale)
+end
+
+# With a tangent attribute (USE_TANGENT, defined when the geometry has one and the material
+# a normal map: WebGLPrograms.js vertexTangents), normal_vertex.glsl.js interpolates
+# vTangent = normalize(modelView·tangent.xyz) and vBitangent =
+# normalize(cross(vNormal, vTangent)·tangent.w); the fragment frame is
+# (normalize(vTangent), normalize(vBitangent), N), not re-orthogonalized.
+@inline _frame_unit(v::Vec3) = (l2 = dot(v, v); l2 > 0 ? v / sqrt(l2) : v)
+
+# World tangent and bitangent of vertex `i` (world_mat's linear part on the tangent, as
+# modelViewMatrix in view space; the view rotation carries one to the other).
+@inline function _vertex_tangent_frame(tangents::BufferAttribute, i::Int, world_mat::Mat4,
+                                       world_normal::Vec3)
+    s = tangents.item_size
+    d = tangents.data
+    b = (i - 1) * s
+    @inbounds t = mat4_transform_direction(world_mat, Vec3(d[b + 1], d[b + 2], d[b + 3]))
+    @inbounds w = d[b + 4]
+    T = _frame_unit(t)
+    return T, _frame_unit(cross(_frame_unit(world_normal), T) * w)
+end
+
+# One colour per face: the frame at the face centroid (world positions v1..v3, the
+# perspective-free mean of the vertex tangents). A front face of a mirrored mesh
+# (`face_flip`) has clockwise window winding.
+function _apply_normal_map_r186_face(n::Vec3, nmap, u, v, geo::BufferGeometry,
+                                     i1::Int, i2::Int, i3::Int, v1::Vec3, v2::Vec3, v3::Vec3,
+                                     uvs, world_mat::Mat4, normal_mat::Mat4,
+                                     face_flip::Bool, tangents, normal_scale)
+    if tangents isa BufferAttribute
+        has_normals = length(geo.normals) >= geo.n_vertices * 3
+        vn(i) = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, i)) : n
+        T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, vn(i1))
+        T2, B2 = _vertex_tangent_frame(tangents, i2, world_mat, vn(i2))
+        T3, B3 = _vertex_tangent_frame(tangents, i3, world_mat, vn(i3))
+        return _normal_from_frame(n, _frame_unit(T1 + T2 + T3), _frame_unit(B1 + B2 + B3),
+                                  nmap, u, v, normal_scale)
+    end
+    tuv = _transformed_uvs(nmap, uvs)
+    seed = _cotangent_frame_seed(v1, v2, v3, tuv[1], tuv[2], tuv[3])
+    return _apply_normal_map_cotangent(n, nmap, u, v, seed, face_flip ? -1.0 : 1.0,
+                                       normal_scale)
+end
+
+# The tangent attribute the r186 frame uses for `material`, or nothing.
+@inline function _normal_map_tangents(geo::BufferGeometry, normal_map)
+    normal_map === nothing && return nothing
+    return _geometry_attribute_for_components(geo, :tangent, 4)
+end
+
 # Per-face PBR overrides from packed metalness/roughness maps
 # (glTF metallicRoughnessTexture: B = metalness, G = roughness).
 _physical_pbr_map(m::AbstractMaterial) = nothing
@@ -1695,6 +1826,8 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 v1, v2, v3, center, cam_pos, ortho_dir) != face_flip
             face_n = _side_oriented_normal(face_n, side, front_facing)
         end
+        # Front faces take three.js r186's tangent frame; back faces keep the 2.1 frame.
+        r186_frame = side === :front || front_facing
         view_dir = _direction_between(center, cam_pos)
         eff_mat = material
         mapped_kind = 0
@@ -1732,9 +1865,15 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 normal_uvs = _texture_uv_set(normal_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                face_n = _apply_normal_map(face_n, normal_map, nu, nv, v1, v2, v3,
-                                           normal_uvs[1], normal_uvs[2], normal_uvs[3],
-                                           normal_scale)
+                face_n = r186_frame ?
+                    _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo, i1, i2, i3,
+                                                v1, v2, v3, normal_uvs, world_mat,
+                                                normal_mat, face_flip,
+                                                _normal_map_tangents(geo, normal_map),
+                                                normal_scale) :
+                    _apply_normal_map(face_n, normal_map, nu, nv, v1, v2, v3,
+                                      normal_uvs[1], normal_uvs[2], normal_uvs[3],
+                                      normal_scale)
             end
             clearcoat_map = _clearcoat_normal_map(material)
             if clearcoat_map !== nothing
@@ -1742,10 +1881,16 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                clearcoat_n = _apply_normal_map(clearcoat_n, clearcoat_map, cu, cv,
-                                                v1, v2, v3, clearcoat_uvs[1],
-                                                clearcoat_uvs[2], clearcoat_uvs[3],
-                                                material.clearcoat_normal_scale)
+                clearcoat_n = r186_frame ?
+                    _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv, geo,
+                                                i1, i2, i3, v1, v2, v3, clearcoat_uvs,
+                                                world_mat, normal_mat, face_flip,
+                                                _normal_map_tangents(geo, normal_map),
+                                                material.clearcoat_normal_scale) :
+                    _apply_normal_map(clearcoat_n, clearcoat_map, cu, cv,
+                                      v1, v2, v3, clearcoat_uvs[1],
+                                      clearcoat_uvs[2], clearcoat_uvs[3],
+                                      material.clearcoat_normal_scale)
             end
             if material isa MeshPhongMaterial &&
                (specular_map !== nothing || glossiness_map !== nothing)
@@ -1771,11 +1916,20 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
         end
 
         use_surface_color = use_vertex_colors || base_albedo_map
-        color = _shade_mapped_lighting(
-            face_n, view_dir, center, material, lights, shadow_fn,
-            mapped_kind, use_surface_color, surface_color, eff_mat,
-            phong_specular, phong_shininess, standard_metalness,
-            standard_roughness, physical_terms, camera_view, clearcoat_n)
+        # A lit material's light map joins the indirect irradiance (_with_light_map); the
+        # aoMap direct split below keeps `lights`.
+        color = use_maps && light_map !== nothing && material isa LitMaterial ?
+            _shade_mapped_lighting(
+                face_n, view_dir, center, material,
+                _with_light_map(lights, light_map, material, u, v, u2, v2uv), shadow_fn,
+                mapped_kind, use_surface_color, surface_color, eff_mat,
+                phong_specular, phong_shininess, standard_metalness,
+                standard_roughness, physical_terms, camera_view, clearcoat_n) :
+            _shade_mapped_lighting(
+                face_n, view_dir, center, material, lights, shadow_fn,
+                mapped_kind, use_surface_color, surface_color, eff_mat,
+                phong_specular, phong_shininess, standard_metalness,
+                standard_roughness, physical_terms, camera_view, clearcoat_n)
         direct_color = ao_map !== nothing && material isa LitMaterial ?
             _shade_mapped_lighting(
                 face_n, view_dir, center, material,
@@ -1824,12 +1978,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 ao_factor = ao
                 color = _apply_indirect_ao(color, direct_color, ao)
             end
-            # lightMap: baked indirect lighting, multiplied into the lit result
-            # (like aoMap) so pre-baked GI tints the surface (three.js lightMap).
-            if light_map !== nothing
+            # lightMap: a lit material's joined the indirect irradiance above; for
+            # MeshBasicMaterial (meshbasic.glsl.js) it replaces the unit indirect
+            # diffuse light, lightMap · lightMapIntensity · RECIPROCAL_PI.
+            if light_map !== nothing && material isa MeshBasicMaterial
                 tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
                 lm = sample_texture(light_map, tu, tv)
-                lmi = _material_scalar(material, :light_map_intensity)
+                lmi = _material_scalar(material, :light_map_intensity) / π
                 color = Color3(color.r*lm.r*lmi, color.g*lm.g*lmi, color.b*lm.b*lmi)
             end
             if em !== nothing
@@ -2344,6 +2499,7 @@ struct _PBRSurface{T<:Real}
     fill_metalness::T
     fill_roughness::T
     transmitted::Color3{T}           # transmitted fill radiance per unit irradiance
+    iridescence_f0::Color3{T}        # iridescenceF0Dielectric (light-map multiscattering)
 end
 
 @inline _color_as(::Type{T}, c::Color3) where {T} =
@@ -2351,6 +2507,108 @@ end
 
 @inline function _pbr_roughness(roughness)
     return min(max(roughness, 0.0525), one(roughness))
+end
+
+# lights_physical_fragment.glsl.js:7-12 (and :77 for the clearcoat): geometryRoughness,
+# the largest component of max(|dFdx(N)|, |dFdy(N)|) for the unperturbed view-space normal
+# N, is added to the roughness after its 0.0525 floor, clamped to 1. The smooth rasterizers
+# differentiate N = n/|n| analytically, with n = a0·wn1 + a1·wn2 + a2·wn3 the
+# perspective-correct interpolation of the vertex normals: one pixel step moves the weights
+# by da_k = (c_k - a_k·(c_0 + c_1 + c_2))/iw, with c_k = (db_k/dx)·iw_k the step of
+# b_k·iw_k (constant over the triangle), so
+# dn = da_1·(wn2 - wn1) + da_2·(wn3 - wn1) is exactly zero when the vertex normals agree
+# (flat and constant-normal surfaces keep their roughness bit for bit), and
+# dN = (q - N·(N·q))/(iw·|n|) with q = iw·dn. The view transform R is linear, so
+# R·(q - N·(N·q)) = R·q - (R·N)·(N·q), with R·q from R·(wn2 - wn1) and R·(wn3 - wn1) and
+# R·N = (a0·R·wn1 + a1·R·wn2 + a2·R·wn3)/|n|: `_geometry_roughness_seed` forms these
+# per-triangle constants once (zeros when `active` is false), and `_geometry_roughness`
+# evaluates one pixel from the interpolated normal `n`, its unit form `N` and the
+# perspective weights a0, a1, a2 and iw with no matrix product.
+@inline _plain_dot(a::Vec3, b::Vec3) = a.x * b.x + a.y * b.y + a.z * b.z
+
+# The seed's view-space vectors; skipped (same element type, zero) for surfaces that do not
+# take geometryRoughness, so other materials pay no per-triangle matrix products.
+@inline function _view_direction_or_zero(active::Bool, m::Mat4{M}, d::Vec3{T}) where {M,T}
+    active && return mat4_transform_direction(m, d)
+    z = zero(promote_type(M, T))
+    return Vec3(z, z, z)
+end
+
+@inline function _geometry_roughness_seed(active::Bool, wn1::Vec3, wn2::Vec3, wn3::Vec3,
+                                          iw1, iw2, iw3, db0_dx, db1_dx, db2_dx,
+                                          db0_dy, db1_dy, db2_dy, camera_view::Mat4)
+    c1x = db1_dx * iw2; c2x = db2_dx * iw3
+    c1y = db1_dy * iw2; c2y = db2_dy * iw3
+    d21 = wn2 - wn1; d31 = wn3 - wn1
+    rw1 = _view_direction_or_zero(active, camera_view, wn1)
+    rw2 = _view_direction_or_zero(active, camera_view, wn2)
+    rw3 = _view_direction_or_zero(active, camera_view, wn3)
+    rd21 = _view_direction_or_zero(active, camera_view, d21)
+    rd31 = _view_direction_or_zero(active, camera_view, d31)
+    return (d21, d31, rd21, rd31, rw1, rw2, rw3, c1x, c2x, db0_dx * iw1 + c1x + c2x,
+            c1y, c2y, db0_dy * iw1 + c1y + c2y)
+end
+
+@inline function _geometry_roughness(seed, n::Vec3, N::Vec3, a0, a1, a2, iw)
+    d21, d31, rd21, rd31, rw1, rw2, rw3, c1x, c2x, cx, c1y, c2y, cy = seed
+    len = _plain_dot(n, N)                 # |n|
+    s = iw * len
+    (s > 0 && isfinite(s)) || return zero(s)
+    inv_s = inv(s)
+    ux = c1x - a1 * cx; vx = c2x - a2 * cx
+    uy = c1y - a1 * cy; vy = c2y - a2 * cy
+    e1 = _plain_dot(N, d21); e2 = _plain_dot(N, d31)
+    rn = (rw1 * a0 + rw2 * a1 + rw3 * a2) * (iw * inv_s)   # R·N, iw/s = 1/|n|
+    tx = rd21 * ux + rd31 * vx - rn * (e1 * ux + e2 * vx)
+    ty = rd21 * uy + rd31 * vy - rn * (e1 * uy + e2 * vy)
+    # The components are compared with ifelse (no NaN or signed-zero handling per max);
+    # any non-finite component makes the result 0 instead.
+    ax = abs(tx.x); ay = abs(tx.y); az = abs(tx.z)
+    bx = abs(ty.x); by = abs(ty.y); bz = abs(ty.z)
+    finite = isfinite(ax) & isfinite(ay) & isfinite(az) &
+             isfinite(bx) & isfinite(by) & isfinite(bz)
+    m = ifelse(ax > bx, ax, bx)
+    m = ifelse(ay > m, ay, m); m = ifelse(by > m, by, m)
+    m = ifelse(az > m, az, m); m = ifelse(bz > m, bz, m)
+    g = m * inv_s
+    return finite & isfinite(g) ? g : zero(g)
+end
+
+# A roughness after geometryRoughness `g`; with g = 0 the value is returned unchanged.
+@inline _geometry_rough(roughness, g) =
+    g > 0 ? min(max(roughness, 0.0525) + g, one(roughness)) : roughness
+
+@inline function _with_geometry_roughness(t::_PhysicalMappedTerms, g)
+    g > 0 || return t
+    return _PhysicalMappedTerms(t.metalness, _geometry_rough(t.roughness, g), t.clearcoat,
+                                _geometry_rough(t.clearcoat_roughness, g), t.transmission,
+                                t.thickness, t.sheen_color, t.sheen_roughness,
+                                t.iridescence, t.iridescence_thickness,
+                                t.specular_intensity, t.specular_color, t.anisotropy)
+end
+
+# MeshStandardMaterial and MeshPhysicalMaterial shading with geometryRoughness `g` > 0
+# (the same surface `_shade_lit` builds, through the mapped forms that take the roughness).
+@inline function _shade_geometry_rough(m::MeshStandardMaterial, n::Vec3, v::Vec3, p::Vec3,
+                                       lights, shadow_fn, g, use_vertex_color::Bool,
+                                       vertex_color::Color3, ccn::Vec3=n)
+    _validate_material_parameters(m)
+    r = Float64(_geometry_rough(m.roughness, g))
+    return use_vertex_color ?
+        _shade_standard_mapped_vertex_color(n, v, p, m, lights, shadow_fn, m.metalness, r,
+                                            vertex_color) :
+        _shade_standard_mapped(n, v, p, m, lights, shadow_fn, m.metalness, r)
+end
+
+@inline function _shade_geometry_rough(m::MeshPhysicalMaterial, n::Vec3, v::Vec3, p::Vec3,
+                                       lights, shadow_fn, g, use_vertex_color::Bool,
+                                       vertex_color::Color3, ccn::Vec3=n)
+    _validate_material_parameters(m)
+    t = _with_geometry_roughness(_physical_terms(m), g)
+    return use_vertex_color ?
+        _shade_physical_mapped_vertex_color(n, v, p, m, lights, shadow_fn, t, vertex_color,
+                                            ccn) :
+        _shade_physical_mapped(n, v, p, m, lights, shadow_fn, t, ccn)
 end
 
 # meshphysical.glsl.js: the outgoing light, emission included, is scaled by
@@ -2371,7 +2629,8 @@ end
                               sheen_roughness, iridescence, iridescence_fresnel::Color3,
                               transmission, fill_roughness,
                               transmitted::Color3, clearcoat_normal::Vec3,
-                              dot_nv_cc) where {T}
+                              dot_nv_cc,
+                              iridescence_f0::Color3=Color3(0.0, 0.0, 0.0)) where {T}
     r = _pbr_roughness(roughness)
     blended = Color3(specular_color.r + (albedo.r - specular_color.r) * metalness,
                      specular_color.g + (albedo.g - specular_color.g) * metalness,
@@ -2397,7 +2656,7 @@ end
         convert(T, sheen_albedo), convert(T, iridescence),
         _color_as(T, iridescence_fresnel), _color_as(T, albedo),
         convert(T, metalness), convert(T, fill_roughness),
-        _color_as(T, transmitted))
+        _color_as(T, transmitted), _color_as(T, iridescence_f0))
 end
 
 @inline _pbr_scalar_type(n::Vec3, v::Vec3, values...) =
@@ -2428,6 +2687,15 @@ end
                          m.sheen_color, m.sheen_roughness,
                          m.iridescence, m.iridescence_thickness,
                          m.specular_intensity, m.specular_color, m.anisotropy)
+
+# The physical terms of a pixel. `has_maps` is false when the renderer samples no physical map
+# for the mesh (none set, or the mesh has no UVs); the terms are then the material's constants,
+# as on pixels shaded without the mapped forms, so pixels that take those forms only for
+# geometryRoughness skip `_physical_mapped_terms`' per-pixel map lookups.
+@inline _pixel_physical_terms(m::MeshPhysicalMaterial, has_maps::Bool, roughness_map,
+                              metalness_map, u, v, u2, v2) =
+    has_maps ? _physical_mapped_terms(m, roughness_map, metalness_map, u, v, u2, v2) :
+               _physical_terms(m)
 
 @inline _physical_mapped_roughness(t::_PhysicalMappedTerms) =
     _anisotropic_effective_roughness(t.roughness, t.anisotropy)
@@ -2499,15 +2767,15 @@ function _physical_surface(m::MeshPhysicalMaterial, t::_PhysicalMappedTerms,
     # lights_fragment_begin.glsl.js: a zero film thickness disables iridescence;
     # the Fresnel term mixes the dielectric and metallic film responses.
     iridescence = t.iridescence_thickness == 0 ? 0.0 : _saturate(t.iridescence)
-    irid_fresnel = if iridescence > 0
+    irid_fresnel, irid_f0 = if iridescence > 0
         film = _iridescence_film(m.iridescence_ior, dot_nv, t.iridescence_thickness)
         d = _iridescence_reflectance(film, f0)
         mm = _iridescence_reflectance(film, albedo)
-        Color3(d.r + (mm.r - d.r) * metalness, d.g + (mm.g - d.g) * metalness,
-               d.b + (mm.b - d.b) * metalness)
+        (Color3(d.r + (mm.r - d.r) * metalness, d.g + (mm.g - d.g) * metalness,
+                d.b + (mm.b - d.b) * metalness), _schlick_to_f0(d, dot_nv))
     else
         z = zero(dot_nv)
-        Color3(z, z, z)
+        (Color3(z, z, z), Color3(z, z, z))
     end
     transmitted = t.transmission > 0 ?
         _transmission_factor(m.ior, t.transmission, t.thickness,
@@ -2518,7 +2786,8 @@ function _physical_surface(m::MeshPhysicalMaterial, t::_PhysicalMappedTerms,
                         t.clearcoat, t.clearcoat_roughness, sheen_color,
                         _sheen_roughness(t.sheen_roughness), iridescence, irid_fresnel,
                         t.transmission, _physical_mapped_roughness(t),
-                        transmitted, ccn, ccn === n ? dot_nv : _saturate(dot(ccn, v)))
+                        transmitted, ccn, ccn === n ? dot_nv : _saturate(dot(ccn, v)),
+                        irid_f0)
 end
 
 @inline _lit_surface(m::MeshStandardMaterial, n::Vec3, v::Vec3, albedo::Color3) =
@@ -2616,6 +2885,78 @@ end
     end
     return (diffuse * s.diffuse_weight + fc * s.transmitted + specular + sheen) *
            s.layer
+end
+
+# lights_fragment_begin.glsl.js:50 Schlick_to_F0(f, 1, N·V).
+@inline function _schlick_to_f0(f::Color3, dot_vh)
+    x = clamp(1 - dot_vh, zero(dot_vh), one(dot_vh))
+    x2 = x * x
+    x5 = clamp(x * x2 * x2, zero(x), 0.9999)
+    return Color3((f.r - x5) / (1 - x5), (f.g - x5) / (1 - x5), (f.b - x5) / (1 - x5))
+end
+
+# Light-map irradiance `irr` (lightMap texel · lightMapIntensity), which three.js r186 adds
+# to the indirect diffuse irradiance of lit materials (lights_fragment_maps.glsl.js:4-11).
+# Lambert, Phong and Toon reflect it with BRDF_Lambert(diffuseColor)
+# (RE_IndirectDiffuse_Lambert/BlinnPhong/Toon), the fill response of those models.
+@inline _light_map_response(model, n::Vec3, v::Vec3, irr::Color3) = _fill_response(model, n, irr)
+
+# RE_IndirectDiffuse_Physical (lights_physical_pars_fragment.glsl.js:549-581): the light
+# map reaches only the diffuse lobe, irr · BRDF_Lambert(diffuseContribution) ·
+# (1 - singleScattering - multiScattering) from computeMultiscattering(dfg, specularColor,
+# specularF90) (:395-420, Fr mixed toward iridescenceF0Dielectric with iridescence), times
+# the sheen energy compensation, plus the indirect sheen lobe irr · sheenColor ·
+# IBLSheenBRDF / π; transmission_fragment mixes the diffuse part toward the transmitted
+# light (weight 1 - transmission) and meshphysical.glsl.js applies the clearcoat layering.
+# No specular: RE_IndirectSpecular takes iblIrradiance, which the light map does not join.
+@inline function _light_map_response(s::_PBRSurface, n::Vec3, v::Vec3, irr::Color3)
+    dot_nv = _saturate(dot(n, v))
+    fx, fy = _dfg_lut(sqrt(s.alpha), dot_nv)
+    sc = s.specular_color
+    fr = s.iridescence > 0 ?
+        Color3(sc.r + (s.iridescence_f0.r - sc.r) * s.iridescence,
+               sc.g + (s.iridescence_f0.g - sc.g) * s.iridescence,
+               sc.b + (s.iridescence_f0.b - sc.b) * s.iridescence) : sc
+    f90 = s.specular_f90
+    ems = 1 - (fx + fy)
+    scatter(f) = (fss = f * fx + f90 * fy; favg = f + (1 - f) * 0.047619;
+                  fss + fss * favg / (1 - ems * favg) * ems)
+    dc = s.diffuse_contribution
+    diffuse = Color3(irr.r * dc.r / π * (1 - scatter(fr.r)),
+                     irr.g * dc.g / π * (1 - scatter(fr.g)),
+                     irr.b * dc.b / π * (1 - scatter(fr.b)))
+    sheen_peak = _max3(s.sheen_color)
+    sheen = Color3(zero(s.layer), zero(s.layer), zero(s.layer))
+    if sheen_peak > 0
+        diffuse = diffuse * (1 - sheen_peak * s.sheen_albedo_v)
+        sheen = s.sheen_color * irr * (s.sheen_albedo_v / π)
+    end
+    return (diffuse * s.diffuse_weight + sheen) * s.layer
+end
+
+# A light list carrying one fragment's light-map irradiance: `_shade_model` adds the light
+# map response of whatever surface model the shading forms build, then lights it with the
+# wrapped lights. Direct-only views (the aoMap split) drop it.
+struct _LightMapLights{L,C<:Color3}
+    lights::L
+    irradiance::C
+end
+_DirectLightView(lights::_LightMapLights) = _DirectLightView(lights.lights)
+
+# The lights a fragment shades with: `lights`, or for a lit material with a light map the
+# lights plus its irradiance (sampled at the map's UV, default uv2 set as aoMap).
+@inline _with_light_map(lights, ::Nothing, material, u, v, u2, v2) = lights
+@inline _with_light_map(lights, light_map, material, u, v, u2, v2) = lights
+@inline _with_light_map(lights, ::Nothing, material::LitMaterial, u, v, u2, v2) = lights
+# A lit material's light map is honoured or rejected, never ignored.
+_with_light_map(lights, light_map, material::LitMaterial, u, v, u2, v2) =
+    throw(ArgumentError("light_map must be a Texture or nothing, got $(typeof(light_map))"))
+@inline function _with_light_map(lights, light_map::Texture, material::LitMaterial,
+                                 u, v, u2, v2)
+    tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
+    lm = sample_texture(light_map, tu, tv)
+    lmi = _material_scalar(material, :light_map_intensity)
+    return _LightMapLights(lights, Color3(lm.r * lmi, lm.g * lmi, lm.b * lmi))
 end
 
 # Environment (ambient/IBL) response of a metallic-roughness surface. Without
@@ -3000,6 +3341,12 @@ end
     end
     return result
 end
+
+@inline _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
+                     lights::_LightMapLights, shadow_fn) =
+    _shade_model(model, result + _light_map_response(model, normal, view_dir,
+                                                     lights.irradiance),
+                 normal, view_dir, position, lights.lights, shadow_fn)
 
 @inline function _shade_model(model, result, normal::Vec3, view_dir::Vec3, position::Vec3,
                               lights, shadow_fn)

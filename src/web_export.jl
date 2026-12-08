@@ -179,6 +179,12 @@ function _web_tone_mapping_id(tone_mapping::Symbol)
     tone_mapping === :linear && return 1
     tone_mapping === :reinhard && return 2
     tone_mapping === :aces && return 3
+    # three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
+    # NeutralToneMapping (tonemapping_pars_fragment.glsl.js); `:aces` stays the Narkowicz fit.
+    tone_mapping === :cineon && return 4
+    tone_mapping === :aces_filmic && return 5
+    tone_mapping === :agx && return 6
+    tone_mapping === :neutral && return 7
     throw(ArgumentError("unsupported WebGL export tone_mapping: $tone_mapping"))
 end
 
@@ -4951,7 +4957,23 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   let glErrorFrames=0, glErrorTotal=0, lastGlError=0, nextGlErrorDrainMs=0;
   function checkGlErrors(where){ let first=0; for(let i=0;i<GL_ERROR_DRAIN_LIMIT;i++){ const e=gl.getError(); if(e===gl.NO_ERROR) break; if(e===gl.CONTEXT_LOST_WEBGL) continue; glErrorTotal++; lastGlError=e; if(!first){ first=e; glErrorFrames++; } diagReport("gl:"+where+":"+e,(GL_ERROR_NAMES[e]||("0x"+e.toString(16)))+" reported after "+where+"; the view may be incomplete or blank."); } return first; }
   // Extension objects belong to one context; initGLResources fetches them again from a restored one.
-  gl.getExtension("OES_standard_derivatives");
+  let derivativesExt=gl.getExtension("OES_standard_derivatives");
+  // Without OES_standard_derivatives (a WebGL 1 context may lack it) the fragment shaders compile
+  // with dFdx, dFdy and fwidth defined as zero (fwidth as 1e-4, so the toon step stays a
+  // smoothstep with distinct edges): geometryRoughness becomes 0, and the features that cannot
+  // work without screen derivatives fall back, with one console warning: flat shading to the
+  // interpolated normal, bump maps and tangent-less normal maps to the unperturbed normal, and
+  // alpha hashing to the material's alpha test.
+  const NO_DERIVATIVES_GLSL="#define dFdx(x) ((x)*0.0)\\n#define dFdy(x) ((x)*0.0)\\n#define fwidth(x) (abs(x)*0.0+1e-4)";
+  function derivativeShader(src){ return derivativesExt?src:src.split("#extension GL_OES_standard_derivatives : enable").join(NO_DERIVATIVES_GLSL); }
+  let derivativeWarningShown=false;
+  function warnMissingDerivatives(){
+    if(derivativesExt||derivativeWarningShown) return;
+    const needs=DATA.cases.some(c=>(c.objects||[]).some(o=>o.flatShading||o.alphaHash||o.bumpScale!=null||(o.normalTexture&&!o.hasTangents)||o.clearcoatNormalTexture));
+    if(!needs) return;
+    derivativeWarningShown=true;
+    console.warn("Diff3D viewer: this WebGL context lacks OES_standard_derivatives; flat shading, bump maps, normal maps without tangents and alpha hashing fall back to smooth, unperturbed and alpha-tested shading.");
+  }
   let instancingExt=gl.getExtension("ANGLE_instanced_arrays");
   let anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
   let maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
@@ -5208,6 +5230,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   function shaderStageReport(stage,s,source){ const compiled=gl.getShaderParameter(s,gl.COMPILE_STATUS)===true, log=(gl.getShaderInfoLog(s)||"").trim(); if(compiled&&log==="") return ""; const line=/ERROR: 0:(\\d+)/.exec(log), token=/'([^']+)'/.exec(log); return stage+" shader "+(compiled?"log":"did not compile")+": "+(log||"(empty log)")+(line?"\\n"+shaderSourceExcerpt(source,Number(line[1]),token?token[1]:""):""); }
   function attributeLocationSize(type){ return type===gl.FLOAT_MAT4?4:(type===gl.FLOAT_MAT3?3:(type===gl.FLOAT_MAT2?2:1)); }
   function program(vs,fs){
+    fs=derivativeShader(fs);
     const p=gl.createProgram(), v=gl.createShader(gl.VERTEX_SHADER), f=gl.createShader(gl.FRAGMENT_SHADER);
     if(!p||!v||!f) throw contextLostError("program creation");
     gl.shaderSource(v,vs); gl.compileShader(v); gl.shaderSource(f,fs); gl.compileShader(f);
@@ -5711,7 +5734,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // Every GPU resource comes from here, at start-up and after a restore: extensions, the attribute
   // tracker, programs, shared textures, and each object's and light's GPU half.
   function initGLResources(){
-    gl.getExtension("OES_standard_derivatives");
+    derivativesExt=gl.getExtension("OES_standard_derivatives");
+    warnMissingDerivatives();
     instancingExt=gl.getExtension("ANGLE_instanced_arrays");
     anisotropyExt=gl.getExtension("EXT_texture_filter_anisotropic")||gl.getExtension("MOZ_EXT_texture_filter_anisotropic")||gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
     maxTextureAnisotropy=anisotropyExt?gl.getParameter(anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
@@ -6093,7 +6117,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     uniform1f(p,"uOpaque",transparent||o.materialType==="depth"?0:1,REQUIRED);
     if(o.mode==="triangles"){
       uniform1i(p,"uUseTangents",o.hasTangents?1:0);
-      uniform1f(p,"uFlatShading",o.flatShading?1:0);
+      uniform1f(p,"uFlatShading",o.flatShading&&derivativesExt?1:0);
       uniform1i(p,"uMaterialMode",o.materialType==="normal"?1:(o.materialType==="depth"?2:(o.materialType==="toon"?3:(o.materialType==="matcap"?4:(o.materialType==="basic"?5:(o.materialType==="lambert"?6:(o.materialType==="phong"?7:0)))))));
       uniform1f(p,"uDepthNear",o.depthNear==null?0.1:o.depthNear);
       uniform1f(p,"uDepthFar",o.depthFar==null?100:o.depthFar);
@@ -6106,8 +6130,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
       uniform1f(p,"uUseLightMap",o.lightTex?1:0);
       uniform1f(p,"uUseRoughnessMap",o.roughnessTex?1:0);
       uniform1f(p,"uUseMetalnessMap",o.metalnessTex?1:0);
-      uniform1f(p,"uUseNormalMap",o.normalTex?1:0);
-      uniform1f(p,"uUseClearcoatNormalMap",o.clearcoatNormalTex?1:0);
+      uniform1f(p,"uUseNormalMap",o.normalTex&&(derivativesExt||o.hasTangents&&o.bumpScale==null)?1:0);
+      uniform1f(p,"uUseClearcoatNormalMap",o.clearcoatNormalTex&&(derivativesExt||o.hasTangents&&o.normalTex)?1:0);
       uniform1f(p,"uUseMatcapMap",o.matcapTex?1:0);
       uniform1f(p,"uUseGradientMap",o.gradientTex?1:0);
       uniform1f(p,"uUsePhysicalScalarMap",o.physicalScalarTex?1:0);
@@ -6537,8 +6561,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_ENV_MAP_ROTATION_REWRITES...))
     phong_specular_strength &&
         (all_rewrites = (all_rewrites..., _WEB_PHONG_SPECULAR_STRENGTH_REWRITES...))
+    three_tone_mapping = get(viewer_features, :three_tone_mapping, false)
     material_state &&
-        (all_rewrites = (all_rewrites..., _WEB_MATERIAL_STATE_REWRITES...))
+        (all_rewrites = (all_rewrites...,
+                         (three_tone_mapping ? _WEB_MATERIAL_STATE_THREE_TONE_REWRITES :
+                                               _WEB_MATERIAL_STATE_REWRITES)...))
     viewer_features.light_probes &&
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
@@ -6556,6 +6583,10 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_SRGB_TEXTURE_REWRITES...))
     viewer_features.dfg_lut &&
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
+    get(viewer_features, :normal_maps, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_NORMAL_MAP_REWRITES...))
+    three_tone_mapping && !material_state &&
+        (all_rewrites = (all_rewrites..., _WEB_THREE_TONE_MAPPING_REWRITES...))
     get(viewer_features, :bezier_tracks, false) &&
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
     get(viewer_features, :zero_length_clips, false) &&
@@ -6627,7 +6658,7 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
     "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    if(o.mode===\"triangles\")" =>
         "uniform1f(p,\"uOpaque\",transparent||o.materialType===\"depth\"?0:1,REQUIRED);\n    uniform1f(p,\"uPremultipliedAlpha\",o.premultiplyColor?1:0,REQUIRED);\n    if(o.mode===\"triangles\")",
     "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)" =>
-        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
+        "uniform1f(p,\"uEnvMapIntensity\",o.envMapIntensity==null?1:o.envMapIntensity);\n      uniform1f(p,\"uEnvCombine\",o.envCombine||0); uniform1f(p,\"uReflectivity\",o.reflectivity==null?1:o.reflectivity); uniform1f(p,\"uRefractionRatio\",o.refractionRatio==null?0.98:o.refractionRatio); uniform1f(p,\"uEnvRefraction\",o.envRefraction?1:0); uniform1f(p,\"uAlphaHash\",o.alphaHash&&derivativesExt?1:0); uniform1f(p,\"uUseBumpMap\",o.bumpScale==null||!derivativesExt?0:1); uniform1f(p,\"uBumpScale\",o.bumpScale||0);\n      uniform4v(p,\"uClassicEnvVertex\",[o.materialType===\"basic\"&&o.envCombine?1:0,o.envRefraction?1:0,o.refractionRatio==null?0.98:o.refractionRatio,o.side===\"back\"?-1:1]);\n      uniform1f(p,\"uAlphaTest\",o.alphaTest||0)",
     "setDepthMask(o.depthWrite!==false);\n    setBlending(transparent);\n    const" =>
         "setDepthMask(o.depthWrite!==false);\n    if(transparent) applyBlendFunction(o); else setBlending(false);\n    const",
     "no UV sets, an unlit\n    // basic or depth material no normals, and only skinned objects their" =>
@@ -7070,6 +7101,61 @@ const _WEB_DFG_LUT_REWRITES = (
             "      if(dfgLutEnabled) bindTextureUnit(dfgLutTextureUnit,gl.TEXTURE_2D,dfgLutTex);\n",
 )
 
+# three.js r186 normal-map tangent frames, for exports with a normal or clearcoat normal map
+# on a mesh. Without a tangent attribute a front face takes getTangentFrame
+# (normalmap_pars_fragment.glsl.js:16-37) on the world position, which the view rotation
+# carries to three.js's view-space form: T and B share one scale, so the frame is neither
+# orthogonal nor unit length. Back faces keep the 2.1 frame. With tangents, the clearcoat
+# normal map uses them only when a normal map is set too (USE_TANGENT, WebGLPrograms.js
+# vertexTangents); otherwise tbn2 is getTangentFrame of the clearcoat UV.
+const _WEB_NORMAL_MAP_REWRITES = (
+    "  uniform float uFlatShading;\n" =>
+        "  uniform float uFlatShading;\n" *
+            "  mat3 tangentFrame(vec3 n, vec2 uv){ vec3 q0=dFdx(vWorld), q1=dFdy(vWorld); vec2 st0=dFdx(uv), st1=dFdy(uv); vec3 q1perp=cross(q1,n), q0perp=cross(n,q0); vec3 T=q1perp*st0.x+q0perp*st1.x; vec3 B=q1perp*st0.y+q0perp*st1.y; float det=max(dot(T,T),dot(B,B)); float scale=det==0.0?0.0:inversesqrt(det); return mat3(T*scale,B*scale,n); }\n",
+    " vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }" =>
+        " if(gl_FrontFacing) return normalize(tangentFrame(n,uv)*map); vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }",
+    "map.xy*=uClearcoatNormalScale; if(uUseTangents==1){" =>
+        "map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){",
+)
+
+# three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
+# NeutralToneMapping (tonemapping_pars_fragment.glsl.js), for exports whose cases use
+# `tone_mapping=:cineon`, `:aces_filmic`, `:agx` or `:neutral` (modes 4-7). The viewer's
+# four `toneMap` copies (mesh, line, point and sprite shaders) hand these modes to
+# `threeToneMap` on the exposure-scaled colour, without the clamp of negative input the
+# 2.0 modes apply, as three.js's toneMapping() does.
+const _WEB_THREE_TONE_MAPPING_GLSL =
+    "const mat3 ACESInputMat=mat3(vec3(0.59719,0.07600,0.02840),vec3(0.35458,0.90834,0.13383),vec3(0.04823,0.01566,0.83777)); " *
+    "const mat3 ACESOutputMat=mat3(vec3(1.60475,-0.10208,-0.00327),vec3(-0.53108,1.10813,-0.07276),vec3(-0.07367,-0.00605,1.07602)); " *
+    "const mat3 LINEAR_REC2020_TO_LINEAR_SRGB=mat3(vec3(1.6605,-0.1246,-0.0182),vec3(-0.5876,1.1329,-0.1006),vec3(-0.0728,-0.0083,1.1187)); " *
+    "const mat3 LINEAR_SRGB_TO_LINEAR_REC2020=mat3(vec3(0.6274,0.0691,0.0164),vec3(0.3293,0.9195,0.0880),vec3(0.0433,0.0113,0.8956)); " *
+    "const mat3 AgXInsetMatrix=mat3(vec3(0.856627153315983,0.137318972929847,0.11189821299995),vec3(0.0951212405381588,0.761241990602591,0.0767994186031903),vec3(0.0482516061458583,0.101439036467562,0.811302368396859)); " *
+    "const mat3 AgXOutsetMatrix=mat3(vec3(1.1271005818144368,-0.1413297634984383,-0.14132976349843826),vec3(-0.11060664309660323,1.157823702216272,-0.11060664309660294),vec3(-0.016493938717834573,-0.016493938717834257,1.2519364065950405)); " *
+    "vec3 RRTAndODTFit(vec3 v){ vec3 a=v*(v+0.0245786)-0.000090537; vec3 b=v*(0.983729*v+0.4329510)+0.238081; return a/b; } " *
+    "vec3 agxDefaultContrastApprox(vec3 x){ vec3 x2=x*x; vec3 x4=x2*x2; return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+0.4298*x2+0.1191*x-0.00232; } " *
+    "vec3 threeToneMap(vec3 color){ " *
+    "if(uToneMapping==4){ color=max(vec3(0.0),color-0.004); return pow((color*(6.2*color+0.5))/(color*(6.2*color+1.7)+0.06),vec3(2.2)); } " *
+    "if(uToneMapping==5){ color=ACESOutputMat*RRTAndODTFit(ACESInputMat*(color/0.6)); return clamp(color,0.0,1.0); } " *
+    "if(uToneMapping==6){ color=AgXInsetMatrix*(LINEAR_SRGB_TO_LINEAR_REC2020*color); color=max(color,1e-10); color=log2(color); color=(color-(-12.47393))/(4.026069-(-12.47393)); color=clamp(color,0.0,1.0); color=agxDefaultContrastApprox(color); color=AgXOutsetMatrix*color; color=pow(max(vec3(0.0),color),vec3(2.2)); color=LINEAR_REC2020_TO_LINEAR_SRGB*color; return clamp(color,0.0,1.0); } " *
+    "float x=min(color.r,min(color.g,color.b)); float offset=x<0.08?x-6.25*x*x:0.04; color-=offset; float peak=max(color.r,max(color.g,color.b)); if(peak<0.76) return color; float d=1.0-0.76; float newPeak=1.0-d*d/(peak+d-0.76); color*=newPeak/peak; float g=1.0-1.0/(0.15*(peak-newPeak)+1.0); return mix(color,vec3(newPeak),g); } "
+
+const _WEB_THREE_TONE_MAPPING_REWRITES = (
+    "vec3 toneMap(vec3 c){ c=max(c,vec3(0.0)); if(uToneMapping==0) return c;" =>
+        _WEB_THREE_TONE_MAPPING_GLSL *
+            "vec3 toneMap(vec3 c){ if(uToneMapping>3) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0) return c;",
+)
+
+# `_WEB_MATERIAL_STATE_REWRITES` with the group above folded in, for exports that need both:
+# the two rewrite the same head of toneMap, and `_web_write_rewritten` applies only one
+# rewrite per anchor. A material with toneMapped = false skips every operator, as three.js
+# compiles it with NoToneMapping.
+const _WEB_MATERIAL_STATE_THREE_TONE_REWRITES = (
+    first(_WEB_MATERIAL_STATE_REWRITES[1]) =>
+        _WEB_THREE_TONE_MAPPING_GLSL *
+            "uniform float uMatToneMapped,uMatFog,uMatDither; vec3 toneMap(vec3 c){ if(uToneMapping>3&&uMatToneMapped>0.5) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;",
+    Base.tail(_WEB_MATERIAL_STATE_REWRITES)...,
+)
+
 # three.js InterpolateBezier keyframe tracks (BezierInterpolant.js), for exports
 # with a :bezier track: the same arithmetic as Julia's _bezier_component, and
 # like Interpolant.evaluate the first key itself is interpolated (s = 0).
@@ -7162,7 +7248,8 @@ const _WEB_POINT_SHADOW_CELL_REWRITES = Tuple(
     for k in 0:1)
 
 const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, camera_offsets=false,
-                                 srgb_textures=false, dfg_lut=false, bezier_tracks=false,
+                                 srgb_textures=false, dfg_lut=false, normal_maps=false,
+                                 three_tone_mapping=false, bezier_tracks=false,
                                  zero_length_clips=false, pingpong_finish=false,
                                  shadow_material=false, distance_material=false,
                                  point_shadows=false, environment_rotation=false,
@@ -7327,6 +7414,7 @@ mutable struct _WebViewerFeatureScan
     distance_material::Bool
     point_shadows::Bool
     const textures::_WebTextureRegistry
+    normal_maps::Bool
 end
 
 # Which of the rewrite groups above an export needs. Like
@@ -7335,8 +7423,8 @@ end
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, false, false, false,
-                                 _web_texture_registry())
-    camera_offsets = false
+                                 _web_texture_registry(), false)
+    camera_offsets = three_tone_mapping = false
     bezier = zero_length = pingpong = environment_rotation = background_texture = false
     scene_irradiance = false
     for case in cases
@@ -7345,6 +7433,7 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
         scene_irradiance |= _scene_environment(case.scene) !== nothing
         background_texture |= _scene_background_texture(case.scene) !== nothing
         camera_offsets |= _web_camera_has_offset(case.camera)
+        three_tone_mapping |= _web_tone_mapping_id(case.tone_mapping) > 3
         for clip in case.animations
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
             pingpong |= _web_clamped_pingpong_clip(clip.loop, clip.repetitions, clip.clamp_when_finished)
@@ -7358,6 +7447,7 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
                scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
+            normal_maps=scan.normal_maps, three_tone_mapping=three_tone_mapping,
             bezier_tracks=bezier, zero_length_clips=zero_length, pingpong_finish=pingpong,
             shadow_material=scan.shadow_material, distance_material=scan.distance_material,
             point_shadows=scan.point_shadows,
@@ -7411,6 +7501,9 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         end
     elseif mat isa AbstractMaterial
         triangles && _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        triangles && (_web_material_normal_texture(mat) !== nothing ||
+                      _web_material_clearcoat_normal_texture(mat) !== nothing) &&
+            (scan.normal_maps = true)
         mat isa ShadowMaterial && (scan.shadow_material = true)
         mat isa MeshDistanceMaterial && (scan.distance_material = true)
         _web_register_material_textures!(scan.textures, mat)
@@ -7431,7 +7524,8 @@ _web_camera_has_offset(camera) = false
 # literal JSON lacks, a camera's `Infinity` far plane, read as 0 (no group depends on it).
 function _web_data_viewer_features(data_json::AbstractString)
     data = _json_parse(replace(data_json, "Infinity" => "0"))
-    probes = shadow_settings = offsets = srgb = dfg = bezier = zero_length = pingpong = false
+    probes = shadow_settings = offsets = srgb = dfg = normal_maps = three_tm = false
+    bezier = zero_length = pingpong = false
     shadow_material = distance_material = point_shadows = false
     environment_rotation = background_texture = scene_irradiance = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
@@ -7448,6 +7542,8 @@ function _web_data_viewer_features(data_json::AbstractString)
                 (shadow_settings = true)
         end
         offsets |= _web_json_camera_has_offset(get(case, "camera", nothing))
+        mode = get(case, "toneMappingMode", 0)
+        mode isa Real && mode > 3 && (three_tm = true)
         for entry in _web_json_list(case, "textures")
             texture = entry isa AbstractDict ? get(entry, "texture", nothing) : nothing
             texture isa AbstractDict && get(texture, "colorspace", nothing) == "srgb" && (srgb = true)
@@ -7455,6 +7551,9 @@ function _web_data_viewer_features(data_json::AbstractString)
         for obj in _web_json_list(case, "objects")
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 get(obj, "materialType", nothing) == "lit" && (dfg = true)
+            obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
+                ((get(obj, "normalTexture", nothing) !== nothing && !haskey(obj, "bumpScale")) ||
+                 get(obj, "clearcoatNormalTexture", nothing) !== nothing) && (normal_maps = true)
             obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
                 (shadow_material = true)
             obj isa AbstractDict && get(obj, "materialType", nothing) == "distance" &&
@@ -7480,7 +7579,8 @@ function _web_data_viewer_features(data_json::AbstractString)
         end
     end
     return (light_probes=probes, shadow_settings=shadow_settings, camera_offsets=offsets,
-            srgb_textures=srgb, dfg_lut=dfg, bezier_tracks=bezier,
+            srgb_textures=srgb, dfg_lut=dfg, normal_maps=normal_maps,
+            three_tone_mapping=three_tm, bezier_tracks=bezier,
             zero_length_clips=zero_length, pingpong_finish=pingpong,
             shadow_material=shadow_material, distance_material=distance_material,
             point_shadows=point_shadows, environment_rotation=environment_rotation,

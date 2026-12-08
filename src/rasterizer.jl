@@ -44,18 +44,26 @@ end
     !ops.polygon_offset
 
 # Shared only by the internal target wrapper for one render. These values are
-# fixed after construction; a reference keeps ordinary targets compact. A
-# material's non-default fragment operations ride in `ops`; the per-frame state
-# stores `nothing` there, so it keeps the size (and allocation) it had before.
+# fixed after construction; a reference keeps ordinary targets compact.
+# `pixel_scale` is the target pixels per output pixel (render_msaa!'s supersampling
+# factor; its cached target sets it per call): screen derivatives formed per target pixel
+# are scaled by it to the output pixel a GPU differentiates over. A material's
+# non-default fragment operations ride in `ops`; the per-frame state stores `nothing`
+# there.
 mutable struct _RenderViewState{O<:Union{Nothing,_FragmentOps}}
     model::Union{Nothing,Fog,FogExp2}
     view::Mat4{Float64}
     inv_log_far::Float64
+    pixel_scale::Float64
     ops::O
 end
+_RenderViewState(model, view, inv_log_far, pixel_scale::Real=1.0) =
+    _RenderViewState{Nothing}(model, view, inv_log_far, Float64(pixel_scale), nothing)
+_RenderViewState(model, view, inv_log_far, ops::_FragmentOps) =
+    _RenderViewState{_FragmentOps}(model, view, inv_log_far, 1.0, ops)
 
-_RenderViewState(model, view, inv_log_far) =
-    _RenderViewState{Nothing}(model, view, inv_log_far, nothing)
+@inline _render_pixel_scale(::Nothing) = 1.0
+@inline _render_pixel_scale(state::_RenderViewState) = state.pixel_scale
 
 # The two concrete states a target can carry (a small union the compiler splits).
 const _ViewStates = Union{_RenderViewState{Nothing},_RenderViewState{_FragmentOps}}
@@ -97,11 +105,14 @@ end
                                     inv_log_far::Float64=0.0) where {T}
     model === nothing && iszero(inv_log_far) && return target
     model === nothing || _validate_fog(model)
-    # A supersampled target (`_supersampled_target`) keeps its fragment scale.
+    # A supersampled target (`_supersampled_target`, `_render_msaa_target`) keeps its
+    # fragment scale and pixel scale.
     prior = target.view_state
+    scale = _render_pixel_scale(prior)
     state = prior isa _RenderViewState{_FragmentOps} ?
-        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far, prior.ops) :
-        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far)
+        _RenderViewState{_FragmentOps}(model, convert(Mat4{Float64}, view), inv_log_far,
+                                       scale, prior.ops) :
+        _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far, scale)
     return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 end
 
@@ -110,8 +121,10 @@ end
 # (`_FragmentOps.sample_scale`).
 function _supersampled_target(target::RenderTarget{T}, scale::Int) where {T}
     ops = _FragmentOps(_DEPTH_FUNC_LEQUAL, true, false, false, 0.0, 0.0, scale)
-    return RenderTarget{T}(target.width, target.height, target.color, target.depth,
-                           _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops))
+    # The geometryRoughness pixel scale stays what the caller set (`_render_msaa_target`).
+    state = _RenderViewState{_FragmentOps}(nothing, Mat4{Float64}(), 0.0,
+                                           _render_pixel_scale(target.view_state), ops)
+    return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 end
 
 @inline _has_render_fog(::Nothing) = false
@@ -154,7 +167,8 @@ function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
                             scale))
     new_state = state === nothing ?
         _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
-        _RenderViewState(state.model, state.view, state.inv_log_far, ops)
+        _RenderViewState{_FragmentOps}(state.model, state.view, state.inv_log_far,
+                                       state.pixel_scale, ops)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state)
 end
 
@@ -222,8 +236,12 @@ end
 @inline function _fogless_target(rt::RenderTarget{T}) where {T}
     state = rt.view_state
     _has_render_fog(state) || return rt
-    unfogged = iszero(state.inv_log_far) && state.ops === nothing ? nothing :
-        _RenderViewState(nothing, state.view, state.inv_log_far, state.ops)
+    # A lit material with `fog = false` draws fogless too and reads the pixel scale
+    # (geometryRoughness), so the state stays unless it carries nothing but the fog.
+    unfogged = iszero(state.inv_log_far) && state.ops === nothing &&
+               state.pixel_scale == 1.0 ? nothing :
+        _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale,
+                         state.ops)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
 end
 
@@ -692,6 +710,42 @@ end
     ShadeVtx(vp, wp, wn, uv, uv2, vc)
 end
 
+# World tangents and bitangents (three.js vTangent, vBitangent) of a face's vertices, from
+# the shaded vertices `tri` (their world normals).
+@inline function _face_vertex_tangents(tangents::BufferAttribute, i1::Int, i2::Int, i3::Int,
+                                       tri::Vector{ShadeVtx}, world_mat::Mat4)
+    @inbounds begin
+        T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, tri[1].wn)
+        T2, B2 = _vertex_tangent_frame(tangents, i2, world_mat, tri[2].wn)
+        T3, B3 = _vertex_tangent_frame(tangents, i3, world_mat, tri[3].wn)
+    end
+    return (T1, T2, T3, B1, B2, B3)
+end
+
+# The face tangents at the vertices of one near-clipped sub-triangle: clipping makes each
+# vertex an affine combination of the face's vertices, recovered from its world position,
+# so interpolating these is the perspective-correct interpolation of the face's varyings.
+@inline function _clipped_vertex_tangents(face::NTuple{6,Vec3{Float64}}, tri::Vector{ShadeVtx},
+                                          q1::Vec3, q2::Vec3, q3::Vec3)
+    @inbounds p1, p2, p3 = tri[1].wp, tri[2].wp, tri[3].wp
+    (q1 === p1 && q2 === p2 && q3 === p3) && return face
+    e1 = p2 - p1; e2 = p3 - p1
+    d11 = dot(e1, e1); d12 = dot(e1, e2); d22 = dot(e2, e2)
+    den = d11 * d22 - d12 * d12
+    function at(q)
+        den == 0 && return (face[1], face[4])
+        r = q - p1
+        r1 = dot(r, e1); r2 = dot(r, e2)
+        b2 = (d22 * r1 - d12 * r2) / den
+        b3 = (d11 * r2 - d12 * r1) / den
+        b1 = 1.0 - b2 - b3
+        return (face[1] * b1 + face[2] * b2 + face[3] * b3,
+                face[4] * b1 + face[5] * b2 + face[6] * b3)
+    end
+    T1, B1 = at(q1); T2, B2 = at(q2); T3, B3 = at(q3)
+    return (T1, T2, T3, B1, B2, B3)
+end
+
 function _clip_near_attr!(out::Vector{ShadeVtx}, verts::Vector{ShadeVtx}, n::Int, near)
     empty!(out)
     @inbounds for i in 1:n
@@ -779,7 +833,8 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
-        inv_world::Mat4=Mat4(), orthographic::Bool=false) where {M<:AbstractMaterial}
+        inv_world::Mat4=Mat4(), orthographic::Bool=false,
+        vertex_tangents=nothing) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -793,7 +848,7 @@ end
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
             normal_sign=normal_sign, inv_world=inv_world,
-            orthographic=orthographic)
+            orthographic=orthographic, vertex_tangents=vertex_tangents)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -807,7 +862,7 @@ end
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
         normal_sign=normal_sign, inv_world=inv_world,
-        orthographic=orthographic)
+        orthographic=orthographic, vertex_tangents=vertex_tangents)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -824,7 +879,8 @@ end
         blend::Bool=false,
         normal_sign::Float64=1.0,
         inv_world::Mat4=Mat4(),
-        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
+        orthographic::Bool=false,
+        vertex_tangents=nothing) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -899,28 +955,57 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
+    # Front faces take three.js r186's tangent frame (normal_fragment_begin.glsl.js): the
+    # interpolated tangent attribute, or getTangentFrame's cotangent frame of the UVs with
+    # this triangle's window winding (`area` is the window-space, y-up signed area). Back
+    # faces keep the 2.1 frame.
+    r186_frame = normal_sign > 0
+    winding = positive_area ? 1.0 : -1.0
+    zero_seed = (wp1 - wp1, wp1 - wp1, 0.0, 0.0, 0.0, 0.0)
     normal_seed_valid = false
     normal_tangent = Vec3(0.0, 0.0, 0.0)
     normal_handedness = 0.0
+    normal_cotangent = zero_seed
     if has_normalmap
         normal_uvs = _texture_uv_set(normal_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        normal_seed_valid, normal_tangent, normal_handedness =
-            _normal_map_tangent_seed(wp1, wp2, wp3, normal_uvs[1], normal_uvs[2],
-                                     normal_uvs[3])
+        if r186_frame
+            tuv = _transformed_uvs(normal_map, normal_uvs)
+            normal_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
+        else
+            normal_seed_valid, normal_tangent, normal_handedness =
+                _normal_map_tangent_seed(wp1, wp2, wp3, normal_uvs[1], normal_uvs[2],
+                                         normal_uvs[3])
+        end
     end
     clearcoat_seed_valid = false
     clearcoat_tangent = Vec3(0.0, 0.0, 0.0)
     clearcoat_handedness = 0.0
+    clearcoat_cotangent = zero_seed
     if has_clearcoat_map
         clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        clearcoat_seed_valid, clearcoat_tangent, clearcoat_handedness =
-            _normal_map_tangent_seed(wp1, wp2, wp3, clearcoat_uvs[1],
-                                     clearcoat_uvs[2], clearcoat_uvs[3])
+        if r186_frame
+            tuv = _transformed_uvs(clearcoat_map, clearcoat_uvs)
+            clearcoat_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
+        else
+            clearcoat_seed_valid, clearcoat_tangent, clearcoat_handedness =
+                _normal_map_tangent_seed(wp1, wp2, wp3, clearcoat_uvs[1],
+                                         clearcoat_uvs[2], clearcoat_uvs[3])
+        end
     end
+    # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
+    # whose vertex normals differ.
+    geometry_rough = material isa Union{MeshStandardMaterial,MeshPhysicalMaterial} &&
+                     !(wn1 == wn2 && wn2 == wn3)
+    # The mapped shading forms these pixels take do not validate the material per pixel.
+    geometry_rough && _validate_material_parameters(material)
+    pixel_scale = _render_pixel_scale(rt.view_state)
+    geometry_seed = _geometry_roughness_seed(geometry_rough, wn1, wn2, wn3, iw1, iw2, iw3,
+                                             db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                                             camera_view)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -951,10 +1036,14 @@ end
                         a0*wp1.z + a1*wp2.z + a2*wp3.z)
             has_clip && (_clip_keep(clipping_planes, wp) || continue)
             (!has_uv_maps && alpha_base < alpha_test) && continue
-            wn = normalize(Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
-                                a0*wn1.y + a1*wn2.y + a2*wn3.y,
-                                a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
-                 normal_sign
+            n_interp = Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
+                            a0*wn1.y + a1*wn2.y + a2*wn3.y,
+                            a0*wn1.z + a1*wn2.z + a2*wn3.z)
+            n_unit = normalize(n_interp)
+            wn = n_unit * normal_sign
+            geo_g = geometry_rough ?
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a0, a1, a2,
+                                            iw)) * pixel_scale : 0.0
             vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                         a0*vc1.g + a1*vc2.g + a2*vc3.g,
                         a0*vc1.b + a1*vc2.b + a2*vc3.b)
@@ -995,16 +1084,38 @@ end
                 # perturbation, or the clearcoatNormalMap-perturbed one
                 # (clearcoat_normal_fragment_begin/maps.glsl.js).
                 clearcoat_n = wn
-                if clearcoat_seed_valid
+                attr_t = attr_b = wn
+                if vertex_tangents !== nothing && r186_frame
+                    vt = vertex_tangents::NTuple{6,Vec3{Float64}}
+                    attr_t = _frame_unit(vt[1] * a0 + vt[2] * a1 + vt[3] * a2)
+                    attr_b = _frame_unit(vt[4] * a0 + vt[5] * a1 + vt[6] * a2)
+                end
+                if has_clearcoat_map && r186_frame
+                    cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
+                    clearcoat_n = vertex_tangents === nothing ?
+                        _apply_normal_map_cotangent(wn, clearcoat_map, cu, cv,
+                                                    clearcoat_cotangent, winding,
+                                                    material.clearcoat_normal_scale) :
+                        _normal_from_frame(wn, attr_t, attr_b, clearcoat_map, cu, cv,
+                                           material.clearcoat_normal_scale)
+                elseif clearcoat_seed_valid
                     cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
                     clearcoat_n = _apply_normal_map_tangent_seed(
                         wn, clearcoat_map, cu, cv, clearcoat_tangent,
                         clearcoat_handedness, material.clearcoat_normal_scale)
                 end
                 # normalMap perturbs the shading normal before lighting (same
-                # helper as the flat path); the tangent frame uses the UV set
+                # frame as the flat path); the tangent frame uses the UV set
                 # selected by the texture metadata.
-                if normal_seed_valid
+                if has_normalmap && r186_frame
+                    nu, nv = _map_uv(normal_map, u, v, u2, v2)
+                    wn = vertex_tangents === nothing ?
+                        _apply_normal_map_cotangent(wn, normal_map, nu, nv,
+                                                    normal_cotangent, winding,
+                                                    normal_scale) :
+                        _normal_from_frame(wn, attr_t, attr_b, normal_map, nu, nv,
+                                           normal_scale)
+                elseif normal_seed_valid
                     nu, nv = _map_uv(normal_map, u, v, u2, v2)
                     wn = _apply_normal_map_tangent_seed(wn, normal_map, nu, nv,
                                                         normal_tangent,
@@ -1032,6 +1143,10 @@ end
                                               dp_dx, dp_dy, normal_sign)
                 end
                 physical_clearcoat = _material_scalar(material, :clearcoat, 0.0)
+                # A lit material's light map joins the indirect irradiance of the
+                # shading below (see _with_light_map); the aoMap direct split keeps
+                # `lights`, so the light map is occluded with the other indirect light.
+                shade_lights = _with_light_map(lights, light_map, material, u, v, u2, v2)
                 if material isa MeshDepthMaterial
                     col = _depth_material_fragment_color(
                         material, fragment_view_depth, orthographic)
@@ -1041,56 +1156,67 @@ end
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_phong_mapped_vertex_color(
-                              wn, vd, wp, material, lights, shadow_fn, specular,
+                              wn, vd, wp, material, shade_lights, shadow_fn, specular,
                               Float64(shininess), surface_color) :
-                          _shade_phong_mapped(wn, vd, wp, material, lights,
+                          _shade_phong_mapped(wn, vd, wp, material, shade_lights,
                                               shadow_fn, specular,
                                               Float64(shininess))
                 elseif material isa MeshStandardMaterial &&
-                       (has_roughness || has_metalness) && !has_physical_pbr
+                       (has_roughness || has_metalness || geo_g > 0) && !has_physical_pbr
                     metalness, roughness = _standard_mapped_terms(
                         material, roughness_map, metalness_map, u, v, u2, v2)
+                    roughness = _geometry_rough(roughness, geo_g)
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_standard_mapped_vertex_color(wn, vd, wp, material,
-                                                              lights, shadow_fn,
+                                                              shade_lights, shadow_fn,
                                                               Float64(metalness),
                                                               Float64(roughness),
                                                               surface_color) :
-                          _shade_standard_mapped(wn, vd, wp, material, lights, shadow_fn,
+                          _shade_standard_mapped(wn, vd, wp, material, shade_lights, shadow_fn,
                                                  Float64(metalness), Float64(roughness))
                 elseif material isa MeshPhysicalMaterial &&
-                       (has_roughness || has_metalness || has_physical_pbr)
-                    terms = _physical_mapped_terms(material, roughness_map,
-                                                   metalness_map, u, v, u2, v2)
+                       (has_roughness || has_metalness || has_physical_pbr || geo_g > 0)
+                    terms = _with_geometry_roughness(
+                        _pixel_physical_terms(material,
+                                              has_roughness || has_metalness || has_physical_pbr,
+                                              roughness_map, metalness_map, u, v, u2, v2),
+                        geo_g)
                     physical_clearcoat = terms.clearcoat
                     vd = _direction_between(wp, cam_pos)
                     col = use_surface_color ?
                           _shade_physical_mapped_vertex_color(
-                              wn, vd, wp, material, lights, shadow_fn, terms,
+                              wn, vd, wp, material, shade_lights, shadow_fn, terms,
                               surface_color, clearcoat_n) :
-                          _shade_physical_mapped(wn, vd, wp, material, lights,
+                          _shade_physical_mapped(wn, vd, wp, material, shade_lights,
                                                  shadow_fn, terms, clearcoat_n)
                 elseif has_roughness || has_metalness || has_physical_pbr
                     eff_mat = _apply_pbr_maps(material, roughness_map, metalness_map,
                                               u, v, u2, v2)
                     vd = _direction_between(wp, cam_pos)
-                    col = use_surface_color ?
+                    col = geo_g > 0 ?
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, shade_lights, shadow_fn,
+                                                geo_g, use_surface_color, surface_color) :
+                          use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
-                              wn, vd, wp, eff_mat, lights, surface_color,
+                              wn, vd, wp, eff_mat, shade_lights, surface_color,
                               camera_view, shadow_fn) :
                           _shade_face_with_camera_view(
-                              wn, vd, wp, eff_mat, lights,
+                              wn, vd, wp, eff_mat, shade_lights,
                               camera_view, shadow_fn)
                 else
                     eff_mat = material
                     vd = _direction_between(wp, cam_pos)
-                    col = use_surface_color ?
+                    col = geo_g > 0 ?
+                          _shade_geometry_rough(eff_mat, wn, vd, wp, shade_lights, shadow_fn,
+                                                geo_g, use_surface_color, surface_color,
+                                                clearcoat_n) :
+                          use_surface_color ?
                           _shade_face_vertex_color_with_camera_view(
-                              wn, vd, wp, eff_mat, lights, surface_color,
+                              wn, vd, wp, eff_mat, shade_lights, surface_color,
                               camera_view, shadow_fn, clearcoat_n) :
                           _shade_face_with_camera_view(
-                              wn, vd, wp, eff_mat, lights,
+                              wn, vd, wp, eff_mat, shade_lights,
                               camera_view, shadow_fn, clearcoat_n)
                 end
                 # three.js keeps emission OUT of the diffuse map chain: remove the
@@ -1136,11 +1262,12 @@ end
                                     direct_lights, shadow_fn, specular,
                                     Float64(shininess))
                         elseif material isa MeshStandardMaterial &&
-                               (has_roughness || has_metalness) &&
+                               (has_roughness || has_metalness || geo_g > 0) &&
                                !has_physical_pbr
                             metalness, roughness = _standard_mapped_terms(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
+                            roughness = _geometry_rough(roughness, geo_g)
                             use_surface_color ?
                                 _shade_standard_mapped_vertex_color(
                                     wn, direct_view, wp, material,
@@ -1152,10 +1279,13 @@ end
                                     roughness)
                         elseif material isa MeshPhysicalMaterial &&
                                (has_roughness || has_metalness ||
-                                has_physical_pbr)
-                            terms = _physical_mapped_terms(
-                                material, roughness_map, metalness_map,
-                                u, v, u2, v2)
+                                has_physical_pbr || geo_g > 0)
+                            terms = _with_geometry_roughness(
+                                _pixel_physical_terms(
+                                    material,
+                                    has_roughness || has_metalness || has_physical_pbr,
+                                    roughness_map, metalness_map, u, v, u2, v2),
+                                geo_g)
                             use_surface_color ?
                                 _shade_physical_mapped_vertex_color(
                                     wn, direct_view, wp, material,
@@ -1170,6 +1300,11 @@ end
                             direct_material = _apply_pbr_maps(
                                 material, roughness_map, metalness_map,
                                 u, v, u2, v2)
+                            geo_g > 0 ?
+                                _shade_geometry_rough(
+                                    direct_material, wn, direct_view, wp,
+                                    direct_lights, shadow_fn, geo_g,
+                                    use_surface_color, surface_color) :
                             use_surface_color ?
                                 _shade_face_vertex_color(
                                     wn, direct_view, wp, direct_material,
@@ -1212,10 +1347,13 @@ end
                     end
                     col = _apply_indirect_ao(col, direct_col, ao)
                 end
-                if has_lightmap
+                if has_lightmap && material isa MeshBasicMaterial
+                    # meshbasic.glsl.js: the light map replaces the unit indirect
+                    # diffuse light, lightMap · lightMapIntensity · RECIPROCAL_PI,
+                    # before the diffuse colour modulates it.
                     tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
                     lm = sample_texture(light_map, tu, tv)
-                    lmi = _material_scalar(material, :light_map_intensity)
+                    lmi = _material_scalar(material, :light_map_intensity) / π
                     col = Color3(col.r * lm.r * lmi, col.g * lm.g * lmi, col.b * lm.b * lmi)
                 end
                 if em !== nothing
@@ -1233,6 +1371,12 @@ end
                     standard_metalness = 0.0
                     standard_roughness = 0.0
                     physical_terms = _PHYSICAL_MAPPED_TERMS_ZERO
+                    # The environment term takes the material's roughness without
+                    # geometryRoughness: the CPU image-based term (`_envmap_reflection`)
+                    # is not three.js's PMREM/DFG one and dims with roughness where
+                    # three.js's does not (a mirror metal under a uniform environment is
+                    # roughness-independent there), so geometryRoughness moved it away
+                    # from three.js r186 (audit3c_scene_environment.jl's oracles).
                     if material isa MeshStandardMaterial &&
                        (has_roughness || has_metalness)
                         standard_metalness, standard_roughness =
@@ -1269,6 +1413,11 @@ end
                             _env_specular_strength(material, specular_map,
                                                    u, v, u2, v2))
                 end
+            elseif geo_g > 0
+                col = _shade_geometry_rough(material, wn,
+                                            _direction_between(wp, cam_pos), wp,
+                                            lights, shadow_fn, geo_g, UseVertexColors,
+                                            vc)
             else
                 vd = _direction_between(wp, cam_pos)
                 shade_mat = UseVertexColors ?
@@ -1367,6 +1516,26 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
+    # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
+    # whose vertex normals differ, from the one-pixel barycentric steps.
+    geometry_rough = material isa Union{MeshStandardMaterial,MeshPhysicalMaterial} &&
+                     !(wn1 == wn2 && wn2 == wn3)
+    pixel_scale = _render_pixel_scale(rt.view_state)
+    db0_dx = (_canonical_edge_value(edge0, 1.0, 0.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dx = (_canonical_edge_value(edge1, 1.0, 0.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dx = (_canonical_edge_value(edge2, 1.0, 0.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    db0_dy = (_canonical_edge_value(edge0, 0.0, 1.0) -
+              _canonical_edge_value(edge0, 0.0, 0.0)) * inv_area
+    db1_dy = (_canonical_edge_value(edge1, 0.0, 1.0) -
+              _canonical_edge_value(edge1, 0.0, 0.0)) * inv_area
+    db2_dy = (_canonical_edge_value(edge2, 0.0, 1.0) -
+              _canonical_edge_value(edge2, 0.0, 0.0)) * inv_area
+    geometry_seed = _geometry_roughness_seed(geometry_rough, wn1, wn2, wn3, iw1, iw2, iw3,
+                                             db0_dx, db1_dx, db2_dx, db0_dy, db1_dy, db2_dy,
+                                             camera_view)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -1395,14 +1564,25 @@ end
                       a0*wp1.y + a1*wp2.y + a2*wp3.y,
                       a0*wp1.z + a1*wp2.z + a2*wp3.z)
             has_clip && (_clip_keep(clipping_planes, wp) || continue)
-            wn = normalize(Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
-                                a0*wn1.y + a1*wn2.y + a2*wn3.y,
-                                a0*wn1.z + a1*wn2.z + a2*wn3.z)) *
-                 normal_sign
+            n_interp = Vec3(a0*wn1.x + a1*wn2.x + a2*wn3.x,
+                            a0*wn1.y + a1*wn2.y + a2*wn3.y,
+                            a0*wn1.z + a1*wn2.z + a2*wn3.z)
+            n_unit = normalize(n_interp)
+            wn = n_unit * normal_sign
             vd = _direction_between(wp, cam_pos)
+            geo_g = geometry_rough ?
+                Float64(_geometry_roughness(geometry_seed, n_interp, n_unit, a0, a1, a2,
+                                            iw)) * pixel_scale : 0.0
             if material isa MeshDepthMaterial
                 col = _depth_material_fragment_color(
                     material, fragment_view_depth, orthographic)
+            elseif geo_g > 0
+                vc = UseVertexColors ?
+                    Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
+                           a0*vc1.g + a1*vc2.g + a2*vc3.g,
+                           a0*vc1.b + a1*vc2.b + a2*vc3.b) : vc1
+                col = _shade_geometry_rough(material, wn, vd, wp, lights, shadow_fn,
+                                            geo_g, UseVertexColors, vc)
             elseif UseVertexColors
                 vc = Color3(a0*vc1.r + a1*vc2.r + a2*vc3.r,
                             a0*vc1.g + a1*vc2.g + a2*vc3.g,
@@ -1692,6 +1872,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
     passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
+    tangents = _normal_map_tangents(geo, normal_map)
     for pass in passes, fi in _draw_face_range(geo)
         pass_side = pass == 1 ? :back : pass == 2 ? :front : side
         i1, i2, i3 = get_face(geo, fi)
@@ -1747,8 +1928,30 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
             sz[k] = log_depth ? _encode_log_depth(cv.w, inv_log_far) : cv.z * invw
             iw[k] = invw
         end
+        # The r186 normal-map frame of a front face with a tangent attribute: the world
+        # tangent and bitangent of each (possibly near-clipped) vertex.
+        face_tangents = tangents !== nothing && front_facing ?
+            _face_vertex_tangents(tangents, i1, i2, i3, tri, world_mat) : nothing
         @inbounds for k in 2:(m - 1)
-            if has_uv_maps
+            if has_uv_maps && face_tangents !== nothing
+                _rasterize_tri_smooth!(rt,
+                    sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
+                    sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,
+                    sx[k+1], sy[k+1], sz[k+1], iw[k+1], -clipped[k+1].vp.z, clipped[k+1].wp, clipped[k+1].wn, clipped[k+1].uv, clipped[k+1].uv2, clipped[k+1].vc,
+                    mat, lights, cam_pos, camera_view, mesh_shadow_fn,
+                    albedo_map, alpha_map,
+                    normal_map, roughness_map, metalness_map, specular_map,
+                    glossiness_map, physical_pbr_map,
+                    ao_map, emissive_map, light_map, normal_scale, mesh_clipping_planes;
+                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
+                    depth_test=depth_test, depth_write=depth_write,
+                    stamp=nothing, stamp_id=0,
+                    use_vertex_colors=use_vertex_colors, blend=blend,
+                    normal_sign=normal_sign, inv_world=inv_world,
+                    orthographic=ortho_dir !== nothing,
+                    vertex_tangents=_clipped_vertex_tangents(
+                        face_tangents, tri, clipped[1].wp, clipped[k].wp, clipped[k+1].wp))
+            elseif has_uv_maps
                 _rasterize_tri_smooth!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
                     sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,

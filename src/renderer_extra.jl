@@ -379,8 +379,10 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         rt.width, ss, "render_msaa! supersampled width")
     big_h = _render_checked_mul(
         rt.height, ss, "render_msaa! supersampled height")
-    big = cache === nothing ? RenderTarget(big_w, big_h) :
-          _render_cache_msaa_target!(cache, big_w, big_h)
+    # The supersampled target carries the factor, so the smooth rasterizers' screen
+    # derivatives (geometryRoughness) span one output pixel, as the GPU's do under MSAA.
+    big = cache === nothing ? _render_msaa_target(RenderTarget(big_w, big_h), ss) :
+          _render_cache_msaa_target!(cache, big_w, big_h, ss)
     # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
     # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
     # the supersampled frame takes both from the output pixel.
@@ -634,14 +636,33 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     return cache
 end
 
-function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int)
+# The cached supersampled target owns its view state (only the pixel scale changes
+# between calls), so `render_msaa!` with a cache allocates nothing per frame.
+function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int,
+                                    pixel_scale::Int=1)
     target = cache.msaa_target
-    if target === nothing || target.width != width || target.height != height
-        target = RenderTarget(width, height)
+    if target === nothing || target.width != width || target.height != height ||
+       target.view_state === nothing
+        target = _render_msaa_target(RenderTarget(width, height),
+                                     _RenderViewState(nothing, Mat4(), 0.0, 1.0))
         cache.msaa_target = target
     end
+    target.view_state.pixel_scale = Float64(pixel_scale)
     return target
 end
+
+# View states carrying only a supersampling factor of 2-8 (`samples` up to 64), shared
+# by uncached `render_msaa!` calls so they allocate no state. Never mutated: the cached
+# target above owns its own.
+const _PIXEL_SCALE_STATES = Tuple(_RenderViewState(nothing, Mat4(), 0.0, Float64(k))
+                                  for k in 1:8)
+
+_render_msaa_target(target::RenderTarget, pixel_scale::Int) =
+    _render_msaa_target(target, 1 <= pixel_scale <= length(_PIXEL_SCALE_STATES) ?
+                        _PIXEL_SCALE_STATES[pixel_scale] :
+                        _RenderViewState(nothing, Mat4(), 0.0, Float64(pixel_scale)))
+_render_msaa_target(target::RenderTarget{T}, state::_RenderViewState) where {T} =
+    RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
 
 @inline _instanced_geometry(mesh::InstancedMesh)::BufferGeometry = mesh.geometry
 @inline _instanced_material(mesh::InstancedMesh)::AbstractMaterial = mesh.material
