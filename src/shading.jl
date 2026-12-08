@@ -1725,7 +1725,8 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                      normal_scale, roughness_map, metalness_map,
                                      specular_map, glossiness_map, physical_pbr_map,
                                      light_map, uv2_attr, color_attr,
-                                     use_vertex_colors, env_map;
+                                     use_vertex_colors, env_map,
+                                     _normal_map_tangents(geo, normal_map);
                                      shadow_fn=shadow_fn,
                                      camera_view=camera_view,
                                      ortho_dir=ortho_dir)
@@ -1800,9 +1801,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                                    metalness_map, specular_map, glossiness_map,
                                    physical_pbr_map, light_map, uv2_attr,
                                    color_attr, use_vertex_colors::Bool,
-                                   env_map; shadow_fn=nothing,
+                                   env_map, normal_tangents=nothing;
+                                   shadow_fn=nothing,
                                    camera_view=nothing,
                                    ortho_dir=nothing)
+    # `normal_tangents` is the normal map's tangent attribute (_normal_map_tangents), looked
+    # up by the caller so this method is specialized on its concrete type: from inside the
+    # face loop its type is abstract and every face's shading would dispatch dynamically.
     n_faces = geo.n_faces
     for fi in 1:n_faces
         i1, i2, i3 = get_face(geo, fi)
@@ -1868,7 +1873,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                     _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo, i1, i2, i3,
                                                 v1, v2, v3, normal_uvs, world_mat,
                                                 normal_mat, face_flip,
-                                                _normal_map_tangents(geo, normal_map),
+                                                normal_tangents,
                                                 normal_scale) :
                     _apply_normal_map(face_n, normal_map, nu, nv, v1, v2, v3,
                                       normal_uvs[1], normal_uvs[2], normal_uvs[3],
@@ -1884,7 +1889,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                     _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv, geo,
                                                 i1, i2, i3, v1, v2, v3, clearcoat_uvs,
                                                 world_mat, normal_mat, face_flip,
-                                                _normal_map_tangents(geo, normal_map),
+                                                normal_tangents,
                                                 material.clearcoat_normal_scale) :
                     _apply_normal_map(clearcoat_n, clearcoat_map, cu, cv,
                                       v1, v2, v3, clearcoat_uvs[1],

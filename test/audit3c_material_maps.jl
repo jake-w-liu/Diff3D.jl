@@ -477,3 +477,30 @@ end
                                    env_map_rotation=Euler(0.0, pi / 2, 0.0))) == plain
     @test maximum(plain) > 0.0
 end
+
+# The flat path looks the normal map's tangent attribute up once per mesh: looked up
+# per face, its abstract type made every face's shading a dynamic call (4.5 MB per
+# frame for a 2976-face normal-mapped sphere). A frame's allocation must not grow
+# with the face count, with or without a tangent attribute.
+@testset "flat normal-mapped meshes allocate nothing per face" begin
+    camera = _mm_camera()
+    normal_map = Texture(cat(fill(0.5, 4, 4), fill(0.6, 4, 4), fill(1.0, 4, 4); dims=3);
+                         colorspace=:linear)
+    function scene_of(segments, tangents)
+        geo = SphereGeometry(radius=0.6, width_segments=segments, height_segments=segments)
+        tangents && set_attribute!(geo, :tangent,
+                                   repeat([1.0, 0.0, 0.0, 1.0], geo.n_vertices), 4)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, DirectionalLight(position=Vec3(1.0, 2.0, 3.0)))
+        add!(scene, Mesh(geo, MeshStandardMaterial(normal_map=normal_map)))
+        return scene
+    end
+    rt = RenderTarget(32, 32)
+    frame(scene, cache) = @allocated render!(rt, scene, camera; cache=cache, shading=:flat)
+    for tangents in (false, true)
+        coarse, fine = scene_of(8, tangents), scene_of(32, tangents)
+        cache_coarse, cache_fine = RenderCache(), RenderCache()
+        frame(coarse, cache_coarse); frame(fine, cache_fine)
+        @test frame(fine, cache_fine) == frame(coarse, cache_coarse)
+    end
+end
