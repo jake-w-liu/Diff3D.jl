@@ -336,8 +336,6 @@ end
             Diff3D._gltf_read_accessor_payload!(out, bytes, 0, length(raw), 1, ctype,
                                                 sizeof(T), normalized)
             @test out == expected
-            @test [Diff3D._gltf_read_component(bytes, (i - 1) * sizeof(T), ctype, normalized)
-                   for i in eachindex(raw)] == expected
         end
     end
     floats = Float32[1.5, -0.25, 3.0e38, -1.0f-40]

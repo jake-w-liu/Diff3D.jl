@@ -436,10 +436,6 @@ function _csg_polygons_to_geometry(polygons::Vector{CSGPolygon},
     return BufferGeometry(positions, normals, uvs, indices, n_verts, n_faces)
 end
 
-function _csg_clone_polygons(polygons::Vector{CSGPolygon})
-    return [CSGPolygon(copy(p.vertices), p.plane) for p in polygons]
-end
-
 function _csg_use_shared_epsilon!(a::Vector{CSGPolygon},
                                   b::Vector{CSGPolygon})
     epsilon = _CSG_EPS

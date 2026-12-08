@@ -7092,7 +7092,7 @@ end
         @test_opt_alloc csg_alloc_limits[3] csg_intersect(cube, shifted)
         csg_alloc_polys = Diff3D._csg_geometry_polygons(SphereGeometry(width_segments=32,
                                                                         height_segments=16))
-        csg_alloc_node = Diff3D._csg_node(Diff3D._csg_clone_polygons(csg_alloc_polys))
+        csg_alloc_node = Diff3D._csg_node([Diff3D.CSGPolygon(copy(p.vertices), p.plane) for p in csg_alloc_polys])
         @test length(Diff3D._csg_all_polygons(csg_alloc_node)) == length(csg_alloc_polys)
         @test_opt_alloc 100000 Diff3D._csg_all_polygons(csg_alloc_node)
         csg_plane = Diff3D.CSGPlane(Vec3(0.0, 0.0, 1.0), 0.0)
@@ -11933,9 +11933,10 @@ end
         separate_instanced = InstancedMesh[]; separate_instanced_worlds = Mat4{Float64}[]
         combined_meshes = Mesh[]; combined_mesh_worlds = Mat4{Float64}[]
         combined_instanced = InstancedMesh[]; combined_instanced_worlds = Mat4{Float64}[]
-        Diff3D._collect_meshes_worlds_into!(separate_meshes, separate_mesh_worlds, scene)
-        Diff3D._collect_instanced_worlds_into!(separate_instanced,
-                                               separate_instanced_worlds, scene)
+        append!(separate_meshes, collect_meshes(scene))
+        append!(separate_mesh_worlds, compute_world_matrix.(separate_meshes))
+        append!(separate_instanced, collect_instanced(scene))
+        append!(separate_instanced_worlds, compute_world_matrix.(separate_instanced))
         Diff3D._collect_render_drawables_worlds_into!(combined_meshes, combined_mesh_worlds,
                                                       combined_instanced,
                                                       combined_instanced_worlds, scene)
@@ -12019,14 +12020,6 @@ end
         base = compute_world_matrix(im)
         proj = projection_matrix(cam); view = view_matrix(cam); near = Diff3D._camera_near(cam)
         geo = im.geometry; mat = im.material; mats = im.instance_matrices
-        instanced_call(rt, geo, mat, colors, mats, base, cache, proj, view, near, cam_pos) =
-            Diff3D._rasterize_instanced_geo_flat_pooled!(rt, geo, mat, colors, mats, base,
-                                                         cache.lights, proj, view, near, cam_pos,
-                                                         cache.tri, cache.clipped, cache.sx,
-                                                         cache.sy, cache.sz, cache.colors, nothing)
-        instanced_call(r2, geo, mat, im.instance_colors, mats, base, cache, proj, view, near, cam.position)
-        @test_opt_alloc 256 instanced_call(r2, geo, mat, im.instance_colors, mats, base, cache, proj, view, near,
-                                           cam.position)
 
         cache2 = RenderCache(); r3 = RenderTarget(32,32); render!(r3, scene, cam; cache=cache2)
         @test maximum(abs.(r1.color .- r3.color)) < 1e-12
@@ -13047,16 +13040,6 @@ end
 
         # [E:loaders] #19 _gltf_accessor ignores bufferView.byteStride; interleaved buffers decode to garbage
         let buf = UInt8[]; for e in 0:2; append!(buf, reinterpret(UInt8, Float32[e+1.0f0, e+10.0f0])); append!(buf, UInt8[0xAA,0xBB,0xCC,0xDD]) end; gltf = Dict{String,Any}("accessors"=>[Dict{String,Any}("bufferView"=>0.0,"count"=>3.0,"type"=>"VEC2","componentType"=>5126.0)], "bufferViews"=>[Dict{String,Any}("buffer"=>0.0,"byteOffset"=>0.0,"byteLength"=>length(buf),"byteStride"=>12.0)]); out, ncomp, cnt = Diff3D._gltf_accessor(gltf, [buf], 0); @test ncomp == 2 && cnt == 3; @test isapprox(out[1],1.0) && isapprox(out[2],10.0) && isapprox(out[3],2.0) && isapprox(out[4],11.0) && isapprox(out[5],3.0) && isapprox(out[6],12.0) end
-
-        let float_buf = UInt8[0x00, 0x00, 0xa0, 0x3f],
-            int_buf = UInt8[0x80, 0xff, 0xff, 0xff]
-            @test Diff3D._gltf_read_component(float_buf, 0, 5126, false) ≈ 1.25
-            @test Diff3D._gltf_read_component(int_buf, 0, 5120, false) == -128.0
-            @test Diff3D._gltf_read_component(int_buf, 1, 5122, false) == -1.0
-            @test Diff3D._gltf_read_component(int_buf, 0, 5125, false) ==
-                  Float64(0xffffff80)
-            @test_opt_alloc 64 Diff3D._gltf_read_component(float_buf, 0, 5126, false)
-        end
 
         let count = 4096, buf = UInt8[]
             append!(buf, reinterpret(UInt8, UInt32.(0:count-1)))
@@ -15025,7 +15008,7 @@ end
                                        roughness_map=rough_map)
             direct = shade_face(Vec3(0.0,0.0,1.0), Vec3(0.0,0.0,1.0), Vec3(),
                                 pbr, AbstractLight[DirectionalLight(position=Vec3(0.0,0.0,2.0))])
-            mapped = Diff3D._apply_roughness_map(pbr, rough_map, 0.5, 0.5)
+            mapped = Diff3D._apply_pbr_maps(pbr, rough_map, nothing, 0.5, 0.5)
             direct_mapped = shade_face(Vec3(0.0,0.0,1.0), Vec3(0.0,0.0,1.0), Vec3(),
                                        mapped, AbstractLight[DirectionalLight(position=Vec3(0.0,0.0,2.0))])
             # Head-on (N = L = V) the GGX lobe peaks higher as roughness drops
@@ -20980,8 +20963,8 @@ end
         literal_lengths[258] = 1  # symbol 257: length 3
         distance_lengths = zeros(Int, 31)
         distance_lengths[31] = 1  # symbol 30
-        @test_throws "invalid DEFLATE distance symbol 30" Diff3D._inflate_block!(
-            UInt8[], Diff3D._BitReader(UInt8[0x00]),
+        @test_throws "invalid DEFLATE distance symbol 30" Diff3D._inflate_codes!(
+            UInt8[], 0, Diff3D._BitReader(UInt8[0x00]),
             Diff3D._build_huff(literal_lengths),
             Diff3D._build_huff(distance_lengths), -1)
 
@@ -21177,9 +21160,6 @@ end
             @test_throws "glTF sparse values payload exceeds bufferView byteLength" Diff3D._gltf_primitive_indices(
                 gltf, [buf], 0, 1)
         end
-
-        @test_throws "glTF accessor byte range is outside the supported integer range" Diff3D._gltf_read_component(
-            UInt8[], typemax(Int), 5126, false)
     end
 
     @testset "fresh audit round 68 fixes" begin
@@ -23680,12 +23660,6 @@ end
             Vec2(1.0, 1.0),
             Vec2(-1.0, 1.0),
         ]
-        clipped = Diff3D._svg_clip_segment_to_loop(
-            Vec2(-largest, 0.0),
-            Vec2(largest, 0.0), clip_loop)
-        @test clipped ==
-            (Vec2(-1.0, 0.0), Vec2(1.0, 0.0))
-
         interval =
             Diff3D._svg_clip_segment_interval_to_loop(
                 Vec2(-largest, 0.0),
@@ -23711,9 +23685,6 @@ end
         @test fragments[1].points ==
             [Vec2(-1.0, 0.0), Vec2(1.0, 0.0)]
 
-        @test_opt_alloc 0 Diff3D._svg_clip_segment_to_loop(
-            Vec2(-2.0, 0.0),
-            Vec2(2.0, 0.0), clip_loop)
         @test_opt_alloc 0 Diff3D._svg_clip_signed_distance(
             Vec2(0.0, 1.0),
             Vec2(-2.0, -1.0),

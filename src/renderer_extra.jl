@@ -1141,15 +1141,6 @@ end
     return parent === nothing ? Mat4{Float64}() : compute_world_matrix(parent)
 end
 
-function _collect_meshes_worlds_into!(out::Vector{Mesh},
-                                      worlds::Vector{Mat4{Float64}},
-                                      root::AbstractObject3D)
-    empty!(out)
-    empty!(worlds)
-    _collect_meshes_worlds_visit!(out, worlds, root, _render_parent_world(root))
-    return out
-end
-
 function _collect_meshes_worlds_visit!(out::Vector{Mesh},
                                        worlds::Vector{Mat4{Float64}},
                                        obj::AbstractObject3D,
@@ -1349,24 +1340,6 @@ function _collect_lights_into!(out::Vector{SceneLight}, root::AbstractObject3D,
     return out
 end
 
-function _collect_instanced_into!(out::Vector{InstancedMesh}, root::AbstractObject3D)
-    empty!(out)
-    _collect_instanced_into_visit!(out, root)
-    return out
-end
-
-function _collect_instanced_worlds_into!(out::Vector{InstancedMesh},
-                                         worlds::Vector{Mat4{Float64}},
-                                         root::AbstractObject3D)
-    _collect_instanced_into!(out, root)
-    empty!(worlds)
-    sizehint!(worlds, length(out))
-    @inbounds for obj in out
-        push!(worlds, compute_world_matrix(obj))
-    end
-    return out
-end
-
 function _collect_instanced_into_visit!(out::Vector{InstancedMesh}, obj::AbstractObject3D)
     is_visible(obj) || return nothing
     obj isa InstancedMesh && push!(out, obj)
@@ -1488,37 +1461,6 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
                                 depth_test=depth_test, depth_write=depth_write)
             end
         end
-    end
-    return nothing
-end
-
-# Function barrier for `InstancedMesh`'s `Any`-typed geometry/material fields:
-# dispatch once per instanced object, then rasterize each instance in a
-# specialized loop.
-function _rasterize_instanced_geo_flat_pooled!(rt::RenderTarget, geo, mat,
-                                               instance_colors::Vector{Color3{Float64}},
-                                               instance_matrices::Vector{Mat4{Float64}},
-                                               base::Mat4, lights, proj::Mat4,
-                                               view::Mat4, near, cam_pos::Vec3,
-                                               tri, clipped, sx, sy, sz,
-                                               colorbuf::Vector{Color3{Float64}},
-                                               ortho_dir;
-                                               xlo::Int=1, xhi::Int=rt.width,
-                                               ylo::Int=1, yhi::Int=rt.height,
-                                               flat_attr_tri=nothing,
-                                               flat_attr_clipped=nothing,
-                                               flat_iw=nothing)
-    @inbounds for instance_index in eachindex(instance_matrices)
-        instance_material = _with_vertex_color(mat, instance_colors[instance_index])
-        _rasterize_geo_flat_pooled!(rt, geo, base * instance_matrices[instance_index],
-                                    instance_material, lights, proj, view, near, cam_pos,
-                                    tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw,
-                                    mirrored=_world_mirrors_faces(base))
     end
     return nothing
 end

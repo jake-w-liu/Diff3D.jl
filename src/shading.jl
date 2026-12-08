@@ -1033,7 +1033,6 @@ function _physical_mapped_terms(m::MeshPhysicalMaterial, roughness_map,
 end
 _apply_pbr_maps(m::AbstractMaterial, roughness_map, metalness_map, u, v) = m
 _apply_pbr_maps(m::AbstractMaterial, roughness_map, metalness_map, u, v, u2, v2) = m
-_apply_roughness_map(m::AbstractMaterial, rmap, u, v) = _apply_pbr_maps(m, rmap, nothing, u, v)
 
 struct _DirectLightView{L}
     lights::L

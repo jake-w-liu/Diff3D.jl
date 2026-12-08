@@ -172,6 +172,27 @@ function _audit3_volume_area(geometry)
     return volume, area
 end
 
+# Reference enumeration for the gift-wrapping search: every triple whose plane supports
+# the point set, in lexicographic triple order, deduplicated by coplanar point set. O(n^4).
+function _audit3_convex_support_faces(points::Vector{Vec3{Float64}}, eps::Float64)
+    n = length(points)
+    faces = Tuple{Vector{Int},Vec3{Float64}}[]
+    sizehint!(faces, n)
+    seen = Set{Vector{Int}}()
+    sizehint!(seen, n)
+    plane_eps = 64 * eps
+    for i in 1:(n - 2), j in (i + 1):(n - 1), k in (j + 1):n
+        normal = Diff3D._convex_triple_normal(points, i, j, k, plane_eps)
+        normal === nothing && continue
+        coplanar = Diff3D._convex_coplanar(points, i, normal, plane_eps)
+        if !(coplanar in seen)
+            push!(seen, coplanar)
+            push!(faces, (coplanar, normal))
+        end
+    end
+    return faces
+end
+
 @testset "ConvexGeometry wraps large hulls and matches the reference search" begin
     # The gift-wrapping search must report exactly the faces (coplanar sets,
     # outward normals, order) of the exhaustive support-plane enumeration.
@@ -185,7 +206,7 @@ end
         _, normalized, eps = Diff3D._convex_clean_points(points)
         wrapped = Diff3D._convex_wrapped_support_faces(normalized, eps)
         @test wrapped !== nothing
-        reference = Diff3D._convex_support_faces(normalized, eps)
+        reference = _audit3_convex_support_faces(normalized, eps)
         @test length(wrapped) == length(reference)
         @test all(w[1] == r[1] && w[2] === r[2] for (w, r) in zip(wrapped, reference))
     end

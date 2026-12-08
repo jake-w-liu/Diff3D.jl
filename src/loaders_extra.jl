@@ -379,15 +379,6 @@ function _inflate_codes!(out::Vector{UInt8}, olen::Int, br::_BitReader,
     return olen
 end
 
-# Append one Huffman-coded block to `out` (test/suite.jl drives the decoder
-# with hand-built tables through this entry point).
-function _inflate_block!(out::Vector{UInt8}, br::_BitReader, lit::_Huff, dist::_Huff,
-                         max_output::Int)
-    olen = _inflate_codes!(out, length(out), br, lit, dist, max_output)
-    resize!(out, olen)
-    return out
-end
-
 function _inflate_stored!(out::Vector{UInt8}, olen::Int, br::_BitReader, limit::Int)
     _bitreader_align!(br)
     data = br.data
@@ -10698,31 +10689,6 @@ function _svg_clip_polygon_to_loop(subject::Vector{Vec2{Float64}},
     return out
 end
 
-function _svg_clip_segment_to_loop(a::Vec2{Float64}, b::Vec2{Float64},
-                                   clip_loop::Vector{Vec2{Float64}})
-    p0 = a
-    p1 = b
-    ccw = _font_polygon_area(clip_loop) >= 0.0
-    for i in eachindex(clip_loop)
-        c = clip_loop[i]
-        d = clip_loop[i == length(clip_loop) ? 1 : i + 1]
-        d0 = _svg_clip_signed_distance(p0, c, d, ccw)
-        d1 = _svg_clip_signed_distance(p1, c, d, ccw)
-        in0 = d0 >= -1e-9
-        in1 = d1 >= -1e-9
-        in0 && in1 && continue
-        (!in0 && !in1) && return nothing
-        hit = _svg_clip_edge_intersection(p0, p1, d0, d1, c, d)
-        if in0
-            p1 = hit
-        else
-            p0 = hit
-        end
-    end
-    _font_same_point(p0, p1) && return nothing
-    return p0, p1
-end
-
 function _svg_lerp_point(a::Vec2{Float64}, b::Vec2{Float64}, t::Float64)
     x = a.x + (b.x - a.x) * t
     y = a.y + (b.y - a.y) * t
@@ -13876,28 +13842,6 @@ end
     error("glTF FLOAT accessor value at byte offset $offset must be finite")
 @noinline _gltf_accessor_read_error(sz::Int, offset::Int, len::Int) =
     error("glTF accessor read of $sz bytes at offset $offset exceeds buffer length $len")
-
-function _gltf_component_type(ctype::Int)
-    ctype == 5126 && return Float32
-    ctype == 5125 && return UInt32
-    ctype == 5123 && return UInt16
-    ctype == 5121 && return UInt8
-    ctype == 5122 && return Int16
-    ctype == 5120 && return Int8
-    error("glTF componentType $ctype")
-end
-
-function _gltf_read_component(buf::AbstractVector{UInt8}, offset::Int, ctype::Int,
-                              normalized::Bool)
-    sz = _gltf_component_bytes(ctype)
-    end_offset = _gltf_checked_byte_end(offset, sz, "accessor")
-    (offset >= 0 && end_offset <= length(buf)) ||
-        _gltf_accessor_read_error(sz, offset, length(buf))
-    T = _gltf_component_type(ctype)
-    value = _gltf_component_value(_gltf_load_component(T, buf, offset + 1), normalized)
-    isfinite(value) || _gltf_nonfinite_float_error(offset)
-    return value
-end
 
 function _gltf_read_accessor_payload!(out::Vector{Float64}, buf::AbstractVector{UInt8}, offset::Int,
                                       count::Int, ncomp::Int, ctype::Int, stride::Int,

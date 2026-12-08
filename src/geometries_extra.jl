@@ -418,30 +418,6 @@ function _convex_coplanar(points::Vector{Vec3{Float64}}, origin::Int,
     return coplanar
 end
 
-# Reference enumeration: every triple whose plane supports the point set, in
-# lexicographic triple order, deduplicated by coplanar point set. O(n^4); the
-# gift-wrapping search below reproduces its faces and order (the tests compare
-# the two). ConvexGeometry does not run it: where wrapping cannot certify a
-# closed hull, `_convex_quickhull` builds one.
-function _convex_support_faces(points::Vector{Vec3{Float64}}, eps::Float64)
-    n = length(points)
-    faces = Tuple{Vector{Int},Vec3{Float64}}[]
-    sizehint!(faces, n)
-    seen = Set{Vector{Int}}()
-    sizehint!(seen, n)
-    plane_eps = 64 * eps
-    for i in 1:(n - 2), j in (i + 1):(n - 1), k in (j + 1):n
-        normal = _convex_triple_normal(points, i, j, k, plane_eps)
-        normal === nothing && continue
-        coplanar = _convex_coplanar(points, i, normal, plane_eps)
-        if !(coplanar in seen)
-            push!(seen, coplanar)
-            push!(faces, (coplanar, normal))
-        end
-    end
-    return faces
-end
-
 # ---- Point tree for the gift-wrapping search ----
 # A static kd-tree over the points that answers the three plane queries of
 # gift wrapping with the results of a full scan in index order: the first
