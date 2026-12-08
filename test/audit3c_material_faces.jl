@@ -290,3 +290,59 @@ end
     # pixel-identical, and the clearcoat ones within 1/255 at 35 pixels. Before, the tangent
     # cases were up to 135/255 off and the repeated-map ones 15/255.
 end
+
+@testset "exported lit wireframes draw three.js's wireframe index" begin
+    # three.js draws a wireframe from WebGLGeometries updateWireframeAttribute
+    # (WebGLGeometries.js:79-125): the edges a-b, b-c and c-a of every triangle in order, so
+    # an edge two triangles share is drawn twice, once each way. With depthFunc LEQUAL the
+    # last coincident edge sets a pixel's colour, which differs between edges when vertex
+    # colours or the lighting vary along them. The export deduplicated the edges; in
+    # headless Chromium against three.js r186 a vertex-coloured Standard sphere went from
+    # 39/255 (75 pixels differing) to 31/255 (62), and 16 of the 18 pixels still over 8/255
+    # are ones where three.js's own LEQUAL and LESS renders differ (coincident edges).
+    # A 2x1-segment plane: four triangles, 24 indices.
+    geo = PlaneGeometry(width=2.0, height=1.0, width_segments=2, height_segments=1)
+    scene = Scene()
+    add!(scene, Mesh(geo, MeshStandardMaterial(wireframe=true)))
+    json = Diff3D._web_case_json(WebGLExportCase("w", "W", "", scene))
+    expected = Int[]
+    for f in 1:geo.n_faces
+        a, b, c = get_face(geo, f) .- 1
+        append!(expected, (a, b, b, c, c, a))
+    end
+    m = match(r"\"mode\":\"triangles\",\"wireframe\":true.*?\"indices\":\[([0-9,]*)\]", json)
+    @test m !== nothing && parse.(Int, split(m.captures[1], ',')) == expected
+end
+
+@testset "lit CPU wireframes of Lambert and Phong materials with environment maps" begin
+    # The edges take no environment map (see the doc note on lit wireframes), the material's
+    # or the scene's; Lambert and Phong carry no env_map_intensity, which made render! throw
+    # a FieldError on such a wireframe. Lit by the red light alone, every edge is red.
+    # 4x4 faces: the scene environment's PMREM needs at least four texels a side.
+    cube = CubeTexture(ntuple(_ -> Texture(fill(0.5, 4, 4, 3); colorspace=:linear), 6))
+    for M in (MeshLambertMaterial, MeshPhongMaterial), on_scene in (false, true)
+        material = on_scene ? M(color=Color3(1.0, 1.0, 1.0), wireframe=true) :
+                   M(color=Color3(1.0, 1.0, 1.0), wireframe=true, envmap=cube)
+        scene, camera = _mf_red_wire_scene(material=material)
+        on_scene && (scene.environment = cube)
+        image = _mf_render(scene, camera, :smooth; size=24)
+        plain, _ = _mf_red_wire_scene(material=M(color=Color3(1.0, 1.0, 1.0), wireframe=true))
+        @testset "$M scene environment=$on_scene" begin
+            @test _mf_red_only(image) && image == _mf_render(plain, camera, :smooth; size=24)
+        end
+    end
+end
+
+@testset "exported flat-shaded normal maps leave the tangent attribute out" begin
+    # three.js defines USE_TANGENT only when flatShading is false (WebGLProgram.js:567), so a
+    # flat-shaded material's normal map takes getTangentFrame even on a mesh with tangents.
+    # In headless Chromium against three.js r186, a flat-shaded BackSide half-cylinder with
+    # tangents went from 52/255 (3253 pixels over 8/255) to 1/255.
+    scene = Scene()
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    compute_tangents!(geo)
+    add!(scene, Mesh(geo, MeshStandardMaterial(normal_map=_mf_texel()); flat_shading=true))
+    page = _mf_page([WebGLExportCase("n", "N", "", scene)])
+    @test occursin("uniform1i(p,\"uUseTangents\",o.hasTangents&&!(o.flatShading&&derivativesExt)?1:0);", page) &&
+          !occursin("uniform1i(p,\"uUseTangents\",o.hasTangents?1:0);", page)
+end

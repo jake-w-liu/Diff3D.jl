@@ -2613,11 +2613,15 @@ function _render_shaded_wireframe!(rt::RenderTarget, geo::BufferGeometry, mat::A
     _validate_material_parameters(mat)
     # The edges take no environment map, the material's or the scene's (a Lambert or
     # Phong copy carries the scene irradiance in `envmap`, see
-    # `_scene_environment_material`).
+    # `_scene_environment_material`). Lambert and Phong have no `env_map_intensity`
+    # field (the copy ignores the intensity argument for them).
     _envmap_field(mat) === nothing ||
         return _render_shaded_wireframe!(rt, geo,
-                                         _material_with_environment(mat, nothing,
-                                                                    mat.env_map_intensity),
+                                         _material_with_environment(
+                                             mat, nothing,
+                                             hasfield(typeof(mat), :env_map_intensity) ?
+                                             Float64(getfield(mat, :env_map_intensity)) :
+                                             1.0),
                                          world, proj, view, near, xlo, xhi, ylo, yhi,
                                          cache, lights, cam_pos, shadow_fn)
     # alphatest_fragment.glsl.js: without maps every fragment has alpha = opacity.

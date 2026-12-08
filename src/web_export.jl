@@ -3044,7 +3044,9 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
                                   positions_override=nothing,
                                   texture_registry::Union{Nothing,_WebTextureRegistry}=nothing,
                                   env_texture_registry::Union{Nothing,_WebCubeTextureRegistry}=nothing)
-    geo = wireframe ? _web_wireframe_geometry(obj.geometry) : obj.geometry
+    geo = !wireframe ? obj.geometry :
+        _wireframe_shaded(obj.material) ? _web_shaded_wireframe_geometry(obj.geometry) :
+        _web_wireframe_geometry(obj.geometry)
     mat = obj.material
     mat isa ShaderMaterial &&
         throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
@@ -3669,6 +3671,30 @@ function _web_wireframe_geometry(geo::BufferGeometry)
     end
     # Keep vertex identity so skin weights and every morph channel still match.
     # The selected triangle range is now represented by the edge index buffer.
+    return BufferGeometry(geo.positions, geo.normals, geo.uvs, indices,
+                          geo.n_vertices, 0, geo.attributes, NTuple{3,Int}[],
+                          (1, length(indices)))
+end
+
+# The edge index three.js draws a wireframe with (WebGLGeometries.js:79-125): a-b, b-c and
+# c-a of every drawn triangle in order, so an edge two triangles share is drawn twice, once
+# each way. A shaded wireframe (`_wireframe_shaded`) runs the mesh program on these lines
+# with depthFunc LEQUAL, so where coincident edges cover a pixel the last one drawn sets its
+# colour; with vertex colours or lighting that varies along the edges, deduplicated edges
+# would colour those pixels differently.
+function _web_shaded_wireframe_geometry(geo::BufferGeometry)
+    _validate_triangle_geometry_indices(geo, "WebGL wireframe")
+    faces = _draw_face_range(geo)
+    indices = Vector{Int}(undef, 6length(faces))
+    k = 0
+    for fi in faces
+        i1, i2, i3 = get_face(geo, fi)
+        indices[k + 1] = i1; indices[k + 2] = i2
+        indices[k + 3] = i2; indices[k + 4] = i3
+        indices[k + 5] = i3; indices[k + 6] = i1
+        k += 6
+    end
+    # Keep vertex identity so skin weights and every morph channel still match.
     return BufferGeometry(geo.positions, geo.normals, geo.uvs, indices,
                           geo.n_vertices, 0, geo.attributes, NTuple{3,Int}[],
                           (1, length(indices)))
@@ -7152,6 +7178,10 @@ const _WEB_NORMAL_MAP_REWRITES = (
         "vec3 b=normalize(cross(n,t)*vTangent.w); if(!gl_FrontFacing) t=-t; return normalize(mat3(t,b,n)*map);",
     "map.xy*=uClearcoatNormalScale; if(uUseTangents==1){" =>
         "map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){",
+    # A flat-shaded material leaves the tangent attribute out (USE_TANGENT needs
+    # flatShading false, WebGLProgram.js:567), so its maps take getTangentFrame.
+    "uniform1i(p,\"uUseTangents\",o.hasTangents?1:0);" =>
+        "uniform1i(p,\"uUseTangents\",o.hasTangents&&!(o.flatShading&&derivativesExt)?1:0);",
 )
 
 # three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
