@@ -366,3 +366,291 @@ end
     small, large = flat(2000), flat(16000)
     @test _ldv_allocations(() -> Diff3D.parse_ldraw(large)) < 10 * _ldv_allocations(() -> Diff3D.parse_ldraw(small))
 end
+
+# VRML oracle: three.js r186 VRMLLoader.parse( text, 'base/' ) under Node 26
+# (its vendored chevrotain; TextureLoader.load replaced by a stub returning an
+# empty Texture, as no image is read) on the cases in fixtures/vrml_r186.json.
+# For each object the fixture keeps its type, name, visibility, renderOrder and
+# transform, and for each mesh, line and point object its vertex count, the
+# first 16 hex digits of the SHA-256 of its Float32 position, normal, uv and
+# colour attributes over the vertices drawn (of the index too for an indexed
+# geometry), and its material. "error" cases are those where three.js throws.
+#
+# Visual check (128 x 128, as for LDraw above; three.js r186 VRMLLoader beside
+# parse_vrml of one file with a Background, a Box, a creased IndexedFaceSet
+# with vertex colours, a PixelTexture and an IndexedLineSet, one directional
+# light): render! 255 (mean 1.2; of the 125 pixels over 32, 119 are on the
+# line rectangle, which render! rasterizes differently, and 6 on silhouette
+# edges), viewer 1 (mean 0.23).
+
+const _VRV_FIXTURE = Diff3D._json_parse(read(joinpath(@__DIR__, "fixtures", "vrml_r186.json")))
+
+_vrv_num(x) = x isa AbstractString ? (x == "NaN" ? NaN : x == "Infinity" ? Inf : -Inf) : Float64(x)
+_vrv_sha16(v) = bytes2hex(sha256(reinterpret(UInt8, Float32.(v .+ 0.0))))[1:16]
+_vrv_index_sha16(idx) = bytes2hex(sha256("[" * join(idx, ", ") * "]"))[1:16]
+
+const _VRV_TYPES = Dict("Scene" => Scene, "Group" => Group, "Object3D" => Group, "Mesh" => Mesh,
+                        "LineSegments" => LineSegments, "Points" => PointsObject,
+                        "PerspectiveCamera" => PerspectiveCamera, "OrthographicCamera" => OrthographicCamera)
+const _VRV_SIDES = Dict(0 => :front, 1 => :back, 2 => :double)
+const _VRV_WRAPS = Dict(1000 => :repeat, 1001 => :clamp)
+
+# Matrix4.compose( position, quaternion, scale ) of three.js's object.
+function _vrv_matrix(p, q, s)
+    g = Group()
+    g.position = Vec3(_vrv_num.(p)...)
+    g.rotation = euler_from_quaternion(Quaternion(_vrv_num.(q)...))
+    g.scale = Vec3(_vrv_num.(s)...)
+    return compute_local_matrix(g)
+end
+
+function _vrv_material_ok(path, m, w)
+    kinds = Dict("MeshPhongMaterial" => MeshPhongMaterial, "MeshBasicMaterial" => MeshBasicMaterial,
+                 "PointsMaterial" => PointsMaterial, "LineBasicMaterial" => LineBasicMaterial)
+    ok = m isa kinds[w["type"]] && material_state(m).name == w["name"]
+    close(c, v) = maximum(abs.([c.r, c.g, c.b] .- Float64.(v))) < 1e-12
+    ok &= close(m.color, w["color"]) && abs(m.opacity - w["opacity"]) < 1e-15
+    # LineBasicMaterial and PointsMaterial are transparent below opacity 1.
+    ok &= (m isa Union{LineBasicMaterial,PointsMaterial} ? m.opacity < 1 : m.transparent) == w["transparent"]
+    ok &= m.depth_write == w["depthWrite"] && m.depth_test == w["depthTest"] && material_state(m).fog == w["fog"]
+    hasproperty(m, :side) && (ok &= m.side == _VRV_SIDES[Int(w["side"])] && m.vertex_colors == w["vertexColors"])
+    haskey(w, "emissive") && (ok &= close(m.emissive, w["emissive"]))
+    haskey(w, "specular") && (ok &= close(m.specular, w["specular"]) && m.shininess == w["shininess"])
+    t = get(w, "map", nothing)
+    if t === nothing
+        ok &= !hasproperty(m, :map) || m.map === nothing
+    else
+        x = m.map
+        ok &= x.wrap_s == _VRV_WRAPS[Int(t["wrapS"])] && x.wrap_t == _VRV_WRAPS[Int(t["wrapT"])] &&
+              x.colorspace == :srgb && [x.offset.x, x.offset.y] == t["offset"] &&
+              [x.repeat.x, x.repeat.y] == t["repeat"] && [x.center.x, x.center.y] == t["center"] &&
+              x.rotation == t["rotation"]
+        if t["type"] == "data"
+            # DataTexture rows start at v = 0; Diff3D's first row is the top.
+            W, H = Int(t["width"]), Int(t["height"])
+            ok &= size(x.data) == (H, W, 4) && x.filter == :nearest &&
+                  [round(Int, 255 * x.data[H - y, c + 1, k]) for y in 0:H-1 for c in 0:W-1 for k in 1:4] == t["data"]
+        end
+    end
+    ok || println("$path: material differs from three.js")
+    return ok
+end
+
+function _vrv_check(path, w, o)
+    o isa _VRV_TYPES[w["type"]] || return (println("$path: $(typeof(o)), three.js $(w["type"])"); false)
+    # The Background ground (SphereGeometry thetaStart π/2, VRMLLoader.js:974)
+    # has render order 1, standing for three.js's material.id order.
+    p = o isa Mesh ? geometry_parameters(o.geometry) : nothing
+    ground = p !== nothing && hasproperty(p, :theta_start) && p.theta_start == 0.5π && !o.material.depth_test
+    ok = o.name == w["name"] && o.visible == w["visible"] &&
+         o.render_order == (ground ? 1.0 : _vrv_num(w["renderOrder"]))
+    d = maximum(abs.(collect(compute_local_matrix(o).e) .- collect(_vrv_matrix(w["p"], w["q"], w["s"]).e)))
+    ok &= d < 1e-12
+    if haskey(w, "g")
+        g, gw = o.geometry, w["g"]
+        n = Int(gw["count"])
+        if haskey(gw, "index") && hasproperty(geometry_parameters(g), :radial_segments)
+            # Cone and Cylinder: see "Cone and Cylinder use three.js's parameters".
+        elseif haskey(gw, "index")
+            # Box and Sphere: Diff3D's generators build three.js's vertices and index.
+            ok &= g.n_vertices == n
+            ok &= _vrv_index_sha16(g.indices .- 1) == gw["index"] && _vrv_sha16(g.positions) == gw["position"] &&
+                  _vrv_sha16(g.normals) == gw["normal"] && _vrv_sha16(g.uvs) == gw["uv"]
+        else
+            ok &= g.n_vertices == n && _vrv_sha16(g.positions[1:3n]) == gw["position"]
+            haskey(gw, "normal") ? (ok &= _vrv_sha16(g.normals) == gw["normal"]) : (ok &= isempty(g.normals))
+            # A mapped mesh without texture coordinates reads uv (0, 0), WebGL's
+            # value for the missing attribute.
+            haskey(gw, "uv") ? (ok &= _vrv_sha16(g.uvs) == gw["uv"]) :
+                (ok &= isempty(g.uvs) || (o.material.map !== nothing && all(iszero, g.uvs)))
+        end
+        c = get(g.attributes, :color, nothing)
+        haskey(gw, "color") ? (ok &= c !== nothing && _vrv_sha16(c.data[1:3n]) == gw["color"]) : (ok &= c === nothing)
+        ok &= _vrv_material_ok(path, o.material, w["m"])
+    end
+    if haskey(w, "camera")
+        c = w["camera"]
+        ok &= o isa PerspectiveCamera ? abs(rad2deg(o.fov) - c["fov"]) < 1e-12 :
+              (o.left, o.right, o.top, o.bottom) == (c["left"], c["right"], c["top"], c["bottom"])
+        haskey(c["userData"], "focalDistance") &&
+            (ok &= object_user_data(o)["focalDistance"] == c["userData"]["focalDistance"])
+    end
+    length(o.children) == length(w["c"]) || return (println("$path: $(length(o.children)) children, three.js $(length(w["c"]))"); false)
+    for (k, (x, y)) in enumerate(zip(w["c"], o.children))
+        ok &= _vrv_check("$path/$k", x, y)
+    end
+    ok || println("$path: differs from three.js")
+    return ok
+end
+
+@testset "VRMLLoader: hand-written files match three.js r186" begin
+    for (name, text) in sort(collect(_VRV_FIXTURE["cases"]); by=first)
+        want = _VRV_FIXTURE["oracle"][name]
+        if haskey(want, "error") || name == "e11_degenerate_index"
+            # three.js throws: no "#VRML V2.0" (VRMLLoader.js:3335), lexing and
+            # parsing errors (:3378, :138; ColorInterpolator lexes as an
+            # Identifier through the NodeName alternation, :183-198; a ROUTE
+            # field named after a node type, Box1.translation, lexes as Box1 then
+            # "."), USE without DEF (:2833), a single ground colour (:3301), an
+            # IndexedLineSet with colours and no colorIndex (:2004), a USE inside
+            # the node it names (stack overflow), a decimal RGB pixel
+            # (hex.substring, :1340). e11 repeats a -1, so three.js reads
+            # coordinates at index -1 and draws NaN vertices; Diff3D raises.
+            @test_throws ArgumentError Diff3D.parse_vrml(String(text))
+            continue
+        end
+        asset = Diff3D.parse_vrml(String(text))
+        @test _vrv_check(name, want["tree"], asset.scene) || (println("case $name"); false)
+        @test asset.warnings == want["warn"]
+        @test isequal(asset.world_info, want["worldInfo"])
+        @test isequal(get(object_user_data(asset.scene), "worldInfo", nothing), want["worldInfo"])
+    end
+end
+
+@testset "VRMLLoader: Cone and Cylinder use three.js's parameters" begin
+    # buildConeNode / buildCylinderNode (VRMLLoader.js:2190, 2238):
+    # ConeGeometry( radius, height, 16, 1, openEnded ) and
+    # CylinderGeometry( radius, radius, height, 16, 1 ). Diff3D's generators
+    # share one centre vertex per cap where three.js's have one per segment
+    # (docs/src/compatibility.md), so the vertex lists are not compared.
+    asset = Diff3D.parse_vrml(String(_VRV_FIXTURE["cases"]["v07_cone_cyl"]))
+    open_cone, cone, cyl = (c.geometry for c in asset.scene.children)
+    @test geometry_parameters(open_cone) == (radius=0.5, height=1.5, radial_segments=16, height_segments=1,
+                                             open_ended=true, theta_start=0.0, theta_length=2π)
+    @test geometry_parameters(cone).radius == 1.0 && !geometry_parameters(cone).open_ended
+    @test geometry_parameters(cyl).radius_top == geometry_parameters(cyl).radius_bottom == 0.3 &&
+          geometry_parameters(cyl).height == 2.5 && geometry_parameters(cyl).radial_segments == 16
+end
+
+@testset "VRMLLoader: textures and Background" begin
+    dir = mktempdir()
+    save_png(joinpath(dir, "t.png"), fill(0.5, 2, 2, 3))
+    text = """#VRML V2.0 utf8
+    Shape { appearance Appearance { texture ImageTexture { url "t.png" repeatS FALSE } }
+            geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 1 0 0, 0 1 0 ] } coordIndex [ 0 1 2 ] } }
+    """
+    write(joinpath(dir, "a.wrl"), text)
+    # TextureLoader reads path + url (VRMLLoader.js:1478, 3332), sRGB, linear
+    # filtering with mipmaps; a mesh without texCoord samples uv (0, 0).
+    mesh = Diff3D.load_vrml(joinpath(dir, "a.wrl")).scene.children[1]
+    @test mesh.material.map.wrap_s == :clamp && mesh.material.map.colorspace == :srgb
+    @test mesh.geometry.uvs == zeros(6)
+    @test Diff3D.VRMLLoader(joinpath(dir, "a.wrl")).scene.children[1].material.map.data == mesh.material.map.data
+    # A missing image raises, or is left out and recorded under :skip.
+    rm(joinpath(dir, "t.png"))
+    @test_throws "was not found" Diff3D.load_vrml(joinpath(dir, "a.wrl"))
+    report = MissingTexture[]
+    a = Diff3D.load_vrml(joinpath(dir, "a.wrl"); missing_textures=:skip, missing_texture_report=report)
+    @test a.scene.children[1].material.map === nothing && length(report) == 1 == length(a.missing_textures)
+    @test report[1].reference == "t.png"
+    # A TextureTransform without rotation gives three.js a Vector2 rotation
+    # (VRMLLoader.js:1517, 1252), a NaN uv transform.
+    @test_throws "rotation" Diff3D.parse_vrml("""#VRML V2.0 utf8
+        Shape { appearance Appearance { texture PixelTexture { image 1 1 1 0xFF } textureTransform TextureTransform { } }
+                geometry Box { } }""")
+    # Background: the group is drawn first (renderOrder -Infinity, :992) and
+    # the spheres ignore depth (:924, :956).
+    bg = Diff3D.parse_vrml(String(_VRV_FIXTURE["cases"]["v10_background"])).scene.children[1]
+    @test bg.render_order == -Inf && [m.render_order for m in bg.children] == [0.0, 1.0] && all(m -> !m.material.depth_test && !m.material.depth_write &&
+                                                m.material.side == :back, bg.children)
+end
+
+# One line per object in tree order: type, name, local matrix and, for a
+# drawn object, its geometry and material colour, in units of 1e-5.
+_vrv_fmt(x) = string(round(Int, x * 1e5))
+
+function _vrv_digest_lines!(out, o)
+    kind = o isa Scene ? "Scene" : o isa Mesh ? "Mesh" : o isa LineSegments ? "LineSegments" :
+           o isa PointsObject ? "Points" : o isa PerspectiveCamera ? "PerspectiveCamera" :
+           o isa OrthographicCamera ? "OrthographicCamera" : "Group"
+    line = "$kind|$(o.name)|" * join(_vrv_fmt.(collect(compute_local_matrix(o).e)), ",")
+    if o isa Union{Mesh,LineSegments,PointsObject}
+        g = o.geometry
+        if g.indices != 1:length(g.indices)
+            line *= "|I|" * (haskey(g.attributes, :color) ? "C" : "")
+        else
+            n = g.n_vertices
+            uv = isempty(g.uvs) || (hasproperty(o.material, :map) && all(iszero, g.uvs)) ? "" : _vrv_sha16(g.uvs)
+            c = get(g.attributes, :color, nothing)
+            line *= "|$n|$(_vrv_sha16(g.positions[1:3n]))|$(isempty(g.normals) ? "" : _vrv_sha16(g.normals))|$uv|" *
+                    (c === nothing ? "" : _vrv_sha16(c.data[1:3n]))
+        end
+        m = o.material
+        kind = m isa MeshPhongMaterial ? "MeshPhongMaterial" : m isa MeshBasicMaterial ? "MeshBasicMaterial" :
+               m isa PointsMaterial ? "PointsMaterial" : "LineBasicMaterial"
+        line *= "|$kind|" * join(_vrv_fmt.((m.color.r, m.color.g, m.color.b)), ",")
+    end
+    push!(out, line)
+    foreach(c -> _vrv_digest_lines!(out, c), o.children)
+    return out
+end
+
+@testset "VRMLLoader: three.js example models" begin
+    # three.js r186 examples/models/vrml; three.js loads each without warnings.
+    dir = get(ENV, "DIFF3D_THREEJS_MODELS", "")
+    for (name, want) in sort(collect(_VRV_FIXTURE["real"]); by=first)
+        path = joinpath(dir, "vrml", name)
+        if isempty(dir) || !isfile(path) || bytes2hex(sha256(read(path))) != want["sha256"]
+            @test_skip name
+            continue
+        end
+        # map.gif of meshWithTexture.wrl is not read: Diff3D decodes PNG and JPEG.
+        asset = Diff3D.load_vrml(path; missing_textures=:skip)
+        lines = _vrv_digest_lines!(String[], asset.scene)
+        @test length(lines) == want["lines"]
+        @test bytes2hex(sha256(join(lines, "\n"))) == want["digest"]
+        @test isempty(asset.warnings)
+    end
+end
+
+@testset "VRMLLoader: hostile and truncated input raise ArgumentError" begin
+    head = "#VRML V2.0 utf8\n"
+    @test_throws ArgumentError Diff3D.parse_vrml("")
+    @test_throws ArgumentError Diff3D.parse_vrml(UInt8[0xff, 0xfe, 0x00])
+    @test_throws ArgumentError Diff3D.parse_vrml(head)
+    @test_throws ArgumentError Diff3D.parse_vrml(head * "Shape { geometry Box { size 1 1 } } \0")
+    # Nesting, objects and pixels are bounded.
+    deep = head * "Group { children " ^ 300 * "Shape { }" * " }" ^ 300
+    @test_throws "nested" Diff3D.parse_vrml(deep)
+    @test Diff3D.parse_vrml(head * "Group { children " ^ 100 * "Shape { }" * " }" ^ 100) isa Diff3D.VRMLAsset
+    # Each level USEs the one before ten times: 10^7 objects from 1 kB.
+    bomb = IOBuffer()
+    print(bomb, head, "DEF L0 Transform { children Shape { geometry Box { } } }\n")
+    for k in 1:7
+        print(bomb, "DEF L$k Group { children [ ", repeat("USE L$(k - 1) ", 10), "] }\n")
+    end
+    @test_throws "objects" Diff3D.parse_vrml(String(take!(bomb)))
+    # USE may name a node further on (buildNodeMap runs first,
+    # VRMLLoader.js:574-628), so building recurses along the chain.
+    chain = head * join(("DEF L$i Group { children USE L$(i + 1) }\n" for i in 1:100_000)) * "DEF L100001 Group { }"
+    @test_throws "nested" Diff3D.parse_vrml(chain)
+    @test_throws "pixels" Diff3D.parse_vrml(head * "Shape { appearance Appearance { texture PixelTexture { image 65536 65536 1 0xFF } } geometry Box { } }")
+    @test_throws "values" Diff3D.parse_vrml(head * "Shape { geometry ElevationGrid { xDimension 100000 zDimension 100000 height [ 0 ] } }")
+    # A node that USEs itself (three.js overflows its stack) and indices out of range.
+    @test_throws ArgumentError Diff3D.parse_vrml(head * "DEF A Group { children [ USE A ] }")
+    @test_throws ArgumentError Diff3D.parse_vrml(head * "Shape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0 ] } coordIndex [ 0 5 9 ] } }")
+    # Every prefix of every accepted case, and random byte edits of them,
+    # either loads or raises ArgumentError.
+    seeds = [Vector{UInt8}(codeunits(String(_VRV_FIXTURE["cases"][n]))) for n in sort(collect(keys(_VRV_FIXTURE["cases"])))]
+    ok = true
+    for s in seeds, k in 0:max(1, length(s) ÷ 97):length(s)
+        ok &= _ldv_returns_or_argument_error(() -> Diff3D.parse_vrml(s[1:k]))
+    end
+    @test ok
+    @test _ldv_fuzz(Diff3D.parse_vrml, seeds, 3000, 11, Vector{UInt8}(codeunits("{}[]-0.e1#\"DEFUSE ,\n")))
+end
+
+@testset "VRMLLoader: loading is linear in the model" begin
+    head = "#VRML V2.0 utf8\n"
+    shapes(n) = head * "DEF S Shape { geometry Box { } }\n" * repeat("Transform { translation 1 2 3 children USE S }\n", n)
+    function grid(n)
+        pts = join(("$x 0 $z" for z in 0:n for x in 0:n), ", ")
+        idx = join(("$(z * (n + 1) + x) $(z * (n + 1) + x + 1) $((z + 1) * (n + 1) + x + 1) $((z + 1) * (n + 1) + x) -1"
+                    for z in 0:n-1 for x in 0:n-1), " ")
+        return head * "Shape { geometry IndexedFaceSet { coord Coordinate { point [ $pts ] } coordIndex [ $idx ] creaseAngle 0.5 } }"
+    end
+    a, b = shapes(500), shapes(4000)
+    @test _ldv_allocations(() -> Diff3D.parse_vrml(b)) < 10 * _ldv_allocations(() -> Diff3D.parse_vrml(a))
+    a, b = grid(40), grid(113)   # 1600 and 12769 quads
+    @test _ldv_allocations(() -> Diff3D.parse_vrml(b)) < 10 * _ldv_allocations(() -> Diff3D.parse_vrml(a))
+end
