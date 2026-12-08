@@ -305,3 +305,134 @@ end
         @test _gs_playback_error(_gs_load(path), asset) <= 1e-12
     end
 end
+
+# ---------------------------------------------------------------------------
+# WebGL export of a texture's own mip levels (KTX2Loader r186 texture.mipmaps).
+#
+# Oracle: three.js r186 WebGLRenderer in headless Chromium (SwiftShader),
+# drawing a KTX2 file written by `_gs_ktx2` with KTX2Loader on a 16x16 plane in
+# a 128x128 orthographic view (-64..64), i.e. a 64x64 texture minified 4x
+# (level 2): the centre pixel is the level-2 colour, (230, 200, 0) for the
+# sRGB file and (244, 229, 0) for the linear one, also for the 3-level file;
+# on a 4x4 plane (level 4) it is (0, 190, 210) / (0, 224, 234) for the full
+# chain and the level-2 colour again for the 3-level file. The exported viewer
+# drawing the same files in the same view gave the same pixels; release-2.1's
+# export (base level only, generateMipmap) gave (163, 30, 163), the checker's
+# average. The tests below check the payload that produces those pixels.
+
+const _GS_MIP_COLORS = ((0, 200, 0), (230, 200, 0), (200, 0, 200), (0, 190, 210),
+                        (255, 255, 255), (120, 120, 120))
+
+# An uncompressed RGBA8 KTX2 file (VK_FORMAT_R8G8B8A8_SRGB 43 / _UNORM 37) with
+# `levels` levels: level 0 a red/blue checker of 1-texel squares, level k a
+# solid _GS_MIP_COLORS[k].
+function _gs_ktx2(size::Int, srgb::Bool, levels::Int)
+    data = Vector{UInt8}[]
+    for level in 0:levels-1
+        n = max(1, size >> level)
+        bytes = UInt8[]
+        for y in 0:n-1, x in 0:n-1
+            rgb = level == 0 ? (iseven(x + y) ? (220, 30, 30) : (30, 30, 220)) : _GS_MIP_COLORS[level]
+            append!(bytes, UInt8.((rgb..., 255)))
+        end
+        push!(data, bytes)
+    end
+    u32(x) = reinterpret(UInt8, [UInt32(x)])
+    u16(x) = reinterpret(UInt8, [UInt16(x)])
+    u64(x) = reinterpret(UInt8, [UInt64(x)])
+    samples = UInt8[]
+    for (i, channel) in enumerate((0, 1, 2, 15))
+        append!(samples, u16(8 * (i - 1)), UInt8[7, channel, 0, 0, 0, 0], u32(0), u32(255))
+    end
+    block = vcat(u32(0), u16(2), u16(24 + length(samples)), UInt8[1, 1, srgb ? 2 : 1, 0],
+                 zeros(UInt8, 4), UInt8[4, 0, 0, 0, 0, 0, 0, 0], samples)
+    dfd = vcat(u32(4 + length(block)), block)
+    dfd_offset = 80 + 24 * levels
+    start = (dfd_offset + length(dfd) + 3) & ~3
+    offsets = Int[]
+    body = UInt8[]
+    for level in data
+        push!(offsets, start + length(body))
+        append!(body, level)
+        while length(body) % 4 != 0
+            push!(body, 0x00)
+        end
+    end
+    out = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    for x in (srgb ? 43 : 37, 1, size, size, 0, 0, 1, levels, 0, dfd_offset, length(dfd), 0, 0)
+        append!(out, u32(x))
+    end
+    append!(out, u64(0), u64(0))
+    for (offset, level) in zip(offsets, data)
+        append!(out, u64(offset), u64(length(level)), u64(length(level)))
+    end
+    append!(out, dfd)
+    append!(out, zeros(UInt8, start - length(out)))
+    append!(out, body)
+    return out
+end
+
+function _gs_ktx2_texture(srgb::Bool, levels::Int)
+    path = joinpath(mktempdir(), "mips.ktx2")
+    write(path, _gs_ktx2(64, srgb, levels))
+    return TextureLoader(path)
+end
+
+@testset "WebGL export uploads a texture's own mip levels" begin
+    for srgb in (true, false), levels in (7, 3)
+        tex = _gs_ktx2_texture(srgb, levels)
+        json = Diff3D._json_parse(Diff3D._web_texture_json(tex))
+        @test haskey(json, "mipmaps")
+        mips = json["mipmaps"]
+        @test length(mips) == levels - 1
+        for (k, mip) in enumerate(mips)
+            n = 64 >> k
+            @test (mip["width"], mip["height"]) == (n, n)
+            @test mip["data"] == repeat(Int[_GS_MIP_COLORS[k]..., 255], n * n)
+        end
+        # The level three.js draws for the 4x minified plane.
+        @test mips[2]["data"][1:3] == [230, 200, 0]
+    end
+    # Both viewer upload paths (WebGL RGBA and the sRGB rewrite) send the levels.
+    dir = mktempdir()
+    for srgb in (true, false)
+        scene = Scene()
+        add!(scene, Mesh(PlaneGeometry(width=16.0, height=16.0),
+                         MeshBasicMaterial(map=_gs_ktx2_texture(srgb, 3))))
+        camera = OrthographicCamera(left=-64.0, right=64.0, top=64.0, bottom=-64.0, near=0.1, far=10.0)
+        camera.position = Vec3(0.0, 0.0, 5.0)
+        html = joinpath(dir, "mips_$srgb.html")
+        save_webgl_html(html, [WebGLExportCase("c", "c", "", scene; camera=camera)]; chrome=false)
+        text = read(html, String)
+        @test occursin("\"mipmaps\":[{\"width\":32,\"height\":32,", text)
+        @test occursin(srgb ? "if(t.mipmaps) uploadMipmaps(t,format,srgb?srgbToLinear:null)" :
+                              "if(t.mipmaps) uploadMipmaps(t,gl.RGBA,null)", text)
+    end
+end
+
+@testset "WebGL export keeps textures without their own levels unchanged" begin
+    checker = Diff3D.checker_texture(n=8, cell=8)
+    plain = Diff3D._web_texture_json(checker)
+    @test !occursin("mipmaps", plain)
+    generated = Texture(copy(checker.data); min_filter=:linear_mipmap_linear)
+    generate_mipmaps!(generated)
+    @test !isempty(generated.mipmaps)
+    @test !occursin("mipmaps", Diff3D._web_texture_json(generated))
+    # Levels a non-mipmap filter never reads, and a WebGL 1 NPOT texture, which
+    # has no mipmaps there, are not sent.
+    tex = _gs_ktx2_texture(true, 7)
+    linear = Texture(tex.data; min_filter=:linear, mipmaps=tex.mipmaps)
+    @test !occursin("mipmaps", Diff3D._web_texture_json(linear))
+    npot = Texture(rand(48, 64, 4); min_filter=:linear_mipmap_linear,
+                   mipmaps=[rand(24, 32, 4), rand(12, 16, 4)])
+    @test !occursin("mipmaps", Diff3D._web_texture_json(npot))
+    # An authored level the viewer cannot upload raises.
+    bad = Texture(tex.data; min_filter=:nearest_mipmap_nearest, mipmaps=[rand(30, 32, 4)])
+    @test_throws ArgumentError Diff3D._web_texture_json(bad)
+    deep = Texture(rand(4, 4, 4); min_filter=:nearest_mipmap_nearest,
+                   mipmaps=[rand(2, 2, 4), rand(1, 1, 4), rand(1, 1, 4)])
+    @test_throws ArgumentError Diff3D._web_texture_json(deep)
+    nan = Texture(rand(4, 4, 4); min_filter=:nearest_mipmap_nearest,
+                  mipmaps=[fill(NaN, 2, 2, 4)])
+    @test_throws ArgumentError Diff3D._web_texture_json(nan)
+end

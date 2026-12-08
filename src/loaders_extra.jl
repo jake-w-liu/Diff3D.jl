@@ -1466,12 +1466,20 @@ and `mag_filter=:nearest` (`filter=:nearest`), unless a `filter`, `min_filter`
 or `mag_filter` keyword is given, which then sets the filters as for
 [`Texture`](@ref). A single-level KTX2 texture keeps the `Texture` default
 bilinear filter of Diff3D 2.0, where `KTX2Loader` uses `NearestFilter`.
-The levels are read by [`sample_texture_lod`](@ref) and
-[`sample_texture_auto`](@ref); `render!` samples a 2D map at its base level,
-and [`save_webgl_html`](@ref) uploads the base level and lets WebGL generate
-the levels below it, so a minified texture whose authored levels are not 2x2
-averages of the level above looks different there than in three.js, which
-uploads the authored levels.
+The levels are read by [`sample_texture_lod`](@ref),
+[`sample_texture_auto`](@ref) and [`sample_texture_aniso`](@ref). The CPU
+renderers ([`render!`](@ref), `render_msaa!`, `render_pooled!` and
+`render_tiled!`) do not read them: every 2D map, a displacement map included,
+is sampled at its base level, so a minified texture there shows the base
+level, where three.js shows the authored level for the footprint (only
+environment cube maps use mip levels in those renderers).
+[`save_webgl_html`](@ref) uploads the authored levels, as three.js uploads
+`texture.mipmaps`, for a power-of-two texture with a mipmap `min_filter`,
+so the viewer draws a minified texture as three.js does. WebGL 1 needs the
+chain down to 1x1: when the file stops above it, each missing level is the
+2x2 average of the one above (three.js samples the last authored level
+there). A texture whose `mipmaps` are what [`generate_mipmaps!`](@ref) builds,
+or that has none, is sent without levels and WebGL generates them.
 """
 function TextureLoader(path::String; kwargs...)
     bytes = read(path)
