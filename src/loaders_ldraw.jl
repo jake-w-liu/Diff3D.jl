@@ -176,6 +176,7 @@ mutable struct _LDLoader
     nodes::Int
     bytes::Int
     warnings::Vector{String}
+    embedded::Int                    # FILE sections being parsed inside one another
 end
 
 function _LDLoader(resolve, file_map::Dict{String,String}, smooth::Bool)
@@ -184,7 +185,7 @@ function _LDLoader(resolve, file_map::Dict{String,String}, smooth::Bool)
     missing = _LDMat("__DEFAULT", nothing, magenta, Color3(0.0, 0.0, 0.0), 0.3, 0.0, 1.0, false,
                      true, edge)
     return _LDLoader(_LDMat[], Dict{String,_LDMat}(), Dict{String,Any}(), resolve, file_map, smooth,
-                     missing, Dict{String,Any}(), Dict{String,Any}(), String[], 0, 0, 0, String[])
+                     missing, Dict{String,Any}(), Dict{String,Any}(), String[], 0, 0, 0, String[], 0)
 end
 
 # Names that are Object.prototype keys read inherited functions from
@@ -223,7 +224,8 @@ function _ld_seek!(lp::_LDLineParser)
     end
 end
 
-function _ld_token!(lp::_LDLineParser)
+# getToken: the byte range (first, last) of the token, empty when first > last.
+function _ld_token_range!(lp::_LDLineParser)
     p0 = lp.i
     lp.i += 1
     while lp.i < lp.n
@@ -232,9 +234,14 @@ function _ld_token!(lp::_LDLineParser)
     end
     p1 = lp.i
     _ld_seek!(lp)
-    a = min(p0, lp.n)
-    b = min(p1, lp.n)
-    return a >= b ? "" : String(codeunits(lp.line)[(a + 1):b])
+    return min(p0, lp.n) + 1, min(p1, lp.n)
+end
+
+_ld_bytes_string(s::String, a::Int, b::Int) = a > b ? "" : String(codeunits(s)[a:b])
+
+function _ld_token!(lp::_LDLineParser)
+    a, b = _ld_token_range!(lp)
+    return _ld_bytes_string(lp.line, a, b)
 end
 
 _ld_remaining(lp::_LDLineParser) =
@@ -242,11 +249,13 @@ _ld_remaining(lp::_LDLineParser) =
 _ld_at_end(lp::_LDLineParser) = lp.i >= lp.n
 _ld_line_string(lp::_LDLineParser) = lp.line_number >= 0 ? " at line $(lp.line_number)" : ""
 
+# parseFloat( getToken() ), read in place (no string per number).
 function _ld_number!(lp::_LDLineParser, file::String)
-    t = _ld_token!(lp)
-    x = _js_parse_float(t)
+    a, b = _ld_token_range!(lp)
+    x = a > b ? NaN : _js_parse_float(lp.line, a, b)
     isfinite(x) ||
-        _ldraw_error("the number $(repr(t))$(_ld_line_string(lp)) of $file is not finite (three.js builds NaN or infinite data)")
+        _ldraw_error("the number $(repr(_ld_bytes_string(lp.line, a, b)))$(_ld_line_string(lp)) of $file is not finite " *
+                     "(three.js builds NaN or infinite data)")
     return x
 end
 
@@ -562,8 +571,19 @@ end
 # setData: an embedded file joins the parse cache.
 function _ld_set_data!(L::_LDLoader, name::String, text::String)
     _ld_check_key(name, "the embedded file name"; lowered=true)
+    # A FILE line the splitter does not see ("0  FILE", two spaces) opens a
+    # FILE section inside the one being parsed, which three.js parses
+    # recursively until its stack overflows.
+    L.embedded < _LDRAW_MAX_DEPTH ||
+        _ldraw_error("FILE sections are nested more than $_LDRAW_MAX_DEPTH deep")
+    L.embedded += 1
     # parsed while its MPD is parsed: an error fails that file's parse
-    L.cache[lowercase(name)] = _ld_parse(L, text, name)
+    info = try
+        _ld_parse(L, text, name)
+    finally
+        L.embedded -= 1
+    end
+    L.cache[lowercase(name)] = info
     return L
 end
 
@@ -581,7 +601,11 @@ end
 # FileLoader's decoding of a fetched file (TextDecoder: BOM dropped,
 # malformed UTF-8 replaced).
 function _ld_decode(data)
-    data isa AbstractString && return String(data)
+    if data isa AbstractString
+        # JavaScript strings hold no malformed UTF-8: TextDecoder replaced it.
+        text = String(data)
+        return isvalid(text) ? text : _utf8_replace_invalid(text)
+    end
     data isa AbstractVector{UInt8} ||
         _ldraw_error("the library function returned a $(typeof(data)); it must return a String, bytes or nothing")
     text = String(_strip_utf8_bom(Vector{UInt8}(data)))
@@ -790,7 +814,9 @@ end
 
 function _ld_in_intervals(r::_LDRayIntervals, d0::Float64, d1::Float64)
     (isnan(d0) || isnan(d1)) && return false
-    k = searchsortedlast(r.starts, d0)
+    # JavaScript's `d0 >= start` holds for -0 against 0, so the search
+    # compares with `<`, not `isless` (which orders -0 before 0).
+    k = searchsortedlast(r.starts, d0; lt=<)
     return k >= 1 && r.max_ends[k] >= d1
 end
 
@@ -1215,9 +1241,9 @@ function _ld_geometries(B::_LDBuild, prim::_LDPrim)
         whole = length(prim.groups) <= 1
         ranges = whole ? [(0, length(prim.positions) ÷ 3)] : prim.groups
         map(ranges) do (start, count)
-            p = Float64.(prim.positions[(3start + 1):(3(start + count))])
+            p = Float64.(view(prim.positions, (3start + 1):(3(start + count))))
             if prim.kind == 3
-                n = Float64.(prim.normals[(3start + 1):(3(start + count))])
+                n = Float64.(view(prim.normals, (3start + 1):(3(start + count))))
                 BufferGeometry(p, n, Float64[], collect(1:count), count, count ÷ 3)
             else
                 BufferGeometry(p, Float64[], Float64[], Int[], count, 0)
@@ -1309,9 +1335,13 @@ function _ld_resolver(library)
 end
 
 function _ld_file_map(file_map)
+    file_map isa AbstractDict ||
+        _ldraw_error("file_map must be a dictionary of file names, got $(typeof(file_map))")
     out = Dict{String,String}()
     for (k, v) in file_map
-        out[String(k)] = String(v)
+        (k isa AbstractString && v isa AbstractString) ||
+            _ldraw_error("file_map must map file names to file names, got $(repr(k)) => $(repr(v))")
+        out[_ld_decode(k)] = _ld_decode(v)
     end
     return out
 end
@@ -1323,7 +1353,9 @@ end
 
 Read an LDraw model or part (`.ldr`, `.dat`, `.mpd`; a `String`, or bytes
 decoded as UTF-8) as three.js r186 `LDrawLoader.parse` does, returning an
-[`LDrawAsset`](@ref) whose `scene` is the group three.js returns.
+[`LDrawAsset`](@ref) whose `scene` is the group three.js returns. Malformed
+UTF-8, in the text or in what `library` returns, is replaced with U+FFFD, as
+`TextDecoder` replaces it for three.js.
 
 The file's lines are read as LDrawLoader reads them: type 1 references a
 sub-file with a colour and a 3x4 matrix, types 2 and 5 are edge and
@@ -1340,8 +1372,8 @@ function `name -> String | bytes | nothing` (three.js fetches
 `partsLibraryPath + name`). Each name is tried as LDrawLoader's fetch chain
 tries it: `parts/`, `p/` and `models/` before it, as written, prefixed with its
 own directory, and then all of these in lower case. A directory library only
-reads regular files inside it. `file_map` maps names as written in the file to
-names to load (`setFileMap`); otherwise `s/` names are read from `parts/s/` and
+reads regular files inside it. `file_map` (a dictionary of strings) maps names
+as written in the file to names to load (`setFileMap`); otherwise `s/` names are read from `parts/s/` and
 `48/` names from `p/48/`.
 
 Primitives (a `!LDRAW_ORG` type containing `primitive`, or `Subpart`) are
@@ -1392,9 +1424,14 @@ segment only where it is a silhouette, which Diff3D's renderers do not have
 without a colour gets the magenta material (three.js leaves it without one). The
 vertex buffer of a mesh ends after its last vertex (three.js sizes it for
 two-sided sub-file faces it no longer draws, leaving zero vertices at the
-end). Sub-files are read depth-first, so with a function library that changes
-its answers the reads can come in a different order than three.js's
-concurrent fetches. Names are lower-cased with Julia's `lowercase`, which
+end). Sub-files from `library` are read and parsed depth-first, in the order
+the file references them; three.js fetches them concurrently and parses each
+when its fetch completes, an order set by the network. A `!COLOUR` in such a
+sub-file joins the loader's library when the sub-file is parsed, so where two
+library sub-files define the same code differently, which definition wins (the
+first), the order of `materials` and the order of `warnings` can differ from a
+three.js load (the `FILE`s of a packed `.mpd` are parsed in file order by
+both). Names are lower-cased with Julia's `lowercase`, which
 differs from JavaScript's for `İ` and a final capital sigma.
 
 An `ArgumentError` is raised where three.js throws (an unknown line type, a
@@ -1402,7 +1439,9 @@ malformed `!COLOUR`, a missing sub-file referenced from the file being parsed),
 and where it would build NaN or infinite data or never finish: numbers that
 are missing or not finite, vertices that overflow when placed, codes and file
 names that are `Object.prototype` keys, a file that includes itself, sub-files
-nested more than $_LDRAW_MAX_DEPTH deep, more than $_LDRAW_MAX_ELEMENTS faces
+nested more than $_LDRAW_MAX_DEPTH deep, `FILE` sections nested more than
+$_LDRAW_MAX_DEPTH deep (a `0  FILE` line, which the `.mpd` splitter does not
+see, opens a section inside the one being read), more than $_LDRAW_MAX_ELEMENTS faces
 and lines copied from primitives, more than $_LDRAW_MAX_NODES groups and
 objects, and more than $_LDRAW_MAX_BYTES bytes of sub-file text.
 """
@@ -1417,7 +1456,7 @@ function parse_ldraw(text::AbstractString; library=nothing, file_map=Dict{String
         end
         default_materials && _ld_add_default_materials!(L)
         # parseModel: the text is parsed outside the cache.
-        info = _ld_parse(L, String(text), nothing)
+        info = _ld_parse(L, _ld_decode(text), nothing)
         root = _ld_process_into_mesh(L, info, true)
         _ld_apply_materials!(L, root, _LD_MAIN_COLOUR_CODE, L.library, true)
         steps = _ld_building_steps!(root) + 1

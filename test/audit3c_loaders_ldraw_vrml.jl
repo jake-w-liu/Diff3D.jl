@@ -654,3 +654,64 @@ end
     a, b = grid(40), grid(113)   # 1600 and 12769 quads
     @test _ldv_allocations(() -> Diff3D.parse_vrml(b)) < 10 * _ldv_allocations(() -> Diff3D.parse_vrml(a))
 end
+
+@testset "LDrawLoader: a hard edge ending at -0 (smoothNormals)" begin
+    # smoothNormals (LDrawLoader.js:228-238) keeps a face edge hard when
+    # `d0 >= distances[ i ] && d1 <= distances[ i + 1 ]`; -0 >= 0 holds in
+    # JavaScript. The edge line runs from (0, 1, 0) to (0, 0, 0), so the ray
+    # LDrawLoader keeps has direction (0, 1, 0) and the interval [0, 1]; the
+    # shared edge of the two quads starts at (-0, -0, -0), where d0 is -0.
+    # Two face colours in a primitive turn on the sub-segment check.
+    # Oracle: LDrawLoader r186 under Node: the colour-16 quad keeps its face
+    # normal (0, 0, -1) at all six vertices, the colour-4 quad
+    # (0.4472135901451111, 0, -0.8944271802902222).
+    main = "0 BFC CERTIFY CCW\n2 24 0 1 0 0 0 0\n4 16 -0 -0 -0 0 0.5 0 1 0.5 0 1 -0 -0\n" *
+           "4 4 -0 -0 -0 -1 -0 -0.5 -1 0.5 -0.5 0 0.5 0\n1 16 5 0 0 1 0 0 0 1 0 0 0 1 two.dat\n"
+    two = "0 !LDRAW_ORG Primitive\n3 16 0 0 0 1 0 0 0 1 0\n3 4 0 0 1 1 0 1 0 1 1\n"
+    asset = Diff3D.parse_ldraw(main; library=u -> u == "p/two.dat" ? two : nothing)
+    holder = asset.scene.children[1]
+    m16, m4 = holder.children
+    @test m16.geometry.normals[1:18] == repeat([0.0, 0.0, -1.0], 6)
+    @test m4.geometry.normals[1:18] ≈ repeat([0.4472135901451111, 0.0, -0.8944271802902222], 6) atol = 1e-15
+end
+
+@testset "LDrawLoader: malformed UTF-8 and file_map types" begin
+    # FileLoader decodes with TextDecoder, which replaces malformed UTF-8, so
+    # a String holding it reads as its replacement-character decoding does.
+    text = "0 !COLOUR R\xa9 CODE 5 VALUE #FF0000 EDGE #000000\n0 !KEYWORDS \xa9\n" *
+           "1 5 0 0 0 1 0 0 0 1 0 0 0 1 a\xa9.dat\n3 5 0 0 0 1 0 0 0 1 0\n"
+    lib = u -> u == "parts/a�.dat" ? "0 !LDRAW_ORG Part\n0 Author: \xff\n3 16 0 0 0 1 0 0 0 1 0\n" : nothing
+    a = Diff3D.parse_ldraw(text; library=lib)
+    b = Diff3D.parse_ldraw(Vector{UInt8}(codeunits(text)); library=lib)
+    @test material_state(a.materials[1]).name == "R�" == material_state(b.materials[1]).name
+    @test a.scene.children[1].name == "a�.dat" && object_user_data(a.scene.children[1])["author"] == "�"
+    @test object_user_data(a.scene)["keywords"] == ["�"]
+    for bad in (Dict("a.dat" => 1), "abc", nothing, ["a.dat" => "b.dat"])
+        @test_throws ArgumentError Diff3D.parse_ldraw("3 16 0 0 0 1 0 0 0 1 0\n"; file_map=bad)
+    end
+end
+
+@testset "VRML lexer allocates once per token" begin
+    # Each token is one String; matching a token must not allocate (a closure
+    # in the string matcher boxed a captured index on every call).
+    n = 20_000
+    text = "#VRML V2.0 utf8\nShape { geometry PointSet { coord Coordinate { point [ " *
+           join(("$k.5 -$k 1e-3" for k in 1:n), ", ") * " ] } } }"
+    Diff3D._vr_lex(text)
+    @test @allocations(Diff3D._vr_lex(text)) < 3n + 100
+    @test length(Diff3D._vr_lex(text)) == 3n + 15
+end
+
+@testset "LDrawLoader: FILE sections nested in FILE sections" begin
+    # The .mpd splitter (LDrawLoader.js:704) looks for lines starting
+    # "0 FILE "; "0  FILE a" is still a FILE meta command for the LineParser
+    # (:808), so it opens a section that setData parses recursively. three.js
+    # r186 under Node loads 3 nested sections and fails 20000 with "Maximum
+    # call stack size exceeded"; Diff3D raises instead of overflowing.
+    nested(n) = "0 x\n" * repeat("3 16 0 0 0 1 0 0 0 1 0\n0  FILE a\n", n)
+    a = Diff3D.parse_ldraw(nested(3))
+    @test length(a.scene.children) == 1 && length(a.scene.children[1].geometry.positions) == 18
+    @test_throws "FILE sections are nested" Diff3D.parse_ldraw(nested(20_000))
+    @test_throws "FILE sections are nested" Diff3D.parse_ldraw("1 16 0 0 0 1 0 0 0 1 0 0 0 1 m.ldr\n";
+                                                               library=u -> u == "models/m.ldr" ? nested(500) : nothing)
+end

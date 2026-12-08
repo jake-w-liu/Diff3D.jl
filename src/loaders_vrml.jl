@@ -140,7 +140,9 @@ function _vr_match_string(s::String, i::Int)
                 j += 2
             elseif e == UInt8('u')
                 j + 5 <= n || return 0
-                all(k -> isxdigit(Char(codeunit(s, j + k))), 2:5) || return 0
+                for k in 2:5
+                    isxdigit(Char(codeunit(s, j + k))) || return 0
+                end
                 j += 6
             else
                 return 0
@@ -2024,7 +2026,9 @@ Supported nodes, as three.js builds them:
   three.js's x and z) and `Extrusion` (no texture coordinates) become
   non-indexed geometry. `Box`, `Cone`, `Cylinder` and `Sphere` are Diff3D's
   generators with three.js's segment counts (16 around; a `Cylinder` always has
-  both caps). Vertex colours are converted from sRGB.
+  both caps); the caps of `Cone` and `Cylinder` share one centre vertex (see
+  the compatibility notes), so their vertex lists differ from three.js's while
+  the surfaces match. Vertex colours are converted from sRGB.
 - `Background` becomes a group drawn first (`render_order = -Inf`) of a sky
   sphere and a ground sphere of radius 10000, painted from `skyColor`/`skyAngle`
   and `groundColor`/`groundAngle`; the URL fields are ignored. The ground has
