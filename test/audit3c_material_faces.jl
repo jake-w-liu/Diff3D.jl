@@ -1,10 +1,10 @@
 using Test, Diff3D
 
-# Wireframes of lit materials, against three.js r186. The three.js figures beside the
-# expectations were measured in headless Chromium (SwiftShader) against a hand-written
-# three.js r186 page of the same scene: CPU images against an unantialiased 96x96 float
-# render target, over the pixels both images draw; exported viewer pages against an
-# antialiased 160x160 three.js canvas.
+# Wireframes of lit materials and normal maps on back faces, against three.js r186. The
+# three.js figures beside the expectations were measured in headless Chromium (SwiftShader)
+# against a hand-written three.js r186 page of the same scene: CPU images against an
+# unantialiased 96x96 float render target, over the pixels both images draw; exported viewer
+# pages against an antialiased 160x160 three.js canvas.
 
 # The exported page for `cases`, as save_webgl_html writes it.
 function _mf_page(cases)
@@ -160,4 +160,133 @@ end
     # Toon, emissive Lambert, Normal and BackSide Lambert wireframes are within 1/255 of
     # three.js; a Standard wireframe with vertex colours is within 39/255 at 22 of 25600
     # pixels, where edges of different colours cross, and equal elsewhere.
+end
+
+# A uniform tangent-space normal map holding `n` (each component in [-1, 1]).
+_mf_normal_texture(n) =
+    Texture(cat(fill(0.5 + 0.5 * n[1], 4, 4), fill(0.5 + 0.5 * n[2], 4, 4),
+                fill(0.5 + 0.5 * n[3], 4, 4); dims=3); colorspace=:linear)
+
+# Centre pixel of a 2x2 plane in z = 0 (front face +z, u along +x, v along +y) seen from
+# behind by a camera on -z, lit by one directional light on the camera side; and the colour
+# shade_face gives the material for the shading normal `n`.
+function _mf_back_plane_pixel(material, path; tangents=false)
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    tangents && compute_tangents!(geo)
+    scene = Scene()
+    light = DirectionalLight(position=Vec3(0.3, 0.5, -1.0), intensity=1.0)
+    add!(scene, light)
+    add!(scene, Mesh(geo, material))
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, -3.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return _mf_render(scene, camera, path; size=17)[9, 9, :], light
+end
+
+function _mf_back_shade(material, light, n)
+    c = shade_face(normalize(n), Vec3(0.0, 0.0, -1.0), Vec3(0.0, 0.0, 0.0), material,
+                   AbstractLight[light])
+    return [c.r, c.g, c.b]
+end
+
+@testset "CPU normal maps take three.js r186's frame on back faces" begin
+    # normal_fragment_begin.glsl.js:12-47: a DOUBLE_SIDED back face negates the normal
+    # (:14-18), builds the frame about it (getTangentFrame, normalmap_pars_fragment.glsl.js:
+    # 20-40, or the tangent attribute) and then negates T and B (:42-47). Seen from behind,
+    # getTangentFrame about the camera-facing normal -z gives T = +x, B = +y, so
+    # mapN = (0.4, 0.3, 0.6) shades with normalize(-0.4, -0.3, -0.6): the mirror image of
+    # the front face. With the tangent attribute (+x, w = 1), vBitangent =
+    # cross(vNormal, vTangent) = +y (normal_vertex.glsl.js:8-9), the same frame. A BackSide
+    # material (FLIP_SIDED) negates the vertex normal (defaultnormal_vertex.glsl.js:48-52)
+    # and the bitangent (normal_vertex.glsl.js:11-15) but not T and B; it negates
+    # normalScale instead (WebGLMaterials.js:186-198), so it shades the same. render! kept
+    # the 2.1 frame on back faces: up to 0.81 from three.js in the Chromium comparison of
+    # these cases (a tilted 2x2-segment plane seen from behind).
+    tex = _mf_normal_texture((0.4, 0.3, 0.6))
+    for side in (:double, :back), path in (:smooth, :flat, :tiled, :msaa), tangents in (false, true)
+        n = Vec3(-0.4, -0.3, -0.6)
+        material = MeshLambertMaterial(normal_map=tex, side=side)
+        px, light = _mf_back_plane_pixel(material, path; tangents=tangents)
+        @testset "$side $path tangents=$tangents" begin
+            @test px ≈ _mf_back_shade(material, light, n) atol = 1e-6
+        end
+    end
+end
+
+# The three.js comparison scene for back-face normal maps: a 2x2-segment 2x2 plane turned
+# by Euler(0.3, 2.6, 0) so its back face looks at the camera on +z, under directional
+# lights (1, 2, 3) of intensity 2 and (-2, -1, -3) of intensity 1.5; the normal map holds
+# the texel (191, 153, 217) / 255 everywhere.
+function _mf_nm_plane(material; tangents=false)
+    scene = Scene()
+    geo = PlaneGeometry(width=2.0, height=2.0, width_segments=2, height_segments=2)
+    tangents && compute_tangents!(geo)
+    mesh = Mesh(geo, material)
+    mesh.rotation = Euler(0.3, 2.6, 0.0)
+    add!(scene, mesh)
+    add!(scene, DirectionalLight(intensity=2.0, position=Vec3(1.0, 2.0, 3.0)))
+    add!(scene, DirectionalLight(intensity=1.5, position=Vec3(-2.0, -1.0, -3.0)))
+    return scene, _mf_camera(Vec3(0.0, 0.0, 4.0))
+end
+
+_mf_texel(; repeat=Vec2(1.0, 1.0)) =
+    Texture(fill(0.0, 2, 2, 3) .+ reshape([191, 153, 217] ./ 255, 1, 1, 3);
+            colorspace=:linear, repeat=repeat)
+
+@testset "back-face normal maps match three.js r186 pixels" begin
+    # three.js r186 in headless Chromium, rendered to an unantialiased 96x96 float target:
+    # pixels (row, column, linear rgb) of the plane's back face. A DOUBLE_SIDED back face
+    # negates T and B (normal_fragment_begin.glsl.js:42-47, :63-68 for the clearcoat
+    # frame); a BackSide material negates normalScale and clearcoatNormalScale instead
+    # (WebGLMaterials.js:186-198, :462-474), so both sides shade alike. Over the whole
+    # image render! was up to 0.81 (Standard, either side, with or without tangents), 0.37
+    # (Phong) and 0.86 (clearcoat) from three.js; the DOUBLE_SIDED cases are now within 1e-4
+    # on the smooth path and 8e-4 on the flat one.
+    std(side; repeat=Vec2(1.0, 1.0)) =
+        MeshStandardMaterial(color=Color3(0.7, 0.7, 0.7), roughness=0.35, metalness=0.0,
+                             normal_map=_mf_texel(repeat=repeat), side=side)
+    cc(side) = MeshPhysicalMaterial(color=Color3(0.6, 0.6, 0.6), roughness=0.6,
+                                    clearcoat=1.0, clearcoat_roughness=0.1,
+                                    clearcoat_normal_map=_mf_texel(), side=side)
+    phong = MeshPhongMaterial(color=Color3(0.7, 0.7, 0.7), shininess=40.0,
+                              specular=Color3(0.5, 0.5, 0.5), normal_map=_mf_texel(),
+                              side=:double)
+    standard = [(18, 25, 0.1891), (32, 60, 0.1890), (46, 50, 0.1890), (60, 65, 0.1889)]
+    repeated = [(18, 25, 0.2435), (32, 60, 0.2433), (46, 50, 0.2431), (60, 65, 0.2430)]
+    coated = [(18, 25, 0.1368), (32, 60, 0.1371), (46, 50, 0.1368), (60, 65, 0.1366)]
+    phonged = [(18, 25, 0.1965), (32, 60, 0.1965), (46, 50, 0.1965), (60, 65, 0.1965)]
+    cases = [("standard double", std(:double), false, standard),
+             ("standard back", std(:back), false, standard),
+             ("standard double tangents", std(:double), true, standard),
+             ("standard back tangents", std(:back), true, standard),
+             ("standard double repeat 3x1", std(:double; repeat=Vec2(3.0, 1.0)), false, repeated),
+             ("standard back repeat 3x1", std(:back; repeat=Vec2(3.0, 1.0)), false, repeated),
+             ("phong double", phong, false, phonged),
+             ("clearcoat double", cc(:double), false, coated),
+             ("clearcoat back", cc(:back), false, coated)]
+    for (name, material, tangents, samples) in cases, path in (:smooth, :flat)
+        scene, camera = _mf_nm_plane(material; tangents=tangents)
+        image = _mf_render(scene, camera, path)
+        @testset "$name $path" begin
+            @test _mf_worst(image, [(y, x, fill(v, 3)) for (y, x, v) in samples]) < 2e-3
+        end
+    end
+end
+
+@testset "exported normal maps take three.js r186's frame on back faces" begin
+    # The viewer negates T and B on back faces like three.js (see above): the cotangent
+    # frame's columns, and the tangent attribute's t (the bitangent cross(n, t) has already
+    # turned with the negated normal).
+    scene = Scene()
+    geo = PlaneGeometry(width=2.0, height=2.0)
+    compute_tangents!(geo)
+    add!(scene, Mesh(geo, MeshStandardMaterial(normal_map=_mf_texel(), side=:double)))
+    page = _mf_page([WebGLExportCase("n", "N", "", scene)])
+    @test count("mat3 f=tangentFrame(n,uv); if(!gl_FrontFacing){ f[0]=-f[0]; f[1]=-f[1]; } return normalize(f*map); }", page) == 3 &&
+          occursin("vec3 b=normalize(cross(n,t)*vTangent.w); if(!gl_FrontFacing) t=-t; return normalize(mat3(t,b,n)*map);", page)
+    # Headless Chromium against an antialiased three.js r186 canvas (160x160, the scenes of
+    # the testset above): the DOUBLE_SIDED and BackSide Standard and the DOUBLE_SIDED Phong
+    # back faces, with the cotangent frame, with tangents and with a 3x1 map repeat, are
+    # pixel-identical, and the clearcoat ones within 1/255 at 35 pixels. Before, the tangent
+    # cases were up to 135/255 off and the repeated-map ones 15/255.
 end

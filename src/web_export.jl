@@ -7136,15 +7136,20 @@ const _WEB_DFG_LUT_REWRITES = (
 # on a mesh. Without a tangent attribute a front face takes getTangentFrame
 # (normalmap_pars_fragment.glsl.js:16-37) on the world position, which the view rotation
 # carries to three.js's view-space form: T and B share one scale, so the frame is neither
-# orthogonal nor unit length. Back faces keep the 2.1 frame. With tangents, the clearcoat
-# normal map uses them only when a normal map is set too (USE_TANGENT, WebGLPrograms.js
-# vertexTangents); otherwise tbn2 is getTangentFrame of the clearcoat UV.
+# orthogonal nor unit length. With tangents, the clearcoat normal map uses them only when a
+# normal map is set too (USE_TANGENT, WebGLPrograms.js vertexTangents); otherwise tbn2 is
+# getTangentFrame of the clearcoat UV. On a back face T and B are negated, by DOUBLE_SIDED
+# (normal_fragment_begin.glsl.js:42-47, :63-68) or by a BackSide material's negated
+# normalScale and clearcoatNormalScale (WebGLMaterials.js:186-198, :462-474): the cotangent
+# frame's, and the tangent t, as the bitangent cross(n,t) has already turned with `n`.
 const _WEB_NORMAL_MAP_REWRITES = (
     "  uniform float uFlatShading;\n" =>
         "  uniform float uFlatShading;\n" *
             "  mat3 tangentFrame(vec3 n, vec2 uv){ vec3 q0=dFdx(vWorld), q1=dFdy(vWorld); vec2 st0=dFdx(uv), st1=dFdy(uv); vec3 q1perp=cross(q1,n), q0perp=cross(n,q0); vec3 T=q1perp*st0.x+q0perp*st1.x; vec3 B=q1perp*st0.y+q0perp*st1.y; float det=max(dot(T,T),dot(B,B)); float scale=det==0.0?0.0:inversesqrt(det); return mat3(T*scale,B*scale,n); }\n",
     " vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }" =>
-        " if(gl_FrontFacing) return normalize(tangentFrame(n,uv)*map); vec3 q1=dFdx(vWorld), q2=dFdy(vWorld); vec2 st1=dFdx(uv), st2=dFdy(uv); vec3 s=normalize(q1*st2.t-q2*st1.t); vec3 t=normalize(-q1*st2.s+q2*st1.s); return normalize(mat3(s,t,n)*map); }",
+        " mat3 f=tangentFrame(n,uv); if(!gl_FrontFacing){ f[0]=-f[0]; f[1]=-f[1]; } return normalize(f*map); }",
+    "vec3 b=normalize(cross(n,t)*vTangent.w); return normalize(mat3(t,b,n)*map);" =>
+        "vec3 b=normalize(cross(n,t)*vTangent.w); if(!gl_FrontFacing) t=-t; return normalize(mat3(t,b,n)*map);",
     "map.xy*=uClearcoatNormalScale; if(uUseTangents==1){" =>
         "map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){",
 )

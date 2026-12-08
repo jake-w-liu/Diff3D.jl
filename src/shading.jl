@@ -715,25 +715,27 @@ end
 end
 
 # One colour per face: the frame at the face centroid (world positions v1..v3, the
-# perspective-free mean of the vertex tangents). A front face of a mirrored mesh
-# (`face_flip`) has clockwise window winding.
+# perspective-free mean of the vertex tangents). `winding` is the cotangent frame's sign
+# (+1 for the window-space counter-clockwise faces) and `frame_sign` scales the tangent
+# attribute's T and B.
 function _apply_normal_map_r186_face(n::Vec3, nmap, u, v, geo::BufferGeometry,
                                      i1::Int, i2::Int, i3::Int, v1::Vec3, v2::Vec3, v3::Vec3,
                                      uvs, world_mat::Mat4, normal_mat::Mat4,
-                                     face_flip::Bool, tangents, normal_scale)
+                                     winding::Float64, frame_sign::Float64, tangents,
+                                     normal_scale)
     if tangents isa BufferAttribute
         has_normals = length(geo.normals) >= geo.n_vertices * 3
         vn(i) = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, i)) : n
         T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, vn(i1))
         T2, B2 = _vertex_tangent_frame(tangents, i2, world_mat, vn(i2))
         T3, B3 = _vertex_tangent_frame(tangents, i3, world_mat, vn(i3))
-        return _normal_from_frame(n, _frame_unit(T1 + T2 + T3), _frame_unit(B1 + B2 + B3),
+        return _normal_from_frame(n, _frame_unit(T1 + T2 + T3) * frame_sign,
+                                  _frame_unit(B1 + B2 + B3) * frame_sign,
                                   nmap, u, v, normal_scale)
     end
     tuv = _transformed_uvs(nmap, uvs)
     seed = _cotangent_frame_seed(v1, v2, v3, tuv[1], tuv[2], tuv[3])
-    return _apply_normal_map_cotangent(n, nmap, u, v, seed, face_flip ? -1.0 : 1.0,
-                                       normal_scale)
+    return _apply_normal_map_cotangent(n, nmap, u, v, seed, winding, normal_scale)
 end
 
 # The tangent attribute the r186 frame uses for `material`, or nothing.
@@ -1830,8 +1832,14 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 v1, v2, v3, center, cam_pos, ortho_dir) != face_flip
             face_n = _side_oriented_normal(face_n, side, front_facing)
         end
-        # Front faces take three.js r186's tangent frame; back faces keep the 2.1 frame.
-        r186_frame = side === :front || front_facing
+        # three.js r186's tangent frame (normal_fragment_begin.glsl.js:22-70) about the flat
+        # normal, which faces the camera. A back face winds the other way in the window, and
+        # its T and B are negated, by DOUBLE_SIDED (:42-47, :63-68) or by a BackSide
+        # material's negated normalScale and clearcoatNormalScale (WebGLMaterials.js:186-198,
+        # :462-474): the cotangent frame keeps the front-face winding (clockwise on a
+        # mirrored mesh, `face_flip`), and the tangent attribute's T and B turn.
+        frame_sign = side !== :front && !front_facing ? -1.0 : 1.0
+        winding = face_flip ? -1.0 : 1.0
         view_dir = _direction_between(center, cam_pos)
         eff_mat = material
         mapped_kind = 0
@@ -1869,15 +1877,11 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 normal_uvs = _texture_uv_set(normal_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                face_n = r186_frame ?
-                    _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo, i1, i2, i3,
-                                                v1, v2, v3, normal_uvs, world_mat,
-                                                normal_mat, face_flip,
-                                                normal_tangents,
-                                                normal_scale) :
-                    _apply_normal_map(face_n, normal_map, nu, nv, v1, v2, v3,
-                                      normal_uvs[1], normal_uvs[2], normal_uvs[3],
-                                      normal_scale)
+                face_n = _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo,
+                                                     i1, i2, i3, v1, v2, v3, normal_uvs,
+                                                     world_mat, normal_mat, winding,
+                                                     frame_sign, normal_tangents,
+                                                     normal_scale)
             end
             clearcoat_map = _clearcoat_normal_map(material)
             if clearcoat_map !== nothing
@@ -1885,16 +1889,12 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                clearcoat_n = r186_frame ?
-                    _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv, geo,
-                                                i1, i2, i3, v1, v2, v3, clearcoat_uvs,
-                                                world_mat, normal_mat, face_flip,
-                                                normal_tangents,
-                                                material.clearcoat_normal_scale) :
-                    _apply_normal_map(clearcoat_n, clearcoat_map, cu, cv,
-                                      v1, v2, v3, clearcoat_uvs[1],
-                                      clearcoat_uvs[2], clearcoat_uvs[3],
-                                      material.clearcoat_normal_scale)
+                clearcoat_n = _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv,
+                                                          geo, i1, i2, i3, v1, v2, v3,
+                                                          clearcoat_uvs, world_mat,
+                                                          normal_mat, winding, frame_sign,
+                                                          normal_tangents,
+                                                          material.clearcoat_normal_scale)
             end
             if material isa MeshPhongMaterial &&
                (specular_map !== nothing || glossiness_map !== nothing)

@@ -955,46 +955,31 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
-    # Front faces take three.js r186's tangent frame (normal_fragment_begin.glsl.js): the
-    # interpolated tangent attribute, or getTangentFrame's cotangent frame of the UVs with
-    # this triangle's window winding (`area` is the window-space, y-up signed area). Back
-    # faces keep the 2.1 frame.
-    r186_frame = normal_sign > 0
-    winding = positive_area ? 1.0 : -1.0
+    # Both faces take three.js r186's tangent frame (normal_fragment_begin.glsl.js:22-70):
+    # the interpolated tangent attribute, or getTangentFrame's cotangent frame of the UVs
+    # with this triangle's window winding (`area` is the window-space, y-up signed area)
+    # about the shading normal `wn`. On a back face T and B are then negated: a
+    # DOUBLE_SIDED material turns them (:42-47, :63-68), and a BackSide one negates
+    # normalScale and clearcoatNormalScale instead (WebGLMaterials.js:186-198, :462-474),
+    # which scale the same two columns. The sign is folded into the winding and the
+    # tangent attribute.
+    winding = positive_area ? normal_sign : -normal_sign
     zero_seed = (wp1 - wp1, wp1 - wp1, 0.0, 0.0, 0.0, 0.0)
-    normal_seed_valid = false
-    normal_tangent = Vec3(0.0, 0.0, 0.0)
-    normal_handedness = 0.0
     normal_cotangent = zero_seed
     if has_normalmap
         normal_uvs = _texture_uv_set(normal_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        if r186_frame
-            tuv = _transformed_uvs(normal_map, normal_uvs)
-            normal_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
-        else
-            normal_seed_valid, normal_tangent, normal_handedness =
-                _normal_map_tangent_seed(wp1, wp2, wp3, normal_uvs[1], normal_uvs[2],
-                                         normal_uvs[3])
-        end
+        tuv = _transformed_uvs(normal_map, normal_uvs)
+        normal_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
     end
-    clearcoat_seed_valid = false
-    clearcoat_tangent = Vec3(0.0, 0.0, 0.0)
-    clearcoat_handedness = 0.0
     clearcoat_cotangent = zero_seed
     if has_clearcoat_map
         clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
-        if r186_frame
-            tuv = _transformed_uvs(clearcoat_map, clearcoat_uvs)
-            clearcoat_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
-        else
-            clearcoat_seed_valid, clearcoat_tangent, clearcoat_handedness =
-                _normal_map_tangent_seed(wp1, wp2, wp3, clearcoat_uvs[1],
-                                         clearcoat_uvs[2], clearcoat_uvs[3])
-        end
+        tuv = _transformed_uvs(clearcoat_map, clearcoat_uvs)
+        clearcoat_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
     end
     # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
     # whose vertex normals differ.
@@ -1085,12 +1070,12 @@ end
                 # (clearcoat_normal_fragment_begin/maps.glsl.js).
                 clearcoat_n = wn
                 attr_t = attr_b = wn
-                if vertex_tangents !== nothing && r186_frame
+                if vertex_tangents !== nothing
                     vt = vertex_tangents::NTuple{6,Vec3{Float64}}
-                    attr_t = _frame_unit(vt[1] * a0 + vt[2] * a1 + vt[3] * a2)
-                    attr_b = _frame_unit(vt[4] * a0 + vt[5] * a1 + vt[6] * a2)
+                    attr_t = _frame_unit(vt[1] * a0 + vt[2] * a1 + vt[3] * a2) * normal_sign
+                    attr_b = _frame_unit(vt[4] * a0 + vt[5] * a1 + vt[6] * a2) * normal_sign
                 end
-                if has_clearcoat_map && r186_frame
+                if has_clearcoat_map
                     cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
                     clearcoat_n = vertex_tangents === nothing ?
                         _apply_normal_map_cotangent(wn, clearcoat_map, cu, cv,
@@ -1098,16 +1083,11 @@ end
                                                     material.clearcoat_normal_scale) :
                         _normal_from_frame(wn, attr_t, attr_b, clearcoat_map, cu, cv,
                                            material.clearcoat_normal_scale)
-                elseif clearcoat_seed_valid
-                    cu, cv = _map_uv(clearcoat_map, u, v, u2, v2)
-                    clearcoat_n = _apply_normal_map_tangent_seed(
-                        wn, clearcoat_map, cu, cv, clearcoat_tangent,
-                        clearcoat_handedness, material.clearcoat_normal_scale)
                 end
                 # normalMap perturbs the shading normal before lighting (same
                 # frame as the flat path); the tangent frame uses the UV set
                 # selected by the texture metadata.
-                if has_normalmap && r186_frame
+                if has_normalmap
                     nu, nv = _map_uv(normal_map, u, v, u2, v2)
                     wn = vertex_tangents === nothing ?
                         _apply_normal_map_cotangent(wn, normal_map, nu, nv,
@@ -1115,12 +1095,6 @@ end
                                                     normal_scale) :
                         _normal_from_frame(wn, attr_t, attr_b, normal_map, nu, nv,
                                            normal_scale)
-                elseif normal_seed_valid
-                    nu, nv = _map_uv(normal_map, u, v, u2, v2)
-                    wn = _apply_normal_map_tangent_seed(wn, normal_map, nu, nv,
-                                                        normal_tangent,
-                                                        normal_handedness,
-                                                        normal_scale)
                 end
                 if has_bump
                     # Screen derivatives of the perspective-correct bump UV and
@@ -1928,9 +1902,9 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
             sz[k] = log_depth ? _encode_log_depth(cv.w, inv_log_far) : cv.z * invw
             iw[k] = invw
         end
-        # The r186 normal-map frame of a front face with a tangent attribute: the world
-        # tangent and bitangent of each (possibly near-clipped) vertex.
-        face_tangents = tangents !== nothing && front_facing ?
+        # The r186 normal-map frame with a tangent attribute: the world tangent and
+        # bitangent of each (possibly near-clipped) vertex.
+        face_tangents = tangents !== nothing ?
             _face_vertex_tangents(tangents, i1, i2, i3, tri, world_mat) : nothing
         @inbounds for k in 2:(m - 1)
             if has_uv_maps && face_tangents !== nothing
