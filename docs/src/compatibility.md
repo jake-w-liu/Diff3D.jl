@@ -117,6 +117,11 @@ three.js r186 on purpose:
   not grouped by material. Each instance of a transparent `InstancedMesh` is
   sorted by its own depth. Lines are sampled at integer pixel positions, and
   point size attenuation scales with the camera-to-target distance.
+  Transparent surfaces and fog blend in linear light, as three.js does when it
+  renders to a linear target followed by `OutputPass`; three.js drawing
+  straight to an sRGB canvas blends the encoded colours instead (white at
+  opacity 0.5 over black stores linear 0.5, which encodes to 188/255, where the
+  canvas shows 127/255).
 - Shading: ambient and fill light, the transmission background, anisotropy
   (isotropic broadening) and rect-area lights (a 3x3 quadrature of the
   point-light BRDF rather than LTC) use Diff3D's own models. Direct lighting of
