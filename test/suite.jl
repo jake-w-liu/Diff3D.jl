@@ -6475,7 +6475,8 @@ end
         end
         meshes = Mesh[]
         worlds = Mat4{Float64}[]
-        Diff3D._collect_meshes_worlds_into!(meshes, worlds, deep)
+        Diff3D._collect_render_drawables_worlds_into!(meshes, worlds, InstancedMesh[],
+                                                      Mat4{Float64}[], deep)
         @test length(meshes) == length(worlds) == 16
         for i in eachindex(meshes)
             direct = compute_world_matrix(meshes[i])
@@ -34350,3 +34351,4 @@ include("audit3c_shadow_distance_materials.jl")
 include("audit3c_scene_environment.jl")
 include("audit3c_material_maps.jl")
 include("audit3c_render_parity2.jl")
+include("audit3c_loaders_ldraw_vrml.jl")
