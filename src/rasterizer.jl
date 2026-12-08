@@ -2146,7 +2146,8 @@ function _render_instanced_mesh_flat!(rt::RenderTarget, geo, mat, instance_mater
                             instance_materials[instance_index]
         if wireframe
             _render_wireframe_mesh_cached!(rt, geo, instance_material, world, proj, view, near,
-                                           xlo, xhi, ylo, yhi, stamp_cache)
+                                           xlo, xhi, ylo, yhi, stamp_cache, lights, cam_pos,
+                                           shadow_fn)
         elseif use_pooled_flat_path
             _rasterize_geo_flat_pooled!(rt, geo, world, instance_material,
                                         lights, proj, view, near, cam_pos,
@@ -2628,7 +2629,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             _primitive_transparent(_mesh_material(mesh)) && continue
             _render_wireframe_mesh_from_mesh!(
                 rt, mesh, wireframe_worlds[i], proj, view, near,
-                xlo, xhi, ylo, yhi, cache)
+                xlo, xhi, ylo, yhi, cache, lights, camera_position, shadow_fn)
         end
 
         for primitive_index in eachindex(primitives)
@@ -2865,7 +2866,8 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 mesh = wireframe_meshes[item.object_index]
                 _render_wireframe_mesh_from_mesh!(
                     rt, mesh, wireframe_worlds[item.object_index],
-                    proj, view, near, xlo, xhi, ylo, yhi, cache)
+                    proj, view, near, xlo, xhi, ylo, yhi, cache, lights,
+                    camera_position, shadow_fn)
             elseif item.kind == _TRANSPARENT_SPRITE_ITEM
                 fill!(primitive_stamp, 0)
                 sprite_state.stamp = primitive_stamp
@@ -3047,8 +3049,15 @@ function _draw_transparent_instance!(base_material::AbstractMaterial, shaded::Bo
                                       instance_index, base_material)
     world = base * im.instance_matrices[instance_index]
     if !shaded
-        _render_wireframe_mesh_cached!(rt, geo, instance_material, world, proj, view,
-                                       near, xlo, xhi, ylo, yhi, cache)
+        if object_receives_shadow(im)
+            _render_wireframe_mesh_cached!(rt, geo, instance_material, world, proj, view,
+                                           near, xlo, xhi, ylo, yhi, cache, lights,
+                                           camera_position, shadow_fn)
+        else
+            _render_wireframe_mesh_cached!(rt, geo, instance_material, world, proj, view,
+                                           near, xlo, xhi, ylo, yhi, cache, lights,
+                                           camera_position, nothing)
+        end
         return nothing
     end
     # Branch instead of forming `receives ? shadow_fn : nothing`: on Julia 1.10

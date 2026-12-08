@@ -4651,7 +4651,8 @@ end
         @test occursin("\"name\":\"export_wireframe\"", html)
         @test occursin(r"\"name\":\"export_wireframe\".*\"mode\":\"lines\"", html)
         @test occursin("\"name\":\"export_phong_wireframe\"", html)
-        @test occursin(r"\"name\":\"export_phong_wireframe\".*\"mode\":\"lines\"", html)
+        # A lit wireframe is drawn by the mesh program as GL lines (`_wireframe_shaded`).
+        @test occursin("\"name\":\"export_phong_wireframe\",\"mode\":\"triangles\",\"wireframe\":true", html)
         @test occursin("\"name\":\"export_matcap_wireframe\"", html)
         @test occursin(r"\"name\":\"export_matcap_wireframe\".*\"mode\":\"lines\"", html)
         @test occursin("\"name\":\"export_depth_wireframe\"", html)
@@ -17331,6 +17332,10 @@ end
             @test wf_rt.color[32, 32, 3] ≈ 1.0 atol=1e-12
             @test maximum(@view wf_rt.color[:, :, 1]) > 0.9
             phong_wf_scene = Scene(background=Color3(0.0, 0.0, 1.0))
+            # A lit wireframe takes the material's lighting, irradiance times
+            # BRDF_Lambert (lights_phong_pars_fragment.glsl.js:24-26), so an
+            # ambient light of intensity pi gives its red edges their full colour.
+            add!(phong_wf_scene, AmbientLight(intensity=pi))
             add!(phong_wf_scene, Mesh(wf_geo,
                                       MeshPhongMaterial(color=Color3(1.0, 0.0, 0.0),
                                                         wireframe=true, side=:double)))

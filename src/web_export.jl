@@ -3072,7 +3072,10 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     transparent = _web_material_transparent(mat)
     premultiply_shader = mode != "sprite" && _shader_premultiplies(mat)
     blend_material = mat
-    wireframe && (mat = _web_wireframe_material(mat))
+    # A lit or MeshNormalMaterial wireframe is drawn by the mesh program as GL lines
+    # (`_wireframe_shaded`), without its texture or environment maps as `render!` draws it.
+    shaded_wire = wireframe && _wireframe_shaded(mat)
+    wireframe && !shaded_wire && (mat = _web_wireframe_material(mat))
     if mode == "triangles" || mode == "sprite"
         _validate_web_triangle_geometry(geo)
     elseif mode == "lines" || mode == "line_strip" || mode == "line_loop" ||
@@ -3117,13 +3120,15 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
           _has_active_morph_influences(getproperty(obj, :morph_target_influences)))) &&
             throw(ArgumentError("alpha_hash is supported only on unskinned, unmorphed, undisplaced, non-instanced meshes"))
     end
-    use_vertex_colors = !wireframe && (mode != "triangles" || _web_material_vertex_colors(mat))
+    use_vertex_colors = shaded_wire ? _web_material_vertex_colors(mat) :
+        !wireframe && (mode != "triangles" || _web_material_vertex_colors(mat))
     write(io, "{\"id\":")
     _web_print_int(io, transform_obj.id)
     write(io, ",\"name\":")
     _js_write_str(io, getproperty(obj, :name))
     write(io, ",\"mode\":")
-    _js_write_str(io, mode)
+    _js_write_str(io, shaded_wire ? "triangles" : mode)
+    shaded_wire && write(io, ",\"wireframe\":true")
     write(io, ",\"visible\":")
     effective_visible = visibility_extra_id == transform_obj.id ? visibility_extra_value : is_visible(obj)
     write(io, effective_visible ? "true" : "false")
@@ -3214,7 +3219,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _js_write_num(io, _web_material_opacity(mat), num_buf)
     write(io, ",\"alphaTest\":")
     _js_write_num(io, _web_material_alpha_test(mat), num_buf)
-    _material_alpha_hash(mat) && write(io, ",\"alphaHash\":true")
+    !shaded_wire && _material_alpha_hash(mat) && write(io, ",\"alphaHash\":true")
     write(io, ",\"transparent\":")
     write(io, transparent ? "true" : "false")
     _web_write_blending(io, blend_material, premultiply_shader, num_buf)
@@ -3226,7 +3231,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, _web_material_depth_write(mat) ? "true" : "false")
     _web_write_material_state(io, blend_material, num_buf)
     write(io, ",\"clippingPlanes\":[")
-    for (i, plane) in enumerate(_web_material_clipping_planes(mat))
+    for (i, plane) in enumerate(shaded_wire ? _NO_PLANES : _web_material_clipping_planes(mat))
         i == 1 || write(io, ',')
         _js_write_plane(io, plane, num_buf)
     end
@@ -3252,86 +3257,86 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, ",\"spriteSizeAttenuation\":")
     write(io, sprite_size_attenuation ? "true" : "false")
     write(io, ",\"texture\":")
-    _web_write_texture_or_ref_json(io, _web_material_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"alphaTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_alpha_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_alpha_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"emissiveTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_emissive_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_emissive_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"aoTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_ao_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_ao_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"lightTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_light_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_light_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"roughnessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_roughness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_roughness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"metalnessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_metalness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_metalness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"normalTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_normal_slot_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_normal_slot_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"normalScale\":")
     _js_write_num(io, _web_material_normal_scale(mat), num_buf)
     write(io, ",\"matcapTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_matcap_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_matcap_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"gradientTexture\":")
     _web_write_texture_or_ref_json(io, _web_material_gradient_texture(mat), num_buf,
                                    texture_registry)
     write(io, ",\"clearcoatTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_clearcoat_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_clearcoat_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"clearcoatRoughnessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_clearcoat_roughness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_clearcoat_roughness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"clearcoatNormalTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_clearcoat_normal_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_clearcoat_normal_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"clearcoatNormalScale\":")
     _js_write_num(io, _web_material_clearcoat_normal_scale(mat), num_buf)
     write(io, ",\"transmissionTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_transmission_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_transmission_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"thicknessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_thickness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_thickness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"sheenColorTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_sheen_color_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_sheen_color_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"sheenRoughnessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_sheen_roughness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_sheen_roughness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"iridescenceTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_iridescence_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_iridescence_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"iridescenceThicknessTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_iridescence_thickness_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_iridescence_thickness_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"specularIntensityTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_specular_intensity_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_specular_intensity_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"specularColorTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_specular_color_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_specular_color_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"anisotropyTexture\":")
-    _web_write_texture_or_ref_json(io, _web_material_anisotropy_texture(mat), num_buf,
+    _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_anisotropy_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"envTexture\":")
-    _web_write_env_or_ref_json(io, _web_material_env_texture(mat), num_buf,
+    _web_write_env_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_env_texture(mat)), num_buf,
                                env_texture_registry)
-    if hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa _RotatedEnvironmentMap
+    if !shaded_wire && hasproperty(mat, :envmap) && getproperty(mat, :envmap) isa _RotatedEnvironmentMap
         # three.js envMapRotation (WebGLMaterials.js:245): the transpose of the
         # rotation, column-major as uniformMatrix3fv reads it (the rows of R).
         r = getproperty(mat, :envmap).rotation
         write(io, ",\"envRotation\":")
         _js_write_array(io, (r[1], r[4], r[7], r[2], r[5], r[8], r[3], r[6], r[9]), num_buf)
     end
-    irradiance = _web_material_irradiance(mat)
+    irradiance = shaded_wire ? nothing : _web_material_irradiance(mat)
     if irradiance !== nothing
         # Lambert/Phong under scene.environment: the PMREM atlas, CUBEUV_MAX_MIP,
         # envMapIntensity and envMapRotation (transposed, column-major).
@@ -3370,11 +3375,11 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         end
         write(io, ']')
     end
-    if _material_bump_active(mat)
+    if !shaded_wire && _material_bump_active(mat)
         write(io, ",\"bumpScale\":")
         _js_write_num(io, mat.bump_scale, num_buf)
     end
-    env_combine = _web_material_env_combine(mat)
+    env_combine = shaded_wire ? 0 : _web_material_env_combine(mat)
     if env_combine != 0
         _validate_classic_env_fields(mat)
         write(io, ",\"envCombine\":")
@@ -3642,6 +3647,8 @@ function _web_dynamic_point_shadow_light_ids(scene::Scene,
     end)
     return ids
 end
+
+@inline _web_edge_texture(shaded_wire::Bool, texture) = shaded_wire ? nothing : texture
 
 function _web_wireframe_material(mat)
     return LineBasicMaterial(color=_web_material_color(mat),
@@ -6599,9 +6606,33 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_BACKGROUND_TEXTURE_REWRITES...))
     get(viewer_features, :scene_irradiance, false) &&
         (all_rewrites = (all_rewrites..., _WEB_SCENE_IRRADIANCE_REWRITES...))
+    get(viewer_features, :shaded_wireframes, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_SHADED_WIREFRAME_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
+
+# Shaded wireframes (`_wireframe_shaded`): a "triangles" drawable flagged `wireframe` holds
+# the edge index buffer and is drawn by the mesh program as GL lines, as three.js draws a
+# wireframe with its material's program (WebGLRenderer.js renderBufferDirect). It casts no
+# shadow and stays out of the shadow-camera bounds, as the "lines" drawable it replaces. A
+# line is always front facing, so FLIP_SIDED (side "back") negates the normal matrix
+# (defaultnormal_vertex.glsl.js), and DOUBLE_SIDED turns nothing.
+const _WEB_SHADED_WIREFRAME_REWRITES = (
+    "for(const o of visible){ if(o.mode!==\"triangles\"||!(o.castShadow||o.receiveShadow)) continue;" =>
+        "for(const o of visible){ if(o.mode!==\"triangles\"||o.wireframe||!(o.castShadow||o.receiveShadow)) continue;",
+    "function drawShadowCaster(o,viewProj,clip){" =>
+        "function drawShadowCaster(o,viewProj,clip){ if(o.wireframe) return;",
+    "function drawPointShadowCaster(o,viewProj,pos,far,clip){" =>
+        "function drawPointShadowCaster(o,viewProj,pos,far,clip){ if(o.wireframe) return;",
+    "  function objectNormalMatrix(o){ if(o.normalMatrixSource!==o.matrix){ o.normalMatrix=M4.normal3(o.matrix,o.normalMatrix||new Array(9));" =>
+        "  function wireNormal3(o,m){ if(o.wireframe&&o.side===\"back\") for(let i=0;i<9;i++) m[i]=-m[i]; return m; }\n" *
+        "  function objectNormalMatrix(o){ if(o.normalMatrixSource!==o.matrix){ o.normalMatrix=wireNormal3(o,M4.normal3(o.matrix,o.normalMatrix||new Array(9)));",
+    "uniformMat3(p,\"uNormalMat\",M4.normal3(model,instanceNormalScratch));" =>
+        "uniformMat3(p,\"uNormalMat\",wireNormal3(o,M4.normal3(model,instanceNormalScratch)));",
+    "const mode=o.mode===\"points\"?gl.POINTS:" =>
+        "const mode=o.wireframe?gl.LINES:o.mode===\"points\"?gl.POINTS:",
+)
 
 # three.js sorts both render lists by group order and renderOrder first
 # (WebGLRenderLists.js:1-51). The viewer gets that sort only when an exported
@@ -7415,6 +7446,7 @@ mutable struct _WebViewerFeatureScan
     point_shadows::Bool
     const textures::_WebTextureRegistry
     normal_maps::Bool
+    shaded_wireframes::Bool
 end
 
 # Which of the rewrite groups above an export needs. Like
@@ -7423,7 +7455,7 @@ end
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, false, false, false,
-                                 _web_texture_registry(), false)
+                                 _web_texture_registry(), false, false)
     camera_offsets = three_tone_mapping = false
     bezier = zero_length = pingpong = environment_rotation = background_texture = false
     scene_irradiance = false
@@ -7452,7 +7484,7 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
             shadow_material=scan.shadow_material, distance_material=scan.distance_material,
             point_shadows=scan.point_shadows,
             environment_rotation=environment_rotation, background_texture=background_texture,
-            scene_irradiance=scene_irradiance)
+            scene_irradiance=scene_irradiance, shaded_wireframes=scan.shaded_wireframes)
 end
 
 _web_clamped_pingpong_clip(loop, repetitions, clamp) =
@@ -7482,6 +7514,14 @@ function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractO
                      (node isa InstancedMesh && node.draw_mode === :triangles)) &&
                     !(mat isa AbstractMaterial && material_wireframe(mat))
         _web_scan_viewer_material!(scan, mat, triangles)
+        # A shaded wireframe runs the mesh program too, without texture maps
+        # (`_wireframe_shaded`).
+        if (node isa Union{Mesh,SkinnedMesh} ||
+            (node isa InstancedMesh && node.draw_mode === :triangles)) &&
+           mat isa AbstractMaterial && material_wireframe(mat) && _wireframe_shaded(mat)
+            scan.shaded_wireframes = true
+            _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
+        end
     end
     if node isa LOD
         for level in node.levels
@@ -7528,6 +7568,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     bezier = zero_length = pingpong = false
     shadow_material = distance_material = point_shadows = false
     environment_rotation = background_texture = scene_irradiance = false
+    shaded_wireframes = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7560,6 +7601,8 @@ function _web_data_viewer_features(data_json::AbstractString)
                 (distance_material = true)
             obj isa AbstractDict && haskey(obj, "envRotation") && (environment_rotation = true)
             obj isa AbstractDict && haskey(obj, "envIrradiance") && (scene_irradiance = true)
+            obj isa AbstractDict && get(obj, "wireframe", false) === true &&
+                (shaded_wireframes = true)
         end
         if case isa AbstractDict && get(case, "backgroundTexture", nothing) isa AbstractDict
             background_texture = true
@@ -7584,7 +7627,8 @@ function _web_data_viewer_features(data_json::AbstractString)
             zero_length_clips=zero_length, pingpong_finish=pingpong,
             shadow_material=shadow_material, distance_material=distance_material,
             point_shadows=point_shadows, environment_rotation=environment_rotation,
-            background_texture=background_texture, scene_irradiance=scene_irradiance)
+            background_texture=background_texture, scene_irradiance=scene_irradiance,
+            shaded_wireframes=shaded_wireframes)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
