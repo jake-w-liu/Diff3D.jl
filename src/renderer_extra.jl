@@ -4662,6 +4662,7 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     _prepare_scene_environment!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
+    Base.inferencebarrier(_check_alpha_to_coverage_drawables)(meshes, instanced)
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")

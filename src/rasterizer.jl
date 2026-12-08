@@ -69,7 +69,7 @@ end
 # rank(k) = k·g mod n, with g the integer coprime to n nearest above 0.618·n,
 # spread consecutive ranks across the grid (for n = 4 the half-covered mask is
 # a diagonal).
-@noinline function _coverage_keep(ops::_FragmentOps, alpha::Float64, px::Int, py::Int)
+@inline function _coverage_keep(ops::_FragmentOps, alpha, px::Int, py::Int)
     s = ops.sample_scale
     n = s * s
     k = ((py - 1) % s) * s + (px - 1) % s
@@ -127,6 +127,19 @@ function _check_alpha_to_coverage_tree(object, renderer_planes::Bool)
     end
     for child in object.children
         _check_alpha_to_coverage_tree(child, renderer_planes)
+    end
+    return nothing
+end
+
+# `render_tiled!` checks its collected drawables before the bands run on worker
+# threads, so an invalid alpha_to_coverage material reaches the caller as an
+# ArgumentError instead of inside a TaskFailedException.
+@noinline function _check_alpha_to_coverage_drawables(meshes, instanced)
+    for mesh in meshes
+        _check_alpha_to_coverage_slot(mesh.material, false)
+    end
+    for im in instanced
+        _check_alpha_to_coverage_slot(_instanced_material(im), false)
     end
     return nothing
 end
@@ -683,7 +696,7 @@ end
                             frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                          u, v, u2, v2)
                             frag_alpha >= alpha_test || continue
-                            coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
+                            coverage && !_coverage_keep(ops, frag_alpha, px, py) && continue
                         end
                     end
                     depth_write && (rt.depth[py, px] = z)
@@ -758,7 +771,7 @@ end
                     frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                  u, v, u2, v2)
                     frag_alpha >= alpha_test || continue
-                    coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
+                    coverage && !_coverage_keep(ops, frag_alpha, px, py) && continue
                     depth_write && (rt.depth[py, px] = z)
                     if ops.color_write
                         fragment_color = _fragment_color(ops, fragment_color, px, py, H)
@@ -1543,8 +1556,8 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
-            coverage && !_coverage_keep(ops, Float64(_material_fragment_alpha(
-                material, frag_alpha, lights, shadow_fn, wp, wn)), px, py) && continue
+            coverage && !_coverage_keep(ops, _material_fragment_alpha(
+                material, frag_alpha, lights, shadow_fn, wp, wn), px, py) && continue
             if blend
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
@@ -1715,8 +1728,8 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
-            coverage && !_coverage_keep(ops, Float64(_material_fragment_alpha(
-                material, alpha_base, lights, shadow_fn, wp, wn)), px, py) && continue
+            coverage && !_coverage_keep(ops, _material_fragment_alpha(
+                material, alpha_base, lights, shadow_fn, wp, wn), px, py) && continue
             if blend
                 ops.color_write && _blend_pixel!(rt, py, px, col,
                     _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
@@ -4658,7 +4671,7 @@ end
                         frag_alpha >= alpha_test || continue
                     end
                 end
-                coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
+                coverage && !_coverage_keep(ops, frag_alpha, px, py) && continue
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 z = _offset_depth(z, zoff)

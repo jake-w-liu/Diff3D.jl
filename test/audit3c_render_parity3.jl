@@ -94,10 +94,10 @@ end
     rt = RenderTarget(_A2C_W, _A2C_H)
     render_msaa!(rt, plain, _a2c_camera(); samples=4)
     @test all(==(1.0), rt.color[:, :, 1])    # no mask: every band white
-    for m in (only(methods(Diff3D._coverage_keep)),
-              only(methods(Diff3D._check_alpha_to_coverage)),
-              which(Diff3D._coverage_on, (Val{true}, Diff3D._FragmentOps)))
-        @test all(mi -> mi === nothing, Base.specializations(m))
+    # (Methods with concrete signatures, such as `_coverage_on(::Val{true}, _)`,
+    # get a MethodInstance when the package loads, so they cannot tell.)
+    for f in (Diff3D._coverage_keep, Diff3D._check_alpha_to_coverage)
+        @test all(mi -> mi === nothing, Base.specializations(only(methods(f))))
     end
 end
 
@@ -162,7 +162,9 @@ end
             @test a.color == b.color
             transparent || @test all(==(1.0), a.color[:, :, 1])
         end
-        @test soft_render_scene(scene, camera, 8, 4) == soft_render_scene(plain, camera, 8, 4)
+        # soft_render_scene draws opaque faces only (it raises for blending).
+        transparent ||
+            @test soft_render_scene(scene, camera, 8, 4) == soft_render_scene(plain, camera, 8, 4)
     end
 end
 
