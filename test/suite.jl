@@ -6475,7 +6475,8 @@ end
         end
         meshes = Mesh[]
         worlds = Mat4{Float64}[]
-        Diff3D._collect_meshes_worlds_into!(meshes, worlds, deep)
+        Diff3D._collect_render_drawables_worlds_into!(meshes, worlds, InstancedMesh[],
+                                                      Mat4{Float64}[], deep)
         @test length(meshes) == length(worlds) == 16
         for i in eachindex(meshes)
             direct = compute_world_matrix(meshes[i])
@@ -7586,11 +7587,13 @@ end
             # trailing field appended after the legacy positional signature
             # (e.g. MeshToonMaterial's vertex_colors, and the 2.1 blending,
             # environment, bump, displacement and alpha-hash fields, and the
-            # 2.1 wireframe field of the materials that lacked one, DC-3).
+            # 2.1 wireframe field of the materials that lacked one, DC-3; the
+            # 2.1 MaterialState, specular map and env-map rotation).
             fields_2_0 = [n for n in fieldnames(typeof(mat)) if (!(n in (
                 :blending, :envmap, :combine, :reflectivity, :refraction_ratio,
                 :envmap_mode, :bump_map, :bump_scale, :displacement_map,
-                :displacement_scale, :displacement_bias, :alpha_hash)) ||
+                :displacement_scale, :displacement_bias, :alpha_hash, :state,
+                :specular_map, :env_map_rotation)) ||
                 (n === :envmap && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial})) &&
                 !(n === :wireframe && mat isa Union{MeshStandardMaterial,MeshPhysicalMaterial,
                                                     MeshToonMaterial,MeshNormalMaterial})]
