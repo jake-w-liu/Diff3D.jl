@@ -7289,7 +7289,8 @@ const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, came
                                  zero_length_clips=false, pingpong_finish=false,
                                  shadow_material=false, distance_material=false,
                                  point_shadows=false, environment_rotation=false,
-                                 background_texture=false, scene_irradiance=false)
+                                 background_texture=false, scene_irradiance=false,
+                                 shaded_wireframes=false)
 
 
 # cube_uv_reflection_fragment.glsl.js (getFace, getUV, bilinearCubeUV,

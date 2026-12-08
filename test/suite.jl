@@ -32400,14 +32400,15 @@ end
               front.color[16, 16, :] atol=1.0e-12
     end
 
-    # The sign is applied before tangent-space perturbation. For a rotated back
-    # face this map produces normalize((-0.6,-0.3,1)), not the flip-after-map
-    # mutant normalize((0.6,-0.3,1)).
+    # The sign is applied before tangent-space perturbation, and three.js r186 then
+    # negates T and B on a DOUBLE_SIDED back face (normal_fragment_begin.glsl.js:42-47).
+    # For this rotated back face the map produces normalize((0.6,-0.3,1)); the 2.1
+    # frame's normalize((-0.6,-0.3,1)) was expected before.
     normal_data = zeros(Float64, 1, 1, 3)
     normal_data[1, 1, :] .= (0.8, 0.65, 1.0)
     normal_map = Texture(
         normal_data; filter=:nearest, colorspace=:linear)
-    mapped_direction = normalize(Vec3(-0.6, -0.3, 1.0))
+    mapped_direction = normalize(Vec3(0.6, -0.3, 1.0))
     mapped_light = DirectionalLight(
         position=mapped_direction * 3, intensity=1.0)
     mapped_light.target = Vec3()
