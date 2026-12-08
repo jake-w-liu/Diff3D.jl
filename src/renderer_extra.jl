@@ -2634,12 +2634,39 @@ function _render_shaded_wireframe!(rt::RenderTarget, geo::BufferGeometry, mat::A
                  get_attribute(geo, :color) : nothing
     use_vertex_colors = color_attr !== nothing && color_attr.item_size >= 3 &&
                         length(color_attr.data) >= geo.n_vertices * color_attr.item_size
-    white = Color3(1.0, 1.0, 1.0)
     face_range = _draw_face_range(geo)
     stamp, stamp_id = cache === nothing ? (zeros(Int, rt.height, rt.width), 0) :
         _render_cache_wire_stamp!(cache, rt.height, rt.width, 3 * length(face_range))
     seen = cache === nothing ? Set{Tuple{Int,Int}}() : cache.wire_edges
     empty!(seen)
+    # Function barrier: the colour attribute's type is not inferable here, and an
+    # uninferred vertex colour would make every segment's draw call dynamic.
+    if use_vertex_colors
+        _render_shaded_wire_edges!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
+                                   yhi, lights, cam_pos, shadow_fn, normal_sign, normal_mat,
+                                   has_normals, color_attr, face_range, stamp, stamp_id,
+                                   seen, depth_test, depth_write, alpha, blending)
+    else
+        _render_shaded_wire_edges!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
+                                   yhi, lights, cam_pos, shadow_fn, normal_sign, normal_mat,
+                                   has_normals, nothing, face_range, stamp, stamp_id,
+                                   seen, depth_test, depth_write, alpha, blending)
+    end
+    return nothing
+end
+
+# The edges of `_render_shaded_wireframe!`, with vertex colours from `color_attr` (or
+# none when it is `nothing`).
+function _render_shaded_wire_edges!(rt::RenderTarget, geo::BufferGeometry, mat, world::Mat4,
+                                    proj::Mat4, view::Mat4, near, xlo::Int, xhi::Int,
+                                    ylo::Int, yhi::Int, lights, cam_pos::Vec3, shadow_fn,
+                                    normal_sign::Float64, normal_mat::Mat4,
+                                    has_normals::Bool, color_attr, face_range, stamp,
+                                    stamp_id::Int, seen, depth_test::Bool,
+                                    depth_write::Bool, alpha::Float64,
+                                    blending::_BlendState)
+    use_vertex_colors = color_attr !== nothing
+    white = Color3(1.0, 1.0, 1.0)
     for fi in face_range
         first_entry = 3fi - 2
         i1 = _draw_vertex_index(geo, first_entry)
@@ -2661,8 +2688,8 @@ function _render_shaded_wireframe!(rt::RenderTarget, geo::BufferGeometry, mat::A
             b = mat4_transform_point(world, get_vertex(geo, ib))
             na = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, ia)) : face_n
             nb = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, ib)) : face_n
-            ca = use_vertex_colors ? _vertex_color(color_attr, ia) : white
-            cb = use_vertex_colors ? _vertex_color(color_attr, ib) : white
+            ca = color_attr === nothing ? white : _vertex_color(color_attr, ia)
+            cb = color_attr === nothing ? white : _vertex_color(color_attr, ib)
             stamp_id += 1
             _draw_shaded_wire_segment!(rt, proj, view, near, a, b, na, nb, ca, cb, mat,
                                        lights, shadow_fn, cam_pos, normal_sign,

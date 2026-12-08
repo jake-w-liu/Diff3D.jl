@@ -715,15 +715,17 @@ end
 end
 
 # One colour per face: the frame at the face centroid (world positions v1..v3, the
-# perspective-free mean of the vertex tangents). `winding` is the cotangent frame's sign
-# (+1 for the window-space counter-clockwise faces) and `frame_sign` scales the tangent
-# attribute's T and B.
+# perspective-free mean of the vertex tangents). A front face of a mirrored mesh
+# (`face_flip`) has clockwise window winding; on a back face (`back_face`) the tangent
+# attribute's T and B are negated, while the cotangent frame keeps the front-face winding.
+# The flags are Bools, which a dynamically dispatched call boxes without allocating.
 function _apply_normal_map_r186_face(n::Vec3, nmap, u, v, geo::BufferGeometry,
                                      i1::Int, i2::Int, i3::Int, v1::Vec3, v2::Vec3, v3::Vec3,
                                      uvs, world_mat::Mat4, normal_mat::Mat4,
-                                     winding::Float64, frame_sign::Float64, tangents,
+                                     face_flip::Bool, back_face::Bool, tangents,
                                      normal_scale)
     if tangents isa BufferAttribute
+        frame_sign = back_face ? -1.0 : 1.0
         has_normals = length(geo.normals) >= geo.n_vertices * 3
         vn(i) = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, i)) : n
         T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, vn(i1))
@@ -735,7 +737,8 @@ function _apply_normal_map_r186_face(n::Vec3, nmap, u, v, geo::BufferGeometry,
     end
     tuv = _transformed_uvs(nmap, uvs)
     seed = _cotangent_frame_seed(v1, v2, v3, tuv[1], tuv[2], tuv[3])
-    return _apply_normal_map_cotangent(n, nmap, u, v, seed, winding, normal_scale)
+    return _apply_normal_map_cotangent(n, nmap, u, v, seed, face_flip ? -1.0 : 1.0,
+                                       normal_scale)
 end
 
 # The tangent attribute the r186 frame uses for `material`, or nothing.
@@ -1838,8 +1841,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
         # material's negated normalScale and clearcoatNormalScale (WebGLMaterials.js:186-198,
         # :462-474): the cotangent frame keeps the front-face winding (clockwise on a
         # mirrored mesh, `face_flip`), and the tangent attribute's T and B turn.
-        frame_sign = side !== :front && !front_facing ? -1.0 : 1.0
-        winding = face_flip ? -1.0 : 1.0
+        back_face = side !== :front && !front_facing
         view_dir = _direction_between(center, cam_pos)
         eff_mat = material
         mapped_kind = 0
@@ -1879,8 +1881,8 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
                 face_n = _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo,
                                                      i1, i2, i3, v1, v2, v3, normal_uvs,
-                                                     world_mat, normal_mat, winding,
-                                                     frame_sign, normal_tangents,
+                                                     world_mat, normal_mat, face_flip,
+                                                     back_face, normal_tangents,
                                                      normal_scale)
             end
             clearcoat_map = _clearcoat_normal_map(material)
@@ -1892,7 +1894,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 clearcoat_n = _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv,
                                                           geo, i1, i2, i3, v1, v2, v3,
                                                           clearcoat_uvs, world_mat,
-                                                          normal_mat, winding, frame_sign,
+                                                          normal_mat, face_flip, back_face,
                                                           normal_tangents,
                                                           material.clearcoat_normal_scale)
             end
