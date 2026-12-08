@@ -1,4 +1,4 @@
-using Test, Diff3D, Base64
+using Test, Diff3D, Base64, SHA
 
 # glTF loader robustness: a JSON value of the wrong type (a string where an
 # object, array or number is expected, an object where an array is expected,
@@ -345,4 +345,169 @@ const _GR_VALUES = Any[-1, 0.5, 1e300, "x", "", Any[], Any[0], Any["x"], Dict{St
     end
     @test sort!(collect(keys(outcomes))) ⊆ ["ArgumentError", "ErrorException", "ok"]
     @test sum(values(outcomes)) == 800
+end
+
+# ---------------------------------------------------------------------------
+# Equal consecutive animation input times. GLTFLoader keeps the input as
+# written (_createAnimationTracks, GLTFLoader.js:4579-4680) and three.js
+# Interpolant.evaluate (Interpolant.js:85-250) looks for the first time
+# greater than t, so a run of equal times T is a jump: before T it
+# interpolates toward the run's first key, at and after T it starts from the
+# run's last key (DiscreteInterpolant holds that key; GLTFCubicSplineInterpolant
+# uses the first key's in-tangent before T and the last key's value and
+# out-tangent after). release-2.1 rejected such a track ("times must be
+# strictly increasing").
+
+# Node 0 is a one-target morphed triangle, node 1 an empty node; `channels`
+# holds (node, path, interpolation, times, output values).
+function _gr_anim_document(channels)
+    D = Dict{String,Any}
+    chunks = Vector{UInt8}[_gr_bytes(Float32[0, 0, 0, 1, 0, 0, 0, 1, 0]),
+                           _gr_bytes(Float32[0, 0, 1, 0, 0, 1, 0, 0, 1])]
+    accessors = Any[D("bufferView" => 0, "componentType" => 5126, "count" => 3, "type" => "VEC3",
+                      "min" => [0, 0, 0], "max" => [1, 1, 0]),
+                    D("bufferView" => 1, "componentType" => 5126, "count" => 3, "type" => "VEC3")]
+    samplers = Any[]; anim_channels = Any[]
+    for (node, path, interpolation, times, values) in channels
+        ncomp = path == "rotation" ? 4 : path == "weights" ? 1 : 3
+        push!(chunks, _gr_bytes(Float32.(times)), _gr_bytes(Float32.(values)))
+        push!(accessors, D("bufferView" => length(chunks) - 2, "componentType" => 5126, "count" => length(times),
+                           "type" => "SCALAR", "min" => [minimum(times)], "max" => [maximum(times)]),
+                         D("bufferView" => length(chunks) - 1, "componentType" => 5126,
+                           "count" => length(values) ÷ ncomp, "type" => ncomp == 1 ? "SCALAR" : "VEC$ncomp"))
+        push!(samplers, D("input" => length(accessors) - 2, "output" => length(accessors) - 1,
+                          "interpolation" => interpolation))
+        push!(anim_channels, D("sampler" => length(samplers) - 1, "target" => D("node" => node, "path" => path)))
+    end
+    bin = UInt8[]; views = Any[]
+    for c in chunks
+        while length(bin) % 4 != 0; push!(bin, 0x00); end
+        push!(views, D("buffer" => 0, "byteOffset" => length(bin), "byteLength" => length(c)))
+        append!(bin, c)
+    end
+    return D("asset" => D("version" => "2.0"), "scene" => 0, "scenes" => Any[D("nodes" => Any[0, 1])],
+             "nodes" => Any[D("name" => "M", "mesh" => 0), D("name" => "N")],
+             "meshes" => Any[D("primitives" => Any[D("attributes" => D("POSITION" => 0),
+                                                     "targets" => Any[D("POSITION" => 1)])])],
+             "animations" => Any[D("channels" => anim_channels, "samplers" => samplers)],
+             "accessors" => accessors, "bufferViews" => views,
+             "buffers" => Any[D("byteLength" => length(bin),
+                                "uri" => "data:application/octet-stream;base64," * base64encode(bin))])
+end
+
+_gr_xyz(v) = [v.x, v.y, v.z]
+
+_gr_track(asset, name, property) =
+    only(t for t in only(asset.animations).tracks
+         if t.property === property && (name === nothing || t.target.name == name))
+
+@testset "glTF: equal consecutive animation times play as GLTFLoader's jump" begin
+    # Hermite basis of GLTFCubicSplineInterpolant.interpolate_ (GLTFLoader.js:2850-2895):
+    # p0 + out-tangent m0 at t0, p1 + in-tangent m1 at t1, dt = t1 - t0.
+    hermite(p0, m0, p1, m1, s, dt) = (2s^3 - 3s^2 + 1) * p0 + (s^3 - 2s^2 + s) * dt * m0 +
+                                     (-2s^3 + 3s^2) * p1 + (s^3 - s^2) * dt * m1
+    t = Float32[0, 1, 1, 2]
+    channels = Any[
+        # LINEAR translation, values 0, 1 | 5, 6: t = 1 is the run's last key.
+        (1, "translation", "LINEAR", t, Float32[0, 0, 0, 1, 0, 0, 5, 0, 0, 6, 0, 0]),
+        # STEP scale: holds the first key before 1 and the last from 1 on.
+        (1, "scale", "STEP", t, Float32[1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]),
+        # LINEAR rotation (slerp): 0 -> 90 degrees about z, then 180 at the run.
+        (1, "rotation", "LINEAR", t, Float32[0, 0, 0, 1, 0, 0, sqrt(0.5), sqrt(0.5),
+                                             0, 0, 1, 0, 0, 0, 1, 0]),
+        # LINEAR weights, with equal values at the run: exact everywhere.
+        (0, "weights", "LINEAR", Float32[0, 1, 1, 1, 2], Float32[0, 0.5, 0.5, 0.5, 1]),
+    ]
+    # CUBICSPLINE translation of node 0: keys (in, value, out) per time.
+    cubic = Float32[0, 0, 0,  0, 0, 0,  1, 0, 0,     # t = 0: value 0, out 1
+                    2, 0, 0,  1, 0, 0,  7, 0, 0,     # t = 1 (first): in 2, out 7 (unused)
+                    9, 0, 0,  1, 0, 0,  3, 0, 0,     # t = 1 (last): in 9 (unused), out 3
+                    4, 0, 0,  2, 0, 0,  0, 0, 0]     # t = 2: in 4, value 2
+    push!(channels, (0, "translation", "CUBICSPLINE", t, cubic))
+    mktempdir() do dir
+        path = _gr_write(dir, _gr_anim_document(channels))
+        for st in (:diff3d, :threejs)
+            asset = load_gltf_asset(path; structure=st)
+            tr = _gr_track(asset, "N", :position)
+            @test tr.times == [0.0, 1.0, 2.0]
+            @test _gr_xyz(sample_track(tr, 1.0)) ≈ [5.0, 0, 0]          # the run's last key
+            @test _gr_xyz(sample_track(tr, 1.5)) ≈ [5.5, 0, 0]          # lerp(5, 6, 0.5)
+            @test _gr_xyz(sample_track(tr, 2.0)) ≈ [6.0, 0, 0]
+            sc = _gr_track(asset, "N", :scale)
+            @test _gr_xyz(sample_track(sc, 0.5)) ≈ [1.0, 1, 1]
+            @test _gr_xyz(sample_track(sc, 1.0)) ≈ [3.0, 3, 3]
+            @test _gr_xyz(sample_track(sc, 1.5)) ≈ [3.0, 3, 3]
+            q = _gr_track(asset, "N", :rotation)
+            @test length(q.times) == 3
+            r = sample_track(q, 1.0)
+            @test abs(r.z) ≈ 1.0 atol = 1e-7                       # the 180-degree key
+            r = sample_track(q, 1.5)                               # slerp(180, 180) = 180
+            @test abs(r.z) ≈ 1.0 atol = 1e-7
+            w = _gr_track(asset, nothing, :morph_target_influences)
+            @test w.times == [0.0, 1.0, 2.0]
+            for (time, want) in ((0.5, 0.25), (1.0, 0.5), (1.5, 0.75))
+                @test only(sample_track(w, time)) ≈ want
+            end
+            c = _gr_track(asset, "M", :position)
+            @test c.times == [0.0, 1.0, 2.0]
+            for s in (0.25, 0.5, 0.75)
+                # before the run: key 0 and the run's first in-tangent (2); the
+                # run's values agree (1), so this is GLTFLoader's value exactly
+                @test sample_track(c, s).x ≈ hermite(0.0, 1.0, 1.0, 2.0, s, 1.0)
+                # after: the run's last value and out-tangent (3), key 3's in-tangent
+                @test sample_track(c, 1 + s).x ≈ hermite(1.0, 3.0, 2.0, 4.0, s, 1.0)
+            end
+            @test sample_track(c, 1.0).x ≈ 1.0
+        end
+        # Decreasing times still raise.
+        bad = _gr_anim_document(Any[(1, "translation", "LINEAR", Float32[0, 2, 1],
+                                     Float32[0, 0, 0, 1, 0, 0, 2, 0, 0])])
+        path = _gr_write(dir, bad; name="bad.gltf")
+        @test_throws ArgumentError load_gltf_asset(path)
+    end
+end
+
+# three.js examples/models/gltf/PrimaryIonDrive.glb: animation "Main" rotates
+# nodes circle1 and circle2 with 879 keys each, 189 of whose times repeat the
+# previous one (25 of those with values differing by up to 8.9e-7).
+# release-2.1 raised "QuaternionKeyframeTrack times must be strictly
+# increasing". Expected values: GLTFLoader r186 under Node (the clip's tracks,
+# createInterpolant().evaluate(t), Float32), the meshes, materials and tree
+# compared the same way: 6 meshes with equal attribute data, 4 materials, no
+# textures.
+const _GR_PID_SHA256 = "4da2bc76db5a1f639866f05219426c9fde0ece3239c3cb054b5675a8dc1cde21"
+const _GR_PID_SAMPLES = Dict(
+    "circle1" => ((5.116666793823242, (0.9986932277679443, 0, 0, 0.0511062927544117)),
+                  (5.125, (0.9984846115112305, 0, 0, 0.055031973868608475)),
+                  (8.616666793823242, (0.16350294649600983, 0, 0, 0.986542820930481))),
+    "circle2" => ((8.61, (-0.8502992987632751, 0, 0, 0.5262994766235352)),
+                  (8.616666793823242, (-0.8477538824081421, 0, 0, 0.5303898453712463)),
+                  (8.649999618530273, (-0.8347297310829163, 0, 0, 0.5506598353385925))))
+
+@testset "glTF: three.js PrimaryIonDrive.glb loads with GLTFLoader's animation" begin
+    dir = get(ENV, "DIFF3D_THREEJS_MODELS", "")
+    path = joinpath(dir, "gltf", "PrimaryIonDrive.glb")
+    if isempty(dir) || !isfile(path) || bytes2hex(sha256(read(path))) != _GR_PID_SHA256
+        @test_skip "PrimaryIonDrive.glb"
+    else
+        for st in (:diff3d, :threejs)
+            asset = load_glb_asset(path; structure=st)
+            clip = only(asset.animations)
+            @test clip.name == "Main"
+            @test clip.duration == 10.0
+            @test sort([length(t.times) for t in clip.tracks]) == [300, 300, 690, 690]
+            meshes = Any[]
+            traverse(asset.scene, o -> (o isa Mesh && push!(meshes, o)))
+            @test sort([m.geometry.n_vertices for m in meshes]) == [1408, 2208, 3200, 6880, 33080, 45022]
+            for (name, samples) in _GR_PID_SAMPLES
+                tr = only(t for t in clip.tracks if t.target.name == name)
+                for (time, want) in samples
+                    q = sample_track(tr, time)
+                    # Float32 results; before a run of differing keys (t = 8.61)
+                    # the deviation is below the runs' 8.9e-7 difference.
+                    @test maximum(abs.((q.x, q.y, q.z, q.w) .- want)) <= 1e-6
+                end
+            end
+        end
+    end
 end

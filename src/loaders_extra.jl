@@ -16435,6 +16435,29 @@ function _gltf_cubic_quat_values(data::Vector{Float64}, ncomp::Int, key_count::I
     return ins, vals, outs
 end
 
+# GLTFLoader keeps an animation input as written (_createAnimationTracks,
+# GLTFLoader.js:4579-4680), and three.js Interpolant.evaluate (Interpolant.js:85-250)
+# plays a run of equal consecutive times as a jump: its search stops at the first
+# time greater than t, so before the run it interpolates toward the run's first
+# key and from the run's time on it starts from the run's last key. Diff3D tracks
+# need strictly increasing times, so each run becomes one key with the last key's
+# value and out-tangent and the first key's in-tangent. That is GLTFLoader's
+# playback exactly when the run's first and last values agree (and always for
+# STEP); otherwise it differs only before the run's time, by at most the
+# difference of those two values. Returns the first and the last key index of
+# every run, or `nothing` when no two consecutive times are equal.
+function _gltf_equal_time_runs(times::Vector{Float64})
+    n = length(times)
+    any(k -> times[k] == times[k - 1], 2:n) || return nothing
+    firsts = Int[]
+    lasts = Int[]
+    for k in 1:n
+        (k == 1 || times[k] != times[k - 1]) && push!(firsts, k)
+        (k == n || times[k + 1] != times[k]) && push!(lasts, k)
+    end
+    return firsts, lasts
+end
+
 function _gltf_animation_interpolation(value)
     raw = try
         String(value)
@@ -16506,6 +16529,8 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                 gltf, input_accessor, "animation input", (5126,), ())
             times, tncomp, tcount = _gltf_accessor(gltf, buffers, input_accessor)
             tncomp == 1 || error("glTF animation input accessor must be SCALAR")
+            runs = _gltf_equal_time_runs(times)
+            key_times = runs === nothing ? times : times[runs[2]]
             output_accessor = _gltf_checked_accessor_index(
                 gltf, _gltf_required(sampler, "output", "$what sampler"),
                                                            "animation output")
@@ -16526,6 +16551,10 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                     error("glTF weights animation targets node $node_idx, which has no morph-target primitives")
                 if interpolation === :cubicspline
                     ins, vals, outs = _gltf_cubic_weight_values(out, ncomp, tcount)
+                    if runs !== nothing
+                        ins, vals, outs = ins[runs[1]], vals[runs[2]], outs[runs[2]]
+                    end
+                    times = key_times
                     for (slot, morph_target) in enumerate(morph_targets)
                         push!(tracks, slot == 1 ?
                               CubicSplineMorphWeightsKeyframeTrack(
@@ -16537,6 +16566,8 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                     continue
                 end
                 vals = _gltf_weight_values(out, ncomp, tcount)
+                runs === nothing || (vals = vals[runs[2]])
+                times = key_times
                 for (slot, morph_target) in enumerate(morph_targets)
                     push!(tracks, slot == 1 ?
                           MorphWeightsKeyframeTrack(morph_target, :morph_target_influences,
@@ -16548,19 +16579,25 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                 continue
             end
             if interpolation === :cubicspline
+                ins, vals, outs = path == "rotation" ?
+                    _gltf_cubic_quat_values(out, ncomp, tcount) :
+                    _gltf_cubic_vec3_values(out, ncomp, tcount, path)
+                if runs !== nothing
+                    ins, vals, outs = ins[runs[1]], vals[runs[2]], outs[runs[2]]
+                end
                 if path == "rotation"
-                    ins, vals, outs = _gltf_cubic_quat_values(out, ncomp, tcount)
-                    push!(tracks, CubicSplineQuaternionKeyframeTrack(obj, :rotation, times, vals, ins, outs))
+                    push!(tracks, CubicSplineQuaternionKeyframeTrack(obj, :rotation, key_times, vals, ins, outs))
                 else
-                    ins, vals, outs = _gltf_cubic_vec3_values(out, ncomp, tcount, path)
                     prop = path == "translation" ? :position : :scale
-                    push!(tracks, CubicSplineKeyframeTrack(obj, prop, times, vals, ins, outs))
+                    push!(tracks, CubicSplineKeyframeTrack(obj, prop, key_times, vals, ins, outs))
                 end
                 continue
             end
             vals = _gltf_track_values(out, ncomp, count, path)
             vals === nothing && continue
             length(times) == length(vals) || error("glTF animation input/output keyframe counts differ")
+            runs === nothing || (vals = vals[runs[2]])
+            times = key_times
             if path == "rotation"
                 qinterp = interpolation === :step ? :step : :slerp
                 push!(tracks, QuaternionKeyframeTrack(obj, :rotation, times, vals;
@@ -16637,6 +16674,12 @@ quantised key is not re-normalised, so the sampled rotation follows three.js
 normalised interpolated quaternion, while three.js composes the object matrix
 from the quaternion as interpolated; for a key of length `1 + ε` the two
 matrices differ by about `2ε` (as they did when the keys were normalised).
+Equal consecutive animation input times (which three.js plays as a jump, the
+later key taking effect at that time) become one key holding the last of them
+(the first one's in-tangent for `CUBICSPLINE`), so the track plays as
+`GLTFLoader`'s does at and after that time; before it the two differ by at most
+the difference of the first and last of the equal keys' values. Decreasing
+input times still raise.
 
 The scene tree keeps one object per glTF node and differs from `GLTFLoader`'s
 in shape and names: the root is a `Scene` (three.js: a `Group` named after the
