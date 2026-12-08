@@ -376,8 +376,8 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
 - `alpha_to_coverage`: three.js `alphaToCoverage` (WebGLState.js:786-788 enables
   `SAMPLE_ALPHA_TO_COVERAGE`; WebGLPrograms.js:264 then drops the `OPAQUE`
   output, so the fragment alpha reaches the coverage unit). Under
-  [`render_msaa!`](@ref) the fragment's alpha decides how many of the
-  supersampled frame's samples of its output pixel it covers:
+  [`render_msaa!`](@ref) and `render_aa` the fragment's alpha decides how many
+  of the supersampled frame's samples of its output pixel it covers:
   `min(n, floor(alpha·(n + 1)))` of the pixel's `n` samples, the thresholds of
   SwiftShader (Chromium's software GL) under 4x MSAA. An uncovered sample keeps
   its colour and depth, as a GL sample mask does, so the resolved pixel is the

@@ -69,12 +69,22 @@ end
 # rank(k) = k·g mod n, with g the integer coprime to n nearest above 0.618·n,
 # spread consecutive ranks across the grid (for n = 4 the half-covered mask is
 # a diagonal).
-@inline function _coverage_keep(ops::_FragmentOps, alpha, px::Int, py::Int)
+@noinline function _coverage_keep(ops::_FragmentOps, alpha::Float64, px::Int, py::Int)
     s = ops.sample_scale
     n = s * s
     k = ((py - 1) % s) * s + (px - 1) % s
     return alpha * (n + 1) >= _coverage_rank(k, n) + 1
 end
+
+# Alpha to coverage reaches the triangle kernels as a type-level flag `a2c`.
+# Frames without an alpha_to_coverage material run the `Val(false)` code, in
+# which `_coverage_on` is the constant `false`, so they compile the call graph
+# (and pay the first-call compile time) they had before the field existed;
+# `_rasterize_geo_flat!` and `_render_smooth_mesh_loop!` re-enter themselves
+# with `Val(true)`, through an inference barrier, only for a material that
+# masks samples on this target.
+@inline _coverage_on(::Val{false}, ops::_FragmentOps) = false
+@inline _coverage_on(::Val{true}, ops::_FragmentOps) = _coverage_active(ops)
 
 @inline function _coverage_rank(k::Int, n::Int)
     g = max(1, round(Int, 0.618 * n))
@@ -89,7 +99,7 @@ end
 # fragment's screen derivative under ALPHA_TO_COVERAGE
 # (alphatest_fragment.glsl.js:4-7, clipping_planes_fragment.glsl.js:6-45); the
 # CPU kernels form no fwidth of the alpha or the plane distance.
-@noinline function _check_alpha_to_coverage(mat::AbstractMaterial)
+@noinline function _check_alpha_to_coverage(@nospecialize(mat::AbstractMaterial))
     material_alpha_test(mat) > 0.0 && throw(ArgumentError(
         "alpha_to_coverage with alpha_test > 0 takes three.js's smoothstep over fwidth(alpha) (alphatest_fragment.glsl.js), which the renderers do not form; set alpha_test = 0 or alpha_to_coverage = false"))
     isempty(material_clipping_planes(mat)) || throw(ArgumentError(
@@ -133,7 +143,7 @@ function _check_alpha_to_coverage_slot(mat, renderer_planes::Bool)
     return _check_alpha_to_coverage(mat)
 end
 
-@noinline _material_alpha_to_coverage(mat::AbstractMaterial) =
+@noinline _material_alpha_to_coverage(@nospecialize(mat::AbstractMaterial)) =
     material_state(mat).alpha_to_coverage
 _material_alpha_to_coverage(_) = false
 
@@ -250,7 +260,7 @@ end
 @inline _material_has_fragment_ops(_) = false
 @inline function _material_ops(mat::AbstractMaterial)
     state = material_state(mat)
-    state.alpha_to_coverage && _check_alpha_to_coverage(mat)
+    state.alpha_to_coverage && Base.inferencebarrier(_check_alpha_to_coverage)(mat)
     return _material_fragment_ops(state, _material_shader_dithers(mat))
 end
 
@@ -615,7 +625,8 @@ end
                                  alpha_test::Float64=0.0, alpha_base::Float64=1.0,
                                  albedo_map=nothing, alpha_map=nothing,
                                  uv1::Vec2=_ZERO_V2, uv2::Vec2=_ZERO_V2, uv3::Vec2=_ZERO_V2,
-                                 uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2)
+                                 uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2,
+                                 a2c::Val=Val(false))
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -639,7 +650,7 @@ end
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
     has_alpha = _needs_fragment_alpha(alpha_test, alpha_base, albedo_map, alpha_map)
-    coverage = _coverage_active(ops)
+    coverage = _coverage_on(a2c, ops)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -672,7 +683,7 @@ end
                             frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                          u, v, u2, v2)
                             frag_alpha >= alpha_test || continue
-                            coverage && (_coverage_keep(ops, frag_alpha, px, py) || continue)
+                            coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
                         end
                     end
                     depth_write && (rt.depth[py, px] = z)
@@ -697,7 +708,7 @@ end
         depth_test::Bool, depth_write::Bool,
         alpha_test::Float64, alpha_base::Float64, albedo_map, alpha_map,
         uv1::Vec2, uv2::Vec2, uv3::Vec2,
-        uv2_1::Vec2, uv2_2::Vec2, uv2_3::Vec2)
+        uv2_1::Vec2, uv2_2::Vec2, uv2_3::Vec2, a2c::Val=Val(false))
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -717,7 +728,7 @@ end
     max_y = min(ceil(Int, clamp(max(s1y, s2y, s3y), 1.0, fH)), H, yhi)
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
-    coverage = _coverage_active(ops)
+    coverage = _coverage_on(a2c, ops)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5
@@ -747,7 +758,7 @@ end
                     frag_alpha = _fragment_alpha(alpha_base, albedo_map, alpha_map,
                                                  u, v, u2, v2)
                     frag_alpha >= alpha_test || continue
-                    coverage && (_coverage_keep(ops, frag_alpha, px, py) || continue)
+                    coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
                     depth_write && (rt.depth[py, px] = z)
                     if ops.color_write
                         fragment_color = _fragment_color(ops, fragment_color, px, py, H)
@@ -937,7 +948,7 @@ end
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
         inv_world::Mat4=Mat4(), orthographic::Bool=false,
-        vertex_tangents=nothing) where {M<:AbstractMaterial}
+        vertex_tangents=nothing, a2c::Val=Val(false)) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -951,7 +962,7 @@ end
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
             normal_sign=normal_sign, inv_world=inv_world,
-            orthographic=orthographic, vertex_tangents=vertex_tangents)
+            orthographic=orthographic, vertex_tangents=vertex_tangents, a2c=a2c)
     end
     return _rasterize_tri_smooth_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, uv1, uv2_1, vc1,
@@ -965,7 +976,7 @@ end
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
         normal_sign=normal_sign, inv_world=inv_world,
-        orthographic=orthographic, vertex_tangents=vertex_tangents)
+        orthographic=orthographic, vertex_tangents=vertex_tangents, a2c=a2c)
 end
 
 @inline function _rasterize_tri_smooth_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -983,7 +994,7 @@ end
         normal_sign::Float64=1.0,
         inv_world::Mat4=Mat4(),
         orthographic::Bool=false,
-        vertex_tangents=nothing) where {M<:AbstractMaterial, UseVertexColors}
+        vertex_tangents=nothing, a2c::Val=Val(false)) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -1058,7 +1069,7 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
-    coverage = _coverage_active(ops)
+    coverage = _coverage_on(a2c, ops)
     # Front faces take three.js r186's tangent frame (normal_fragment_begin.glsl.js): the
     # interpolated tangent attribute, or getTangentFrame's cotangent frame of the UVs with
     # this triangle's window winding (`area` is the window-space, y-up signed area). Back
@@ -1532,8 +1543,8 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
-            coverage && (_coverage_keep(ops, _material_fragment_alpha(
-                material, frag_alpha, lights, shadow_fn, wp, wn), px, py) || continue)
+            coverage && !_coverage_keep(ops, Float64(_material_fragment_alpha(
+                material, frag_alpha, lights, shadow_fn, wp, wn)), px, py) && continue
             if blend
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
@@ -1565,7 +1576,7 @@ end
         depth_test::Bool=true, depth_write::Bool=true,
         stamp=nothing, stamp_id::Int=0, use_vertex_colors::Bool=true,
         blend::Bool=false, normal_sign::Float64=1.0,
-        orthographic::Bool=false) where {M<:AbstractMaterial}
+        orthographic::Bool=false, a2c::Val=Val(false)) where {M<:AbstractMaterial}
     if use_vertex_colors
         return _rasterize_tri_smooth_nomaps_impl!(Val(true), rt,
             s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1575,7 +1586,7 @@ end
             xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
             depth_test=depth_test, depth_write=depth_write,
             stamp=stamp, stamp_id=stamp_id, blend=blend,
-            normal_sign=normal_sign, orthographic=orthographic)
+            normal_sign=normal_sign, orthographic=orthographic, a2c=a2c)
     end
     return _rasterize_tri_smooth_nomaps_impl!(Val(false), rt,
         s1x, s1y, z1, iw1, view_depth1, wp1, wn1, vc1,
@@ -1585,7 +1596,7 @@ end
         xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
         depth_test=depth_test, depth_write=depth_write,
         stamp=stamp, stamp_id=stamp_id, blend=blend,
-        normal_sign=normal_sign, orthographic=orthographic)
+        normal_sign=normal_sign, orthographic=orthographic, a2c=a2c)
 end
 
 @inline function _rasterize_tri_smooth_nomaps_impl!(::Val{UseVertexColors}, rt::RenderTarget,
@@ -1599,7 +1610,7 @@ end
         stamp=nothing, stamp_id::Int=0,
         blend::Bool=false,
         normal_sign::Float64=1.0,
-        orthographic::Bool=false) where {M<:AbstractMaterial, UseVertexColors}
+        orthographic::Bool=false, a2c::Val=Val(false)) where {M<:AbstractMaterial, UseVertexColors}
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -1622,7 +1633,7 @@ end
     alpha_test = material_alpha_test(material)
     alpha_base = Float64(material_opacity(material))
     blending = _blend_state(material)
-    coverage = _coverage_active(ops)
+    coverage = _coverage_on(a2c, ops)
     # geometryRoughness (see _geometry_roughness) for MeshStandard/MeshPhysical surfaces
     # whose vertex normals differ, from the one-pixel barycentric steps.
     geometry_rough = material isa Union{MeshStandardMaterial,MeshPhysicalMaterial} &&
@@ -1704,8 +1715,8 @@ end
             end
             col = _render_fog_color(rt.view_state,clamp_color(col),wp)
             col = _fragment_color(ops, col, px, py, H)
-            coverage && (_coverage_keep(ops, _material_fragment_alpha(
-                material, alpha_base, lights, shadow_fn, wp, wn), px, py) || continue)
+            coverage && !_coverage_keep(ops, Float64(_material_fragment_alpha(
+                material, alpha_base, lights, shadow_fn, wp, wn)), px, py) && continue
             if blend
                 ops.color_write && _blend_pixel!(rt, py, px, col,
                     _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
@@ -1973,7 +1984,20 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    ao_map, emissive_map, light_map,
                                    normal_scale::Vec2{Float64}, has_uv_maps::Bool,
                                    uv2_attr, color_attr,
-                                   use_vertex_colors::Bool) where {M<:AbstractMaterial}
+                                   use_vertex_colors::Bool,
+                                   a2c::Val=Val(false)) where {M<:AbstractMaterial}
+    # Alpha to coverage on a supersampled target: the Val(true) variant (see
+    # `_coverage_on`), entered through an inference barrier.
+    a2c isa Val{false} && _coverage_active(_fragment_ops(rt.view_state)) &&
+        return Base.inferencebarrier(_render_smooth_mesh_loop!)(
+            rt, geo, mat, lights, proj, near, cam_pos, camera_view, mesh_shadow_fn,
+            tri, clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+            ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
+            mesh_clipping_planes, depth_test, depth_write, side, mirrored, has_normals,
+            has_uvs, albedo_map, alpha_map, normal_map, roughness_map, metalness_map,
+            specular_map, glossiness_map, physical_pbr_map, ao_map, emissive_map,
+            light_map, normal_scale, has_uv_maps, uv2_attr, color_attr,
+            use_vertex_colors, Val(true))
     blend = material_transparent(mat) || _material_forces_blending(mat)
     # Object-from-world transform for alpha_hash's object-space position.
     inv_world = _material_alpha_hash(mat) ? mat4_inverse(world_mat) : Mat4()
@@ -2059,7 +2083,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     normal_sign=normal_sign, inv_world=inv_world,
                     orthographic=ortho_dir !== nothing,
                     vertex_tangents=_clipped_vertex_tangents(
-                        face_tangents, tri, clipped[1].wp, clipped[k].wp, clipped[k+1].wp))
+                        face_tangents, tri, clipped[1].wp, clipped[k].wp, clipped[k+1].wp),
+                    a2c=a2c)
             elseif has_uv_maps
                 _rasterize_tri_smooth!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
@@ -2075,7 +2100,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
                     normal_sign=normal_sign, inv_world=inv_world,
-                    orthographic=ortho_dir !== nothing)
+                    orthographic=ortho_dir !== nothing, a2c=a2c)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
@@ -2088,7 +2113,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     stamp=nothing, stamp_id=0,
                     use_vertex_colors=use_vertex_colors, blend=blend,
                     normal_sign=normal_sign,
-                    orthographic=ortho_dir !== nothing)
+                    orthographic=ortho_dir !== nothing, a2c=a2c)
             end
         end
     end
@@ -2432,7 +2457,8 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
 
     (shading === :flat || shading === :smooth) ||
         throw(ArgumentError("shading must be :flat or :smooth, got :$shading"))
-    isempty(clipping_planes) || _check_alpha_to_coverage_tree(scene, true)
+    isempty(clipping_planes) ||
+        Base.inferencebarrier(_check_alpha_to_coverage_tree)(scene, true)
 
     # Scissor rectangle → inclusive 1-based pixel bounds, clamped to the buffer.
     # Active only when scissor testing is on and a rectangle is supplied; otherwise
@@ -4288,8 +4314,19 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               ortho_dir=nothing,
                               flat_attr_tri=nothing,
                               flat_attr_clipped=nothing,
-                              flat_iw=nothing)
-    rt = _material_fog_target(rt, mat)
+                              flat_iw=nothing, a2c::Val=Val(false))
+    target = _material_fog_target(rt, mat)
+    # Alpha to coverage on a supersampled target: the Val(true) variant (see
+    # `_coverage_on`), entered through an inference barrier.
+    a2c isa Val{false} && _coverage_active(_fragment_ops(target.view_state)) &&
+        return Base.inferencebarrier(_rasterize_geo_flat!)(
+            rt, geo, world_mat, face_flip, mat, lights, proj, view, near, cam_pos,
+            tri, clipped, sx, sy, sz; alpha=alpha, stamp=stamp, stamp_id=stamp_id,
+            shadow_fn=shadow_fn, xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi, colorbuf=colorbuf,
+            clipping_planes=clipping_planes, log_depth=log_depth,
+            inv_log_far=inv_log_far, ortho_dir=ortho_dir, flat_attr_tri=flat_attr_tri,
+            flat_attr_clipped=flat_attr_clipped, flat_iw=flat_iw, a2c=Val(true))
+    rt = target
     W, H = rt.width, rt.height
     modelview = view * world_mat
     blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)
@@ -4319,11 +4356,10 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
     alpha_base = blend ? Float64(alpha) : Float64(material_opacity(mat))
     # Alpha to coverage on a supersampled frame masks samples by the fragment
     # alpha, so an opaque material's opacity and map alpha reach the kernels.
-    coverage = _coverage_active(_fragment_ops(rt.view_state))
+    coverage = _coverage_on(a2c, _fragment_ops(rt.view_state))
     use_fragment_alpha = (blend || alpha_test > 0.0 || coverage) &&
                          (_has_texture_alpha(albedo_map) || _has_alpha_map(alpha_map))
     use_fragment_alpha || alpha_base >= alpha_test || return nothing
-    coverage_alpha = coverage ? alpha_base : 1.0
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     attr_tri = use_fragment_alpha ?
         (flat_attr_tri === nothing ? Vector{ShadeVtx}(undef, 3) :
@@ -4449,7 +4485,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                           uv2_1=clipped_attr[1].uv2,
                                           uv2_2=clipped_attr[k].uv2,
                                           uv2_3=clipped_attr[k+1].uv2,
-                                          blending=blending)
+                                          blending=blending, a2c=a2c)
                 else
                     _rasterize_tri_alpha!(rt, sx[1], sy[1], sz[1],
                                            sx[k], sy[k], sz[k],
@@ -4469,7 +4505,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                            clipped_attr[k+1].uv,
                                            clipped_attr[1].uv2,
                                            clipped_attr[k].uv2,
-                                           clipped_attr[k+1].uv2)
+                                           clipped_attr[k+1].uv2, a2c)
                 end
             end
             continue
@@ -4518,8 +4554,10 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                       clipping_planes=clipping_planes, wp1=wp1, wp2=wp2, wp3=wp3,
                                       iw1=iw1, iw2=iw2, iw3=iw3,
                                       depth_test=depth_test, depth_write=depth_write,
-                                      alpha_test=alpha_test, blending=blending)
-            elseif needs_world
+                                      alpha_test=alpha_test, blending=blending, a2c=a2c)
+            elseif coverage
+                # The opacity reaches the kernel, which masks the samples; the
+                # calls below keep their constant alpha_base.
                 _rasterize_tri!(rt, sx[1], sy[1], sz[1],
                                 sx[k], sy[k], sz[k],
                                 sx[k+1], sy[k+1], sz[k+1], fc, ylo, yhi;
@@ -4527,14 +4565,21 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                                 clipping_planes=clipping_planes, wp1=wp1, wp2=wp2, wp3=wp3,
                                 iw1=iw1, iw2=iw2, iw3=iw3,
                                 depth_test=depth_test, depth_write=depth_write,
-                                alpha_base=coverage_alpha)
+                                alpha_base=alpha_base, a2c=a2c)
+            elseif needs_world
+                _rasterize_tri!(rt, sx[1], sy[1], sz[1],
+                                sx[k], sy[k], sz[k],
+                                sx[k+1], sy[k+1], sz[k+1], fc, ylo, yhi;
+                                xlo=xlo, xhi=xhi,
+                                clipping_planes=clipping_planes, wp1=wp1, wp2=wp2, wp3=wp3,
+                                iw1=iw1, iw2=iw2, iw3=iw3,
+                                depth_test=depth_test, depth_write=depth_write)
             else
                 _rasterize_tri!(rt, sx[1], sy[1], sz[1],
                                 sx[k], sy[k], sz[k],
                                 sx[k+1], sy[k+1], sz[k+1], fc, ylo, yhi;
                                 xlo=xlo, xhi=xhi,
-                                depth_test=depth_test, depth_write=depth_write,
-                                alpha_base=coverage_alpha)
+                                depth_test=depth_test, depth_write=depth_write)
             end
         end
     end
@@ -4558,7 +4603,8 @@ end
                                        albedo_map=nothing, alpha_map=nothing,
                                        uv1::Vec2=_ZERO_V2, uv2::Vec2=_ZERO_V2, uv3::Vec2=_ZERO_V2,
                                        uv2_1::Vec2=_ZERO_V2, uv2_2::Vec2=_ZERO_V2, uv2_3::Vec2=_ZERO_V2,
-                                       blending::_BlendState=_DEFAULT_BLEND_STATE)
+                                       blending::_BlendState=_DEFAULT_BLEND_STATE,
+                                       a2c::Val=Val(false))
     W, H = rt.width, rt.height
     area = edge_function(s1x, s1y, s2x, s2y, s3x, s3y)
     abs(area) < 1e-10 && return nothing
@@ -4580,7 +4626,7 @@ end
     has_clip = !isempty(clipping_planes)
     has_fog = _has_render_fog(rt.view_state)
     has_alpha = _needs_fragment_alpha(alpha_test, Float64(alpha), albedo_map, alpha_map)
-    coverage = _coverage_active(ops)
+    coverage = _coverage_on(a2c, ops)
     @inbounds for px in min_x:max_x
         for py in min_y:max_y
             cx = px - 0.5; cy = py - 0.5
@@ -4612,7 +4658,7 @@ end
                         frag_alpha >= alpha_test || continue
                     end
                 end
-                coverage && (_coverage_keep(ops, frag_alpha, px, py) || continue)
+                coverage && !_coverage_keep(ops, Float64(frag_alpha), px, py) && continue
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 z = _offset_depth(z, zoff)

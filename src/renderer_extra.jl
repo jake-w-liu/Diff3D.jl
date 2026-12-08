@@ -335,7 +335,9 @@ function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int
     return out
 end
 
-"""Render at `ss`× resolution and box-downsample — supersampled anti-aliasing."""
+"""Render at `ss`× resolution and box-downsample — supersampled anti-aliasing.
+An `alpha_to_coverage` material covers samples of each output pixel as under
+[`render_msaa!`](@ref) with `samples = ss²`."""
 function render_aa(scene::Scene, camera::AbstractCamera, width::Int, height::Int;
                    ss::Int=2, shading::Symbol=:flat, shadows::Bool=false,
                    logarithmic_depth::Bool=false)
@@ -1383,8 +1385,11 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
     # Material clipping planes discard fragments per pixel, as `render!` does
     # (three.js material.clippingPlanes); the plain loop below has no plane test.
     planes = material_clipping_planes(mat)
+    # Alpha to coverage on a supersampled target (render_msaa!) masks samples by
+    # the fragment alpha, which only `_rasterize_geo_flat!` forms.
     if _has_render_fog(rt.view_state) || !isempty(planes) ||
-       _render_pooled_uses_fragment_alpha(geo, mat)
+       _render_pooled_uses_fragment_alpha(geo, mat) ||
+       _coverage_active(_fragment_ops(rt.view_state))
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
         # MaterialState.clip_intersection: several material planes clip only
         # where a fragment is outside all of them.

@@ -816,7 +816,7 @@ function _soft_check_material_state(material::AbstractMaterial)
     # The soft image is not multisampled, so alpha_to_coverage draws as without
     # it (GL applies no sample mask without sample buffers), except where
     # three.js's ALPHA_TO_COVERAGE shader forms an fwidth.
-    state.alpha_to_coverage && _check_alpha_to_coverage(material)
+    state.alpha_to_coverage && Base.inferencebarrier(_check_alpha_to_coverage)(material)
     return nothing
 end
 
