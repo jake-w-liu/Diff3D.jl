@@ -156,7 +156,7 @@ function _check_alpha_to_coverage_slot(mat, renderer_planes::Bool)
     return _check_alpha_to_coverage(mat)
 end
 
-@noinline _material_alpha_to_coverage(@nospecialize(mat::AbstractMaterial)) =
+@noinline _material_alpha_to_coverage(mat::AbstractMaterial) =
     material_state(mat).alpha_to_coverage
 _material_alpha_to_coverage(_) = false
 
