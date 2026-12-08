@@ -490,7 +490,10 @@ _ldf_same(a, b) = a === b || (isnan(a) && isnan(b))
         write(path, file)
         @test load_ktx2(path) == levels[1]
         tex = TextureLoader(path)
-        @test tex.data == levels[1] && tex.mipmaps == levels[2:3] && tex.colorspace === :linear
+        # KTX2Loader's DataTexture has flipY = false (DataTexture.js:71): UV v = 0
+        # samples the first stored row, so the rows are reversed into Diff3D's order.
+        @test tex.data == reverse(levels[1]; dims=1) &&
+              tex.mipmaps == [reverse(l; dims=1) for l in levels[2:3]] && tex.colorspace === :linear
         # An explicit mipmaps keyword wins; other keywords pass through.
         @test isempty(TextureLoader(path; mipmaps=Array{Float64,3}[]).mipmaps)
         t2 = TextureLoader(path; colorspace=:srgb, min_filter=:nearest_mipmap_nearest)

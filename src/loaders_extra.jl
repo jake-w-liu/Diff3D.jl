@@ -1458,6 +1458,14 @@ to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
 overrides the default.
 
+A KTX2 texture samples the texels three.js `KTX2Loader` samples: its
+`DataTexture` has `flipY = false` and the loader does not read
+`KTXorientation`, so UV `(0, 0)` is the first stored texel. The stored rows
+are reversed into Diff3D's row order (as for `KTXLoader` and `DDSLoader`), and
+an `l` or `u` orientation is not applied here ([`load_ktx2`](@ref) applies
+it). Diff3D 2.0 kept the top-first layout of `load_ktx2`, which drew a file
+without `KTXorientation` upside down relative to three.js.
+
 A KTX2 mip chain (`levelCount` above 1) becomes the texture's `mipmaps` (the
 levels after the base, as three.js `KTX2Loader` gives them in
 `texture.mipmaps`), unless a `mipmaps` keyword is given, and is sampled as
@@ -1475,10 +1483,13 @@ level, where three.js shows the authored level for the footprint (only
 environment cube maps use mip levels in those renderers).
 [`save_webgl_html`](@ref) uploads the authored levels, as three.js uploads
 `texture.mipmaps`, for a power-of-two texture with a mipmap `min_filter`,
-so the viewer draws a minified texture as three.js does. WebGL 1 needs the
+so the viewer draws a minified texture as three.js does; the physical-material
+maps the viewer packs into one texture are packed level by level. WebGL 1 needs the
 chain down to 1x1: when the file stops above it, each missing level is the
-2x2 average of the one above (three.js samples the last authored level
-there). A texture whose `mipmaps` are what [`generate_mipmaps!`](@ref) builds,
+2x2 average of the one above. three.js allocates only the file's levels
+(`texStorage2D`, WebGLTextures.js) and samples the last one for coarser
+footprints; WebGL 1 has no maximum-level setting to do that, so the two agree
+there when the last level is uniform and otherwise differ. A texture whose `mipmaps` are what [`generate_mipmaps!`](@ref) builds,
 or that has none, is sent without levels and WebGL generates them.
 """
 function TextureLoader(path::String; kwargs...)
@@ -1487,7 +1498,17 @@ function TextureLoader(path::String; kwargs...)
         levels = _decode_ktx2_levels(bytes)
         swizzle = _ktx2_swizzle(
             bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
-        levels = [_ktx2_texture_data(level, swizzle) for level in levels]
+        # KTX2Loader returns a DataTexture (flipY = false, DataTexture.js:71) of
+        # the stored rows and does not read KTXorientation, so UV (0, 0)
+        # samples the first stored texel. `_decode_ktx2_levels` applied the
+        # orientation for the top-first image layout; undo it and reverse the
+        # rows into Diff3D's row order (row 1 at v = 1), as KTXLoader does.
+        flip_x, flip_y = _ktx2_flips(bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
+        levels = map(levels) do level
+            data = _ktx2_texture_data(level, swizzle)
+            data = flip_y ? data : reverse(data; dims=1)
+            return flip_x ? reverse(data; dims=2) : data
+        end
         mipmaps = levels[2:end]
         kw = haskey(kwargs, :mipmaps) ? kwargs : (; mipmaps=mipmaps, kwargs...)
         # A mip chain is sampled as KTX2Loader sets it up for an uncompressed
@@ -15546,6 +15567,7 @@ function _gltf_threejs_names(gltf)
     camera_name = Dict{Int,String}()
     light_name = Dict{Int,String}()
     mesh_order = Int[]
+    mesh_requested = falses(length(meshes))
     uses = Dict{Tuple{Symbol,Int},Int}()
     function instance_suffix(kind::Symbol, index::Int, refs)
         refs[index] > 1 || return ""
@@ -15575,7 +15597,7 @@ function _gltf_threejs_names(gltf)
         end
         if haskey(nd, "mesh")
             m = _gltf_checked_zero_based_index(nd["mesh"], length(meshes), "node mesh")
-            m in mesh_order || push!(mesh_order, m)
+            mesh_requested[m + 1] || (mesh_requested[m + 1] = true; push!(mesh_order, m))
             mesh_suffix[i] = instance_suffix(:mesh, m, mesh_refs)
         end
         if haskey(nd, "camera")

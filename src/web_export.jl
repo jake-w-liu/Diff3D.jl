@@ -1467,11 +1467,12 @@ end
 # power-of-two texture (WebGL 1 has no mipmaps for other sizes) with a mipmap
 # minification filter whose levels are not the 2x2 box-filtered chain that
 # generate_mipmaps! (and so every loader that generates levels) and the
-# viewer's generateMipmap build. Other textures keep their payload.
+# viewer's generateMipmap build. Other textures keep their payload. Level
+# values are written as the base level's are (non-finite values as 0).
 function _web_texture_uploads_mipmaps(tex::Texture, H::Int, W::Int, min_filter::Symbol)
     isempty(tex.mipmaps) && return false
     ispow2(H) && ispow2(W) && _texture_min_filter_uses_mipmaps(min_filter) || return false
-    full = floor(Int, log2(max(H, W)))
+    full = trailing_zeros(max(H, W))   # log2 of the larger power-of-two side
     length(tex.mipmaps) <= full ||
         throw(ArgumentError("save_webgl_html: a $(W)x$(H) texture has at most $full mip " *
                             "levels below the base; it has $(length(tex.mipmaps))"))
@@ -1481,12 +1482,25 @@ function _web_texture_uploads_mipmaps(tex::Texture, H::Int, W::Int, min_filter::
             throw(ArgumentError("save_webgl_html: texture mip level $level is " *
                                 "$(size(mip, 2))x$(size(mip, 1))x$(size(mip, 3)); WebGL needs " *
                                 "$(w)x$(h) with 1 to 4 channels"))
-        all(isfinite, mip) ||
-            throw(ArgumentError("save_webgl_html: texture mip level $level has non-finite values"))
     end
-    generated = Texture(tex.data)
-    generate_mipmaps!(generated)
-    return generated.mipmaps != tex.mipmaps
+    return !_web_mipmaps_are_generated(tex.data, tex.mipmaps, full)
+end
+
+# Whether `mipmaps` is the chain generate_mipmaps! builds from `data` (the same
+# levels by the same filter, generate_mipmaps! in textures.jl), built one level
+# at a time so authored levels stop the comparison at the first difference.
+function _web_mipmaps_are_generated(data::Array{Float64,3}, mipmaps, full::Int)
+    length(mipmaps) == full || return false   # generate_mipmaps! goes down to 1x1
+    cur = data
+    for mip in mipmaps
+        H, W, C = size(cur)
+        nh = max(H ÷ 2, 1); nw = max(W ÷ 2, 1)
+        nxt = iseven(H) && iseven(W) ? _box_mipmap_even(cur, nh, nw, C) :
+              _box_mipmap_weighted(cur, nh, nw, C)
+        nxt == mip || return false
+        cur = nxt
+    end
+    return true
 end
 
 function _web_write_texture_json(io::IO, tex)
@@ -5618,20 +5632,51 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     const base=items.find(t=>t);
     if(!base) return null;
     const out=Object.assign({},base,{data:new Array(4*base.width*base.height).fill(255)});
-    // Repacked channels need their own storage even if the source was uploaded, and get the
-    // generated mip chain: a source texture's own levels do not hold the other channels.
+    // Repacked channels need their own storage even if the source was uploaded.
     delete out.__webglTexture; delete out.mipmaps;
-    for(let y=0;y<base.height;y++) for(let x=0;x<base.width;x++){
-      const dst=4*(y*base.width+x);
-      for(let k=0;k<4;k++){
-        const src=items[k];
-        if(!src) continue;
-        const sx=Math.min(src.width-1,Math.floor(x*src.width/base.width));
-        const sy=Math.min(src.height-1,Math.floor(y*src.height/base.height));
-        out.data[dst+k]=src.data[4*(sy*src.width+sx)+channels[k]];
+    packLevel(out,items.map(t=>t&&{width:t.width,height:t.height,data:t.data}),channels);
+    // When a source has its own mip levels (Texture.mipmaps), every level is packed the same way
+    // from each source's level of that depth: its own level, or the 2x2 average of the level
+    // above for a source without one, so each channel samples the levels its texture has.
+    if(items.some(t=>t&&t.mipmaps)){
+      const chains=items.map(t=>t&&[{width:t.width,height:t.height,data:t.data}].concat(ownMipChain(t)));
+      out.mipmaps=[];
+      for(let level=1,w=out.width,h=out.height;w>1||h>1;level++){
+        w=Math.max(1,w>>1); h=Math.max(1,h>>1);
+        const m={width:w,height:h,data:new Array(4*w*h).fill(255)};
+        packLevel(m,chains.map(c=>c&&c[Math.min(level,c.length-1)]),channels);
+        out.mipmaps.push(m);
       }
     }
     return out;
+  }
+  function packLevel(out,items,channels){
+    for(let y=0;y<out.height;y++) for(let x=0;x<out.width;x++){
+      const dst=4*(y*out.width+x);
+      for(let k=0;k<4;k++){
+        const src=items[k];
+        if(!src) continue;
+        const sx=Math.min(src.width-1,Math.floor(x*src.width/out.width));
+        const sy=Math.min(src.height-1,Math.floor(y*src.height/out.height));
+        out.data[dst+k]=src.data[4*(sy*src.width+sx)+channels[k]];
+      }
+    }
+  }
+  // A texture's levels below the base down to 1x1: its own levels, then 2x2 averages.
+  function ownMipChain(t){
+    const own=t.mipmaps||[], chain=[];
+    let w=t.width, h=t.height, prev=t.data;
+    while(w>1||h>1){
+      const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1);
+      let m=own[chain.length];
+      if(!m){
+        const sx=w>1?2:1, sy=h>1?2:1, data=new Array(4*nw*nh);
+        for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=prev[4*((sy*y+dy)*w+sx*x+dx)+c]; data[4*(y*nw+x)+c]=Math.round(sum/(sx*sy)); }
+        m={width:nw,height:nh,data:data};
+      }
+      chain.push(m); prev=m.data; w=nw; h=nh;
+    }
+    return chain;
   }
   function transformPoint(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13], m[2]*x+m[6]*y+m[10]*z+m[14]]; }
   function transformDir(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z, m[1]*x+m[5]*y+m[9]*z, m[2]*x+m[6]*y+m[10]*z]; }

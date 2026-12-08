@@ -432,7 +432,128 @@ end
     deep = Texture(rand(4, 4, 4); min_filter=:nearest_mipmap_nearest,
                    mipmaps=[rand(2, 2, 4), rand(1, 1, 4), rand(1, 1, 4)])
     @test_throws ArgumentError Diff3D._web_texture_json(deep)
-    nan = Texture(rand(4, 4, 4); min_filter=:nearest_mipmap_nearest,
+    # Non-finite level values are written as the base level's are (0), so an
+    # HDR file's levels (half-float Inf/NaN) export as its base level does.
+    nan = Texture(fill(0.5, 4, 4, 4); min_filter=:nearest_mipmap_nearest,
                   mipmaps=[fill(NaN, 2, 2, 4)])
-    @test_throws ArgumentError Diff3D._web_texture_json(nan)
+    json = Diff3D._json_parse(Diff3D._web_texture_json(nan))
+    @test json["mipmaps"][1]["data"] == zeros(Int, 16)
+end
+
+# ---------------------------------------------------------------------------
+# Review additions.
+
+# Oracle: three.js r186 GLTFLoader.parse under Node 26 on these two documents
+# (camera and light nodes, a light on a skin joint, shared meshes, cameras and
+# lights, generated names colliding with node names; a node listed in two
+# scenes with the second scene the default). Each entry is the tree path from
+# the scene Group, the object type and its name; a light's target child is
+# left out.
+const _GS_REVIEW_LIGHTS = raw"""{"scenes": [{"nodes": [0, 1, 2, 3, 4, 5]}], "nodes": [{"extensions": {"KHR_lights_punctual": {"light": 0}}, "rotation": [0.0, 0.5226872289306592, 0.0, 0.8525245220595057]}, {"name": "Sun", "extensions": {"KHR_lights_punctual": {"light": 1}}, "translation": [3, 2, 1]}, {"name": "CamMesh", "mesh": 0, "camera": 1, "translation": [0, 0, 4]}, {"name": "Rig", "mesh": 1, "skin": 0}, {"name": "J", "camera": 0, "extensions": {"KHR_lights_punctual": {"light": 2}}, "rotation": [0.12467473338522769, 0.0, 0.0, 0.992197667229329], "children": [6]}, {"name": "light_0", "camera": 0}, {"name": "light_0", "mesh": 0, "camera": 1, "extensions": {"KHR_lights_punctual": {"light": 0}}}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}, {"name": "Skin Mesh", "primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}], "skins": [{"joints": [4]}], "cameras": [{"type": "perspective", "perspective": {"yfov": 1.0, "znear": 0.5}}, {"name": "Ortho Cam", "type": "orthographic", "orthographic": {"xmag": 1, "ymag": 3, "znear": 0.1, "zfar": 9}}], "extensionsUsed": ["KHR_lights_punctual"], "extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot", "spot": {}}, {"name": "Sun", "type": "directional", "intensity": 2}, {"name": "light_0", "type": "point"}]}}, "animations": [{"channels": [{"sampler": 0, "target": {"node": 4, "path": "translation"}}], "samplers": [{"input": 3, "output": 4}]}], "asset": {"version": "2.0"}, "buffers": [{"byteLength": 140, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAA="}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24}, {"buffer": 0, "byteOffset": 60, "byteLength": 48}, {"buffer": 0, "byteOffset": 108, "byteLength": 8}, {"buffer": 0, "byteOffset": 116, "byteLength": 24}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}, {"bufferView": 1, "componentType": 5123, "count": 3, "type": "VEC4"}, {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"}, {"bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]}, {"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}]}"""
+const _GS_REVIEW_SHARED = raw"""{"scene": 1, "scenes": [{"name": "First", "nodes": [0, 1]}, {"name": "", "nodes": [1, 2]}], "nodes": [{"name": "OnlyFirst", "mesh": 0}, {"name": "Both", "mesh": 0, "translation": [1, 2, 3]}, {"name": "OnlySecond", "children": [3]}, {"name": "Leaf", "mesh": 0}], "meshes": [{"name": "Tri", "primitives": [{"attributes": {"POSITION": 0}}]}], "asset": {"version": "2.0"}, "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}]}"""
+
+@testset "glTF structure=:threejs: camera, light and shared-node names" begin
+    function flat(o, p="", out=Any[])
+        push!(out, (p, _gs_type(o), o.name))
+        for (i, c) in enumerate(get_children(o))
+            flat(c, isempty(p) ? string(i - 1) : p * "/" * string(i - 1), out)
+        end
+        return out
+    end
+    dir = mktempdir()
+    lights = joinpath(dir, "lights.gltf"); write(lights, _GS_REVIEW_LIGHTS)
+    asset = load_gltf_asset(lights; structure=:threejs)
+    @test flat(only(asset.scene.children)) == [
+        ("", "Group", ""), ("0", "SpotLight", "light_0_instance_0"), ("1", "DirectionalLight", "Sun"),
+        ("2", "Group", "CamMesh"), ("2/0", "Mesh", "mesh_0_instance_0"),
+        ("2/1", "OrthographicCamera", "Ortho_Cam_instance_0"), ("3", "SkinnedMesh", "Rig"),
+        ("4", "Bone", "J"), ("4/0", "PerspectiveCamera", "_instance_0"), ("4/1", "PointLight", "light_0_1"),
+        ("4/2", "Group", "light_0_2"), ("4/2/0", "Mesh", "mesh_0_instance_1"),
+        ("4/2/1", "OrthographicCamera", "Ortho_Cam_instance_1"), ("4/2/2", "SpotLight", "light_0_instance_1"),
+        ("5", "PerspectiveCamera", "light_0_3")]
+    @test [c.name for c in asset.animations] == ["animation_0"]
+    shared = joinpath(dir, "shared.gltf"); write(shared, _GS_REVIEW_SHARED)
+    @test flat(only(load_gltf(shared; structure=:threejs).children)) == [
+        ("", "Group", ""), ("0", "Mesh", "Both"), ("1", "Object3D", "OnlySecond"), ("1/0", "Mesh", "Leaf")]
+    # GLTFLoader.js:4131 treats an empty name as missing (`animationDef.name ?`).
+    named = replace(_GS_REVIEW_LIGHTS, "\"animations\": [{" => "\"animations\": [{\"name\": \"\", ")
+    @test named != _GS_REVIEW_LIGHTS
+    write(lights, named)
+    @test [c.name for c in load_gltf_asset(lights; structure=:threejs).animations] == ["animation_0"]
+end
+
+# An 8x8 RGBA8 KTX2 file whose stored rows 0-3 are red (left) / green (right)
+# and rows 4-7 blue / white, with an optional KTXorientation value.
+function _gs_quadrant_ktx2(orientation)
+    u32(x) = reinterpret(UInt8, [UInt32(x)]); u16(x) = reinterpret(UInt8, [UInt16(x)])
+    u64(x) = reinterpret(UInt8, [UInt64(x)])
+    pixels = UInt8[]
+    for y in 0:7, x in 0:7
+        append!(pixels, y < 4 ? (x < 4 ? UInt8[255, 0, 0, 255] : UInt8[0, 255, 0, 255]) :
+                                (x < 4 ? UInt8[0, 0, 255, 255] : UInt8[255, 255, 255, 255]))
+    end
+    samples = UInt8[]
+    for (i, channel) in enumerate((0, 1, 2, 15))
+        append!(samples, u16(8 * (i - 1)), UInt8[7, channel, 0, 0, 0, 0], u32(0), u32(255))
+    end
+    block = vcat(u32(0), u16(2), u16(24 + length(samples)), UInt8[1, 1, 1, 0], zeros(UInt8, 4),
+                 UInt8[4, 0, 0, 0, 0, 0, 0, 0], samples)
+    dfd = vcat(u32(4 + length(block)), block)
+    kvd = UInt8[]
+    if orientation !== nothing
+        kv = vcat(Vector{UInt8}("KTXorientation"), 0x00, Vector{UInt8}(orientation), 0x00)
+        kvd = vcat(u32(length(kv)), kv)
+        while length(kvd) % 4 != 0; push!(kvd, 0x00); end
+    end
+    dfd_offset = 80 + 24
+    data_offset = (dfd_offset + length(dfd) + length(kvd) + 15) & ~15
+    out = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    for x in (37, 1, 8, 8, 0, 0, 1, 1, 0, dfd_offset, length(dfd),
+              isempty(kvd) ? 0 : dfd_offset + length(dfd), length(kvd))
+        append!(out, u32(x))
+    end
+    append!(out, u64(0), u64(0), u64(data_offset), u64(length(pixels)), u64(length(pixels)))
+    append!(out, dfd, kvd)
+    append!(out, zeros(UInt8, data_offset - length(out)), pixels)
+    return out
+end
+
+@testset "TextureLoader samples a KTX2 file as KTX2Loader does" begin
+    # Oracle: three.js r186 KTX2Loader in headless Chromium (SwiftShader) drew
+    # the quadrant file on a 32x32 plane in a 128x128 orthographic view: screen
+    # bottom-left red, bottom-right green, top-left blue, top-right white, the
+    # same with KTXorientation "ru" (KTX2Loader does not read it; its
+    # DataTexture has flipY = false, DataTexture.js:71). The exported viewer
+    # drew the release-2.1 texture upside down; with the rows reversed it draws
+    # the same four pixels as three.js.
+    dir = mktempdir()
+    rgb(c) = (round(Int, 255c.r), round(Int, 255c.g), round(Int, 255c.b))
+    for orientation in (nothing, "rd", "ru", "ld", "lu")
+        path = joinpath(dir, "q_$(something(orientation, "none")).ktx2")
+        write(path, _gs_quadrant_ktx2(orientation))
+        tex = TextureLoader(path)
+        @test rgb(Diff3D.sample_texture(tex, 0.25, 0.25)) == (255, 0, 0)
+        @test rgb(Diff3D.sample_texture(tex, 0.75, 0.25)) == (0, 255, 0)
+        @test rgb(Diff3D.sample_texture(tex, 0.25, 0.75)) == (0, 0, 255)
+        @test rgb(Diff3D.sample_texture(tex, 0.75, 0.75)) == (255, 255, 255)
+    end
+end
+
+@testset "WebGL export: generated-chain check and packed levels" begin
+    data = [mod(7i + 3j + 5c, 11) / 10 for i in 1:8, j in 1:8, c in 1:4]
+    generated = Texture(copy(data); min_filter=:linear_mipmap_linear)
+    generate_mipmaps!(generated)
+    @test Diff3D._web_mipmaps_are_generated(data, generated.mipmaps, 3)
+    # A shorter chain, or one level changed, is the texture's own.
+    @test !Diff3D._web_mipmaps_are_generated(data, generated.mipmaps[1:2], 3)
+    changed = deepcopy(generated.mipmaps); changed[3][1] += 0.25
+    @test !Diff3D._web_mipmaps_are_generated(data, changed, 3)
+    # The viewer packs the levels of the physical scalar maps it combines.
+    html = joinpath(mktempdir(), "p.html")
+    scene = Scene()
+    add!(scene, Mesh(PlaneGeometry(), MeshPhysicalMaterial(clearcoat=1.0,
+                                                           clearcoat_map=_gs_ktx2_texture(false, 3))))
+    save_webgl_html(html, [WebGLExportCase("p", "p", "", scene)]; chrome=false)
+    text = read(html, String)
+    @test occursin("function ownMipChain(t)", text) && !occursin("delete out.mipmaps;\n    for", text)
 end
