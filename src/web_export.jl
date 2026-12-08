@@ -210,7 +210,18 @@ function _validate_webgl_export_case(case::WebGLExportCase)
     foreach(_require_web_exportable_clip, case.animations)
     foreach(_web_validate_pivot_tracks, case.animations)
     traverse(case.scene, o -> (o isa Union{LineObject,LineSegments,LineLoop,PointsObject} || (o isa InstancedMesh && !_instanced_triangle_drawable(o))) && o.cast_shadow && throw(ArgumentError("WebGL export does not support shadow-casting lines or points (cast_shadow=true); the CPU renderers draw them into shadow maps")))
+    _web_has_shadow_light(case.scene) &&
+        traverse(case.scene, o -> _visible_in_tree(o) &&
+                                  _check_primitive_receive_shadow(o, "WebGL export"))
     return nothing
+end
+
+# Whether the viewer draws shadow maps for the scene: a light casts shadows.
+function _web_has_shadow_light(scene::Scene)
+    found = Ref(false)
+    traverse(scene, o -> (o isa Union{DirectionalLight,SpotLight,PointLight} &&
+                          o.cast_shadow && (found[] = true); nothing))
+    return found[]
 end
 
 # Escape `<` to its \uXXXX form so no embedded user string can trip the HTML

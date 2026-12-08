@@ -2431,6 +2431,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     else
         nothing
     end
+    shadow_fn === nothing || _check_primitive_receive_shadow(primitives, "render!")
 
     # View-projection frustum for culling whole meshes that fall offscreen.
     frustum = frustum_cull ? frustum_from_matrix(proj * view) : nothing
@@ -3338,6 +3339,57 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     end
     for child in get_children(obj)
         _check_alpha_hash_undeformed(child)
+    end
+    return nothing
+end
+
+# three.js applies a receiver's shadows only in the lit shaders
+# (lights_fragment_begin.glsl.js:97-197 reads `receiveShadow` in the Lambert,
+# Phong, Standard, Physical and Toon programs; the line, points and sprite
+# shaders have no shadow terms). The CPU renderers and the viewer draw lines,
+# points and sprites unlit, so a receiving one with a lit material cannot be
+# shaded as three.js shades it; with an unlit material its flag has no effect,
+# as in three.js.
+const _ShadowReceivingMaterial = Union{MeshLambertMaterial,MeshPhongMaterial,
+                                       MeshStandardMaterial,MeshPhysicalMaterial,
+                                       MeshToonMaterial}
+
+@inline _receives_lit_shadow(material) =
+    material isa _ShadowReceivingMaterial ||
+    (material isa AbstractVector && any(m -> m isa _ShadowReceivingMaterial, material))
+
+@noinline _throw_primitive_receive_shadow(object, context) = throw(ArgumentError(
+    "$context: a $(nameof(typeof(object))) with receive_shadow = true and a " *
+    "$(nameof(typeof(object.material))) is drawn unlit, so its shadows cannot be " *
+    "applied as three.js applies them in the lit shaders; use receive_shadow = false " *
+    "or an unlit material (LineBasicMaterial, PointsMaterial, SpriteMaterial)"))
+
+@inline function _check_receive_shadow_material(object, context)
+    object.receive_shadow && _object_material_visible(object) &&
+        _receives_lit_shadow(object.material) &&
+        _throw_primitive_receive_shadow(object, context)
+    return nothing
+end
+
+# Static calls per primitive type (the list is abstractly typed).
+function _check_primitive_receive_shadow(object::AbstractObject3D, context)
+    if object isa LineObject
+        _check_receive_shadow_material(object, context)
+    elseif object isa LineSegments
+        _check_receive_shadow_material(object, context)
+    elseif object isa LineLoop
+        _check_receive_shadow_material(object, context)
+    elseif object isa PointsObject
+        _check_receive_shadow_material(object, context)
+    elseif object isa Sprite
+        _check_receive_shadow_material(object, context)
+    end
+    return nothing
+end
+
+function _check_primitive_receive_shadow(primitives::AbstractVector, context)
+    for object in primitives
+        _check_primitive_receive_shadow(object, context)
     end
     return nothing
 end

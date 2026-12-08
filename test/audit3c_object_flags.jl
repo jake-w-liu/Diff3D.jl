@@ -331,3 +331,176 @@ end
         @test unculled <= culled
     end
 end
+
+# ------------------------- cast_shadow / receive_shadow -------------------------
+
+# Drawables that held no field for a shadow flag before 2.1: the flag lives in
+# the node's Object3D state.
+_of_state_flag_nodes() = (
+    (_OF.Sprite(_OF.SpriteMaterial()), (:cast_shadow, :receive_shadow)),
+    (_OF.LineObject(BoxGeometry(), LineBasicMaterial()), (:receive_shadow,)),
+    (_OF.LineSegments(BoxGeometry(), LineBasicMaterial()), (:receive_shadow,)),
+    (_OF.LineLoop(BoxGeometry(), LineBasicMaterial()), (:receive_shadow,)),
+    (_OF.PointsObject(BoxGeometry(), PointsMaterial()), (:receive_shadow,)),
+)
+
+@testset "Every drawable has cast_shadow and receive_shadow, default false" begin
+    # Object3D.js:299/307 (castShadow = receiveShadow = false); Node prints
+    # [frustumCulled, castShadow, receiveShadow] = [true, false, false] for
+    # Mesh, Line, LineSegments, LineLoop, Points, Sprite, InstancedMesh and
+    # SkinnedMesh.
+    for node in _of_all_nodes()
+        hasfield(typeof(node), :material) || continue
+        @test node.cast_shadow === false && node.receive_shadow === false
+        @test hasproperty(node, :cast_shadow) && hasproperty(node, :receive_shadow)
+        @test _OF.object_casts_shadow(node) === false
+        @test _OF.object_receives_shadow(node) === false
+        @test allunique(propertynames(node))
+    end
+    # Node types that draw nothing have no shadow flags.
+    for node in (Object3D(), Group(), Scene(), Bone(), _OF.LOD())
+        @test !hasproperty(node, :cast_shadow) && !hasproperty(node, :receive_shadow)
+    end
+    for (node, names) in _of_state_flag_nodes()
+        # Reading or assigning the default creates no out-of-line state.
+        for name in names
+            @test getproperty(node, name) === false
+            setproperty!(node, name, false)
+        end
+        @test getfield(node, :_object3d) === nothing
+        for name in names
+            @test_throws ArgumentError setproperty!(node, name, 1)
+            setproperty!(node, name, true)
+            @test getproperty(node, name) === true
+            @test getfield(node, :_object3d) !== nothing
+        end
+        @test _OF.object_receives_shadow(node) === true
+        # copy! and clone carry the flags (Object3D.js:1629-1630); copying a
+        # default node resets them. Node: o.receiveShadow = true;
+        # o.clone().receiveShadow -> true; t.copy(new Type()) -> false.
+        copied = clone(node; recursive=false)
+        @test all(name -> getproperty(copied, name) === true, names)
+        fresh = typeof(node) === _OF.Sprite ? _OF.Sprite(_OF.SpriteMaterial()) :
+                typeof(node)(BoxGeometry(), node.material)
+        copy!(copied, fresh; recursive=false)
+        @test all(name -> getproperty(copied, name) === false, names)
+        @test _OF.get_object_by_property(node, :receive_shadow, true) === node
+    end
+end
+
+# The three_flags scene of the visual check: a Lambert floor and box under a
+# shadow-casting directional light, a sprite above the floor, and a line and
+# points lying on the floor across the box's shadow.
+function _of_flag_scene(flag::Bool; line_material=LineBasicMaterial(color=Color3(1.0, 1.0, 0.0)))
+    scene = Scene()
+    light = DirectionalLight(color=Color3(1.0, 1.0, 1.0), intensity=2.0, cast_shadow=true)
+    light.position = Vec3(2.0, 5.0, 1.0)
+    add!(scene, light)
+    floor = Mesh(PlaneGeometry(width=6.0, height=6.0),
+                 MeshLambertMaterial(color=Color3(0.8, 0.8, 0.8)); receive_shadow=true)
+    floor.rotation = Euler(-pi / 2, 0.0, 0.0)
+    add!(scene, floor)
+    box = Mesh(BoxGeometry(), MeshLambertMaterial(color=Color3(0.8, 0.2, 0.2)); cast_shadow=true)
+    box.position = Vec3(0.0, 0.5, 0.0)
+    add!(scene, box)
+    sprite = _OF.Sprite(_OF.SpriteMaterial(color=Color3(0.2, 0.9, 0.2)))
+    sprite.position = Vec3(-1.5, 1.2, 0.0)
+    sprite.scale = Vec3(0.6, 0.6, 1.0)
+    sprite.cast_shadow = flag
+    add!(scene, sprite)
+    line_geo = BufferGeometry(Float64[-2.5, 0.02, -1.5, 0.5, 0.02, 0.8,
+                                      -2.5, 0.02, 0.0, 1.0, 0.02, -1.0],
+                              Float64[], Float64[], Int[], 4, 0)
+    line = _OF.LineSegments(line_geo, line_material)
+    line.receive_shadow = flag
+    add!(scene, line)
+    points_geo = BufferGeometry(Float64[-1.2, 0.02, -0.6, -0.8, 0.02, -0.3, 1.5, 0.02, 1.5],
+                                Float64[], Float64[], Int[], 3, 0)
+    points = _OF.PointsObject(points_geo, PointsMaterial(color=Color3(0.3, 0.6, 1.0), size=4.0,
+                                                         size_attenuation=false))
+    points.receive_shadow = flag
+    add!(scene, points)
+    traverse(scene, node -> (node.frustum_culled = !flag; nothing))
+    return scene
+end
+
+function _of_flag_camera()
+    camera = PerspectiveCamera(fov=deg2rad(50.0), aspect=1.0, near=0.5, far=30.0)
+    camera.position = Vec3(0.0, 3.0, 6.0)
+    look_at!(camera, Vec3(0.0, 0.0, 0.0))
+    return camera
+end
+
+@testset "Sprite cast_shadow and unlit receive_shadow change nothing, as in three.js" begin
+    # three.js r186 in headless Chromium (64x64, antialias off, linear output,
+    # PCFShadowMap): the scene with sprite.castShadow, line.receiveShadow and
+    # points.receiveShadow set (and frustumCulled cleared everywhere) reads back
+    # identical to the scene without them, worst difference 0 levels, and so
+    # does the antialiased canvas. WebGLShadowMap.js:524 draws only meshes,
+    # lines and points into shadow maps; linedashed/meshbasic/points/sprite
+    # shaders have no receiveShadow term. The CPU render (smooth, shadows on)
+    # and the exported viewer read back the same with and without the flags too
+    # (worst difference 0 for each). Against three.js the CPU image differs by
+    # up to 255 levels only where a line pixel lands one pixel apart (Diff3D
+    # samples lines at integer pixel positions), mean 0.74 levels; the viewer
+    # against antialiased three.js: worst 66 levels at line edges, mean 0.18.
+    # Every line pixel three.js draws is the unshadowed (255, 255, 0), as is
+    # every CPU line pixel, though the line crosses the box's shadow.
+    camera = _of_flag_camera()
+    rt = RenderTarget(64, 64)
+    render!(rt, _of_flag_scene(true), camera; shading=:smooth, shadows=true)
+    bytes = Int.(render_to_rgb8(rt))
+    line_pixels = [Tuple(bytes[r, c, :]) for r in 1:64, c in 1:64
+                   if bytes[r, c, 3] == 0 && bytes[r, c, 1] == bytes[r, c, 2] && bytes[r, c, 1] > 0]
+    @test length(line_pixels) >= 28
+    @test all(==((255, 255, 0)), line_pixels)
+    for shading in (:flat, :smooth), shadows in (false, true)
+        images = map((false, true)) do flag
+            rt = RenderTarget(64, 64)
+            render!(rt, _of_flag_scene(flag), camera; shading=shading, shadows=shadows)
+            render_to_rgb8(rt)
+        end
+        @test images[1] == images[2]
+        rt = RenderTarget(64, 64)
+        render_msaa!(rt, _of_flag_scene(true), camera; shading=shading, shadows=shadows)
+        on_bytes = render_to_rgb8(rt)
+        render_msaa!(rt, _of_flag_scene(false), camera; shading=shading, shadows=shadows)
+        @test on_bytes == render_to_rgb8(rt)
+    end
+end
+
+@testset "A primitive receiving shadows with a lit material raises" begin
+    camera = _of_flag_camera()
+    lit = MeshLambertMaterial(color=Color3(1.0, 1.0, 0.0))
+    scene = _of_flag_scene(true; line_material=lit)
+    rt = RenderTarget(32, 32)
+    @test_throws ArgumentError render!(rt, scene, camera; shadows=true)
+    @test_throws ArgumentError render!(rt, scene, camera; shadows=true, cache=RenderCache())
+    @test_throws ArgumentError render_msaa!(rt, scene, camera; shadows=true)
+    path = tempname() * ".html"
+    @test_throws ArgumentError save_webgl_html(
+        path, [WebGLExportCase("c", "C", "", scene; camera=camera)]; chrome=false)
+    # Without shadow maps the flag has nothing to apply: three.js reads
+    # receiveShadow only with shadow-casting lights.
+    @test render!(rt, scene, camera; shadows=false) === rt
+    # render_pooled! and render_tiled! do not draw standalone lines.
+    @test render_pooled!(rt, scene, camera, RenderCache()) === rt
+    @test render_tiled!(rt, scene, camera; tiles=1) === rt
+    # Not receiving, or receiving with an unlit material, draws as before.
+    traverse(scene, node -> (node isa _OF.LineSegments && (node.receive_shadow = false); nothing))
+    @test render!(rt, scene, camera; shadows=true) === rt
+    save_webgl_html(path, [WebGLExportCase("c", "C", "", scene; camera=camera)]; chrome=false)
+    @test isfile(path)
+    rm(path; force=true)
+    # A sprite with a lit material is checked the same way.
+    sprite_scene = Scene()
+    light = DirectionalLight(cast_shadow=true)
+    light.position = Vec3(0.0, 4.0, 2.0)
+    add!(sprite_scene, light)
+    sprite = _OF.Sprite(MeshStandardMaterial())
+    sprite.receive_shadow = true
+    add!(sprite_scene, sprite)
+    @test_throws ArgumentError render!(rt, sprite_scene, camera; shadows=true)
+    sprite.material = _OF.SpriteMaterial()
+    @test render!(rt, sprite_scene, camera; shadows=true) === rt
+end

@@ -162,12 +162,48 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     and morph-target influences.
     """,
     :InstancedMesh => "Renderable mesh that draws one geometry/material pair at multiple instance transforms.",
-    :LineObject => "Renderable line object with geometry and line material.",
-    :PointsObject => "Renderable point-cloud object with geometry and point material.",
-    :LineSegments => "Line object rendered as independent segment pairs.",
-    :LineLoop => "Line object rendered as a closed polyline.",
+    :LineObject => """
+        LineObject(geometry, material; name="Line", cast_shadow=false, morph_target_influences, morph_target_names)
+
+    Renderable line object with geometry and line material. `cast_shadow` draws it
+    into the CPU shadow maps. `receive_shadow` (three.js `Object3D.receiveShadow`, a `Bool`, default `false`)
+    has no effect with an unlit material, as in three.js, whose line, points and
+    sprite shaders have no shadow terms; the CPU renderers and `save_webgl_html`
+    draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
+    `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
+    one that receives shadows with a lit material (Lambert, Phong, Standard,
+    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    """,
+    :PointsObject => """
+        PointsObject(geometry, material; name="Points", cast_shadow=false, morph_target_influences, morph_target_names)
+
+    Renderable point-cloud object with geometry and point material. `cast_shadow`
+    draws it into the CPU shadow maps. `receive_shadow` (three.js `Object3D.receiveShadow`, a `Bool`, default `false`)
+    has no effect with an unlit material, as in three.js, whose line, points and
+    sprite shaders have no shadow terms; the CPU renderers and `save_webgl_html`
+    draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
+    `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
+    one that receives shadows with a lit material (Lambert, Phong, Standard,
+    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    """,
+    :LineSegments => "Line object rendered as independent segment pairs; its `cast_shadow` and `receive_shadow` behave as `LineObject`'s.",
+    :LineLoop => "Line object rendered as a closed polyline; its `cast_shadow` and `receive_shadow` behave as `LineObject`'s.",
     :LineDashedMaterial => "Line material using `:lineDistance` attributes for dashed CPU and browser rendering.",
-    :Sprite => "Camera-facing billboard object rendered from a sprite material.",
+    :Sprite => """
+        Sprite(material; name="Sprite", center=Vec2(0.5, 0.5))
+
+    Camera-facing billboard object rendered from a sprite material.
+    `cast_shadow` (three.js `Object3D.castShadow`, a `Bool`, default `false`) has no
+    effect: as in three.js (Sprite.js; WebGLShadowMap `renderObject` draws only
+    meshes, lines and points), no renderer draws a sprite into a shadow map.
+    `receive_shadow` (three.js `Object3D.receiveShadow`, a `Bool`, default `false`)
+    has no effect with an unlit material, as in three.js, whose line, points and
+    sprite shaders have no shadow terms; the CPU renderers and `save_webgl_html`
+    draw these objects unlit, so `render!`/`render_msaa!` with shadow maps and a
+    `save_webgl_html` scene with a shadow-casting light raise an `ArgumentError` for
+    one that receives shadows with a lit material (Lambert, Phong, Standard,
+    Physical or Toon), which three.js would shade. `copy!` and `clone` copy it.
+    """,
     :Bone => "Scene-graph bone node used by `Skeleton` and `SkinnedMesh`.",
     :SkinnedMesh => "Mesh whose vertices are transformed by weighted skeleton bones, with optional morph-target influences and attached/detached bind matrices.",
     :Layers => "32-bit visibility/picking mask compatible with three.js layers.",

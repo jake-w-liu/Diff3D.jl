@@ -31,9 +31,15 @@ mutable struct _Object3DState
     up::Vec3{Float64}
     pivot::Union{Nothing,Vec3{Float64}}
     frustum_culled::Bool  # three.js Object3D.frustumCulled (default true)
+    # three.js castShadow / receiveShadow (default false) of a drawable node
+    # type without fields of its own for them (Sprite; lines and points
+    # receive_shadow).
+    cast_shadow::Bool
+    receive_shadow::Bool
 end
 
-_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP, nothing, true)
+_Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP, nothing, true,
+                                  false, false)
 
 # Value of the trailing `_object3d` field for a node built from an older
 # positional field list.
@@ -188,6 +194,19 @@ end
     hasfield(typeof(obj), :frustum_culled) && return getfield(obj, :frustum_culled)::Bool
     state = _object3d_state(obj)
     return state === nothing ? true : state.frustum_culled
+end
+
+# three.js castShadow / receiveShadow of a drawable that holds them in its
+# state (a Sprite, and `receive_shadow` of lines and points), read without
+# creating the state.
+@inline function _object_state_cast_shadow(obj::AbstractObject3D)
+    state = _object3d_state(obj)
+    return state === nothing ? false : state.cast_shadow
+end
+
+@inline function _object_state_receive_shadow(obj::AbstractObject3D)
+    state = _object3d_state(obj)
+    return state === nothing ? false : state.receive_shadow
 end
 
 # `_validate_object_transform` without raising.
@@ -988,10 +1007,13 @@ const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up, :pivot,
 
 # Whether `name` is read and set through the node's out-of-line state: a
 # state property the node type does not store as a field of its own (cameras
-# store `up`; a user-defined node type may store any of them).
+# store `up`; a user-defined node type may store any of them). `cast_shadow`
+# and `receive_shadow` belong to drawables, the node types with a `material`.
 @inline _object3d_state_property(obj::AbstractObject3D, name::Symbol) =
     (name === :uuid || name === :user_data || name === :animations || name === :up ||
-     name === :pivot || name === :frustum_culled) &&
+     name === :pivot || name === :frustum_culled ||
+     ((name === :cast_shadow || name === :receive_shadow) &&
+      hasfield(typeof(obj), :material) && hasfield(typeof(obj), :_object3d))) &&
     !hasfield(typeof(obj), name)
 
 # A node's property names: its fields, then the state properties it reads
@@ -1004,6 +1026,9 @@ const _OBJECT3D_STATE_PROPERTIES = (:uuid, :user_data, :animations, :up, :pivot,
     names = fieldnames(T)
     state = hasfield(T, :_object3d) ? _OBJECT3D_STATE_PROPERTIES :
             (:up, :pivot, :frustum_culled)
+    if hasfield(T, :_object3d) && hasfield(T, :material)
+        state = (state..., :cast_shadow, :receive_shadow)
+    end
     return (names..., Tuple(name for name in state if !(name in names))...)
 end
 
@@ -1046,6 +1071,8 @@ function _object3d_property(obj::AbstractObject3D, name::Symbol)
     name === :animations && return object_animations(obj)
     name === :pivot && return _object_pivot(obj)
     name === :frustum_culled && return _object_frustum_culled(obj)
+    name === :cast_shadow && return _object_state_cast_shadow(obj)
+    name === :receive_shadow && return _object_state_receive_shadow(obj)
     return _object_up(obj)
 end
 
@@ -1076,6 +1103,16 @@ function _set_object3d_property!(obj::AbstractObject3D, name::Symbol, value)
         end
         state.frustum_culled = value
         return value
+    elseif name === :cast_shadow || name === :receive_shadow
+        value isa Bool || throw(ArgumentError("$name must be a Bool"))
+        state = _object3d_state(obj)
+        if state === nothing
+            # The default (false) needs no state.
+            value || return value
+            state = _object3d_state!(obj, name)
+        end
+        name === :cast_shadow ? (state.cast_shadow = value) : (state.receive_shadow = value)
+        return value
     end
     up = convert(Vec3{Float64}, value)
     _object3d_state!(obj, name).up = up
@@ -1085,7 +1122,7 @@ end
 # Copy the source's state into the destination as three.js Object3D.copy does
 # (Object3D.js:1605-1652): the destination keeps its uuid, `userData` is
 # copied deeply (a JSON round trip there), `animations` is sliced, `up`,
-# `pivot` and `frustumCulled` are copied.
+# `pivot`, `frustumCulled`, `castShadow` and `receiveShadow` are copied.
 function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
     hasfield(typeof(dest), :_object3d) || return dest
     from = _object3d_state(source)
@@ -1098,7 +1135,9 @@ function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
                                nothing : copy(@atomic from.animations),
                            from === nothing ? _DEFAULT_OBJECT_UP : from.up,
                            from === nothing ? nothing : from.pivot,
-                           from === nothing ? true : from.frustum_culled)
+                           from === nothing ? true : from.frustum_culled,
+                           from === nothing ? false : from.cast_shadow,
+                           from === nothing ? false : from.receive_shadow)
     @atomic dest._object3d = state
     return dest
 end
@@ -1190,6 +1229,8 @@ function _object_property_matches(obj::AbstractObject3D, name::Symbol, value)
         name === :up && return isequal(_object_up(obj), value)
         name === :pivot && return isequal(_object_pivot(obj), value)
         name === :frustum_culled && return isequal(_object_frustum_culled(obj), value)
+        name === :cast_shadow && return isequal(_object_state_cast_shadow(obj), value)
+        name === :receive_shadow && return isequal(_object_state_receive_shadow(obj), value)
         state = _object3d_state(obj)
         current = state === nothing ? nothing :
                   name === :uuid ? (@atomic state.uuid) :
