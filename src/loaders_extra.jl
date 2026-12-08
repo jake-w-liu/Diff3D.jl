@@ -1458,6 +1458,14 @@ to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
 overrides the default.
 
+A KTX2 texture samples the texels three.js `KTX2Loader` samples: its
+`DataTexture` has `flipY = false` and the loader does not read
+`KTXorientation`, so UV `(0, 0)` is the first stored texel. The stored rows
+are reversed into Diff3D's row order (as for `KTXLoader` and `DDSLoader`), and
+an `l` or `u` orientation is not applied here ([`load_ktx2`](@ref) applies
+it). Diff3D 2.0 kept the top-first layout of `load_ktx2`, which drew a file
+without `KTXorientation` upside down relative to three.js.
+
 A KTX2 mip chain (`levelCount` above 1) becomes the texture's `mipmaps` (the
 levels after the base, as three.js `KTX2Loader` gives them in
 `texture.mipmaps`), unless a `mipmaps` keyword is given, and is sampled as
@@ -1466,12 +1474,23 @@ and `mag_filter=:nearest` (`filter=:nearest`), unless a `filter`, `min_filter`
 or `mag_filter` keyword is given, which then sets the filters as for
 [`Texture`](@ref). A single-level KTX2 texture keeps the `Texture` default
 bilinear filter of Diff3D 2.0, where `KTX2Loader` uses `NearestFilter`.
-The levels are read by [`sample_texture_lod`](@ref) and
-[`sample_texture_auto`](@ref); `render!` samples a 2D map at its base level,
-and [`save_webgl_html`](@ref) uploads the base level and lets WebGL generate
-the levels below it, so a minified texture whose authored levels are not 2x2
-averages of the level above looks different there than in three.js, which
-uploads the authored levels.
+The levels are read by [`sample_texture_lod`](@ref),
+[`sample_texture_auto`](@ref) and [`sample_texture_aniso`](@ref). The CPU
+renderers ([`render!`](@ref), `render_msaa!`, `render_pooled!` and
+`render_tiled!`) do not read them: every 2D map, a displacement map included,
+is sampled at its base level, so a minified texture there shows the base
+level, where three.js shows the authored level for the footprint (only
+environment cube maps use mip levels in those renderers).
+[`save_webgl_html`](@ref) uploads the authored levels, as three.js uploads
+`texture.mipmaps`, for a power-of-two texture with a mipmap `min_filter`,
+so the viewer draws a minified texture as three.js does; the physical-material
+maps the viewer packs into one texture are packed level by level. WebGL 1 needs the
+chain down to 1x1: when the file stops above it, each missing level is the
+2x2 average of the one above. three.js allocates only the file's levels
+(`texStorage2D`, WebGLTextures.js) and samples the last one for coarser
+footprints; WebGL 1 has no maximum-level setting to do that, so the two agree
+there when the last level is uniform and otherwise differ. A texture whose `mipmaps` are what [`generate_mipmaps!`](@ref) builds,
+or that has none, is sent without levels and WebGL generates them.
 """
 function TextureLoader(path::String; kwargs...)
     bytes = read(path)
@@ -1479,7 +1498,17 @@ function TextureLoader(path::String; kwargs...)
         levels = _decode_ktx2_levels(bytes)
         swizzle = _ktx2_swizzle(
             bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
-        levels = [_ktx2_texture_data(level, swizzle) for level in levels]
+        # KTX2Loader returns a DataTexture (flipY = false, DataTexture.js:71) of
+        # the stored rows and does not read KTXorientation, so UV (0, 0)
+        # samples the first stored texel. `_decode_ktx2_levels` applied the
+        # orientation for the top-first image layout; undo it and reverse the
+        # rows into Diff3D's row order (row 1 at v = 1), as KTXLoader does.
+        flip_x, flip_y = _ktx2_flips(bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
+        levels = map(levels) do level
+            data = _ktx2_texture_data(level, swizzle)
+            data = flip_y ? data : reverse(data; dims=1)
+            return flip_x ? reverse(data; dims=2) : data
+        end
         mipmaps = levels[2:end]
         kw = haskey(kwargs, :mipmaps) ? kwargs : (; mipmaps=mipmaps, kwargs...)
         # A mip chain is sampled as KTX2Loader sets it up for an uncompressed
@@ -15444,18 +15473,222 @@ function _gltf_validate_primitive_cardinality(mode::Int, count::Int,
     error("glTF $topology $source count must $requirement")
 end
 
+# ---- structure=:threejs: GLTFLoader r186 object names ----
+
+# JavaScript `\s` (WhiteSpace and LineTerminator, ECMA-262 §22.2.2.9).
+_gltf_js_whitespace(c::Char) =
+    c in ('\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680', '\u2028', '\u2029',
+          '\u202f', '\u205f', '\u3000', '\ufeff') || '\u2000' <= c <= '\u200a'
+
+# PropertyBinding.sanitizeNodeName (PropertyBinding.js:185-189): whitespace
+# becomes `_` and the reserved characters `[ ] . : /` are removed.
+function _gltf_sanitize_node_name(name::AbstractString)
+    io = IOBuffer()
+    for c in name
+        if _gltf_js_whitespace(c)
+            write(io, '_')
+        elseif !(c in ('[', ']', '.', ':', '/'))
+            write(io, c)
+        end
+    end
+    return String(take!(io))
+end
+
+# GLTFParser.createUniqueName keeps its counters in a plain object
+# (GLTFLoader.js:2631, 3757-3773), so these Object.prototype names are already
+# "in" it: `++` on the inherited value gives NaN and every use returns
+# `<name>_NaN` (checked with Node on r186).
+const _GLTF_JS_OBJECT_PROTOTYPE_KEYS = Set([
+    "constructor", "__defineGetter__", "__defineSetter__", "hasOwnProperty",
+    "__lookupGetter__", "__lookupSetter__", "isPrototypeOf", "propertyIsEnumerable",
+    "toString", "valueOf", "__proto__", "toLocaleString"])
+
+# A glTF `name` that GLTFLoader treats as present (a non-empty string; the
+# glTF schema allows nothing else).
+function _gltf_js_name(def, what::String)
+    raw = get(def, "name", nothing)
+    raw === nothing && return nothing
+    raw isa AbstractString || error("glTF $what name must be a string")
+    return isempty(raw) ? nothing : String(raw)
+end
+
+# The names GLTFLoader r186 gives the objects it creates. createUniqueName runs
+# synchronously for the scenes (each scene's name, then its node trees
+# depth-first: node name, mesh request, camera name, light name, then
+# children, then the skin's joints), then for the animation target nodes and
+# every camera (GLTFLoader.js parse, loadScene, loadNode, _loadNodeShallow,
+# loadSkin, loadAnimation, loadCamera, _loadLight). Mesh primitive names are
+# assigned afterwards, when each mesh's geometry and materials have loaded
+# (loadMesh); they are taken here in the order the meshes are first requested,
+# which is GLTFLoader's order when no mesh's dependencies finish after a later
+# mesh's. A mesh, camera or light used by several nodes is cloned per node with
+# `_instance_<k>` added to its name (_getNodeRef), k counting the uses.
+function _gltf_threejs_names(gltf)
+    nodes = get(gltf, "nodes", Any[])
+    node_count = length(nodes)
+    meshes = get(gltf, "meshes", Any[])
+    cameras = get(gltf, "cameras", Any[])
+    lights = _gltf_punctual_lights(gltf)
+    used = Dict{String,Int}()
+    function unique_name(raw::AbstractString)
+        name = _gltf_sanitize_node_name(raw)
+        name in _GLTF_JS_OBJECT_PROTOTYPE_KEYS && return name * "_NaN"
+        if haskey(used, name)
+            used[name] += 1
+            return name * "_" * string(used[name])
+        end
+        used[name] = 0
+        return name
+    end
+    node_light(nd) = begin
+        ext = get(nd, "extensions", nothing)
+        ext isa AbstractDict || return nothing
+        kl = get(ext, "KHR_lights_punctual", nothing)
+        kl isa AbstractDict && haskey(kl, "light") || return nothing
+        _gltf_checked_zero_based_index(kl["light"], length(lights), "node light")
+    end
+    # _markDefs / the lights extension's _markDefs count every node's uses.
+    mesh_refs = Dict{Int,Int}()
+    camera_refs = Dict{Int,Int}()
+    light_refs = Dict{Int,Int}()
+    for nd in nodes
+        haskey(nd, "mesh") && (m = _gltf_checked_zero_based_index(
+            nd["mesh"], length(meshes), "node mesh"); mesh_refs[m] = get(mesh_refs, m, 0) + 1)
+        haskey(nd, "camera") && (c = _gltf_checked_zero_based_index(
+            nd["camera"], length(cameras), "node camera"); camera_refs[c] = get(camera_refs, c, 0) + 1)
+        l = node_light(nd)
+        l === nothing || (light_refs[l] = get(light_refs, l, 0) + 1)
+    end
+    node_name = fill("", node_count)
+    node_named = falses(node_count)
+    mesh_suffix = Dict{Int,String}()
+    camera_suffix = Dict{Int,String}()
+    light_suffix = Dict{Int,String}()
+    camera_name = Dict{Int,String}()
+    light_name = Dict{Int,String}()
+    mesh_order = Int[]
+    mesh_requested = falses(length(meshes))
+    uses = Dict{Tuple{Symbol,Int},Int}()
+    function instance_suffix(kind::Symbol, index::Int, refs)
+        refs[index] > 1 || return ""
+        k = get(uses, (kind, index), 0)
+        uses[(kind, index)] = k + 1
+        return "_instance_" * string(k)
+    end
+    function load_camera(c::Int)
+        haskey(camera_name, c) && return
+        name = _gltf_js_name(cameras[c + 1], "camera")
+        camera_name[c] = name === nothing ? "" : unique_name(name)
+    end
+    function load_light(l::Int)
+        haskey(light_name, l) && return
+        name = _gltf_js_name(lights[l + 1], "light")
+        light_name[l] = unique_name(name === nothing ? "light_$l" : name)
+    end
+    shallow_done = falses(node_count)
+    function shallow(i::Int)
+        shallow_done[i + 1] && return
+        shallow_done[i + 1] = true
+        nd = nodes[i + 1]
+        name = _gltf_js_name(nd, "node")
+        if name !== nothing
+            node_named[i + 1] = true
+            node_name[i + 1] = unique_name(name)
+        end
+        if haskey(nd, "mesh")
+            m = _gltf_checked_zero_based_index(nd["mesh"], length(meshes), "node mesh")
+            mesh_requested[m + 1] || (mesh_requested[m + 1] = true; push!(mesh_order, m))
+            mesh_suffix[i] = instance_suffix(:mesh, m, mesh_refs)
+        end
+        if haskey(nd, "camera")
+            c = _gltf_checked_zero_based_index(nd["camera"], length(cameras), "node camera")
+            load_camera(c)
+            camera_suffix[i] = instance_suffix(:camera, c, camera_refs)
+        end
+        l = node_light(nd)
+        if l !== nothing
+            load_light(l)
+            light_suffix[i] = instance_suffix(:light, l, light_refs)
+        end
+    end
+    skin_done = Set{Int}()
+    skins = get(gltf, "skins", Any[])
+    node_done = falses(node_count)
+    # Iterative depth-first walk in loadNode's order, so a deep hierarchy does
+    # not grow the stack.
+    function load_node(root::Int)
+        stack = [root]
+        while !isempty(stack)
+            item = pop!(stack)
+            if item < 0
+                # A node's skin: its joints are requested after the node's
+                # whole child subtree (loadNode requests children first).
+                s = -1 - item
+                s in skin_done && continue
+                push!(skin_done, s)
+                for j in _gltf_required(skins[s + 1], "joints", "skins[$s]")
+                    shallow(_gltf_checked_node_index(j, node_count, "skin joint"))
+                end
+                continue
+            end
+            node_done[item + 1] && continue
+            node_done[item + 1] = true
+            shallow(item)
+            nd = nodes[item + 1]
+            haskey(nd, "skin") && push!(stack, -1 - _gltf_checked_zero_based_index(
+                nd["skin"], length(skins), "skin"))
+            for c in Iterators.reverse(get(nd, "children", Any[]))
+                push!(stack, _gltf_checked_node_index(c, node_count, "child"))
+            end
+        end
+    end
+    scenes = get(gltf, "scenes", Any[])
+    scene_names = String[]
+    for sd in scenes
+        name = _gltf_js_name(sd, "scene")
+        push!(scene_names, name === nothing ? "" : unique_name(name))
+        for n in get(sd, "nodes", Any[])
+            load_node(_gltf_checked_node_index(n, node_count, "scene root"))
+        end
+    end
+    for anim in get(gltf, "animations", Any[]), ch in get(anim, "channels", Any[])
+        target = get(ch, "target", nothing)
+        target isa AbstractDict && haskey(target, "node") || continue
+        load_node(_gltf_checked_node_index(target["node"], node_count, "animation target"))
+    end
+    for c in 0:(length(cameras) - 1)
+        load_camera(c)
+    end
+    mesh_names = Dict{Int,Vector{String}}()
+    for m in mesh_order
+        md = meshes[m + 1]
+        name = _gltf_js_name(md, "mesh")
+        base = name === nothing ? "mesh_$m" : name
+        mesh_names[m] = [unique_name(base) for _ in _gltf_required(md, "primitives", "meshes[$m]")]
+    end
+    return (; scene_names, node_name, node_named, camera_name, light_name, mesh_names,
+            mesh_suffix, camera_suffix, light_suffix)
+end
+
 # Build a `Scene` from a parsed glTF document and its decoded buffers. Shared by
 # `load_gltf` (text/embedded buffers) and `load_glb` (binary container, where
 # the BIN chunk is supplied as buffer 0). `buffers` must already contain the raw
 # bytes for every buffer referenced by the document.
 function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String="",
                            custom_attributes::Bool=false,
-                           missing::Union{Nothing,_MissingTextures}=nothing)
+                           missing::Union{Nothing,_MissingTextures}=nothing,
+                           structure::Symbol=:diff3d,
+                           node_primitives::Union{Nothing,Dict{Int,Vector{AbstractObject3D}}}=nothing)
     _gltf_check_required_extensions(gltf)
+    threejs = _gltf_check_structure(structure) === :threejs
     scene = Scene()
     node_count = length(get(gltf, "nodes", Any[]))
     node_objects = Dict{Int, AbstractObject3D}()
     joint_nodes, skin_root_nodes = _gltf_skin_node_sets(gltf)
+    three_names = threejs ? _gltf_threejs_names(gltf) : nothing
+    # structure=:threejs: the camera and light objects of a node that GLTFLoader
+    # makes a Group or Bone holding them (_loadNodeShallow), added after its mesh.
+    node_attachments = Dict{Int, Vector{AbstractObject3D}}()
     morph_animated_nodes = Set{Int}()
     for anim in get(gltf, "animations", Any[]), ch in get(anim, "channels", Any[])
         target = get(ch, "target", Dict{String,Any}())
@@ -15760,8 +15993,83 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         node_objects[node_idx] = obj
     end
 
+    # Aim a camera or a directional/spot light by its local rotation, as
+    # create_node_object! does.
+    function aim_by_rotation!(obj, pos, rot)
+        local_rotation = quat_to_mat4(quat_from_euler(rot.x, rot.y, rot.z; order=rot.order))
+        obj.target = pos + normalize(mat4_transform_direction(local_rotation, Vec3(0.0, 0.0, -1.0)))
+        if obj isa AbstractCamera
+            obj.up = normalize(mat4_transform_direction(local_rotation, Vec3(0.0, 1.0, 0.0)))
+        end
+        return obj
+    end
+
+    # GLTFLoader _loadNodeShallow (GLTFLoader.js:4339-4488): a skin joint is a
+    # Bone holding the node's objects; a node with several of mesh, camera and
+    # light is a Group holding them; a node with one is that object; a node
+    # with none is an Object3D. A mesh-only node gets an Object3D placeholder
+    # here that add_node! replaces by the mesh object once it is built. A
+    # camera or light held by a Bone or Group keeps an identity transform.
+    function create_threejs_node_object!(node_idx)
+        node = gltf["nodes"][node_idx + 1]
+        pos, rot, scl = _gltf_node_pose(node)
+        names = three_names
+        camera = nothing
+        if haskey(node, "camera")
+            camera_idx = _gltf_checked_zero_based_index(
+                node["camera"], length(get(gltf, "cameras", Any[])), "node camera")
+            camera = _gltf_camera(gltf, camera_idx, get(names.camera_name, camera_idx, "") *
+                                                    get(names.camera_suffix, node_idx, ""))
+        end
+        light = nothing
+        if haskey(node, "extensions") &&
+           haskey(node["extensions"], "KHR_lights_punctual") &&
+           haskey(node["extensions"]["KHR_lights_punctual"], "light")
+            light_idx = _gltf_checked_zero_based_index(
+                node["extensions"]["KHR_lights_punctual"]["light"],
+                length(_gltf_punctual_lights(gltf)), "node light")
+            # A node GLTFLoader never loads (in no scene, not a joint or an
+            # animation target) has no name of its own.
+            light = _gltf_node_light(gltf, light_idx, get(names.light_name, light_idx, "") *
+                                                      get(names.light_suffix, node_idx, ""))
+        end
+        held = AbstractObject3D[]
+        camera === nothing || push!(held, camera)
+        light === nothing || push!(held, light)
+        count = length(held) + (haskey(node, "mesh") ? 1 : 0)
+        obj = if node_idx in joint_nodes
+            Bone(name="")
+        elseif count > 1
+            Group(name="")
+        elseif count == 1 && !isempty(held)
+            only(held)
+        else
+            Object3D(name="")
+        end
+        if any(x -> x === obj, held)
+            empty!(held)
+        else
+            for attached in held
+                attached.position = Vec3()
+                attached.rotation = Euler()
+                attached.scale = Vec3(1.0, 1.0, 1.0)
+                attached isa Union{AbstractCamera, DirectionalLight, SpotLight} &&
+                    aim_by_rotation!(attached, Vec3(), Euler())
+            end
+            isempty(held) || (node_attachments[node_idx] = held)
+        end
+        obj.position = pos
+        obj.rotation = rot
+        obj.scale = scl
+        names.node_named[node_idx + 1] && (obj.name = names.node_name[node_idx + 1])
+        obj isa Union{AbstractCamera, DirectionalLight, SpotLight} && aim_by_rotation!(obj, pos, rot)
+        extras = get(node, "extras", nothing)
+        extras isa AbstractDict && !isempty(extras) && merge!(object_user_data(obj), extras)
+        node_objects[node_idx] = obj
+    end
+
     for node_idx in 0:(length(get(gltf, "nodes", Any[])) - 1)
-        create_node_object!(node_idx)
+        threejs ? create_threejs_node_object!(node_idx) : create_node_object!(node_idx)
     end
     # GLTFLoader.js:4309-4329: a node whose extras hold `pivot` (the
     # GLTFExporter pivot container) with children gets that pivot back, its
@@ -15789,11 +16097,50 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
 
     scene_linked_nodes = Set{Int}()
 
+    # structure=:threejs: name the primitives built for a mesh node as loadMesh
+    # does, make the mesh object (the one primitive itself, or the Group of
+    # several, GLTFLoader.js:3958-4011), and either put it in the node's Bone
+    # or Group or make it the node: the mesh then takes the node's transform,
+    # pivot, user data and (when the node is named) name, and replaces the
+    # placeholder in `node_objects`, so animation tracks target it.
+    function place_threejs_mesh!(obj, node_idx, mesh_idx, prim_parent, prim_slots,
+                                 primitive_count)
+        mesh_names = three_names.mesh_names[mesh_idx]
+        suffix = three_names.mesh_suffix[node_idx]
+        prims = copy(get_children(prim_parent))
+        for (prim, slot) in zip(prims, prim_slots)
+            prim.name = mesh_names[slot]
+        end
+        node_primitives === nothing || (node_primitives[node_idx] = prims)
+        mesh_object = if primitive_count == 1
+            isempty(prims) && return obj
+            remove!(prim_parent, only(prims))
+            only(prims)
+        else
+            prim_parent
+        end
+        mesh_object.name *= suffix
+        obj isa Object3D || (add!(obj, mesh_object); return obj)
+        mesh_object.position = obj.position
+        mesh_object.rotation = obj.rotation
+        mesh_object.scale = obj.scale
+        three_names.node_named[node_idx + 1] && (mesh_object.name = obj.name)
+        state = _object3d_state(obj)
+        if state !== nothing
+            user_data = @atomic state.user_data
+            user_data === nothing || merge!(object_user_data(mesh_object), user_data)
+            state.pivot === nothing || (mesh_object.pivot = state.pivot)
+        end
+        node_objects[node_idx] = mesh_object
+        return mesh_object
+    end
+
     function add_node!(parent, node_idx)
         push!(scene_linked_nodes, node_idx)
         node = gltf["nodes"][node_idx + 1]
         obj = node_objects[node_idx]
-        add!(parent, obj)
+        # structure=:threejs adds the node once its mesh object is known.
+        threejs || add!(parent, obj)
         instance_matrices = _gltf_instance_matrices(gltf, buffers, node)
         instance_colors = instance_matrices === nothing ? nothing :
             _gltf_instance_colors(gltf, buffers, node, length(instance_matrices))
@@ -15820,6 +16167,10 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             copyto!(morph_weights, mesh_weights)
             copyto!(morph_weights, node_weights)
             morph_names = _gltf_target_names(mesh_def)
+            # structure=:threejs collects the primitives in GLTFLoader's mesh
+            # Group (loadMesh) and records their primitive slots.
+            prim_parent = threejs ? Group(name="") : obj
+            prim_slots = Int[]
             for (prim_slot, prim) in enumerate(primitives)
                 if instance_matrices !== nothing
                     (isempty(get(prim, "targets", Any[])) && isempty(morph_weights)) ||
@@ -15831,8 +16182,9 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                     what="meshes[$mesh_idx].primitives[$(prim_slot - 1)]")
                 # A primitive without POSITION is skipped (build_primitive).
                 mesh_obj === nothing && continue
+                push!(prim_slots, prim_slot)
                 if instance_matrices === nothing
-                    add!(obj, mesh_obj)
+                    add!(prim_parent, mesh_obj)
                 else
                     draw_mode = _gltf_instanced_draw_mode(mesh_obj)
                     prim_matrices = prim_slot == 1 ? instance_matrices :
@@ -15848,9 +16200,17 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                             set_instance_color!(inst, instance, color)
                         end
                     end
-                    add!(obj, inst)
+                    add!(prim_parent, inst)
                 end
             end
+            threejs && (obj = place_threejs_mesh!(obj, node_idx, mesh_idx, prim_parent,
+                                                  prim_slots, length(primitives)))
+        end
+        if threejs
+            for attached in get(node_attachments, node_idx, AbstractObject3D[])
+                add!(obj, attached)
+            end
+            add!(parent, obj)
         end
         for child in get(node, "children", Any[])
             child_idx = _gltf_checked_node_index(child, node_count, "child")
@@ -15861,6 +16221,9 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
     function link_node_hierarchy!(node_idx)
         node = gltf["nodes"][node_idx + 1]
         obj = node_objects[node_idx]
+        for attached in get(node_attachments, node_idx, AbstractObject3D[])
+            add!(obj, attached)
+        end
         for child in get(node, "children", Any[])
             child_idx = _gltf_checked_node_index(child, node_count, "child")
             child_obj = node_objects[child_idx]
@@ -15881,8 +16244,12 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         scene_def isa AbstractDict || error("glTF scene must be an object")
         roots = get(scene_def, "nodes", Any[])
         roots isa AbstractVector || error("glTF scene nodes must be an array")
+        # GLTFLoader returns each glTF scene as a Group named after it
+        # (loadScene, GLTFLoader.js:4493-4505).
+        root = threejs ? Group(name=three_names.scene_names[scene_idx + 1]) : scene
+        threejs && add!(scene, root)
         for n in roots
-            add_node!(scene, _gltf_checked_node_index(
+            add_node!(root, _gltf_checked_node_index(
                 n, node_count, "scene root"))
         end
     end
@@ -16000,7 +16367,8 @@ _gltf_has_morph_targets(obj) =
     hasproperty(obj, :morph_target_influences) && hasproperty(obj, :geometry) &&
     any(name -> startswith(String(name), "morph"), keys(obj.geometry.attributes))
 
-function _gltf_animation_clips(gltf, buffers, node_objects)
+function _gltf_animation_clips(gltf, buffers, node_objects;
+                               node_primitives::Union{Nothing,Dict{Int,Vector{AbstractObject3D}}}=nothing)
     haskey(gltf, "animations") || return AnimationClip[]
     clips = AnimationClip[]
     # Base.IdSet is unexported before Julia 1.11.
@@ -16039,7 +16407,13 @@ function _gltf_animation_clips(gltf, buffers, node_objects)
             out, ncomp, count = _gltf_accessor(gltf, buffers, output_accessor)
             obj = node_objects[node_idx]
             if path == "weights"
-                morph_targets = _gltf_morph_track_targets(obj, node_object_set)
+                # structure=:threejs: the node's primitives wherever its mesh
+                # object sits, so a weights channel drives the same meshes as
+                # in the default tree.
+                morph_targets = node_primitives === nothing ?
+                    _gltf_morph_track_targets(obj, node_object_set) :
+                    AbstractObject3D[p for p in get(node_primitives, node_idx, AbstractObject3D[])
+                                     if _gltf_has_morph_targets(p)]
                 isempty(morph_targets) &&
                     error("glTF weights animation targets node $node_idx, which has no morph-target primitives")
                 if interpolation === :cubicspline
@@ -16088,23 +16462,36 @@ function _gltf_animation_clips(gltf, buffers, node_objects)
                 push!(tracks, KeyframeTrack(obj, prop, times, vals; interpolation=interpolation))
             end
         end
-        name = String(get(anim, "name", "animation_$ai"))
+        # GLTFLoader.js:4131: an animation without a (non-empty) name is
+        # `animation_<index>`, the index counting from 0.
+        name = String(get(anim, "name", ""))
+        isempty(name) && (name = "animation_$(ai - 1)")
         push!(clips, AnimationClip(name, tracks))
     end
     return clips
 end
 
 function _gltf_build_asset(gltf, buffers; dir::String="", custom_attributes::Bool=false,
-                           missing::Union{Nothing,_MissingTextures}=nothing)
+                           missing::Union{Nothing,_MissingTextures}=nothing,
+                           structure::Symbol=:diff3d)
+    node_primitives = structure === :threejs ? Dict{Int,Vector{AbstractObject3D}}() : nothing
     scene, node_objects = _gltf_build_scene(gltf, buffers; return_nodes=true, dir=dir,
-                                            custom_attributes=custom_attributes, missing=missing)
-    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects),
+                                            custom_attributes=custom_attributes, missing=missing,
+                                            structure=structure, node_primitives=node_primitives)
+    return GLTFAsset(scene, _gltf_animation_clips(gltf, buffers, node_objects;
+                                                  node_primitives=node_primitives),
                      _missing_textures_list(missing))
+end
+
+function _gltf_check_structure(structure)
+    structure === :diff3d || structure === :threejs ||
+        throw(ArgumentError("glTF structure must be :diff3d or :threejs, got $(repr(structure))"))
+    return structure::Symbol
 end
 
 """
     load_gltf(path; custom_attributes=false, missing_textures=:error,
-              missing_texture_report=nothing) -> Scene
+              missing_texture_report=nothing, structure=:diff3d) -> Scene
 
 Load a text glTF 2.0 file into a `Scene`.
 
@@ -16155,6 +16542,35 @@ removes the characters `PropertyBinding` reserves, such as `:` and `.`, adds
 `_1`, ... to repeated names and leaves unnamed nodes `""`). Geometry,
 materials, transforms and world matrices are the same either way.
 
+With `structure=:threejs` the tree is `GLTFLoader` r186's instead: the `Scene`
+holds one `Group` named after the glTF scene (`""` when unnamed); a node with
+one mesh primitive and no camera or light is that `Mesh` (or `SkinnedMesh`,
+`LineSegments`, ... ) itself, carrying the node's transform, pivot, user data
+and name; a node with several primitives is a `Group` of them; a skin joint
+is a `Bone` and a node with a mesh and a camera or light is a `Group`, each
+holding the mesh object (a primitive or a `Group` of several) and then the
+camera or light with an identity transform; a camera or light node is that
+camera or light; any other node is an `Object3D`. Names follow
+`createUniqueName`: `PropertyBinding.sanitizeNodeName` (whitespace becomes
+`_`, `[ ] . : /` are removed), `_1`, `_2`, ... added to repeated names (as in
+three.js, a later name can repeat one made this way, and a name of an
+`Object.prototype` member such as `constructor` becomes `constructor_NaN`),
+unnamed nodes `""` unless they are their mesh, camera or light (then its
+name: the mesh's name or `mesh_<index>`, the camera's name or `""`, the
+light's name or `light_<index>`), and `_instance_<k>` added for a mesh,
+camera or light shared by several nodes. Mesh names are given in the order
+the meshes are first used, which is GLTFLoader's order unless one mesh's
+geometry or textures finish loading after a later mesh's. Animation tracks
+and skins target the objects of this tree, so playback gives the same poses
+as the default tree. Two differences from three.js remain: tracks bind to the
+animated node itself, where three.js binds a track by name to the first
+object of that name (a different one when names repeat); and a `weights`
+channel drives the node's primitives wherever they sit, where three.js finds
+no morph targets when the mesh is held by a `Bone` or by a `Group` with a
+camera or light. A directional or spot light has no `target` child (Diff3D
+lights aim by their `target` vector). Any other `structure` raises an
+`ArgumentError`.
+
 With `custom_attributes=true`, application-specific vertex attributes (names
 starting with `_`, such as the ones [`save_gltf`](@ref) writes for custom
 geometry attributes) are kept as geometry attributes under their lower-cased
@@ -16171,18 +16587,21 @@ empty, and a [`MissingTexture`](@ref) per slot is appended to
 `missing_textures` value raises an `ArgumentError`.
 """
 function load_gltf(path::String; custom_attributes::Bool=false, missing_textures=:error,
-                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+                   structure=:diff3d)
+    structure = _gltf_check_structure(structure)
     missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
+                             structure=structure)
 end
 
 """
     load_gltf_asset(path; custom_attributes=false, missing_textures=:error,
-                    missing_texture_report=nothing) -> GLTFAsset
+                    missing_texture_report=nothing, structure=:diff3d) -> GLTFAsset
 
 Load a glTF 2.0 file and return both the scene and parsed animation clips.
 Node `translation`, `rotation`, and `scale` channels are mapped to Diff3D.jl
@@ -16194,13 +16613,16 @@ for [`load_gltf`](@ref); the asset's `missing_textures` lists the
 `missing_textures=:skip` (empty otherwise).
 """
 function load_gltf_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
-                         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+                         missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+                         structure=:diff3d)
+    structure = _gltf_check_structure(structure)
     missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
     buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
+                             structure=structure)
 end
 
 # Resolve one indexed glTF buffer definition in a GLB container. Only buffer 0
@@ -16279,7 +16701,7 @@ end
 
 """
     load_glb(path; custom_attributes=false, missing_textures=:error,
-             missing_texture_report=nothing) -> Scene
+             missing_texture_report=nothing, structure=:diff3d) -> Scene
 
 Load a binary glTF (`.glb`) container into a `Scene`. Parses the 12-byte header
 (magic `glTF`, version, total length) and the chunk list, extracts the JSON
@@ -16290,24 +16712,30 @@ including its `custom_attributes`, `missing_textures` and
 `missing_texture_report` keywords.
 """
 function load_glb(path::String; custom_attributes::Bool=false, missing_textures=:error,
-                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+                  missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+                  structure=:diff3d)
+    structure = _gltf_check_structure(structure)
     missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
+    return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
+                             structure=structure)
 end
 
 """
     load_glb_asset(path; custom_attributes=false, missing_textures=:error,
-                   missing_texture_report=nothing) -> GLTFAsset
+                   missing_texture_report=nothing, structure=:diff3d) -> GLTFAsset
 
 Load a binary glTF (`.glb`) and return both scene and animation clips, as
 [`load_gltf_asset`](@ref) does for `.gltf` files, with the same keywords.
 """
 function load_glb_asset(path::String; custom_attributes::Bool=false, missing_textures=:error,
-                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
+                        missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
+                        structure=:diff3d)
+    structure = _gltf_check_structure(structure)
     missing = _missing_textures_context(missing_textures, missing_texture_report)
     gltf, buffers, dir = _parse_glb(path)
-    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing)
+    return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
+                             structure=structure)
 end
 
 # ============================ glTF export ============================

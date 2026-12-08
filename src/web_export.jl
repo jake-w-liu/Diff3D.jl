@@ -1443,8 +1443,64 @@ function _web_write_texture_json(io::IO, tex, num_buf::Vector{UInt8})
     write(io, tex.needs_update ? "true" : "false")
     write(io, ",\"data\":")
     _web_write_texture_rgba_data(io, tex.data; flip_y=true)
+    if _web_texture_uploads_mipmaps(tex, H, W, min_filter)
+        write(io, ",\"mipmaps\":[")
+        for (level, mip) in enumerate(tex.mipmaps)
+            level == 1 || write(io, ',')
+            write(io, "{\"width\":")
+            _web_print_int(io, size(mip, 2))
+            write(io, ",\"height\":")
+            _web_print_int(io, size(mip, 1))
+            write(io, ",\"data\":")
+            _web_write_texture_rgba_data(io, mip; flip_y=true)
+            write(io, '}')
+        end
+        write(io, ']')
+    end
     write(io, '}')
     return nothing
+end
+
+# Whether the viewer uploads the texture's own mip levels (`tex.mipmaps`, such
+# as a KTX2 file's levels), as three.js uploads `texture.mipmaps`
+# (WebGLTextures.js uploadTexture) instead of generating them: a
+# power-of-two texture (WebGL 1 has no mipmaps for other sizes) with a mipmap
+# minification filter whose levels are not the 2x2 box-filtered chain that
+# generate_mipmaps! (and so every loader that generates levels) and the
+# viewer's generateMipmap build. Other textures keep their payload. Level
+# values are written as the base level's are (non-finite values as 0).
+function _web_texture_uploads_mipmaps(tex::Texture, H::Int, W::Int, min_filter::Symbol)
+    isempty(tex.mipmaps) && return false
+    ispow2(H) && ispow2(W) && _texture_min_filter_uses_mipmaps(min_filter) || return false
+    full = trailing_zeros(max(H, W))   # log2 of the larger power-of-two side
+    length(tex.mipmaps) <= full ||
+        throw(ArgumentError("save_webgl_html: a $(W)x$(H) texture has at most $full mip " *
+                            "levels below the base; it has $(length(tex.mipmaps))"))
+    for (level, mip) in enumerate(tex.mipmaps)
+        h, w = max(1, H >> level), max(1, W >> level)
+        size(mip, 1) == h && size(mip, 2) == w && 1 <= size(mip, 3) <= 4 ||
+            throw(ArgumentError("save_webgl_html: texture mip level $level is " *
+                                "$(size(mip, 2))x$(size(mip, 1))x$(size(mip, 3)); WebGL needs " *
+                                "$(w)x$(h) with 1 to 4 channels"))
+    end
+    return !_web_mipmaps_are_generated(tex.data, tex.mipmaps, full)
+end
+
+# Whether `mipmaps` is the chain generate_mipmaps! builds from `data` (the same
+# levels by the same filter, generate_mipmaps! in textures.jl), built one level
+# at a time so authored levels stop the comparison at the first difference.
+function _web_mipmaps_are_generated(data::Array{Float64,3}, mipmaps, full::Int)
+    length(mipmaps) == full || return false   # generate_mipmaps! goes down to 1x1
+    cur = data
+    for mip in mipmaps
+        H, W, C = size(cur)
+        nh = max(H ÷ 2, 1); nw = max(W ÷ 2, 1)
+        nxt = iseven(H) && iseven(W) ? _box_mipmap_even(cur, nh, nw, C) :
+              _box_mipmap_weighted(cur, nh, nw, C)
+        nxt == mip || return false
+        cur = nxt
+    end
+    return true
 end
 
 function _web_write_texture_json(io::IO, tex)
@@ -5427,6 +5483,28 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     if(a>1) gl.texParameterf(target,anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT,a);
   }
   function validTexturePayload(t){ return !!(t&&Number.isFinite(t.width)&&Number.isFinite(t.height)&&t.width>0&&t.height>0&&t.data&&t.data.length===t.width*t.height*4); }
+  // A texture's own mip levels (Texture.mipmaps, such as a KTX2 file's), which the export sends
+  // when they are not the chain generateMipmap builds, are uploaded as three.js uploads
+  // texture.mipmaps (WebGLTextures.js uploadTexture). WebGL 1 needs the chain down to 1x1, so
+  // below the last level sent each level is the 2x2 box average of the one above (in linear
+  // light when `decode` decodes sRGB bytes); three.js samples the last level there instead.
+  function uploadMipmaps(t,format,decode){
+    let w=t.width, h=t.height, level=0, last=null;
+    for(const m of t.mipmaps){
+      level++; w=Math.max(1,w>>1); h=Math.max(1,h>>1);
+      if(!m||m.width!==w||m.height!==h||!m.data||m.data.length!==w*h*4) throw new Error("Texture mipmaps are invalid");
+      last=new Uint8Array(m.data);
+      gl.texImage2D(gl.TEXTURE_2D,level,format,w,h,0,format,gl.UNSIGNED_BYTE,last);
+    }
+    if(!last) return;
+    let src=new Float32Array(w*h*4);
+    for(let i=0;i<w*h*4;i++) src[i]=(i&3)===3||!decode?last[i]/255:decode(last[i]/255);
+    while(w>1||h>1){
+      const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1), sx=w>1?2:1, sy=h>1?2:1, dst=new Float32Array(nw*nh*4), bytes=new Uint8Array(nw*nh*4);
+      for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=src[4*((sy*y+dy)*w+sx*x+dx)+c]; const v=sum/(sx*sy), k=4*(y*nw+x)+c; dst[k]=v; bytes[k]=Math.round(255*Math.min(1,Math.max(0,c===3||!decode?v:linearToSrgb(v)))); }
+      level++; gl.texImage2D(gl.TEXTURE_2D,level,format,nw,nh,0,format,gl.UNSIGNED_BYTE,bytes); src=dst; w=nw; h=nh;
+    }
+  }
   function uploadTextureData(t,tex){
     if(!validTexturePayload(t)) throw new Error("Texture payload is invalid");
     gl.bindTexture(gl.TEXTURE_2D,tex);
@@ -5436,7 +5514,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,pot?wrapMode(t.wrapS):gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,pot?wrapMode(t.wrapT):gl.CLAMP_TO_EDGE);
     const minFilter=t.minFilter||t.filter, magFilter=t.magFilter||t.filter;
-    if(pot&&usesMipmaps(minFilter)) gl.generateMipmap(gl.TEXTURE_2D);
+    if(pot&&usesMipmaps(minFilter)){ if(t.mipmaps) uploadMipmaps(t,gl.RGBA,null); else gl.generateMipmap(gl.TEXTURE_2D); }
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,minFilterMode(minFilter,pot));
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,magFilterMode(magFilter));
     applyAnisotropy(gl.TEXTURE_2D,t);
@@ -5555,18 +5633,50 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     if(!base) return null;
     const out=Object.assign({},base,{data:new Array(4*base.width*base.height).fill(255)});
     // Repacked channels need their own storage even if the source was uploaded.
-    delete out.__webglTexture;
-    for(let y=0;y<base.height;y++) for(let x=0;x<base.width;x++){
-      const dst=4*(y*base.width+x);
-      for(let k=0;k<4;k++){
-        const src=items[k];
-        if(!src) continue;
-        const sx=Math.min(src.width-1,Math.floor(x*src.width/base.width));
-        const sy=Math.min(src.height-1,Math.floor(y*src.height/base.height));
-        out.data[dst+k]=src.data[4*(sy*src.width+sx)+channels[k]];
+    delete out.__webglTexture; delete out.mipmaps;
+    packLevel(out,items.map(t=>t&&{width:t.width,height:t.height,data:t.data}),channels);
+    // When a source has its own mip levels (Texture.mipmaps), every level is packed the same way
+    // from each source's level of that depth: its own level, or the 2x2 average of the level
+    // above for a source without one, so each channel samples the levels its texture has.
+    if(items.some(t=>t&&t.mipmaps)){
+      const chains=items.map(t=>t&&[{width:t.width,height:t.height,data:t.data}].concat(ownMipChain(t)));
+      out.mipmaps=[];
+      for(let level=1,w=out.width,h=out.height;w>1||h>1;level++){
+        w=Math.max(1,w>>1); h=Math.max(1,h>>1);
+        const m={width:w,height:h,data:new Array(4*w*h).fill(255)};
+        packLevel(m,chains.map(c=>c&&c[Math.min(level,c.length-1)]),channels);
+        out.mipmaps.push(m);
       }
     }
     return out;
+  }
+  function packLevel(out,items,channels){
+    for(let y=0;y<out.height;y++) for(let x=0;x<out.width;x++){
+      const dst=4*(y*out.width+x);
+      for(let k=0;k<4;k++){
+        const src=items[k];
+        if(!src) continue;
+        const sx=Math.min(src.width-1,Math.floor(x*src.width/out.width));
+        const sy=Math.min(src.height-1,Math.floor(y*src.height/out.height));
+        out.data[dst+k]=src.data[4*(sy*src.width+sx)+channels[k]];
+      }
+    }
+  }
+  // A texture's levels below the base down to 1x1: its own levels, then 2x2 averages.
+  function ownMipChain(t){
+    const own=t.mipmaps||[], chain=[];
+    let w=t.width, h=t.height, prev=t.data;
+    while(w>1||h>1){
+      const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1);
+      let m=own[chain.length];
+      if(!m){
+        const sx=w>1?2:1, sy=h>1?2:1, data=new Array(4*nw*nh);
+        for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=prev[4*((sy*y+dy)*w+sx*x+dx)+c]; data[4*(y*nw+x)+c]=Math.round(sum/(sx*sy)); }
+        m={width:nw,height:nh,data:data};
+      }
+      chain.push(m); prev=m.data; w=nw; h=nh;
+    }
+    return chain;
   }
   function transformPoint(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13], m[2]*x+m[6]*y+m[10]*z+m[14]]; }
   function transformDir(m,p){ const x=p[0],y=p[1],z=p[2]; return [m[0]*x+m[4]*y+m[8]*z, m[1]*x+m[5]*y+m[9]*z, m[2]*x+m[6]*y+m[10]*z]; }
@@ -7025,8 +7135,8 @@ const _WEB_SRGB_TEXTURE_REWRITES = (
     "    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,t.width,t.height,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(t.data));" =>
         "    const format=srgb?srgbExt.SRGB_ALPHA_EXT:gl.RGBA;\n" *
             "    gl.texImage2D(gl.TEXTURE_2D,0,format,t.width,t.height,0,format,gl.UNSIGNED_BYTE,new Uint8Array(t.data));",
-    "if(pot&&usesMipmaps(minFilter)) gl.generateMipmap(gl.TEXTURE_2D);" =>
-        "if(pot&&usesMipmaps(minFilter)){ if(srgb) uploadSrgbMipmaps(t); else gl.generateMipmap(gl.TEXTURE_2D); }",
+    "if(pot&&usesMipmaps(minFilter)){ if(t.mipmaps) uploadMipmaps(t,gl.RGBA,null); else gl.generateMipmap(gl.TEXTURE_2D); }" =>
+        "if(pot&&usesMipmaps(minFilter)){ if(t.mipmaps) uploadMipmaps(t,format,srgb?srgbToLinear:null); else if(srgb) uploadSrgbMipmaps(t); else gl.generateMipmap(gl.TEXTURE_2D); }",
     "  const cubeTargets=" =>
         "  function makeColorTexture(t){\n" *
             "    if(!srgbUpload(t)) return makeTexture(t);\n" *
