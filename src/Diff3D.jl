@@ -98,6 +98,8 @@ include("loaders_image_formats.jl")
 include("loaders_scene_formats.jl")
 include("loaders_fbx.jl")
 include("loaders_usd.jl")
+include("loaders_ldraw.jl")
+include("loaders_vrml.jl")
 
 # ========================== Utilities and modifiers ==========================
 include("core_extra.jl")
