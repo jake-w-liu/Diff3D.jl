@@ -206,6 +206,8 @@ function _validate_webgl_export_case(case::WebGLExportCase)
         throw(ArgumentError("tone_exposure must be finite and non-negative"))
     _web_output_color_space_id(case.output_color_space)
     _web_validate_case_clipping_planes(case.clipping_planes)
+    _check_alpha_to_coverage_tree(case.scene, !isempty(case.clipping_planes))
+    foreach(_web_check_alpha_to_coverage_tracks, case.animations)
     _web_validate_camera(case.camera)
     foreach(_require_web_exportable_clip, case.animations)
     foreach(_web_validate_pivot_tracks, case.animations)
@@ -3944,6 +3946,22 @@ function _web_write_drawables_json(io::IO, root::AbstractObject3D,
     return nothing
 end
 
+# An alphaTest track that raises the alpha test of an alpha_to_coverage
+# material above 0 would reach the viewer's hard test, where three.js takes a
+# smoothstep over fwidth (the renderers raise on such a frame).
+function _web_check_alpha_to_coverage_tracks(clip::AnimationClip)
+    for tr in clip.tracks
+        tr isa NumberKeyframeTrack && tr.property === :alpha_test || continue
+        any(>(0.0), tr.values) || continue
+        hasproperty(tr.target, :material) || continue
+        mat = getproperty(tr.target, :material)
+        (mat isa AbstractMaterial ? _material_alpha_to_coverage(mat) :
+         mat isa AbstractVector && any(_material_alpha_to_coverage, mat)) &&
+            throw(ArgumentError("the WebGL export cannot animate alpha_test above 0 on an alpha_to_coverage material (clip $(repr(clip.name))): three.js takes a smoothstep over fwidth there (alphatest_fragment.glsl.js)"))
+    end
+    return nothing
+end
+
 function _web_track_property_name(prop::Symbol)
     prop === :alpha_test && return "alphaTest"
     prop === :depth_test && return "depthTest"
@@ -4821,7 +4839,8 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
                                env_map_rotation::Bool=false,
                                phong_specular_strength::Bool=false,
                                viewer_features=_WEB_NO_VIEWER_FEATURES,
-                               material_state::Bool=false)
+                               material_state::Bool=false,
+                               alpha_to_coverage::Bool=false)
     _web_validate_title(title)
     max_dir = max(1, Int(light_caps.dir))
     max_point = max(1, Int(light_caps.point))
@@ -6564,8 +6583,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
     three_tone_mapping = get(viewer_features, :three_tone_mapping, false)
     material_state &&
         (all_rewrites = (all_rewrites...,
-                         (three_tone_mapping ? _WEB_MATERIAL_STATE_THREE_TONE_REWRITES :
-                                               _WEB_MATERIAL_STATE_REWRITES)...))
+                         (alpha_to_coverage ?
+                              (three_tone_mapping ? _WEB_MATERIAL_STATE_THREE_TONE_A2C_REWRITES :
+                                                    _WEB_MATERIAL_STATE_A2C_REWRITES) :
+                              (three_tone_mapping ? _WEB_MATERIAL_STATE_THREE_TONE_REWRITES :
+                                                    _WEB_MATERIAL_STATE_REWRITES))...))
     viewer_features.light_probes &&
         (all_rewrites = (all_rewrites..., _WEB_LIGHT_PROBE_REWRITES...))
     viewer_features.shadow_settings &&
@@ -6686,7 +6708,8 @@ function _web_material_state_renders_default(mat)
            s.polygon_offset == d.polygon_offset &&
            (!s.polygon_offset || (s.polygon_offset_factor == 0 && s.polygon_offset_units == 0)) &&
            s.shadow_side === d.shadow_side && s.clip_intersection == d.clip_intersection &&
-           s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog
+           s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog &&
+           !s.alpha_to_coverage
 end
 
 # The material state the viewer applies per draw (`_WEB_MATERIAL_STATE_REWRITES`),
@@ -6715,6 +6738,7 @@ function _web_write_material_state(io::IO, mat, num_buf)
     end
     write(io, ",\"clipShadows\":", s.clip_shadows ? "true" : "false")
     write(io, ",\"clipIntersection\":", s.clip_intersection ? "true" : "false")
+    s.alpha_to_coverage && write(io, ",\"alphaToCoverage\":true")
     write(io, '}')
     return nothing
 end
@@ -7155,6 +7179,53 @@ const _WEB_MATERIAL_STATE_THREE_TONE_REWRITES = (
             "uniform float uMatToneMapped,uMatFog,uMatDither; vec3 toneMap(vec3 c){ if(uToneMapping>3&&uMatToneMapped>0.5) return threeToneMap(c*uToneExposure); c=max(c,vec3(0.0)); if(uToneMapping==0||uMatToneMapped<0.5) return c;",
     Base.tail(_WEB_MATERIAL_STATE_REWRITES)...,
 )
+
+# alphaToCoverage (WebGLState.js:786-788), for exports with such a material: the
+# material-state group with applyMaterialState and resetMaterialState extended,
+# and two more edits. Exports without one keep the group, so their page is
+# unchanged byte for byte.
+const _WEB_ALPHA_TO_COVERAGE_STATE_EDITS = (
+    "  function applyMaterialState(p,o){" =>
+        "  // alphaToCoverage on the antialiased context; an opaque one keeps the canvas alpha,\n" *
+        "  // as three.js's alpha-less drawing buffer does, while its fragment alpha (no OPAQUE\n" *
+        "  // step, WebGLPrograms.js:264) drives the sample mask.\n" *
+        "  function applyMaterialState(p,o){",
+    "if(s.colorWrite===false) gl.colorMask(false,false,false,false); " =>
+        "if(s.colorWrite===false) gl.colorMask(false,false,false,false); else if(s.alphaToCoverage&&!objectIsTransparent(o)) gl.colorMask(true,true,true,false); if(s.alphaToCoverage) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE); ",
+    "gl.polygonOffset(0,0); }\n" =>
+        "gl.polygonOffset(0,0); gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE); }\n",
+)
+
+const _WEB_ALPHA_TO_COVERAGE_EXTRA_REWRITES = (
+    # An opaque alphaToCoverage draw outputs its alpha (uOpaque 0), outside the material
+    # record so that the next draw sharing the record rewrites uOpaque.
+    "    bindObjectTextures(o,objShadows);\n    disableUnusedAttribs();" =>
+        "    if(o.materialState&&o.materialState.alphaToCoverage&&!transparent){ uniform1f(p,\"uOpaque\",0,REQUIRED); info.materialRecord=null; }\n    bindObjectTextures(o,objShadows);\n    disableUnusedAttribs();",
+    # The shadow pass approximates alphaToCoverage by alphaTest 0.5 at opacity 1
+    # (WebGLShadowMap.js:493).
+    "uniform1f(p,\"uShadowAlphaTest\",o.alphaTest||0); uniform1f(p,\"uShadowOpacity\",o.opacity==null?1:o.opacity);" =>
+        "const shadowA2c=!!(o.materialState&&o.materialState.alphaToCoverage); uniform1f(p,\"uShadowAlphaTest\",shadowA2c?0.5:(o.alphaTest||0)); uniform1f(p,\"uShadowOpacity\",shadowA2c?1:(o.opacity==null?1:o.opacity));",
+)
+
+function _web_alpha_to_coverage_variant(group)
+    for edit in _WEB_ALPHA_TO_COVERAGE_STATE_EDITS
+        hits = count(r -> last(r) isa AbstractString && occursin(first(edit), last(r)), group)
+        hits == 1 || error("viewer alphaToCoverage edit matches $hits rewrites: $(first(edit))")
+    end
+    edited = map(group) do rewrite
+        replacement = last(rewrite)
+        replacement isa AbstractString || return rewrite
+        return first(rewrite) => foldl(replace, _WEB_ALPHA_TO_COVERAGE_STATE_EDITS; init=replacement)
+    end
+    return (edited..., _WEB_ALPHA_TO_COVERAGE_EXTRA_REWRITES...)
+end
+
+const _WEB_MATERIAL_STATE_A2C_REWRITES = _web_alpha_to_coverage_variant(_WEB_MATERIAL_STATE_REWRITES)
+const _WEB_MATERIAL_STATE_THREE_TONE_A2C_REWRITES =
+    _web_alpha_to_coverage_variant(_WEB_MATERIAL_STATE_THREE_TONE_REWRITES)
+
+_web_material_slot_alpha_to_coverage(mats::AbstractVector) = any(_material_alpha_to_coverage, mats)
+_web_material_slot_alpha_to_coverage(mat) = _material_alpha_to_coverage(mat)
 
 # three.js InterpolateBezier keyframe tracks (BezierInterpolant.js), for exports
 # with a :bezier track: the same arithmetic as Julia's _bezier_component, and
@@ -7619,7 +7690,8 @@ function _webgl_html(data_json::String, title::String; light_caps=(dir=4, point=
                      viewer_features=_web_data_viewer_features(data_json))
     io = IOBuffer(sizehint=170_000 + sizeof(data_json))
     _web_write_webgl_html(io, data_json, title; light_caps, chrome, viewer_features,
-                          material_state=occursin("\"materialState\":", data_json))
+                          material_state=occursin("\"materialState\":", data_json),
+                          alpha_to_coverage=occursin("\"alphaToCoverage\":true", data_json))
     return String(take!(io))
 end
 
@@ -7683,7 +7755,9 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
                               phong_specular_strength=any(case -> _web_node_any_material(
                                   _web_phong_specular_strength, case.scene), cases),
                               viewer_features=_web_cases_viewer_features(cases),
-                              material_state=any(case -> _web_node_has_material_state(case.scene), cases))
+                              material_state=any(case -> _web_node_has_material_state(case.scene), cases),
+                              alpha_to_coverage=any(case -> _web_node_any_material(
+                                  _web_material_slot_alpha_to_coverage, case.scene), cases))
         data_inserted[] || error("WebGL HTML data insertion marker missing")
         close(io)
         if isfile(destination) && !islink(destination)

@@ -14761,7 +14761,8 @@ end
 _material_state_with_name(s::MaterialState, name::AbstractString) =
     MaterialState(name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
                   s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
-                  s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog)
+                  s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog,
+                  s.alpha_to_coverage)
 
 _gltf_copy_state(new::AbstractMaterial, old::AbstractMaterial) =
     _with_material_state(new, material_state(old))
@@ -16772,7 +16773,7 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
     end
     # glTF materials carry only their name of the three.js Material base state.
     _web_material_state_renders_default(mat) ||
-        _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering or fog) other than the default, which glTF cannot represent")
+        _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering, fog or alpha_to_coverage) other than the default, which glTF cannot represent")
     side = hasfield(T, :side) ? mat.side : :front
     side === :back &&
         _gltfx_error("back-side materials cannot be exported; glTF materials are single- or double-sided")

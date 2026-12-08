@@ -360,6 +360,13 @@ box-downsample into `rt.color`. Unlike `render_aa` (which returns an array), thi
 fills the supplied `RenderTarget`, so the renderer itself yields an AA frame.
 Pass `cache=RenderCache()` to reuse the internal high-resolution render target
 and renderer scratch buffers across frames.
+
+A material with `alpha_to_coverage` (see [`MaterialState`](@ref)) covers, of the
+⌈√samples⌉² samples of each output pixel, a number that grows with its fragment
+alpha, as GL's `SAMPLE_ALPHA_TO_COVERAGE` does under MSAA; with `samples=1` the
+frame is not multisampled and the material draws as without it. Only meshes
+apply the sample mask: an `alpha_to_coverage` material on a line, point, sprite
+or wireframe raises an `ArgumentError` here.
 """
 function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                       samples::Int=4, shading::Symbol=:flat, shadows::Bool=false,
@@ -385,7 +392,8 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
           _render_cache_msaa_target!(cache, big_w, big_h, ss)
     # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
     # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
-    # the supersampled frame takes both from the output pixel.
+    # the supersampled frame takes both from the output pixel; alpha to coverage
+    # masks the samples of each output pixel (`_coverage_keep`).
     _object_tree_has_per_pixel_state(scene) && (big = _supersampled_target(big, ss))
     render!(big, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth,
@@ -395,10 +403,13 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     return rt
 end
 
+# Alpha to coverage masks the samples of each output pixel, so it too needs the
+# supersampling factor (`_coverage_keep`).
 @noinline function _material_per_pixel_state(material::AbstractMaterial)
     state = material_state(material)
     return _material_dithers(material) ||
-           (state.polygon_offset && state.polygon_offset_factor != 0)
+           (state.polygon_offset && state.polygon_offset_factor != 0) ||
+           state.alpha_to_coverage
 end
 
 function _object_tree_has_per_pixel_state(object)
@@ -2096,6 +2107,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
                                           _geometry_attribute_for_components(geo, :lineDistance, 1) : nothing) where {C,D}
     _validate_material_parameters(material)
     rt = _material_fog_target(rt, material)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("line")
     col = _point_material_color(material, instance_color)
     linewidth = hasfield(typeof(material), :linewidth) ?
         _line_material_width(getfield(material, :linewidth)) : 1.0
@@ -2471,6 +2483,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
                                         cache::Union{Nothing,RenderCache})
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
     rt = _material_fog_target(rt, mat)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("wireframe")
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
     alpha = _primitive_blend_alpha(mat)
     blending = _blend_state(mat)
@@ -2680,6 +2693,7 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
     _validate_sprite_center(obj, "Sprite render")
     _validate_material_parameters(mat)
     rt = _material_fog_target(rt, mat)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("sprite")
     state.stamp_id += 1
     stamp_id = state.stamp_id
     tint = _material_field(mat, :color)
@@ -2939,6 +2953,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
                                 color_attribute::C=_geometry_attribute_for_components(geo, :color, 3)) where {C}
     _validate_material_parameters(material)
     rt = _material_fog_target(rt, material)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("point")
     base_color = _point_material_color(material, instance_color)
     alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
     blend = _primitive_transparent(material)
