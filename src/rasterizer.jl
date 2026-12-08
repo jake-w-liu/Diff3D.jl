@@ -2001,8 +2001,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    a2c::Val=Val(false)) where {M<:AbstractMaterial}
     # Alpha to coverage on a supersampled target: the Val(true) variant (see
     # `_coverage_on`), entered through an inference barrier.
-    a2c isa Val{false} && _coverage_active(_fragment_ops(rt.view_state)) &&
-        return Base.inferencebarrier(_render_smooth_mesh_loop!)(
+    if a2c isa Val{false} && _coverage_active(_fragment_ops(rt.view_state))
+        Base.inferencebarrier(_render_smooth_mesh_loop!)(
             rt, geo, mat, lights, proj, near, cam_pos, camera_view, mesh_shadow_fn,
             tri, clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
             ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
@@ -2011,6 +2011,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
             specular_map, glossiness_map, physical_pbr_map, ao_map, emissive_map,
             light_map, normal_scale, has_uv_maps, uv2_attr, color_attr,
             use_vertex_colors, Val(true))
+        return nothing
+    end
     blend = material_transparent(mat) || _material_forces_blending(mat)
     # Object-from-world transform for alpha_hash's object-space position.
     inv_world = _material_alpha_hash(mat) ? mat4_inverse(world_mat) : Mat4()
@@ -4327,19 +4329,36 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               ortho_dir=nothing,
                               flat_attr_tri=nothing,
                               flat_attr_clipped=nothing,
-                              flat_iw=nothing, a2c::Val=Val(false))
-    target = _material_fog_target(rt, mat)
-    # Alpha to coverage on a supersampled target: the Val(true) variant (see
-    # `_coverage_on`), entered through an inference barrier.
-    a2c isa Val{false} && _coverage_active(_fragment_ops(target.view_state)) &&
-        return Base.inferencebarrier(_rasterize_geo_flat!)(
+                              flat_iw=nothing)
+    # Alpha to coverage on a supersampled target takes the Val(true) variant of
+    # the body (see `_coverage_on`), entered through an inference barrier so a
+    # frame without it never compiles that variant. `a2c` is positional for the
+    # reason above: as a seventeenth keyword it made every Julia 1.10 call allocate.
+    # The body draws into the material's fog/fragment-op view of `rt`.
+    rt = _material_fog_target(rt, mat)
+    if _coverage_active(_fragment_ops(rt.view_state))
+        Base.inferencebarrier(_rasterize_geo_flat_body!)(
             rt, geo, world_mat, face_flip, mat, lights, proj, view, near, cam_pos,
-            tri, clipped, sx, sy, sz; alpha=alpha, stamp=stamp, stamp_id=stamp_id,
-            shadow_fn=shadow_fn, xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi, colorbuf=colorbuf,
-            clipping_planes=clipping_planes, log_depth=log_depth,
-            inv_log_far=inv_log_far, ortho_dir=ortho_dir, flat_attr_tri=flat_attr_tri,
-            flat_attr_clipped=flat_attr_clipped, flat_iw=flat_iw, a2c=Val(true))
-    rt = target
+            tri, clipped, sx, sy, sz, alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
+            ylo, yhi, colorbuf, clipping_planes, log_depth, inv_log_far, ortho_dir,
+            flat_attr_tri, flat_attr_clipped, flat_iw, Val(true))
+    else
+        _rasterize_geo_flat_body!(
+            rt, geo, world_mat, face_flip, mat, lights, proj, view, near, cam_pos,
+            tri, clipped, sx, sy, sz, alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
+            ylo, yhi, colorbuf, clipping_planes, log_depth, inv_log_far, ortho_dir,
+            flat_attr_tri, flat_attr_clipped, flat_iw, Val(false))
+    end
+    return nothing
+end
+
+function _rasterize_geo_flat_body!(rt::RenderTarget, geo, world_mat::Mat4, face_flip::Bool,
+                                   mat, lights, proj::Mat4, view::Mat4, near,
+                                   cam_pos::Vec3, tri, clipped, sx, sy, sz, alpha::Real,
+                                   stamp, stamp_id::Int, shadow_fn, xlo::Int, xhi::Int,
+                                   ylo::Int, yhi::Int, colorbuf, clipping_planes,
+                                   log_depth::Bool, inv_log_far::Float64, ortho_dir,
+                                   flat_attr_tri, flat_attr_clipped, flat_iw, a2c::Val)
     W, H = rt.width, rt.height
     modelview = view * world_mat
     blend = material_transparent(mat) || alpha < 1.0 || _material_forces_blending(mat)
