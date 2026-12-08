@@ -14960,7 +14960,13 @@ end
             color_tex = Texture(fill(0.5, 2, 2, 3); filter=:nearest, colorspace=:srgb)
             data_tex = Texture(fill(0.5, 2, 2, 3); filter=:nearest, colorspace=:linear)
             decoded = ((0.5 + 0.055) / 1.055)^2.4
-            expected = decoded * (1.0 + (0.5 - 1.0) * 0.25) * (0.5 * 0.5)
+            ao = 1.0 + (0.5 - 1.0) * 0.25
+            # three.js r186: MeshBasicMaterial's indirect diffuse is
+            # lightMap · lightMapIntensity · RECIPROCAL_PI (meshbasic.glsl.js); lit materials
+            # add lightMap · lightMapIntensity to the irradiance (lights_fragment_maps.glsl.js)
+            # and reflect it with the ambient light through BRDF_Lambert. aoMap occludes both.
+            expected = decoded * ao * (0.5 * 0.5) / π
+            lit_expected = decoded * ao * (1.0 + 0.5 * 0.5) / π
 
             basic_mat = MeshBasicMaterial(color=Color3(1.0,1.0,1.0),
                                           map=color_tex, ao_map=data_tex,
@@ -14971,7 +14977,7 @@ end
             add!(basic_scene, Mesh(PlaneGeometry(width=4.0, height=4.0), basic_mat))
             basic_rt = RenderTarget(32, 32)
             render!(basic_rt, basic_scene, cam; shading=:smooth)
-            @test isapprox(basic_rt.color[16, 16, 1], expected; atol=2e-2)
+            @test isapprox(basic_rt.color[16, 16, 1], expected; rtol=1e-9)
 
             mat = MeshLambertMaterial(color=Color3(1.0,1.0,1.0),
                                       map=color_tex, ao_map=data_tex,
@@ -14984,9 +14990,8 @@ end
             rt = RenderTarget(32, 32)
             render!(rt, scene, cam; shading=:smooth)
             # emissive_map modulates material.emissive (three.js); the default
-            # black emissive means the map adds nothing here. Lit materials
-            # answer ambient irradiance through BRDF_Lambert, hence /π.
-            @test isapprox(rt.color[16, 16, 1], expected / π; atol=2e-2)
+            # black emissive means the map adds nothing here.
+            @test isapprox(rt.color[16, 16, 1], lit_expected; rtol=1e-9)
 
             phong_mat = MeshPhongMaterial(color=Color3(1.0,1.0,1.0),
                                           specular=Color3(0.0,0.0,0.0),
@@ -15000,7 +15005,7 @@ end
             add!(phong_scene, AmbientLight(intensity=1.0))
             phong_rt = RenderTarget(32, 32)
             render!(phong_rt, phong_scene, cam; shading=:smooth)
-            @test isapprox(phong_rt.color[16, 16, 1], expected / π; atol=2e-2)
+            @test isapprox(phong_rt.color[16, 16, 1], lit_expected; rtol=1e-9)
 
             toon_mat = MeshToonMaterial(color=Color3(1.0,1.0,1.0),
                                         map=color_tex, ao_map=data_tex,
@@ -15012,7 +15017,7 @@ end
             add!(toon_scene, AmbientLight(intensity=1.0))
             toon_rt = RenderTarget(32, 32)
             render!(toon_rt, toon_scene, cam; shading=:smooth)
-            @test isapprox(toon_rt.color[16, 16, 1], expected / π; atol=2e-2)
+            @test isapprox(toon_rt.color[16, 16, 1], lit_expected; rtol=1e-9)
 
             rough_data = zeros(Float64, 2, 2, 3); rough_data[:,:,2] .= 0.95
             rough_map = Texture(rough_data; filter=:nearest, colorspace=:linear)
@@ -15044,7 +15049,9 @@ end
             add!(scene, AmbientLight(intensity=0.5))
             rt = RenderTarget(32, 32)
             render!(rt, scene, cam; shading=:smooth)
-            @test rt.color[16, 16, 1] < 0.2
+            # The uv2 texel (0.2) joins the 0.5 ambient irradiance; the primary-UV texel
+            # would give (0.5 + 1.0) / π.
+            @test isapprox(rt.color[16, 16, 1], (0.5 + 0.2) / π; rtol=1e-9)
         end
 
         @testset "texture tex_coord selects secondary UVs" begin
@@ -15339,22 +15346,33 @@ end
         end
 
         # [A:material-light-lobes] Light map (lit materials)
-        @testset "light map multiplied in" begin
+        @testset "light map adds indirect irradiance" begin
             geo = Diff3D.PlaneGeometry(width=1.0, height=1.0)
             Diff3D.compute_vertex_normals!(geo)
             dim = fill(0.5, 2, 2, 3)            # uniform 0.5 light map
-            lm = Diff3D.Texture(dim)
+            lm = Diff3D.Texture(dim; colorspace=:linear)
             m_plain = Diff3D.MeshStandardMaterial(color=Diff3D.Color3(1.0,1.0,1.0), roughness=0.8)
             m_lm    = Diff3D.MeshStandardMaterial(color=Diff3D.Color3(1.0,1.0,1.0), roughness=0.8, light_map=lm)
-            # Keep the plain result below 1 so the light map multiplies before any
-            # clamp and the exact 0.5 ratio holds (intensity 1.0 would clamp to 1.0).
             lights = Diff3D.AbstractLight[Diff3D.AmbientLight(intensity=0.5)]
             cam = Diff3D.Vec3(0.0,0.0,3.0)
             wm = Diff3D.Mat4()
             cp = Diff3D.shade_mesh_faces(geo, wm, m_plain, lights, cam)
             cl = Diff3D.shade_mesh_faces(geo, wm, m_lm, lights, cam)
-            @test cl[1].r < cp[1].r            # 0.5 light map darkens the result
-            @test isapprox(cl[1].r, cp[1].r * 0.5; rtol=1e-6)
+            # three.js r186 reflects light-map irradiance through RE_IndirectDiffuse_Physical:
+            # BRDF_Lambert · (1 - FssEss - Fms · Ems), with the DFG LUT read at
+            # (roughness 0.8, N·V 1): texels 12 and 13 of the last row of DFGLUTData.js
+            # (half floats decoded) mixed 0.7 : 0.3 by the linear filter.
+            light_map_diffuse_factor = let fab_x = 0.7 * 0.5830078125 + 0.3 * 0.4970703125,
+                                           fab_y = 0.7 * 0.00010627508163452148 +
+                                                   0.3 * 0.00009584426879882812
+                fss_ess = 0.04 * fab_x + fab_y
+                ems = 1 - (fab_x + fab_y)
+                favg = 0.04 + (1 - 0.04) * 0.047619
+                fms = fss_ess * favg / (1 - ems * favg)
+                (1 - fss_ess - fms * ems) / π
+            end
+            @test cl[1].r > cp[1].r            # the light map adds light
+            @test isapprox(cl[1].r - cp[1].r, 0.5 * light_map_diffuse_factor; rtol=1e-6)
         end
 
         @testset "light map samples secondary UVs" begin
@@ -15367,9 +15385,25 @@ end
             data[:, 2, :] .= 1.0
             lm = Diff3D.Texture(data; filter=:nearest, colorspace=:linear)
             m_lm = Diff3D.MeshStandardMaterial(color=Diff3D.Color3(1.0,1.0,1.0), roughness=0.8, light_map=lm)
+            m_plain = Diff3D.MeshStandardMaterial(color=Diff3D.Color3(1.0,1.0,1.0), roughness=0.8)
             lights = Diff3D.AbstractLight[Diff3D.AmbientLight(intensity=0.5)]
             cols = Diff3D.shade_mesh_faces(geo, Diff3D.Mat4(), m_lm, lights, Diff3D.Vec3(0.0,0.0,3.0))
-            @test cols[1].r < 0.2
+            plain = Diff3D.shade_mesh_faces(geo, Diff3D.Mat4(), m_plain, lights, Diff3D.Vec3(0.0,0.0,3.0))
+            # three.js r186 reflects light-map irradiance through RE_IndirectDiffuse_Physical:
+            # BRDF_Lambert · (1 - FssEss - Fms · Ems), with the DFG LUT read at
+            # (roughness 0.8, N·V 1): texels 12 and 13 of the last row of DFGLUTData.js
+            # (half floats decoded) mixed 0.7 : 0.3 by the linear filter.
+            light_map_diffuse_factor = let fab_x = 0.7 * 0.5830078125 + 0.3 * 0.4970703125,
+                                           fab_y = 0.7 * 0.00010627508163452148 +
+                                                   0.3 * 0.00009584426879882812
+                fss_ess = 0.04 * fab_x + fab_y
+                ems = 1 - (fab_x + fab_y)
+                favg = 0.04 + (1 - 0.04) * 0.047619
+                fms = fss_ess * favg / (1 - ems * favg)
+                (1 - fss_ess - fms * ems) / π
+            end
+            # The uv2 texel is 0.2; the primary-UV texel (1.0) would add five times as much.
+            @test isapprox(cols[1].r - plain[1].r, 0.2 * light_map_diffuse_factor; rtol=1e-6)
         end
 
         # [A:material-light-lobes] IES profiles (SpotLight/PointLight)
@@ -29302,7 +29336,7 @@ end
         ao_map_intensity=1.0, light_map=light_map,
         light_map_intensity=1.0, side=:double)
     combined_image = render_ao(combined, :smooth)
-    @test combined_image[8, 8, :] ≈ [0.25, 0.125, 0.0625]
+    @test combined_image[8, 8, :] ≈ [0.25, 0.125, 0.0625] ./ π
 
     uv2_data = zeros(Float64, 1, 2, 3)
     uv2_data[1, 1, :] .= 0.25
@@ -34344,3 +34378,4 @@ include("deepdebug_hierarchy_cost.jl")
 include("audit3c_shadow_distance_materials.jl")
 include("audit3c_scene_environment.jl")
 include("audit3c_material_maps.jl")
+include("audit3c_render_parity2.jl")
