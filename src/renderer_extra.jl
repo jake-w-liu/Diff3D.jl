@@ -4509,7 +4509,8 @@ end
 
 # Blended wireframes, pushed in `render!`'s order (instances, then meshes) and
 # sorted back to front by the same routine. Items outside the view frustum are
-# dropped as `render!` drops them by default (`frustum_cull=true`), and the
+# dropped as `render!` drops them by default (`frustum_cull=true`; not for an
+# object with `frustum_culled = false`), and the
 # sort key (bounding-sphere centre depth, then object id) is the one `render!`
 # uses, so equal-depth wireframes draw in the same order.
 function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderItem},
@@ -4529,9 +4530,10 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
         base = instanced_worlds[instanced_slot]
         geo = _instanced_geometry(im)
         center = _render_sort_center(geo, bounds_cache)
+        culled = _object_frustum_culled(im)
         for instance_index in eachindex(im.instance_matrices)
             world = base * im.instance_matrices[instance_index]
-            _mesh_in_frustum(frustum, geo, world, bounds_cache) || continue
+            culled && (_mesh_in_frustum(frustum, geo, world, bounds_cache) || continue)
             push!(items, _TransparentRenderItem(
                 _render_sort_depth(world, view, center),
                 _TRANSPARENT_INSTANCED_WIREFRAME_ITEM, instanced_slot,
@@ -4542,8 +4544,9 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
         mesh = meshes[index]
         mat = _mesh_material(mesh)
         (material_wireframe(mat) && _primitive_transparent(mat)) || continue
-        _mesh_in_frustum(frustum, _mesh_geometry(mesh), mesh_worlds[index],
-                         bounds_cache) || continue
+        _object_frustum_culled(mesh) &&
+            (_mesh_in_frustum(frustum, _mesh_geometry(mesh), mesh_worlds[index],
+                              bounds_cache) || continue)
         push!(items, _TransparentRenderItem(
             _render_sort_depth(
                 mesh_worlds[index], view,

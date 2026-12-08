@@ -71,6 +71,20 @@ const _API_TYPE_DOCS = Dict{Symbol,String}(
     Base mutable scene-graph node containing transform, visibility, parent, and
     child state. Use `add!`, `remove!`, `traverse`, and world-matrix helpers to
     manage hierarchy.
+
+    Every node has the property `frustum_culled` (three.js `Object3D.frustumCulled`,
+    a `Bool`, default `true`). `render!` and `render_msaa!` (and `render_tiled!` for
+    blended wireframes) skip the view-frustum test for a mesh, instanced mesh or
+    skinned mesh that sets it `false`, as three.js does for meshes, lines, points
+    and sprites (WebGLRenderer `projectObject`); `render!`'s `frustum_cull=false`
+    still turns culling off for every node. The CPU renderers cull with the
+    bounds of the geometry they draw this frame (posed, morphed and displaced),
+    so they never cull a visible object and the flag changes the work done, not
+    the image. Lines, points and sprites, `render_pooled!`, shadow maps,
+    `soft_render_scene` and the `save_webgl_html` viewer are never culled, and
+    `save_gltf` does not write the flag (three.js `GLTFExporter` does not). `copy!` and `clone` copy it (three.js
+    `Object3D.copy`). Assigning a value that is not a `Bool` raises an
+    `ArgumentError`.
     """,
     :Scene => """
         Scene(; background=Color3(0,0,0), fog=nothing, name="Scene",

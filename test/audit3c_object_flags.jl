@@ -1,0 +1,333 @@
+using Test, Diff3D
+
+# Per-object `frustum_culled`, `cast_shadow` and `receive_shadow` against
+# three.js r186 (src/core/Object3D.js, src/renderers/WebGLRenderer.js,
+# src/renderers/webgl/WebGLShadowMap.js). Oracle values were printed by three.js
+# r186 under Node (`import * as THREE from ".../build/three.module.js"`).
+
+const _OF = Diff3D
+
+# A user-defined node type with no Object3D state field.
+mutable struct _OFPlainNode <: AbstractObject3D
+    position::Vec3{Float64}
+    rotation::Euler{Float64}
+    scale::Vec3{Float64}
+    parent::Union{Nothing,AbstractObject3D}
+    children::Vector{AbstractObject3D}
+    visible::Bool
+end
+_OFPlainNode() = _OFPlainNode(Vec3(), Euler(), Vec3(1.0, 1.0, 1.0), nothing,
+                              AbstractObject3D[], true)
+
+function _of_skinned(geo, mat)
+    bone = Bone()
+    return _OF.SkinnedMesh(geo, mat, _OF.Skeleton([bone]),
+                           [ntuple(_ -> 1, 4) for _ in 1:geo.n_vertices],
+                           [(1.0, 0.0, 0.0, 0.0) for _ in 1:geo.n_vertices])
+end
+
+# Every built-in node type, built through its public constructor.
+function _of_all_nodes()
+    geo = BoxGeometry()
+    mat = MeshBasicMaterial()
+    return AbstractObject3D[
+        Object3D(), Scene(), Group(), Mesh(geo, mat),
+        _OF.LineObject(geo, LineBasicMaterial()), _OF.PointsObject(geo, PointsMaterial()),
+        _OF.InstancedMesh(geo, mat, 2), _OF.LineSegments(geo, LineBasicMaterial()),
+        _OF.LineLoop(geo, LineBasicMaterial()), _OF.Sprite(_OF.SpriteMaterial()),
+        _OF.LOD(), Bone(), _of_skinned(geo, mat),
+        AmbientLight(), DirectionalLight(), PointLight(), SpotLight(),
+        _OF.HemisphereLight(), _OF.RectAreaLight(), _OF.LightProbe(),
+        PerspectiveCamera(), OrthographicCamera(),
+    ]
+end
+
+# One node of each type `_of_all_nodes` builds.
+function _of_node_like(node)
+    kind = typeof(node)
+    for candidate in _of_all_nodes()
+        typeof(candidate) === kind && return candidate
+    end
+    error("no node of type $kind")
+end
+
+# A scene exercising every CPU drawing path, with copies of each drawable
+# placed outside the view frustum (behind the camera, beyond the far plane and
+# to the side) so culling has something to remove.
+function _of_scene()
+    scene = Scene()
+    add!(scene, AmbientLight(intensity=0.3))
+    sun = DirectionalLight(intensity=1.5, cast_shadow=true)
+    sun.position = Vec3(2.0, 4.0, 3.0)
+    add!(scene, sun)
+    placements = (Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 9.0), Vec3(0.0, 0.0, -40.0),
+                  Vec3(9.0, 0.0, 0.0))
+    for (k, base) in enumerate(placements)
+        lit = Mesh(SphereGeometry(radius=0.6), MeshStandardMaterial(color=Color3(0.8, 0.3, 0.2));
+                   cast_shadow=true, receive_shadow=true)
+        lit.position = base + Vec3(-1.2, 0.4, 0.0)
+        add!(scene, lit)
+        smooth = Mesh(BoxGeometry(), MeshPhongMaterial(color=Color3(0.2, 0.7, 0.3));
+                      flat_shading=false, receive_shadow=true)
+        smooth.position = base + Vec3(1.2, 0.4, 0.0)
+        add!(scene, smooth)
+        glass = Mesh(BoxGeometry(width=0.7, height=0.7, depth=0.7),
+                     MeshBasicMaterial(color=Color3(0.2, 0.3, 0.9), transparent=true, opacity=0.5))
+        glass.position = base + Vec3(0.0, 1.0, 0.5)
+        add!(scene, glass)
+        wire = Mesh(BoxGeometry(width=0.5, height=0.5, depth=0.5),
+                    MeshBasicMaterial(color=Color3(1.0, 1.0, 0.0), wireframe=true))
+        wire.position = base + Vec3(0.0, -0.8, 0.5)
+        add!(scene, wire)
+        blended_wire = Mesh(BoxGeometry(width=0.4, height=0.4, depth=0.4),
+                            MeshBasicMaterial(color=Color3(0.0, 1.0, 1.0), wireframe=true,
+                                              transparent=true, opacity=0.6))
+        blended_wire.position = base + Vec3(-0.6, -0.8, 0.5)
+        add!(scene, blended_wire)
+        inst = _OF.InstancedMesh(BoxGeometry(width=0.3, height=0.3, depth=0.3),
+                                 MeshLambertMaterial(color=Color3(0.9, 0.9, 0.9)), 3;
+                                 cast_shadow=true, receive_shadow=true)
+        for i in 1:3
+            _OF.set_instance_matrix!(inst, i, mat4_translation(0.5 * (i - 2), -0.4, 0.8))
+        end
+        inst.position = base
+        add!(scene, inst)
+        inst_glass = _OF.InstancedMesh(BoxGeometry(width=0.25, height=0.25, depth=0.25),
+                                       MeshBasicMaterial(color=Color3(1.0, 0.5, 0.0),
+                                                         transparent=true, opacity=0.4), 2)
+        for i in 1:2
+            _OF.set_instance_matrix!(inst_glass, i, mat4_translation(0.6 * (i - 1), 1.3, 0.0))
+        end
+        inst_glass.position = base
+        add!(scene, inst_glass)
+        skinned = _of_skinned(BoxGeometry(width=0.4, height=0.4, depth=0.4),
+                              MeshLambertMaterial(color=Color3(0.6, 0.2, 0.8)))
+        skinned.position = base + Vec3(0.8, -0.9, 0.3)
+        add!(scene, skinned)
+        line = _OF.LineObject(BoxGeometry(width=0.3, height=0.3, depth=0.3),
+                              LineBasicMaterial(color=Color3(1.0, 0.0, 1.0)))
+        line.position = base + Vec3(-1.6, -0.9, 0.0)
+        add!(scene, line)
+        points = _OF.PointsObject(BoxGeometry(width=0.3, height=0.3, depth=0.3),
+                                  PointsMaterial(color=Color3(1.0, 1.0, 1.0), size=3.0,
+                                                 size_attenuation=false))
+        points.position = base + Vec3(1.7, -0.9, 0.0)
+        add!(scene, points)
+        sprite = _OF.Sprite(_OF.SpriteMaterial(color=Color3(0.3, 1.0, 0.3)))
+        sprite.position = base + Vec3(0.0, 1.6, 0.0)
+        sprite.scale = Vec3(0.3, 0.3, 1.0)
+        add!(scene, sprite)
+    end
+    floor = Mesh(PlaneGeometry(width=8.0, height=8.0), MeshStandardMaterial(); receive_shadow=true)
+    floor.rotation = Euler(-pi / 2, 0.0, 0.0)
+    floor.position = Vec3(0.0, -1.3, 0.0)
+    add!(scene, floor)
+    return scene
+end
+
+function _of_camera()
+    camera = PerspectiveCamera(fov=deg2rad(50.0), aspect=1.0, near=0.5, far=30.0)
+    camera.position = Vec3(0.0, 1.0, 6.0)
+    return camera
+end
+
+_of_set_all!(scene, value::Bool) =
+    traverse(scene, node -> (node.frustum_culled = value; nothing))
+
+# Every CPU renderer's image of `scene`, keyed by entry point.
+function _of_images(scene, camera)
+    images = Dict{String,Any}()
+    for shading in (:flat, :smooth), shadows in (false, true)
+        rt = RenderTarget(48, 48)
+        render!(rt, scene, camera; shading=shading, shadows=shadows)
+        images["render! $shading $shadows"] = copy(rt.color)
+        cache = RenderCache()
+        render!(rt, scene, camera; shading=shading, shadows=shadows, cache=cache)
+        render!(rt, scene, camera; shading=shading, shadows=shadows, cache=cache)
+        images["render! cached $shading $shadows"] = copy(rt.color)
+        render!(rt, scene, camera; shading=shading, shadows=shadows, sort_objects=false)
+        images["render! unsorted $shading $shadows"] = copy(rt.color)
+        render_msaa!(rt, scene, camera; samples=4, shading=shading, shadows=shadows)
+        images["render_msaa! $shading $shadows"] = copy(rt.color)
+    end
+    rt = RenderTarget(48, 48)
+    render_pooled!(rt, scene, camera, RenderCache())
+    images["render_pooled!"] = copy(rt.color)
+    render_tiled!(rt, scene, camera; tiles=2)
+    images["render_tiled!"] = copy(rt.color)
+    render_tiled!(rt, scene, camera; tiles=2, cache=[RenderCache(), RenderCache()])
+    images["render_tiled! cached"] = copy(rt.color)
+    return images
+end
+
+@testset "frustum_culled is an Object3D property, default true" begin
+    # Object3D.js:315 (`this.frustumCulled = true`) on every node type;
+    # Node: `new THREE.<Type>().frustumCulled` is true for Object3D, Group,
+    # Mesh, Line, LineSegments, LineLoop, Points, Sprite, InstancedMesh,
+    # SkinnedMesh and PointLight.
+    for node in _of_all_nodes()
+        kind = nameof(typeof(node))
+        @test node.frustum_culled === true
+        @test :frustum_culled in propertynames(node) && hasproperty(node, :frustum_culled)
+        @test allunique(propertynames(node))
+        # Reading or assigning the default creates no out-of-line state.
+        @test getfield(node, :_object3d) === nothing
+        node.frustum_culled = true
+        @test getfield(node, :_object3d) === nothing
+        node.frustum_culled = false
+        @test node.frustum_culled === false
+        @test_throws ArgumentError (node.frustum_culled = 0)
+        @test_throws ArgumentError (node.frustum_culled = nothing)
+        @test node.frustum_culled === false
+        node.frustum_culled = true
+        @test node.frustum_culled === true
+    end
+    # A user-defined node without the state field reads the default and
+    # cannot hold another value.
+    plain = _OFPlainNode()
+    @test plain.frustum_culled === true && hasproperty(plain, :frustum_culled)
+    @test_throws ArgumentError (plain.frustum_culled = false)
+end
+
+@testset "copy! and clone carry frustum_culled" begin
+    # Object3D.copy (Object3D.js:1632) copies frustumCulled; clone is
+    # `new this.constructor().copy(this)`. Node, for every type above:
+    # o.frustumCulled = false; o.clone().frustumCulled -> false, and
+    # t.frustumCulled = false; t.copy(new Type()).frustumCulled -> true.
+    for node in _of_all_nodes()
+        node isa Scene && continue  # a Scene is never cloned into a subtree
+        node.frustum_culled = false
+        @test clone(node; recursive=false).frustum_culled === false
+        target = _of_node_like(node)
+        @test copy!(target, node; recursive=false).frustum_culled === false
+        @test copy!(target, _of_node_like(node); recursive=false).frustum_culled === true
+    end
+    scene = Scene()
+    scene.frustum_culled = false
+    @test clone(scene).frustum_culled === false
+    # A recursive clone carries each child's flag.
+    root = Group()
+    child = Mesh(BoxGeometry(), MeshBasicMaterial())
+    child.frustum_culled = false
+    add!(root, child)
+    @test only(get_children(clone(root))).frustum_culled === false
+end
+
+@testset "get_object_by_property matches frustum_culled" begin
+    # Object3D.getObjectByProperty (Object3D.js:948-967) compares `this[name]`.
+    root = Group()
+    a = Mesh(BoxGeometry(), MeshBasicMaterial())
+    b = Mesh(BoxGeometry(), MeshBasicMaterial())
+    add!(root, a)
+    add!(root, b)
+    b.frustum_culled = false
+    @test _OF.get_object_by_property(root, :frustum_culled, false) === b
+    @test _OF.get_object_by_property(root, :frustum_culled, true) === root
+    @test length(_OF.get_objects_by_property(root, :frustum_culled, true)) == 2
+    # The search creates no state.
+    @test getfield(a, :_object3d) === nothing
+end
+
+@testset "frustum_culled = false skips the culling test" begin
+    # WebGLRenderer.js:1892/1914 and WebGLShadowMap.js:526 test
+    # `! object.frustumCulled || object.intersectsFrustum(frustum)`. The CPU
+    # culling test records each tested geometry's bounds in the cache; with
+    # `sort_objects=false` nothing else does for these opaque drawables.
+    camera = _of_camera()
+    for build in (() -> Mesh(BoxGeometry(), MeshBasicMaterial()),
+                  () -> _OF.InstancedMesh(BoxGeometry(), MeshBasicMaterial(), 2),
+                  () -> _of_skinned(BoxGeometry(), MeshBasicMaterial())),
+        shading in (:flat, :smooth)
+        scene = Scene()
+        node = build()
+        node.position = Vec3(0.0, 0.0, -100.0)  # beyond the far plane
+        add!(scene, node)
+        tested(fc; frustum_cull=true) = begin
+            node.frustum_culled = fc
+            cache = RenderCache()
+            render!(RenderTarget(16, 16), scene, camera; shading=shading,
+                    sort_objects=false, frustum_cull=frustum_cull, cache=cache)
+            !isempty(cache.bound_geometries)
+        end
+        @test tested(true)
+        @test !tested(false)
+        # The global keyword still wins: frustum_cull=false culls nothing.
+        @test !tested(true; frustum_cull=false)
+    end
+    # A blended instanced mesh is culled per instance by the transparent pass.
+    scene = Scene()
+    inst = _OF.InstancedMesh(BoxGeometry(), MeshBasicMaterial(transparent=true, opacity=0.5), 2)
+    inst.position = Vec3(0.0, 0.0, -100.0)
+    add!(scene, inst)
+    for fc in (true, false)
+        inst.frustum_culled = fc
+        cache = RenderCache()
+        render!(RenderTarget(16, 16), scene, camera; cache=cache)
+        # The transparent pass records the sort centre either way; the
+        # culling test drops every instance only when it runs.
+        @test isempty(cache.transparent_items) == fc
+    end
+    # render_tiled!'s blended wireframes follow the same rule.
+    scene = Scene()
+    wire = Mesh(BoxGeometry(), MeshBasicMaterial(wireframe=true, transparent=true, opacity=0.5))
+    wire.position = Vec3(0.0, 0.0, -100.0)
+    add!(scene, wire)
+    for fc in (true, false)
+        wire.frustum_culled = fc
+        cache = RenderCache()
+        render_tiled!(RenderTarget(16, 16), scene, camera; tiles=1, cache=[cache])
+        @test isempty(cache.transparent_items) == fc
+    end
+end
+
+@testset "a skinned mesh's render proxy carries frustum_culled" begin
+    sm = _of_skinned(BoxGeometry(), MeshBasicMaterial())
+    proxy = _OF._skinned_render_mesh(sm)
+    @test proxy.frustum_culled === true && getfield(proxy, :_object3d) === nothing
+    sm.frustum_culled = false
+    proxy = _OF._skinned_render_mesh(sm)
+    @test proxy.frustum_culled === false
+    # The proxy holds its own state: the source's pivot does not reach the
+    # world-space proxy.
+    sm.pivot = Vec3(1.0, 0.0, 0.0)
+    @test _OF._update_skinned_render_mesh!(proxy, sm).pivot === nothing
+    @test proxy.frustum_culled === false
+    sm.frustum_culled = true
+    @test _OF._update_skinned_render_mesh!(proxy, sm).frustum_culled === true
+end
+
+@testset "frustum_culled never changes a CPU image" begin
+    # The CPU renderers cull with the bounds of the geometry they draw this
+    # frame, so a node that opts out of culling draws exactly what culling
+    # kept; off-screen copies of every drawable kind are in the scene.
+    camera = _of_camera()
+    scene = _of_scene()
+    culled = _of_images(scene, camera)
+    _of_set_all!(scene, false)
+    unculled = _of_images(scene, camera)
+    for (key, image) in culled
+        @test unculled[key] == image
+    end
+    # The scene draws something on every path.
+    @test all(image -> any(!iszero, image), values(culled))
+end
+
+function _of_cached_frame_allocations(rt, scene, camera, cache)
+    render!(rt, scene, camera; cache=cache)
+    return @allocated render!(rt, scene, camera; cache=cache)
+end
+
+@testset "cached frames allocate the same with frustum_culled = false" begin
+    if Base.JLOptions().opt_level > 0
+        camera = _of_camera()
+        scene = _of_scene()
+        rt = RenderTarget(48, 48)
+        cache = RenderCache()
+        _of_cached_frame_allocations(rt, scene, camera, cache)
+        culled = _of_cached_frame_allocations(rt, scene, camera, cache)
+        _of_set_all!(scene, false)
+        _of_cached_frame_allocations(rt, scene, camera, cache)
+        unculled = _of_cached_frame_allocations(rt, scene, camera, cache)
+        @test unculled <= culled
+    end
+end
