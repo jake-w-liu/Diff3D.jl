@@ -128,6 +128,8 @@ KMZLoader
 KTXLoader
 KeyframeTrack
 KnotCurve
+LDrawAsset
+LDrawLoader
 LOD
 LWOAsset
 LWOLoader
@@ -277,6 +279,8 @@ Uint8ClampedBufferAttribute
 UltraHDRLoader
 VOXLoader
 VOXMesh
+VRMLAsset
+VRMLLoader
 VTKLoader
 Vec2
 Vec3
@@ -715,6 +719,7 @@ load_jpeg
 load_kmz
 load_ktx
 load_ktx2
+load_ldraw
 load_lwo
 load_md2
 load_mdd
@@ -735,6 +740,7 @@ load_ttf
 load_ultrahdr
 load_usd
 load_vox
+load_vrml
 load_vtk
 load_wav
 load_xyz
@@ -936,6 +942,7 @@ parse_fbx
 parse_gcode
 parse_ies
 parse_kmz
+parse_ldraw
 parse_lwo
 parse_md2
 parse_mdd
@@ -943,6 +950,7 @@ parse_pdb
 parse_track_name
 parse_usd
 parse_vox
+parse_vrml
 parse_vtk
 parse_xyz
 pingpong
