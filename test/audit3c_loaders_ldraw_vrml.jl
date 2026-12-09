@@ -350,7 +350,9 @@ end
 
 @testset "LDrawLoader: loading is linear in the model" begin
     # n instances of a part made of one primitive with 12 faces and 12 lines,
-    # in n/8 steps; 8 times the instances, 8 times the work.
+    # in n/8 steps; 8 times the instances, 8 times the work. The bounds allow
+    # twice linear growth (buffers grow by doubling, so 8 times the input
+    # measured 9.2 times the bytes); quadratic work would take 64 times.
     part = "0 !LDRAW_ORG Part\n0 BFC CERTIFY CCW\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 box.dat\n"
     box = "0 !LDRAW_ORG Primitive\n0 BFC CERTIFY CCW\n" *
           join(("4 16 0 $k 0 1 $k 0 1 $(k + 1) 0 0 $(k + 1) 0\n2 24 0 $k 0 1 $k 0\n" for k in 0:11))
@@ -359,12 +361,12 @@ end
     small, large = model(500), model(4000)
     parse(t) = Diff3D.parse_ldraw(t; library=url -> get(files, url, nothing))
     @test length(parse(large).scene.children) == 4000
-    @test _ldv_allocations(() -> parse(large)) < 10 * _ldv_allocations(() -> parse(small))
+    @test _ldv_allocations(() -> parse(large)) < 16 * _ldv_allocations(() -> parse(small))
     # One part of n quads on a grid: normal smoothing and the buffers.
     flat(n) = "0 !LDRAW_ORG Part\n" * join(("4 16 $(k % 300) $(k ÷ 300) 0 $(k % 300 + 1) $(k ÷ 300) 0 " *
                                             "$(k % 300 + 1) $(k ÷ 300 + 1) 0 $(k % 300) $(k ÷ 300 + 1) 0\n" for k in 0:n-1))
     small, large = flat(2000), flat(16000)
-    @test _ldv_allocations(() -> Diff3D.parse_ldraw(large)) < 10 * _ldv_allocations(() -> Diff3D.parse_ldraw(small))
+    @test _ldv_allocations(() -> Diff3D.parse_ldraw(large)) < 16 * _ldv_allocations(() -> Diff3D.parse_ldraw(small))
 end
 
 # VRML oracle: three.js r186 VRMLLoader.parse( text, 'base/' ) under Node 26

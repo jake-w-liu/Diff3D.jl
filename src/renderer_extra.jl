@@ -2208,27 +2208,33 @@ function render_lines!(rt::RenderTarget, scene::AbstractObject3D, camera::Abstra
                        ylo::Int=1, yhi::Int=rt.height,
                        cache::Union{Nothing,RenderCache}=nothing,
                        assume_drawable::Bool=false, logarithmic_depth::Bool=false)
-    _update_scene_lods!(scene, camera)
-    (assume_drawable || _line_subtree_has_drawable(scene)) || return rt
-    proj = projection_matrix(camera)
-    view = view_matrix(camera)
-    original_target = rt
-    rt = _with_render_state(rt, _scene_render_fog(scene), view,
-                            _camera_log_depth_factor(camera, logarithmic_depth))
-    near = _camera_near(camera)
-    parent_world = _render_parent_world(scene)
-    layer_mask = _object_layer_mask(camera)
-    if cache === nothing
-        _render_lines_visible_tree!(rt, scene, proj, view, near, parent_world,
-                                    xlo, xhi, ylo, yhi, cache, nothing, 0, layer_mask)
-    else
-        stamp = _render_cache_stamp!(cache, rt.height, rt.width)
-        _render_lines_visible_tree_cached!(rt, scene, proj, view, near,
-                                           parent_world,
-                                           xlo, xhi, ylo, yhi, stamp, 0,
-                                           cache.morph_positions, layer_mask)
+    calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
+    previous_calls = _begin_material_calls!(calls)
+    try
+        _update_scene_lods!(scene, camera)
+        (assume_drawable || _line_subtree_has_drawable(scene)) || return rt
+        proj = projection_matrix(camera)
+        view = view_matrix(camera)
+        original_target = rt
+        rt = _with_render_state(rt, _scene_render_fog(scene), view,
+                                _camera_log_depth_factor(camera, logarithmic_depth))
+        near = _camera_near(camera)
+        parent_world = _render_parent_world(scene)
+        layer_mask = _object_layer_mask(camera)
+        if cache === nothing
+            _render_lines_visible_tree!(rt, scene, proj, view, near, parent_world,
+                                        xlo, xhi, ylo, yhi, cache, nothing, 0, layer_mask)
+        else
+            stamp = _render_cache_stamp!(cache, rt.height, rt.width)
+            _render_lines_visible_tree_cached!(rt, scene, proj, view, near,
+                                               parent_world,
+                                               xlo, xhi, ylo, yhi, stamp, 0,
+                                               cache.morph_positions, layer_mask)
+        end
+        return original_target
+    finally
+        _end_material_calls!(calls, previous_calls)
     end
-    return original_target
 end
 
 function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, mat::AbstractMaterial,
@@ -2882,21 +2888,27 @@ function render_sprites!(rt::RenderTarget, scene::AbstractObject3D, camera::Abst
                          ylo::Int=1, yhi::Int=rt.height,
                          cache::Union{Nothing,RenderCache}=nothing,
                          assume_drawable::Bool=false, logarithmic_depth::Bool=false)
-    _update_scene_lods!(scene, camera)
-    (assume_drawable || _sprite_subtree_has_drawable(scene)) || return rt
-    view = view_matrix(camera)
-    original_target = rt
-    rt = _with_render_state(rt, _scene_render_fog(scene), view,
-                            _camera_log_depth_factor(camera, logarithmic_depth))
-    vp = projection_matrix(camera) * view
-    W, H = rt.width, rt.height
-    state = cache === nothing ? _SpriteRenderState(nothing, 0) : cache.sprite_state
-    state.stamp = nothing
-    state.stamp_id = 0
-    _render_sprites_visible_tree!(rt, scene, camera, view, vp, W, H, clipping_planes,
-                                  _render_parent_world(scene),
-                                  xlo, xhi, ylo, yhi, cache, state)
-    return original_target
+    calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
+    previous_calls = _begin_material_calls!(calls)
+    try
+        _update_scene_lods!(scene, camera)
+        (assume_drawable || _sprite_subtree_has_drawable(scene)) || return rt
+        view = view_matrix(camera)
+        original_target = rt
+        rt = _with_render_state(rt, _scene_render_fog(scene), view,
+                                _camera_log_depth_factor(camera, logarithmic_depth))
+        vp = projection_matrix(camera) * view
+        W, H = rt.width, rt.height
+        state = cache === nothing ? _SpriteRenderState(nothing, 0) : cache.sprite_state
+        state.stamp = nothing
+        state.stamp_id = 0
+        _render_sprites_visible_tree!(rt, scene, camera, view, vp, W, H, clipping_planes,
+                                      _render_parent_world(scene),
+                                      xlo, xhi, ylo, yhi, cache, state)
+        return original_target
+    finally
+        _end_material_calls!(calls, previous_calls)
+    end
 end
 
 @inline _point_material_color(material, ::Color3) =
@@ -3136,21 +3148,27 @@ function render_points!(rt::RenderTarget, scene::AbstractObject3D, camera::Abstr
                         ylo::Int=1, yhi::Int=rt.height,
                         cache::Union{Nothing,RenderCache}=nothing,
                         assume_drawable::Bool=false, logarithmic_depth::Bool=false)
-    _update_scene_lods!(scene, camera)
-    (assume_drawable || _point_subtree_has_drawable(scene)) || return rt
-    proj = projection_matrix(camera)
-    view = view_matrix(camera)
-    original_target = rt
-    rt = _with_render_state(rt, _scene_render_fog(scene), view,
-                            _camera_log_depth_factor(camera, logarithmic_depth))
-    near = _camera_near(camera)
-    W, H = rt.width, rt.height
+    calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
+    previous_calls = _begin_material_calls!(calls)
+    try
+        _update_scene_lods!(scene, camera)
+        (assume_drawable || _point_subtree_has_drawable(scene)) || return rt
+        proj = projection_matrix(camera)
+        view = view_matrix(camera)
+        original_target = rt
+        rt = _with_render_state(rt, _scene_render_fog(scene), view,
+                                _camera_log_depth_factor(camera, logarithmic_depth))
+        near = _camera_near(camera)
+        W, H = rt.width, rt.height
 
-    _render_points_visible_tree!(rt, scene, camera, proj, view, near, W, H,
-                                 _render_parent_world(scene),
-                                 xlo, xhi, ylo, yhi,
-                                 cache === nothing ? nothing : cache.morph_positions)
-    return original_target
+        _render_points_visible_tree!(rt, scene, camera, proj, view, near, W, H,
+                                     _render_parent_world(scene),
+                                     xlo, xhi, ylo, yhi,
+                                     cache === nothing ? nothing : cache.morph_positions)
+        return original_target
+    finally
+        _end_material_calls!(calls, previous_calls)
+    end
 end
 
 # ========================== EffectComposer (post-processing) ==========================

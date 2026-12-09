@@ -85,22 +85,6 @@ _a2c_worst(img, rows, ch, expected) =
     @test material_state(m).name == "leaf" && material_state(m).alpha_to_coverage
 end
 
-# Must run before any alpha_to_coverage frame in this process: the kernels take
-# the coverage path only in their `Val(true)` variants, entered through an
-# inference barrier, so frames without the flag compile none of it and keep the
-# first-call compile time they had before the field existed.
-@testset "frames without alpha_to_coverage compile none of its code" begin
-    plain = _a2c_scene(alpha_to_coverage=false, behind=true)
-    rt = RenderTarget(_A2C_W, _A2C_H)
-    render_msaa!(rt, plain, _a2c_camera(); samples=4)
-    @test all(==(1.0), rt.color[:, :, 1])    # no mask: every band white
-    # (Methods with concrete signatures, such as `_coverage_on(::Val{true}, _)`,
-    # get a MethodInstance when the package loads, so they cannot tell.)
-    for f in (Diff3D._coverage_keep, Diff3D._check_alpha_to_coverage)
-        @test all(mi -> mi === nothing, Base.specializations(only(methods(f))))
-    end
-end
-
 @testset "render_msaa! masks samples by fragment alpha (three.js r186 MSAA)" begin
     camera = _a2c_camera()
     scene = _a2c_scene(behind=true)

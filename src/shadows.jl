@@ -1181,23 +1181,29 @@ end
 function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512,
                                    bias=nothing, pcf_radius=nothing,
                                    clipping_planes=_NO_PLANES)
-    _validate_light_object(light)
-    res = _validated_shadow_resolution(resolution)
-    meshes = filter!(_object_material_visible, collect_meshes(scene))
-    _prepare_morph_render_meshes!(meshes)
-    _append_skinned_render_meshes!(meshes, scene)
-    _prepare_displaced_render_meshes!(meshes)
-    instanced = filter!(_object_material_visible, collect_instanced(scene))
-    primitives = AbstractObject3D[]
-    primitive_worlds = Mat4{Float64}[]
-    _collect_shadow_primitives!(primitives, primitive_worlds, scene,
-                                _render_parent_world(scene))
-    depth = Matrix{Float64}(undef, res, _shadow_depth_columns(light, res, cube))
-    worlds = _WorldMatrixMemo()
-    return _compute_shadow_map_from_drawables(meshes, worlds, instanced, worlds, light,
-        depth; resolution=res, bias=bias, pcf_radius=pcf_radius,
-        clipping_planes=clipping_planes, cube=cube, primitives=primitives,
-        primitive_worlds=primitive_worlds)
+    calls = _MaterialCallTable()
+    previous_calls = _begin_material_calls!(calls)
+    try
+        _validate_light_object(light)
+        res = _validated_shadow_resolution(resolution)
+        meshes = filter!(_object_material_visible, collect_meshes(scene))
+        _prepare_morph_render_meshes!(meshes)
+        _append_skinned_render_meshes!(meshes, scene)
+        _prepare_displaced_render_meshes!(meshes)
+        instanced = filter!(_object_material_visible, collect_instanced(scene))
+        primitives = AbstractObject3D[]
+        primitive_worlds = Mat4{Float64}[]
+        _collect_shadow_primitives!(primitives, primitive_worlds, scene,
+                                    _render_parent_world(scene))
+        depth = Matrix{Float64}(undef, res, _shadow_depth_columns(light, res, cube))
+        worlds = _WorldMatrixMemo()
+        return _compute_shadow_map_from_drawables(meshes, worlds, instanced, worlds, light,
+            depth; resolution=res, bias=bias, pcf_radius=pcf_radius,
+            clipping_planes=clipping_planes, cube=cube, primitives=primitives,
+            primitive_worlds=primitive_worlds)
+    finally
+        _end_material_calls!(calls, previous_calls)
+    end
 end
 
 """

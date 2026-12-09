@@ -1,5 +1,4 @@
 using Test, Diff3D
-using Random: MersenneTwister
 
 # Oracle: three.js r186 examples/jsm/loaders run under Node v26 on the same
 # bytes these helpers generate. Numbers marked "three.js" below are what those
@@ -19,22 +18,34 @@ function _mf_returns_or_argerror(f)
     end
 end
 
+# A 64-bit linear congruential generator (Knuth's MMIX constants): `next(n)` is
+# uniform enough in 1:n for choosing mutations, and unlike a Random stream it is
+# the same on every Julia version without a test dependency.
+mutable struct _MFStream
+    state::UInt64
+end
+function _mf_next(r::_MFStream, n::Int)
+    r.state = r.state * 0x5851f42d4c957f2d + 0x14057b7ef767814f
+    return Int((r.state >> 33) % UInt64(n)) + 1
+end
+
 # Fixed-seed byte mutations of `data`: replacements, insertions, deletions and
 # truncations, each passed to `parse`.
 function _mf_fuzz(parse, data::Vector{UInt8}; seed=20261129, rounds=40)
-    rng = MersenneTwister(seed)
+    rng = _MFStream(UInt64(seed))
     ok = true
     alphabet = UInt8[codeunits(" \t\r\n{}0123456789.-+eE")..., 0x00, 0xff, 0x80]
     for _ in 1:rounds
         bytes = copy(data)
-        for _ in 1:rand(rng, 1:4)
+        for _ in 1:_mf_next(rng, 4)
             isempty(bytes) && break
-            k = rand(rng, 1:length(bytes))
-            op = rand(rng, 1:4)
+            k = _mf_next(rng, length(bytes))
+            op = _mf_next(rng, 4)
             if op == 1
-                bytes[k] = rand(rng, Bool) ? rand(rng, alphabet) : rand(rng, UInt8)
+                bytes[k] = _mf_next(rng, 2) == 1 ? alphabet[_mf_next(rng, length(alphabet))] :
+                    UInt8(_mf_next(rng, 256) - 1)
             elseif op == 2
-                insert!(bytes, k, rand(rng, alphabet))
+                insert!(bytes, k, alphabet[_mf_next(rng, length(alphabet))])
             elseif op == 3
                 deleteat!(bytes, k)
             else

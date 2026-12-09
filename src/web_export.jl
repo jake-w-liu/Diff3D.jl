@@ -219,11 +219,15 @@ function _validate_webgl_export_case(case::WebGLExportCase)
 end
 
 # Whether the viewer draws shadow maps for the scene: a light casts shadows.
-function _web_has_shadow_light(scene::Scene)
-    found = Ref(false)
-    traverse(scene, o -> (o isa Union{DirectionalLight,SpotLight,PointLight} &&
-                          o.cast_shadow && (found[] = true); nothing))
-    return found[]
+# Walks the tree as `traverse` does, without a closure over a mutable flag
+# (which allocated on every validation).
+function _web_has_shadow_light(obj::AbstractObject3D)
+    obj isa Union{DirectionalLight,SpotLight,PointLight} && obj.cast_shadow &&
+        return true
+    for child in get_children(obj)
+        _web_has_shadow_light(child) && return true
+    end
+    return false
 end
 
 # Escape `<` to its \uXXXX form so no embedded user string can trip the HTML
