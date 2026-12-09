@@ -1,5 +1,102 @@
 # Changelog
 
+## 2.1.0
+
+A feature and performance release. 2.1 adds most of the three.js r186 example
+loaders, exporters, addons and core members that 2.0 lacked, follows three.js
+in several more shading details, and reworks how the CPU renderer compiles and
+schedules a frame. Exported 2.0 names and signatures still work. The changes
+that alter rendered pixels are listed under *Behavior changes*.
+
+### Performance
+
+- A frame compiles only the materials, texture-map combinations and primitive
+  kinds the scene draws: material kernels are reached through one run-time
+  dispatch whose arguments travel in a reused slot, so the dispatch allocates
+  nothing. Before this rework the first `render!` of the 2.1 development
+  branch inferred every material against every map combination (403 s for one
+  Lambert plane on Julia 1.13.4).
+- PrecompileTools caches the common render paths (Basic, Lambert, Phong,
+  Standard and Physical materials, with and without a colour map, flat and
+  smooth, cached and not). The first `render!` of a Lambert plane after
+  `using Diff3D` takes under a second on Julia 1.10 and 1.13; precompiling the
+  package takes longer. Set the PrecompileTools preference
+  `precompile_workload = false` to skip the workload.
+- With more than one Julia thread, `render!` draws its opaque per-pixel meshes
+  in row bands across threads, with images identical to a serial pass. On a
+  512x512 target with 8 threads, a smooth Lambert sphere renders in 4.6 ms
+  instead of 21.3 ms and a Standard sphere with three maps in 11.3 ms instead
+  of 40.9 ms. `threaded=false` keeps the serial pass.
+- Cached `render!` frames (`cache=RenderCache()`) allocate nothing for every
+  built-in material with and without maps, flat and smooth.
+- `render_tiled!` shades and projects flat geometry once per frame for all
+  bands, and bounds its record storage by recording in windows.
+
+### Behavior changes
+
+- Normal maps use three.js r186 tangent frames: the tangent attribute or
+  `getTangentFrame`'s cotangent frame, on front and back faces.
+- Smooth Standard and Physical shading includes three.js `geometryRoughness`.
+- Wireframes of lit materials and of `MeshNormalMaterial` are shaded with the
+  material's lighting, on the CPU and in the exported viewer.
+- `MeshDepthMaterial` encodes perspective depth as three.js does;
+  `MeshDepthMaterial` and `MeshNormalMaterial` ignore scene fog.
+- `MeshBasicMaterial` environment maps reflect per vertex; the default
+  `MeshToonMaterial` takes three.js's two-tone gradient on the CPU.
+- Light maps add to indirect irradiance; Lambert and Phong take the scene
+  environment.
+- `render_pooled!` and `render_tiled!` honour material clipping planes and
+  draw opaque meshes in `render!`'s sorted order.
+- The exported viewer applies fog after tone mapping and output encoding and
+  decodes sRGB textures before filtering when the browser has `EXT_sRGB`.
+
+### Materials, lights and rendering
+
+- Three.js `Material` base state (`MaterialState`: blending, depth and stencil
+  state, polygon offset, dithering, `alpha_to_coverage`, and more) on every
+  material; `alpha_to_coverage` masks samples in `render_msaa!`.
+- `ShadowMaterial`, `MeshDistanceMaterial`, `alphaHash`, bump maps,
+  displacement maps, CPU light maps, `specular_map` for Basic and Lambert,
+  environment maps for Basic, Lambert and Phong, `env_map_rotation`, and
+  wireframes for Standard, Physical, Toon and Normal materials.
+- `Scene.environment` with `environment_intensity` and `environment_rotation`;
+  `Texture` and `CubeTexture` scene backgrounds with three.js PMREM blurring.
+- Lines, points and line/point `InstancedMesh`es cast shadows; sprites, lines
+  and points carry `cast_shadow` and `receive_shadow`; every node has
+  `frustum_culled`.
+- Cineon, ACES Filmic, AgX and Neutral tone mappings; the ColorManagement
+  colour-space registry; `SphericalHarmonics3` and SH9 `LightProbe` lighting.
+
+### Loaders and exporters
+
+- New loaders ported from three.js r186: FBX, Collada (with kinematics), USD
+  (USDA, USDC, USDZ) and `save_usdz`, 3MF, AMF, VTK, LightWave LWO, 3DS, KMZ,
+  MD2, MDD, BVH, PDB, VOX, G-code, LDraw, VRML, TIFF, KTX, KTX2 mip chains with
+  Zstandard supercompression, Ultra HDR, cube textures and HDR cube textures,
+  and multi-part, deep, luminance-chroma and DWA OpenEXR files; `save_exr`.
+- glTF: `EXT_meshopt_compression`/`KHR_meshopt_compression` with pure-Julia
+  meshopt decoders, `structure=:threejs` for GLTFLoader's node structure,
+  extra UV sets, and an `ArgumentError` naming the JSON path of a wrongly typed
+  value.
+- Scene loaders can skip texture files that do not exist (`MissingTexture`).
+
+### Scene graph, math and animation
+
+- The `Object3D` members 2.0 lacked: `uuid`, `user_data`, `animations`, `up`,
+  `pivot`, layers on lights and cameras, matrix application, and the three.js
+  event API on objects and controls.
+- `Box2`, `Mat2`, `FrustumArray`, `OBB`, `Octree`, `Capsule`, `ConvexHull`,
+  and the Vector, Matrix, Quaternion, Euler, Plane, Sphere, Triangle, Color and
+  MathUtils members 2.0 lacked.
+- Animation: `AnimationObjectGroup`, name-based track binding against a root,
+  Bezier, boolean and string keyframe tracks, the public interpolants, mixer
+  events and cache management, and three.js JSON for tracks and clips.
+- Addons: `ArcballControls`, `CCDIKSolver`, `SkeletonUtils`, `MarchingCubes`,
+  `LoftGeometry`, `SelectionBox`, `MeshSurfaceSampler`, `SimplexNoise`,
+  `ImprovedNoise`, `Lut`, the simplify, edge-split and tessellate modifiers,
+  and the BufferGeometry, Geometry, Camera, Scene, Shape, Texture and Image
+  utilities.
+
 ## 2.0.0
 
 A major release: the result of a full audit of every subsystem against
