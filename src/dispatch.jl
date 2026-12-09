@@ -131,13 +131,10 @@ function _install_material_calls!(table::_MaterialCallTable)
     return previous
 end
 
+# The key is overwritten, never deleted: each `delete!` leaves a tombstone in the
+# task's `IdDict`, which then rehashes (and allocates) every few dozen frames.
 function _restore_material_calls!(previous)
-    tls = task_local_storage()
-    if previous === nothing
-        delete!(tls, _MATERIAL_CALLS_KEY)
-    else
-        tls[_MATERIAL_CALLS_KEY] = previous
-    end
+    task_local_storage()[_MATERIAL_CALLS_KEY] = previous
     return nothing
 end
 

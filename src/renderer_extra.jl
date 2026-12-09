@@ -2373,6 +2373,52 @@ end
     return nothing
 end
 
+# One primitive object of a frame (a sprite, a line, points, or an InstancedMesh
+# drawn as lines or points), called through `_dispatch_refs` so each kind's
+# drawer compiles only when a scene contains it.
+function _draw_primitive_object!(object::Sprite, args)
+    (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
+     cache, sprite_state, primitive_stamp) = args
+    fill!(primitive_stamp, 0)
+    sprite_state.stamp = primitive_stamp
+    sprite_state.stamp_id = 0
+    _draw_sprite_object!(rt, object, world, camera, view, vp, W, H, clipping_planes, xlo,
+                         xhi, ylo, yhi, cache, sprite_state)
+    return nothing
+end
+
+function _draw_primitive_object!(object::Union{LineObject,LineSegments,LineLoop}, args)
+    (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
+     cache, sprite_state, primitive_stamp) = args
+    fill!(primitive_stamp, 0)
+    _draw_line_object!(rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
+                       primitive_stamp, 0,
+                       cache === nothing ? nothing : cache.morph_positions)
+    return nothing
+end
+
+function _draw_primitive_object!(object::PointsObject, args)
+    (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
+     cache, sprite_state, primitive_stamp) = args
+    _draw_points_object!(rt, object, world, camera, proj, view, near, W, H, xlo, xhi, ylo,
+                         yhi, cache === nothing ? nothing : cache.morph_positions)
+    return nothing
+end
+
+function _draw_primitive_object!(object::InstancedMesh, args)
+    (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
+     cache, sprite_state, primitive_stamp) = args
+    if _instanced_line_drawable(object)
+        fill!(primitive_stamp, 0)
+        _draw_instanced_lines!(rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
+                               primitive_stamp, 0)
+    else
+        _draw_instanced_points!(rt, object, world, camera, proj, view, near, W, H, xlo,
+                                xhi, ylo, yhi)
+    end
+    return nothing
+end
+
 function _draw_sprite_object!(rt::RenderTarget, obj::Sprite, world::Mat4,
                               camera::AbstractCamera, view::Mat4, vp::Mat4,
                               W::Int, H::Int, clipping_planes, xlo::Int, xhi::Int,

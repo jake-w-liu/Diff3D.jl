@@ -2520,37 +2520,11 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
             _render_primitive_blends(object) && continue
             _in_render_order_bucket(object, order_keys, order_bucket, order_count) ||
                 continue
-            world = primitive_worlds[primitive_index]
-            if object isa Sprite
-                fill!(primitive_stamp, 0)
-                sprite_state.stamp = primitive_stamp
-                sprite_state.stamp_id = 0
-                _draw_sprite_object!(
-                    rt, object, world, camera, view, vp, W, H,
-                    clipping_planes, xlo, xhi, ylo, yhi, cache,
-                    sprite_state)
-            elseif object isa LineObject || object isa LineSegments ||
-                   object isa LineLoop
-                fill!(primitive_stamp, 0)
-                _draw_line_object!(
-                    rt, object, world, proj, view, near,
-                    xlo, xhi, ylo, yhi, primitive_stamp, 0,
-                    cache === nothing ? nothing : cache.morph_positions)
-            elseif object isa PointsObject
-                _draw_points_object!(
-                    rt, object, world, camera, proj, view, near,
-                    W, H, xlo, xhi, ylo, yhi,
-                    cache === nothing ? nothing : cache.morph_positions)
-            elseif object isa InstancedMesh && _instanced_line_drawable(object)
-                fill!(primitive_stamp, 0)
-                _draw_instanced_lines!(
-                    rt, object, world, proj, view, near,
-                    xlo, xhi, ylo, yhi, primitive_stamp, 0)
-            else
-                _draw_instanced_points!(
-                    rt, object::InstancedMesh, world, camera, proj, view,
-                    near, W, H, xlo, xhi, ylo, yhi)
-            end
+            _dispatch_refs(_draw_primitive_object!,
+                           (rt, primitive_worlds[primitive_index], camera, proj, view, vp,
+                            near, W, H, clipping_planes, xlo, xhi, ylo, yhi, cache,
+                            sprite_state, primitive_stamp),
+                           object)
         end
     end
 
@@ -2750,31 +2724,15 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                 _render_wireframe_mesh_from_mesh!(
                     rt, mesh, wireframe_worlds[item.object_index],
                     proj, view, near, xlo, xhi, ylo, yhi, cache)
-            elseif item.kind == _TRANSPARENT_SPRITE_ITEM
-                fill!(primitive_stamp, 0)
-                sprite_state.stamp = primitive_stamp
-                sprite_state.stamp_id = 0
+            elseif item.kind == _TRANSPARENT_SPRITE_ITEM ||
+                   item.kind == _TRANSPARENT_LINE_ITEM ||
+                   item.kind == _TRANSPARENT_POINT_ITEM
                 primitive_index = item.object_index
-                _draw_sprite_object!(
-                    rt, primitives[primitive_index]::Sprite,
-                    primitive_worlds[primitive_index], camera, view, vp,
-                    W, H, clipping_planes, xlo, xhi, ylo, yhi,
-                    cache, sprite_state)
-            elseif item.kind == _TRANSPARENT_LINE_ITEM
-                fill!(primitive_stamp, 0)
-                primitive_index = item.object_index
-                _draw_line_object!(
-                    rt, primitives[primitive_index],
-                    primitive_worlds[primitive_index], proj, view, near,
-                    xlo, xhi, ylo, yhi, primitive_stamp, 0,
-                    cache === nothing ? nothing : cache.morph_positions)
-            elseif item.kind == _TRANSPARENT_POINT_ITEM
-                primitive_index = item.object_index
-                _draw_points_object!(
-                    rt, primitives[primitive_index]::PointsObject,
-                    primitive_worlds[primitive_index], camera, proj, view,
-                    near, W, H, xlo, xhi, ylo, yhi,
-                    cache === nothing ? nothing : cache.morph_positions)
+                _dispatch_refs(_draw_primitive_object!,
+                               (rt, primitive_worlds[primitive_index], camera, proj, view,
+                                vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi, cache,
+                                sprite_state, primitive_stamp),
+                               primitives[primitive_index])
             elseif item.kind == _TRANSPARENT_INSTANCED_LINE_ITEM
                 fill!(primitive_stamp, 0)
                 primitive_index = item.object_index

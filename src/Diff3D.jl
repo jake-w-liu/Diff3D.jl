@@ -22,6 +22,7 @@ using LinearAlgebra: norm as la_norm, dot as la_dot, cross as la_cross,
                      pinv as la_pinv
 using Printf
 using ForwardDiff
+using PrecompileTools: @setup_workload, @compile_workload
 
 # ========================== Math ==========================
 include("math.jl")
@@ -109,6 +110,9 @@ include("modifiers.jl")
 
 # ========================== API documentation ==========================
 include("docs.jl")
+
+# ========================== Precompile workload ==========================
+include("precompile.jl")
 
 # ========================== Exports ==========================
 export
