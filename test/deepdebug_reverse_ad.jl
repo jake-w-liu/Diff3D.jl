@@ -128,7 +128,9 @@ end
     total(g) = g[1] + g[2]
     for counterclockwise in (true, false)
         f = p -> coverage(p, counterclockwise)
-        @test f([0.0, 0.0]) == coverage([0.0, 0.0], !counterclockwise)
+        # The winding only reorders the edge arithmetic: equal to rounding
+        # (x86 runners differ in the last bit).
+        @test f([0.0, 0.0]) ≈ coverage([0.0, 0.0], !counterclockwise) rtol = 1e-14
         # Just left of zero the on-edge pixels are strictly inside the triangle.
         interior = total(reverse_gradient(f, [-1e-12, -1e-12]))
         exterior = total(reverse_gradient(f, [1e-12, 1e-12]))

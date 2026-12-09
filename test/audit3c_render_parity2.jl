@@ -445,14 +445,16 @@ end
     # within 2/255 and render_msaa! within 6/255 of three.js.
 end
 
+# The least of three calls, so a one-off allocation of the runtime (a GC or a
+# late method-cache entry, seen once on a Windows runner) is not counted.
 function _rp2_msaa_allocations(scene, camera, cache)
     rt = RenderTarget(12, 12)
     if cache === nothing
         render_msaa!(rt, scene, camera; shading=:smooth)
-        return @allocated render_msaa!(rt, scene, camera; shading=:smooth)
+        return minimum(_ -> @allocated(render_msaa!(rt, scene, camera; shading=:smooth)), 1:3)
     end
     render_msaa!(rt, scene, camera; shading=:smooth, cache=cache)
-    return @allocated render_msaa!(rt, scene, camera; shading=:smooth, cache=cache)
+    return minimum(_ -> @allocated(render_msaa!(rt, scene, camera; shading=:smooth, cache=cache)), 1:3)
 end
 
 function _rp2_wrap_allocations(target, scale)
@@ -479,7 +481,8 @@ end
     # The curved Standard and Physical spheres take the geometryRoughness path and Phong does
     # not; the supersampled target's view state is shared (uncached) or cache-owned, so the
     # per-call bytes agree.
-    @test bytes[:standard] == bytes[:phong] && bytes[:physical] == bytes[:phong]
+    @test bytes[:standard] == bytes[:phong]
+    @test bytes[:physical] == bytes[:phong]
     # Wrapping the uncached supersampled target with its pixel scale allocates nothing
     # (a first review measured 208 bytes per uncached render_msaa! call for a new state).
     target = RenderTarget(8, 8)

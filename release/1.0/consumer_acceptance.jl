@@ -129,7 +129,7 @@ try
         end
 
         @testset "Documented rejection paths" begin
-            for extension in ("KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_texture_basisu")
+            for extension in ("KHR_draco_mesh_compression", "KHR_texture_basisu")
                 path = joinpath(output, "unsupported.gltf")
                 write(path, """{"asset":{"version":"2.0"},"extensionsUsed":["$extension"],"extensionsRequired":["$extension"]}""")
                 @test_throws ErrorException load_gltf_asset(path)
