@@ -812,9 +812,13 @@ end
     for hostile in ("<a " * "="^2_000_000 * ">", "<a>" * "<>"^1_000_000 * "</a>",
                     "<a>" * "<>x"^700_000 * "</a>")
         @test_throws ArgumentError parse_once(hostile)
-        bytes = @allocated try
-            parse_once(hostile)
-        catch
+        # The least of three measurements: one full-suite run counted 12.6 MB
+        # more in a single sample than the parse allocates (21.7 MB here).
+        bytes = minimum(1:3) do _
+            @allocated try
+                parse_once(hostile)
+            catch
+            end
         end
         @test bytes < 16 * sizeof(hostile)
     end
