@@ -3636,13 +3636,26 @@ function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading,
     for (instanced_slot, im) in pairs(instanced)
         _instanced_triangle_drawable(im) || continue
         _in_render_order_bucket(im, order_keys, order_bucket, order_count) || continue
-        _render_opaque_instanced_split!(
-            _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
-            instanced_slot, shading, lights, proj, view, near, camera_position,
-            shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
-            smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
-            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-            _object_frustum_culled(im) ? frustum : nothing, bounds_cache)
+        # Two calls, each with a concretely typed frustum argument: passing
+        # `culled ? frustum : nothing` (a Union) allocated 784 bytes per
+        # instanced mesh per frame on Julia 1.10.
+        if _object_frustum_culled(im)
+            _render_opaque_instanced_split!(
+                _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+                instanced_slot, shading, lights, proj, view, near, camera_position,
+                shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+                smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                frustum, bounds_cache)
+        else
+            _render_opaque_instanced_split!(
+                _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+                instanced_slot, shading, lights, proj, view, near, camera_position,
+                shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+                smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                nothing, bounds_cache)
+        end
     end
     return nothing
 end

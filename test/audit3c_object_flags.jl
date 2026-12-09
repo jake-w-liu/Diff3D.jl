@@ -530,3 +530,44 @@ end
     @test isfile(path)
     rm(path; force=true)
 end
+
+function _of_instanced_frame_allocations(rt, scene, camera, cache; kw...)
+    render!(rt, scene, camera; cache=cache, kw...)
+    render!(rt, scene, camera; cache=cache, kw...)
+    return minimum(_ -> (@allocated render!(rt, scene, camera; cache=cache, kw...)), 1:3)
+end
+
+@testset "an instanced mesh adds no per-frame allocation for either frustum_culled" begin
+    # Passing `frustum_culled ? frustum : nothing` to the opaque instanced
+    # draw allocated 784 bytes per InstancedMesh per cached frame on Julia
+    # 1.10 (64 -> 848 bytes flat, 352 -> 1136 smooth with shadows), where
+    # release-2.1 adds nothing over a scene without the instanced mesh.
+    if Base.JLOptions().opt_level > 0
+        camera = _of_camera()
+        rt = RenderTarget(32, 32)
+        lit_scene() = begin
+            scene = Scene()
+            add!(scene, AmbientLight(intensity=0.4))
+            sun = DirectionalLight(cast_shadow=true)
+            sun.position = Vec3(1.0, 4.0, 2.0)
+            add!(scene, sun)
+            scene
+        end
+        empty_scene = lit_scene()
+        for kw in ((;), (shading=:smooth, shadows=true))
+            reference = _of_instanced_frame_allocations(rt, empty_scene, camera, RenderCache(); kw...)
+            for culled in (true, false)
+                scene = lit_scene()
+                im = _OF.InstancedMesh(BoxGeometry(width=0.3, height=0.3, depth=0.3),
+                                       MeshLambertMaterial(), 4)
+                for i in 1:4
+                    _OF.set_instance_matrix!(im, i, mat4_translation(0.5 * i - 1.0, 0.0, 0.0))
+                end
+                im.frustum_culled = culled
+                add!(scene, im)
+                @test _of_instanced_frame_allocations(rt, scene, camera, RenderCache(); kw...) <=
+                      reference
+            end
+        end
+    end
+end
