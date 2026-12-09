@@ -4651,7 +4651,8 @@ end
         @test occursin("\"name\":\"export_wireframe\"", html)
         @test occursin(r"\"name\":\"export_wireframe\".*\"mode\":\"lines\"", html)
         @test occursin("\"name\":\"export_phong_wireframe\"", html)
-        @test occursin(r"\"name\":\"export_phong_wireframe\".*\"mode\":\"lines\"", html)
+        # A lit wireframe is drawn by the mesh program as GL lines (`_wireframe_shaded`).
+        @test occursin("\"name\":\"export_phong_wireframe\",\"mode\":\"triangles\",\"wireframe\":true", html)
         @test occursin("\"name\":\"export_matcap_wireframe\"", html)
         @test occursin(r"\"name\":\"export_matcap_wireframe\".*\"mode\":\"lines\"", html)
         @test occursin("\"name\":\"export_depth_wireframe\"", html)
@@ -11862,12 +11863,13 @@ end
         toon_zero_scale = shade_mesh_faces(geo, wm, mk_toon(tiltmap; scale=0.0), light, campos)
         @test toon_zero_scale[1].r ≈ toon_base[1].r atol=1e-9
         n0 = Vec3(0.0, 0.0, 1.0)
-        n_half = Diff3D._apply_normal_map(n0, tiltmap, 0.5, 0.5,
-                                         Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0), Vec3(-1.0,1.0,0.0),
-                                         (0.0,0.0), (1.0,0.0), (0.0,1.0), 0.5)
-        n_full = Diff3D._apply_normal_map(n0, tiltmap, 0.5, 0.5,
-                                         Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0), Vec3(-1.0,1.0,0.0),
-                                         (0.0,0.0), (1.0,0.0), (0.0,1.0), 1.0)
+        # The r186 cotangent frame every CPU path uses (normalmap_pars_fragment.glsl.js
+        # getTangentFrame); normalScale scales mapN.xy (normal_fragment_maps.glsl.js:31).
+        tilt_seed = Diff3D._cotangent_frame_seed(Vec3(-1.0,-1.0,0.0), Vec3(1.0,-1.0,0.0),
+                                                 Vec3(-1.0,1.0,0.0), (0.0,0.0), (1.0,0.0),
+                                                 (0.0,1.0))
+        n_half = Diff3D._apply_normal_map_cotangent(n0, tiltmap, 0.5, 0.5, tilt_seed, 1.0, 0.5)
+        n_full = Diff3D._apply_normal_map_cotangent(n0, tiltmap, 0.5, 0.5, tilt_seed, 1.0, 1.0)
         @test dot(n_half, n0) > dot(n_full, n0)
         # Roughness map overrides the material roughness per face (PBR result moves).
         rmap = DataTexture(fill(0.9, 4, 4, 3))
@@ -17334,6 +17336,10 @@ end
             @test wf_rt.color[32, 32, 3] ≈ 1.0 atol=1e-12
             @test maximum(@view wf_rt.color[:, :, 1]) > 0.9
             phong_wf_scene = Scene(background=Color3(0.0, 0.0, 1.0))
+            # A lit wireframe takes the material's lighting, irradiance times
+            # BRDF_Lambert (lights_phong_pars_fragment.glsl.js:24-26), so an
+            # ambient light of intensity pi gives its red edges their full colour.
+            add!(phong_wf_scene, AmbientLight(intensity=pi))
             add!(phong_wf_scene, Mesh(wf_geo,
                                       MeshPhongMaterial(color=Color3(1.0, 0.0, 0.0),
                                                         wireframe=true, side=:double)))
@@ -18573,39 +18579,40 @@ end
         @test tone_map_reinhard([Inf])[1] == 1.0
         @test tone_map_reinhard([1.0])[1] == 0.5
 
-        # Normal-map bitangent handedness follows UV winding; a flat texel
-        # (0.5,0.5,1.0) must preserve the face normal for either winding.
-        let data = zeros(Float64, 2, 2, 4)
+        # Normal-map frame handedness follows the UV winding; a flat texel
+        # (0.5,0.5,1.0) must preserve the face normal for either winding. getTangentFrame
+        # (normalmap_pars_fragment.glsl.js:20-40) of the triangle (0,0,0), (1,0,0),
+        # (0,1,0) about N = +z: with u along x and v along y, T = +x and B = +y; with the
+        # UVs swapped (mirrored), T = +y and B = +x. Degenerate UVs give det = 0, scale 0,
+        # so tbn·mapN = mapN.z·N keeps the normal.
+        let data = zeros(Float64, 2, 2, 4), tilt = zeros(Float64, 2, 2, 4)
             data[:, :, 1] .= 0.5; data[:, :, 2] .= 0.5
             data[:, :, 3] .= 1.0; data[:, :, 4] .= 1.0
+            tilt[:, :, 1] .= 0.8; tilt[:, :, 2] .= 0.35
+            tilt[:, :, 3] .= 0.9; tilt[:, :, 4] .= 1.0
             flat = DataTexture(data)
+            tilted = DataTexture(tilt)
             fn = Vec3(0.0, 0.0, 1.0)
             p1 = Vec3(0.0, 0.0, 0.0); p2 = Vec3(1.0, 0.0, 0.0); p3 = Vec3(0.0, 1.0, 0.0)
-            r_ccw = Diff3D._apply_normal_map(fn, flat, 0.5, 0.5, p1, p2, p3,
-                                             (0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
-            r_cw = Diff3D._apply_normal_map(fn, flat, 0.5, 0.5, p1, p2, p3,
-                                            (0.0, 0.0), (0.0, 1.0), (1.0, 0.0))
+            seed_ccw = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (1.0, 0.0),
+                                                    (0.0, 1.0))
+            seed_cw = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (0.0, 1.0),
+                                                   (1.0, 0.0))
+            r_ccw = Diff3D._apply_normal_map_cotangent(fn, flat, 0.5, 0.5, seed_ccw, 1.0, 1.0)
+            r_cw = Diff3D._apply_normal_map_cotangent(fn, flat, 0.5, 0.5, seed_cw, 1.0, 1.0)
             @test isapprox(r_ccw.z, 1.0; atol = 1e-9)
             @test isapprox(r_cw.z, 1.0; atol = 1e-9)
-            ok_ccw, tangent_ccw, handedness_ccw =
-                Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                (0.0, 0.0), (1.0, 0.0),
-                                                (0.0, 1.0))
-            ok_cw, _, handedness_cw =
-                Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                (0.0, 0.0), (0.0, 1.0),
-                                                (1.0, 0.0))
-            @test ok_ccw && ok_cw
-            @test handedness_ccw == 1.0
-            @test handedness_cw == -1.0
-            @test Diff3D._apply_normal_map_tangent_seed(fn, flat, 0.5, 0.5,
-                                                        tangent_ccw,
-                                                        handedness_ccw) == r_ccw
-            bad_ok, _, _ = Diff3D._normal_map_tangent_seed(p1, p2, p3,
-                                                           (0.0, 0.0),
-                                                           (0.0, 0.0),
-                                                           (0.0, 0.0))
-            @test !bad_ok
+            m = (2 * 0.8 - 1, 2 * 0.35 - 1, 2 * 0.9 - 1)
+            @test norm(Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, seed_ccw,
+                                                          1.0, 1.0) -
+                       normalize(Vec3(m...))) < 1e-12
+            @test norm(Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, seed_cw,
+                                                          1.0, 1.0) -
+                       normalize(Vec3(m[2], m[1], m[3]))) < 1e-12
+            bad_seed = Diff3D._cotangent_frame_seed(p1, p2, p3, (0.0, 0.0), (0.0, 0.0),
+                                                    (0.0, 0.0))
+            @test Diff3D._apply_normal_map_cotangent(fn, tilted, 0.5, 0.5, bad_seed, 1.0,
+                                                     1.0) == fn
         end
 
         # transform_geometry must deepcopy custom attributes (copy(Dict) aliased
@@ -23393,20 +23400,28 @@ end
     end
 
     @testset "fresh audit round 148 fixes" begin
+        # Extreme finite positions and UVs: the cotangent frame seed rescales by powers of
+        # two, so the frame stays finite. u = x + y and v = x - y (scaled), so
+        # getTangentFrame gives T = (1, 1, 0)/sqrt(2) and B = (1, -1, 0)/sqrt(2) about +z.
         largest = floatmax(Float64)
-        ok, tangent, handedness =
-            Diff3D._normal_map_tangent_seed(
-                Vec3(0.0, 0.0, 0.0),
-                Vec3(largest, 0.0, 0.0),
-                Vec3(0.0, largest, 0.0),
-                (0.0, 0.0),
-                (largest, largest),
-                (largest, -largest))
-        @test ok
-        @test norm(
-            tangent - normalize(Vec3(1.0, 1.0, 0.0))) < 1e-15
-        @test handedness == -1.0
-        @test_opt_alloc 0 Diff3D._normal_map_tangent_seed(
+        seed = Diff3D._cotangent_frame_seed(
+            Vec3(0.0, 0.0, 0.0),
+            Vec3(largest, 0.0, 0.0),
+            Vec3(0.0, largest, 0.0),
+            (0.0, 0.0),
+            (largest, largest),
+            (largest, -largest))
+        @test all(isfinite, (seed[1].x, seed[1].y, seed[2].x, seed[2].y,
+                             seed[3], seed[4], seed[5], seed[6]))
+        tilt = DataTexture(cat(fill(0.8, 2, 2), fill(0.35, 2, 2), fill(0.9, 2, 2);
+                               dims=3); colorspace=:linear)
+        m = (2 * 0.8 - 1, 2 * 0.35 - 1, 2 * 0.9 - 1)
+        expected = normalize(Vec3(1.0, 1.0, 0.0) * (m[1] / sqrt(2)) +
+                             Vec3(1.0, -1.0, 0.0) * (m[2] / sqrt(2)) +
+                             Vec3(0.0, 0.0, m[3]))
+        @test norm(Diff3D._apply_normal_map_cotangent(Vec3(0.0, 0.0, 1.0), tilt, 0.5, 0.5,
+                                                      seed, 1.0, 1.0) - expected) < 1e-15
+        @test_opt_alloc 0 Diff3D._cotangent_frame_seed(
             Vec3(0.0, 0.0, 0.0),
             Vec3(largest, 0.0, 0.0),
             Vec3(0.0, largest, 0.0),
@@ -32398,14 +32413,15 @@ end
               front.color[16, 16, :] atol=1.0e-12
     end
 
-    # The sign is applied before tangent-space perturbation. For a rotated back
-    # face this map produces normalize((-0.6,-0.3,1)), not the flip-after-map
-    # mutant normalize((0.6,-0.3,1)).
+    # The sign is applied before tangent-space perturbation, and three.js r186 then
+    # negates T and B on a DOUBLE_SIDED back face (normal_fragment_begin.glsl.js:42-47).
+    # For this rotated back face the map produces normalize((0.6,-0.3,1)); the 2.1
+    # frame's normalize((-0.6,-0.3,1)) was expected before.
     normal_data = zeros(Float64, 1, 1, 3)
     normal_data[1, 1, :] .= (0.8, 0.65, 1.0)
     normal_map = Texture(
         normal_data; filter=:nearest, colorspace=:linear)
-    mapped_direction = normalize(Vec3(-0.6, -0.3, 1.0))
+    mapped_direction = normalize(Vec3(0.6, -0.3, 1.0))
     mapped_light = DirectionalLight(
         position=mapped_direction * 3, intensity=1.0)
     mapped_light.target = Vec3()
@@ -32781,9 +32797,12 @@ end
     base_normal = normalize(
         get_normal(plane, i1) + get_normal(plane, i2) +
         get_normal(plane, i3))
-    mapped_normal = Diff3D._apply_normal_map(
+    # The camera on +z sees the front face: three.js r186's cotangent frame with
+    # counter-clockwise window winding (normal_fragment_begin.glsl.js:30).
+    mapped_normal = Diff3D._apply_normal_map_cotangent(
         base_normal, normal_map, centroid_u, centroid_v,
-        p1, p2, p3, uv1, uv2, uv3, normal_material.normal_scale)
+        Diff3D._cotangent_frame_seed(p1, p2, p3, uv1, uv2, uv3), 1.0,
+        normal_material.normal_scale)
     center = (p1 + p2 + p3) / 3
     expected_mapped = shade_face(
         mapped_normal, normalize(rolled.position - center), center,
@@ -34363,3 +34382,5 @@ include("audit3c_gltf_robust.jl")
 include("audit3c_object_flags.jl")
 
 include("audit3c_render_parity3.jl")
+
+include("audit3c_material_faces.jl")

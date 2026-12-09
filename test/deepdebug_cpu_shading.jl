@@ -297,7 +297,7 @@ end
         end
     end
     # Their wireframes are not fogged either: a MeshNormalMaterial wireframe
-    # draws white edges with or without fog.
+    # draws its camera-facing normal's colour with or without fog.
     for fog in (nothing, FogExp2(color=Color3(1.0, 0.0, 0.0), density=0.3))
         scene = Scene(background=Color3(0.0, 0.0, 0.0))
         scene.fog = fog
@@ -306,7 +306,7 @@ end
         render!(rt, scene, depth_plane_camera(:perspective))
         drawn = [rt.color[i, j, :] for i in 1:16, j in 1:16 if any(>(0.0), rt.color[i, j, :])]
         @test !isempty(drawn)
-        @test all(c -> c == [1.0, 1.0, 1.0], drawn)
+        @test all(c -> c ≈ [0.5, 0.5, 1.0], drawn)
     end
     # Materials with fog stay fogged (fog_fragment.glsl.js): a black Basic plane
     # at depth 3 takes f = 1 - exp(-(0.3 * 3)^2) of the fog colour.
@@ -529,9 +529,11 @@ end
         @test Material(color=colour, wireframe=true).wireframe === true
         @test Diff3D.clone(Material(wireframe=true)).wireframe === true
         images = wire_plane_images(Material(color=colour, wireframe=true))
+        drawn_pixels(image) = dropdims(sum(image; dims=3); dims=3) .> 0.0
         for (path, image) in images
-            # The CPU wireframe pass draws every material's edges in its colour.
-            @test image == phong[path]
+            # The CPU wireframe pass draws every material's edges, lit by the
+            # material (`_wireframe_shaded`), over the same pixels as Phong's.
+            @test drawn_pixels(image) == drawn_pixels(phong[path])
         end
         solid = wire_plane_images(Material(color=colour))
         @test solid["render! flat"] != images["render! flat"]
@@ -558,8 +560,8 @@ end
     @test_throws ArgumentError MeshStandardMaterial(wireframe=true, alpha_hash=true)
     @test_throws ArgumentError MeshPhysicalMaterial(wireframe=true, alpha_hash=true)
 
-    # soft_render_scene refuses wireframes; the WebGL export draws them as lines
-    # exactly as it does Phong.
+    # soft_render_scene refuses wireframes; the WebGL export draws them with the
+    # mesh program as lines, exactly as it does Phong.
     function wire_json(material)
         scene = Scene()
         add!(scene, Mesh(PlaneGeometry(), material))
@@ -571,8 +573,8 @@ end
         scene = Scene()
         add!(scene, Mesh(PlaneGeometry(), material))
         @test_throws ArgumentError soft_render_scene(scene, depth_plane_camera(:perspective), 8, 8)
-        @test occursin("\"mode\":\"lines\"", wire_json(material))
-        @test !occursin("\"mode\":\"triangles\"", wire_json(material))
+        @test occursin("\"mode\":\"triangles\",\"wireframe\":true", wire_json(material))
+        @test !occursin("\"mode\":\"lines\"", wire_json(material))
     end
     @test occursin("\"mode\":\"triangles\"", wire_json(MeshStandardMaterial()))
 end

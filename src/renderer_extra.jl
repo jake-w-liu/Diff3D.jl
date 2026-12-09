@@ -2234,8 +2234,14 @@ end
 function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, mat::AbstractMaterial,
                                         world::Mat4, proj::Mat4, view::Mat4, near,
                                         xlo::Int, xhi::Int, ylo::Int, yhi::Int,
-                                        cache::Union{Nothing,RenderCache})
+                                        cache::Union{Nothing,RenderCache},
+                                        lights=nothing, cam_pos=nothing, shadow_fn=nothing)
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
+    if lights !== nothing && _wireframe_shaded(mat)
+        return _render_shaded_wireframe!(rt, geo, mat, world, proj, view, near,
+                                         xlo, xhi, ylo, yhi, cache, lights,
+                                         cam_pos::Vec3, shadow_fn)
+    end
     rt = _material_fog_target(rt, mat)
     _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("wireframe")
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
@@ -2271,20 +2277,229 @@ end
 # `_render_wireframe_mesh_cached!` with the material first, called through
 # `_dispatch_material` so it compiles only for the materials drawn.
 function _render_wireframe_mesh_cached_material_kernel!(mat, args)
-    (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache) = args
+    (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache, lights, cam_pos,
+     shadow_fn) = args
     _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
-                                   yhi, cache)
+                                   yhi, cache, lights, cam_pos, shadow_fn)
+    return nothing
+end
+
+# three.js draws a wireframe with the mesh material's own program, as GL lines
+# over the WireframeGeometry edges (WebGLRenderer.js renderBufferDirect:
+# material.wireframe → renderer.setMode(_gl.LINES)), so the fragment shader
+# runs on every line fragment. A lit material's edges are therefore lit, and
+# a MeshNormalMaterial edge takes its normal's colour.
+# The line fragment's varyings are the edge's endpoint attributes interpolated
+# perspective-correctly; gl_FrontFacing is true for lines, so only FLIP_SIDED
+# (side = :back, defaultnormal_vertex.glsl.js:48-52) turns the normal. Texture maps
+# and environment maps are not applied to wireframe edges (the export does the same),
+# so a MeshMatcapMaterial wireframe, whose colour is its matcap texture, keeps the
+# unlit edge colour.
+@inline _wireframe_shaded(mat) = mat isa Union{LitMaterial,MeshNormalMaterial}
+
+# Per-segment state of a shaded wireframe edge: world positions, world normals
+# and vertex colours at the two (unclipped) endpoints, and the clipped
+# parameter range, normalized clip w and view depths `_draw_line!` interpolates.
+struct _ShadedWireSegment{M,L,S,E,V,P,N,C,R,W,D}
+    material::M
+    lights::L
+    shadow_fn::S
+    cam_pos::E
+    camera_view::V
+    normal_sign::Float64
+    use_vertex_colors::Bool
+    pa::P
+    pb::P
+    na::N
+    nb::N
+    ca::C
+    cb::C
+    range::R
+    w::W
+    depth::D
+end
+
+@inline function _line_fragment_color(::Color3, s::_ShadedWireSegment, t, fog)
+    wa, wb = s.w
+    perspective_t = t == 0.0 || t == 1.0 ? t :
+        (t * wa) / ((1 - t) * wb + t * wa)
+    u = _stable_lerp(s.range[1], s.range[2], perspective_t)
+    wp = Vec3(_stable_lerp(s.pa.x, s.pb.x, u), _stable_lerp(s.pa.y, s.pb.y, u),
+              _stable_lerp(s.pa.z, s.pb.z, u))
+    n = Vec3(_stable_lerp(s.na.x, s.nb.x, u), _stable_lerp(s.na.y, s.nb.y, u),
+             _stable_lerp(s.na.z, s.nb.z, u))
+    l2 = dot(n, n)
+    wn = (l2 > 0 ? n / sqrt(l2) : n) * s.normal_sign
+    vd = _direction_between(wp, s.cam_pos)
+    col = if s.use_vertex_colors
+        _shade_face_vertex_color_with_camera_view(
+            wn, vd, wp, s.material, s.lights, _stable_color_lerp(s.ca, s.cb, u),
+            s.camera_view, s.shadow_fn)
+    else
+        _shade_face_with_camera_view(wn, vd, wp, s.material, s.lights, s.camera_view,
+                                     s.shadow_fn)
+    end
+    color = clamp_color(col)
+    fog === nothing && return color
+    return _render_fog_color(fog, color, _stable_lerp(s.depth[1], s.depth[2], perspective_t))
+end
+
+# `_draw_segment_near_clipped!` for a shaded edge between vertices `ia` and `ib`:
+# the same clipping, projection and coverage, with the shaded fragment colour.
+function _draw_shaded_wire_segment!(rt::RenderTarget, proj::Mat4, view::Mat4, near,
+                                    a::Vec3, b::Vec3, na::Vec3, nb::Vec3,
+                                    ca::Color3, cb::Color3, material, lights, shadow_fn,
+                                    cam_pos::Vec3, normal_sign::Float64,
+                                    use_vertex_colors::Bool,
+                                    xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                    depth_test::Bool, depth_write::Bool, alpha::Float64,
+                                    stamp, stamp_id::Int, blending::_BlendState)
+    av = mat4_transform_point(view, a)
+    bv = mat4_transform_point(view, b)
+    a_in = av.z <= -near; b_in = bv.z <= -near
+    (a_in || b_in) || return nothing
+    ta, tb = 0.0, 1.0
+    if a_in != b_in
+        t = (-near - av.z) / (bv.z - av.z)
+        c = Vec3(av.x + t*(bv.x - av.x), av.y + t*(bv.y - av.y), av.z + t*(bv.z - av.z))
+        a_in ? (bv = c) : (av = c)
+        a_in ? (tb = t) : (ta = t)
+    end
+    W, H = rt.width, rt.height
+    (ax, ay, az, aw, oka) = _project(proj, av, W, H, rt.view_state)
+    (bx, by, bz, bw, okb) = _project(proj, bv, W, H, rt.view_state)
+    (oka && okb) || return nothing
+    w_scale = max(aw, bw)
+    segment = _ShadedWireSegment(material, lights, shadow_fn, cam_pos, view, normal_sign,
+                                 use_vertex_colors, a, b, na, nb, ca, cb, (ta, tb),
+                                 (aw / w_scale, bw / w_scale), (-av.z, -bv.z))
+    _draw_line!(rt, ax, ay, az, bx, by, bz, Color3(1.0, 1.0, 1.0), 1.0,
+                xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
+                stamp, stamp_id, segment, blending)
+    return nothing
+end
+
+# A shaded wireframe (see `_wireframe_shaded`): the edges `_render_wireframe_mesh_cached!`
+# draws, each fragment shaded with the material's lighting. A vertex without a normal
+# attribute takes the face normal of the first face that reaches the edge.
+function _render_shaded_wireframe!(rt::RenderTarget, geo::BufferGeometry, mat::AbstractMaterial,
+                                   world::Mat4, proj::Mat4, view::Mat4, near,
+                                   xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                   cache::Union{Nothing,RenderCache}, lights,
+                                   cam_pos::Vec3, shadow_fn)
+    _validate_material_parameters(mat)
+    # The edges take no environment map, the material's or the scene's (a Lambert or
+    # Phong copy carries the scene irradiance in `envmap`, see
+    # `_scene_environment_material`). Lambert and Phong have no `env_map_intensity`
+    # field (the copy ignores the intensity argument for them).
+    _envmap_field(mat) === nothing ||
+        return _render_shaded_wireframe!(rt, geo,
+                                         _material_with_environment(
+                                             mat, nothing,
+                                             hasfield(typeof(mat), :env_map_intensity) ?
+                                             Float64(getfield(mat, :env_map_intensity)) :
+                                             1.0),
+                                         world, proj, view, near, xlo, xhi, ylo, yhi,
+                                         cache, lights, cam_pos, shadow_fn)
+    # alphatest_fragment.glsl.js: without maps every fragment has alpha = opacity.
+    Float64(material_opacity(mat)) < material_alpha_test(mat) && return nothing
+    rt = _material_fog_target(rt, mat)
+    alpha = _primitive_blend_alpha(mat)
+    blending = _blend_state(mat)
+    depth_test = material_depth_test(mat)
+    depth_write = material_depth_write(mat)
+    normal_sign = material_side(mat) === :back ? -1.0 : 1.0
+    normal_mat = mat4_transpose(mat4_inverse(world))
+    has_normals = length(geo.normals) >= geo.n_vertices * 3
+    color_attr = (_wants_vertex_colors(mat) && has_attribute(geo, :color)) ?
+                 get_attribute(geo, :color) : nothing
+    use_vertex_colors = color_attr !== nothing && color_attr.item_size >= 3 &&
+                        length(color_attr.data) >= geo.n_vertices * color_attr.item_size
+    face_range = _draw_face_range(geo)
+    stamp, stamp_id = cache === nothing ? (zeros(Int, rt.height, rt.width), 0) :
+        _render_cache_wire_stamp!(cache, rt.height, rt.width, 3 * length(face_range))
+    seen = cache === nothing ? Set{Tuple{Int,Int}}() : cache.wire_edges
+    empty!(seen)
+    # Function barrier: the colour attribute's type is not inferable here, and an
+    # uninferred vertex colour would make every segment's draw call dynamic.
+    if use_vertex_colors
+        _render_shaded_wire_edges!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
+                                   yhi, lights, cam_pos, shadow_fn, normal_sign, normal_mat,
+                                   has_normals, color_attr, face_range, stamp, stamp_id,
+                                   seen, depth_test, depth_write, alpha, blending)
+    else
+        _render_shaded_wire_edges!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
+                                   yhi, lights, cam_pos, shadow_fn, normal_sign, normal_mat,
+                                   has_normals, nothing, face_range, stamp, stamp_id,
+                                   seen, depth_test, depth_write, alpha, blending)
+    end
+    return nothing
+end
+
+# The edges of `_render_shaded_wireframe!`, with vertex colours from `color_attr` (or
+# none when it is `nothing`).
+function _render_shaded_wire_edges!(rt::RenderTarget, geo::BufferGeometry, mat, world::Mat4,
+                                    proj::Mat4, view::Mat4, near, xlo::Int, xhi::Int,
+                                    ylo::Int, yhi::Int, lights, cam_pos::Vec3, shadow_fn,
+                                    normal_sign::Float64, normal_mat::Mat4,
+                                    has_normals::Bool, color_attr, face_range, stamp,
+                                    stamp_id::Int, seen, depth_test::Bool,
+                                    depth_write::Bool, alpha::Float64,
+                                    blending::_BlendState)
+    use_vertex_colors = color_attr !== nothing
+    white = Color3(1.0, 1.0, 1.0)
+    for fi in face_range
+        first_entry = 3fi - 2
+        i1 = _draw_vertex_index(geo, first_entry)
+        i2 = _draw_vertex_index(geo, first_entry + 1)
+        i3 = _draw_vertex_index(geo, first_entry + 2)
+        face_n = if has_normals
+            Vec3(0.0, 0.0, 0.0)
+        else
+            p1 = mat4_transform_point(world, get_vertex(geo, i1))
+            p2 = mat4_transform_point(world, get_vertex(geo, i2))
+            p3 = mat4_transform_point(world, get_vertex(geo, i3))
+            _frame_unit(cross(p2 - p1, p3 - p1))
+        end
+        for (ia, ib) in ((i1, i2), (i2, i3), (i3, i1))
+            key = ia < ib ? (ia, ib) : (ib, ia)
+            key in seen && continue
+            push!(seen, key)
+            a = mat4_transform_point(world, get_vertex(geo, ia))
+            b = mat4_transform_point(world, get_vertex(geo, ib))
+            na = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, ia)) : face_n
+            nb = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, ib)) : face_n
+            ca = color_attr === nothing ? white : _vertex_color(color_attr, ia)
+            cb = color_attr === nothing ? white : _vertex_color(color_attr, ib)
+            stamp_id += 1
+            _draw_shaded_wire_segment!(rt, proj, view, near, a, b, na, nb, ca, cb, mat,
+                                       lights, shadow_fn, cam_pos, normal_sign,
+                                       use_vertex_colors, xlo, xhi, ylo, yhi,
+                                       depth_test, depth_write, alpha, stamp, stamp_id,
+                                       blending)
+        end
+    end
     return nothing
 end
 
 function _render_wireframe_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh, world::Mat4,
                                            proj::Mat4, view::Mat4, near,
                                            xlo::Int, xhi::Int, ylo::Int, yhi::Int,
-                                           cache::Union{Nothing,RenderCache})
+                                           cache::Union{Nothing,RenderCache},
+                                           lights=nothing, cam_pos=nothing, shadow_fn=nothing)
+    # Branch rather than pass `receives ? shadow_fn : nothing`: a union-typed
+    # argument made the calls below dynamic on Julia 1.10.
+    if shadow_fn !== nothing && !object_receives_shadow(mesh)
+        return _render_wireframe_mesh_from_mesh!(rt, mesh, world, proj, view, near,
+                                                 xlo, xhi, ylo, yhi, cache, lights,
+                                                 cam_pos, nothing)
+    end
     geo = _mesh_geometry(mesh)
     mat = mesh.material
     _dispatch_material(_render_wireframe_mesh_cached_material_kernel!, mat,
-                       (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache))
+                       (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache,
+                        lights, cam_pos, shadow_fn))
+    return nothing
 end
 
 # ========================== Sprite rasterization ==========================
@@ -3920,7 +4135,7 @@ function _render_tiled_mesh_wireframes!(rt::RenderTarget, meshes::Vector{Mesh},
                                         view::Mat4, near, ylo::Int, yhi::Int,
                                         thread_cache::RenderCache,
                                         order_keys::Vector{Float64}, order_bucket::Int,
-                                        order_count::Int)
+                                        order_count::Int, lights, camera_position::Vec3)
     for i in eachindex(meshes)
         mesh = meshes[i]
         _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) || continue
@@ -3928,7 +4143,7 @@ function _render_tiled_mesh_wireframes!(rt::RenderTarget, meshes::Vector{Mesh},
         (material_wireframe(mat) && !_primitive_transparent(mat)) || continue
         _render_wireframe_mesh_from_mesh!(rt, mesh, mesh_worlds[i],
                                           proj, view, near, 1, rt.width,
-                                          ylo, yhi, thread_cache)
+                                          ylo, yhi, thread_cache, lights, camera_position)
     end
     return nothing
 end
@@ -3941,18 +4156,21 @@ function _render_tiled_wireframe_items!(rt::RenderTarget, meshes::Vector{Mesh},
                                         instanced_material_states, proj::Mat4,
                                         view::Mat4, near, ylo::Int, yhi::Int,
                                         thread_cache::RenderCache,
-                                        wireframe_items::Vector{_TransparentRenderItem})
+                                        wireframe_items::Vector{_TransparentRenderItem},
+                                        lights, camera_position::Vec3)
     for item in wireframe_items
         if item.kind == _TRANSPARENT_WIREFRAME_ITEM
             _render_wireframe_mesh_from_mesh!(rt, meshes[item.object_index],
                                               mesh_worlds[item.object_index],
                                               proj, view, near, 1, rt.width,
-                                              ylo, yhi, thread_cache)
+                                              ylo, yhi, thread_cache, lights,
+                                              camera_position)
         else
             _render_tiled_instanced_wireframes!(
                 rt, instanced[item.object_index], item.object_index,
                 instanced_worlds[item.object_index], instanced_material_states,
-                proj, view, near, ylo, yhi, thread_cache, item.instance_index)
+                proj, view, near, ylo, yhi, thread_cache, item.instance_index, lights,
+                camera_position)
         end
     end
     return nothing
@@ -3984,7 +4202,7 @@ function _render_tiled_band_steps!(rt::RenderTarget, meshes::Vector{Mesh},
         elseif kind == _TILED_INSTANCED_WIREFRAME_STEP
             _render_tiled_instanced_wireframes!(
                 rt, instanced[arg], arg, instanced_worlds[arg], instanced_material_states,
-                proj, view, near, ylo, yhi, thread_cache, 0)
+                proj, view, near, ylo, yhi, thread_cache, 0, lights, camera_position)
         elseif kind == _TILED_SMOOTH_STEP
             _render_pooled_smooth_meshes!(rt, shared.smooth_meshes, shared.smooth_worlds,
                                           lights, proj, view, near, camera_position,
@@ -3993,12 +4211,12 @@ function _render_tiled_band_steps!(rt::RenderTarget, meshes::Vector{Mesh},
         elseif kind == _TILED_MESH_WIREFRAME_STEP
             _render_tiled_mesh_wireframes!(rt, meshes, mesh_worlds, proj, view, near,
                                            ylo, yhi, thread_cache, order_keys, arg,
-                                           order_count)
+                                           order_count, lights, camera_position)
         else
             _render_tiled_wireframe_items!(rt, meshes, mesh_worlds, instanced,
                                            instanced_worlds, instanced_material_states,
                                            proj, view, near, ylo, yhi, thread_cache,
-                                           wireframe_items)
+                                           wireframe_items, lights, camera_position)
         end
     end
     return nothing
@@ -4196,7 +4414,7 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
             if material_wireframe(mat)
                 _render_tiled_instanced_wireframes!(
                     rt, im, instanced_slot, base, instanced_material_states,
-                    proj, view, near, ylo, yhi, thread_cache, 0)
+                    proj, view, near, ylo, yhi, thread_cache, 0, lights, camera_position)
                 continue
             end
             _rasterize_tiled_instanced_geo_flat_pooled_from_instanced!(
@@ -4213,11 +4431,11 @@ function _render_tiled_band!(rt::RenderTarget, meshes::Vector{Mesh},
         # then blended wireframes back to front.
         _render_tiled_mesh_wireframes!(rt, meshes, mesh_worlds, proj, view, near, ylo,
                                        yhi, thread_cache, order_keys, order_bucket,
-                                       order_count)
+                                       order_count, lights, camera_position)
     end
     _render_tiled_wireframe_items!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
                                    instanced_material_states, proj, view, near, ylo, yhi,
-                                   thread_cache, wireframe_items)
+                                   thread_cache, wireframe_items, lights, camera_position)
     return nothing
 end
 
@@ -4226,7 +4444,8 @@ end
 function _render_tiled_instanced_wireframes_material!(
         rt::RenderTarget, im::InstancedMesh, ::M, instanced_slot::Int, base::Mat4,
         instanced_material_states, proj::Mat4, view::Mat4, near, ylo::Int,
-        yhi::Int, cache::RenderCache, instance::Int) where {M<:AbstractMaterial}
+        yhi::Int, cache::RenderCache, instance::Int, lights,
+        camera_position::Vec3) where {M<:AbstractMaterial}
     materials = instanced_material_states[instanced_slot].materials::Vector{M}
     geo = _instanced_geometry(im)
     matrices = im.instance_matrices
@@ -4234,7 +4453,8 @@ function _render_tiled_instanced_wireframes_material!(
     @inbounds for instance_index in range
         _render_wireframe_mesh_cached!(rt, geo, materials[instance_index],
                                        base * matrices[instance_index], proj, view,
-                                       near, 1, rt.width, ylo, yhi, cache)
+                                       near, 1, rt.width, ylo, yhi, cache, lights,
+                                       camera_position)
     end
     return nothing
 end
@@ -4242,21 +4462,21 @@ end
 # Called through `_dispatch_material` so it compiles only for the materials drawn.
 function _tiled_instanced_wireframes_material_kernel!(mat, args)
     (rt, im, instanced_slot, base, instanced_material_states, proj, view, near, ylo, yhi,
-     cache, instance) = args
+     cache, instance, lights, camera_position) = args
     _render_tiled_instanced_wireframes_material!(
         rt, im, mat, instanced_slot, base, instanced_material_states, proj, view, near,
-        ylo, yhi, cache, instance)
+        ylo, yhi, cache, instance, lights, camera_position)
     return nothing
 end
 
 function _render_tiled_instanced_wireframes!(
         rt::RenderTarget, im::InstancedMesh, instanced_slot::Int, base::Mat4,
         instanced_material_states, proj::Mat4, view::Mat4, near, ylo::Int,
-        yhi::Int, cache::RenderCache, instance::Int)
+        yhi::Int, cache::RenderCache, instance::Int, lights, camera_position::Vec3)
     mat = im.material
     _dispatch_material(_tiled_instanced_wireframes_material_kernel!, mat,
                        (rt, im, instanced_slot, base, instanced_material_states, proj,
-                        view, near, ylo, yhi, cache, instance))
+                        view, near, ylo, yhi, cache, instance, lights, camera_position))
     return nothing
 end
 

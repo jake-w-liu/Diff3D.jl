@@ -483,135 +483,19 @@ end
         _mean3_scaled(d[b1+3], d[b2+3], d[b3+3]))
 end
 
-# Perturb a face normal by a tangent-space normal map. The tangent frame is
-# derived from the triangle's world positions and UV gradients (standard
-# tangent-from-UV), then the sampled normal `2·texel-1` is rotated into world.
-function _normal_map_tangent_seed(p1::Vec3, p2::Vec3, p3::Vec3, uv1, uv2, uv3)
-    e1 = p2 - p1; e2 = p3 - p1
-    du1 = uv2[1]-uv1[1]; dv1 = uv2[2]-uv1[2]
-    du2 = uv3[1]-uv1[1]; dv2 = uv3[2]-uv1[2]
-    z = zero(e1.x + e1.y + e1.z + du1 + dv1 + du2 + dv2)
-    fallback = Vec3(z, z, z)
-    det = du1*dv2 - du2*dv1
-    abs(det) < 1e-12 && return false, fallback, z
-    r = 1.0 / det
-    T = (e1*dv2 - e2*dv1) * r
-    tl = norm(T); tl < 1e-12 && return false, fallback, z
-    return true, T / tl, sign(det)
-end
-
-function _normal_map_tangent_seed(
-        p1::Vec3{Float64}, p2::Vec3{Float64}, p3::Vec3{Float64},
-        uv1::NTuple{2,Float64}, uv2::NTuple{2,Float64},
-        uv3::NTuple{2,Float64})
-    e1 = p2 - p1
-    e2 = p3 - p1
-    du1 = uv2[1] - uv1[1]
-    dv1 = uv2[2] - uv1[2]
-    du2 = uv3[1] - uv1[1]
-    dv2 = uv3[2] - uv1[2]
-    det = du1 * dv2 - du2 * dv1
-    fallback = Vec3(0.0, 0.0, 0.0)
-    if isfinite(det) && abs(det) >= 1e-12
-        tangent = (e1 * dv2 - e2 * dv1) * (1.0 / det)
-        tangent_length = norm(tangent)
-        if isfinite(tangent_length) &&
-           isfinite(tangent.x) && isfinite(tangent.y) &&
-           isfinite(tangent.z) && tangent_length >= 1e-12
-            return true, tangent / tangent_length, sign(det)
-        end
-    end
-
-    # Extreme finite positions or UVs can overflow the ordinary determinant
-    # and tangent products even when their normalized tangent is well-defined.
-    # Retain each product as a mantissa and binary exponent until the final
-    # unit direction is formed.
-    edge1 = _float_vector_difference(p1, p2)
-    edge2 = _float_vector_difference(p1, p3)
-    du1_rep = _float_difference_representation(uv1[1], uv2[1])
-    dv1_rep = _float_difference_representation(uv1[2], uv2[2])
-    du2_rep = _float_difference_representation(uv1[1], uv3[1])
-    dv2_rep = _float_difference_representation(uv1[2], uv3[2])
-    determinant = _float_representation_add(
-        _float_representation_multiply(du1_rep, dv2_rep),
-        _float_representation_negate(
-            _float_representation_multiply(du2_rep, dv1_rep)),
-    )
-    determinant.nonzero ||
-        return false, fallback, 0.0
-    determinant_value = _float_representation_value(determinant)
-    abs(determinant_value) < 1e-12 &&
-        return false, fallback, 0.0
-
-    tangent = ntuple(3) do axis
-        _float_representation_add(
-            _float_representation_multiply(edge1[axis], dv2_rep),
-            _float_representation_negate(
-                _float_representation_multiply(edge2[axis], dv1_rep)),
-        )
-    end
-    tangent_exponent = typemin(Int)
-    for component in tangent
-        component.nonzero &&
-            (tangent_exponent = max(
-                tangent_exponent, component.exponent))
-    end
-    tangent_exponent == typemin(Int) &&
-        return false, fallback, 0.0
-    scaled_tangent = Vec3(
-        tangent[1].nonzero ? ldexp(
-            tangent[1].mantissa,
-            tangent[1].exponent - tangent_exponent) : 0.0,
-        tangent[2].nonzero ? ldexp(
-            tangent[2].mantissa,
-            tangent[2].exponent - tangent_exponent) : 0.0,
-        tangent[3].nonzero ? ldexp(
-            tangent[3].mantissa,
-            tangent[3].exponent - tangent_exponent) : 0.0,
-    )
-    scaled_length = norm(scaled_tangent)
-    tangent_length = ldexp(
-        scaled_length / abs(determinant.mantissa),
-        tangent_exponent - determinant.exponent)
-    tangent_length < 1e-12 &&
-        return false, fallback, 0.0
-    handedness = sign(determinant.mantissa)
-    return true,
-           (scaled_tangent / scaled_length) * handedness,
-           handedness
-end
-
 # Tangent-space (x, y) scale of a material normal map: a Real scales both axes.
 @inline _normal_scale_xy(scale::Real) = (Float64(scale), Float64(scale))
 @inline _normal_scale_xy(scale::Vec2) = (Float64(scale.x), Float64(scale.y))
 @inline _material_normal_scale(m) =
     hasfield(typeof(m), :normal_scale) ?
     Vec2{Float64}(_normal_scale_xy(getfield(m, :normal_scale))...) : Vec2(1.0, 1.0)
+# The clearcoat normal map's scale as a concrete Vec2: passed as the field's
+# Union{Float64,Vec2} it made the flat path's per-face frame call dynamic.
+@inline _material_clearcoat_normal_scale(m) =
+    hasfield(typeof(m), :clearcoat_normal_scale) ?
+    Vec2{Float64}(_normal_scale_xy(getfield(m, :clearcoat_normal_scale))...) : Vec2(1.0, 1.0)
 
-function _apply_normal_map_tangent_seed(face_n::Vec3, nmap, u, v, tangent::Vec3,
-                                        handedness,
-                                        normal_scale::Union{Real,Vec2}=1.0)
-    T = tangent - face_n * dot(face_n, tangent)       # Gram-Schmidt orthonormalize
-    tl2 = norm(T); tl2 < 1e-12 && return face_n
-    T = T / tl2
-    # Bitangent handedness follows the UV winding (sign of det), matching three.js
-    # getTangentFrame; otherwise mirrored UVs perturb the normal the wrong way.
-    B = cross(face_n, T) * handedness
-    s = sample_texture(nmap, u, v)
-    nsx, nsy = _normal_scale_xy(normal_scale)
-    tn = Vec3((s.r*2 - 1) * nsx, (s.g*2 - 1) * nsy, s.b*2 - 1)
-    return normalize(T*tn.x + B*tn.y + face_n*tn.z)
-end
-
-function _apply_normal_map(face_n::Vec3, nmap, u, v, p1::Vec3, p2::Vec3, p3::Vec3,
-                           uv1, uv2, uv3, normal_scale::Union{Real,Vec2}=1.0)
-    ok, tangent, handedness = _normal_map_tangent_seed(p1, p2, p3, uv1, uv2, uv3)
-    ok || return face_n
-    return _apply_normal_map_tangent_seed(face_n, nmap, u, v, tangent, handedness,
-                                          normal_scale)
-end
-
-# three.js r186 tangent frames for front faces (normal_fragment_begin.glsl.js:27-45).
+# three.js r186 tangent frames (normal_fragment_begin.glsl.js:22-70).
 #
 # Without a tangent attribute, getTangentFrame (normalmap_pars_fragment.glsl.js:16-37)
 # builds T = q1perp·st0.x + q0perp·st1.x and B = q1perp·st0.y + q0perp·st1.y from the
@@ -716,18 +600,23 @@ end
 
 # One colour per face: the frame at the face centroid (world positions v1..v3, the
 # perspective-free mean of the vertex tangents). A front face of a mirrored mesh
-# (`face_flip`) has clockwise window winding.
+# (`face_flip`) has clockwise window winding; on a back face (`back_face`) the tangent
+# attribute's T and B are negated, while the cotangent frame keeps the front-face winding.
+# The flags are Bools, which a dynamically dispatched call boxes without allocating.
 function _apply_normal_map_r186_face(n::Vec3, nmap, u, v, geo::BufferGeometry,
                                      i1::Int, i2::Int, i3::Int, v1::Vec3, v2::Vec3, v3::Vec3,
                                      uvs, world_mat::Mat4, normal_mat::Mat4,
-                                     face_flip::Bool, tangents, normal_scale)
+                                     face_flip::Bool, back_face::Bool, tangents,
+                                     normal_scale)
     if tangents isa BufferAttribute
+        frame_sign = back_face ? -1.0 : 1.0
         has_normals = length(geo.normals) >= geo.n_vertices * 3
         vn(i) = has_normals ? mat4_transform_direction(normal_mat, get_normal(geo, i)) : n
         T1, B1 = _vertex_tangent_frame(tangents, i1, world_mat, vn(i1))
         T2, B2 = _vertex_tangent_frame(tangents, i2, world_mat, vn(i2))
         T3, B3 = _vertex_tangent_frame(tangents, i3, world_mat, vn(i3))
-        return _normal_from_frame(n, _frame_unit(T1 + T2 + T3), _frame_unit(B1 + B2 + B3),
+        return _normal_from_frame(n, _frame_unit(T1 + T2 + T3) * frame_sign,
+                                  _frame_unit(B1 + B2 + B3) * frame_sign,
                                   nmap, u, v, normal_scale)
     end
     tuv = _transformed_uvs(nmap, uvs)
@@ -1683,7 +1572,7 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                    albedo_map, ao_map, emissive_map, normal_map, roughness_map,
                    metalness_map, specular_map, glossiness_map, physical_pbr_map,
                    light_map, uv2_attr, use_vertex_colors ? color_attr : nothing, env_map,
-                   _normal_map_tangents(geo, normal_map))
+                   _normal_map_tangents(geo, normal_map), clearcoat_normal_map)
     return colors
 end
 
@@ -1693,7 +1582,7 @@ function _shade_mesh_faces_mapped_kernel!(albedo_map, ao_map, emissive_map, norm
                                           roughness_map, metalness_map, specular_map,
                                           glossiness_map, physical_pbr_map, light_map,
                                           uv2_attr, color_attr, env_map, normal_tangents,
-                                          args)
+                                          clearcoat_map, args)
     (colors, geo, world_mat, material, lights, cam_pos, normal_mat, has_normals, side, flip,
      use_maps, normal_scale, use_vertex_colors, shadow_fn, camera_view, ortho_dir) = args
     _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos, normal_mat,
@@ -1701,8 +1590,8 @@ function _shade_mesh_faces_mapped_kernel!(albedo_map, ao_map, emissive_map, norm
                               emissive_map, normal_map, normal_scale, roughness_map,
                               metalness_map, specular_map, glossiness_map, physical_pbr_map,
                               light_map, uv2_attr, color_attr, use_vertex_colors, env_map,
-                              normal_tangents; shadow_fn=shadow_fn, camera_view=camera_view,
-                              ortho_dir=ortho_dir)
+                              normal_tangents, clearcoat_map; shadow_fn=shadow_fn,
+                              camera_view=camera_view, ortho_dir=ortho_dir)
     return nothing
 end
 
@@ -1718,13 +1607,16 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                                    metalness_map, specular_map, glossiness_map,
                                    physical_pbr_map, light_map, uv2_attr,
                                    color_attr, use_vertex_colors::Bool,
-                                   env_map, normal_tangents=nothing;
+                                   env_map, normal_tangents=nothing,
+                                   clearcoat_map=_clearcoat_normal_map(material);
                                    shadow_fn=nothing,
                                    camera_view=nothing,
                                    ortho_dir=nothing)
-    # `normal_tangents` is the normal map's tangent attribute (_normal_map_tangents), looked
-    # up by the caller so this method is specialized on its concrete type: from inside the
-    # face loop its type is abstract and every face's shading would dispatch dynamically.
+    # `normal_tangents` is the normal map's tangent attribute (_normal_map_tangents) and
+    # `clearcoat_map` the clearcoat normal map, looked up by the caller so this method is
+    # specialized on their concrete types: from inside the face loop their types are
+    # abstract and every face's shading would dispatch dynamically.
+    clearcoat_normal_scale = _material_clearcoat_normal_scale(material)
     n_faces = geo.n_faces
     for fi in 1:n_faces
         i1, i2, i3 = get_face(geo, fi)
@@ -1747,8 +1639,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 v1, v2, v3, center, cam_pos, ortho_dir) != face_flip
             face_n = _side_oriented_normal(face_n, side, front_facing)
         end
-        # Front faces take three.js r186's tangent frame; back faces keep the 2.1 frame.
-        r186_frame = side === :front || front_facing
+        # three.js r186's tangent frame (normal_fragment_begin.glsl.js:22-70) about the flat
+        # normal, which faces the camera. A back face winds the other way in the window, and
+        # its T and B are negated, by DOUBLE_SIDED (:42-47, :63-68) or by a BackSide
+        # material's negated normalScale and clearcoatNormalScale (WebGLMaterials.js:186-198,
+        # :462-474): the cotangent frame keeps the front-face winding (clockwise on a
+        # mirrored mesh, `face_flip`), and the tangent attribute's T and B turn.
+        back_face = side !== :front && !front_facing
         view_dir = _direction_between(center, cam_pos)
         eff_mat = material
         mapped_kind = 0
@@ -1786,32 +1683,23 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                 normal_uvs = _texture_uv_set(normal_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                face_n = r186_frame ?
-                    _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo, i1, i2, i3,
-                                                v1, v2, v3, normal_uvs, world_mat,
-                                                normal_mat, face_flip,
-                                                normal_tangents,
-                                                normal_scale) :
-                    _apply_normal_map(face_n, normal_map, nu, nv, v1, v2, v3,
-                                      normal_uvs[1], normal_uvs[2], normal_uvs[3],
-                                      normal_scale)
+                face_n = _apply_normal_map_r186_face(face_n, normal_map, nu, nv, geo,
+                                                     i1, i2, i3, v1, v2, v3, normal_uvs,
+                                                     world_mat, normal_mat, face_flip,
+                                                     back_face, normal_tangents,
+                                                     normal_scale)
             end
-            clearcoat_map = _clearcoat_normal_map(material)
             if clearcoat_map !== nothing
                 cu, cv = _map_uv(clearcoat_map, u, v, u2, v2uv)
                 clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 && uv2_attr !== nothing ?
                     (_vertex_uv_attr(uv2_attr, i1), _vertex_uv_attr(uv2_attr, i2), _vertex_uv_attr(uv2_attr, i3)) :
                     (_vertex_uv(geo, i1), _vertex_uv(geo, i2), _vertex_uv(geo, i3))
-                clearcoat_n = r186_frame ?
-                    _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv, geo,
-                                                i1, i2, i3, v1, v2, v3, clearcoat_uvs,
-                                                world_mat, normal_mat, face_flip,
-                                                normal_tangents,
-                                                material.clearcoat_normal_scale) :
-                    _apply_normal_map(clearcoat_n, clearcoat_map, cu, cv,
-                                      v1, v2, v3, clearcoat_uvs[1],
-                                      clearcoat_uvs[2], clearcoat_uvs[3],
-                                      material.clearcoat_normal_scale)
+                clearcoat_n = _apply_normal_map_r186_face(clearcoat_n, clearcoat_map, cu, cv,
+                                                          geo, i1, i2, i3, v1, v2, v3,
+                                                          clearcoat_uvs, world_mat,
+                                                          normal_mat, face_flip, back_face,
+                                                          normal_tangents,
+                                                          clearcoat_normal_scale)
             end
             if material isa MeshPhongMaterial &&
                (specular_map !== nothing || glossiness_map !== nothing)

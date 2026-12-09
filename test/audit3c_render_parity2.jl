@@ -110,10 +110,11 @@ end
     scene = Scene()
     add!(scene, Mesh(SphereGeometry(), MeshStandardMaterial(normal_map=tex)))
     page = _rp2_page([WebGLExportCase("n", "N", "", scene)])
-    # getTangentFrame (normalmap_pars_fragment.glsl.js:16-37) on the world position, used
-    # for front faces; back faces keep the 2.1 frame.
+    # getTangentFrame (normalmap_pars_fragment.glsl.js:16-37) on the world position, on
+    # both faces; a back face negates T and B (DOUBLE_SIDED: normal_fragment_begin.glsl.js:42-47;
+    # BackSide: the negated normalScale, WebGLMaterials.js:186-198).
     @test occursin("mat3 tangentFrame(vec3 n, vec2 uv){ vec3 q0=dFdx(vWorld), q1=dFdy(vWorld); vec2 st0=dFdx(uv), st1=dFdy(uv); vec3 q1perp=cross(q1,n), q0perp=cross(n,q0); vec3 T=q1perp*st0.x+q0perp*st1.x; vec3 B=q1perp*st0.y+q0perp*st1.y; float det=max(dot(T,T),dot(B,B)); float scale=det==0.0?0.0:inversesqrt(det); return mat3(T*scale,B*scale,n); }", page)
-    @test count("if(gl_FrontFacing) return normalize(tangentFrame(n,uv)*map);", page) == 3
+    @test count("mat3 f=tangentFrame(n,uv); if(!gl_FrontFacing){ f[0]=-f[0]; f[1]=-f[1]; } return normalize(f*map); }", page) == 3
     # The clearcoat normal map uses the tangent attribute only with a normal map
     # (WebGLPrograms.js vertexTangents).
     @test count("map.xy*=uClearcoatNormalScale; if(uUseTangents==1&&uUseNormalMap>0.5){", page) == 2
