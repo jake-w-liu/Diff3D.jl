@@ -175,8 +175,7 @@ three.js r186 on purpose:
 
 ## Not implemented
 
-Lines and points as shadow casters have no Diff3D counterpart yet. `alphaHash`
-is implemented with a hash evaluated in `Float64`, so its per-pixel pattern
+`alphaHash` is implemented with a hash evaluated in `Float64`, so its per-pixel pattern
 differs from a GPU's. `save_gltf` and `save_glb`
 write what three.js `GLTFExporter` writes for the scene content Diff3D has and
 raise an `ArgumentError` for the rest (for example a `HemisphereLight`, which
