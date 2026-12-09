@@ -319,7 +319,8 @@ abstract type _MaterialStateRef end
                   depth_func=:lequal, polygon_offset=false,
                   polygon_offset_factor=0.0, polygon_offset_units=0.0,
                   shadow_side=nothing, clip_intersection=false,
-                  clip_shadows=true, dithering=false, fog=true)
+                  clip_shadows=true, dithering=false, fog=true,
+                  alpha_to_coverage=false)
 
 The three.js `Material` base properties (src/materials/Material.js) that a
 Diff3D material keeps in its `state` field. Every material keyword constructor
@@ -372,6 +373,26 @@ except `ShaderMaterial`'s accepts these keywords and stores them here;
   `MeshDepthMaterial`, whose three.js shaders have no dithering.
 - `fog`: `false` keeps the scene fog off this material. `MeshNormalMaterial` and
   `MeshDepthMaterial` have no fog in three.js and always store `false`.
+- `alpha_to_coverage`: three.js `alphaToCoverage` (WebGLState.js:786-788 enables
+  `SAMPLE_ALPHA_TO_COVERAGE`; WebGLPrograms.js:264 then drops the `OPAQUE`
+  output, so the fragment alpha reaches the coverage unit). Under
+  [`render_msaa!`](@ref) and `render_aa` the fragment's alpha decides how many
+  of the supersampled frame's samples of its output pixel it covers:
+  `min(n, floor(alpha·(n + 1)))` of the pixel's `n` samples, the thresholds of
+  SwiftShader (Chromium's software GL) under 4x MSAA. An uncovered sample keeps
+  its colour and depth, as a GL sample mask does, so the resolved pixel is the
+  coverage-weighted average. A frame without multisampling ([`render!`](@ref),
+  [`render_pooled!`](@ref), [`render_tiled!`](@ref), `render_msaa!` with
+  `samples=1`, `soft_render_scene`) draws the fragment as without it, as GL
+  does without sample buffers. The shadow pass tests the caster's map and
+  alpha-map alpha against 0.5 instead of `alpha_test` (WebGLShadowMap.js:493).
+  three.js also replaces the hard alpha test and clipping-plane test by a
+  `smoothstep` over the screen derivative `fwidth` (alphatest_fragment.glsl.js,
+  clipping_planes_fragment.glsl.js), which the CPU renderers do not form, so
+  every renderer and the browser export raise an `ArgumentError` for an
+  `alpha_to_coverage` material with `alpha_test > 0` or clipping planes
+  (its own or the renderer's); `render_msaa!` also raises for one on a line,
+  point, sprite or wireframe, whose rasterizers apply no sample mask.
 """
 struct MaterialState <: _MaterialStateRef
     name::String
@@ -387,6 +408,7 @@ struct MaterialState <: _MaterialStateRef
     clip_shadows::Bool
     dithering::Bool
     fog::Bool
+    alpha_to_coverage::Bool
 
     function MaterialState(name::AbstractString, visible::Bool, tone_mapped::Bool,
                            color_write::Bool, depth_func::Symbol,
@@ -394,7 +416,7 @@ struct MaterialState <: _MaterialStateRef
                            polygon_offset_units,
                            shadow_side::Union{Nothing,Symbol},
                            clip_intersection::Bool, clip_shadows::Bool,
-                           dithering::Bool, fog::Bool)
+                           dithering::Bool, fog::Bool, alpha_to_coverage::Bool=false)
         depth_func in _DEPTH_FUNCS ||
             throw(ArgumentError("depth_func must be one of $(join(_DEPTH_FUNCS, ", "))"))
         shadow_side === nothing || shadow_side in _SHADOW_SIDES ||
@@ -408,7 +430,7 @@ struct MaterialState <: _MaterialStateRef
         units = _validated_material_finite(polygon_offset_units, :polygon_offset_units) + 0.0
         return new(String(name), visible, tone_mapped, color_write, depth_func,
                    polygon_offset, factor, units, shadow_side, clip_intersection,
-                   clip_shadows, dithering, fog)
+                   clip_shadows, dithering, fog, alpha_to_coverage)
     end
 end
 
@@ -419,12 +441,13 @@ function MaterialState(; name="", visible=true, tone_mapped=true, color_write=tr
                        depth_func=:lequal, polygon_offset=false,
                        polygon_offset_factor=0.0, polygon_offset_units=0.0,
                        shadow_side=nothing, clip_intersection=false,
-                       clip_shadows=true, dithering=false, fog=true)
+                       clip_shadows=true, dithering=false, fog=true,
+                       alpha_to_coverage=false)
     return _material_state_keywords(name, visible, tone_mapped, color_write,
                                     depth_func, polygon_offset,
                                     polygon_offset_factor, polygon_offset_units,
                                     shadow_side, clip_intersection, clip_shadows,
-                                    dithering, fog)::MaterialState
+                                    dithering, fog, alpha_to_coverage)::MaterialState
 end
 
 Base.:(==)(a::MaterialState, b::MaterialState) =
@@ -434,12 +457,17 @@ Base.:(==)(a::MaterialState, b::MaterialState) =
     a.polygon_offset_factor == b.polygon_offset_factor &&
     a.polygon_offset_units == b.polygon_offset_units &&
     a.shadow_side === b.shadow_side && a.clip_intersection == b.clip_intersection &&
-    a.clip_shadows == b.clip_shadows && a.dithering == b.dithering && a.fog == b.fog
-Base.hash(s::MaterialState, h::UInt) =
-    hash((s.name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
-          s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
-          s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog),
-         hash(MaterialState, h))
+    a.clip_shadows == b.clip_shadows && a.dithering == b.dithering && a.fog == b.fog &&
+    a.alpha_to_coverage == b.alpha_to_coverage
+# `alpha_to_coverage` enters the hash only when set, so a state without it
+# hashes as it did before the field existed.
+function Base.hash(s::MaterialState, h::UInt)
+    base = hash((s.name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
+                 s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
+                 s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog),
+                hash(MaterialState, h))
+    return s.alpha_to_coverage ? hash(:alpha_to_coverage, base) : base
+end
 
 const _DEFAULT_MATERIAL_STATE =
     MaterialState("", true, true, true, :lequal, false, 0.0, 0.0, nothing, false,
@@ -457,7 +485,8 @@ const _NO_FOG_MATERIAL_STATE =
 function _material_state_keywords(name, visible, tone_mapped, color_write, depth_func,
                                   polygon_offset, polygon_offset_factor,
                                   polygon_offset_units, shadow_side,
-                                  clip_intersection, clip_shadows, dithering, fog)
+                                  clip_intersection, clip_shadows, dithering, fog,
+                                  alpha_to_coverage=false)
     fog isa Bool || _throw_material_state_bool(:fog)
     if name isa AbstractString && isempty(name) && visible === true &&
        tone_mapped === true && color_write === true &&
@@ -465,7 +494,7 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
        polygon_offset_factor isa Real && iszero(polygon_offset_factor) &&
        polygon_offset_units isa Real && iszero(polygon_offset_units) &&
        shadow_side === nothing && clip_intersection === false &&
-       clip_shadows === true && dithering === false
+       clip_shadows === true && dithering === false && alpha_to_coverage === false
         # One return per constant: a phi of the two would be boxed again.
         fog && return Base.inferencebarrier(_DEFAULT_MATERIAL_STATE)::_MaterialStateRef
         return Base.inferencebarrier(_NO_FOG_MATERIAL_STATE)::_MaterialStateRef
@@ -474,7 +503,8 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
     for (label, value) in ((:visible, visible), (:tone_mapped, tone_mapped),
                            (:color_write, color_write), (:polygon_offset, polygon_offset),
                            (:clip_intersection, clip_intersection),
-                           (:clip_shadows, clip_shadows), (:dithering, dithering))
+                           (:clip_shadows, clip_shadows), (:dithering, dithering),
+                           (:alpha_to_coverage, alpha_to_coverage))
         value isa Bool || _throw_material_state_bool(label)
     end
     depth_func isa Symbol || throw(ArgumentError("depth_func must be a Symbol"))
@@ -484,7 +514,7 @@ function _material_state_keywords(name, visible, tone_mapped, color_write, depth
         MaterialState(name, visible, tone_mapped, color_write, depth_func,
                       polygon_offset, polygon_offset_factor, polygon_offset_units,
                       shadow_side, clip_intersection, clip_shadows, dithering,
-                      fog))::_MaterialStateRef
+                      fog, alpha_to_coverage))::_MaterialStateRef
 end
 
 """
@@ -825,7 +855,7 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true, specular_map=nothing,
         env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshBasicMaterial(_validated_material_color(color, :color),
                       _validated_material_opacity(opacity), transparent, wireframe,
@@ -848,7 +878,7 @@ function MeshBasicMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage),
         _validated_specular_map(specular_map),
         _validated_env_map_rotation(env_map_rotation))
 end
@@ -931,7 +961,7 @@ function SpriteMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     SpriteMaterial(_validated_material_color(color, :color),
                    _validated_material_opacity(opacity), transparent, map, alpha_map,
                    _validated_material_sprite_rotation(rotation), size_attenuation,
@@ -942,7 +972,7 @@ function SpriteMaterial(; color=Color3(1.0, 1.0, 1.0), opacity=1.0,
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 @inline function _validate_material_parameters(material::SpriteMaterial)
@@ -1032,7 +1062,7 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true, specular_map=nothing,
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true, specular_map=nothing,
         env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshLambertMaterial(_validated_material_color(color, :color),
                         _validated_material_color(emissive, :emissive),
@@ -1062,7 +1092,7 @@ function MeshLambertMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage),
         _validated_specular_map(specular_map),
         _validated_env_map_rotation(env_map_rotation))
 end
@@ -1308,7 +1338,7 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true,
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true,
         env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     resolved_shininess, resolved_glossiness =
         _resolve_material_phong_parameters(shininess, glossiness)
@@ -1343,7 +1373,7 @@ function MeshPhongMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage),
         _validated_env_map_rotation(env_map_rotation))
 end
 
@@ -1559,7 +1589,7 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true,
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true,
         env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshStandardMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
@@ -1588,7 +1618,7 @@ function MeshStandardMaterial(; color=Color3(1.0, 1.0, 1.0),
         _validated_alpha_hash(alpha_hash, wireframe), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage),
         _validated_env_map_rotation(env_map_rotation))
 end
 
@@ -1651,7 +1681,7 @@ function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false)
     MeshNormalMaterial(_validated_material_opacity(opacity), transparent,
                        _validated_material_side(side),
                        depth_test, depth_write,
@@ -1661,7 +1691,7 @@ function MeshNormalMaterial(; opacity=1.0, transparent=false, side=:front,
             blend_alpha, premultiplied_alpha), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, false))
+            shadow_side, clip_intersection, clip_shadows, dithering, false, alpha_to_coverage))
 end
 
 MeshNormalMaterial(args::Vararg{Any,5}) =
@@ -1700,7 +1730,7 @@ function LineBasicMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0, opacity
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     LineBasicMaterial(_validated_material_color(color, :color),
                       _line_material_width(linewidth),
                       _validated_material_opacity(opacity),
@@ -1710,7 +1740,7 @@ function LineBasicMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0, opacity
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 @inline function _validate_material_parameters(material::LineBasicMaterial)
@@ -1782,7 +1812,7 @@ function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     scale, dash, gap = _line_dash_parameters(scale,
         _line_material_alias(dash_size, dashSize, 3.0, :dash_size, :dashSize),
         _line_material_alias(gap_size, gapSize, 1.0, :gap_size, :gapSize))
@@ -1796,7 +1826,7 @@ function LineDashedMaterial(; color=Color3(1.0, 1.0, 1.0), linewidth=1.0,
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 function _line_dash_parameters(scale, dash_size, gap_size)
@@ -1847,7 +1877,7 @@ function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     PointsMaterial(_validated_material_color(color, :color),
                    _point_material_size(size),
                    _validated_material_opacity(opacity), transparent,
@@ -1858,7 +1888,7 @@ function PointsMaterial(; color=Color3(1.0, 1.0, 1.0), size=1.0, opacity=1.0,
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 function PointsMaterial(color::Color3, size, opacity, transparent::Bool, map,
@@ -2007,7 +2037,7 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         wireframe=false, name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true,
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true,
         env_map_rotation=_DEFAULT_ENV_MAP_ROTATION)
     MeshPhysicalMaterial(_validated_material_color(color, :color),
                          _validated_material_color(emissive, :emissive),
@@ -2070,7 +2100,7 @@ function MeshPhysicalMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0
         _validated_alpha_hash(alpha_hash, wireframe), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog),
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage),
         _validated_env_map_rotation(env_map_rotation))
 end
 
@@ -2258,7 +2288,7 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     MeshToonMaterial(color, emissive, _toon_gradient_steps(gradient_steps),
                      gradient_map, map, normal_map,
                      normal_scale, alpha_map, ao_map, light_map, emissive_map,
@@ -2270,7 +2300,7 @@ function MeshToonMaterial(; color=Color3(1.0,1.0,1.0), emissive=Color3(0.0,0.0,0
             blend_alpha, premultiplied_alpha), wireframe,
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 function MeshToonMaterial(color::Color3, emissive::Color3, gradient_steps,
@@ -2381,7 +2411,7 @@ function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     MeshMatcapMaterial(_validated_material_color(color, :color), matcap, map, normal_map,
                        _validated_material_normal_scale(normal_scale), alpha_map,
                        _validated_material_alpha_test(alpha_test),
@@ -2393,7 +2423,7 @@ function MeshMatcapMaterial(; color=Color3(1.0,1.0,1.0), matcap=nothing,
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 function MeshMatcapMaterial(color::Color3, matcap, map, normal_map, normal_scale,
@@ -2520,7 +2550,7 @@ function MeshDepthMaterial(; near=0.1, far=100.0, depth_packing=:basic,
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false)
     n, fr = _validated_depth_material_params(near, far)
     MeshDepthMaterial(n, fr, _depth_packing_symbol(depth_packing),
                       map, alpha_map, _validated_material_alpha_test(alpha_test), wireframe,
@@ -2533,7 +2563,7 @@ function MeshDepthMaterial(; near=0.1, far=100.0, depth_packing=:basic,
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, false))
+            shadow_side, clip_intersection, clip_shadows, dithering, false, alpha_to_coverage))
 end
 
 MeshDepthMaterial(args::Vararg{Any,12}) =
@@ -2607,7 +2637,7 @@ function ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false, fog=true)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false, fog=true)
     transparent isa Bool || throw(ArgumentError("ShadowMaterial transparent must be a Bool"))
     depth_test isa Bool || throw(ArgumentError("ShadowMaterial depth_test must be a Bool"))
     depth_write isa Bool || throw(ArgumentError("ShadowMaterial depth_write must be a Bool"))
@@ -2619,7 +2649,7 @@ function ShadowMaterial(; color=Color3(0.0, 0.0, 0.0), opacity=1.0, transparent=
             blend_alpha, premultiplied_alpha),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, fog))
+            shadow_side, clip_intersection, clip_shadows, dithering, fog, alpha_to_coverage))
 end
 
 @inline function _validate_material_parameters(material::ShadowMaterial)
@@ -2711,7 +2741,7 @@ function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
         name="", visible=true, tone_mapped=true, color_write=true,
         depth_func=:lequal, polygon_offset=false, polygon_offset_factor=0.0,
         polygon_offset_units=0.0, shadow_side=nothing, clip_intersection=false,
-        clip_shadows=true, dithering=false)
+        clip_shadows=true, dithering=false, alpha_to_coverage=false)
     reference_position isa Vec3 ||
         throw(ArgumentError("MeshDistanceMaterial reference_position must be a Vec3"))
     reference = Vec3{Float64}(reference_position.x, reference_position.y, reference_position.z)
@@ -2732,7 +2762,7 @@ function MeshDistanceMaterial(; reference_position=Vec3(0.0, 0.0, 0.0),
                          depth_test, depth_write, _material_clipping_planes(clipping_planes),
         _material_state_keywords(name, visible, tone_mapped, color_write,
             depth_func, polygon_offset, polygon_offset_factor, polygon_offset_units,
-            shadow_side, clip_intersection, clip_shadows, dithering, false))
+            shadow_side, clip_intersection, clip_shadows, dithering, false, alpha_to_coverage))
 end
 
 @inline function _validate_material_parameters(material::MeshDistanceMaterial)

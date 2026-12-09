@@ -639,8 +639,11 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                                geo, world_mat::Mat4, mvp::Mat4, mat, clipping_planes,
                                has_uvs::Bool, albedo_map::Union{Nothing,Texture},
                                alpha_map::Union{Nothing,Texture})
-    alpha_test = material_alpha_test(mat)
-    alpha_base = Float64(material_opacity(mat))
+    # three.js approximates alphaToCoverage in the shadow pass by alphaTest 0.5
+    # on its depth material, whose opacity is 1 (WebGLShadowMap.js:447,493).
+    a2c = _material_alpha_to_coverage(mat)
+    alpha_test = a2c ? 0.5 : material_alpha_test(mat)
+    alpha_base = a2c ? 1.0 : Float64(material_opacity(mat))
     use_fragment_alpha = _needs_fragment_alpha(alpha_test, alpha_base, albedo_map, alpha_map)
     uv2_attr = use_fragment_alpha ? _uv2_attribute(geo) : nothing
     has_clip = !isempty(clipping_planes)
@@ -1047,8 +1050,10 @@ end
 # (`_draw_points_geometry!` at diameter 1).
 function _raster_shadow_points!(op::_ShadowPrimitiveRaster, material::M, geo,
                                 morphed, entries, world::Mat4{Float64}) where {M}
-    alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
-    alpha_test = material_alpha_test(material)
+    # alphaToCoverage: alphaTest 0.5 at opacity 1, as for meshes (WebGLShadowMap.js:493).
+    a2c = _material_alpha_to_coverage(material)
+    alpha = a2c ? 1.0 : clamp(Float64(material_opacity(material)), 0.0, 1.0)
+    alpha_test = a2c ? 0.5 : material_alpha_test(material)
     albedo_map = _material_field(material, :map)
     alpha_map = _material_field(material, :alpha_map)
     use_fragment_alpha = (_primitive_transparent(material) || alpha_test > 0.0) &&

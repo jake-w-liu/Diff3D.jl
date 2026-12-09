@@ -34361,3 +34361,5 @@ include("audit3c_gltf_structure.jl")
 include("audit3c_gltf_robust.jl")
 
 include("audit3c_object_flags.jl")
+
+include("audit3c_render_parity3.jl")

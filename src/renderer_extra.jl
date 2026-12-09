@@ -335,7 +335,9 @@ function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int
     return out
 end
 
-"""Render at `ss`× resolution and box-downsample — supersampled anti-aliasing."""
+"""Render at `ss`× resolution and box-downsample — supersampled anti-aliasing.
+An `alpha_to_coverage` material covers samples of each output pixel as under
+[`render_msaa!`](@ref) with `samples = ss²`."""
 function render_aa(scene::Scene, camera::AbstractCamera, width::Int, height::Int;
                    ss::Int=2, shading::Symbol=:flat, shadows::Bool=false,
                    logarithmic_depth::Bool=false)
@@ -360,6 +362,13 @@ box-downsample into `rt.color`. Unlike `render_aa` (which returns an array), thi
 fills the supplied `RenderTarget`, so the renderer itself yields an AA frame.
 Pass `cache=RenderCache()` to reuse the internal high-resolution render target
 and renderer scratch buffers across frames.
+
+A material with `alpha_to_coverage` (see [`MaterialState`](@ref)) covers, of the
+⌈√samples⌉² samples of each output pixel, a number that grows with its fragment
+alpha, as GL's `SAMPLE_ALPHA_TO_COVERAGE` does under MSAA; with `samples=1` the
+frame is not multisampled and the material draws as without it. Only meshes
+apply the sample mask: an `alpha_to_coverage` material on a line, point, sprite
+or wireframe raises an `ArgumentError` here.
 """
 function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                       samples::Int=4, shading::Symbol=:flat, shadows::Bool=false,
@@ -385,7 +394,8 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
           _render_cache_msaa_target!(cache, big_w, big_h, ss)
     # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
     # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
-    # the supersampled frame takes both from the output pixel.
+    # the supersampled frame takes both from the output pixel; alpha to coverage
+    # masks the samples of each output pixel (`_coverage_keep`).
     _object_tree_has_per_pixel_state(scene) && (big = _supersampled_target(big, ss))
     render!(big, scene, camera; shading=shading, shadows=shadows,
             logarithmic_depth=logarithmic_depth,
@@ -395,10 +405,13 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
     return rt
 end
 
+# Alpha to coverage masks the samples of each output pixel, so it too needs the
+# supersampling factor (`_coverage_keep`).
 @noinline function _material_per_pixel_state(material::AbstractMaterial)
     state = material_state(material)
     return _material_dithers(material) ||
-           (state.polygon_offset && state.polygon_offset_factor != 0)
+           (state.polygon_offset && state.polygon_offset_factor != 0) ||
+           state.alpha_to_coverage
 end
 
 function _object_tree_has_per_pixel_state(object)
@@ -1202,8 +1215,11 @@ function _rasterize_geo_flat_pooled!(rt::RenderTarget, geo::BufferGeometry, worl
     # Material clipping planes discard fragments per pixel, as `render!` does
     # (three.js material.clippingPlanes); the plain loop below has no plane test.
     planes = material_clipping_planes(mat)
+    # Alpha to coverage on a supersampled target (render_msaa!) masks samples by
+    # the fragment alpha, which only `_rasterize_geo_flat!` forms.
     if _has_render_fog(rt.view_state) || !isempty(planes) ||
-       _render_pooled_uses_fragment_alpha(geo, mat)
+       _render_pooled_uses_fragment_alpha(geo, mat) ||
+       _coverage_active(_fragment_ops(rt.view_state))
         inv_log_far = rt.view_state === nothing ? 0.0 : rt.view_state.inv_log_far
         # MaterialState.clip_intersection: several material planes clip only
         # where a fragment is outside all of them.
@@ -1865,6 +1881,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
                                           _geometry_attribute_for_components(geo, :lineDistance, 1) : nothing) where {C,D}
     _validate_material_parameters(material)
     rt = _material_fog_target(rt, material)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("line")
     col = _point_material_color(material, instance_color)
     linewidth = hasfield(typeof(material), :linewidth) ?
         _line_material_width(getfield(material, :linewidth)) : 1.0
@@ -2220,6 +2237,7 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
                                         cache::Union{Nothing,RenderCache})
     _validate_triangle_geometry_indices(geo, "wireframe_geometry")
     rt = _material_fog_target(rt, mat)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("wireframe")
     col = hasfield(typeof(mat), :color) ? mat.color : Color3(1.0, 1.0, 1.0)
     alpha = _primitive_blend_alpha(mat)
     blending = _blend_state(mat)
@@ -2452,6 +2470,7 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
     _validate_sprite_center(obj, "Sprite render")
     _validate_material_parameters(mat)
     rt = _material_fog_target(rt, mat)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("sprite")
     state.stamp_id += 1
     stamp_id = state.stamp_id
     tint = _material_field(mat, :color)
@@ -2711,6 +2730,7 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
                                 color_attribute::C=_geometry_attribute_for_components(geo, :color, 3)) where {C}
     _validate_material_parameters(material)
     rt = _material_fog_target(rt, material)
+    _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("point")
     base_color = _point_material_color(material, instance_color)
     alpha = clamp(Float64(material_opacity(material)), 0.0, 1.0)
     blend = _primitive_transparent(material)
@@ -4360,6 +4380,7 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
     _prepare_scene_environment!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
+    Base.inferencebarrier(_check_alpha_to_coverage_drawables)(meshes, instanced)
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")
