@@ -812,14 +812,16 @@ end
     for hostile in ("<a " * "="^2_000_000 * ">", "<a>" * "<>"^1_000_000 * "</a>",
                     "<a>" * "<>x"^700_000 * "</a>")
         @test_throws ArgumentError parse_once(hostile)
-        # The least of three measurements: one full-suite run counted 12.6 MB
-        # more in a single sample than the parse allocates (21.7 MB here).
-        bytes = minimum(1:3) do _
-            @allocated try
-                parse_once(hostile)
-            catch
-            end
+        nodes, attrs = Diff3D._xml_reserve_counts(codeunits(hostile))
+        @test nodes <= sizeof(hostile) ÷ 8 + 1 && attrs <= sizeof(hostile) ÷ 8
+        # The parse's arrays take about 10 bytes per input byte (21.7 MB for
+        # the 2.1 MB input); @allocated also counts the allocator's state for
+        # buffers this large (up to 34 MB in a full suite), so it only guards
+        # against the 25-55x reservations of an uncapped count.
+        bytes = @allocated try
+            parse_once(hostile)
+        catch
         end
-        @test bytes < 16 * sizeof(hostile)
+        @test bytes < 24 * sizeof(hostile)
     end
 end

@@ -479,10 +479,13 @@ end
                        _rp2_msaa_allocations(scene, camera, RenderCache())]
     end
     # The curved Standard and Physical spheres take the geometryRoughness path and Phong does
-    # not; the supersampled target's view state is shared (uncached) or cache-owned, so the
-    # per-call bytes agree.
-    @test bytes[:standard] == bytes[:phong]
-    @test bytes[:physical] == bytes[:phong]
+    # not. With a cache no frame allocates; an uncached frame allocates its supersampled
+    # target, whose byte count the allocator rounds per platform (a Windows runner counted
+    # 25774 bytes for Physical and 25790 for Phong), so those agree to 1%.
+    for name in (:phong, :standard, :physical)
+        @test bytes[name][2] == 0
+        @test isapprox(bytes[name][1], bytes[:phong][1]; rtol=0.01)
+    end
     # Wrapping the uncached supersampled target with its pixel scale allocates nothing
     # (a first review measured 208 bytes per uncached render_msaa! call for a new state).
     target = RenderTarget(8, 8)

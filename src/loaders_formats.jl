@@ -375,6 +375,19 @@ end
 # (malformed markup can mislead them); a wrong one only changes how often push!
 # grows an array, never the parse.
 function _xml_reserve!(doc::_XMLDoc, bytes::AbstractVector{UInt8})
+    nodes, attrs = _xml_reserve_counts(bytes)
+    for v in (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
+              doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity)
+        sizehint!(v, nodes)
+    end
+    for v in (doc.attr_name, doc.attr_vfirst, doc.attr_vlast, doc.attr_entity)
+        sizehint!(v, attrs)
+    end
+    return doc
+end
+
+# The node and attribute counts the parser reserves for `bytes`.
+function _xml_reserve_counts(bytes::AbstractVector{UInt8})
     n = length(bytes)
     nodes = 1
     attrs = 0
@@ -413,16 +426,7 @@ function _xml_reserve!(doc::_XMLDoc, bytes::AbstractVector{UInt8})
     # for 2 nodes and 3 attributes), while markup the parser rejects at once
     # (`<a ====...`, `<><><>...`) would otherwise reserve 30 to 50 times its
     # size. A capped count only lets push! grow the arrays as before.
-    nodes = min(nodes, n ÷ 8 + 1)
-    attrs = min(attrs, n ÷ 8)
-    for v in (doc.kind, doc.name, doc.lname, doc.parent, doc.first_child, doc.last_child,
-              doc.next_sibling, doc.attr_first, doc.attr_count, doc.tfirst, doc.tlast, doc.tentity)
-        sizehint!(v, nodes)
-    end
-    for v in (doc.attr_name, doc.attr_vfirst, doc.attr_vlast, doc.attr_entity)
-        sizehint!(v, attrs)
-    end
-    return doc
+    return min(nodes, n ÷ 8 + 1), min(attrs, n ÷ 8)
 end
 
 # Whether the ASCII string `s` occurs in `bytes` at index `i`.

@@ -729,15 +729,20 @@ def verify_error_surface(browser, fixture_path: Path) -> None:
             gl.enable(0x1234);
             // The error flag stays set until it is read, so the viewer's own next drain must report it.
             const raisedAt=performance.now();
+            const skippedBefore=d.glErrorDrainsSkipped();
             while(d.glErrorTotal()===before&&performance.now()-raisedAt<10000) await new Promise(r=>requestAnimationFrame(r));
-            const reportedAfterMs=performance.now()-raisedAt;
+            const reportedAfterMs=performance.now()-raisedAt, autoReported=d.glErrorTotal()!==before;
+            // A saturated pipeline (frames over the drain budget) puts drains off by design;
+            // the skip counter proves that, and a drain then reports what was queued.
+            const skipped=d.glErrorDrainsSkipped()-skippedBefore;
+            if(!autoReported) d.drainGlErrors();
             reportStartupError(new Error('synthetic start-up failure'));
             const advanced=await frames(3);
             const style=document.createElement('style');
             style.textContent='header,.top,.bar,#cases{display:none!important}';
             document.head.appendChild(style);
             const diag=document.getElementById('diag');
-            return {cadence, reportedAfterMs, advanced, counted:d.glErrorTotal()-before, last:d.lastGlError(),
+            return {cadence, reportedAfterMs, autoReported, skipped, advanced, counted:d.glErrorTotal()-before, last:d.lastGlError(),
                     queued:gl.getError(), text:diag?diag.textContent:null,
                     visible:!!diag&&getComputedStyle(diag).display!=='none'&&diag.getBoundingClientRect().height>0};
         }""")
@@ -746,6 +751,7 @@ def verify_error_surface(browser, fixture_path: Path) -> None:
     text = result["text"] or ""
     cadence = result["cadence"] or {}
     if (not cadence or cadence["frames"] < 2 or cadence["calls"] > cadence["ms"] / 1000 + 1
+            or not (result["autoReported"] or result["skipped"] > 0)
             or result["advanced"] < 2 or result["counted"] != 1 or result["last"] != 1280 or result["queued"] != 0
             or "INVALID_ENUM" not in text or "synthetic start-up failure" not in text or not result["visible"]
             or not any("INVALID_ENUM" in message for message in console_errors)
