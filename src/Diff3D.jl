@@ -52,6 +52,7 @@ include("math_extra.jl")
 include("shading.jl")
 
 # ========================== CPU Rasterizer ==========================
+include("dispatch.jl")
 include("rasterizer.jl")
 
 # ========================== Objects (instancing, sprites, skinning) ==========================

@@ -1630,29 +1630,13 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                                   stamp_id::Int;
                                   mirrored::Union{Nothing,Bool}=nothing) where {M<:AbstractMaterial}
     _validate_material_parameters(mat)
-    rt = _material_fog_target(rt, mat)
-    face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
     _validate_depth_material(mat)
-    W, H = rt.width, rt.height
-    modelview = view * world_mat
-    normal_mat = mat4_transpose(mat4_inverse(world_mat))
-    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
-    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
-        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
-                                  _material_clip_intersection(mat))
-    depth_test = material_depth_test(mat)
-    depth_write = material_depth_write(mat)
-    # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
-    # per-pixel path must agree with the per-face path on which faces survive.
-    side = material_side(mat)
-    has_normals = length(geo.normals) >= geo.n_vertices * 3
     # Per-pixel material maps, applied only when the
     # geometry carries UVs and the material exposes the map. Matches the flat
     # path's material-map handling so textured surfaces agree.
     has_uvs = length(geo.uvs) >= geo.n_vertices * 2
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     normal_map = has_uvs ? _material_field(mat, :normal_map) : nothing
-    normal_scale = _material_normal_scale(mat)
     roughness_map = has_uvs ? _material_field(mat, :roughness_map) : nothing
     metalness_map = has_uvs ? _material_field(mat, :metalness_map) : nothing
     specular_map = has_uvs ? _material_field(mat, :specular_map) : nothing
@@ -1673,152 +1657,65 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                   ao_map !== nothing || emissive_map !== nothing ||
                   light_map !== nothing || clearcoat_normal_map !== nothing ||
                   has_bump
-    has_env = _envmap_field(mat) !== nothing
-    has_mapped_inputs = has_uv_maps || has_env
-    uv2_attr = _uv2_attribute(geo)
+    has_mapped_inputs = has_uv_maps || _envmap_field(mat) !== nothing
     color_attr = (_wants_vertex_colors(mat) && has_attribute(geo, :color)) ?
                  get_attribute(geo, :color) : nothing
     use_vertex_colors = color_attr !== nothing && color_attr.item_size >= 3 &&
                         length(color_attr.data) >= geo.n_vertices * color_attr.item_size
+    args = (rt, geo, mat, world_mat, lights, proj, view, near, cam_pos, mesh_shadow_fn, tri,
+            clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+            inv_log_far, ortho_dir, stamp, stamp_id, mirrored, has_uvs, has_mapped_inputs,
+            use_vertex_colors)
     if !has_mapped_inputs && !use_vertex_colors
-        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                         modelview, normal_mat, mesh_clipping_planes,
-                                         depth_test, depth_write, side, face_flip, has_normals,
-                                         has_uvs, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, normal_scale, false,
-                                         nothing, nothing, false)
+        _render_smooth_geometry_maps!(nothing, nothing, nothing, nothing, nothing, nothing,
+                                      nothing, nothing, nothing, nothing, nothing, nothing,
+                                      nothing, args)
+        return nothing
     end
-    if has_uv_maps && albedo_map isa Texture && alpha_map === nothing &&
-       normal_map === nothing && roughness_map === nothing &&
-       metalness_map === nothing && specular_map === nothing &&
-       glossiness_map === nothing && physical_pbr_map === nothing &&
-       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
-       !use_vertex_colors
-        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                         modelview, normal_mat, mesh_clipping_planes,
-                                         depth_test, depth_write, side, face_flip, has_normals,
-                                         has_uvs, albedo_map, nothing, nothing,
-                                         nothing, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, normal_scale,
-                                         true, uv2_attr, nothing, false)
-    end
-    if has_uv_maps && albedo_map === nothing && alpha_map === nothing &&
-       normal_map isa Texture && roughness_map === nothing &&
-       metalness_map === nothing && specular_map === nothing &&
-       glossiness_map === nothing && physical_pbr_map === nothing &&
-       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
-       !use_vertex_colors
-        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                         modelview, normal_mat, mesh_clipping_planes,
-                                         depth_test, depth_write, side, face_flip, has_normals,
-                                         has_uvs, nothing, nothing, normal_map,
-                                         nothing, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, normal_scale,
-                                         true, uv2_attr, nothing, false)
-    end
-    if mat isa MeshStandardMaterial && has_uv_maps &&
-       albedo_map === nothing && alpha_map === nothing && normal_map === nothing &&
-       roughness_map isa Texture && metalness_map isa Texture &&
-       specular_map === nothing && glossiness_map === nothing &&
-       physical_pbr_map === nothing && ao_map isa Texture &&
-       emissive_map === nothing && light_map === nothing && !use_vertex_colors
-        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                         modelview, normal_mat, mesh_clipping_planes,
-                                         depth_test, depth_write, side, face_flip, has_normals,
-                                         has_uvs, nothing, nothing, nothing,
-                                         roughness_map, metalness_map, nothing,
-                                         nothing, nothing, ao_map, nothing, nothing,
-                                         normal_scale, true, uv2_attr, nothing, false)
-    end
-    # With no texture map but (at most) the colour map, the environment map and
-    # vertex colours, the loop is called with concrete arguments, so the call
-    # is static and the material is not boxed for a dynamic dispatch (the
-    # general call below boxes a copy of it, whose size grows with every
-    # material field).
-    if alpha_map === nothing && normal_map === nothing && roughness_map === nothing &&
-       metalness_map === nothing && specular_map === nothing &&
-       glossiness_map === nothing && physical_pbr_map === nothing &&
-       ao_map === nothing && emissive_map === nothing && light_map === nothing &&
-       uv2_attr === nothing &&
-       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
-        if albedo_map === nothing
-            return _render_smooth_mesh_loop_static!(
-                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
-                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
-                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
-                has_normals, has_uvs, nothing, normal_scale, has_mapped_inputs,
-                color_attr, use_vertex_colors)
-        elseif albedo_map isa Texture
-            return _render_smooth_mesh_loop_static!(
-                rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
-                clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
-                mesh_clipping_planes, depth_test, depth_write, side, face_flip,
-                has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
-                color_attr, use_vertex_colors)
-        end
-    end
-    return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                     mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                     ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                     modelview, normal_mat, mesh_clipping_planes,
-                                     depth_test, depth_write, side, face_flip, has_normals,
-                                     has_uvs, albedo_map, alpha_map, normal_map,
-                                     roughness_map, metalness_map, specular_map,
-                                     glossiness_map, physical_pbr_map, ao_map,
-                                     emissive_map, light_map, normal_scale,
-                                     has_mapped_inputs, uv2_attr, color_attr,
-                                     use_vertex_colors)
+    # The maps come from untyped material fields: pass them as references so the
+    # loop compiles only for the map combination drawn. `args` holds this call's
+    # own (concretely typed) arguments, so building it boxes nothing.
+    _dispatch_refs(_render_smooth_geometry_maps!, args, albedo_map, alpha_map, normal_map,
+                   roughness_map, metalness_map, specular_map, glossiness_map,
+                   physical_pbr_map, ao_map, emissive_map, light_map, _uv2_attribute(geo),
+                   use_vertex_colors ? color_attr : nothing)
+    return nothing
 end
 
-# `_render_smooth_mesh_loop!` with only the colour map `albedo_map` (a Texture
-# or nothing), splitting the vertex-colour attribute into a concrete type so
-# the call is static.
-@inline function _render_smooth_mesh_loop_static!(
-        rt, geo, mat, lights, proj, near, cam_pos, view, mesh_shadow_fn, tri,
-        clipped, sx, sy, sz, iw, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-        ortho_dir, stamp, stamp_id, W, H, world_mat, modelview, normal_mat,
-        mesh_clipping_planes, depth_test, depth_write, side, face_flip,
-        has_normals, has_uvs, albedo_map, normal_scale, has_mapped_inputs,
-        color_attr, use_vertex_colors)
-    if color_attr === nothing
-        return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                         mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                         xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                         ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                         modelview, normal_mat, mesh_clipping_planes,
-                                         depth_test, depth_write, side, face_flip, has_normals,
-                                         has_uvs, albedo_map, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, normal_scale, has_mapped_inputs,
-                                         nothing, nothing, use_vertex_colors)
-    end
-    return _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
-                                     mesh_shadow_fn, tri, clipped, sx, sy, sz, iw,
-                                     xlo, xhi, ylo, yhi, log_depth, inv_log_far,
-                                     ortho_dir, stamp, stamp_id, W, H, world_mat,
-                                     modelview, normal_mat, mesh_clipping_planes,
-                                     depth_test, depth_write, side, face_flip, has_normals,
-                                     has_uvs, albedo_map, nothing, nothing, nothing,
-                                     nothing, nothing, nothing, nothing, nothing,
-                                     nothing, nothing, normal_scale, has_mapped_inputs,
-                                     nothing, color_attr::BufferAttribute{Float64},
-                                     use_vertex_colors)
+# The per-pixel loop of `_render_smooth_geometry!` for one combination of map
+# references (`nothing` for an absent map).
+function _render_smooth_geometry_maps!(albedo_map, alpha_map, normal_map, roughness_map,
+                                       metalness_map, specular_map, glossiness_map,
+                                       physical_pbr_map, ao_map, emissive_map, light_map,
+                                       uv2_attr, color_attr, args)
+    (rt, geo, mat, world_mat, lights, proj, view, near, cam_pos, mesh_shadow_fn, tri,
+     clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+     ortho_dir, stamp, stamp_id, mirrored, has_uvs, has_mapped_inputs,
+     use_vertex_colors) = args
+    rt = _material_fog_target(rt, mat)
+    face_flip = mirrored === nothing ? _world_mirrors_faces(world_mat) : mirrored::Bool
+    W, H = rt.width, rt.height
+    modelview = view * world_mat
+    normal_mat = mat4_transpose(mat4_inverse(world_mat))
+    # shadow.glsl.js includes no clipping chunk, so no plane clips a ShadowMaterial.
+    mesh_clipping_planes = mat isa ShadowMaterial ? _NO_PLANES :
+        _combined_clipping_planes(clipping_planes, material_clipping_planes(mat),
+                                  _material_clip_intersection(mat))
+    # Back-face culling, matching the flat path (`_rasterize_geo_flat!`): the
+    # per-pixel path must agree with the per-face path on which faces survive.
+    has_normals = length(geo.normals) >= geo.n_vertices * 3
+    _render_smooth_mesh_loop!(rt, geo, mat, lights, proj, near, cam_pos, view,
+                              mesh_shadow_fn, tri, clipped, sx, sy, sz, iw, xlo, xhi, ylo,
+                              yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id, W, H,
+                              world_mat, modelview, normal_mat, mesh_clipping_planes,
+                              material_depth_test(mat), material_depth_write(mat),
+                              material_side(mat), face_flip, has_normals, has_uvs,
+                              albedo_map, alpha_map, normal_map, roughness_map,
+                              metalness_map, specular_map, glossiness_map,
+                              physical_pbr_map, ao_map, emissive_map, light_map,
+                              _material_normal_scale(mat), has_mapped_inputs, uv2_attr,
+                              color_attr, use_vertex_colors)
+    return nothing
 end
 
 function _render_smooth_mesh!(rt::RenderTarget, mesh::Mesh,
@@ -1986,6 +1883,17 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     return nothing
 end
 
+# Called through `_dispatch_material`, so it compiles only for the materials drawn.
+function _render_smooth_mesh_kernel!(mat, args)
+    (rt, mesh, geo, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped,
+     sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir,
+     stamp, stamp_id) = args
+    _render_smooth_mesh!(rt, mesh, geo, mat, world_mat, lights, proj, view, near, cam_pos,
+                         shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo,
+                         xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
+    return nothing
+end
+
 @inline function _render_smooth_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh,
                                                 world_mat::Mat4,
                                                 lights, proj::Mat4, view::Mat4, near,
@@ -2003,38 +1911,11 @@ end
                                                 inv_log_far::Float64,
                                                 ortho_dir, stamp, stamp_id::Int)
     geo = _mesh_geometry(mesh)
-    mat = _mesh_material(mesh)
-    if mat isa MeshBasicMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshBasicMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshLambertMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshLambertMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshPhongMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshPhongMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshStandardMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshStandardMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshPhysicalMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshPhysicalMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshToonMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshToonMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshNormalMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshNormalMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshMatcapMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshMatcapMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa MeshDepthMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::MeshDepthMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa ShaderMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::ShaderMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa SpriteMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::SpriteMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa LineBasicMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::LineBasicMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa LineDashedMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::LineDashedMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    elseif mat isa PointsMaterial
-        _render_smooth_mesh!(rt, mesh, geo, mat::PointsMaterial, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    else
-        _render_smooth_mesh!(rt, mesh, geo, mat, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, stamp_id)
-    end
+    _dispatch_material(_render_smooth_mesh_kernel!, _mesh_material(mesh),
+                       (rt, mesh, geo, world_mat, lights, proj, view, near, cam_pos,
+                        shadow_fn, tri, clipped, sx, sy, sz, iw, clipping_planes, xlo,
+                        xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp,
+                        stamp_id))
     return nothing
 end
 
@@ -2279,11 +2160,14 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     # A cache's light list still holds the previous frame's lights; empty it so
     # a failure before this frame collects and arms its lights disarms nothing.
     lights = cache === nothing ? SceneLight[] : empty!(cache.lights)
+    calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
+    previous_calls = _begin_material_calls!(calls)
     try
         return _render_camera_frame!(rt, scene, camera, viewport, lights;
                                      cache=cache, kwargs...)
     finally
         _disarm_light_world_cache!(lights)
+        _end_material_calls!(calls, previous_calls)
     end
 end
 
@@ -2957,6 +2841,22 @@ end
 # into static calls keeps each transparent instance's world matrix, material
 # and keyword arguments from being boxed by a dynamic call (about 1.1 KB per
 # instance per frame); `@nospecialize` keeps the call into the splitter static.
+# `_draw_transparent_instance!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _draw_transparent_instance_material_kernel!(mat, args)
+    (shaded, rt, im, instanced_slot, instance_index, base, shading, lights, proj, view,
+     near, camera_position, shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+     smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw, clipping_planes, xlo,
+     xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, stamp, sid, cache) = args
+    _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index, base,
+                                shading, lights, proj, view, near, camera_position,
+                                shadow_fn, tri, clipped, sx, sy, sz, colorbuf,
+                                smooth_instance_tri, smooth_instance_clipped,
+                                smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi,
+                                log_depth, inv_log_far, ortho_dir, stamp, sid, cache)
+    return nothing
+end
+
 function _draw_transparent_instance_split!(@nospecialize(mat), shaded::Bool, rt, im,
                                            instanced_slot, instance_index, base,
                                            shading, lights, proj, view, near,
@@ -2966,67 +2866,12 @@ function _draw_transparent_instance_split!(@nospecialize(mat), shaded::Bool, rt,
                                            clipping_planes, xlo, xhi, ylo, yhi,
                                            log_depth, inv_log_far, ortho_dir, stamp,
                                            sid, cache)
-    if mat isa MeshBasicMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshLambertMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshPhongMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshStandardMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshPhysicalMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshNormalMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshToonMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshMatcapMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    elseif mat isa MeshDepthMaterial
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    else
-        _draw_transparent_instance!(mat, shaded, rt, im, instanced_slot, instance_index,
-            base, shading, lights, proj, view, near, camera_position, shadow_fn, tri,
-            clipped, sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
-            smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, sid, cache)
-    end
+    _dispatch_material(_draw_transparent_instance_material_kernel!, mat,
+                       (shaded, rt, im, instanced_slot, instance_index, base, shading,
+                        lights, proj, view, near, camera_position, shadow_fn, tri, clipped,
+                        sx, sy, sz, colorbuf, smooth_instance_tri, smooth_instance_clipped,
+                        smooth_instance_iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+                        inv_log_far, ortho_dir, stamp, sid, cache))
     return nothing
 end
 
@@ -3589,6 +3434,22 @@ function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading,
     return nothing
 end
 
+# `_render_opaque_instanced!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _render_opaque_instanced_material_kernel!(mat, args)
+    (rt, im, base, instanced_slot, shading, lights, proj, view, near, camera_position,
+     shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri, smooth_instance_clipped,
+     smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi, ylo, yhi, log_depth,
+     inv_log_far, ortho_dir, cache, frustum, bounds_cache) = args
+    _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
+                              view, near, camera_position, shadow_fn, tri, clipped, sx, sy,
+                              sz, smooth_instance_tri, smooth_instance_clipped,
+                              smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi, ylo,
+                              yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
+                              bounds_cache)
+    return nothing
+end
+
 function _render_opaque_instanced_split!(@nospecialize(mat), rt, im, base, instanced_slot, shading, lights,
                                         proj, view, near, camera_position, shadow_fn, tri,
                                         clipped, sx, sy, sz, smooth_instance_tri,
@@ -3596,77 +3457,12 @@ function _render_opaque_instanced_split!(@nospecialize(mat), rt, im, base, insta
                                         clipping_planes, colorbuf, xlo, xhi, ylo, yhi,
                                         log_depth, inv_log_far, ortho_dir, cache, frustum,
                                         bounds_cache)
-    if mat isa MeshBasicMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshLambertMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshPhongMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshStandardMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshPhysicalMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshNormalMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshToonMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshMatcapMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    elseif mat isa MeshDepthMaterial
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    else
-        _render_opaque_instanced!(mat, rt, im, base, instanced_slot, shading, lights, proj,
-                                  view, near, camera_position, shadow_fn, tri, clipped, sx,
-                                  sy, sz, smooth_instance_tri, smooth_instance_clipped,
-                                  smooth_instance_iw, clipping_planes, colorbuf, xlo, xhi,
-                                  ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
-                                  frustum, bounds_cache)
-    end
+    _dispatch_material(_render_opaque_instanced_material_kernel!, mat,
+                       (rt, im, base, instanced_slot, shading, lights, proj, view, near,
+                        camera_position, shadow_fn, tri, clipped, sx, sy, sz,
+                        smooth_instance_tri, smooth_instance_clipped, smooth_instance_iw,
+                        clipping_planes, colorbuf, xlo, xhi, ylo, yhi, log_depth,
+                        inv_log_far, ortho_dir, cache, frustum, bounds_cache))
     return nothing
 end
 

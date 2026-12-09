@@ -1674,119 +1674,36 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                                        ortho_dir=ortho_dir)
     end
 
-    if use_maps && albedo_map isa Texture && ao_map === nothing &&
-       emissive_map === nothing && normal_map === nothing &&
-       roughness_map === nothing && metalness_map === nothing &&
-       specular_map === nothing && glossiness_map === nothing &&
-       physical_pbr_map === nothing && light_map === nothing &&
-       clearcoat_normal_map === nothing &&
-       !use_vertex_colors && env_map === nothing
-        return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
-                                         normal_mat, has_normals, side, flip, true,
-                                         albedo_map, nothing, nothing, nothing,
-                                         normal_scale, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, uv2_attr,
-                                         nothing, false, nothing;
-                                         shadow_fn=shadow_fn,
-                                         camera_view=camera_view,
-                                         ortho_dir=ortho_dir)
-    end
-
-    # With no texture map but (at most) the colour map, the environment map and
-    # vertex colours, the call is made with concrete arguments, so it is static
-    # and the material is not boxed for a dynamic dispatch (the general call
-    # below boxes a copy of it, whose size grows with every material field).
-    if ao_map === nothing && emissive_map === nothing &&
-       normal_map === nothing && roughness_map === nothing &&
-       metalness_map === nothing && specular_map === nothing &&
-       glossiness_map === nothing && physical_pbr_map === nothing &&
-       light_map === nothing && clearcoat_normal_map === nothing &&
-       uv2_attr === nothing &&
-       (env_map === nothing || env_map isa _StaticFaceEnvironment) &&
-       (color_attr === nothing || color_attr isa BufferAttribute{Float64})
-        if albedo_map === nothing
-            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
-                                             cam_pos, normal_mat, has_normals, side,
-                                             flip, use_maps, nothing, normal_scale,
-                                             color_attr, use_vertex_colors, env_map,
-                                             shadow_fn, camera_view, ortho_dir)
-        elseif albedo_map isa Texture
-            return _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
-                                             cam_pos, normal_mat, has_normals, side,
-                                             flip, use_maps, albedo_map, normal_scale,
-                                             color_attr, use_vertex_colors, env_map,
-                                             shadow_fn, camera_view, ortho_dir)
-        end
-    end
-
-    return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
-                                     normal_mat, has_normals, side, flip, use_maps,
-                                     albedo_map, ao_map, emissive_map, normal_map,
-                                     normal_scale, roughness_map, metalness_map,
-                                     specular_map, glossiness_map, physical_pbr_map,
-                                     light_map, uv2_attr, color_attr,
-                                     use_vertex_colors, env_map,
-                                     _normal_map_tangents(geo, normal_map);
-                                     shadow_fn=shadow_fn,
-                                     camera_view=camera_view,
-                                     ortho_dir=ortho_dir)
+    # The maps come from untyped material fields: pass them as references so the
+    # face loop compiles only for the map combination drawn and nothing is boxed.
+    _dispatch_refs(_shade_mesh_faces_mapped_kernel!,
+                   (colors, geo, world_mat, material, lights, cam_pos, normal_mat,
+                    has_normals, side, flip, use_maps, normal_scale, use_vertex_colors,
+                    shadow_fn, camera_view, ortho_dir),
+                   albedo_map, ao_map, emissive_map, normal_map, roughness_map,
+                   metalness_map, specular_map, glossiness_map, physical_pbr_map,
+                   light_map, uv2_attr, use_vertex_colors ? color_attr : nothing, env_map,
+                   _normal_map_tangents(geo, normal_map))
+    return colors
 end
 
-# `_shade_mesh_faces_mapped!` with only the colour map `albedo_map` (a Texture
-# or nothing), splitting the environment (a material's CubeTexture or the scene
-# environment forms the renderers substitute) and the vertex-colour attribute
-# into concrete types so each call is static.
-@inline function _shade_mesh_faces_static!(colors, geo, world_mat, material, lights,
-                                           cam_pos, normal_mat, has_normals, side,
-                                           flip, use_maps, albedo_map, normal_scale,
-                                           color_attr, use_vertex_colors, env_map,
-                                           shadow_fn, camera_view, ortho_dir)
-    env_map === nothing &&
-        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
-                                             cam_pos, normal_mat, has_normals, side, flip,
-                                             use_maps, albedo_map, normal_scale, color_attr,
-                                             use_vertex_colors, nothing, shadow_fn,
-                                             camera_view, ortho_dir)
-    env_map isa CubeTexture &&
-        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
-                                             cam_pos, normal_mat, has_normals, side, flip,
-                                             use_maps, albedo_map, normal_scale, color_attr,
-                                             use_vertex_colors, env_map, shadow_fn,
-                                             camera_view, ortho_dir)
-    env_map isa _RotatedEnvironmentMap &&
-        return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
-                                             cam_pos, normal_mat, has_normals, side, flip,
-                                             use_maps, albedo_map, normal_scale, color_attr,
-                                             use_vertex_colors, env_map, shadow_fn,
-                                             camera_view, ortho_dir)
-    return _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
-                                         cam_pos, normal_mat, has_normals, side, flip,
-                                         use_maps, albedo_map, normal_scale, color_attr,
-                                         use_vertex_colors, env_map::_SceneIrradiance,
-                                         shadow_fn, camera_view, ortho_dir)
-end
-
-@inline function _shade_mesh_faces_static_env!(colors, geo, world_mat, material, lights,
-                                               cam_pos, normal_mat, has_normals, side,
-                                               flip, use_maps, albedo_map, normal_scale,
-                                               color_attr, use_vertex_colors, env,
-                                               shadow_fn, camera_view, ortho_dir)
-    if color_attr === nothing
-        return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
-                                         normal_mat, has_normals, side, flip, use_maps,
-                                         albedo_map, nothing, nothing, nothing, normal_scale,
-                                         nothing, nothing, nothing, nothing, nothing,
-                                         nothing, nothing, nothing, use_vertex_colors,
-                                         env; shadow_fn=shadow_fn,
-                                         camera_view=camera_view, ortho_dir=ortho_dir)
-    end
-    return _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos,
-                                     normal_mat, has_normals, side, flip, use_maps,
-                                     albedo_map, nothing, nothing, nothing, normal_scale,
-                                     nothing, nothing, nothing, nothing, nothing,
-                                     nothing, nothing, color_attr::BufferAttribute{Float64},
-                                     use_vertex_colors, env; shadow_fn=shadow_fn,
-                                     camera_view=camera_view, ortho_dir=ortho_dir)
+# `_shade_mesh_faces_mapped!` with the map references first, called through
+# `_dispatch_refs`.
+function _shade_mesh_faces_mapped_kernel!(albedo_map, ao_map, emissive_map, normal_map,
+                                          roughness_map, metalness_map, specular_map,
+                                          glossiness_map, physical_pbr_map, light_map,
+                                          uv2_attr, color_attr, env_map, normal_tangents,
+                                          args)
+    (colors, geo, world_mat, material, lights, cam_pos, normal_mat, has_normals, side, flip,
+     use_maps, normal_scale, use_vertex_colors, shadow_fn, camera_view, ortho_dir) = args
+    _shade_mesh_faces_mapped!(colors, geo, world_mat, material, lights, cam_pos, normal_mat,
+                              has_normals, side, flip, use_maps, albedo_map, ao_map,
+                              emissive_map, normal_map, normal_scale, roughness_map,
+                              metalness_map, specular_map, glossiness_map, physical_pbr_map,
+                              light_map, uv2_attr, color_attr, use_vertex_colors, env_map,
+                              normal_tangents; shadow_fn=shadow_fn, camera_view=camera_view,
+                              ortho_dir=ortho_dir)
+    return nothing
 end
 
 function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
@@ -3232,10 +3149,6 @@ struct _SceneIrradiance
     rotation::NTuple{9,Float64}
     intensity::Float64
 end
-
-# The environment forms `_shade_mesh_faces_static!` passes to the face shader
-# with a concrete type.
-const _StaticFaceEnvironment = Union{CubeTexture,_RotatedEnvironmentMap,_SceneIrradiance}
 
 function _SceneIrradiance(cube::CubeTexture, rotation::Euler, intensity::Float64)
     m = mat4_rotation_from_euler(rotation)

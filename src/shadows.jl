@@ -743,35 +743,19 @@ function _raster_shadow_casters!(depth::Matrix{Float64}, res::Int, meshes, mesh_
     return depth
 end
 
-# Material fields are untyped. Splitting the built-in material types into
-# static calls keeps each caster's world matrix and keyword state from being
-# boxed by a dynamic call (an allocation per caster per frame).
+# Material fields are untyped: `_dispatch_material` compiles the caster pass only
+# for the materials drawn, without boxing the world matrix.
+function _raster_shadow_views_material_kernel!(mat, args)
+    (depth, res, vps, geo, world, clipping_planes) = args
+    _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    return nothing
+end
+
 @inline function _raster_shadow_drawable!(depth::Matrix{Float64}, res::Int,
                                           vps::Vector{Mat4{Float64}}, geo::BufferGeometry,
                                           world::Mat4{Float64}, mat, clipping_planes)
-    if mat isa MeshStandardMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshPhysicalMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshLambertMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshPhongMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshBasicMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshToonMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshNormalMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshMatcapMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa MeshDepthMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    elseif mat isa ShaderMaterial
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    else
-        _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
-    end
+    _dispatch_material(_raster_shadow_views_material_kernel!, mat,
+                       (depth, res, vps, geo, world, clipping_planes))
     return nothing
 end
 
@@ -1045,15 +1029,17 @@ function _shadow_primitive_op!(op::_ShadowPrimitiveRaster, object, geo, morphed,
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _raster_shadow_points_material_kernel!(material, args)
+    (op, geo, morphed, entries, world) = args
+    _raster_shadow_points!(op, material, geo, morphed, entries, world)
+    return nothing
+end
+
 function _raster_shadow_points_split!(op::_ShadowPrimitiveRaster, @nospecialize(material),
                                       geo, morphed, entries, world)
-    if material isa PointsMaterial
-        _raster_shadow_points!(op, material, geo, morphed, entries, world)
-    elseif material isa MeshBasicMaterial
-        _raster_shadow_points!(op, material, geo, morphed, entries, world)
-    else
-        _raster_shadow_points!(op, material, geo, morphed, entries, world)
-    end
+    _dispatch_material(_raster_shadow_points_material_kernel!, material,
+                       (op, geo, morphed, entries, world))
     return nothing
 end
 

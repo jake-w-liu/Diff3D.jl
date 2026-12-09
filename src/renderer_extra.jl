@@ -585,6 +585,9 @@ mutable struct RenderCache
     tiled_job_weights::Vector{Int}
     tiled_worker_starts::Vector{Int}
     tiled_steps::Vector{Tuple{UInt8,Int}}
+    # Argument slots of the per-draw material dispatch (`_dispatch_material`),
+    # reused by every frame rendered with this cache.
+    material_calls::_MaterialCallTable
 end
 function RenderCache()
     cl = Vector{Vec4{Float64}}(undef, 0); sizehint!(cl, 6)
@@ -606,7 +609,8 @@ function RenderCache()
                 Matrix{Float64}[], IdDict{AbstractLight,ShadowMap}(),
                 Float64[], _TransparentRenderItem[], Mat4{Float64}[],
                 Vec3{Float64}[], _TiledTri[], _TiledAttrTri[], _TiledFlatDraw[],
-                NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[])
+                NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[],
+                _MaterialCallTable())
 end
 
 function _reset_render_cache_scene_refs!(cache::RenderCache)
@@ -791,6 +795,20 @@ function _rasterize_flat_mesh_cached!(rt::RenderTarget, geo::BufferGeometry,
                          flat_iw=flat_iw)
 end
 
+# `_rasterize_flat_mesh_cached!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _rasterize_flat_mesh_cached_material_kernel!(mat, args)
+    (rt, geo, mesh, world, lights, proj, view, near, cam_pos, tri, clipped, sx, sy, sz,
+     colorbuf, alpha, stamp, stamp_id, shadow_fn, xlo, xhi, ylo, yhi, clipping_planes,
+     log_depth, inv_log_far, ortho_dir, flat_attr_tri, flat_attr_clipped, flat_iw) = args
+    _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
+                                 cam_pos, tri, clipped, sx, sy, sz, colorbuf, alpha, stamp,
+                                 stamp_id, shadow_fn, xlo, xhi, ylo, yhi, clipping_planes,
+                                 log_depth, inv_log_far, ortho_dir, flat_attr_tri,
+                                 flat_attr_clipped, flat_iw)
+    return nothing
+end
+
 function _rasterize_flat_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh, world::Mat4,
                                          lights, proj::Mat4, view::Mat4, near,
                                          cam_pos::Vec3, tri, clipped, sx, sy, sz,
@@ -804,84 +822,11 @@ function _rasterize_flat_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh, world::Ma
                                          flat_iw=nothing)
     geo = _mesh_geometry(mesh)
     mat = mesh.material
-    if mat isa MeshBasicMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshLambertMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshPhongMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshStandardMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshNormalMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshPhysicalMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshToonMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshMatcapMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa MeshDepthMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    elseif mat isa ShaderMaterial
-        _rasterize_flat_mesh_cached!(rt, geo, mat, mesh, world, lights, proj, view, near,
-                                     cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-                                     alpha, stamp, stamp_id, shadow_fn, xlo, xhi,
-                                     ylo, yhi, clipping_planes, log_depth, inv_log_far,
-                                     ortho_dir, flat_attr_tri, flat_attr_clipped,
-                                     flat_iw)
-    else
-        _rasterize_flat_mesh_cached!(rt, geo, mat::AbstractMaterial, mesh, world, lights,
-                                     proj, view, near, cam_pos, tri, clipped, sx, sy,
-                                     sz, colorbuf, alpha, stamp, stamp_id, shadow_fn,
-                                     xlo, xhi, ylo, yhi, clipping_planes, log_depth,
-                                     inv_log_far, ortho_dir, flat_attr_tri,
-                                     flat_attr_clipped, flat_iw)
-    end
+    _dispatch_material(_rasterize_flat_mesh_cached_material_kernel!, mat,
+                       (rt, geo, mesh, world, lights, proj, view, near, cam_pos, tri,
+                        clipped, sx, sy, sz, colorbuf, alpha, stamp, stamp_id, shadow_fn,
+                        xlo, xhi, ylo, yhi, clipping_planes, log_depth, inv_log_far,
+                        ortho_dir, flat_attr_tri, flat_attr_clipped, flat_iw))
 end
 
 function _rasterize_flat_mesh_material_opacity_cached!(rt::RenderTarget,
@@ -909,6 +854,21 @@ function _rasterize_flat_mesh_material_opacity_cached!(rt::RenderTarget,
                                  flat_attr_tri, flat_attr_clipped, flat_iw)
 end
 
+# `_rasterize_flat_mesh_material_opacity_cached!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _rasterize_flat_mesh_material_opacity_cached_material_kernel!(mat, args)
+    (rt, geo, mesh, world, lights, proj, view, near, cam_pos, tri, clipped, sx, sy, sz,
+     colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi, ylo, yhi, clipping_planes, log_depth,
+     inv_log_far, ortho_dir, flat_attr_tri, flat_attr_clipped, flat_iw) = args
+    _rasterize_flat_mesh_material_opacity_cached!(rt, geo, mat, mesh, world, lights, proj,
+                                                  view, near, cam_pos, tri, clipped, sx, sy,
+                                                  sz, colorbuf, stamp, stamp_id, shadow_fn,
+                                                  xlo, xhi, ylo, yhi, clipping_planes,
+                                                  log_depth, inv_log_far, ortho_dir,
+                                                  flat_attr_tri, flat_attr_clipped, flat_iw)
+    return nothing
+end
+
 function _rasterize_flat_mesh_material_opacity_from_mesh!(rt::RenderTarget,
                                                           mesh::Mesh, world::Mat4,
                                                           lights, proj::Mat4, view::Mat4,
@@ -926,74 +886,24 @@ function _rasterize_flat_mesh_material_opacity_from_mesh!(rt::RenderTarget,
                                                           flat_iw=nothing)
     geo = _mesh_geometry(mesh)
     mat = mesh.material
-    if mat isa MeshBasicMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshLambertMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshPhongMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshStandardMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshNormalMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshPhysicalMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshToonMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshMatcapMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshDepthMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa ShaderMaterial
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat, mesh, world, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
-            ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
-            flat_attr_tri, flat_attr_clipped, flat_iw)
-    else
-        _rasterize_flat_mesh_material_opacity_cached!(
-            rt, geo, mat::AbstractMaterial, mesh, world, lights, proj, view, near,
-            cam_pos, tri, clipped, sx, sy, sz, colorbuf, stamp, stamp_id,
-            shadow_fn, xlo, xhi, ylo, yhi, clipping_planes, log_depth,
-            inv_log_far, ortho_dir, flat_attr_tri, flat_attr_clipped,
-            flat_iw)
-    end
+    _dispatch_material(_rasterize_flat_mesh_material_opacity_cached_material_kernel!, mat,
+                       (rt, geo, mesh, world, lights, proj, view, near, cam_pos, tri,
+                        clipped, sx, sy, sz, colorbuf, stamp, stamp_id, shadow_fn, xlo, xhi,
+                        ylo, yhi, clipping_planes, log_depth, inv_log_far, ortho_dir,
+                        flat_attr_tri, flat_attr_clipped, flat_iw))
+    return nothing
+end
+
+# `_rasterize_geo_flat_pooled!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _rasterize_geo_flat_pooled_material_kernel!(mat, args)
+    (rt, geo, world, lights, proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
+     xlo, xhi, ylo, yhi, ortho_dir, flat_attr_tri, flat_attr_clipped, flat_iw) = args
+    _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near, cam_pos,
+                                tri, clipped, sx, sy, sz, colorbuf; xlo=xlo, xhi=xhi,
+                                ylo=ylo, yhi=yhi, ortho_dir=ortho_dir,
+                                flat_attr_tri=flat_attr_tri,
+                                flat_attr_clipped=flat_attr_clipped, flat_iw=flat_iw)
     return nothing
 end
 
@@ -1008,95 +918,10 @@ function _rasterize_flat_mesh_pooled_from_mesh!(rt::RenderTarget, mesh::Mesh, wo
                                                 flat_iw=nothing)
     geo = _mesh_geometry(mesh)
     mat = mesh.material
-    if mat isa MeshBasicMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshLambertMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshPhongMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshStandardMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshNormalMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshPhysicalMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshToonMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshMatcapMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa MeshDepthMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    elseif mat isa ShaderMaterial
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat, lights, proj, view, near,
-                                    cam_pos, tri, clipped, sx, sy, sz, colorbuf;
-                                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    else
-        _rasterize_geo_flat_pooled!(rt, geo, world, mat::AbstractMaterial, lights,
-                                    proj, view, near, cam_pos, tri, clipped, sx, sy,
-                                    sz, colorbuf; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                    ortho_dir=ortho_dir,
-                                    flat_attr_tri=flat_attr_tri,
-                                    flat_attr_clipped=flat_attr_clipped,
-                                    flat_iw=flat_iw)
-    end
+    _dispatch_material(_rasterize_geo_flat_pooled_material_kernel!, mat,
+                       (rt, geo, world, lights, proj, view, near, cam_pos, tri, clipped,
+                        sx, sy, sz, colorbuf, xlo, xhi, ylo, yhi, ortho_dir,
+                        flat_attr_tri, flat_attr_clipped, flat_iw))
 end
 
 function _render_cache_stamp!(cache::RenderCache, H::Int, W::Int)
@@ -1514,56 +1339,24 @@ function _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _instanced_flat_pooled_material_kernel!(mat, args)
+    (rt, im, instanced_slot, base, cache, proj, view, near, cam_pos, ortho_dir, xlo, xhi,
+     ylo, yhi) = args
+    _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
+        rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos, ortho_dir;
+        xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
+    return nothing
+end
+
 function _rasterize_instanced_geo_flat_pooled_from_instanced!(
     rt::RenderTarget, im::InstancedMesh, instanced_slot::Int, base::Mat4,
     cache::RenderCache, proj::Mat4, view::Mat4, near, cam_pos::Vec3, ortho_dir;
     xlo::Int=1, xhi::Int=rt.width, ylo::Int=1, yhi::Int=rt.height)
     mat = im.material
-    if mat isa MeshBasicMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshLambertMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshPhongMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshStandardMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshNormalMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshPhysicalMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshToonMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshMatcapMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa MeshDepthMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    elseif mat isa ShaderMaterial
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, cache, proj, view, near, cam_pos,
-            ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    else
-        _rasterize_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, _instanced_material(im), instanced_slot, base, cache, proj,
-            view, near, cam_pos, ortho_dir; xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi)
-    end
+    _dispatch_material(_instanced_flat_pooled_material_kernel!, mat,
+                       (rt, im, instanced_slot, base, cache, proj, view, near, cam_pos,
+                        ortho_dir, xlo, xhi, ylo, yhi))
     return nothing
 end
 
@@ -1584,69 +1377,28 @@ function _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _tiled_instanced_flat_pooled_material_kernel!(mat, args)
+    (rt, im, instanced_slot, base, instanced_material_states, lights, proj, view, near,
+     cam_pos, tri, clipped, sx, sy, sz, colorbuf, ortho_dir, ylo, yhi, flat_attr_tri,
+     flat_attr_clipped, flat_iw) = args
+    _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
+        rt, im, mat, instanced_slot, base, instanced_material_states, lights, proj, view,
+        near, cam_pos, tri, clipped, sx, sy, sz, colorbuf, ortho_dir, ylo, yhi,
+        flat_attr_tri, flat_attr_clipped, flat_iw)
+    return nothing
+end
+
 function _rasterize_tiled_instanced_geo_flat_pooled_from_instanced!(
     rt::RenderTarget, im::InstancedMesh, instanced_slot::Int, base::Mat4,
     instanced_material_states, lights, proj::Mat4, view::Mat4, near,
     cam_pos::Vec3, tri, clipped, sx, sy, sz, colorbuf::Vector{Color3{Float64}},
     ortho_dir, ylo::Int, yhi::Int, flat_attr_tri, flat_attr_clipped, flat_iw)
     mat = im.material
-    if mat isa MeshBasicMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshLambertMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshPhongMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshStandardMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshNormalMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshPhysicalMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshToonMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshMatcapMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa MeshDepthMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    elseif mat isa ShaderMaterial
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, lights,
-            proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
-            ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw)
-    else
-        _rasterize_tiled_instanced_geo_flat_pooled_from_instanced_material!(
-            rt, im, _instanced_material(im), instanced_slot, base,
-            instanced_material_states, lights, proj, view, near, cam_pos, tri,
-            clipped, sx, sy, sz, colorbuf, ortho_dir, ylo, yhi, flat_attr_tri,
-            flat_attr_clipped, flat_iw)
-    end
+    _dispatch_material(_tiled_instanced_flat_pooled_material_kernel!, mat,
+                       (rt, im, instanced_slot, base, instanced_material_states, lights,
+                        proj, view, near, cam_pos, tri, clipped, sx, sy, sz, colorbuf,
+                        ortho_dir, ylo, yhi, flat_attr_tri, flat_attr_clipped, flat_iw))
     return nothing
 end
 
@@ -1708,17 +1460,7 @@ function _sorted_opaque_meshes!(cache::RenderCache, meshes::Vector{Mesh},
     return flat, flat_worlds, smooth, smooth_worlds
 end
 
-"""
-    render_pooled!(rt, scene, camera, cache; shading=:flat)
-
-Flat opaque meshes/instances are rasterized reusing `cache`'s buffers — the same
-image as `render!` for opaque scenes, but with bounded per-frame allocation
-across repeated calls. A mesh whose `flat_shading` is `false` is shaded per
-pixel, as in `render!`. Blended meshes (`transparent`, or a `blending` other
-than `:normal`; see [`MaterialBlending`](@ref)), wireframe meshes, lines,
-points and sprites are skipped here.
-"""
-function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
+function _render_pooled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                         cache::RenderCache; shading::Symbol=:flat,
                         logarithmic_depth::Bool=false)
     shading === :flat || throw(ArgumentError("render_pooled! supports only :flat shading"))
@@ -1795,6 +1537,28 @@ function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
         _disarm_light_world_cache!(cache.lights)
     end
     return original_target
+end
+
+"""
+    render_pooled!(rt, scene, camera, cache; shading=:flat)
+
+Flat opaque meshes/instances are rasterized reusing `cache`'s buffers — the same
+image as `render!` for opaque scenes, but with bounded per-frame allocation
+across repeated calls. A mesh whose `flat_shading` is `false` is shaded per
+pixel, as in `render!`. Blended meshes (`transparent`, or a `blending` other
+than `:normal`; see [`MaterialBlending`](@ref)), wireframe meshes, lines,
+points and sprites are skipped here.
+"""
+function render_pooled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
+                        cache::RenderCache; shading::Symbol=:flat,
+                        logarithmic_depth::Bool=false)
+    previous_calls = _begin_material_calls!(cache.material_calls)
+    try
+        return _render_pooled_frame!(rt, scene, camera, cache; shading=shading,
+                                     logarithmic_depth=logarithmic_depth)
+    finally
+        _end_material_calls!(cache.material_calls, previous_calls)
+    end
 end
 
 # ========================== Line / point rasterization ==========================
@@ -2135,46 +1899,26 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
     return stamp_id
 end
 
+# Called through `_dispatch_material_int` so it compiles only for the materials
+# drawn; returns the next stamp id.
+function _draw_line_geometry_material_kernel(material, args)
+    (rt, geo, wm, line_mode, proj, view, near, xlo, xhi, ylo, yhi, stamp, stamp_id,
+     morphed_positions, instance_color) = args
+    return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
+                                        near, xlo, xhi, ylo, yhi, stamp, stamp_id,
+                                        morphed_positions, instance_color)::Int
+end
+
 @inline function _draw_line_geometry_from_material!(rt::RenderTarget, geo::BufferGeometry,
                                                     material, wm::Mat4, line_mode::Symbol,
                                                     proj::Mat4, view::Mat4, near,
                                                     xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                                     stamp::Matrix{Int}, stamp_id::Int,
                                                     morphed_positions, instance_color::Color3)
-    if material isa LineBasicMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa LineDashedMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa MeshBasicMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa MeshLambertMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa MeshPhongMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa MeshStandardMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    elseif material isa MeshPhysicalMaterial
-        return _draw_line_geometry_stamped!(rt, geo, material, wm, line_mode, proj, view,
-                                            near, xlo, xhi, ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    else
-        return _draw_line_geometry_stamped!(rt, geo, material::AbstractMaterial, wm,
-                                            line_mode, proj, view, near, xlo, xhi,
-                                            ylo, yhi, stamp, stamp_id,
-                                            morphed_positions, instance_color)
-    end
+    return _dispatch_material_int(_draw_line_geometry_material_kernel, material,
+                                  (rt, geo, wm, line_mode, proj, view, near, xlo, xhi,
+                                   ylo, yhi, stamp, stamp_id, morphed_positions,
+                                   instance_color))
 end
 
 """Rasterize `LineObject` strips, `LineLoop` closed strips, and `LineSegments` pairs."""
@@ -2501,46 +2245,23 @@ function _render_wireframe_mesh_cached!(rt::RenderTarget, geo::BufferGeometry, m
     return nothing
 end
 
+# `_render_wireframe_mesh_cached!` with the material first, called through
+# `_dispatch_material` so it compiles only for the materials drawn.
+function _render_wireframe_mesh_cached_material_kernel!(mat, args)
+    (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache) = args
+    _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near, xlo, xhi, ylo,
+                                   yhi, cache)
+    return nothing
+end
+
 function _render_wireframe_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh, world::Mat4,
                                            proj::Mat4, view::Mat4, near,
                                            xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                            cache::Union{Nothing,RenderCache})
     geo = _mesh_geometry(mesh)
     mat = mesh.material
-    if mat isa MeshBasicMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshLambertMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshPhongMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshStandardMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshNormalMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshPhysicalMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshToonMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshMatcapMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa MeshDepthMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    elseif mat isa ShaderMaterial
-        _render_wireframe_mesh_cached!(rt, geo, mat, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    else
-        _render_wireframe_mesh_cached!(rt, geo, mat::AbstractMaterial, world, proj, view, near,
-                                       xlo, xhi, ylo, yhi, cache)
-    end
+    _dispatch_material(_render_wireframe_mesh_cached_material_kernel!, mat,
+                       (rt, geo, world, proj, view, near, xlo, xhi, ylo, yhi, cache))
 end
 
 # ========================== Sprite rasterization ==========================
@@ -3006,6 +2727,15 @@ function _draw_points_geometry!(rt::RenderTarget, geo, material, wm::Mat4,
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _draw_points_geometry_material_kernel!(material, args)
+    (rt, geo, wm, camera, proj, view, near, W, H, xlo, xhi, ylo, yhi, morphed_positions,
+     instance_color) = args
+    _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near, W, H, xlo,
+                           xhi, ylo, yhi, morphed_positions, instance_color)
+    return nothing
+end
+
 @inline function _draw_points_geometry_from_material!(rt::RenderTarget, geo::BufferGeometry,
                                                       material, wm::Mat4,
                                                       camera::AbstractCamera, proj::Mat4,
@@ -3013,35 +2743,9 @@ end
                                                       xlo::Int, xhi::Int, ylo::Int,
                                                       yhi::Int, morphed_positions,
                                                       instance_color::Color3)
-    if material isa PointsMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    elseif material isa MeshBasicMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    elseif material isa MeshLambertMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    elseif material isa MeshPhongMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    elseif material isa MeshStandardMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    elseif material isa MeshPhysicalMaterial
-        _draw_points_geometry!(rt, geo, material, wm, camera, proj, view, near,
-                               W, H, xlo, xhi, ylo, yhi, morphed_positions,
-                               instance_color)
-    else
-        _draw_points_geometry!(rt, geo, material::AbstractMaterial, wm, camera,
-                               proj, view, near, W, H, xlo, xhi, ylo, yhi,
-                               morphed_positions, instance_color)
-    end
+    _dispatch_material(_draw_points_geometry_material_kernel!, material,
+                       (rt, geo, wm, camera, proj, view, near, W, H, xlo, xhi, ylo, yhi,
+                        morphed_positions, instance_color))
     return nothing
 end
 
@@ -3911,34 +3615,24 @@ function _record_tiled_mesh_material!(scratch::RenderCache, worker::Int,
                                lights, proj, view, near, cam_pos, ortho_dir)
 end
 
-function _record_tiled_mesh!(scratch::RenderCache, worker::Int, rt::RenderTarget,
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _record_tiled_mesh_material_kernel!(mat, args)
+    (draws, index, scratch, worker, rt, mesh, record_args) = args
+    draws[index] = _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat,
+                                                record_args...)
+    return nothing
+end
+
+# Records `mesh` into `draws[index]`. The store happens in the kernel because a
+# dynamically dispatched call would box a returned `_TiledFlatDraw`.
+function _record_tiled_mesh!(draws::Vector{_TiledFlatDraw}, index::Int,
+                             scratch::RenderCache, worker::Int, rt::RenderTarget,
                              mesh::Mesh, world::Mat4{Float64}, lights, proj::Mat4,
                              view::Mat4, near, cam_pos::Vec3, ortho_dir)
-    mat = mesh.material
-    args = (world, lights, proj, view, near, cam_pos, ortho_dir)
-    if mat isa MeshBasicMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshLambertMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshPhongMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshStandardMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshNormalMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshPhysicalMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshToonMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshMatcapMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa MeshDepthMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    elseif mat isa ShaderMaterial
-        return _record_tiled_mesh_material!(scratch, worker, rt, mesh, mat, args...)
-    end
-    return _record_tiled_mesh_material!(scratch, worker, rt, mesh,
-                                        mat::AbstractMaterial, args...)
+    _dispatch_material(_record_tiled_mesh_material_kernel!, mesh.material,
+                       (draws, index, scratch, worker, rt, mesh,
+                        (world, lights, proj, view, near, cam_pos, ortho_dir)))
+    return nothing
 end
 
 # Record instances `first_instance:last_instance` of one InstancedMesh into the
@@ -3966,6 +3660,14 @@ function _record_tiled_instances_material!(draws::Vector{_TiledFlatDraw},
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _record_tiled_instances_material_kernel!(mat, args)
+    (draws, first_draw, scratch, worker, rt, im, record_args) = args
+    _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat,
+                                      record_args...)
+    return nothing
+end
+
 function _record_tiled_instances!(draws::Vector{_TiledFlatDraw}, first_draw::Int,
                                   scratch::RenderCache, worker::Int,
                                   rt::RenderTarget, im::InstancedMesh,
@@ -3976,30 +3678,8 @@ function _record_tiled_instances!(draws::Vector{_TiledFlatDraw}, first_draw::Int
     mat = im.material
     args = (materials_state, first_instance, last_instance, base, lights, proj,
             view, near, cam_pos, ortho_dir)
-    if mat isa MeshBasicMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshLambertMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshPhongMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshStandardMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshNormalMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshPhysicalMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshToonMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshMatcapMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa MeshDepthMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    elseif mat isa ShaderMaterial
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im, mat, args...)
-    else
-        _record_tiled_instances_material!(draws, first_draw, scratch, worker, rt, im,
-                                          _instanced_material(im), args...)
-    end
+    _dispatch_material(_record_tiled_instances_material_kernel!, mat,
+                       (draws, first_draw, scratch, worker, rt, im, args))
     return nothing
 end
 
@@ -4021,10 +3701,9 @@ function _record_tiled_jobs!(shared::RenderCache, thread_caches::Vector{RenderCa
     @inbounds while job <= last_job
         object_index, instance_index = jobs[job]
         if instance_index == 0
-            draws[job - draw_offset] = _record_tiled_mesh!(scratch, worker, rt,
-                                                           meshes[object_index],
-                                             mesh_worlds[object_index], lights, proj,
-                                             view, near, cam_pos, ortho_dir)
+            _record_tiled_mesh!(draws, job - draw_offset, scratch, worker, rt,
+                                meshes[object_index], mesh_worlds[object_index],
+                                lights, proj, view, near, cam_pos, ortho_dir)
             job += 1
             continue
         end
@@ -4149,10 +3828,15 @@ function _record_tiled_window!(shared::RenderCache, thread_caches::Vector{Render
     else
         # Each iteration owns its cache even if a CPU shader yields.
         Threads.@threads for worker in 1:workers
-            _record_tiled_jobs!(shared, thread_caches, worker, starts[worker],
-                                starts[worker + 1] - 1, draw_offset, rt, meshes,
-                                mesh_worlds, instanced, instanced_worlds, lights, proj,
-                                view, near, cam_pos, ortho_dir)
+            previous_calls = _install_material_calls!(thread_caches[worker].material_calls)
+            try
+                _record_tiled_jobs!(shared, thread_caches, worker, starts[worker],
+                                    starts[worker + 1] - 1, draw_offset, rt, meshes,
+                                    mesh_worlds, instanced, instanced_worlds, lights,
+                                    proj, view, near, cam_pos, ortho_dir)
+            finally
+                _restore_material_calls!(previous_calls)
+            end
         end
     end
     return nothing
@@ -4280,13 +3964,18 @@ function _run_tiled_window_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
     Threads.@threads for cache_idx in 1:thread_count
         first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
         last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
-        for t in first_band:last_band
-            _render_tiled_band_steps!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
-                                      instanced_material_states, lights, camera_position,
-                                      proj, view, near, ortho_dir, thread_caches,
-                                      cache_idx, (t - 1) * band + 1, min(t * band, H),
-                                      wireframe_items, order_keys, order_count,
-                                      first_step, last_step, draw_offset)
+        previous_calls = _install_material_calls!(thread_caches[cache_idx].material_calls)
+        try
+            for t in first_band:last_band
+                _render_tiled_band_steps!(
+                    rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                    instanced_material_states, lights, camera_position, proj, view, near,
+                    ortho_dir, thread_caches, cache_idx, (t - 1) * band + 1,
+                    min(t * band, H), wireframe_items, order_keys, order_count,
+                    first_step, last_step, draw_offset)
+            end
+        finally
+            _restore_material_calls!(previous_calls)
         end
     end
     return nothing
@@ -4323,12 +4012,17 @@ function _run_tiled_direct_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
     Threads.@threads for cache_idx in 1:thread_count
         first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
         last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
-        for t in first_band:last_band
-            _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
-                                instanced_material_states, lights, camera_position, proj,
-                                view, near, ortho_dir, thread_caches, cache_idx,
-                                (t - 1) * band + 1, min(t * band, H), wireframe_items,
-                                order_keys, order_count)
+        previous_calls = _install_material_calls!(thread_caches[cache_idx].material_calls)
+        try
+            for t in first_band:last_band
+                _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
+                                    instanced_material_states, lights, camera_position,
+                                    proj, view, near, ortho_dir, thread_caches, cache_idx,
+                                    (t - 1) * band + 1, min(t * band, H),
+                                    wireframe_items, order_keys, order_count)
+            end
+        finally
+            _restore_material_calls!(previous_calls)
         end
     end
     return nothing
@@ -4474,36 +4168,24 @@ function _render_tiled_instanced_wireframes_material!(
     return nothing
 end
 
+# Called through `_dispatch_material` so it compiles only for the materials drawn.
+function _tiled_instanced_wireframes_material_kernel!(mat, args)
+    (rt, im, instanced_slot, base, instanced_material_states, proj, view, near, ylo, yhi,
+     cache, instance) = args
+    _render_tiled_instanced_wireframes_material!(
+        rt, im, mat, instanced_slot, base, instanced_material_states, proj, view, near,
+        ylo, yhi, cache, instance)
+    return nothing
+end
+
 function _render_tiled_instanced_wireframes!(
         rt::RenderTarget, im::InstancedMesh, instanced_slot::Int, base::Mat4,
         instanced_material_states, proj::Mat4, view::Mat4, near, ylo::Int,
         yhi::Int, cache::RenderCache, instance::Int)
     mat = im.material
-    if mat isa MeshBasicMaterial
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, proj,
-            view, near, ylo, yhi, cache, instance)
-    elseif mat isa MeshLambertMaterial
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, proj,
-            view, near, ylo, yhi, cache, instance)
-    elseif mat isa MeshPhongMaterial
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, proj,
-            view, near, ylo, yhi, cache, instance)
-    elseif mat isa MeshStandardMaterial
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, proj,
-            view, near, ylo, yhi, cache, instance)
-    elseif mat isa MeshPhysicalMaterial
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, mat, instanced_slot, base, instanced_material_states, proj,
-            view, near, ylo, yhi, cache, instance)
-    else
-        _render_tiled_instanced_wireframes_material!(
-            rt, im, _instanced_material(im), instanced_slot, base,
-            instanced_material_states, proj, view, near, ylo, yhi, cache, instance)
-    end
+    _dispatch_material(_tiled_instanced_wireframes_material_kernel!, mat,
+                       (rt, im, instanced_slot, base, instanced_material_states, proj,
+                        view, near, ylo, yhi, cache, instance))
     return nothing
 end
 
@@ -4555,25 +4237,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
     return items
 end
 
-"""
-    render_tiled!(rt, scene, camera; tiles=Threads.nthreads(), shading=:flat, cache=nothing)
-
-Rasterize the scene in horizontal row bands. Bands write disjoint rows, so
-they can run on separate threads (used when Julia is started with > 1 thread).
-Produces the same image as [`render!`] for opaque scenes: meshes default to
-flat shading, and a mesh whose `flat_shading` is `false` is shaded per pixel.
-Like [`render_pooled!`](@ref), it skips blended meshes (`transparent`, or a
-`blending` other than `:normal`).
-
-Passing a `cache` vector reuses scratch buffers across repeated calls, and with
-more than one band it shades and projects flat geometry once per frame for all
-bands (without one, each band processes the geometry that reaches it). The vector
-must have at least `min(tiles, target.height, Threads.nthreads())` entries.
-The active entries must be distinct: each parallel work item owns one cache
-throughout its bands, including when a CPU shader yields. Do not share these
-caches with another concurrent render call.
-"""
-function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
+function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                        tiles::Int=max(Threads.nthreads(), 1), shading::Symbol=:flat,
                        cache::Union{Nothing, Vector{RenderCache}}=nothing,
                        logarithmic_depth::Bool=false)
@@ -4685,4 +4349,49 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         _disarm_light_world_cache!(lights)
     end
     return original_target
+end
+
+"""
+    render_tiled!(rt, scene, camera; tiles=Threads.nthreads(), shading=:flat, cache=nothing)
+
+Rasterize the scene in horizontal row bands. Bands write disjoint rows, so
+they can run on separate threads (used when Julia is started with > 1 thread).
+Produces the same image as [`render!`] for opaque scenes: meshes default to
+flat shading, and a mesh whose `flat_shading` is `false` is shaded per pixel.
+Like [`render_pooled!`](@ref), it skips blended meshes (`transparent`, or a
+`blending` other than `:normal`).
+
+Passing a `cache` vector reuses scratch buffers across repeated calls, and with
+more than one band it shades and projects flat geometry once per frame for all
+bands (without one, each band processes the geometry that reaches it). The vector
+must have at least `min(tiles, target.height, Threads.nthreads())` entries.
+The active entries must be distinct: each parallel work item owns one cache
+throughout its bands, including when a CPU shader yields. Do not share these
+caches with another concurrent render call.
+"""
+function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
+                       tiles::Int=max(Threads.nthreads(), 1), shading::Symbol=:flat,
+                       cache::Union{Nothing, Vector{RenderCache}}=nothing,
+                       logarithmic_depth::Bool=false)
+    # Every worker cache starts a frame, so each drops the slots this frame does
+    # not use (an idle worker's cache too).
+    calls = cache === nothing || isempty(cache) ? _MaterialCallTable() :
+        cache[1].material_calls
+    if cache !== nothing
+        for entry in cache
+            _begin_material_frame!(entry.material_calls)
+        end
+    end
+    previous_calls = _begin_material_calls!(calls)
+    try
+        return _render_tiled_frame!(rt, scene, camera; tiles=tiles, shading=shading,
+                                    cache=cache, logarithmic_depth=logarithmic_depth)
+    finally
+        _end_material_calls!(calls, previous_calls)
+        if cache !== nothing
+            for entry in cache
+                _end_material_frame!(entry.material_calls)
+            end
+        end
+    end
 end
