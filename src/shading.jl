@@ -489,6 +489,11 @@ end
 @inline _material_normal_scale(m) =
     hasfield(typeof(m), :normal_scale) ?
     Vec2{Float64}(_normal_scale_xy(getfield(m, :normal_scale))...) : Vec2(1.0, 1.0)
+# The clearcoat normal map's scale as a concrete Vec2: passed as the field's
+# Union{Float64,Vec2} it made the flat path's per-face frame call dynamic.
+@inline _material_clearcoat_normal_scale(m) =
+    hasfield(typeof(m), :clearcoat_normal_scale) ?
+    Vec2{Float64}(_normal_scale_xy(getfield(m, :clearcoat_normal_scale))...) : Vec2(1.0, 1.0)
 
 # three.js r186 tangent frames (normal_fragment_begin.glsl.js:22-70).
 #
@@ -1692,6 +1697,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
     # `normal_tangents` is the normal map's tangent attribute (_normal_map_tangents), looked
     # up by the caller so this method is specialized on its concrete type: from inside the
     # face loop its type is abstract and every face's shading would dispatch dynamically.
+    clearcoat_normal_scale = _material_clearcoat_normal_scale(material)
     n_faces = geo.n_faces
     for fi in 1:n_faces
         i1, i2, i3 = get_face(geo, fi)
@@ -1775,7 +1781,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                                                           clearcoat_uvs, world_mat,
                                                           normal_mat, face_flip, back_face,
                                                           normal_tangents,
-                                                          material.clearcoat_normal_scale)
+                                                          clearcoat_normal_scale)
             end
             if material isa MeshPhongMaterial &&
                (specular_map !== nothing || glossiness_map !== nothing)

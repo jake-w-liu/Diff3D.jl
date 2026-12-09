@@ -346,3 +346,29 @@ end
     @test occursin("uniform1i(p,\"uUseTangents\",o.hasTangents&&!(o.flatShading&&derivativesExt)?1:0);", page) &&
           !occursin("uniform1i(p,\"uUseTangents\",o.hasTangents?1:0);", page)
 end
+
+function _mf_clearcoat_frame_allocations(segments)
+    scene = Scene()
+    nmap = _mf_texel()
+    plane = Mesh(PlaneGeometry(width=2.0, height=2.0, width_segments=segments,
+                               height_segments=segments),
+                 MeshPhysicalMaterial(clearcoat=1.0, clearcoat_normal_map=nmap,
+                                      normal_map=nmap, side=:double))
+    plane.rotation = Euler(0.3, 2.6, 0.0)   # the camera sees the back faces
+    add!(scene, plane)
+    add!(scene, DirectionalLight(intensity=2.0, position=Vec3(1.0, 2.0, 3.0)))
+    camera = _mf_camera(Vec3(0.3, 0.5, 4.0))
+    rt = RenderTarget(48, 48)
+    cache = RenderCache()
+    render!(rt, scene, camera; shading=:flat, cache=cache)
+    render!(rt, scene, camera; shading=:flat, cache=cache)
+    return @allocated render!(rt, scene, camera; shading=:flat, cache=cache)
+end
+
+@testset "flat clearcoat normal maps allocate nothing per face" begin
+    # The flat path passed clearcoat_normal_scale (a Union{Float64,Vec2} field) straight
+    # into the per-face frame call, which then dispatched dynamically and boxed its
+    # arguments: 288 bytes a face (a 4x4-segment plane took 19152 bytes a frame, against
+    # 944 for the same plane with a Standard material's normal map).
+    @test _mf_clearcoat_frame_allocations(1) == _mf_clearcoat_frame_allocations(8)
+end
