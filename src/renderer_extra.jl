@@ -588,6 +588,11 @@ mutable struct RenderCache
     # Argument slots of the per-draw material dispatch (`_dispatch_material`),
     # reused by every frame rendered with this cache.
     material_calls::_MaterialCallTable
+    # Worker scratch, band counter and failure slots of `render!`'s banded
+    # per-pixel pass (`_render_smooth_opaque!`).
+    smooth_bands::Vector{_SmoothBandScratch}
+    smooth_band_counter::Threads.Atomic{Int}
+    smooth_band_failures::Vector{Any}
 end
 function RenderCache()
     cl = Vector{Vec4{Float64}}(undef, 0); sizehint!(cl, 6)
@@ -610,7 +615,7 @@ function RenderCache()
                 Float64[], _TransparentRenderItem[], Mat4{Float64}[],
                 Vec3{Float64}[], _TiledTri[], _TiledAttrTri[], _TiledFlatDraw[],
                 NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[],
-                _MaterialCallTable())
+                _MaterialCallTable(), _SmoothBandScratch[], Threads.Atomic{Int}(0), Any[])
 end
 
 function _reset_render_cache_scene_refs!(cache::RenderCache)

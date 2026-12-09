@@ -62,7 +62,7 @@ jobs:
         run: julia --project=. -e 'using Pkg; Pkg.test(test_args=ARGS)' -- --shard=${{ matrix.shard }}/6 --require-optimized --report="${{ github.workspace }}/test-results/shard.toml"
       - name: Verify concurrent rendering
         if: matrix.shard == 1
-        run: julia --project=. --threads=4 -e 'include("test/tiled_cache_ownership.jl"); include("test/render_cache_lifetimes.jl")'
+        run: julia --project=. --threads=4 -e 'include("test/tiled_cache_ownership.jl"); include("test/render_cache_lifetimes.jl"); include("test/banded_smooth_render.jl")'
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

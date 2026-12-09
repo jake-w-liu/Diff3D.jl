@@ -1770,9 +1770,15 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     # blended first whatever the face order.
     passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
     tangents = _normal_map_tangents(geo, normal_map)
+    # Drawing only some rows (a band of the banded pass, or a scissor box), skip
+    # triangles wholly outside them before their per-vertex shading.
+    row_cull = (ylo > 1 || yhi < H) && _affine_mat4(modelview)
+    cull_rows = _RowCull(modelview, proj)
     for pass in passes, fi in _draw_face_range(geo)
         pass_side = pass == 1 ? :back : pass == 2 ? :front : side
         i1, i2, i3 = get_face(geo, fi)
+        row_cull && _tri_outside_rows(geo, i1, i2, i3, cull_rows, near, H, ylo, yhi) &&
+            continue
         front_facing = true
         if pass_side !== :double
             w1 = mat4_transform_point(world_mat, get_vertex(geo, i1))
@@ -1883,6 +1889,54 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     return nothing
 end
 
+# Rows of the view-space depth, clip-space y and clip-space w of a vertex, for
+# `_tri_outside_rows`: the modelview matrix and the projection applied to it.
+struct _RowCull
+    z::NTuple{4,Float64}
+    y::NTuple{4,Float64}
+    w::NTuple{4,Float64}
+end
+
+@inline _mat4_row4(m::Mat4, r::Int) =
+    (Float64(mat4_get(m, r, 1)), Float64(mat4_get(m, r, 2)),
+     Float64(mat4_get(m, r, 3)), Float64(mat4_get(m, r, 4)))
+
+function _RowCull(modelview::Mat4, proj::Mat4)
+    mvp = proj * modelview
+    return _RowCull(_mat4_row4(modelview, 3), _mat4_row4(mvp, 2), _mat4_row4(mvp, 4))
+end
+
+@inline _affine_mat4(m::Mat4) =
+    iszero(mat4_get(m, 4, 1)) && iszero(mat4_get(m, 4, 2)) &&
+    iszero(mat4_get(m, 4, 3)) && isone(mat4_get(m, 4, 4))
+
+@inline _row_dot(r::NTuple{4,Float64}, p::Vec3) =
+    muladd(r[1], p.x, muladd(r[2], p.y, muladd(r[3], p.z, r[4])))
+
+# Whether triangle `(i1, i2, i3)` covers none of rows `ylo:yhi` (for an affine
+# modelview matrix, which makes `rows` exact up to rounding). The rasterizer
+# visits rows `floor(min sy):ceil(max sy)`; the test keeps two rows of margin,
+# so rounding never drops a triangle that reaches the rows. A triangle crossing
+# the near plane is never skipped, since clipping moves its vertices, nor is one
+# with a non-finite projected vertex (every comparison with NaN is false).
+@inline function _tri_outside_rows(geo::BufferGeometry, i1::Int, i2::Int, i3::Int,
+                                   rows::_RowCull, near, H::Int, ylo::Int, yhi::Int)
+    top = Float64(ylo - 2)
+    bottom = Float64(yhi + 2)
+    above = true
+    below = true
+    for i in (i1, i2, i3)
+        p = get_vertex(geo, i)
+        _row_dot(rows.z, p) <= -near || return false
+        w = _row_dot(rows.w, p)
+        w > 0 || return false
+        y = (1 - _row_dot(rows.y, p) / w) * 0.5 * H
+        above &= y < top
+        below &= y > bottom
+    end
+    return above | below
+end
+
 # Called through `_dispatch_material`, so it compiles only for the materials drawn.
 function _render_smooth_mesh_kernel!(mat, args)
     (rt, mesh, geo, world_mat, lights, proj, view, near, cam_pos, shadow_fn, tri, clipped,
@@ -1958,6 +2012,186 @@ function _render_smooth!(rt::RenderTarget, meshes, lights, proj, view, near, cam
                                        inv_log_far, ortho_dir, stamp, stamp_id)
     end
     return rt
+end
+
+# ----------------------- Banded per-pixel pass -----------------------
+# With more than one Julia thread, `render!` draws its opaque per-pixel meshes
+# in row bands that worker tasks take from a shared counter, so a band of empty
+# rows does not hold a thread while another band has all the work. Every band
+# draws every mesh in the same order, clipped to its own rows, so each pixel
+# sees exactly the depth tests and writes of a serial pass: the image is
+# bit-identical to `Threads.nthreads() == 1`.
+
+# Scratch owned by one worker for the whole pass.
+struct _SmoothBandScratch
+    tri::Vector{ShadeVtx}
+    clipped::Vector{ShadeVtx}
+    sx::Vector{Float64}
+    sy::Vector{Float64}
+    sz::Vector{Float64}
+    iw::Vector{Float64}
+    calls::_MaterialCallTable
+end
+
+function _SmoothBandScratch()
+    clipped = ShadeVtx[]
+    sizehint!(clipped, 6)
+    return _SmoothBandScratch(Vector{ShadeVtx}(undef, 3), clipped,
+                              Vector{Float64}(undef, 8), Vector{Float64}(undef, 8),
+                              Vector{Float64}(undef, 8), Vector{Float64}(undef, 8),
+                              _MaterialCallTable())
+end
+
+# Band height: about four bands per thread, so the shared counter can balance
+# rows of uneven cost, but at least 16 rows, since every band repeats the
+# per-triangle setup of every mesh.
+const _SMOOTH_BAND_MIN_ROWS = 16
+
+@inline function _smooth_band_layout(ylo::Int, yhi::Int)
+    rows = yhi - ylo + 1
+    threads = Threads.nthreads()
+    (threads <= 1 || rows < 2 * _SMOOTH_BAND_MIN_ROWS) && return 0, 0, 1
+    band_rows = max(_SMOOTH_BAND_MIN_ROWS, cld(rows, 4 * threads))
+    bands = cld(rows, band_rows)
+    return band_rows, bands, min(threads, bands)
+end
+
+# A `ShaderMaterial` program is caller code, which `render!` does not assume to
+# be thread-safe: a pass that draws one stays serial.
+_runs_caller_program(@nospecialize(mat)) = false
+_runs_caller_program(mat::ShaderMaterial) = mat.program !== nothing
+
+# Sampling a texture brings a stale UV matrix up to date and stores it. Do that
+# for every texture a mesh's material holds before the bands start, so worker
+# tasks only read the matrices. A texture whose transform is invalid is left
+# alone: sampling it throws, in a worker as in a serial pass.
+@generated function _refresh_material_texture_matrices!(mat::M) where {M<:AbstractMaterial}
+    calls = Expr[]
+    for i in 1:fieldcount(M)
+        T = fieldtype(M, i)
+        typeintersect(T, Union{Texture,CubeTexture}) === Union{} && continue
+        push!(calls, :(_refresh_texture_matrix!(getfield(mat, $i))))
+    end
+    return Expr(:block, calls..., :(return nothing))
+end
+
+_refresh_texture_matrix!(@nospecialize(x)) = nothing
+function _refresh_texture_matrix!(tex::Texture)
+    tex.matrix_auto_update || return nothing
+    try
+        _texture_update_matrix_if_stale!(tex)
+    catch err
+        err isa ArgumentError || rethrow()
+    end
+    return nothing
+end
+function _refresh_texture_matrix!(cube::CubeTexture)
+    for face in cube.faces
+        _refresh_texture_matrix!(face)
+    end
+    return nothing
+end
+
+# Draw `meshes` (with their world matrices `worlds`) per pixel into rows
+# `ylo:yhi`, in bands across threads when `threaded` and the target and thread
+# count allow,
+# otherwise serially (with the cache's scratch when there is a cache).
+function _render_smooth_opaque!(rt::RenderTarget, meshes, worlds, lights, proj, view,
+                                near, cam_pos, shadow_fn, clipping_planes,
+                                xlo::Int, xhi::Int, ylo::Int, yhi::Int,
+                                log_depth::Bool, inv_log_far::Float64, ortho_dir,
+                                cache, threaded::Bool)
+    band_rows, bands, workers = threaded ? _smooth_band_layout(ylo, min(yhi, rt.height)) :
+        (0, 0, 1)
+    if workers > 1
+        for mesh in meshes
+            _runs_caller_program(_mesh_material(mesh)) && (workers = 1; break)
+        end
+    end
+    if workers <= 1
+        if cache === nothing
+            _render_smooth!(rt, meshes, lights, proj, view, near, cam_pos, shadow_fn;
+                            clipping_planes=clipping_planes,
+                            xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi, log_depth=log_depth,
+                            inv_log_far=inv_log_far, ortho_dir=ortho_dir, worlds=worlds)
+        else
+            _render_smooth!(rt, meshes, lights, proj, view, near, cam_pos, shadow_fn;
+                            clipping_planes=clipping_planes,
+                            xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi, log_depth=log_depth,
+                            inv_log_far=inv_log_far, ortho_dir=ortho_dir,
+                            smooth_tri=cache.smooth_tri,
+                            smooth_clipped=cache.smooth_clipped, smooth_sx=cache.sx,
+                            smooth_sy=cache.sy, smooth_sz=cache.sz,
+                            smooth_iw=cache.smooth_iw, worlds=worlds)
+        end
+        return nothing
+    end
+    for mesh in meshes
+        _refresh_material_texture_matrices!(_mesh_material(mesh))
+    end
+    if cache === nothing
+        scratch = [_SmoothBandScratch() for _ in 1:workers]
+        counter = Threads.Atomic{Int}(0)
+        failures = Vector{Any}(nothing, workers)
+    else
+        scratch = cache.smooth_bands
+        while length(scratch) < workers
+            push!(scratch, _SmoothBandScratch())
+        end
+        counter = cache.smooth_band_counter
+        counter[] = 0
+        failures = cache.smooth_band_failures
+        resize!(failures, workers)
+        fill!(failures, nothing)
+    end
+    _run_smooth_bands!(rt, meshes, worlds, lights, proj, view, near, cam_pos,
+                       shadow_fn, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
+                       inv_log_far, ortho_dir, scratch, counter, failures,
+                       band_rows, bands, workers)
+    # A failure ends the pass as in a serial draw: a failed worker's exception
+    # is rethrown as itself, not wrapped in a task-failure exception, and the
+    # cache keeps no exception (nor the objects it references).
+    for worker in 1:workers
+        failure = failures[worker]
+        failure === nothing && continue
+        fill!(failures, nothing)
+        throw(failure)
+    end
+    return nothing
+end
+
+function _run_smooth_bands!(rt::RenderTarget, meshes, worlds, lights, proj, view, near,
+                            cam_pos, shadow_fn, clipping_planes, xlo::Int, xhi::Int,
+                            ylo::Int, yhi::Int, log_depth::Bool, inv_log_far::Float64,
+                            ortho_dir, scratch::Vector{_SmoothBandScratch},
+                            counter::Threads.Atomic{Int}, failures::Vector{Any},
+                            band_rows::Int, bands::Int, workers::Int)
+    Threads.@threads for worker in 1:workers
+        s = scratch[worker]
+        previous_calls = _install_material_calls!(s.calls)
+        try
+            while true
+                band = Threads.atomic_add!(counter, 1) + 1
+                band > bands && break
+                band_lo = ylo + (band - 1) * band_rows
+                band_hi = min(band_lo + band_rows - 1, yhi)
+                _render_smooth!(rt, meshes, lights, proj, view, near, cam_pos, shadow_fn;
+                                clipping_planes=clipping_planes,
+                                xlo=xlo, xhi=xhi, ylo=band_lo, yhi=band_hi,
+                                log_depth=log_depth, inv_log_far=inv_log_far,
+                                ortho_dir=ortho_dir, smooth_tri=s.tri,
+                                smooth_clipped=s.clipped, smooth_sx=s.sx,
+                                smooth_sy=s.sy, smooth_sz=s.sz, smooth_iw=s.iw,
+                                worlds=worlds)
+            end
+        catch err
+            failures[worker] = err
+            Threads.atomic_xchg!(counter, bands)   # the other workers stop too
+        finally
+            _restore_material_calls!(previous_calls)
+        end
+    end
+    return nothing
 end
 
 # Smooth-shaded opaque InstancedMesh draws. A function barrier: the instanced
@@ -2131,6 +2365,12 @@ Pass `cache=RenderCache()` when rendering repeated frames with the same target
 shape to reuse traversal lists, pass buckets, triangle scratch buffers, and the
 transparent-pass stamp buffer. Leaving `cache=nothing` preserves the historical
 allocation behavior.
+
+`threaded=true` (default) draws the opaque per-pixel meshes in row bands across
+`Threads.nthreads()` threads when Julia runs with more than one, the target has at
+least 32 rows, and no mesh in the pass uses a `ShaderMaterial` program (caller
+code, not assumed thread-safe). The image is identical to the serial one. Set
+`threaded=false` when the caller already renders frames in parallel.
 """
 function render!(rt::RenderTarget, scene::Scene, camera::AbstractCamera; kwargs...)
     return _render_camera!(rt, scene, camera, nothing; kwargs...)
@@ -2162,12 +2402,24 @@ function _render_camera!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
     lights = cache === nothing ? SceneLight[] : empty!(cache.lights)
     calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
     previous_calls = _begin_material_calls!(calls)
+    # Band workers' tables start and end every frame too, so one that is idle
+    # this frame drops its slots (and the objects they reference).
+    if cache !== nothing
+        for band in cache.smooth_bands
+            _begin_material_frame!(band.calls)
+        end
+    end
     try
         return _render_camera_frame!(rt, scene, camera, viewport, lights;
                                      cache=cache, kwargs...)
     finally
         _disarm_light_world_cache!(lights)
         _end_material_calls!(calls, previous_calls)
+        if cache !== nothing
+            for band in cache.smooth_bands
+                _end_material_frame!(band.calls)
+            end
+        end
     end
 end
 
@@ -2193,7 +2445,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                  frustum_cull::Bool=true, clipping_planes::AbstractVector{<:Plane}=_NO_PLANES,
                  scissor::Union{Nothing,NTuple{4,Int}}=nothing, scissor_test::Bool=false,
                  sort_objects::Bool=true, logarithmic_depth::Bool=false,
-                 cache=nothing)
+                 cache=nothing, threaded::Bool=true)
     proj = _viewport_projection(projection_matrix(camera), rt.width, rt.height, viewport)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
     view = view_matrix(camera)
@@ -2473,33 +2725,19 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         # Smooth (per-pixel) opaque meshes share the same depth buffer.
         if order_count == 1
             isempty(smooth_meshes) ||
-                _render_smooth!(rt, smooth_meshes, lights, proj, view, near, camera_position, shadow_fn;
-                                clipping_planes=clipping_planes,
-                                xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                log_depth=log_depth, inv_log_far=inv_log_far, ortho_dir=ortho_dir,
-                                smooth_tri=cache === nothing ? nothing : cache.smooth_tri,
-                                smooth_clipped=cache === nothing ? nothing : cache.smooth_clipped,
-                                smooth_sx=cache === nothing ? nothing : sx,
-                                smooth_sy=cache === nothing ? nothing : sy,
-                                smooth_sz=cache === nothing ? nothing : sz,
-                                smooth_iw=cache === nothing ? nothing : cache.smooth_iw,
-                                worlds=smooth_worlds)
+                _render_smooth_opaque!(rt, smooth_meshes, smooth_worlds, lights, proj, view,
+                                       near, camera_position, shadow_fn, clipping_planes,
+                                       xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                       ortho_dir, cache, threaded)
         else
             for i in eachindex(smooth_meshes)
                 mesh = smooth_meshes[i]
                 _in_render_order_bucket(mesh, order_keys, order_bucket, order_count) ||
                     continue
-                _render_smooth!(rt, (mesh,), lights, proj, view, near, camera_position, shadow_fn;
-                                clipping_planes=clipping_planes,
-                                xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                                log_depth=log_depth, inv_log_far=inv_log_far, ortho_dir=ortho_dir,
-                                smooth_tri=cache === nothing ? nothing : cache.smooth_tri,
-                                smooth_clipped=cache === nothing ? nothing : cache.smooth_clipped,
-                                smooth_sx=cache === nothing ? nothing : sx,
-                                smooth_sy=cache === nothing ? nothing : sy,
-                                smooth_sz=cache === nothing ? nothing : sz,
-                                smooth_iw=cache === nothing ? nothing : cache.smooth_iw,
-                                worlds=(smooth_worlds[i],))
+                _render_smooth_opaque!(rt, (mesh,), (smooth_worlds[i],), lights, proj, view,
+                                       near, camera_position, shadow_fn, clipping_planes,
+                                       xlo, xhi, ylo, yhi, log_depth, inv_log_far,
+                                       ortho_dir, cache, threaded)
             end
         end
 
