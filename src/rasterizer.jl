@@ -2317,7 +2317,9 @@ three.js canvas without `output_pass`'s sRGB step (`OutputPass`, like
 `frustum_cull=true` (default) skips any mesh whose world-space bounding sphere
 lies entirely outside the camera view-projection frustum (three.js
 `frustumCulled`). It never changes the image for in-view meshes; set it `false`
-to draw every mesh unconditionally.
+to draw every mesh unconditionally. A node with `frustum_culled = false`
+(three.js `Object3D.frustumCulled`) is never culled; `frustum_cull=false` turns
+culling off for every node whatever its `frustum_culled`.
 
 `clipping_planes` (default empty) is a set of world-space [`Plane`](@ref)s. Each
 fragment on the negative side of any plane is discarded (three.js
@@ -2565,6 +2567,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     else
         nothing
     end
+    shadow_fn === nothing || _check_primitive_receive_shadow(primitives, "render!")
 
     # View-projection frustum for culling whole meshes that fall offscreen.
     frustum = frustum_cull ? frustum_from_matrix(proj * view) : nothing
@@ -2630,7 +2633,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         world = mesh_worlds[i]
         geo = _mesh_geometry(mesh)
         mat = _mesh_material(mesh)
-        if frustum !== nothing
+        if frustum !== nothing && _object_frustum_culled(mesh)
             _mesh_in_frustum(frustum, geo, world, bounds_cache) || continue
         end
         if material_wireframe(mat)
@@ -2844,9 +2847,10 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
             im.instance_colors)
         base = instanced_worlds[instanced_slot]
         center = _render_sort_center(_instanced_geometry(im), bounds_cache)
+        culled = frustum !== nothing && _object_frustum_culled(im)
         for instance_index in eachindex(im.instance_matrices)
             world = base * im.instance_matrices[instance_index]
-            if frustum !== nothing
+            if culled
                 _mesh_in_frustum(
                     frustum, _instanced_geometry(im), world,
                     bounds_cache) || continue
@@ -3380,6 +3384,60 @@ function _check_alpha_hash_undeformed(obj::AbstractObject3D)
     return nothing
 end
 
+# three.js applies a receiver's shadows only in the lit shaders
+# (lights_fragment_begin.glsl.js:97-197 reads `receiveShadow` in the Lambert,
+# Phong, Standard, Physical and Toon programs, and shadow.glsl.js's
+# getShadowMask() draws a ShadowMaterial's shadows on any object; the line,
+# points and sprite shaders have no shadow terms). The CPU renderers and the
+# viewer draw lines, points and sprites unlit, so a receiving one with such a
+# material cannot be shaded as three.js shades it; with an unlit material its
+# flag has no effect, as in three.js.
+const _ShadowReceivingMaterial = Union{MeshLambertMaterial,MeshPhongMaterial,
+                                       MeshStandardMaterial,MeshPhysicalMaterial,
+                                       MeshToonMaterial,ShadowMaterial}
+
+@inline _receives_lit_shadow(material) =
+    material isa _ShadowReceivingMaterial ||
+    (material isa AbstractVector && any(m -> m isa _ShadowReceivingMaterial, material))
+
+@noinline _throw_primitive_receive_shadow(object, context) = throw(ArgumentError(
+    "$context: a $(nameof(typeof(object))) with receive_shadow = true and a " *
+    "$(nameof(typeof(object.material))) is drawn unlit, so its shadows cannot be " *
+    "applied as three.js applies them in the lit shaders; use receive_shadow = false " *
+    "or an unlit material (LineBasicMaterial, PointsMaterial, SpriteMaterial)"))
+
+# These primitives keep `receive_shadow` in their Object3D state; reading it
+# there is a `Bool` (`getproperty` infers the union of all state properties).
+@inline function _check_receive_shadow_material(object, context)
+    _object_state_receive_shadow(object) && _object_material_visible(object) &&
+        _receives_lit_shadow(object.material) &&
+        _throw_primitive_receive_shadow(object, context)
+    return nothing
+end
+
+# Static calls per primitive type (the list is abstractly typed).
+function _check_primitive_receive_shadow(object::AbstractObject3D, context)
+    if object isa LineObject
+        _check_receive_shadow_material(object, context)
+    elseif object isa LineSegments
+        _check_receive_shadow_material(object, context)
+    elseif object isa LineLoop
+        _check_receive_shadow_material(object, context)
+    elseif object isa PointsObject
+        _check_receive_shadow_material(object, context)
+    elseif object isa Sprite
+        _check_receive_shadow_material(object, context)
+    end
+    return nothing
+end
+
+function _check_primitive_receive_shadow(primitives::AbstractVector, context)
+    for object in primitives
+        _check_primitive_receive_shadow(object, context)
+    end
+    return nothing
+end
+
 function _prepare_displaced_render_meshes!(meshes::Vector{Mesh}, scene::AbstractObject3D)
     _check_alpha_hash_undeformed(scene)
     return _prepare_displaced_render_meshes!(meshes)
@@ -3619,13 +3677,26 @@ function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading,
     for (instanced_slot, im) in pairs(instanced)
         _instanced_triangle_drawable(im) || continue
         _in_render_order_bucket(im, order_keys, order_bucket, order_count) || continue
-        _render_opaque_instanced_split!(
-            _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
-            instanced_slot, shading, lights, proj, view, near, camera_position,
-            shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
-            smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
-            xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache, frustum,
-            bounds_cache)
+        # Two calls, each with a concretely typed frustum argument: passing
+        # `culled ? frustum : nothing` (a Union) allocated 784 bytes per
+        # instanced mesh per frame on Julia 1.10.
+        if _object_frustum_culled(im)
+            _render_opaque_instanced_split!(
+                _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+                instanced_slot, shading, lights, proj, view, near, camera_position,
+                shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+                smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                frustum, bounds_cache)
+        else
+            _render_opaque_instanced_split!(
+                _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
+                instanced_slot, shading, lights, proj, view, near, camera_position,
+                shadow_fn, tri, clipped, sx, sy, sz, smooth_instance_tri,
+                smooth_instance_clipped, smooth_instance_iw, clipping_planes, colorbuf,
+                xlo, xhi, ylo, yhi, log_depth, inv_log_far, ortho_dir, cache,
+                nothing, bounds_cache)
+        end
     end
     return nothing
 end

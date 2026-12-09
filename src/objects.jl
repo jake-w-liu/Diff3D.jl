@@ -1303,10 +1303,28 @@ function _skinned_render_mesh(sm::SkinnedMesh)
     scale = _skinned_proxy_scale(sm)
     geo = _skinned_render_geometry(sm)
     scale.x < 0.0 && _mirror_skinned_proxy_geometry!(geo)
-    Mesh(Vec3(), Euler(), scale, nothing, AbstractObject3D[],
-         sm.visible, sm.name, sm.id, geo, sm.material,
-         nothing, sm.cast_shadow, sm.receive_shadow, Float64[], String[],
-         sm.render_order, _ancestor_group_order(sm), sm.layers)
+    proxy = Mesh(Vec3(), Euler(), scale, nothing, AbstractObject3D[],
+                 sm.visible, sm.name, sm.id, geo, sm.material,
+                 nothing, sm.cast_shadow, sm.receive_shadow, Float64[], String[],
+                 sm.render_order, _ancestor_group_order(sm), sm.layers)
+    return _sync_skinned_proxy_state!(proxy, sm)
+end
+
+# The skinned proxy is posed in world space, so it cannot share the source's
+# Object3D state as morph proxies do (a pivot would apply twice). It holds
+# its own state, created only when the source's `frustum_culled` is false,
+# the one state property the renderers read from a proxy.
+function _sync_skinned_proxy_state!(proxy::Mesh, sm::SkinnedMesh)
+    culled = _object_frustum_culled(sm)
+    state = _object3d_state(proxy)
+    if state !== nothing
+        state.frustum_culled = culled
+    elseif !culled
+        fresh = _Object3DState()
+        fresh.frustum_culled = false
+        @atomic proxy._object3d = fresh
+    end
+    return proxy
 end
 
 function _skinned_normal_output_length(geo::BufferGeometry)
@@ -1406,7 +1424,7 @@ function _update_skinned_render_mesh!(proxy::Mesh, sm::SkinnedMesh,
     proxy.layers = sm.layers
     empty!(proxy.morph_target_influences)
     empty!(proxy.morph_target_names)
-    return proxy
+    return _sync_skinned_proxy_state!(proxy, sm)
 end
 
 function _collect_skinned_meshes!(out::Vector{SkinnedMesh}, obj::AbstractObject3D)

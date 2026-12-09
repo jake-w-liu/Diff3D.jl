@@ -34359,3 +34359,5 @@ include("audit3c_loaders_ldraw_vrml.jl")
 include("audit3c_gltf_structure.jl")
 
 include("audit3c_gltf_robust.jl")
+
+include("audit3c_object_flags.jl")
