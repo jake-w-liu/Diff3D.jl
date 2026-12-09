@@ -13554,11 +13554,11 @@ function _gltf_external_resource_path(dir::String, uri::String)
     return isabspath(path) ? path : joinpath(dir, path)
 end
 
-function _gltf_read_buffer(buf::Dict, dir::String)
+function _gltf_read_buffer(buf::Dict, dir::String, what::String="buffer")
     _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     uri === nothing && error("glTF buffer without uri; use load_glb for binary .glb containers")
-    uri = String(uri)
+    uri = _gltf_string(uri, what, "uri")
     data = if startswith(uri, "data:")
         _gltf_data_uri_parts(uri)[2]
     else
@@ -13581,7 +13581,13 @@ function _gltf_trim_declared_buffer(buf::Dict, data::AbstractVector{UInt8},
     return expected == 0 ? view(data, 1:0) : @view data[1:expected]
 end
 
-_gltf_document_buffers(gltf) = get(gltf, "buffers", Any[])
+function _gltf_document_buffers(gltf)
+    buffers = _gltf_list(gltf, "buffers")
+    for i in eachindex(buffers)
+        _gltf_entry(buffers, i - 1, "buffers")
+    end
+    return buffers
+end
 
 function _gltf_checked_declared_byte_length(raw, label::String)
     raw isa Bool && error("$label byteLength must be an integer")
@@ -13671,12 +13677,76 @@ end
 
 # A property the glTF 2.0 JSON schema lists as `required`, or an ArgumentError
 # naming the object and the property (instead of a bare KeyError).
-function _gltf_required(obj, key::String, what::AbstractString)
+function _gltf_required(obj, key::String, what)
     obj isa AbstractDict || throw(ArgumentError("glTF $what must be a JSON object"))
     haskey(obj, key) ||
         throw(ArgumentError("glTF $what is missing required property \"$key\""))
     return obj[key]
 end
+
+# Typed JSON access. Parsed glTF JSON holds Dict{String,Any}, Vector{Any},
+# String, Float64, Bool and `nothing`; every property the loader reads goes
+# through these helpers (or the `_gltf_checked_*` number readers above), so a
+# value of the wrong JSON type raises an ArgumentError naming its JSON path
+# (`materials[0].pbrMetallicRoughness`, `textures[2]`, ...) instead of failing
+# inside the reader. `path` names the value itself; with `key`, the value is
+# property `key` (a string) or element `key` (a 0-based index) of `path` (""
+# for the document root). A path is a string or a `_GLTFPath`, which is
+# rendered only for an error message. A `_GLTFPath` built from `_GLTFKey`
+# property names and integer indices holds no references (an isbits value), so
+# passing one costs no allocation and loading a valid document builds no path
+# strings for its per-element paths.
+struct _GLTFKey{K} end                     # the property name K (a Symbol)
+Base.print(io::IO, ::_GLTFKey{K}) where {K} = print(io, K)
+struct _GLTFPath{P,K}
+    parent::P                              # a _GLTFKey, _GLTFPath or String
+    key::K                                 # a _GLTFKey, String or 0-based index
+end
+function Base.print(io::IO, p::_GLTFPath)
+    parent = string(p.parent)
+    if p.key isa Integer
+        print(io, parent, '[', p.key, ']')
+    else
+        isempty(parent) ? print(io, p.key) : print(io, parent, '.', p.key)
+    end
+end
+
+@noinline function _gltf_type_error(path, key, expected::String)
+    full = key === nothing ? path : _GLTFPath(path, key)
+    throw(ArgumentError("glTF $full must be $expected"))
+end
+
+@inline _gltf_object(raw, path, key=nothing) =
+    raw isa AbstractDict ? raw : _gltf_type_error(path, key, "a JSON object")
+@inline _gltf_array(raw, path, key=nothing) =
+    raw isa AbstractVector ? raw : _gltf_type_error(path, key, "a JSON array")
+@inline _gltf_string(raw, path, key=nothing) =
+    raw isa AbstractString ? String(raw) : _gltf_type_error(path, key, "a string")
+
+# Optional object- or array-valued property `key` of the object `obj` at
+# `path`: the value, checked, or an empty object or array when it is absent.
+_gltf_get_object(obj::AbstractDict, key::String, path) =
+    haskey(obj, key) ? _gltf_object(obj[key], path, key) : Dict{String,Any}()
+_gltf_get_array(obj::AbstractDict, key::String, path) =
+    haskey(obj, key) ? _gltf_array(obj[key], path, key) : Any[]
+# Optional string property `key` of `obj`, `default` when absent.
+_gltf_get_string(obj::AbstractDict, key::String, default::String, path) =
+    haskey(obj, key) ? _gltf_string(obj[key], path, key) : default
+# Optional object property that is `nothing` when absent or null (a
+# textureInfo, an extension's definition).
+function _gltf_get_optional_object(obj::AbstractDict, key::String, path)
+    raw = get(obj, key, nothing)
+    raw === nothing && return nothing
+    return _gltf_object(raw, path, key)
+end
+
+# The top-level array `key` of the document (empty when absent).
+_gltf_list(gltf::AbstractDict, key::String) =
+    haskey(gltf, key) ? _gltf_array(gltf[key], key) : Any[]
+# Element `index` (0-based, in bounds) of the array `list` at `path`, which
+# must be a JSON object.
+_gltf_entry(list::AbstractVector, index::Int, path) =
+    _gltf_object(list[index + 1], path, index)
 
 function _gltf_checked_component_type(raw, label::String)
     return _gltf_checked_integer(raw, "$label componentType")
@@ -13684,13 +13754,13 @@ end
 
 # Read accessor `ai` (0-based) as flat Float64 components and its shape.
 function _gltf_accessor(gltf, buffers, ai::Int)
-    accessors = gltf["accessors"]
+    accessors = _gltf_list(gltf, "accessors")
     0 <= ai < length(accessors) || error("glTF accessor index $ai out of bounds")
-    acc = accessors[ai + 1]
+    acc = _gltf_entry(accessors, ai, "accessors")
     what = "accessors[$ai]"
     count = _gltf_checked_nonnegative_integer(_gltf_required(acc, "count", what),
                                               "accessor count")
-    typ = String(_gltf_required(acc, "type", what))
+    typ = _gltf_string(_gltf_required(acc, "type", what), what, "type")
     haskey(_GLTF_COMP_SIZE, typ) || error("glTF accessor type $typ")
     ncomp = _GLTF_COMP_SIZE[typ]
     ctype = _gltf_checked_component_type(_gltf_required(acc, "componentType", what),
@@ -13951,10 +14021,10 @@ function _gltf_sparse_buffer_layout(gltf, buffers, sparse_def::AbstractDict,
                                     count::Int, element_size::Int,
                                     label::String; stride::Int=element_size,
                                     alignment::Int=1)::Tuple{AbstractVector{UInt8},Int}
-    buffer_views = get(gltf, "bufferViews", Any[])::AbstractVector
+    buffer_views = _gltf_list(gltf, "bufferViews")
     bv_index = _gltf_checked_index(_gltf_required(sparse_def, "bufferView", label),
                                    length(buffer_views), "$label bufferView")
-    bv = buffer_views[bv_index + 1]::AbstractDict
+    bv = _gltf_entry(buffer_views, bv_index, "bufferViews")
     haskey(bv, "byteStride") &&
         error("glTF $label bufferView must not define byteStride")
     buf = buffers[_gltf_checked_index(_gltf_required(bv, "buffer", "bufferViews[$bv_index]"),
@@ -13985,10 +14055,10 @@ function _gltf_accessor_buffer_layout(gltf, buffers, acc, ncomp::Int, ctype::Int
                                       element_size::Int=ncomp * _gltf_component_bytes(ctype),
                                       element_stride::Int=element_size,
                                       alignment::Int=1)::Tuple{AbstractVector{UInt8},Int,Int}
-    buffer_views = get(gltf, "bufferViews", Any[])::AbstractVector
+    buffer_views = _gltf_list(gltf, "bufferViews")
     bv_index = _gltf_checked_index(acc["bufferView"], length(buffer_views),
                                    "$label bufferView")
-    bv = buffer_views[bv_index + 1]::AbstractDict
+    bv = _gltf_entry(buffer_views, bv_index, "bufferViews")
     buf = buffers[_gltf_checked_index(_gltf_required(bv, "buffer", "bufferViews[$bv_index]"),
                                       length(buffers), "bufferView buffer") + 1]::AbstractVector{UInt8}
     view_offset::Int = _gltf_checked_nonnegative_integer(get(bv, "byteOffset", 0.0),
@@ -14151,8 +14221,9 @@ function _gltf_attribute_types(quantized::Bool, kind::Symbol)
 end
 
 function _gltf_check_required_extensions(gltf)
-    for ext in get(gltf, "extensionsRequired", Any[])
-        name = String(ext)
+    required = _gltf_list(gltf, "extensionsRequired")
+    for i in eachindex(required)
+        name = _gltf_string(required[i], "extensionsRequired", i - 1)
         name in _GLTF_SUPPORTED_EXTENSIONS ||
             error("glTF requires unsupported extension $name")
     end
@@ -14269,8 +14340,8 @@ function _gltf_validate_document(gltf)
 end
 
 function _gltf_texture_transform(texinfo)
-    ext = get(get(texinfo, "extensions", Dict{String,Any}()),
-              "KHR_texture_transform", Dict{String,Any}())
+    ext = _gltf_get_object(_gltf_get_object(texinfo, "extensions", "textureInfo"),
+                           "KHR_texture_transform", "textureInfo.extensions")
     offset = _gltf_checked_number_tuple(get(ext, "offset", [0.0, 0.0]), 2,
                                         "texture transform offset")
     scale = _gltf_checked_number_tuple(get(ext, "scale", [1.0, 1.0]), 2,
@@ -14310,10 +14381,10 @@ function _gltf_image_mime_from_uri(uri::String)
 end
 
 function _gltf_buffer_view_bytes(gltf, buffers, buffer_view_index::Int, label::String)
-    buffer_views = get(gltf, "bufferViews", Any[])
+    buffer_views = _gltf_list(gltf, "bufferViews")
     0 <= buffer_view_index < length(buffer_views) ||
         error("$label index $buffer_view_index out of bounds")
-    bv = buffer_views[buffer_view_index + 1]
+    bv = _gltf_entry(buffer_views, buffer_view_index, "bufferViews")
     what = "bufferViews[$buffer_view_index]"
     buf = buffers[_gltf_checked_index(_gltf_required(bv, "buffer", what), length(buffers),
                                       "bufferView buffer") + 1]
@@ -14327,10 +14398,11 @@ function _gltf_buffer_view_bytes(gltf, buffers, buffer_view_index::Int, label::S
     return len == 0 ? view(buf, 1:0) : @view buf[(offset + 1):view_end]
 end
 
-function _gltf_image_bytes_and_mime(gltf, buffers, dir::String, imgdef)
-    declared_mime = haskey(imgdef, "mimeType") ? lowercase(String(imgdef["mimeType"])) : ""
+function _gltf_image_bytes_and_mime(gltf, buffers, dir::String, imgdef,
+                                    what::String="image")
+    declared_mime = lowercase(_gltf_get_string(imgdef, "mimeType", "", what))
     if haskey(imgdef, "uri")
-        uri = String(imgdef["uri"])
+        uri = _gltf_string(imgdef["uri"], what, "uri")
         if startswith(uri, "data:")
             data_mime, bytes = _gltf_data_uri_parts(uri)
             return bytes, !isempty(declared_mime) ? declared_mime : data_mime
@@ -14340,7 +14412,7 @@ function _gltf_image_bytes_and_mime(gltf, buffers, dir::String, imgdef)
         return bytes, !isempty(declared_mime) ? declared_mime : inferred_mime
     elseif haskey(imgdef, "bufferView")
         buffer_view_index = _gltf_checked_index(imgdef["bufferView"],
-                                                length(get(gltf, "bufferViews", Any[])),
+                                                length(_gltf_list(gltf, "bufferViews")),
                                                 "image bufferView")
         bytes = _gltf_buffer_view_bytes(gltf, buffers, buffer_view_index,
                                         "glTF image bufferView")
@@ -14377,26 +14449,28 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
                        texture_cache=nothing, missing::Union{Nothing,_MissingTextures}=nothing,
                        slot::Union{Symbol,Tuple{Vararg{Symbol}}}=:map)
     texinfo === nothing && return nothing
-    textures = get(gltf, "textures", Any[])
+    textures = _gltf_list(gltf, "textures")
     ti = _gltf_checked_index(_gltf_required(texinfo, "index", "textureInfo"),
                              length(textures), "texture")
-    texdef = textures[ti + 1]
+    texdef = _gltf_entry(textures, ti, "textures")
     if !haskey(texdef, "source")
-        basisu = get(get(texdef, "extensions", Dict{String,Any}()),
-                     "KHR_texture_basisu", nothing)
+        basisu = _gltf_get_optional_object(
+            _gltf_get_object(texdef, "extensions", "textures[$ti]"),
+            "KHR_texture_basisu", "textures[$ti].extensions")
         basisu === nothing && error("glTF texture $ti has no supported image source")
         haskey(basisu, "source") ||
             error("glTF KHR_texture_basisu texture requires a source image index")
         error("glTF KHR_texture_basisu textures are not supported; KTX2/Basis texture loading is not implemented")
     end
-    images = get(gltf, "images", Any[])
+    images = _gltf_list(gltf, "images")
     source_idx = _gltf_checked_index(texdef["source"], length(images), "texture source")
-    imgdef = images[source_idx + 1]
+    imgdef = _gltf_entry(images, source_idx, "images")
+    image_what = "images[$source_idx]"
     sampler = if haskey(texdef, "sampler")
-        samplers = get(gltf, "samplers", Any[])
+        samplers = _gltf_list(gltf, "samplers")
         sampler_idx = _gltf_checked_index(texdef["sampler"], length(samplers),
                                           "texture sampler")
-        samplers[sampler_idx + 1]
+        _gltf_entry(samplers, sampler_idx, "samplers")
     else
         Dict{String,Any}()
     end
@@ -14414,17 +14488,18 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
     if texture_cache !== nothing && haskey(texture_cache, cache_key)
         return texture_cache[cache_key]
     end
-    if missing !== nothing && haskey(imgdef, "uri") && !startswith(String(imgdef["uri"]), "data:")
+    if missing !== nothing && haskey(imgdef, "uri") &&
+       !startswith(_gltf_string(imgdef["uri"], image_what, "uri"), "data:")
         # missing_textures=:skip: GLTFLoader's image load fails, the texture
         # is null and the material slot is not set (assignTexture).
-        uri = String(imgdef["uri"])
+        uri = _gltf_string(imgdef["uri"], image_what, "uri")
         path = _gltf_external_resource_path(dir, uri)
         if !isfile(path)
             foreach(s -> _record_missing_texture!(missing, s, uri, path), slot isa Symbol ? (slot,) : slot)
             return nothing
         end
     end
-    bytes, mime = _gltf_image_bytes_and_mime(gltf, buffers, dir, imgdef)
+    bytes, mime = _gltf_image_bytes_and_mime(gltf, buffers, dir, imgdef, image_what)
     data = _gltf_decode_image(bytes, mime)
     # glTF UV (0,0) is the TOP-left corner, but the engine samples with a
     # bottom-left origin (the 1-v flip in `sample_texture`). Reverse the rows so
@@ -14471,15 +14546,17 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                         missing::Union{Nothing,_MissingTextures}=nothing)
     # An omitted reference is decoded as an empty glTF material with the
     # format's schema defaults.
-    m = if mi === nothing
-        Dict{String,Any}()
+    m, what = if mi === nothing
+        Dict{String,Any}(), "material"
     else
-        materials = get(gltf, "materials", Any[])
+        materials = _gltf_list(gltf, "materials")
         material_idx = _gltf_checked_index(mi, length(materials), "material")
-        materials[material_idx + 1]
+        _gltf_entry(materials, material_idx, "materials"), _GLTFPath(_GLTFKey{:materials}(), material_idx)
     end
-    pbr = get(m, "pbrMetallicRoughness", Dict{String,Any}())
-    extensions = get(m, "extensions", Dict{String,Any}())
+    pbr_what = _GLTFPath(what, _GLTFKey{:pbrMetallicRoughness}())
+    pbr = _gltf_get_object(m, "pbrMetallicRoughness", what)
+    ext_what = _GLTFPath(what, _GLTFKey{:extensions}())
+    extensions = _gltf_get_object(m, "extensions", what)
     bc = _gltf_checked_number_tuple(get(pbr, "baseColorFactor", [1.0,1.0,1.0,1.0]),
                                     4, "baseColorFactor")
     emissive = _gltf_checked_number_tuple(get(m, "emissiveFactor", [0.0,0.0,0.0]),
@@ -14497,7 +14574,7 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
     # materials (three.js issue #17706).
     depth_write = !transparent
     side = _gltf_checked_bool(get(m, "doubleSided", false), "doubleSided") ? :double : :front
-    base_color_texture = _gltf_texture(gltf, buffers, dir, get(pbr, "baseColorTexture", nothing);
+    base_color_texture = _gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(pbr, "baseColorTexture", pbr_what);
                                        colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:map)
     if haskey(extensions, "KHR_materials_unlit")
@@ -14509,19 +14586,19 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                   map=base_color_texture,
                                   alpha_test=alpha_test)
     end
-    normal_info = get(m, "normalTexture", nothing)
+    normal_info = _gltf_get_optional_object(m, "normalTexture", what)
     normal_scale = normal_info isa AbstractDict ?
                    _gltf_checked_finite_number(get(normal_info, "scale", 1.0),
                                                "normalTexture scale") : 1.0
-    occ = get(m, "occlusionTexture", nothing)
+    occ = _gltf_get_optional_object(m, "occlusionTexture", what)
     emissive_strength = _gltf_checked_finite_number(
-        get(get(extensions, "KHR_materials_emissive_strength", Dict{String,Any}()),
+        get(_gltf_get_object(extensions, "KHR_materials_emissive_strength", ext_what),
             "emissiveStrength", 1.0), "emissiveStrength")
     ao_strength = occ isa AbstractDict ?
                   _gltf_checked_finite_number(get(occ, "strength", 1.0),
                                               "occlusionTexture strength") : 1.0
     if haskey(extensions, "KHR_materials_pbrSpecularGlossiness")
-        specgloss_ext = get(extensions, "KHR_materials_pbrSpecularGlossiness", Dict{String,Any}())
+        specgloss_ext = _gltf_get_object(extensions, "KHR_materials_pbrSpecularGlossiness", ext_what)
         diffuse = _gltf_checked_number_tuple(
             get(specgloss_ext, "diffuseFactor", [1.0, 1.0, 1.0, 1.0]),
             4, "diffuseFactor")
@@ -14531,11 +14608,11 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
         glossiness = _gltf_checked_finite_number(
             get(specgloss_ext, "glossinessFactor", 1.0), "glossinessFactor")
         diffuse_texture = _gltf_texture(gltf, buffers, dir,
-                                        get(specgloss_ext, "diffuseTexture", nothing);
+                                        _gltf_get_optional_object(specgloss_ext, "diffuseTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_pbrSpecularGlossiness}()));
                                         colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:map)
         specgloss_texture = _gltf_texture(gltf, buffers, dir,
-                                          get(specgloss_ext, "specularGlossinessTexture", nothing);
+                                          _gltf_get_optional_object(specgloss_ext, "specularGlossinessTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_pbrSpecularGlossiness}()));
                                           colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=(:specular_map, :glossiness_map))
         specgloss_opacity = (alpha_mode == "BLEND" || alpha_mode == "MASK") ?
@@ -14560,14 +14637,14 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                  ao_map=_gltf_texture(gltf, buffers, dir, occ;
                                                       colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:ao_map),
-                                 emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
+                                 emissive_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(m, "emissiveTexture", what);
                                                             colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:emissive_map),
                                  emissive_intensity=emissive_strength,
                                  ao_map_intensity=ao_strength)
     end
     metallic_roughness_texture = _gltf_texture(gltf, buffers, dir,
-                                               get(pbr, "metallicRoughnessTexture", nothing);
+                                               _gltf_get_optional_object(pbr, "metallicRoughnessTexture", pbr_what);
                                                colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=(:roughness_map, :metalness_map))
     physical_extension_keys = ("KHR_materials_clearcoat",
@@ -14580,16 +14657,16 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                "KHR_materials_dispersion",
                                "KHR_materials_anisotropy")
     if any(k -> haskey(extensions, k), physical_extension_keys)
-        clearcoat_ext = get(extensions, "KHR_materials_clearcoat", Dict{String,Any}())
-        transmission_ext = get(extensions, "KHR_materials_transmission", Dict{String,Any}())
-        ior_ext = get(extensions, "KHR_materials_ior", Dict{String,Any}())
-        volume_ext = get(extensions, "KHR_materials_volume", Dict{String,Any}())
-        sheen_ext = get(extensions, "KHR_materials_sheen", Dict{String,Any}())
-        iridescence_ext = get(extensions, "KHR_materials_iridescence", Dict{String,Any}())
-        specular_ext = get(extensions, "KHR_materials_specular", Dict{String,Any}())
-        dispersion_ext = get(extensions, "KHR_materials_dispersion", Dict{String,Any}())
-        anisotropy_ext = get(extensions, "KHR_materials_anisotropy", Dict{String,Any}())
-        clearcoat_normal_info = get(clearcoat_ext, "clearcoatNormalTexture", nothing)
+        clearcoat_ext = _gltf_get_object(extensions, "KHR_materials_clearcoat", ext_what)
+        transmission_ext = _gltf_get_object(extensions, "KHR_materials_transmission", ext_what)
+        ior_ext = _gltf_get_object(extensions, "KHR_materials_ior", ext_what)
+        volume_ext = _gltf_get_object(extensions, "KHR_materials_volume", ext_what)
+        sheen_ext = _gltf_get_object(extensions, "KHR_materials_sheen", ext_what)
+        iridescence_ext = _gltf_get_object(extensions, "KHR_materials_iridescence", ext_what)
+        specular_ext = _gltf_get_object(extensions, "KHR_materials_specular", ext_what)
+        dispersion_ext = _gltf_get_object(extensions, "KHR_materials_dispersion", ext_what)
+        anisotropy_ext = _gltf_get_object(extensions, "KHR_materials_anisotropy", ext_what)
+        clearcoat_normal_info = _gltf_get_optional_object(clearcoat_ext, "clearcoatNormalTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_clearcoat}()))
         clearcoat_normal_scale = clearcoat_normal_info isa AbstractDict ?
                                  _gltf_checked_finite_number(
                                      get(clearcoat_normal_info, "scale", 1.0),
@@ -14633,7 +14710,7 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     ao_map=_gltf_texture(gltf, buffers, dir, occ;
                                                          colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:ao_map),
-                                    emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
+                                    emissive_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(m, "emissiveTexture", what);
                                                                colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:emissive_map),
                                     emissive_intensity=emissive_strength,
@@ -14643,10 +14720,10 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     clearcoat_roughness=_gltf_checked_finite_number(
                                         get(clearcoat_ext, "clearcoatRoughnessFactor", 0.0),
                                         "clearcoatRoughnessFactor"),
-                                    clearcoat_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatTexture", nothing);
+                                    clearcoat_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(clearcoat_ext, "clearcoatTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_clearcoat}()));
                                                                 colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:clearcoat_map),
-                                    clearcoat_roughness_map=_gltf_texture(gltf, buffers, dir, get(clearcoat_ext, "clearcoatRoughnessTexture", nothing);
+                                    clearcoat_roughness_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(clearcoat_ext, "clearcoatRoughnessTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_clearcoat}()));
                                                                           colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:clearcoat_roughness_map),
                                     clearcoat_normal_map=_gltf_texture(gltf, buffers, dir, clearcoat_normal_info;
@@ -14656,12 +14733,12 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     transmission=_gltf_checked_finite_number(
                                         get(transmission_ext, "transmissionFactor", 0.0),
                                         "transmissionFactor"),
-                                    transmission_map=_gltf_texture(gltf, buffers, dir, get(transmission_ext, "transmissionTexture", nothing);
+                                    transmission_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(transmission_ext, "transmissionTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_transmission}()));
                                                                    colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:transmission_map),
                                     thickness=_gltf_checked_finite_number(
                                         get(volume_ext, "thicknessFactor", 0.0), "thicknessFactor"),
-                                    thickness_map=_gltf_texture(gltf, buffers, dir, get(volume_ext, "thicknessTexture", nothing);
+                                    thickness_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(volume_ext, "thicknessTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_volume}()));
                                                                 colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:thickness_map),
                                     attenuation_distance=_gltf_checked_finite_number(
@@ -14683,10 +14760,10 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                         _gltf_checked_finite_number(
                                             get(sheen_ext, "sheenRoughnessFactor", 0.0),
                                             "sheenRoughnessFactor") : 1.0,
-                                    sheen_color_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenColorTexture", nothing);
+                                    sheen_color_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(sheen_ext, "sheenColorTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_sheen}()));
                                                                   colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:sheen_color_map),
-                                    sheen_roughness_map=_gltf_texture(gltf, buffers, dir, get(sheen_ext, "sheenRoughnessTexture", nothing);
+                                    sheen_roughness_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(sheen_ext, "sheenRoughnessTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_sheen}()));
                                                                       colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:sheen_roughness_map),
                                     iridescence=_gltf_checked_finite_number(
@@ -14697,10 +14774,10 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                         "iridescenceIor"),
                                     iridescence_thickness=thickness_max,
                                     iridescence_thickness_min=thickness_min,
-                                    iridescence_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceTexture", nothing);
+                                    iridescence_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(iridescence_ext, "iridescenceTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_iridescence}()));
                                                                   colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:iridescence_map),
-                                    iridescence_thickness_map=_gltf_texture(gltf, buffers, dir, get(iridescence_ext, "iridescenceThicknessTexture", nothing);
+                                    iridescence_thickness_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(iridescence_ext, "iridescenceThicknessTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_iridescence}()));
                                                                             colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:iridescence_thickness_map),
                                     specular_intensity=_gltf_checked_finite_number(
@@ -14708,10 +14785,10 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     specular_color=Color3(specular_color_factor[1],
                                                           specular_color_factor[2],
                                                           specular_color_factor[3]),
-                                    specular_intensity_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularTexture", nothing);
+                                    specular_intensity_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(specular_ext, "specularTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_specular}()));
                                                                          colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:specular_intensity_map),
-                                    specular_color_map=_gltf_texture(gltf, buffers, dir, get(specular_ext, "specularColorTexture", nothing);
+                                    specular_color_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(specular_ext, "specularColorTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_specular}()));
                                                                      colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:specular_color_map),
                                     dispersion=_gltf_checked_finite_number(
@@ -14722,7 +14799,7 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                                     anisotropy_rotation=_gltf_checked_finite_number(
                                         get(anisotropy_ext, "anisotropyRotation", 0.0),
                                         "anisotropyRotation"),
-                                    anisotropy_map=_gltf_texture(gltf, buffers, dir, get(anisotropy_ext, "anisotropyTexture", nothing);
+                                    anisotropy_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(anisotropy_ext, "anisotropyTexture", _GLTFPath(ext_what, _GLTFKey{:KHR_materials_anisotropy}()));
                                                                  colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:anisotropy_map))
     end
@@ -14747,7 +14824,7 @@ function _gltf_material(gltf, buffers, dir::String, mi; texture_cache=nothing,
                          ao_map=_gltf_texture(gltf, buffers, dir, occ;
                                               colorspace=:linear, texture_cache=texture_cache,
         missing=missing, slot=:ao_map),
-                         emissive_map=_gltf_texture(gltf, buffers, dir, get(m, "emissiveTexture", nothing);
+                         emissive_map=_gltf_texture(gltf, buffers, dir, _gltf_get_optional_object(m, "emissiveTexture", what);
                                                     colorspace=:srgb, texture_cache=texture_cache,
         missing=missing, slot=:emissive_map),
                          emissive_intensity=emissive_strength,
@@ -14777,9 +14854,9 @@ _gltf_material_alpha_test(mat) =
 # base properties (Material.prototype.copy, GLTFLoader.js:3500-3530).
 function _gltf_named_material(mat::AbstractMaterial, gltf, mi)
     mi === nothing && return mat
-    materials = get(gltf, "materials", Any[])
-    m = materials[_gltf_checked_index(mi, length(materials), "material") + 1]
-    m isa AbstractDict || return mat
+    materials = _gltf_list(gltf, "materials")
+    m = _gltf_entry(materials, _gltf_checked_index(mi, length(materials), "material"),
+                    "materials")
     name = get(m, "name", "")
     name isa AbstractString ||
         throw(ArgumentError("glTF material name must be a string"))
@@ -14934,15 +15011,15 @@ function _gltf_checked_zero_based_index(raw, count::Int, label::String)
 end
 
 function _gltf_checked_accessor_index(gltf, raw, label::String)
-    return _gltf_checked_zero_based_index(raw, length(get(gltf, "accessors", Any[])),
+    return _gltf_checked_zero_based_index(raw, length(_gltf_list(gltf, "accessors")),
                                          "$label accessor")
 end
 
 function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int)
-    accessors = gltf["accessors"]::AbstractVector
+    accessors = _gltf_list(gltf, "accessors")
     0 <= accessor_index < length(accessors) ||
         error("glTF primitive indices accessor index $accessor_index out of bounds")
-    acc = accessors[accessor_index + 1]::AbstractDict
+    acc = _gltf_entry(accessors, accessor_index, "accessors")
     what = "accessors[$accessor_index]"
     _gltf_required(acc, "type", what) == "SCALAR" ||
         error("glTF primitive indices accessor must be SCALAR")
@@ -14970,12 +15047,14 @@ function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int
 
     sparse_layout = nothing
     if haskey(acc, "sparse")
-        sparse = acc["sparse"]::AbstractDict
+        sparse = _gltf_object(acc["sparse"], what, "sparse")
         scount::Int = _gltf_checked_nonnegative_integer(
             _gltf_required(sparse, "count", "$what.sparse"), "sparse accessor count")
         scount <= count || error("glTF sparse accessor count exceeds accessor count")
-        indices_def = _gltf_required(sparse, "indices", "$what.sparse")::AbstractDict
-        values_def = _gltf_required(sparse, "values", "$what.sparse")::AbstractDict
+        indices_def = _gltf_object(_gltf_required(sparse, "indices", "$what.sparse"),
+                                   "$what.sparse", "indices")
+        values_def = _gltf_object(_gltf_required(sparse, "values", "$what.sparse"),
+                                  "$what.sparse", "values")
         ictype::Int = _gltf_checked_component_type(
             _gltf_required(indices_def, "componentType", "$what.sparse.indices"),
             "sparse accessor indices")
@@ -15144,9 +15223,9 @@ function _gltf_instance_attribute(gltf, buffers, attrs, name::String, ncomp::Int
     return data, count
 end
 
-function _gltf_instance_matrices(gltf, buffers, node)
-    ext = get(get(node, "extensions", Dict{String,Any}()),
-              "EXT_mesh_gpu_instancing", nothing)
+function _gltf_instance_matrices(gltf, buffers, node, what="node")
+    ext = _gltf_get_optional_object(_gltf_get_object(node, "extensions", what),
+                                    "EXT_mesh_gpu_instancing", _GLTFPath(what, _GLTFKey{:extensions}()))
     ext === nothing && return nothing
     attrs = get(ext, "attributes", nothing)
     attrs isa AbstractDict || error("EXT_mesh_gpu_instancing requires an attributes object")
@@ -15182,9 +15261,9 @@ end
 # three.js GLTFLoader.js:1795-1798 maps the custom instance attribute
 # `_COLOR_0` to `InstancedMesh.instanceColor`. Like COLOR_0 it holds linear
 # RGB(A) as FLOAT or normalized UNSIGNED_BYTE/UNSIGNED_SHORT; alpha is unused.
-function _gltf_instance_colors(gltf, buffers, node, count::Int)
-    ext = get(get(node, "extensions", Dict{String,Any}()),
-              "EXT_mesh_gpu_instancing", nothing)
+function _gltf_instance_colors(gltf, buffers, node, count::Int, what="node")
+    ext = _gltf_get_optional_object(_gltf_get_object(node, "extensions", what),
+                                    "EXT_mesh_gpu_instancing", _GLTFPath(what, _GLTFKey{:extensions}()))
     ext === nothing && return nothing
     attrs = _gltf_required(ext, "attributes", "EXT_mesh_gpu_instancing")
     haskey(attrs, "_COLOR_0") || return nothing
@@ -15254,11 +15333,11 @@ function _gltf_color3(v, label::String="color")
 end
 
 function _gltf_camera(gltf, camera_idx::Int, name::String)
-    camdef = gltf["cameras"][camera_idx + 1]
+    camdef = _gltf_entry(_gltf_list(gltf, "cameras"), camera_idx, "cameras")
     what = "cameras[$camera_idx]"
-    typ = String(_gltf_required(camdef, "type", what))
+    typ = _gltf_string(_gltf_required(camdef, "type", what), what, "type")
     cam = if typ == "perspective"
-        p = _gltf_required(camdef, "perspective", what)
+        p = _gltf_object(_gltf_required(camdef, "perspective", what), what, "perspective")
         far = haskey(p, "zfar") ?
               _gltf_checked_finite_number(p["zfar"], "camera zfar") : Inf
         PerspectiveCamera(fov=_gltf_checked_finite_number(_gltf_required(p, "yfov", "$what.perspective"),
@@ -15270,7 +15349,7 @@ function _gltf_camera(gltf, camera_idx::Int, name::String)
                           far=far,
                           name=name)
     elseif typ == "orthographic"
-        o = _gltf_required(camdef, "orthographic", what)
+        o = _gltf_object(_gltf_required(camdef, "orthographic", what), what, "orthographic")
         xmag = _gltf_checked_finite_number(_gltf_required(o, "xmag", "$what.orthographic"), "camera xmag")
         ymag = _gltf_checked_finite_number(_gltf_required(o, "ymag", "$what.orthographic"), "camera ymag")
         # xmag/ymag are HALF extents (spec: P[0][0] = 1/xmag, P[1][1] = 1/ymag).
@@ -15290,16 +15369,17 @@ function _gltf_camera(gltf, camera_idx::Int, name::String)
 end
 
 function _gltf_punctual_lights(gltf)
-    ext = get(gltf, "extensions", Dict{String,Any}())
-    lights_ext = get(ext, "KHR_lights_punctual", nothing)
+    lights_ext = _gltf_get_optional_object(_gltf_get_object(gltf, "extensions", ""),
+                                           "KHR_lights_punctual", "extensions")
     lights_ext === nothing && return Any[]
-    return get(lights_ext, "lights", Any[])
+    return _gltf_get_array(lights_ext, "lights", "extensions.KHR_lights_punctual")
 end
 
 function _gltf_node_light(gltf, light_idx::Int, name::String)
     lights = _gltf_punctual_lights(gltf)
-    ldef = lights[light_idx + 1]
-    typ = String(_gltf_required(ldef, "type", "KHR_lights_punctual lights[$light_idx]"))
+    what = "extensions.KHR_lights_punctual.lights[$light_idx]"
+    ldef = _gltf_entry(lights, light_idx, "extensions.KHR_lights_punctual.lights")
+    typ = _gltf_string(_gltf_required(ldef, "type", what), what, "type")
     color = _gltf_color3(get(ldef, "color", [1.0, 1.0, 1.0]), "light color")
     intensity = _gltf_checked_finite_number(get(ldef, "intensity", 1.0),
                                             "light intensity")
@@ -15311,7 +15391,7 @@ function _gltf_node_light(gltf, light_idx::Int, name::String)
                                                         "light range"),
                    name=name)
     elseif typ == "spot"
-        spot = get(ldef, "spot", Dict{String,Any}())
+        spot = _gltf_get_object(ldef, "spot", what)
         outer = _gltf_checked_finite_number(get(spot, "outerConeAngle", pi/4),
                                             "spot outerConeAngle")
         inner = _gltf_checked_finite_number(get(spot, "innerConeAngle", 0.0),
@@ -15335,6 +15415,22 @@ function _gltf_checked_node_index(raw, node_count::Int, label::String)
     return _gltf_checked_zero_based_index(raw, node_count, "$label node")
 end
 
+# A node's KHR_lights_punctual extension object when it names a light, else
+# `nothing`.
+function _gltf_node_lights_extension(node::AbstractDict, what)
+    haskey(node, "extensions") || return nothing
+    extensions = _gltf_object(node["extensions"], what, "extensions")
+    haskey(extensions, "KHR_lights_punctual") || return nothing
+    lights_ext = _gltf_object(extensions["KHR_lights_punctual"], _GLTFPath(what, _GLTFKey{:extensions}()),
+                              "KHR_lights_punctual")
+    return haskey(lights_ext, "light") ? lights_ext : nothing
+end
+
+# The `channels` array of animation `ai` (0-based), checked.
+_gltf_animation_channel_list(animations::AbstractVector, ai::Int) =
+    _gltf_get_array(_gltf_entry(animations, ai, "animations"), "channels",
+                    _GLTFPath(_GLTFKey{:animations}(), ai))
+
 function _gltf_animation_target_node(gltf, target)
     haskey(target, "node") || return nothing
     nodes = get(gltf, "nodes", Any[])
@@ -15348,9 +15444,11 @@ function _gltf_skin_node_sets(gltf)
     joint_nodes = Set{Int}()
     skin_root_nodes = Set{Int}()
     node_count = length(get(gltf, "nodes", Any[]))
-    for skin in get(gltf, "skins", Any[])
+    skins = _gltf_list(gltf, "skins")
+    for skin_index in 0:(length(skins) - 1)
+        skin = _gltf_entry(skins, skin_index, "skins")
         skin_joints = Set{Int}()
-        for j in get(skin, "joints", Any[])
+        for j in _gltf_get_array(skin, "joints", "skins[$skin_index]")
             idx = _gltf_checked_node_index(j, node_count, "skin joint")
             idx in skin_joints && error("glTF skin joints must be unique")
             push!(skin_joints, idx)
@@ -15404,7 +15502,8 @@ end
 function _gltf_inverse_bind_matrices(gltf, buffers, skin, joint_count::Int)
     haskey(skin, "inverseBindMatrices") || return fill(Mat4(),joint_count)
     accessor_index = _gltf_checked_zero_based_index(
-        skin["inverseBindMatrices"], length(gltf["accessors"]), "inverseBindMatrices accessor")
+        skin["inverseBindMatrices"], length(_gltf_list(gltf, "accessors")),
+        "inverseBindMatrices accessor")
     _gltf_validate_attribute_format(
         gltf, accessor_index, "inverseBindMatrices", (5126,), ())
     data, ncomp, count = _gltf_accessor(gltf, buffers, accessor_index)
@@ -15436,7 +15535,7 @@ function _gltf_validate_attribute_format(gltf, accessor_index::Int,
                                          name::String,
                                          unnormalized_types::Tuple,
                                          normalized_types::Tuple)
-    accessor = gltf["accessors"][accessor_index + 1]
+    accessor = _gltf_entry(_gltf_list(gltf, "accessors"), accessor_index, "accessors")
     component_type = _gltf_checked_component_type(
         _gltf_required(accessor, "componentType", "accessors[$accessor_index]"),
         "$name accessor")
@@ -15526,8 +15625,8 @@ end
 function _gltf_threejs_names(gltf)
     nodes = get(gltf, "nodes", Any[])
     node_count = length(nodes)
-    meshes = get(gltf, "meshes", Any[])
-    cameras = get(gltf, "cameras", Any[])
+    meshes = _gltf_list(gltf, "meshes")
+    cameras = _gltf_list(gltf, "cameras")
     lights = _gltf_punctual_lights(gltf)
     used = Dict{String,Int}()
     function unique_name(raw::AbstractString)
@@ -15540,23 +15639,21 @@ function _gltf_threejs_names(gltf)
         used[name] = 0
         return name
     end
-    node_light(nd) = begin
-        ext = get(nd, "extensions", nothing)
-        ext isa AbstractDict || return nothing
-        kl = get(ext, "KHR_lights_punctual", nothing)
-        kl isa AbstractDict && haskey(kl, "light") || return nothing
+    node_light(nd, i) = begin
+        kl = _gltf_node_lights_extension(nd, _GLTFPath(_GLTFKey{:nodes}(), i))
+        kl === nothing && return nothing
         _gltf_checked_zero_based_index(kl["light"], length(lights), "node light")
     end
     # _markDefs / the lights extension's _markDefs count every node's uses.
     mesh_refs = Dict{Int,Int}()
     camera_refs = Dict{Int,Int}()
     light_refs = Dict{Int,Int}()
-    for nd in nodes
+    for (slot, nd) in enumerate(nodes)
         haskey(nd, "mesh") && (m = _gltf_checked_zero_based_index(
             nd["mesh"], length(meshes), "node mesh"); mesh_refs[m] = get(mesh_refs, m, 0) + 1)
         haskey(nd, "camera") && (c = _gltf_checked_zero_based_index(
             nd["camera"], length(cameras), "node camera"); camera_refs[c] = get(camera_refs, c, 0) + 1)
-        l = node_light(nd)
+        l = node_light(nd, slot - 1)
         l === nothing || (light_refs[l] = get(light_refs, l, 0) + 1)
     end
     node_name = fill("", node_count)
@@ -15577,12 +15674,13 @@ function _gltf_threejs_names(gltf)
     end
     function load_camera(c::Int)
         haskey(camera_name, c) && return
-        name = _gltf_js_name(cameras[c + 1], "camera")
+        name = _gltf_js_name(_gltf_entry(cameras, c, "cameras"), "camera")
         camera_name[c] = name === nothing ? "" : unique_name(name)
     end
     function load_light(l::Int)
         haskey(light_name, l) && return
-        name = _gltf_js_name(lights[l + 1], "light")
+        name = _gltf_js_name(_gltf_entry(lights, l, "extensions.KHR_lights_punctual.lights"),
+                             "light")
         light_name[l] = unique_name(name === nothing ? "light_$l" : name)
     end
     shallow_done = falses(node_count)
@@ -15605,14 +15703,14 @@ function _gltf_threejs_names(gltf)
             load_camera(c)
             camera_suffix[i] = instance_suffix(:camera, c, camera_refs)
         end
-        l = node_light(nd)
+        l = node_light(nd, i)
         if l !== nothing
             load_light(l)
             light_suffix[i] = instance_suffix(:light, l, light_refs)
         end
     end
     skin_done = Set{Int}()
-    skins = get(gltf, "skins", Any[])
+    skins = _gltf_list(gltf, "skins")
     node_done = falses(node_count)
     # Iterative depth-first walk in loadNode's order, so a deep hierarchy does
     # not grow the stack.
@@ -15626,7 +15724,8 @@ function _gltf_threejs_names(gltf)
                 s = -1 - item
                 s in skin_done && continue
                 push!(skin_done, s)
-                for j in _gltf_required(skins[s + 1], "joints", "skins[$s]")
+                for j in _gltf_array(_gltf_required(_gltf_entry(skins, s, "skins"), "joints",
+                                                    "skins[$s]"), "skins[$s]", "joints")
                     shallow(_gltf_checked_node_index(j, node_count, "skin joint"))
                 end
                 continue
@@ -15651,20 +15750,27 @@ function _gltf_threejs_names(gltf)
             load_node(_gltf_checked_node_index(n, node_count, "scene root"))
         end
     end
-    for anim in get(gltf, "animations", Any[]), ch in get(anim, "channels", Any[])
-        target = get(ch, "target", nothing)
-        target isa AbstractDict && haskey(target, "node") || continue
-        load_node(_gltf_checked_node_index(target["node"], node_count, "animation target"))
+    animations = _gltf_list(gltf, "animations")
+    for ai in 0:(length(animations) - 1)
+        channels = _gltf_animation_channel_list(animations, ai)
+        for ci in 0:(length(channels) - 1)
+            ch = _gltf_entry(channels, ci, _GLTFPath(_GLTFPath(_GLTFKey{:animations}(), ai), _GLTFKey{:channels}()))
+            target = get(ch, "target", nothing)
+            target isa AbstractDict && haskey(target, "node") || continue
+            load_node(_gltf_checked_node_index(target["node"], node_count, "animation target"))
+        end
     end
     for c in 0:(length(cameras) - 1)
         load_camera(c)
     end
     mesh_names = Dict{Int,Vector{String}}()
     for m in mesh_order
-        md = meshes[m + 1]
+        md = _gltf_entry(meshes, m, "meshes")
         name = _gltf_js_name(md, "mesh")
         base = name === nothing ? "mesh_$m" : name
-        mesh_names[m] = [unique_name(base) for _ in _gltf_required(md, "primitives", "meshes[$m]")]
+        mesh_names[m] = [unique_name(base)
+                         for _ in _gltf_array(_gltf_required(md, "primitives", "meshes[$m]"),
+                                              "meshes[$m]", "primitives")]
     end
     return (; scene_names, node_name, node_named, camera_name, light_name, mesh_names,
             mesh_suffix, camera_suffix, light_suffix)
@@ -15690,11 +15796,17 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
     # makes a Group or Bone holding them (_loadNodeShallow), added after its mesh.
     node_attachments = Dict{Int, Vector{AbstractObject3D}}()
     morph_animated_nodes = Set{Int}()
-    for anim in get(gltf, "animations", Any[]), ch in get(anim, "channels", Any[])
-        target = get(ch, "target", Dict{String,Any}())
-        target_node = _gltf_animation_target_node(gltf, target)
-        get(target, "path", "") == "weights" && target_node !== nothing &&
-            push!(morph_animated_nodes, target_node)
+    animations = _gltf_list(gltf, "animations")
+    for ai in 0:(length(animations) - 1)
+        channels = _gltf_animation_channel_list(animations, ai)
+        for ci in 0:(length(channels) - 1)
+            channels_path = _GLTFPath(_GLTFPath(_GLTFKey{:animations}(), ai), _GLTFKey{:channels}())
+            ch = _gltf_entry(channels, ci, channels_path)
+            target = _gltf_get_object(ch, "target", _GLTFPath(channels_path, ci))
+            target_node = _gltf_animation_target_node(gltf, target)
+            get(target, "path", "") == "weights" && target_node !== nothing &&
+                push!(morph_animated_nodes, target_node)
+        end
     end
     texture_cache = Dict{Any, Texture}()
     material_cache = Dict{Any, AbstractMaterial}()
@@ -15702,7 +15814,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
 
     function _gltf_cached_material(mi, vertex_colors::Bool)
         material_key = mi === nothing ? (nothing, vertex_colors) :
-            (_gltf_checked_index(mi, length(get(gltf, "materials", Any[])), "material"), vertex_colors)
+            (_gltf_checked_index(mi, length(_gltf_list(gltf, "materials")), "material"), vertex_colors)
         if haskey(material_cache, material_key)
             return material_cache[material_key]
         end
@@ -15713,10 +15825,15 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         return mat
     end
 
-    function _gltf_target_names(mesh_def)
-        extras = get(mesh_def, "extras", Dict{String,Any}())
-        names = get(extras, "targetNames", String[])
-        return [String(name) for name in names]
+    # `extras` holds application data of any JSON type; like GLTFLoader.js:2488
+    # only an object's array-valued `targetNames` names the targets.
+    function _gltf_target_names(mesh_def, what)
+        extras = get(mesh_def, "extras", nothing)
+        extras isa AbstractDict || return String[]
+        names = get(extras, "targetNames", nothing)
+        names isa AbstractVector || return String[]
+        return [_gltf_string(names[i], _GLTFPath(_GLTFPath(what, _GLTFKey{:extras}()), _GLTFKey{:targetNames}()), i - 1)
+                for i in eachindex(names)]
     end
 
     function _gltf_instanced_draw_mode(obj)
@@ -15762,7 +15879,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         0 <= mode <= 6 || error("unsupported glTF primitive mode $mode")
         skin_idx === nothing || mode in (4, 5, 6) ||
             error("glTF primitive mode $mode cannot be loaded as SkinnedMesh")
-        attrs = _gltf_required(prim, "attributes", what)
+        attrs = _gltf_object(_gltf_required(prim, "attributes", what), what, "attributes")
         # glTF 2.0 3.7.2.1: a primitive without POSITION has nothing to draw,
         # and client implementations SHOULD skip it (the caller does).
         haskey(attrs, "POSITION") || return nothing
@@ -15777,13 +15894,15 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             # before any attribute (possibly a bufferView-less run of zeros)
             # is materialised.
             position_what = "accessors[$position_accessor]"
-            position_def = gltf["accessors"][position_accessor + 1]
+            position_def = _gltf_entry(_gltf_list(gltf, "accessors"), position_accessor,
+                                       "accessors")
             declared = _gltf_checked_nonnegative_integer(
                 _gltf_required(position_def, "count", position_what), "accessor count")
             _gltf_check_accessor_allocation(
                 declared, get(_GLTF_COMP_SIZE, get(position_def, "type", "SCALAR"), 1),
                 _gltf_component_bytes(_gltf_checked_component_type(
-                    position_def["componentType"], "POSITION accessor")), position_what)
+                    _gltf_required(position_def, "componentType", position_what),
+                    "POSITION accessor")), position_what)
             _gltf_validate_primitive_cardinality(mode, declared, "vertex")
         end
         pos, position_size, nverts = _gltf_accessor(
@@ -15817,7 +15936,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         end
         if haskey(prim, "indices")
             indices_accessor = _gltf_checked_zero_based_index(
-                prim["indices"], length(gltf["accessors"]), "primitive indices accessor")
+                prim["indices"], length(_gltf_list(gltf, "accessors")), "primitive indices accessor")
             indices = _gltf_primitive_indices(gltf, buffers, indices_accessor, nverts)
         else
             indices = collect(1:nverts)
@@ -15837,7 +15956,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         )
             haskey(attrs, gltf_name) || continue
             attr_accessor = _gltf_checked_zero_based_index(
-                attrs[gltf_name], length(gltf["accessors"]), "$gltf_name accessor")
+                attrs[gltf_name], length(_gltf_list(gltf, "accessors")), "$gltf_name accessor")
             unnormalized_types, normalized_types =
                 gltf_name == "TEXCOORD_1" ? _gltf_attribute_types(quantized, :texcoord) :
                 gltf_name == "TANGENT" ? _gltf_attribute_types(quantized, :tangent) :
@@ -15864,7 +15983,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             set_index <= 1 && continue
             local_name = Symbol("uv", set_index + 1)
             attr_accessor = _gltf_checked_zero_based_index(
-                attrs[gltf_name], length(gltf["accessors"]), "$gltf_name accessor")
+                attrs[gltf_name], length(_gltf_list(gltf, "accessors")), "$gltf_name accessor")
             _gltf_validate_attribute_format(
                 gltf, attr_accessor, gltf_name, _gltf_attribute_types(quantized, :texcoord)...)
             data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
@@ -15882,7 +16001,11 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                 set_attribute!(geo, Symbol(lowercase(gltf_name)), data, item_size)
             end
         end
-        for (ti, target) in enumerate(get(prim, "targets", Any[]))
+        targets = _gltf_get_array(prim, "targets", what)
+        for ti in eachindex(targets)
+            target = targets[ti]
+            target isa AbstractDict ||
+                _gltf_type_error(_GLTFPath(what, _GLTFKey{:targets}()), ti - 1, "a JSON object")
             for (gltf_name, local_kind) in (
                 ("POSITION", :position),
                 ("NORMAL", :normal),
@@ -15934,11 +16057,12 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             return Mesh(geo, mat; morph_target_influences=morph_weights,
                         morph_target_names=morph_names)
         end
-        skins = get(gltf, "skins", Any[])
+        skins = _gltf_list(gltf, "skins")
         skin_index = _gltf_checked_zero_based_index(skin_idx, length(skins), "skin")
-        skin = skins[skin_index + 1]
+        skin = _gltf_entry(skins, skin_index, "skins")
         bones = Bone[]
-        for j in _gltf_required(skin, "joints", "skins[$skin_index]")
+        for j in _gltf_array(_gltf_required(skin, "joints", "skins[$skin_index]"),
+                             "skins[$skin_index]", "joints")
             joint_idx = _gltf_checked_node_index(j, node_count, "skin joint")
             bone = node_objects[joint_idx]
             bone isa Bone || error("glTF skin joint node was not loaded as a Bone")
@@ -15958,17 +16082,16 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
     function create_node_object!(node_idx)
         node = gltf["nodes"][node_idx + 1]
         pos, rot, scl = _gltf_node_pose(node)
-        node_name = String(get(node, "name", "node_$node_idx"))
+        node_name = haskey(node, "name") ?
+            _gltf_string(node["name"], _GLTFPath(_GLTFKey{:nodes}(), node_idx), "name") : "node_$node_idx"
+        lights_ext = _gltf_node_lights_extension(node, _GLTFPath(_GLTFKey{:nodes}(), node_idx))
         obj = if haskey(node, "camera")
             camera_idx = _gltf_checked_zero_based_index(
-                node["camera"], length(get(gltf, "cameras", Any[])), "node camera")
+                node["camera"], length(_gltf_list(gltf, "cameras")), "node camera")
             _gltf_camera(gltf, camera_idx, node_name)
-        elseif haskey(node, "extensions") &&
-               haskey(node["extensions"], "KHR_lights_punctual") &&
-               haskey(node["extensions"]["KHR_lights_punctual"], "light")
+        elseif lights_ext !== nothing
             light_idx = _gltf_checked_zero_based_index(
-                node["extensions"]["KHR_lights_punctual"]["light"],
-                length(_gltf_punctual_lights(gltf)), "node light")
+                lights_ext["light"], length(_gltf_punctual_lights(gltf)), "node light")
             _gltf_node_light(gltf, light_idx, node_name)
         elseif node_idx in joint_nodes
             Bone(name=node_name)
@@ -16017,17 +16140,15 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         camera = nothing
         if haskey(node, "camera")
             camera_idx = _gltf_checked_zero_based_index(
-                node["camera"], length(get(gltf, "cameras", Any[])), "node camera")
+                node["camera"], length(_gltf_list(gltf, "cameras")), "node camera")
             camera = _gltf_camera(gltf, camera_idx, get(names.camera_name, camera_idx, "") *
                                                     get(names.camera_suffix, node_idx, ""))
         end
         light = nothing
-        if haskey(node, "extensions") &&
-           haskey(node["extensions"], "KHR_lights_punctual") &&
-           haskey(node["extensions"]["KHR_lights_punctual"], "light")
+        lights_ext = _gltf_node_lights_extension(node, _GLTFPath(_GLTFKey{:nodes}(), node_idx))
+        if lights_ext !== nothing
             light_idx = _gltf_checked_zero_based_index(
-                node["extensions"]["KHR_lights_punctual"]["light"],
-                length(_gltf_punctual_lights(gltf)), "node light")
+                lights_ext["light"], length(_gltf_punctual_lights(gltf)), "node light")
             # A node GLTFLoader never loads (in no scene, not a joint or an
             # animation target) has no name of its own.
             light = _gltf_node_light(gltf, light_idx, get(names.light_name, light_idx, "") *
@@ -16141,24 +16262,30 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         obj = node_objects[node_idx]
         # structure=:threejs adds the node once its mesh object is known.
         threejs || add!(parent, obj)
-        instance_matrices = _gltf_instance_matrices(gltf, buffers, node)
+        instance_matrices = _gltf_instance_matrices(gltf, buffers, node, _GLTFPath(_GLTFKey{:nodes}(), node_idx))
         instance_colors = instance_matrices === nothing ? nothing :
-            _gltf_instance_colors(gltf, buffers, node, length(instance_matrices))
+            _gltf_instance_colors(gltf, buffers, node, length(instance_matrices),
+                                  _GLTFPath(_GLTFKey{:nodes}(), node_idx))
         instance_matrices !== nothing && !haskey(node, "mesh") &&
             error("EXT_mesh_gpu_instancing can only be used on glTF mesh nodes")
         if haskey(node, "mesh")
             instance_matrices !== nothing && haskey(node, "skin") &&
                 error("EXT_mesh_gpu_instancing with skinned meshes is not supported")
-            mesh_idx = _gltf_checked_zero_based_index(
-                node["mesh"], length(get(gltf, "meshes", Any[])), "node mesh")
-            mesh_def = gltf["meshes"][mesh_idx + 1]
+            meshes = _gltf_list(gltf, "meshes")
+            mesh_idx = _gltf_checked_zero_based_index(node["mesh"], length(meshes), "node mesh")
+            mesh_def = _gltf_entry(meshes, mesh_idx, "meshes")
             # glTF 2.0 mesh.weights defaults to zero for every morph target.
             # three.js sizes morphTargetInfluences to the target count, writes
             # mesh.weights over it element by element (GLTFLoader.js:2474-2486),
             # then writes node.weights over that (GLTFLoader.js:4228-4238).
-            primitives = _gltf_required(mesh_def, "primitives", "meshes[$mesh_idx]")
-            target_count = maximum(prim -> length(get(prim, "targets", Any[])),
-                                   primitives; init=0)
+            primitives = _gltf_array(_gltf_required(mesh_def, "primitives", "meshes[$mesh_idx]"),
+                                     "meshes[$mesh_idx]", "primitives")
+            target_count = 0
+            for prim_index in 0:(length(primitives) - 1)
+                prim_path = _GLTFPath(_GLTFPath(_GLTFPath(_GLTFKey{:meshes}(), mesh_idx), _GLTFKey{:primitives}()), prim_index)
+                prim = _gltf_entry(primitives, prim_index, prim_path.parent)
+                target_count = max(target_count, length(_gltf_get_array(prim, "targets", prim_path)))
+            end
             mesh_weights = haskey(mesh_def, "weights") ?
                 _gltf_checked_number_vector(mesh_def["weights"], "morph weights") : Float64[]
             node_weights = haskey(node, "weights") ?
@@ -16166,7 +16293,7 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             morph_weights = zeros(max(target_count, length(mesh_weights), length(node_weights)))
             copyto!(morph_weights, mesh_weights)
             copyto!(morph_weights, node_weights)
-            morph_names = _gltf_target_names(mesh_def)
+            morph_names = _gltf_target_names(mesh_def, _GLTFPath(_GLTFKey{:meshes}(), mesh_idx))
             # structure=:threejs collects the primitives in GLTFLoader's mesh
             # Group (loadMesh) and records their primitive slots.
             prim_parent = threejs ? Group(name="") : obj
@@ -16332,6 +16459,29 @@ function _gltf_cubic_quat_values(data::Vector{Float64}, ncomp::Int, key_count::I
     return ins, vals, outs
 end
 
+# GLTFLoader keeps an animation input as written (_createAnimationTracks,
+# GLTFLoader.js:4579-4680), and three.js Interpolant.evaluate (Interpolant.js:85-250)
+# plays a run of equal consecutive times as a jump: its search stops at the first
+# time greater than t, so before the run it interpolates toward the run's first
+# key and from the run's time on it starts from the run's last key. Diff3D tracks
+# need strictly increasing times, so each run becomes one key with the last key's
+# value and out-tangent and the first key's in-tangent. That is GLTFLoader's
+# playback exactly when the run's first and last values agree (and always for
+# STEP); otherwise it differs only before the run's time, by at most the
+# difference of those two values. Returns the first and the last key index of
+# every run, or `nothing` when no two consecutive times are equal.
+function _gltf_equal_time_runs(times::Vector{Float64})
+    n = length(times)
+    any(k -> times[k] == times[k - 1], 2:n) || return nothing
+    firsts = Int[]
+    lasts = Int[]
+    for k in 1:n
+        (k == 1 || times[k] != times[k - 1]) && push!(firsts, k)
+        (k == n || times[k + 1] != times[k]) && push!(lasts, k)
+    end
+    return firsts, lasts
+end
+
 function _gltf_animation_interpolation(value)
     raw = try
         String(value)
@@ -16373,22 +16523,28 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
     clips = AnimationClip[]
     # Base.IdSet is unexported before Julia 1.11.
     node_object_set = Base.IdSet{Any}(values(node_objects))
-    for (ai, anim) in enumerate(gltf["animations"])
+    animations = _gltf_list(gltf, "animations")
+    for ai in eachindex(animations)
         what = "animations[$(ai - 1)]"
-        samplers = _gltf_required(anim, "samplers", what)
-        channels = get(anim, "channels", Any[])
+        anim = _gltf_entry(animations, ai - 1, "animations")
+        samplers = _gltf_array(_gltf_required(anim, "samplers", what), what, "samplers")
+        channels = _gltf_get_array(anim, "channels", what)
         tracks = AbstractKeyframeTrack[]
-        for ch in channels
-            target = _gltf_required(ch, "target", "$what channel")
+        for ci in eachindex(channels)
+            ch_path = _GLTFPath(_GLTFPath(_GLTFPath(_GLTFKey{:animations}(), ai - 1), _GLTFKey{:channels}()), ci - 1)
+            ch = _gltf_entry(channels, ci - 1, ch_path.parent)
+            target = _gltf_object(_gltf_required(ch, "target", "$what channel"), ch_path, "target")
             node_idx = _gltf_animation_target_node(gltf, target)
             node_idx === nothing && continue
             haskey(node_objects, node_idx) || continue
-            path = String(_gltf_required(target, "path", "$what channel target"))
+            path = _gltf_string(_gltf_required(target, "path", "$what channel target"),
+                                _GLTFPath(ch_path, _GLTFKey{:target}()), "path")
             path in ("translation", "rotation", "scale", "weights") || continue
             sampler_idx = _gltf_checked_zero_based_index(
                 _gltf_required(ch, "sampler", "$what channel"), length(samplers),
                 "animation sampler")
-            sampler = samplers[sampler_idx + 1]
+            sampler = _gltf_entry(samplers, sampler_idx,
+                                  _GLTFPath(_GLTFPath(_GLTFKey{:animations}(), ai - 1), _GLTFKey{:samplers}()))
             interpolation = _gltf_animation_interpolation(
                 get(sampler, "interpolation", "LINEAR"))
             input_accessor = _gltf_checked_accessor_index(
@@ -16398,6 +16554,8 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                 gltf, input_accessor, "animation input", (5126,), ())
             times, tncomp, tcount = _gltf_accessor(gltf, buffers, input_accessor)
             tncomp == 1 || error("glTF animation input accessor must be SCALAR")
+            runs = _gltf_equal_time_runs(times)
+            key_times = runs === nothing ? times : times[runs[2]]
             output_accessor = _gltf_checked_accessor_index(
                 gltf, _gltf_required(sampler, "output", "$what sampler"),
                                                            "animation output")
@@ -16418,6 +16576,10 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                     error("glTF weights animation targets node $node_idx, which has no morph-target primitives")
                 if interpolation === :cubicspline
                     ins, vals, outs = _gltf_cubic_weight_values(out, ncomp, tcount)
+                    if runs !== nothing
+                        ins, vals, outs = ins[runs[1]], vals[runs[2]], outs[runs[2]]
+                    end
+                    times = key_times
                     for (slot, morph_target) in enumerate(morph_targets)
                         push!(tracks, slot == 1 ?
                               CubicSplineMorphWeightsKeyframeTrack(
@@ -16429,6 +16591,8 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                     continue
                 end
                 vals = _gltf_weight_values(out, ncomp, tcount)
+                runs === nothing || (vals = vals[runs[2]])
+                times = key_times
                 for (slot, morph_target) in enumerate(morph_targets)
                     push!(tracks, slot == 1 ?
                           MorphWeightsKeyframeTrack(morph_target, :morph_target_influences,
@@ -16440,19 +16604,25 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                 continue
             end
             if interpolation === :cubicspline
+                ins, vals, outs = path == "rotation" ?
+                    _gltf_cubic_quat_values(out, ncomp, tcount) :
+                    _gltf_cubic_vec3_values(out, ncomp, tcount, path)
+                if runs !== nothing
+                    ins, vals, outs = ins[runs[1]], vals[runs[2]], outs[runs[2]]
+                end
                 if path == "rotation"
-                    ins, vals, outs = _gltf_cubic_quat_values(out, ncomp, tcount)
-                    push!(tracks, CubicSplineQuaternionKeyframeTrack(obj, :rotation, times, vals, ins, outs))
+                    push!(tracks, CubicSplineQuaternionKeyframeTrack(obj, :rotation, key_times, vals, ins, outs))
                 else
-                    ins, vals, outs = _gltf_cubic_vec3_values(out, ncomp, tcount, path)
                     prop = path == "translation" ? :position : :scale
-                    push!(tracks, CubicSplineKeyframeTrack(obj, prop, times, vals, ins, outs))
+                    push!(tracks, CubicSplineKeyframeTrack(obj, prop, key_times, vals, ins, outs))
                 end
                 continue
             end
             vals = _gltf_track_values(out, ncomp, count, path)
             vals === nothing && continue
             length(times) == length(vals) || error("glTF animation input/output keyframe counts differ")
+            runs === nothing || (vals = vals[runs[2]])
+            times = key_times
             if path == "rotation"
                 qinterp = interpolation === :step ? :step : :slerp
                 push!(tracks, QuaternionKeyframeTrack(obj, :rotation, times, vals;
@@ -16464,7 +16634,7 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
         end
         # GLTFLoader.js:4131: an animation without a (non-empty) name is
         # `animation_<index>`, the index counting from 0.
-        name = String(get(anim, "name", ""))
+        name = _gltf_get_string(anim, "name", "", what)
         isempty(name) && (name = "animation_$(ai - 1)")
         push!(clips, AnimationClip(name, tracks))
     end
@@ -16529,6 +16699,12 @@ quantised key is not re-normalised, so the sampled rotation follows three.js
 normalised interpolated quaternion, while three.js composes the object matrix
 from the quaternion as interpolated; for a key of length `1 + ε` the two
 matrices differ by about `2ε` (as they did when the keys were normalised).
+Equal consecutive animation input times (which three.js plays as a jump, the
+later key taking effect at that time) become one key holding the last of them
+(the first one's in-tangent for `CUBICSPLINE`), so the track plays as
+`GLTFLoader`'s does at and after that time; before it the two differ by at most
+the difference of the first and last of the equal keys' values. Decreasing
+input times still raise.
 
 The scene tree keeps one object per glTF node and differs from `GLTFLoader`'s
 in shape and names: the root is a `Scene` (three.js: a `Group` named after the
@@ -16585,6 +16761,11 @@ empty, and a [`MissingTexture`](@ref) per slot is appended to
 `missing_texture_report` when that is a `Vector{MissingTexture}`
 ([`load_gltf_asset`](@ref) also lists them in the asset). Any other
 `missing_textures` value raises an `ArgumentError`.
+
+A JSON value of a type the glTF 2.0 schema does not allow at its place (a
+string where an object, array or number belongs, an object where an array
+belongs, ...) raises an `ArgumentError` naming its JSON path, such as
+`glTF meshes[0].primitives must be a JSON array`.
 """
 function load_gltf(path::String; custom_attributes::Bool=false, missing_textures=:error,
                    missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing,
@@ -16594,7 +16775,8 @@ function load_gltf(path::String; custom_attributes::Bool=false, missing_textures
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
+                                          for (i, b) in enumerate(_gltf_document_buffers(gltf))])
     return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
                              structure=structure)
 end
@@ -16620,7 +16802,8 @@ function load_gltf_asset(path::String; custom_attributes::Bool=false, missing_te
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir) for b in _gltf_document_buffers(gltf)])
+    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
+                                          for (i, b) in enumerate(_gltf_document_buffers(gltf))])
     return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
                              structure=structure)
 end
@@ -16633,7 +16816,7 @@ function _glb_read_buffer(buf::Dict, dir::String, bin::AbstractVector{UInt8},
     _gltf_meshopt_fallback(buf) && return UInt8[]   # loaders_image_formats.jl
     uri = get(buf, "uri", nothing)
     if uri !== nothing
-        return _gltf_read_buffer(buf, dir)
+        return _gltf_read_buffer(buf, dir, "buffers[$buffer_index]")
     end
     buffer_index == 0 ||
         error("GLB buffer $buffer_index has no uri; only buffer 0 may use the BIN chunk")
