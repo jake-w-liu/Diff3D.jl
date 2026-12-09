@@ -1678,8 +1678,11 @@ first dot. The keywords are those of `parse_lwo`.
 function load_lwo(path::AbstractString; missing_textures=:error,
                   missing_texture_report::Union{Nothing,Vector{MissingTexture}}=nothing)
     p = String(path)
-    base, model = _lwo_url_parts(p)
-    occursin("Objects", p) || (base = dirname(abspath(p)) * "/")
+    # three.js splits a URL: read a Windows path with `/` separators so the
+    # model name is the file's base name there too.
+    url = Sys.iswindows() ? replace(p, '\\' => '/') : p
+    base, model = _lwo_url_parts(url)
+    occursin("Objects", url) || (base = dirname(abspath(p)) * "/")
     return parse_lwo(read(p); base_path=base, model_name=model, missing_textures=missing_textures,
                      missing_texture_report=missing_texture_report)
 end

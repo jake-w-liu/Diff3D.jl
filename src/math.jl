@@ -1612,6 +1612,10 @@ struct _FloatRepresentation{T<:AbstractFloat}
     nonzero::Bool
 end
 
+# frexp(::BigFloat) returns a Clong exponent, which is Int32 on Windows.
+_FloatRepresentation(mantissa::T, exponent::Integer, nonzero::Bool) where {T<:AbstractFloat} =
+    _FloatRepresentation{T}(mantissa, Int(exponent), nonzero)
+
 @inline _float_zero_representation(::Type{T}) where {T<:AbstractFloat} =
     _FloatRepresentation(zero(T), 0, false)
 

@@ -1321,7 +1321,9 @@ function _ld_resolver(library)
     if library isa AbstractString
         root = abspath(String(library))
         isdir(root) || _ldraw_error("the library $(repr(library)) is not a directory")
-        prefix = rstrip(root, '/') * "/"
+        # The root with its trailing separator, in the form normpath gives the
+        # resolved paths (backslashes on Windows), so the containment check holds there.
+        prefix = normpath(joinpath(root, ""))
         return function (url::String)
             (isempty(url) || occursin('\0', url)) && return nothing
             path = normpath(joinpath(root, url))
