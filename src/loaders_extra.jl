@@ -15549,7 +15549,7 @@ function _gltf_validate_attribute_format(gltf, accessor_index::Int,
 end
 
 function _gltf_validate_primitive_cardinality(mode::Int, count::Int,
-                                              source::String)
+                                              source::String, fail=error)
     valid = if mode == 0
         count > 0
     elseif mode == 1
@@ -15570,7 +15570,7 @@ function _gltf_validate_primitive_cardinality(mode::Int, count::Int,
                   mode in (2, 3) ? "be at least 2" :
                   mode == 4 ? "be divisible by 3" :
                   "be at least 3"
-    error("glTF $topology $source count must $requirement")
+    fail("glTF $topology $source count must $requirement")
 end
 
 # ---- structure=:threejs: GLTFLoader r186 object names ----
@@ -16933,12 +16933,21 @@ end
 
 _gltfx_error(msg::AbstractString) = throw(ArgumentError("save_gltf: " * msg))
 
+struct _GLTFGeometryRecord
+    attributes::Dict{String,Any}
+    indices::Union{Nothing,Int}
+    targets::Vector{Dict{String,Any}}
+end
+
+const _GLTFGeometryKey = Tuple{BufferGeometry,Int,Bool,Bool}
+
 mutable struct _GLTFExportWriter
     bin::Vector{UInt8}
     buffer_views::Vector{Any}
     accessors::Vector{Any}
     nodes::Vector{Any}
     meshes::Vector{Any}
+    geometry_records::IdDict{_GLTFGeometryKey,_GLTFGeometryRecord}
     materials::Vector{Any}
     material_index::Dict{Any,Int}
     node_index::IdDict{Any,Int}
@@ -16959,7 +16968,8 @@ mutable struct _GLTFExportWriter
 end
 
 _GLTFExportWriter(binary::Bool=false) =
-    _GLTFExportWriter(UInt8[], Any[], Any[], Any[], Any[], Any[], Dict{Any,Int}(),
+    _GLTFExportWriter(UInt8[], Any[], Any[], Any[], Any[],
+                      IdDict{_GLTFGeometryKey,_GLTFGeometryRecord}(), Any[], Dict{Any,Int}(),
                       IdDict{Any,Int}(), IdDict{Any,Int}(), String[], String[],
                       Any[], IdDict{Any,Int}(), Any[], IdDict{Any,Int}(), Any[],
                       Dict{Any,Texture}(), Any[], Any[], Any[], Any[], binary)
@@ -17062,6 +17072,12 @@ end
 function _gltfx_unit_color(c, what::String)
     rgb = _gltfx_color(c, what)
     all(x -> 0.0 <= x <= 1.0, rgb) || _gltfx_error("$what components must lie in [0, 1]")
+    return rgb
+end
+
+function _gltfx_nonnegative_color(c, what::String)
+    rgb = _gltfx_color(c, what)
+    all(x -> x >= 0.0, rgb) || _gltfx_error("$what components must be non-negative")
     return rgb
 end
 
@@ -17327,8 +17343,8 @@ function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any}
     if mat.specular_intensity != 1.0 || mat.specular_color != Color3(1.0, 1.0, 1.0) ||
        mat.specular_intensity_map !== nothing || mat.specular_color_map !== nothing
         ext = Dict{String,Any}("specularFactor" => mat.specular_intensity,
-                               "specularColorFactor" => _gltfx_color(
-                                   mat.specular_color, "$what specular_color"))
+                               "specularColorFactor" => _gltfx_nonnegative_color(
+                                   mat.specular_color, "specularColorFactor"))
         mat.specular_intensity_map === nothing ||
             (ext["specularTexture"] = tinfo(mat.specular_intensity_map, "specular_intensity_map"))
         mat.specular_color_map === nothing ||
@@ -17341,7 +17357,7 @@ function _gltfx_physical_extensions!(w::_GLTFExportWriter, def::Dict{String,Any}
         # (GLTFLoader.js:1105, load_gltf); the renderers scale the sheen
         # colour by `sheen` (shading.jl), so the strength folds into the
         # colour factor exactly. GLTFExporter.js:3398-3399 drops it instead.
-        sheen_color = _gltfx_unit_color(mat.sheen_color, "$what sheen_color") .* mat.sheen
+        sheen_color = _gltfx_unit_color(mat.sheen_color * mat.sheen, "sheenColorFactor")
         ext = Dict{String,Any}("sheenColorFactor" => sheen_color,
                                "sheenRoughnessFactor" => mat.sheen_roughness)
         mat.sheen_color_map === nothing ||
@@ -17384,14 +17400,22 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
     end
     # glTF materials carry only their name of the three.js Material base state.
     _web_material_state_renders_default(mat) ||
-        _gltfx_error("$(nameof(T)) has a MaterialState (visible, tone_mapped, color_write, depth_func, polygon offset, shadow_side, clip_intersection, clip_shadows, dithering, fog or alpha_to_coverage) other than the default, which glTF cannot represent")
+        _gltfx_error("$(nameof(T)) uses MaterialState settings that glTF cannot represent")
     side = hasfield(T, :side) ? mat.side : :front
     side === :back &&
         _gltfx_error("back-side materials cannot be exported; glTF materials are single- or double-sided")
     what = String(nameof(T))
     pbr = Dict{String,Any}()
     def = Dict{String,Any}("pbrMetallicRoughness" => pbr)
+    opacity = Float64(mat.opacity)
+    0.0 <= opacity <= 1.0 || _gltfx_error("material opacity $opacity is outside [0, 1]")
+    color = _gltfx_unit_color(mat.color, "baseColorFactor")
+    if opacity != 1.0 || any(!=(1.0), color)
+        push!(color, opacity)
+        pbr["baseColorFactor"] = color
+    end
     if mat isa Union{MeshStandardMaterial, MeshPhysicalMaterial}
+        _validate_material_parameters(mat)
         pbr["metallicFactor"] = Float64(mat.metalness)
         pbr["roughnessFactor"] = Float64(mat.roughness)
         if mat.roughness_map !== nothing || mat.metalness_map !== nothing
@@ -17409,24 +17433,32 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
         pbr["metallicFactor"] = 0.0
         pbr["roughnessFactor"] = 1.0
     end
-    opacity = Float64(mat.opacity)
-    0.0 <= opacity <= 1.0 || _gltfx_error("material opacity $opacity is outside [0, 1]")
-    # GLTFExporter.js:1666-1672
-    color = vcat(_gltfx_color(mat.color, "material colour"), opacity)
-    color == [1.0, 1.0, 1.0, 1.0] || (pbr["baseColorFactor"] = color)
     if hasfield(T, :map) && mat.map !== nothing
         pbr["baseColorTexture"] = _gltfx_texture_info!(w, mat.map, "$what.map"; color=true)
     end
     if hasfield(T, :emissive)
-        emissive = _gltfx_color(mat.emissive, "material emissive")
+        emissive = _gltfx_nonnegative_color(mat.emissive, "emissiveFactor")
+        strength = Float64(mat.emissive_intensity)
+        isfinite(strength) && strength >= 0 ||
+            _gltfx_error("material emissive_intensity $strength must be finite and non-negative")
+        if maximum(emissive) > 1.0
+            # A core emissiveFactor must be in [0, 1]. Keep the emitted RGB
+            # product and put any brightness above one in emissiveStrength.
+            emissive .*= strength
+            strength = max(1.0, maximum(emissive))
+            isfinite(strength) || _gltfx_error("emissiveStrength overflows Float64")
+            for i in eachindex(emissive)
+                factor = emissive[i] / strength
+                iszero(factor) && emissive[i] > 0.0 &&
+                    _gltfx_error("emissiveFactor cannot preserve a nonzero channel at emissiveStrength $strength")
+                emissive[i] = factor
+            end
+        end
         any(!iszero, emissive) && (def["emissiveFactor"] = emissive)
         if mat.emissive_map !== nothing
             def["emissiveTexture"] = _gltfx_texture_info!(w, mat.emissive_map,
                                                           "$what.emissive_map"; color=true)
         end
-        strength = Float64(mat.emissive_intensity)
-        isfinite(strength) && strength >= 0 ||
-            _gltfx_error("material emissive_intensity $strength must be finite and non-negative")
         if strength != 1.0
             # GLTFExporter.js:3478-3486
             _gltfx_ext!(w, def, "KHR_materials_emissive_strength",
@@ -17479,16 +17511,16 @@ end
 
 # ---- meshes ----
 
-# glTF normals are unit length (glTF 2.0 §3.7.2.1); GLTFExporter.js:1932-1938
-# normalises them the same way.
+# glTF normals are unit length (glTF 2.0 §3.7.2.1). Normalize before reducing
+# to Float32, so very large or small finite source directions are preserved.
 function _gltfx_unit_normals(normals::Vector{Float64})
     out = similar(normals)
-    for i in 1:3:length(normals)
+    @inbounds for i in 1:3:length(normals)
         x, y, z = normals[i], normals[i + 1], normals[i + 2]
-        len = sqrt(x * x + y * y + z * z)
-        isfinite(len) && len > 0 ||
+        isfinite(x) && isfinite(y) && isfinite(z) && !(iszero(x) && iszero(y) && iszero(z)) ||
             _gltfx_error("geometry normal $((i + 2) ÷ 3) is zero or not finite")
-        out[i] = x / len; out[i + 1] = y / len; out[i + 2] = z / len
+        n = normalize(Vec3(x, y, z))
+        out[i], out[i + 1], out[i + 2] = n.x, n.y, n.z
     end
     return out
 end
@@ -17538,34 +17570,36 @@ function _gltfx_mode(obj)
            obj isa LineLoop ? 2 : obj isa LineObject ? 3 : 0
 end
 
-# 1-based vertex indices of the geometry's draw range, or nothing without one.
-# The selection is what the renderers draw (geometries.jl _draw_entry_range and
-# _draw_face_range): whole triangles, whole segment pairs, and line strips or
-# loops of at least two entries. GLTFExporter.js does not read drawRange.
+# 1-based vertex indices when the draw range limits the geometry. A line list
+# also needs indices if its implicit range ends with an unused vertex. The
+# renderers draw only whole triangles and segment pairs.
 function _gltfx_draw_range_indices(geo::BufferGeometry, mode::Int)
-    geo.draw_range === nothing && return nothing
+    if geo.draw_range === nothing
+        mode == 1 && isodd(_draw_entry_count(geo)) || return nothing
+        _validate_geometry_index_values(geo, "save_gltf", "indices")
+    end
     entries = if mode == 4
         faces = _draw_face_range(geo)
         isempty(faces) ? (1:0) : ((3first(faces) - 2):(3last(faces)))
     else
         r = _draw_entry_range(geo)
-        mode == 1 ? (first(r):(first(r) + 2 * (length(r) ÷ 2) - 1)) :
-        mode in (2, 3) && length(r) < 2 ? (1:0) : r
+        mode == 1 && isodd(length(r)) ? (first(r):(last(r) - 1)) : r
     end
-    isempty(entries) && _gltfx_error("the geometry draw range selects nothing to draw")
-    return [_draw_vertex_index(geo, e) for e in entries]
+    if geo.draw_range !== nothing && (isempty(entries) || (mode in (2, 3) && length(entries) == 1))
+        _gltfx_error("the geometry draw range selects nothing to draw")
+    end
+    return isempty(geo.indices) ? entries : view(geo.indices, entries)
 end
 
-function _gltfx_mesh!(w::_GLTFExportWriter, obj)
-    geo = obj.geometry
-    geo isa BufferGeometry || _gltfx_error("$(obj.name) has no BufferGeometry")
-    obj isa Mesh && obj.flat_shading === true &&
-        _gltfx_error("flat_shading=true cannot be exported; give the geometry face normals instead")
-    mode = _gltfx_mode(obj)
-    mat = obj.material
+function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
+                          vertex_colors::Bool, skip_skin_attributes::Bool)
     n = geo.n_vertices
     n > 0 && length(geo.positions) == 3n ||
         _gltfx_error("geometry must have 3 position values for each of its $n vertices")
+    indices = _gltfx_draw_range_indices(geo, mode)
+    indices === nothing && !isempty(geo.indices) && (indices = geo.indices)
+    count, source = indices === nothing ? (n, "vertex") : (length(indices), "index")
+    _gltf_validate_primitive_cardinality(mode, count, source, _gltfx_error)
     attrs = Dict{String,Any}()
     attrs["POSITION"] = _gltfx_float_accessor!(w, geo.positions, 3, "POSITION";
                                                minmax=true, target=34962)
@@ -17578,14 +17612,6 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
         length(geo.uvs) == 2n || _gltfx_error("geometry uvs do not match its vertices")
         attrs["TEXCOORD_0"] = _gltfx_float_accessor!(w, geo.uvs, 2, "TEXCOORD_0"; target=34962)
     end
-    skinned = obj isa SkinnedMesh
-    if skinned
-        _validate_skinned_mesh(obj, "save_gltf SkinnedMesh")
-        attrs["JOINTS_0"] = _gltfx_joint_accessor!(
-            w, [i - 1 for t in obj.skin_indices for i in t], "JOINTS_0")
-        attrs["WEIGHTS_0"] = _gltfx_float_accessor!(
-            w, [x for t in obj.skin_weights for x in t], 4, "WEIGHTS_0"; target=34962)
-    end
     targets = Dict{Int,Dict{String,Any}}()
     for name in sort!(collect(keys(geo.attributes)))
         attr = geo.attributes[name]
@@ -17593,8 +17619,6 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
             _gltfx_error("geometry attribute :$name does not match its vertices")
         slot = _gltfx_morph_slot(name)
         if slot !== nothing
-            obj isa InstancedMesh &&
-                _gltfx_error("instanced meshes with morph targets cannot be exported; EXT_mesh_gpu_instancing loaders reject them")
             gltf_name, k = slot
             attr.item_size == 3 || _gltfx_error("morph attribute :$name must have 3 components")
             t = get!(() -> Dict{String,Any}(), targets, k)
@@ -17605,7 +17629,7 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
             # glTF loaders turn COLOR_0 into vertex colours (Diff3D load_gltf
             # and GLTFLoader.js assignFinalMaterial), so a mesh material that
             # ignores the attribute keeps it out of the file.
-            mat isa _GLTFX_VERTEX_COLOR_MATERIALS && !mat.vertex_colors && continue
+            vertex_colors || continue
             attrs["COLOR_0"] = _gltfx_float_accessor!(w, attr.data, attr.item_size, "COLOR_0";
                                                       target=34962)
         elseif name === :uv2
@@ -17626,7 +17650,7 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
         elseif name === :skinIndex || name === :skinWeight
             # A SkinnedMesh writes its own skin_indices/skin_weights; on other
             # objects these are the JOINTS_0/WEIGHTS_0 data load_gltf keeps.
-            skinned && continue
+            skip_skin_attributes && continue
             attr.item_size == 4 || _gltfx_error("$name attribute must have 4 components")
             if name === :skinIndex
                 joints = Int[]
@@ -17656,29 +17680,49 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
                                                       "geometry attribute :$name"; target=34962)
         end
     end
-    prim = Dict{String,Any}("attributes" => attrs, "mode" => mode,
-                            "material" => _gltfx_material!(w, mat))
     # Geometry groups only select materials when an object has a material
     # array (GLTFExporter.js:2117-2118); Diff3D objects have one material, so
     # the groups are not written.
-    range_indices = _gltfx_draw_range_indices(geo, mode)
-    if range_indices !== nothing
-        prim["indices"] = _gltfx_index_accessor!(w, range_indices, n)
-    elseif !isempty(geo.indices)
-        mode == 4 && length(geo.indices) % 3 != 0 &&
-            _gltfx_error("triangle indices must come in threes")
-        prim["indices"] = _gltfx_index_accessor!(w, geo.indices, n)
-    elseif mode == 4
-        n % 3 == 0 || _gltfx_error("a non-indexed triangle geometry needs a multiple of 3 vertices")
+    index_accessor = indices === nothing ? nothing : _gltfx_index_accessor!(w, indices, n)
+    target_indices = 0:(length(targets) - 1)
+    for k in target_indices
+        haskey(targets, k) || _gltfx_error("morph target $k has no attributes")
     end
+    return _GLTFGeometryRecord(attrs, index_accessor, Dict{String,Any}[targets[k] for k in target_indices])
+end
+
+function _gltfx_mesh!(w::_GLTFExportWriter, obj)
+    geo = obj.geometry
+    geo isa BufferGeometry || _gltfx_error("$(obj.name) has no BufferGeometry")
+    obj isa Mesh && obj.flat_shading === true &&
+        _gltfx_error("flat_shading=true cannot be exported; give the geometry face normals instead")
+    mode, mat = _gltfx_mode(obj), obj.material
+    skinned = obj isa SkinnedMesh
+    vertex_colors = has_attribute(geo, :color) &&
+                    (!(mat isa _GLTFX_VERTEX_COLOR_MATERIALS) || mat.vertex_colors)
+    skip_skin_attributes = skinned && (has_attribute(geo, :skinIndex) || has_attribute(geo, :skinWeight))
+    # Within one export, the geometry and its draw range are shared by identity.
+    # The mode and the emitted attribute set determine which accessors can be reused.
+    geometry = get!(w.geometry_records, (geo, mode, vertex_colors, skip_skin_attributes)) do
+        _gltfx_geometry!(w, geo, mode, vertex_colors, skip_skin_attributes)
+    end
+    ntargets = length(geometry.targets)
+    obj isa InstancedMesh && ntargets > 0 &&
+        _gltfx_error("instanced meshes with morph targets cannot be exported; EXT_mesh_gpu_instancing loaders reject them")
+    attrs = geometry.attributes
+    if skinned
+        _validate_skinned_mesh(obj, "save_gltf SkinnedMesh")
+        attrs = copy(attrs)
+        attrs["JOINTS_0"] = _gltfx_joint_accessor!(
+            w, [i - 1 for t in obj.skin_indices for i in t], "JOINTS_0")
+        attrs["WEIGHTS_0"] = _gltfx_float_accessor!(
+            w, [x for t in obj.skin_weights for x in t], 4, "WEIGHTS_0"; target=34962)
+    end
+    prim = Dict{String,Any}("attributes" => attrs, "mode" => mode,
+                            "material" => _gltfx_material!(w, mat))
+    geometry.indices === nothing || (prim["indices"] = geometry.indices)
+    ntargets == 0 || (prim["targets"] = geometry.targets)
     mesh = Dict{String,Any}("primitives" => Any[prim])
-    ntargets = isempty(targets) ? 0 : maximum(keys(targets)) + 1
-    if ntargets > 0
-        for k in 0:(ntargets - 1)
-            haskey(targets, k) || _gltfx_error("morph target $k has no attributes")
-        end
-        prim["targets"] = Any[targets[k] for k in 0:(ntargets - 1)]
-    end
     influences = hasproperty(obj, :morph_target_influences) ? obj.morph_target_influences : Float64[]
     if !isempty(influences)
         length(influences) == ntargets ||
@@ -18422,10 +18466,12 @@ Exported:
   (`KHR_materials_clearcoat`, `_transmission`, `_volume`, `_ior`, `_specular`,
   `_sheen` with the sheen strength folded into the colour, `_iridescence`,
   `_anisotropy`, `_dispersion`), [`MeshBasicMaterial`](@ref)
-  (`KHR_materials_unlit`), Phong, Lambert, line and points materials: colour,
-  opacity, alpha mode and cutoff, double side, emissive with
-  `KHR_materials_emissive_strength`, and their textures as embedded 8-bit PNG
-  images (values in [0, 1]; rows stored top-first for glTF's UV origin) with
+  (`KHR_materials_unlit`), Phong, Lambert, line and points materials: base
+  colour and opacity in `[0, 1]`, alpha mode and cutoff, double side, and
+  non-negative emissive colour. Bright emissive colours are encoded with
+  `KHR_materials_emissive_strength` when their emitted values exceed one.
+  Values outside the format's range raise `ArgumentError`. Embedded textures
+  are 8-bit PNGs (values in [0, 1]; rows stored top-first for glTF's UV origin), with
   samplers, texture coordinate sets and `KHR_texture_transform`. Different
   roughness and metalness maps are merged into one metallic-roughness image.
 - Skins (`inverseBindMatrices = bind_inverse * bind_matrix` of attached
@@ -18479,12 +18525,13 @@ function save_gltf(path::AbstractString, object::AbstractObject3D;
         while length(json) % 4 != 0
             push!(json, UInt8(' '))
         end
-        total = 12 + 8 + length(json) + (isempty(bin) ? 0 : 8 + length(bin))
-        out = IOBuffer()
-        write(out, htol(UInt32(0x46546C67)), htol(UInt32(2)), htol(UInt32(total)))
-        write(out, htol(UInt32(length(json))), htol(UInt32(0x4E4F534A)), json)
-        isempty(bin) || write(out, htol(UInt32(length(bin))), htol(UInt32(0x004E4942)), bin)
-        write(path, take!(out))
+        total = htol(UInt32(12 + 8 + length(json) + (isempty(bin) ? 0 : 8 + length(bin))))
+        json_size, bin_size = htol(UInt32(length(json))), htol(UInt32(length(bin)))
+        open(path, "w") do out
+            write(out, htol(UInt32(0x46546C67)), htol(UInt32(2)), total)
+            write(out, json_size, htol(UInt32(0x4E4F534A)), json)
+            isempty(bin) || write(out, bin_size, htol(UInt32(0x004E4942)), bin)
+        end
     else
         if !isempty(bin)
             doc["buffers"][1]["uri"] =

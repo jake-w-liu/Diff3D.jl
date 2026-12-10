@@ -252,12 +252,11 @@ Markdown.parse(join(["- `" * name * "`" for name in
 
 Meshopt geometry compression (`EXT_meshopt_compression` and
 `KHR_meshopt_compression`) is decoded. Draco geometry compression and Basis
-textures are outside this loader's supported subset: three.js delegates both to
-third-party WebAssembly codecs that Diff3D does not port. Standalone KTX2
-loading accepts the documented uncompressed formats, with ZLIB or Zstandard
-supercompression; it does not provide Basis transcoding, compressed texture
-arrays, or a general KTX2 mip-chain loader. See `load_gltf_asset`, `load_glb_asset`,
-`load_ktx2`, and the other loader docstrings for their detailed input rules.
+textures are outside this loader's supported subset. Three.js delegates both to
+third-party WebAssembly codecs. Standalone KTX2 loading accepts the documented
+uncompressed 2D formats, including ZLIB and Zstandard supercompression.
+`load_ktx2` returns the base level and `TextureLoader` also loads the authored
+mip levels. See the loader docstrings for format and orientation rules.
 
 Invalid arguments and unsupported inputs must produce an error rather than a
 successful-looking replacement result. Exception types explicitly documented

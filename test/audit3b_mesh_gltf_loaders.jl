@@ -762,3 +762,110 @@ end
     Diff3D.save_gltf(out, q)
     @test only(o for o in _a3b_objects(load_gltf(out)) if o isa Group).name == "a\"b\\c\nd\u01"
 end
+
+@testset "glTF export round-trips complete draw entries and finite normal directions" begin
+    mktempdir() do dir
+        positions = [0.0, 0, 0, 1, 0, 0, 0, 1, 0]
+        line_geo(p, indices=Int[]) = BufferGeometry(p, Float64[], Float64[], indices,
+                                                    length(p) ÷ 3, length(indices) ÷ 3)
+        unindexed = line_geo(positions)
+        indexed = line_geo(positions, [3, 1, 2])
+        ranged = line_geo(positions, [2, 1, 3])
+        set_draw_range!(ranged, 2, 2)
+        even = line_geo(positions[1:6])
+        singleton = line_geo(positions[1:3])
+        invalid = line_geo(positions, [1, 2, 4])
+        line_material = LineBasicMaterial()
+        mesh_material = MeshBasicMaterial()
+        for (file, load) in (("draw.gltf", load_gltf), ("draw.glb", load_glb))
+            path = joinpath(dir, file)
+            for (geometry, expected) in ((unindexed, positions[1:6]),
+                                         (indexed, positions[[7, 8, 9, 1, 2, 3]]),
+                                         (ranged, positions[[1, 2, 3, 7, 8, 9]]),
+                                         (even, positions[1:6]))
+                save_gltf(path, LineSegments(geometry, line_material))
+                obj = only(o for o in _a3b_objects(load(path)) if o isa LineSegments)
+                @test obj.geometry.positions == expected
+            end
+            saved = read(path)
+            for kind in (LineSegments, LineLoop, LineObject)
+                @test_throws ArgumentError save_gltf(path, kind(singleton, line_material))
+                @test read(path) == saved
+            end
+            @test_throws ArgumentError save_gltf(path, LineSegments(invalid, line_material))
+            @test read(path) == saved
+
+            normals = [3e200, 4e200, 0.0, -1e-200, 2e-200, -2e-200,
+                       floatmax(Float64), floatmax(Float64), 0.0]
+            geo = BufferGeometry(positions, copy(normals), Float64[], [1, 2, 3], 3, 1)
+            save_gltf(path, Mesh(geo, mesh_material))
+            obj = only(o for o in _a3b_objects(load(path)) if o isa Mesh)
+            unit = [0.6, 0.8, 0, -1/3, 2/3, -2/3, inv(sqrt(2.0)), inv(sqrt(2.0)), 0]
+            @test obj.geometry.normals ≈ unit atol=eps(Float32)
+            @test geo.normals == normals
+        end
+    end
+end
+
+@testset "glTF material export validates factors and preserves HDR emission" begin
+    mktempdir() do dir
+        geo = PlaneGeometry()
+        hdr = MeshStandardMaterial(emissive=Color3(2.0, 0.25, 0.5),
+                                   emissive_intensity=1.5,
+                                   emissive_map=Texture(fill(1.0, 1, 1, 3)))
+        dimmed = MeshStandardMaterial(emissive=Color3(4.0, 2.0, 1.0),
+                                      emissive_intensity=0.125)
+        pbr = MeshPhysicalMaterial(sheen=0.5, sheen_color=Color3(1.5, 0.5, 0.0),
+                                   specular_color=Color3(1.5, 0.5, 0.0))
+        ldr = MeshStandardMaterial(color=Color3(0.0, 0.5, 1.0),
+                                  emissive=Color3(0.25, 0.5, 1.0),
+                                  emissive_intensity=0.5)
+        strength_name = "KHR_materials_emissive_strength"
+        for (file, load) in (("material.gltf", load_gltf), ("material.glb", load_glb))
+            path = joinpath(dir, file)
+            material_json() = only((endswith(path, ".glb") ?
+                                    Diff3D._parse_glb(path)[1] :
+                                    Diff3D._json_parse(read(path)))["materials"])
+
+            save_gltf(path, Mesh(geo, hdr))
+            def = material_json()
+            @test def["emissiveFactor"] == [1.0, 0.125, 0.25]
+            @test def["extensions"][strength_name]["emissiveStrength"] == 3.0
+            @test haskey(def, "emissiveTexture")
+            loaded = only(_a3b_meshes(load(path))).material
+            @test loaded.emissive * loaded.emissive_intensity == hdr.emissive * hdr.emissive_intensity
+            @test loaded.emissive_map.data == hdr.emissive_map.data
+
+            save_gltf(path, Mesh(geo, dimmed))
+            def = material_json()
+            @test def["emissiveFactor"] == [0.5, 0.25, 0.125]
+            @test !haskey(def, "extensions")
+
+            save_gltf(path, Mesh(geo, pbr))
+            loaded = only(_a3b_meshes(load(path))).material
+            @test loaded.sheen_color * loaded.sheen == pbr.sheen_color * pbr.sheen
+            @test loaded.specular_color == pbr.specular_color
+
+            save_gltf(path, Mesh(geo, ldr))
+            def = material_json()
+            @test def["pbrMetallicRoughness"]["baseColorFactor"] == [0.0, 0.5, 1.0, 1.0]
+            @test def["emissiveFactor"] == [0.25, 0.5, 1.0]
+            @test def["extensions"][strength_name]["emissiveStrength"] == 0.5
+            original = read(path)
+
+            for (invalid, diagnostic) in (
+                (MeshBasicMaterial(color=Color3(1.5, 0.25, 0.5)), "baseColorFactor"),
+                (MeshStandardMaterial(color=Color3(1.0, -0.25, 0.5)), "baseColorFactor"),
+                (MeshStandardMaterial(emissive=Color3(0.25, -0.5, 0.0)), "emissiveFactor"),
+                (MeshStandardMaterial(emissive_intensity=-0.5), "emissive_intensity"),
+                (MeshStandardMaterial(emissive=Color3(2.0, 1.0, 0.0),
+                                      emissive_intensity=floatmax(Float64)), "emissiveStrength"),
+                (MeshStandardMaterial(emissive=Color3(2.0, nextfloat(0.0), 0.0)), "emissiveFactor"),
+                (MeshPhysicalMaterial(specular_color=Color3(0.25, 0.5, -1.0)), "specularColorFactor"),
+                (MeshPhysicalMaterial(sheen=0.75, sheen_color=Color3(2.0, 0.0, 0.0)), "sheenColorFactor"))
+                @test_throws diagnostic save_gltf(path, Mesh(geo, invalid))
+                @test read(path) == original
+            end
+        end
+    end
+end

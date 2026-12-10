@@ -434,6 +434,90 @@ end
     end
 end
 
+@testset "glTF shares geometry accessors while preserving node data" begin
+    mktempdir() do dir
+        path = joinpath(dir, "shared.glb")
+        primitive(doc, node) = only(doc["meshes"][Int(node["mesh"]) + 1]["primitives"])
+        scene = Scene()
+        geo = PlaneGeometry()
+        set_draw_range!(geo, 2, 5)
+        set_attribute!(geo, :color, repeat([1.0, 0.5, 0.25], geo.n_vertices), 3)
+        set_attribute!(geo, :morphPosition0, repeat([0.0, 0.0, 1.0], geo.n_vertices), 3)
+        red = MeshBasicMaterial(color=Color3(1.0, 0.0, 0.0), vertex_colors=true)
+        blue = MeshStandardMaterial(color=Color3(0.0, 0.0, 1.0), vertex_colors=true)
+        first_mesh = Mesh(geo, red; name="first", morph_target_influences=[0.25],
+                          morph_target_names=["rise"])
+        other_mesh = Mesh(geo, blue; name="other", morph_target_influences=[0.75],
+                          morph_target_names=["lift"])
+        other_mesh.position = Vec3(1.0, 2.0, 3.0)
+        for object in (first_mesh, other_mesh, Mesh(geo, MeshBasicMaterial(); name="plain"),
+                       Mesh(deepcopy(geo), red; name="distinct"),
+                       LineSegments(geo, LineBasicMaterial(); name="line"))
+            add!(scene, object)
+        end
+        save_glb(path, scene)
+        doc, _, _ = Diff3D._parse_glb(path)
+        a, b, plain, distinct, line = [primitive(doc, node) for node in doc["nodes"]]
+        @test a["attributes"] == b["attributes"]
+        @test a["indices"] == b["indices"]
+        @test a["targets"] == b["targets"]
+        @test a["material"] != b["material"]
+        @test !haskey(plain["attributes"], "COLOR_0")
+        @test a["attributes"]["POSITION"] != distinct["attributes"]["POSITION"]
+        @test doc["accessors"][Int(a["indices"]) + 1]["count"] == 3
+        @test doc["accessors"][Int(line["indices"]) + 1]["count"] == 4
+        loaded = load_glb(path)
+        m_a = only(_a3c_find(loaded, "first").children)
+        m_b = only(_a3c_find(loaded, "other").children)
+        @test m_a.geometry !== m_b.geometry
+        @test m_a.material.color == red.color && m_b.material.color == blue.color
+        @test m_a.morph_target_influences == [0.25] && m_a.morph_target_names == ["rise"]
+        @test m_b.morph_target_influences == [0.75] && m_b.morph_target_names == ["lift"]
+        @test _a3c_find(loaded, "other").position == other_mesh.position
+
+        scene = Scene()
+        geo = PlaneGeometry()
+        bone_a = Bone(name="joint_a")
+        bone_b = Bone(name="joint_b")
+        add!(bone_a, bone_b)
+        add!(scene, bone_a)
+        skeleton = Skeleton([bone_a, bone_b])
+        mat = MeshStandardMaterial()
+        skin_a = SkinnedMesh(geo, mat, skeleton, fill((1, 2, 1, 1), geo.n_vertices),
+                             fill((1.0, 0.0, 0.0, 0.0), geo.n_vertices); name="skin_a")
+        skin_b = SkinnedMesh(geo, mat, skeleton, fill((2, 1, 1, 1), geo.n_vertices),
+                             fill((0.75, 0.25, 0.0, 0.0), geo.n_vertices);
+                             name="skin_b", bind_matrix=mat4_translation(0.0, -0.25, 0.0))
+        inst_a = InstancedMesh(geo, mat, [mat4_translation(1.0, 0.0, 0.0)]; name="inst_a")
+        inst_b = InstancedMesh(geo, mat, [mat4_translation(2.0, 0.0, 0.0)]; name="inst_b")
+        set_instance_color!(inst_a, 1, Color3(0.0, 1.0, 0.0))
+        set_instance_color!(inst_b, 1, Color3(0.0, 0.0, 1.0))
+        for object in (skin_a, skin_b, inst_a, inst_b)
+            add!(scene, object)
+        end
+        save_glb(path, scene)
+        doc, _, _ = Diff3D._parse_glb(path)
+        records = [primitive(doc, node) for node in doc["nodes"] if haskey(node, "mesh")]
+        @test all(p -> p["attributes"]["POSITION"] == records[1]["attributes"]["POSITION"], records)
+        @test records[1]["attributes"]["JOINTS_0"] != records[2]["attributes"]["JOINTS_0"]
+        @test records[1]["attributes"]["WEIGHTS_0"] != records[2]["attributes"]["WEIGHTS_0"]
+        @test !haskey(records[3]["attributes"], "JOINTS_0")
+        loaded = load_glb(path)
+        for object in (skin_a, skin_b)
+            other = only(_a3c_find(loaded, object.name).children)
+            @test other.skin_indices == object.skin_indices
+            @test other.skin_weights == object.skin_weights
+            @test other.skeleton.bind_inverses ==
+                  [inverse * object.bind_matrix for inverse in skeleton.bind_inverses]
+        end
+        for object in (inst_a, inst_b)
+            other = only(_a3c_find(loaded, object.name).children)
+            @test other.instance_matrices == object.instance_matrices
+            @test other.instance_colors == object.instance_colors
+        end
+    end
+end
+
 # A KTX2 file with one RGBA8 (vkFormat 37) level, as test/suite.jl builds
 # them, whose level data is `payload` with supercompression `scheme`.
 function _a3c_ktx2(width, height, payload, uncompressed_len; scheme=0, vkformat=37)
