@@ -2310,9 +2310,9 @@ end
 """
     obb_intersect_ray(obb::OBB, ray::Ray) -> Union{Vec3, Nothing}
 
-Point where `ray` enters `obb` (its origin when it starts inside), or
-`nothing` (three.js `OBB.intersectRay`): the ray is moved into the box's
-frame, intersected with the axis-aligned box there and the point moved back.
+First intersection of `ray` with the surface of `obb`, or `nothing` on a
+miss. A ray that starts inside the box returns its exit point (three.js
+`OBB.intersectRay`).
 """
 function obb_intersect_ray(obb::OBB, ray::Ray)
     s = obb_size(obb)

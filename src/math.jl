@@ -3083,20 +3083,184 @@ end
 
 First intersection of `ray` with `sphere` at or after the origin (the exit
 point when the origin is inside); `nothing` for a miss or an empty sphere
-(three.js `Ray.intersectSphere`).
+(three.js `Ray.intersectSphere`). A finite nonzero direction need not have
+unit length.
 """
 function ray_intersect_sphere(ray::Ray, s::BoundingSphere)
-    s.radius < 0 && return nothing
-    to_center = s.center - ray.origin
-    tca = dot(to_center, ray.direction)
-    d2 = dot(to_center, to_center) - tca * tca
-    radius2 = s.radius * s.radius
-    d2 > radius2 && return nothing
-    thc = sqrt(radius2 - d2)
-    t0 = tca - thc
-    t1 = tca + thc
-    t1 < 0 && return nothing
-    return ray_at(ray, t0 < 0 ? t1 : t0)
+    radius = s.radius
+    radius_value = _primal_value(radius)
+    isfinite(radius_value) && radius_value >= 0 || return nothing
+    origin, center, d = _promote_vec3s(ray.origin, s.center, ray.direction)
+    scale = float(max(abs(_primal_value(d.x)), abs(_primal_value(d.y)), abs(_primal_value(d.z))))
+    isfinite(scale) && scale > 0 || return nothing
+    ieee = origin.x isa Base.IEEEFloat
+    ieee && iszero(radius_value) && return _ray_sphere_point(origin, center, d)
+    # Keep the direction's component ratios intact for the cross product.
+    # Dividing each by a power of two precedes the projection and avoids
+    # squaring arbitrarily large or small direction components.
+    direction = (d / ldexp(one(scale), exponent(scale))) * (one(scale) / 2)
+    if ieee && (
+            (radius_value isa Base.IEEEFloat && issubnormal(radius_value)) ||
+            _ray_sphere_lost_component(d.x, direction.x) ||
+            _ray_sphere_lost_component(d.y, direction.y) ||
+            _ray_sphere_lost_component(d.z, direction.z))
+        return _ray_sphere_exact(origin, center, d, radius)
+    end
+    direction_sq = _squared_length(direction)
+    direction_length = sqrt(direction_sq)
+    to_center = center - origin
+    along = dot(to_center, direction) / direction_length
+    # |to_center × direction| / |direction| is the perpendicular distance.
+    # Computing it before squaring avoids cancellation for distant spheres.
+    transverse = cross(to_center, direction)
+    if iszero(radius_value)
+        on_ray = _primal_value(along) >= 0 && iszero(_primal_value(transverse.x)) &&
+                 iszero(_primal_value(transverse.y)) && iszero(_primal_value(transverse.z))
+        return on_ray ? center : nothing
+    end
+    ratio = transverse / radius
+    relative_sq = _squared_length(ratio) / direction_sq
+    if ieee
+        # Error in the center subtraction and cross product grows with the
+        # displacement. Near a tangent, the squared ratio cannot resolve
+        # the sign of the discriminant within that bound.
+        T = typeof(origin.x)
+        uncertainty = (32 * eps(T)) * (one(T) + _vec3_max_abs(to_center) / radius)
+        if !isfinite(along) || uncertainty >= T(0.25) ||
+           abs(relative_sq - one(T)) <= uncertainty
+            return _ray_sphere_exact(origin, center, d, radius)
+        end
+    end
+    _primal_value(relative_sq) <= 1 || return nothing
+    half_chord = radius * sqrt(one(relative_sq) - relative_sq)
+    entry = along - half_chord
+    exit = along + half_chord
+    # A root near the surface origin subtracts nearly equal distances.
+    # Evaluate it exactly for IEEE inputs or recover it from the product
+    # of the roots for generic arithmetic.
+    entering = _primal_value(along) >= 0
+    near, far = entering ? (entry, exit) : (exit, entry)
+    far_value = _primal_value(far)
+    if ieee && !isfinite(far_value)
+        return _ray_sphere_exact(origin, center, d, radius)
+    end
+    if isfinite(far_value) && !iszero(far_value) &&
+       abs(_primal_value(near)) <= abs(far_value) * sqrt(eps(float(typeof(far_value))))
+        ieee && return _ray_sphere_exact(origin, center, d, radius)
+        r = float(radius_value)
+        unit = ldexp(one(r), exponent(r))
+        residual = _ray_sphere_residual(to_center / unit, radius / unit)
+        near = (residual / (far / unit)) * unit
+        entry, exit = entering ? (near, far) : (far, near)
+    end
+    hit = _primal_value(entry) >= 0 ? entry : exit
+    _primal_value(hit) >= 0 || return nothing
+    point = origin + (direction / direction_length) * hit
+    if ieee
+        tolerance = sqrt(eps(typeof(origin.x)))
+        if !isfinite(_vec3_max_abs(point)) ||
+           abs(point.x) < tolerance * abs(origin.x) ||
+           abs(point.y) < tolerance * abs(origin.y) ||
+           abs(point.z) < tolerance * abs(origin.z)
+            return _ray_sphere_exact(origin, center, d, radius)
+        end
+    end
+    return point
+end
+
+@inline _ray_sphere_lost_component(raw::T, scaled::T) where {T<:Base.IEEEFloat} =
+    abs(scaled) < floatmin(T) && !iszero(raw)
+
+@inline _ray_point_is_forward(o, c, d) = d > 0 ? c >= o : c <= o
+
+function _ray_sphere_point(o::Vec3{T}, c::Vec3{T}, d::Vec3{T}) where {T<:Base.IEEEFloat}
+    isfinite(_vec3_max_abs(o)) && isfinite(_vec3_max_abs(c)) || return nothing
+    if iszero(d.y) && iszero(d.z)
+        return c.y == o.y && c.z == o.z && _ray_point_is_forward(o.x, c.x, d.x) ? c : nothing
+    elseif iszero(d.x) && iszero(d.z)
+        return c.x == o.x && c.z == o.z && _ray_point_is_forward(o.y, c.y, d.y) ? c : nothing
+    elseif iszero(d.x) && iszero(d.y)
+        return c.x == o.x && c.y == o.y && _ray_point_is_forward(o.z, c.z, d.z) ? c : nothing
+    end
+    return _ray_sphere_exact(o, c, d, zero(T))
+end
+
+@noinline function _ray_sphere_exact(origin::Vec3{T}, center::Vec3{T},
+                                    direction::Vec3{T}, radius) where {T<:Base.IEEEFloat}
+    isfinite(_vec3_max_abs(origin)) && isfinite(_vec3_max_abs(center)) || return nothing
+    o = convert(Vec3{Rational{BigInt}}, origin)
+    d = convert(Vec3{Rational{BigInt}}, direction)
+    m = convert(Vec3{Rational{BigInt}}, center) - o
+    b = dot(m, d)
+    if iszero(radius)
+        b < 0 && return nothing
+        perpendicular = cross(m, d)
+        return iszero(perpendicular.x) && iszero(perpendicular.y) && iszero(perpendicular.z) ?
+               center : nothing
+    end
+    a = dot(d, d)
+    c = dot(m, m) - Rational{BigInt}(radius)^2
+    iszero(c) && return origin
+    c > 0 && b <= 0 && return nothing
+    discriminant = b * b - a * c
+    discriminant < 0 && return nothing
+    # The point is o + d * (b ± sqrt(discriminant)) / a. Combine its
+    # rational terms first, so the ray parameter does not have to fit in T.
+    base = o + d * (b / a)
+    slope = d / (c > 0 ? -a : a)
+    denominator_root = denominator(discriminant)
+    radicand = numerator(discriminant) * denominator_root
+    root = isqrt(radicand)
+    if root * root == radicand
+        return _ray_sphere_ieee_point(T, base + slope * (root // denominator_root))
+    end
+    # Each nonconstant coordinate has an irrational value here. Refine
+    # its enclosing interval until both endpoints round to the same float.
+    bits = precision(T)
+    while true
+        root = isqrt(radicand << (2 * bits))
+        bound_denominator = denominator_root << bits
+        lower = _ray_sphere_ieee_point(T, base + slope * (root // bound_denominator))
+        upper = _ray_sphere_ieee_point(T, base + slope * ((root + 1) // bound_denominator))
+        lower === upper && return lower
+        bits *= 2
+    end
+end
+
+@inline _ray_sphere_ieee_point(::Type{T}, v::Vec3) where {T<:Base.IEEEFloat} =
+    Vec3(_round_rational_ieee(T, v.x),
+         _round_rational_ieee(T, v.y),
+         _round_rational_ieee(T, v.z))
+
+function _round_rational_ieee(::Type{T}, x::Rational{BigInt}) where {T<:Base.IEEEFloat}
+    iszero(x) && return zero(T)
+    n, d = abs(numerator(x)), denominator(x)
+    power = ndigits(n; base=2) - ndigits(d; base=2)
+    if power >= 0 ? n < (d << power) : (n << -power) < d
+        power -= 1
+    end
+    # Subnormal results share one fixed grid. Round the integer significand
+    # directly so conversion never double-rounds through BigFloat.
+    shift = max(power, exponent(floatmin(T))) - precision(T) + 1
+    mantissa = shift >= 0 ? div(n, d << shift, RoundNearest) :
+                            div(n << -shift, d, RoundNearest)
+    value = ldexp(T(mantissa), shift)
+    return x < 0 ? -value : value
+end
+
+@inline function _ray_sphere_residual(v::Vec3, r)
+    x, y, z = v.x*v.x, v.y*v.y, v.z*v.z
+    rr = r*r
+    xy = x + y
+    xyz = xy + z
+    residual = xyz - rr
+    residual isa AbstractFloat || return residual
+    # Recover the rounding errors of the scaled squared terms and their sums.
+    product_error = fma(v.x, v.x, -x) + fma(v.y, v.y, -y) + fma(v.z, v.z, -z) -
+                    fma(r, r, -rr)
+    sum_error = _float_two_sum_error(x, y, xy) + _float_two_sum_error(xy, z, xyz) +
+                _float_two_sum_error(xyz, -rr, residual)
+    return residual + (product_error + sum_error)
 end
 
 """
@@ -3105,7 +3269,7 @@ end
 Whether `ray` hits `sphere` (three.js `Ray.intersectsSphere`).
 """
 ray_intersects_sphere(ray::Ray, s::BoundingSphere) =
-    s.radius >= 0 && ray_distance_sq_to_point(ray, s.center) <= s.radius * s.radius
+    ray_intersect_sphere(ray, s) !== nothing
 
 """
     ray_distance_to_plane(ray, plane) -> distance or nothing

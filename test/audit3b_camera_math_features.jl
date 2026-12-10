@@ -834,6 +834,116 @@ end
     @test Diff3D.triangle_is_front_facing(tri, Vec3(0.0, 0.0, -1.0))
 end
 
+@testset "Ray-sphere intersection preserves the perpendicular distance" begin
+    ray = Ray(Vec3(), Vec3(1.0, 0.0, 0.0))
+    center = Vec3(1e9, 0.0, 0.0)
+    @test ray_intersect_sphere(ray, BoundingSphere(center + Vec3(0.0, 2.0, 0.0), 1.0)) === nothing
+    @test ray_intersect_sphere(ray, BoundingSphere(center + Vec3(0.0, 0.5, 0.0), 1.0)) ==
+          Vec3(1e9 - sqrt(0.75), 0.0, 0.0)
+    @test ray_intersect_sphere(ray, BoundingSphere(center + Vec3(0.0, 1.0, 0.0), 1.0)) == center
+
+    displacement = Vec3(3.0, 4.0, 0.0)
+    for direction in (Vec3(3.0, 10.0, 0.0), Vec3(-3.0, -10.0, 0.0),
+                      Vec3(-4.0, 3.0, 0.0))
+        on_surface = Ray(Vec3(), direction)
+        @test ray_intersect_sphere(on_surface, BoundingSphere(displacement, 5.0)) == Vec3()
+    end
+    inward = Ray(Vec3(), Vec3(3.0, 10.0, 0.0))
+    outward = Ray(Vec3(), Vec3(-3.0, -10.0, 0.0))
+    @test ray_intersect_sphere(inward, BoundingSphere(displacement, prevfloat(5.0))).x > 0.0
+    @test ray_intersect_sphere(inward, BoundingSphere(displacement, nextfloat(5.0))).x > 1.0
+    @test ray_intersect_sphere(outward, BoundingSphere(displacement, prevfloat(5.0))) === nothing
+
+    for factor in (1.0, 2.0^700, 2.0^-700)
+        ray = Ray(Vec3(), Vec3(3.0, 4.0, 0.0) * factor)
+        # These centers are respectively inside, on and outside the cylinder
+        # of radius 1 around the supporting line, at axial distance 5e8.
+        center = Vec3(3e8, 4e8, 0.0)
+        direction = Vec3(0.6, 0.8, 0.0)
+        for (offset, expected) in ((0.5, direction * (5e8 - sqrt(0.75))),
+                                   (1.0, center), (2.0, nothing))
+            sphere = BoundingSphere(center + Vec3(0.0, 0.0, offset), 1.0)
+            hit = ray_intersect_sphere(ray, sphere)
+            @test ray_intersects_sphere(ray, sphere) == (expected !== nothing)
+            if expected === nothing
+                @test hit === nothing
+            else
+                @test hit !== nothing && _b3_close(_b3_v(hit), _b3_v(expected); atol=2eps(5e8))
+            end
+        end
+        # The stored 0.6 and 0.8 have a squared norm just above one. Use
+        # the exactly representable 3-4-5 triangle for the surface origin.
+        for (sphere, expected) in ((BoundingSphere(Vec3(), 2.0), direction * 2.0),
+                                   (BoundingSphere(-direction * 2.0, 1.0), nothing),
+                                   (BoundingSphere(-direction, 1.0), nothing),
+                                   (BoundingSphere(Vec3(-3.0, -4.0, 0.0), 5.0), Vec3()),
+                                   (BoundingSphere(Vec3(), -1.0), nothing))
+            hit = ray_intersect_sphere(ray, sphere)
+            @test ray_intersects_sphere(ray, sphere) == (expected !== nothing)
+            if expected === nothing
+                @test hit === nothing
+            else
+                @test hit !== nothing && _b3_close(_b3_v(hit), _b3_v(expected); atol=4eps(Float64))
+            end
+        end
+    end
+
+    d = Vec3(3.0, 4.0, 0.0)
+    offset = Vec3(-4.0, 3.0, 0.0)
+    ray = Ray(Vec3(), d)
+    for axial in (0.0, 1e15)
+        center = axial * d + offset
+        @test !ray_intersects_sphere(ray, BoundingSphere(center, prevfloat(5.0)))
+        @test ray_intersect_sphere(ray, BoundingSphere(center, 5.0)) == axial * d
+    end
+    r = nextfloat(5.0)
+    half_chord = sqrt((r - 5) * (r + 5))
+    hit = ray_intersect_sphere(ray, BoundingSphere(offset, r))
+    @test hit !== nothing && _b3_close(_b3_v(hit), _b3_v((d / 5) * half_chord);
+                                      atol=2eps(half_chord))
+
+    for scale in (1e200, 1e-200)
+        ray = Ray(Vec3(), Vec3(1.0, 0.0, 0.0))
+        collision = BoundingSphere(Vec3(2scale, 0.5scale, 0.0), scale)
+        miss = BoundingSphere(Vec3(2scale, 1.5scale, 0.0), scale)
+        @test ray_intersects_sphere(ray, collision)
+        @test ray_intersect_sphere(ray, collision).x / scale ≈ 2 - sqrt(0.75)
+        @test ray_intersect_sphere(ray, miss) === nothing
+        @test !ray_intersects_sphere(ray, miss)
+    end
+
+    ray32 = Ray(Vec3(0f0, 0f0, 0f0), Vec3(2f0, 0f0, 0f0))
+    @test ray_intersect_sphere(ray32, BoundingSphere(Vec3(3f0, 0f0, 0f0), 1f0)) === Vec3(2f0, 0f0, 0f0)
+    @test ray_intersect_sphere(ray32, BoundingSphere(Vec3(3, 0, 0), 1)) === Vec3(2f0, 0f0, 0f0)
+    @test ray_intersect_sphere(ray32, BoundingSphere(Vec3(3.0, 0.0, 0.0), 1.0)) === Vec3(2.0, 0.0, 0.0)
+    @test ray_intersect_sphere(ray32, BoundingSphere(Vec3(3.0, 0.0, 0.0), 0.0)) === Vec3(3.0, 0.0, 0.0)
+    hit_x(y) = ray_intersect_sphere(ray32, BoundingSphere(Vec3(3.0, y, 0.0), 1.0)).x
+    @test ForwardDiff.derivative(hit_x, 0.5) ≈ 1 / sqrt(3)
+    @test ForwardDiff.derivative(hit_x, 0.0) == 0
+
+    for direction in (Vec3(1.0, 0.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(0.0, 0.0, 1.0))
+        point_ray = Ray(Vec3(), direction)
+        @test ray_intersect_sphere(point_ray, BoundingSphere(2direction, 0.0)) == 2direction
+        @test ray_intersect_sphere(point_ray, BoundingSphere(-2direction, 0.0)) === nothing
+    end
+
+    # The ray distance can overflow or round away the final coordinate.
+    edge = 2.0^1023
+    crossing = Ray(Vec3(-edge, 0.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    @test ray_intersect_sphere(crossing, BoundingSphere(Vec3(edge, 0.0, 0.0), edge / 2)) ==
+          Vec3(edge / 2, 0.0, 0.0)
+    distant_origin = Ray(Vec3(1e16, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0))
+    @test ray_intersect_sphere(distant_origin, BoundingSphere(Vec3(1.0, 0.0, 0.0), 0.25)) ==
+          Vec3(1.25, 0.0, 0.0)
+
+    # Scaling these directions would discard a nonzero component.
+    diagonal = Vec3(2.0^700, 2.0^-700, 0.0)
+    @test ray_intersect_sphere(Ray(Vec3(), diagonal), BoundingSphere(diagonal / 2, 0.0)) ==
+          diagonal / 2
+    tilted = Ray(Vec3(), Vec3(floatmax(Float64), nextfloat(0.0), 0.0))
+    @test ray_intersect_sphere(tilted, BoundingSphere(Vec3(1.0, 0.0, 0.0), 0.0)) === nothing
+end
+
 @testset "audit3b: MathUtils and projection helpers match three.js" begin
     @test isapprox(Diff3D.map_linear(0.3, -1, 2, 10, 20), 14.333333333333332; atol=2e-15)
     @test Diff3D.inverse_lerp(2, 6, 3.5) == 0.375
