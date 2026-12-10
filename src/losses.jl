@@ -163,20 +163,21 @@ function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
         Float32, float(promote_type(T, S, typeof(C1), typeof(C2))))
     C1 = convert(R, C1)
     C2 = convert(R, C2)
-    hw = window_size ÷ 2
-    if min(H, W) < 2*hw + 1
+    if min(H, W) < window_size
         throw(ArgumentError("loss_ssim: image of size $(H)x$(W) is smaller than the SSIM window (window_size=$(window_size))"))
     end
+    hw = Int(window_size) ÷ 2
+    constant_scales = (sqrt(C1), sqrt(C2))
     windows_i = (hw + 1):(H - hw)
     windows_j = (hw + 1):(W - hw)
     if _ssim_parallel(R, length(windows_i) * length(windows_j) * C)
         ssim_sum, count = _ssim_parallel_sum(image, target, windows_i,
-                                             windows_j, C, hw, C1, C2)
+                                             windows_j, C, hw, C1, C2, constant_scales)
     else
         ssim_sum = zero(R)
         count = 0
         for c in 1:C, j in windows_j, i in windows_i
-            ssim_sum += _ssim_window(image, target, i, j, c, hw, C1, C2)
+            ssim_sum += _ssim_window(image, target, i, j, c, hw, C1, C2, constant_scales)
             count += 1
         end
     end
@@ -195,15 +196,16 @@ _ssim_parallel(::Type{R}, windows::Int) where {R} =
 # thread count. A separate function keeps the task closure from capturing (and
 # boxing) the caller's reassigned locals.
 function _ssim_parallel_sum(image, target, windows_i, windows_j, C::Int,
-                            hw::Int, C1::R, C2::R) where {R}
+                            hw::Int, C1::R, C2::R, constant_scales) where {R}
     values = Array{R}(undef, length(windows_i), length(windows_j), C)
     columns = length(windows_j)
     Threads.@threads for column in 1:(C * columns)
         c = (column - 1) ÷ columns + 1
         jj = (column - 1) % columns + 1
         j = windows_j[jj]
-        for (ii, i) in enumerate(windows_i)
-            values[ii, jj, c] = _ssim_window(image, target, i, j, c, hw, C1, C2)
+        @inbounds for (ii, i) in enumerate(windows_i)
+            values[ii, jj, c] = _ssim_window(image, target, i, j, c, hw, C1, C2,
+                                             constant_scales)
         end
     end
     ssim_sum = zero(R)
@@ -215,13 +217,15 @@ end
 
 # SSIM of the window centred at (i, j) in channel c, in accumulator type R.
 function _ssim_window(image, target, i::Int, j::Int, c::Int, hw::Int,
-                      C1::R, C2::R) where {R}
+                      C1::R, C2::R, constant_scales) where {R}
+    sqrt_C1, sqrt_C2 = constant_scales
     # Local means
     μx = zero(R)
     μy = zero(R)
-    raw_scale = sqrt(C2)
+    raw_scale = sqrt_C2
     n = 0
-    for dj in -hw:hw
+    # Only fully contained windows reach this function.
+    @inbounds for dj in -hw:hw
         for di in -hw:hw
             n += 1
             x = convert(R, image[i+di, j+dj, c])
@@ -232,20 +236,45 @@ function _ssim_window(image, target, i::Int, j::Int, c::Int, hw::Int,
                 μx = x
                 μy = y
             else
-                μx = _stable_lerp(μx, x, one(x) / n)
-                μy = _stable_lerp(μy, y, one(y) / n)
+                factor = one(R) / n
+                μx = _stable_lerp(μx, x, factor)
+                μy = _stable_lerp(μy, y, factor)
             end
         end
     end
 
+    structure = _ssim_structure(image, target, i, j, c, hw, C2, sqrt_C2, μx, μy,
+                                raw_scale, n)
+    mean_scale = max(abs(μx), abs(μy), sqrt_C1)
+    scaled_μx = μx / mean_scale
+    scaled_μy = μy / mean_scale
+    scaled_C1 = (C1 / mean_scale) / mean_scale
+    luminance = (
+        2 * scaled_μx * scaled_μy + scaled_C1
+    ) / (
+        scaled_μx * scaled_μx +
+        scaled_μy * scaled_μy + scaled_C1
+    )
+    return luminance * structure
+end
+
+function _ssim_structure(image, target, i, j, c, hw, C2::R, sqrt_C2, μx, μy,
+                         raw_scale, n) where {R}
+    # The means are convex combinations of samples, so |dx| and |dy| are
+    # bounded by twice raw_scale. Keep headroom for their squared sums and
+    # for the stabilizer in the final ratio. With normal C2, underflow of
+    # an individual squared deviation is below the ratio's working precision.
+    if R <: Base.IEEEFloat && C2 >= floatmin(R) && raw_scale <= sqrt(floatmax(R) / n) / 4
+        return _ssim_unscaled_structure(image, target, i, j, c, hw, C2, μx, μy, n)
+    end
     # Local variances and covariance. Keep the accumulators scaled
     # to the largest deviation seen so squared HDR values cannot
     # overflow before the bounded SSIM ratio is formed.
     σx2 = zero(R)
     σy2 = zero(R)
     σxy = zero(R)
-    deviation_scale = sqrt(C2)
-    for dj in -hw:hw
+    deviation_scale = sqrt_C2
+    @inbounds for dj in -hw:hw
         for di in -hw:hw
             x = convert(R, image[i+di, j+dj, c])
             y = convert(R, target[i+di, j+dj, c])
@@ -282,23 +311,24 @@ function _ssim_window(image, target, i::Int, j::Int, c::Int, hw::Int,
     σy2 /= (n - 1)
     σxy /= (n - 1)
 
-    mean_scale = max(abs(μx), abs(μy), sqrt(C1))
-    scaled_μx = μx / mean_scale
-    scaled_μy = μy / mean_scale
-    scaled_C1 = (C1 / mean_scale) / mean_scale
-    luminance = (
-        2 * scaled_μx * scaled_μy + scaled_C1
-    ) / (
-        scaled_μx * scaled_μx +
-        scaled_μy * scaled_μy + scaled_C1
-    )
-
     scaled_C2 =
         (C2 / deviation_scale) / deviation_scale
-    structure = (2 * σxy + scaled_C2) /
-                (σx2 + σy2 + scaled_C2)
-    ssim_val = luminance * structure
-    return ssim_val
+    return (2 * σxy + scaled_C2) / (σx2 + σy2 + scaled_C2)
+end
+
+function _ssim_unscaled_structure(image, target, i, j, c, hw, C2::R, μx, μy,
+                                  n) where {R}
+    σx2 = zero(R)
+    σy2 = zero(R)
+    σxy = zero(R)
+    @inbounds for dj in -hw:hw, di in -hw:hw
+        dx = convert(R, image[i+di, j+dj, c]) - μx
+        dy = convert(R, target[i+di, j+dj, c]) - μy
+        σx2 += dx * dx
+        σy2 += dy * dy
+        σxy += dx * dy
+    end
+    return (2 * (σxy / (n - 1)) + C2) / ((σx2 + σy2) / (n - 1) + C2)
 end
 
 # Per-pixel brightness as the max over the channels that exist, so a grayscale

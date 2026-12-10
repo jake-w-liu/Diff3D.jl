@@ -17908,6 +17908,13 @@ end
             @test_throws ArgumentError loss_ssim(zeros(6, 6, 3), ones(6, 6, 3); window_size=3.0)
             @test_throws ArgumentError loss_ssim(rand(8, 8, 1), rand(8, 8, 1); window_size=2)
             @test_throws ArgumentError loss_ssim(rand(8, 8, 1), rand(8, 8, 1); window_size=4)
+            @test_throws ArgumentError loss_ssim(zeros(6, 6, 1), ones(6, 6, 1);
+                                                 window_size=typemax(UInt))
+            source = test_pattern(9, 8)
+            target = reverse(source; dims=2)
+            expected = loss_ssim(source, target; window_size=3)
+            @test loss_ssim(source, target; window_size=UInt(3)) === expected
+            @test loss_ssim(source, target; window_size=big(3)) === expected
             # Valid sizes are unaffected: identical images -> zero loss, dissimilar -> large loss.
             img = reshape(collect(range(0.0, 1.0; length=9*9*3)), 9, 9, 3)
             @test loss_ssim(img, img) ≈ 0.0 atol=1e-12
@@ -22976,6 +22983,14 @@ end
         @test loss_ssim(positive, positive) == 0.0
         @test loss_ssim(positive, negative) == 2.0
         @test loss_ssim(alternating, alternating) == 0.0
+        for (a, c2) in ((0.5, 0.0009), (1e-160, 1e-320))
+            # Four samples at each of ±a and one zero have mean zero and
+            # unbiased variance a². Negating them gives covariance -a².
+            window = reshape([a, -a, a, -a, 0.0, a, -a, a, -a], 3, 3, 1)
+            variance = BigFloat(a)^2
+            expected = Float64(4variance / (2variance + BigFloat(c2)))
+            @test loss_ssim(window, -window; window_size=3, C2=c2) ≈ expected atol=8eps()
+        end
         @test_throws ArgumentError loss_ssim(
             ones(7, 7, 1), ones(7, 7, 1); C1=Inf)
         @test_throws ArgumentError loss_ssim(
