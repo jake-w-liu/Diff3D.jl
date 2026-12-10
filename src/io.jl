@@ -78,20 +78,10 @@ Save image as raw binary PPM (P6 format) — more compact.
 """
 function save_ppm_binary(filename::String, image::Array{T, 3}) where T
     H, W, C = _image_size_and_channels(image, "PPM image")
-    gi = C >= 3 ? 2 : 1   # broadcast channel 1 across RGB for a <3-channel (grayscale) image
-    bi = C >= 3 ? 3 : 1
     open(filename, "w") do f
         write(f, "P6\n$W $H\n255\n")
-        for i in 1:H
-            for j in 1:W
-                r = UInt8(round(Int, _clamp01(image[i, j, 1]) * 255))
-                g = UInt8(round(Int, _clamp01(image[i, j, gi]) * 255))
-                b = UInt8(round(Int, _clamp01(image[i, j, bi]) * 255))
-                write(f, r)
-                write(f, g)
-                write(f, b)
-            end
-        end
+        # PPM uses normalized input values even when the element type is UInt8.
+        _write_rgb_u8_stream(f, image, H, W, C, false, false)
     end
     return filename
 end
@@ -498,7 +488,7 @@ function _png_encode_bytes(img::AbstractArray{<:Real,3}; flip_rows::Bool=false)
     return take!(io)
 end
 
-function _pdf_fill_rgb_row!(rowbuf::Vector{UInt8}, img::AbstractArray,
+function _fill_rgb_u8_row!(rowbuf::Vector{UInt8}, img::AbstractArray,
                             row::Int, width::Int, channels::Int,
                             isgray2d::Bool, isu8::Bool)
     k = 1
@@ -529,12 +519,12 @@ function _pdf_fill_rgb_row!(rowbuf::Vector{UInt8}, img::AbstractArray,
     return rowbuf
 end
 
-function _pdf_write_rgb_stream(io::IO, img::AbstractArray, height::Int,
+function _write_rgb_u8_stream(io::IO, img::AbstractArray, height::Int,
                                width::Int, channels::Int, isgray2d::Bool,
                                isu8::Bool)
     rowbuf = Vector{UInt8}(undef, 3 * width)
     for row in 1:height
-        _pdf_fill_rgb_row!(rowbuf, img, row, width, channels, isgray2d, isu8)
+        _fill_rgb_u8_row!(rowbuf, img, row, width, channels, isgray2d, isu8)
         write(io, rowbuf)
     end
     return nothing
@@ -633,7 +623,7 @@ function save_pdf(filename::String, img::AbstractArray; dpi::Real=144)
         off[3] = position(io); write(io, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pw_text $ph_text] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
         off[4] = position(io)
         write(io, "4 0 obj\n<< /Type /XObject /Subtype /Image /Width $W /Height $H /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length $rgb_len >>\nstream\n")
-        _pdf_write_rgb_stream(io, img, H, W, C, isgray2d, isu8)
+        _write_rgb_u8_stream(io, img, H, W, C, isgray2d, isu8)
         write(io, "\nendstream\nendobj\n")
         off[5] = position(io)
         write(io, "5 0 obj\n<< /Length $(sizeof(content)) >>\nstream\n")

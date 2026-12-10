@@ -3022,6 +3022,20 @@ end
         @test isfile(tmpfile)
         @test_opt_alloc 2048 save_ppm(tmpfile, img)
         rm(tmpfile)
+
+        mktempdir() do dir
+            rgb = cat([0.0 0.5; NaN Inf], [1.0 0.25; 0.0 -Inf],
+                      [0.0 0.75; 0.5 2.0]; dims=3)
+            path = joinpath(dir, "pixels.ppm")
+            @test save_ppm_binary(path, rgb) == path
+            @test read(path) == vcat(collect(codeunits("P6\n2 2\n255\n")),
+                                     UInt8[0, 255, 0, 128, 64, 191, 0, 0, 128, 255, 0, 255])
+            gray = cat(reshape(UInt8[0, 1, 200], 1, 3),
+                       reshape(UInt8[100, 0, 0], 1, 3); dims=3)
+            save_ppm_binary(path, gray)
+            @test read(path) == vcat(collect(codeunits("P6\n3 1\n255\n")),
+                                     UInt8[0, 0, 0, 255, 255, 255, 255, 255, 255])
+        end
     end
 
     @testset "Merge geometries" begin
