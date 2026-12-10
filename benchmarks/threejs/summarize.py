@@ -67,18 +67,42 @@ def browser_records(directory: Path, iteration: int) -> list[dict]:
     return records
 
 
+def verify_run_files(directory: Path, hashes: dict[str, str]) -> int:
+    required = {f"{stem}-{iteration}.{extension}"
+                for stem, extension in (("projection-diff3d", "toml"),
+                                        ("projection-three", "json"),
+                                        ("browser", "json"))
+                for iteration in (1, 2)}
+    missing = required.difference(hashes)
+    if missing:
+        raise ValueError(f"source reports missing from run.json: {', '.join(sorted(missing))}")
+    directory = directory.resolve()
+    for name, expected in hashes.items():
+        path = (directory / name).resolve()
+        if Path(name).is_absolute() or not path.is_relative_to(directory):
+            raise ValueError(f"recorded file lies outside the run directory: {name}")
+        if not path.is_file():
+            raise ValueError(f"recorded file is missing: {name}")
+        with path.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != expected:
+            raise ValueError(f"SHA-256 mismatch for recorded file: {name}")
+    return len(hashes)
+
+
 def summarize(directory: Path) -> dict:
     run_bytes = (directory / "run.json").read_bytes()
     run = json.loads(run_bytes)
     if run["status"] != "passed":
         raise ValueError("refusing to summarise a run that did not pass")
+    verified = verify_run_files(directory, run["files_sha256"])
     native = tomllib.loads((directory / "projection-diff3d-1.toml").read_text())
     node = json.loads((directory / "projection-three-1.json").read_text())
     browser = json.loads((directory / "browser-1.json").read_text())
     return {
         "revision": run["revision"],
         "status": run["status"],
-        "raw_files_verified": len(run["files_sha256"]),
+        "raw_files_verified": verified,
         "run_sha256": hashlib.sha256(run_bytes).hexdigest(),
         "environment": {
             "os": run["os"], "arch": run["arch"], "cpu_count": run["cpu_count"],

@@ -139,8 +139,13 @@ def main():
     finally:
         report["finished_unix_seconds"] = time.time()
         report["load_average_end"] = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
-        report["files_sha256"] = {str(path.relative_to(output)): hashlib.sha256(path.read_bytes()).hexdigest()
-                                   for path in sorted(output.rglob("*")) if path.is_file()}
+        hashes = {}
+        for path in sorted(output.rglob("*")):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    hashes[path.relative_to(output).as_posix()] = hashlib.file_digest(
+                        stream, "sha256").hexdigest()
+        report["files_sha256"] = hashes
         (output / "run.json").write_text(json.dumps(report, indent=2) + "\n")
 
 

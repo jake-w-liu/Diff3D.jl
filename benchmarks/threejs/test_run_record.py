@@ -1,10 +1,13 @@
 """Check the comparison harness records and the published summary derivation."""
 
+import hashlib
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from run import portable_argument
-from summarize import median, statistics
+from summarize import median, statistics, summarize
 
 
 class PortableArgumentTests(unittest.TestCase):
@@ -81,6 +84,48 @@ class TimingStatisticsTests(unittest.TestCase):
     def test_an_empty_distribution_is_rejected(self):
         with self.assertRaises(ValueError):
             statistics([])
+
+
+class SummaryEvidenceTests(unittest.TestCase):
+    def test_summary_requires_all_raw_files_and_verifies_their_hashes(self):
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            files = {
+                "fixtures.log": "fixture generation complete\n",
+                **{f"projection-diff3d-{i}.toml":
+                   'julia = "1.13"\ncpu = "test"\nthreads = 1\nopt_level = 2\n'
+                   'diff3d_version = "2.1"\nforwarddiff_version = "1.5"\nresults = []\n'
+                   for i in (1, 2)},
+                **{f"projection-three-{i}.json": json.dumps(dict(
+                    status="passed", three_revision="186", node="test", os="test", arch="test",
+                    cpu="test", fixture_sha256="test", results=[])) for i in (1, 2)},
+                **{f"browser-{i}.json": json.dumps(dict(
+                    browser="chromium", browser_version="test", python="test", results=[]))
+                   for i in (1, 2)},
+            }
+            for name, contents in files.items():
+                (directory / name).write_bytes(contents.encode())
+            hashes = {name: hashlib.sha256(contents.encode()).hexdigest()
+                      for name, contents in files.items()}
+            run = dict(status="passed", revision="test", files_sha256=hashes, os="test",
+                       arch="test", cpu_count=1, load_average_start=None, load_average_end=None,
+                       started_unix_seconds=0, finished_unix_seconds=1)
+
+            def write_run():
+                (directory / "run.json").write_text(json.dumps(run))
+
+            write_run()
+            self.assertEqual(summarize(directory)["raw_files_verified"], len(files))
+            (directory / "fixtures.log").unlink()
+            with self.assertRaisesRegex(ValueError, "recorded file is missing: fixtures.log"):
+                summarize(directory)
+            (directory / "fixtures.log").write_text("different log\n")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch.*fixtures.log"):
+                summarize(directory)
+            hashes.pop("browser-2.json")
+            write_run()
+            with self.assertRaisesRegex(ValueError, "source reports missing.*browser-2.json"):
+                summarize(directory)
 
 
 if __name__ == "__main__":

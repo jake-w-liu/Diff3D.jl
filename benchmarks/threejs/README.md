@@ -91,8 +91,9 @@ reduces the effect of browser clock quantization. The measurement includes the
 shared callback/draw instrumentation and completion checks. It is not an
 asynchronous GPU enqueue measurement or a monitor-refresh FPS estimate.
 
-`summarize.py` derives the published statistics file from a completed output
-directory: it keeps the identities, accuracy results, environments and resource
+`summarize.py` checks each recorded file against the SHA-256 manifest in
+`run.json` before deriving statistics from the completed output directory.
+It keeps the identities, accuracy results, environments and resource
 counts, and replaces each raw sample array with its sample count, minimum,
 median, nearest-rank 95th percentile and maximum. It reads only the retained raw
 files and measures nothing itself, so the published numbers stay checkable
