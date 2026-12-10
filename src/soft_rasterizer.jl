@@ -612,6 +612,11 @@ end
 @inline _soft_primal_color(c) =
     Color3(_primal_value(c.r), _primal_value(c.g), _primal_value(c.b))
 
+@inline _soft_restore_rgb_primal(original, corrected) =
+    Color3(_soft_restore_color_primal(original.r, corrected.r),
+           _soft_restore_color_primal(original.g, corrected.g),
+           _soft_restore_color_primal(original.b, corrected.b))
+
 struct _SoftCenteredFaces{T}
     background::Color3{T}
     total::T
@@ -704,32 +709,54 @@ end
     physical_bg = use_relative_depth ?
         _soft_relative_depth_weight(m, one(m), γ) :
         exp(background_logit - m)
-    surface, background = if covering > 1 && _soft_zero_tangent(physical_bg)
+    floor_only = covering > 1 && _soft_zero_tangent(physical_bg)
+    surface, background, floor = if floor_only
         # With no physical background contribution, the common S/C cancels
         # from both weights. Cancel it before differentiation as well.
-        (coverage_sum, eps)
+        (coverage_sum, eps, eps)
     else
-        floor = covering > 1 ? eps * (total_weight / coverage_sum) : eps
-        (total_weight, physical_bg + floor)
+        floor_weight = covering > 1 ? eps * (total_weight / coverage_sum) : eps
+        (total_weight, physical_bg + floor_weight, floor_weight)
     end
     denom = surface + background
     pixel = _soft_weighted_lerp(_stable_color_lerp, average_color, bg, surface, background, denom)
-    if separated
-        channels = _soft_equal_color_channels(average_color, bg)
-        if any(channels)
-            surface_is_heavier = _primal_value(surface) >= _primal_value(background)
+    background_absorbed = physical_bg isa ForwardDiff.Dual && covering > 1 && !floor_only &&
+                          _primal_value(background) == _primal_value(floor)
+    if separated || background_absorbed
+        surface_is_heavier = _primal_value(surface) >= _primal_value(background)
+        if background_absorbed
+            share = _soft_absorbed_background_share(physical_bg, denom, coverage_sum, eps, surface_is_heavier)
+            corrected = surface_is_heavier ? _stable_color_lerp(average_color, bg, share) :
+                _stable_color_lerp(bg, average_color, share)
+            pixel = _soft_restore_rgb_primal(pixel, corrected)
+        else
             share = _soft_depth_divide(surface_is_heavier ? background : surface, denom)
-            if !_soft_zero_tangent(share - _primal_value(share))
-                centered = _SoftCenteredFaces(_soft_primal_color(bg), _primal_value(total_weight), channels)
-                return _soft_replay_centered_pixel(pixel, average_color, bg,
-                    share, surface_is_heavier, centered,
-                    screen_tris, tiles, face_lo, face_hi, px, py, cx, cy, σ, γ,
-                    eps, use_relative_depth, m, background_logit, skip_uncovered,
-                    zero_weight, zero_color)
-            end
+        end
+        channels = _soft_equal_color_channels(average_color, bg)
+        if separated && any(channels) && !_soft_zero_tangent(share - _primal_value(share))
+            centered = _SoftCenteredFaces(_soft_primal_color(bg), _primal_value(total_weight), channels)
+            return _soft_replay_centered_pixel(pixel, average_color, bg,
+                share, surface_is_heavier, centered,
+                screen_tris, tiles, face_lo, face_hi, px, py, cx, cy, σ, γ,
+                eps, use_relative_depth, m, background_logit, skip_uncovered,
+                zero_weight, zero_color)
         end
     end
     return pixel
+end
+
+@noinline function _soft_absorbed_background_share(physical, denom, coverage, eps, surface_is_heavier)
+    # Mix the faces with the floor on the common coverage scale, then
+    # account for the separate physical background fraction B / denom.
+    # Keeping those shares separate retains the small depth tangents of B.
+    floor_denom = coverage + eps
+    floor_surface = _soft_depth_divide(coverage, floor_denom)
+    physical_share = _soft_depth_divide(physical, denom)
+    if surface_is_heavier
+        floor_background = _soft_depth_divide(eps, floor_denom)
+        return floor_background + physical_share * floor_surface
+    end
+    return (one(physical_share) - physical_share) * floor_surface
 end
 
 @inline function _soft_replay_centered_channel(pixel, average, bg, offset, base, signed_share)

@@ -56,6 +56,8 @@ Base.@kwdef struct SGOrdinaryWeightCase
     hdr::Bool = false
 end
 
+const SG_WEIGHT_TRIANGLE = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+
 function (case::SGOrdinaryWeightCase)(p)
     T = eltype(p)
     gamma = T(case.gamma)
@@ -72,11 +74,10 @@ function (case::SGOrdinaryWeightCase)(p)
         vertices = Vec3{T}[convert(Vec3{T}, v) for v in triangle]
         colors = [surface_color]
     else
-        triangle = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
         sigma = T(0.1)
         far_red = (T(case.gap) + p[1]) * gamma
         depths = case.flipped ? (far_red, zero(T)) : (zero(T), far_red)
-        vertices = [Vec3(T(v.x), T(v.y), depth) for depth in depths for v in triangle]
+        vertices = [Vec3(T(v.x), T(v.y), depth) for depth in depths for v in SG_WEIGHT_TRIANGLE]
         colors = case.flipped ? [surface_color, background_color] : [background_color, surface_color]
     end
     faces = [(3i - 2, 3i - 1, 3i) for i in eachindex(colors)]
@@ -110,6 +111,29 @@ end
         @test all(isapprox.(ForwardDiff.gradient(case, p), gradient; rtol=5e-12))
         @test all(isapprox.(reverse_gradient(case, p), gradient; rtol=5e-12))
     end
+end
+
+@testset "The physical background retains its depth derivative beside the floor" begin
+    case = SGOrdinaryWeightCase(; epsilon=1e-18, flipped=true, inverted=true)
+    background_sensitivity(phase) = ForwardDiff.derivative(
+        bg -> case([phase, zero(phase), bg]), zero(phase))
+
+    screen = map(v -> sg_screen(v, 8, 8), SG_WEIGHT_TRIANGLE)
+    distance = signed_distance_to_triangle(3.5, 3.5, screen[1].x, screen[1].y,
+        screen[2].x, screen[2].y, screen[3].x, screen[3].y)
+    coverage = sigmoid_approx(BigFloat(distance) / BigFloat(0.1))
+    decay = exp(-BigFloat(case.gap))
+    physical = exp(-inv(BigFloat(case.gamma)))
+    surface = coverage * (1 + decay)
+    floor = BigFloat(case.epsilon) * surface / (2coverage)
+    denominator = surface + physical + floor
+    # For equal face coverages, F = eps*S/C and dS/dphase = -coverage*decay.
+    # Differentiating (B + F)/(S + B + F) leaves -B*dS/dphase / denominator².
+    expected = Float64(physical * coverage * decay / denominator^2)
+    @test Float64(physical + floor) == Float64(floor) > 0.0
+    @test expected > 0.0
+    @test Float64(ForwardDiff.derivative(background_sensitivity, BigFloat(0))) ≈ expected rtol=5e-12
+    @test ForwardDiff.derivative(background_sensitivity, 0.0) ≈ expected rtol=5e-12
 end
 
 @testset "A subnormal floor retains its epsilon derivative" begin
