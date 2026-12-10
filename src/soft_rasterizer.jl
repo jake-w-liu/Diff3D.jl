@@ -588,6 +588,22 @@ end
      _primal_value(a.g) == _primal_value(b.g),
      _primal_value(a.b) == _primal_value(b.b))
 
+@inline _soft_varying_color_channels(screen_tris, count, bg) = (false, false, false)
+
+function _soft_varying_color_channels(screen_tris, count, bg::Color3{<:ForwardDiff.Dual})
+    background = _soft_primal_color(bg)
+    red = green = blue = false
+    @inbounds for i in 1:count
+        tri = screen_tris[i]
+        tri.valid || continue
+        red = red || _primal_value(tri.color.r) != background.r
+        green = green || _primal_value(tri.color.g) != background.g
+        blue = blue || _primal_value(tri.color.b) != background.b
+        red && green && blue && break
+    end
+    return red, green, blue
+end
+
 @inline function _soft_scaled_contrast(a, b, share)
     # Opposite HDR endpoints can overflow on subtraction before weighting.
     if signbit(_primal_value(a)) != signbit(_primal_value(b))
@@ -666,7 +682,7 @@ end
 @inline function _soft_pixel_color(screen_tris, tiles, n_screen_tris::Int,
                                    px::Int, py::Int, cx, cy, σ, γ, bg, eps,
                                    use_relative_depth::Bool, background_logit,
-                                   zero_weight, zero_color)
+                                   zero_weight, zero_color, varying_channels=(true, true, true))
     face_lo, face_hi = _soft_pixel_face_range(tiles, n_screen_tris, px, py)
     m = background_logit
     owner = 0
@@ -684,14 +700,14 @@ end
     end
 
     any_face || return bg
-    total_weight, coverage_sum, average_color, covering, reference, reference_owner, separated =
+    total_weight, coverage_sum, average_color, covering, reference, reference_owner =
         _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi, px, py,
             cx, cy, σ, γ, eps, use_relative_depth, m, background_logit,
             false, zero_weight, zero_color)
     skip_uncovered = covering > 0 && reference_owner != owner
     if skip_uncovered
         m = reference
-        total_weight, coverage_sum, average_color, _, _, _, separated =
+        total_weight, coverage_sum, average_color, _, _, _ =
             _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi,
                 px, py, cx, cy, σ, γ, eps, use_relative_depth, m,
                 background_logit, true, zero_weight, zero_color)
@@ -722,7 +738,14 @@ end
     pixel = _soft_weighted_lerp(_stable_color_lerp, average_color, bg, surface, background, denom)
     background_absorbed = physical_bg isa ForwardDiff.Dual && covering > 1 && !floor_only &&
                           _primal_value(background) == _primal_value(floor)
-    if separated || background_absorbed
+    channels = if physical_bg isa ForwardDiff.Dual && covering > 1
+        (varying_channels[1] && _primal_value(average_color.r) == _primal_value(bg.r),
+         varying_channels[2] && _primal_value(average_color.g) == _primal_value(bg.g),
+         varying_channels[3] && _primal_value(average_color.b) == _primal_value(bg.b))
+    else
+        (false, false, false)
+    end
+    if background_absorbed || any(channels)
         surface_is_heavier = _primal_value(surface) >= _primal_value(background)
         if background_absorbed
             share = _soft_absorbed_background_share(physical_bg, denom, coverage_sum, eps, surface_is_heavier)
@@ -732,8 +755,7 @@ end
         else
             share = _soft_depth_divide(surface_is_heavier ? background : surface, denom)
         end
-        channels = _soft_equal_color_channels(average_color, bg)
-        if separated && any(channels) && !_soft_zero_tangent(share - _primal_value(share))
+        if any(channels) && !_soft_zero_tangent(share - _primal_value(share))
             centered = _SoftCenteredFaces(_soft_primal_color(bg), _primal_value(total_weight), channels)
             return _soft_replay_centered_pixel(pixel, average_color, bg,
                 share, surface_is_heavier, centered,
@@ -768,9 +790,10 @@ end
         centered,
         screen_tris, tiles, face_lo, face_hi, px, py, cx, cy, σ, γ, eps,
         use_relative_depth, m, background_logit, skip_uncovered, zero_weight, zero_color)
-    _, _, offset, _, _, _, _ = _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi,
+    offset, separated = _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi,
         px, py, cx, cy, σ, γ, eps, use_relative_depth, m, background_logit,
         skip_uncovered, zero_weight, zero_color, centered)
+    separated || return pixel
     channels = centered.channels
     base = surface_is_heavier ? average : bg
     signed_share = surface_is_heavier ? -share : share
@@ -988,9 +1011,13 @@ end
         w = coverage * depth_weight
         next_weight = total_weight + w
         if centered !== nothing
-            fraction = _primal_value(w) / centered.total
+            weight = _primal_value(w)
+            fraction = weight / centered.total
             average_color += _soft_centered_contribution(_soft_primal_color(tri.color), centered.background,
                                                          fraction, centered.channels)
+            if weight > zero(weight) && (iszero(minimum_weight) || weight < minimum_weight)
+                minimum_weight = weight
+            end
         elseif iszero(_primal_value(total_weight))
             average_color = tri.color
             if use_relative_depth && w isa ForwardDiff.Dual
@@ -1011,19 +1038,14 @@ end
             average_color = _soft_weighted_lerp(_stable_color_lerp, average_color,
                                                tri.color, total_weight, w, next_weight)
         end
-        if centered === nothing && w isa ForwardDiff.Dual
-            weight = _primal_value(w)
-            if weight > zero(weight) && (iszero(minimum_weight) || weight < minimum_weight)
-                minimum_weight = weight
-            end
-        end
         total_weight = next_weight
         coverage_sum += coverage
     end
-    total = _primal_value(total_weight)
-    separated = !iszero(minimum_weight) && total + minimum_weight == total
-    return total_weight, coverage_sum, average_color, covering, reference,
-        reference_owner, separated
+    if centered !== nothing
+        separated = !iszero(minimum_weight) && centered.total + minimum_weight == centered.total
+        return average_color, separated
+    end
+    return total_weight, coverage_sum, average_color, covering, reference, reference_owner
 end
 
 # Image model at degeneracy. A triangle whose doubled screen area |A| is below
@@ -1137,15 +1159,16 @@ function _soft_render_pixels!(image::AbstractArray{T,3}, screen_tris, tiles,
                               eps, use_relative_depth::Bool, background_logit,
                               zero_weight, zero_color) where {T}
     chunks = _soft_column_chunks(T, W, H)
+    varying_channels = _soft_varying_color_channels(screen_tris, n_screen_tris, bg)
     if chunks <= 1
         _soft_render_columns!(image, 1:W, screen_tris, tiles, n_screen_tris, H,
                               σ, γ, bg, eps, use_relative_depth,
-                              background_logit, zero_weight, zero_color)
+                              background_logit, zero_weight, zero_color, varying_channels)
     else
         _soft_render_columns_parallel!(image, chunks, screen_tris, tiles,
                                        n_screen_tris, W, H, σ, γ, bg, eps,
                                        use_relative_depth, background_logit,
-                                       zero_weight, zero_color)
+                                       zero_weight, zero_color, varying_channels)
     end
     return image
 end
@@ -1172,26 +1195,26 @@ function _soft_render_columns!(image::AbstractArray{T,3}, columns, screen_tris,
                                tiles, n_screen_tris::Int, H::Int, σ, γ,
                                bg, eps, use_relative_depth::Bool,
                                background_logit, zero_weight,
-                               zero_color) where {T}
+                               zero_color, varying_channels) where {T}
     # One choice per block lets the compiler omit relative-weight arithmetic
     # and its tangent accumulators from the ordinary inner pixel loop.
     depth_mode = use_relative_depth ? Val(true) : Val(false)
     return _soft_render_columns!(image, columns, screen_tris, tiles, n_screen_tris,
                                  H, σ, γ, bg, eps, depth_mode, background_logit,
-                                 zero_weight, zero_color)
+                                 zero_weight, zero_color, varying_channels)
 end
 
 function _soft_render_columns!(image::AbstractArray{T,3}, columns, screen_tris,
                                tiles, n_screen_tris::Int, H::Int, σ, γ,
                                bg, eps, ::Val{Relative}, background_logit,
-                               zero_weight, zero_color) where {T,Relative}
+                               zero_weight, zero_color, varying_channels) where {T,Relative}
     for px in columns
         cx = _soft_pixel_center(T, px)
         for py in 1:H
             color = _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris, px, py,
                 cx, _soft_pixel_center(T, py),
                 σ, γ, bg, eps, Val(Relative), background_logit,
-                zero_weight, zero_color)
+                zero_weight, zero_color, varying_channels)
             image[py, px, 1] = color.r
             image[py, px, 2] = color.g
             image[py, px, 3] = color.b
@@ -1202,9 +1225,9 @@ end
 
 @inline function _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris,
         px, py, cx, cy, σ, γ, bg, eps, ::Val{Relative}, background_logit,
-        zero_weight, zero_color) where {Relative}
+        zero_weight, zero_color, varying_channels) where {Relative}
     return _soft_pixel_color(screen_tris, tiles, n_screen_tris, px, py, cx, cy,
-        σ, γ, bg, eps, Relative, background_logit, zero_weight, zero_color)
+        σ, γ, bg, eps, Relative, background_logit, zero_weight, zero_color, varying_channels)
 end
 
 @inline _soft_wide_depth_type(::Type) = BigFloat
@@ -1235,10 +1258,10 @@ end
 
 function _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris, px, py,
         cx::T, cy, σ, γ, bg, eps, ::Val{true}, background_logit,
-        zero_weight, zero_color) where {T<:ForwardDiff.Dual}
+        zero_weight, zero_color, varying_channels) where {T<:ForwardDiff.Dual}
     try
         color = _soft_pixel_color(screen_tris, tiles, n_screen_tris, px, py, cx, cy,
-            σ, γ, bg, eps, true, background_logit, zero_weight, zero_color)
+            σ, γ, bg, eps, true, background_logit, zero_weight, zero_color, varying_channels)
         _soft_color_derivatives_finite(color) && return color
     catch err
         err isa OverflowError || rethrow()
@@ -1299,14 +1322,14 @@ function _soft_render_columns_parallel!(image, chunks::Int, screen_tris, tiles,
                                         n_screen_tris::Int, W::Int, H::Int,
                                         σ, γ, bg, eps, use_relative_depth::Bool,
                                         background_logit, zero_weight,
-                                        zero_color)
+                                        zero_color, varying_channels=(false, false, false))
     @sync for chunk in 1:chunks
         first_column = div((chunk - 1) * W, chunks) + 1
         last_column = div(chunk * W, chunks)
         Threads.@spawn _soft_render_columns!(
             image, first_column:last_column, screen_tris, tiles,
             n_screen_tris, H, σ, γ, bg, eps, use_relative_depth,
-            background_logit, zero_weight, zero_color)
+            background_logit, zero_weight, zero_color, varying_channels)
     end
     return image
 end
