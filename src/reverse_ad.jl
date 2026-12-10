@@ -15,8 +15,9 @@
     ADVar
 
 Reverse-mode automatic-differentiation scalar used by [`reverse_gradient`](@ref)
-and [`reverse_value_gradient`](@ref). Its primal value and adjoint are
-`Float64`. Arithmetic, comparisons, and the elementary functions of Base
+and [`reverse_value_gradient`](@ref). Its primal value and returned gradients
+use `Float64`. Intermediate adjoints retain a wider exponent when needed.
+Arithmetic, comparisons, and the elementary functions of Base
 (including the trigonometric, hyperbolic, exponential, logarithmic, power,
 rounding, `fma`, `hypot`, `min`/`max`, `mod`/`rem` and `rem2pi` families) are
 recorded on a task-local tape while a gradient pass is active; other `Real`
@@ -44,6 +45,179 @@ mutable struct ADVar <: Real
         new(val, 0.0, p[1], p[2], a[1].dep | a[2].dep, a[1], a[2])
 end
 
+# A finite mantissa and separate binary exponent preserve a nonzero tangent
+# through a product or quotient outside Float64's range. Nonfinite mantissas
+# represent actual IEEE exceptions, never a saturated finite magnitude.
+struct _ADWide <: Real
+    parts::_FloatRepresentation{Float64}
+end
+
+@inline _ADWide(value::Float64) = _ADWide(isfinite(value) ?
+    _float_value_representation(value) : _FloatRepresentation(value, 0, true))
+Base.convert(::Type{_ADWide}, value::Union{Float64,Int}) = _ADWide(Float64(value))
+Base.promote_rule(::Type{_ADWide}, ::Type{Float64}) = _ADWide
+Base.zero(::Type{_ADWide}) = _ADWide(0.0)
+Base.zero(::_ADWide) = zero(_ADWide)
+Base.iszero(x::_ADWide) = !x.parts.nonzero
+Base.isfinite(x::_ADWide) = isfinite(x.parts.mantissa)
+Base.signbit(x::_ADWide) = signbit(x.parts.mantissa)
+Base.Float64(x::_ADWide) = _float_representation_value(x.parts)
+
+# Substitute a finite sign-bearing value only when arithmetic already has a
+# nonfinite operand or a zero denominator. A nonzero wide value must not round
+# to zero before multiplication by an actual infinity.
+@inline _ad_wide_class(x::_ADWide) = isfinite(x) && !iszero(x) ?
+    copysign(1.0, x.parts.mantissa) : x.parts.mantissa
+Base.:+(a::_ADWide, b::_ADWide) = _ADWide(isfinite(a) && isfinite(b) ?
+    _float_representation_add(a.parts, b.parts) :
+    _ADWide(_ad_wide_class(a) + _ad_wide_class(b)).parts)
+Base.:-(a::_ADWide) = _ADWide(_float_representation_negate(a.parts))
+Base.:-(a::_ADWide, b::_ADWide) = a + (-b)
+Base.:*(a::_ADWide, b::_ADWide) = _ADWide(isfinite(a) && isfinite(b) ?
+    _float_representation_multiply(a.parts, b.parts) :
+    _ADWide(_ad_wide_class(a) * _ad_wide_class(b)).parts)
+function Base.:/(a::_ADWide, b::_ADWide)
+    (isfinite(a) && isfinite(b) && !iszero(a) && !iszero(b)) ||
+        return _ADWide(_ad_wide_class(a) / _ad_wide_class(b))
+    mantissa, correction = frexp(a.parts.mantissa / b.parts.mantissa)
+    return _ADWide(_FloatRepresentation(
+        mantissa, a.parts.exponent - b.parts.exponent + correction, true))
+end
+Base.:<=(a::_ADWide, b::_ADWide) = isfinite(a) && isfinite(b) ?
+    (a - b).parts.mantissa <= 0.0 : _ad_wide_class(a) <= _ad_wide_class(b)
+Base.:>=(a::_ADWide, b::_ADWide) = b <= a
+
+for op in (:+, :-, :*, :/)
+    @eval begin
+        Base.$op(a::_ADWide, b::Union{Float64,Int}) = Base.$op(a, _ADWide(Float64(b)))
+        Base.$op(a::Union{Float64,Int}, b::_ADWide) = Base.$op(_ADWide(Float64(a)), b)
+    end
+end
+
+@inline _ad_preserve_range(value::Float64, a::Float64, b::Float64) =
+    (!isfinite(value) || abs(value) < floatmin(Float64)) &&
+    isfinite(a) && isfinite(b) && !iszero(a) && !iszero(b)
+
+@inline function _ad_times(a::Float64, b::Float64)
+    value = a * b
+    return _ad_preserve_range(value, a, b) ? _ADWide(a) * _ADWide(b) : value
+end
+@inline _ad_times(a, b) = a * b
+
+@inline function _ad_divided(a::Float64, b::Float64)
+    value = a / b
+    return _ad_preserve_range(value, a, b) ? _ADWide(a) / _ADWide(b) : value
+end
+@inline _ad_divided(a, b) = a / b
+
+@inline function _ad_plus(a::Float64, b::Float64)
+    value = a + b
+    return !isfinite(value) && isfinite(a) && isfinite(b) ? _ADWide(a) + _ADWide(b) : value
+end
+@inline _ad_plus(a, b) = a + b
+
+function _ad_wide_scale_decay(scale::_ADWide, value::Float64)
+    iszero(scale) && return scale
+    isfinite(scale) || return scale
+    decay = exp(value)
+    decay >= floatmin(Float64) && return scale * decay
+    ln2 = 0x1.62e42fefa39efp-1          # nearest Float64 to log(2)
+    ln2_tail = 0x1.abc9e3b39803fp-56     # residual of log(2) minus ln2
+    binary = value / ln2
+    # Add the seed exponent before applying the wider carrier's own range.
+    # Int128 also covers a decay exponent just below Int's lower endpoint
+    # whose product with a large positive seed still fits the carrier.
+    # Even the largest seed exponent cannot recover three times the carrier's
+    # lower bound. The margin allows for rounding of the binary logarithm.
+    binary < 3.0 * Float64(typemin(Int)) && return zero(_ADWide)
+    exponent = floor(Int128, binary)
+    n = Float64(exponent)
+    remainder = fma(-n, ln2_tail, fma(-n, ln2, value))
+    # At large |n| the rounded quotient need not be accurate to one integer.
+    # Reduce its small residual before forming the exponential mantissa.
+    shift = floor(Int, remainder / ln2)
+    reduced = fma(-Float64(shift), ln2_tail, fma(-Float64(shift), ln2, remainder))
+    mantissa, correction = frexp(scale.parts.mantissa * exp(reduced))
+    combined = Int128(scale.parts.exponent) + exponent + shift + correction
+    combined < typemin(Int) && return zero(_ADWide)
+    return _ADWide(_FloatRepresentation(mantissa, combined, true))
+end
+
+const _ADPartialPair = Tuple{_ADWide,_ADWide}
+
+# The two side tables are allocated only for a pass that encounters extended
+# values. Keeping them per pass preserves task-local nesting and the node size.
+mutable struct _ADRangeState
+    partials::Union{Nothing,IdDict{ADVar,_ADPartialPair}}
+    adjoints::Union{Nothing,IdDict{ADVar,_ADWide}}
+end
+_ADRangeState() = _ADRangeState(nothing, nothing)
+
+@inline function _ad_adjoint(state::_ADRangeState, node::ADVar)
+    wide = state.adjoints
+    wide === nothing && return node.adj
+    value = get(wide, node, nothing)
+    return value === nothing ? node.adj : value
+end
+
+@inline _ad_as_wide(x::_ADWide) = x
+@inline _ad_as_wide(x::Real) = _ADWide(Float64(x))
+
+function _ad_store_adjoint!(state::_ADRangeState, node::ADVar, value::_ADWide)
+    rounded = Float64(value)
+    node.adj = rounded
+    if !isfinite(value) || iszero(value) || (isfinite(rounded) && abs(rounded) >= floatmin(Float64))
+        state.adjoints === nothing || delete!(state.adjoints, node)
+    else
+        state.adjoints === nothing && (state.adjoints = IdDict{ADVar,_ADWide}())
+        state.adjoints[node] = value
+    end
+    return nothing
+end
+
+@inline function _ad_add_adjoint!(state::_ADRangeState, node::ADVar, value::Float64)
+    current = _ad_adjoint(state, node)
+    if current isa Float64
+        combined = current + value
+        if isfinite(combined) || !isfinite(current) || !isfinite(value)
+            node.adj = combined
+            return nothing
+        end
+    end
+    return _ad_store_adjoint!(state, node, _ad_as_wide(current) + _ADWide(value))
+end
+
+@inline function _ad_add_adjoint!(state::_ADRangeState, node::ADVar, value::_ADWide)
+    return _ad_store_adjoint!(state, node, _ad_as_wide(_ad_adjoint(state, node)) + value)
+end
+
+@noinline function _ad_range_edge!(state::_ADRangeState, parent::ADVar, adjoint, partial)
+    return _ad_add_adjoint!(state, parent, _ad_times(adjoint, partial))
+end
+
+@inline function _ad_float_edge!(state::_ADRangeState, parent::ADVar,
+                                 adjoint::Float64, partial::Float64)
+    product = adjoint * partial
+    combined = parent.adj + product
+    if isfinite(combined) && (abs(product) >= floatmin(Float64) || iszero(partial))
+        parent.adj = combined
+        return true
+    end
+    _ad_range_edge!(state, parent, adjoint, partial)
+    return false
+end
+
+@noinline function _ad_range_node!(state::_ADRangeState, node::ADVar)
+    a = _ad_adjoint(state, node)
+    iszero(a) && return nothing
+    wide = state.partials
+    partials = wide === nothing ? nothing : get(wide, node, nothing)
+    p1, p2 = partials === nothing ? (node.p1, node.p2) : partials
+    _ad_range_edge!(state, node.a1, a, p1)
+    isdefined(node, :a2) && _ad_range_edge!(state, node.a2, a, p2)
+    return nothing
+end
+
 @inline _primal_value(value::ADVar) = value.val
 # Pixel centres are constants; keep them off the reverse tape.
 @inline _soft_pixel_center(::Type{ADVar}, index::Int) = Float64(index) - 0.5
@@ -62,6 +236,7 @@ struct _ADTapeState
     stack::Vector{Vector{ADVar}}
     spare::Vector{Vector{ADVar}}
     pullbacks::Vector{Vector{Pair{Int,Any}}}
+    ranges::Vector{_ADRangeState}
 end
 
 const _AD_SPARE_TAPES = 2
@@ -72,7 +247,7 @@ function _ad_tape_state()
     state = get(tls, :diff3d_ad_tape_state, nothing)
     if state === nothing
         state = _ADTapeState(Vector{ADVar}[], Vector{ADVar}[],
-                             Vector{Pair{Int,Any}}[])
+                             Vector{Pair{Int,Any}}[], _ADRangeState[])
         tls[:diff3d_ad_tape_state] = state
     end
     return state::_ADTapeState
@@ -96,9 +271,23 @@ function _ad_release_tape!(state::_ADTapeState, tape::Vector{ADVar})
 end
 
 @inline function _ad_record(val::Float64, args::Tuple, partials::Tuple)
+    any(p -> p isa _ADWide, partials) && return _ad_record_wide(val, args, partials)
     v = ADVar(val, args, partials)
     stack = _ad_tape_stack()
     isempty(stack) || push!(@inbounds(stack[end]), v)   # record only while a gradient pass is active
+    return v
+end
+
+@noinline function _ad_record_wide(val::Float64, args::Tuple, partials::Tuple)
+    v = ADVar(val, args, map(Float64, partials))
+    state = _ad_tape_state()
+    if !isempty(state.stack)
+        push!(state.stack[end], v)
+        range = state.ranges[end]
+        range.partials === nothing && (range.partials = IdDict{ADVar,_ADPartialPair}())
+        p2 = length(partials) == 2 ? _ad_as_wide(partials[2]) : zero(_ADWide)
+        range.partials[v] = (_ad_as_wide(partials[1]), p2)
+    end
     return v
 end
 
@@ -117,10 +306,10 @@ end
 
 # Register a fused operation's pullback on the active tape. Its outputs must be
 # leaves recorded immediately before this call, after all of its inputs. The
-# backward sweep calls `pullback(tape)` once every node recorded after the
+# backward sweep calls `pullback(tape, range)` once every node recorded after the
 # outputs has propagated its adjoint and before any node at or below the last
-# output is visited; the pullback reads the outputs' adjoints from `tape` and
-# adds the input adjoints directly to their `adj` fields. It must not record.
+# output is visited. The pullback uses `_ad_adjoint` and `_ad_add_adjoint!` to
+# keep the range of its outputs and inputs. It must not record.
 function _ad_record_pullback!(pullback)
     state = _ad_tape_state()
     isempty(state.stack) && return nothing
@@ -196,19 +385,20 @@ function Base.:/(a::ADVar, b::ADVar)
     if a === b && isfinite(a.val) && !iszero(a.val)
         return _ad_record(quotient, (a,), (0.0,))
     end
-    inv_b = 1.0 / b.val
+    inv_b = _ad_divided(1.0, b.val)
     # Form ∂(a/b)/∂b as -(a/b)/b.  Computing -a/(b*b) first can
     # overflow or underflow `b*b` even when the derivative is representable.
-    _ad_record(quotient, (a, b), (inv_b, -quotient / b.val))
+    coefficient = _ad_divided(_ad_divided(-a.val, b.val), b.val)
+    _ad_record(quotient, (a, b), (inv_b, coefficient))
 end
 function Base.:/(a::ADVar, b::Real)
     bf = Float64(b)
-    _ad_record(a.val / bf, (a,), (1.0 / bf,))
+    _ad_record(a.val / bf, (a,), (_ad_divided(1.0, bf),))
 end
 function Base.:/(a::Real, b::ADVar)
     af = Float64(a)
     quotient = af / b.val
-    _ad_record(quotient, (b,), (-quotient / b.val,))
+    _ad_record(quotient, (b,), (_ad_divided(_ad_divided(-af, b.val), b.val),))
 end
 
 # ---- powers ----
@@ -339,7 +529,7 @@ Base.literal_pow(::typeof(^), a::ADVar, ::Val{p}) where {p} = a^p
 
 # ---- elementary functions ----
 Base.exp(a::ADVar)  = (e = exp(a.val); _ad_record(e, (a,), (e,)))
-Base.log(a::ADVar)  = _ad_record(log(a.val), (a,), (1.0 / a.val,))
+Base.log(a::ADVar)  = _ad_record(log(a.val), (a,), (_ad_divided(1.0, a.val),))
 Base.sqrt(a::ADVar) = (s = sqrt(a.val); _ad_record(s, (a,), (0.5 / s,)))
 Base.abs(a::ADVar)  = _ad_record(abs(a.val), (a,), (a.val < 0 ? -1.0 : 1.0,))
 Base.sin(a::ADVar)  = _ad_record(sin(a.val), (a,), (cos(a.val),))
@@ -382,8 +572,8 @@ function _atan2_partials(y::Float64, x::Float64)
     scaled_x = x / scale
     scaled_y = y / scale
     denominator = scaled_x * scaled_x + scaled_y * scaled_y
-    return (scaled_x / denominator / scale,
-            -scaled_y / denominator / scale)
+    return (_ad_divided(scaled_x / denominator, scale),
+            _ad_divided(-scaled_y / denominator, scale))
 end
 
 function Base.atan(y::ADVar, x::ADVar)
@@ -682,8 +872,10 @@ function _reverse_value_gradient(f, x::AbstractVector{<:Real})
     n = length(x)
     tape = _ad_acquire_tape!(state, n)
     pullbacks = Pair{Int,Any}[]
+    range = _ADRangeState()
     push!(stack, tape)                    # this pass records onto its own tape
     push!(state.pullbacks, pullbacks)
+    push!(state.ranges, range)
     try
         inputs = Vector{ADVar}(undef, n)
         input_index = 1
@@ -701,31 +893,39 @@ function _reverse_value_gradient(f, x::AbstractVector{<:Real})
         next_pullback = length(pullbacks)
         @inbounds for k in length(tape):-1:1
             while next_pullback > 0 && pullbacks[next_pullback].first >= k
-                pullbacks[next_pullback].second(tape)
+                pullbacks[next_pullback].second(tape, range)
                 next_pullback -= 1
             end
             v = tape[k]
-            a = v.adj
-            (a == 0.0 || !isdefined(v, :a1)) && continue
-            first_parent = v.a1
-            first_parent.adj += a * v.p1
-            if isdefined(v, :a2)
-                second_parent = v.a2
-                second_parent.adj += a * v.p2
+            isdefined(v, :a1) || continue
+            if range.partials === nothing && range.adjoints === nothing
+                a = v.adj
+                iszero(a) && continue
+                first_ordinary = _ad_float_edge!(range, v.a1, a, v.p1)
+                if isdefined(v, :a2)
+                    if first_ordinary
+                        _ad_float_edge!(range, v.a2, a, v.p2)
+                    else
+                        _ad_range_edge!(range, v.a2, a, v.p2)
+                    end
+                end
+            else
+                _ad_range_node!(range, v)
             end
         end
         while next_pullback > 0
-            @inbounds pullbacks[next_pullback].second(tape)
+            @inbounds pullbacks[next_pullback].second(tape, range)
             next_pullback -= 1
         end
         grad = Vector{Float64}(undef, n)
         @inbounds for i in 1:n
-            grad[i] = inputs[i].adj
+            grad[i] = Float64(_ad_adjoint(range, inputs[i]))
         end
         return (Float64(y.val), grad)
     finally
         pop!(stack)                       # always release this pass's tape
         pop!(state.pullbacks)             # and the fused pullbacks it holds
+        pop!(state.ranges)
         empty!(pullbacks)
         _ad_release_tape!(state, tape)
     end

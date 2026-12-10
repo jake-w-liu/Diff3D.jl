@@ -62,6 +62,100 @@ using LinearAlgebra: LinearAlgebra, lmul!, mul!
     @test flags == [false, false]
 end
 
+@testset "Reverse adjoints retain their exponent through scale changes" begin
+    γ = 1e-310
+    identity_scale(p) = (p[1] * γ) / γ
+    overflow_then_scale(p) = ((p[1] * 1e-300) * 1e200) * 1e200
+    underflow_then_scale(p) = ((p[1] * 1e300) * 1e-200) * 1e-200
+    function cancelling_sum(p)
+        z = p[1] * 1e-300
+        negative = -(z * 1e308)
+        return z * 1e308 + z * 1e308 + negative
+    end
+    @test reverse_gradient(identity_scale, [0.0]) ≈ [1.0] rtol=2e-15
+    @test reverse_gradient(overflow_then_scale, [0.0]) ≈ [1e100] rtol=2e-15
+    @test reverse_gradient(underflow_then_scale, [1.0]) ≈ [1e-100] rtol=2e-15
+    @test reverse_gradient(cancelling_sum, [0.0]) ≈ [1e8] rtol=2e-15
+    @test reverse_gradient(p -> sqrt(p[1]), [0.0]) == [Inf]
+
+    largest_exponent = typemax(Int)
+    seed = Diff3D._ADWide(Diff3D._FloatRepresentation(0.75, largest_exponent, true))
+    log_decay = -Float64(largest_exponent) * log(2.0)
+    expected = setprecision(BigFloat, 256) do
+        Float64(BigFloat(0.75) * exp(BigFloat(log_decay) + largest_exponent * log(BigFloat(2))))
+    end
+    @test Float64(Diff3D._ad_wide_scale_decay(seed, log_decay)) ≈ expected rtol=2e-12
+
+    for (loss, baseline) in ((loss_l1, 0.5), (loss_mse, 0.25))
+        target = zeros(1, 1, 1)
+        objective(p) = ((loss(reshape([0.5 + p[1] * 1e-300], 1, 1, 1), target) -
+                         baseline) * 1e200) * 1e200
+        @test reverse_gradient(objective, [0.0]) ≈ [1e100] rtol=2e-15
+    end
+
+    nested(p) = identity_scale(p) * only(reverse_gradient(identity_scale, [p[1].val]))
+    @test reverse_gradient(nested, [0.0]) ≈ [1.0] rtol=2e-15
+    @test_throws ErrorException reverse_gradient([0.0]) do p
+        identity_scale(p)
+        error("stop after recording a wide partial")
+    end
+    state = Diff3D._ad_tape_state()
+    @test isempty(state.stack) && isempty(state.pullbacks) && isempty(state.ranges)
+    @test reverse_gradient(identity_scale, [0.0]) ≈ [1.0] rtol=2e-15
+end
+
+@testset "Soft pixel pullbacks keep extended depth and seed adjoints" begin
+    function pixel(p, gamma, shift; offset=0, red=1.0)
+        T = eltype(p)
+        flat = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+        z = T(offset) + p[1] * shift
+        vertices = Vec3{T}[Vec3(T(v.x), T(v.y), face == 1 ? zero(T) : z)
+                            for face in 1:2 for v in flat]
+        colors = [Color3(red, 0.0, 0.0), Color3(0.0, 0.0, 1.0)]
+        config = SoftRasterizerConfig(sigma=0.1, gamma=gamma)
+        return soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4(), 8, 8, config)[4, 4, 1]
+    end
+    p = [0.0]
+    γ = 1e-310
+    reparameterized(q) = pixel(q, γ, γ)
+    reference = ForwardDiff.gradient(reparameterized, p)
+    @test only(reference) ≈ 0.25 rtol=1e-7
+    @test reverse_gradient(reparameterized, p) ≈ reference rtol=2e-13
+
+    ordinary(q) = pixel(q, 0.1, γ)
+    baseline = ordinary(p)
+    scaled(q) = ((ordinary(q) - baseline) * 1e200) * 1e200
+    @test reverse_gradient(scaled, p) ≈ ForwardDiff.gradient(scaled, p) rtol=1e-12
+
+    tail(q) = pixel(q, eltype(q)(γ), γ; offset=800e-310)
+    tail_baseline = tail(p)
+    scaled_tail(q) = ((tail(q) - tail_baseline) * 1e200) * 1e200
+    tail_reference = setprecision(BigFloat, 256) do
+        Float64.(ForwardDiff.gradient(scaled_tail, BigFloat.(p)))
+    end
+    @test only(tail_reference) > 0
+    @test reverse_gradient(scaled_tail, p) ≈ tail_reference rtol=1e-11
+
+    far(q) = pixel(q, γ, γ; offset=0.01)
+    far_baseline = far(p)
+    scaled_far(q) = ((far(q) - far_baseline) * 1e200) * 1e200
+    @test reverse_gradient(scaled_far, p) == ForwardDiff.gradient(scaled_far, p) == [0.0]
+
+    hdr(q) = pixel(q, 0.1, 1e-300; red=1e200)
+    hdr_baseline = hdr(p)
+    hdr_objective(q) = (hdr(q) - hdr_baseline) * 1e200
+    hdr_reference = ForwardDiff.gradient(hdr_objective, p)
+    @test all(isfinite, hdr_reference) && only(hdr_reference) > 0
+    @test reverse_gradient(hdr_objective, p) ≈ hdr_reference rtol=1e-12
+
+    dim(q) = pixel(q, 0.1, 1e300; red=1e-250)
+    dim_baseline = dim(p)
+    dim_objective(q) = (dim(q) - dim_baseline) * 1e-100
+    dim_reference = ForwardDiff.gradient(dim_objective, p)
+    @test all(isfinite, dim_reference) && only(dim_reference) > 0
+    @test reverse_gradient(dim_objective, p) ≈ dim_reference rtol=1e-12
+end
+
 @testset "ADVar promotes with BigFloat" begin
     # Base's promote_rule(BigFloat, <:Real) = BigFloat used to disagree with
     # promote_rule(ADVar, <:Real) = ADVar and recurse until the stack overflowed.

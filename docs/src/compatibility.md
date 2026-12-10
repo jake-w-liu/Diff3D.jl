@@ -201,11 +201,10 @@ Use `view_matrix_from_params` and `projection_matrix_from_params` for
 differentiated camera parameters.
 
 ForwardDiff operates through scalar-type-preserving math and soft rendering.
-The built-in reverse engine uses `ADVar`, whose primal values and adjoints are
-`Float64`. It is not an arbitrary-precision reverse engine. `BigFloat` can be
-used by the generic numerical paths covered by their API documentation; it does
-not turn the entire scene, browser, or reverse pipeline into a high-precision
-renderer.
+The built-in reverse engine uses `Float64` primal values and returns `Float64`
+gradients. It stores intermediate adjoints with an extended exponent when a
+value would overflow or underflow. The generic numerical paths that document
+`BigFloat` support can also retain more precision in their arithmetic.
 
 Keep integer face indices and topology fixed when differentiating a soft image.
 Discrete changes such as topology, LOD selection, indexing, and hard clipping

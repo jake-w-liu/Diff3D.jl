@@ -200,9 +200,9 @@ end
 # are those of the Float64 renderer.
 # ==========================================================================
 
-@inline _soft_ad_add!(target::ADVar, value::Float64) =
-    (iszero(value) || (target.adj += value); nothing)
-@inline _soft_ad_add!(::Real, ::Float64) = nothing
+@inline _soft_ad_add!(range, target::ADVar, value) =
+    (iszero(value) || _ad_add_adjoint!(range, target, value); nothing)
+@inline _soft_ad_add!(range, ::Real, value) = nothing
 
 @inline _soft_primal_triangle(t::_SoftScreenTriangle{ADVar}) =
     _SoftScreenTriangle{Float64}(
@@ -324,13 +324,17 @@ end
 # A = edge_function(s1, s2, s3) = (x3 - x1)(y2 - y1) - (y3 - y1)(x2 - x1).
 @inline function _soft_ad_fade_pullback!(acc, scalars, fi::Int,
                                          tri::_SoftScreenTriangle{Float64},
-                                         ε::Float64, fade_bar::Float64)
+                                         ε::Float64, fade_bar)
     area = tri.area
     t = abs(area) / ε
     t_bar = fade_bar * (6.0 * t * (1.0 - t))
     iszero(t_bar) && return nothing
     area_bar = (area < 0 ? -t_bar : t_bar) / ε
     scalars.eps -= t_bar * (t / ε)
+    return _soft_ad_area_pullback!(acc, fi, tri, area_bar)
+end
+
+@inline function _soft_ad_area_pullback!(acc, fi::Int, tri, area_bar)
     x1 = tri.s1.x; y1 = tri.s1.y
     x2 = tri.s2.x; y2 = tri.s2.y
     x3 = tri.s3.x; y3 = tri.s3.y
@@ -350,12 +354,54 @@ end
 @inline function _soft_relative_weight_state(nearest::Float64, depth::Float64,
                                              gamma::Float64)
     delta = depth - nearest
-    iszero(delta) && return 1.0, 0.0, false
     scaled = delta / gamma
     isfinite(scaled) || return 0.0, scaled, false
     weight = exp(-scaled)
     iszero(weight) && return 0.0, scaled, false
     return weight, scaled, true
+end
+
+@inline _soft_ad_project_color(c, gr, gg, gb) = gr * c.r + gg * c.g + gb * c.b
+
+@inline function _soft_ad_color_difference(a, b, gr::Float64, gg::Float64, gb::Float64)
+    dr, dg, db = a.r - b.r, a.g - b.g, a.b - b.b
+    pr, pg, pb = gr * dr, gg * dg, gb * db
+    difference = pr + pg + pb
+    if !isfinite(difference) || _ad_preserve_range(pr, gr, dr) ||
+       _ad_preserve_range(pg, gg, dg) || _ad_preserve_range(pb, gb, db)
+        return nothing
+    end
+    return difference
+end
+
+@inline _soft_ad_color_difference(a, b, gr::_ADWide, gg::_ADWide, gb::_ADWide) =
+    gr * (_ADWide(a.r) - b.r) + gg * (_ADWide(a.g) - b.g) + gb * (_ADWide(a.b) - b.b)
+
+@inline _soft_ad_decay_term(delta, gamma, factors, power, divisor) =
+    _soft_decay_term(delta, gamma, factors, power, divisor)
+
+function _soft_ad_decay_term(delta::Float64, gamma::Float64,
+                             factors::Tuple{_ADWide,Vararg{Float64}},
+                             power::Int, divisor::Float64)
+    scaled = delta / gamma
+    (!isfinite(scaled) || any(iszero, factors)) && return zero(_ADWide)
+    result = first(factors)
+    for factor in Base.tail(factors)
+        result *= factor
+    end
+    for _ in 1:power
+        result /= gamma
+    end
+    return _ad_wide_scale_decay(result / divisor, -scaled)
+end
+
+@inline function _soft_screen_depth(a::ADVar, b::ADVar, c::ADVar)
+    # Keep the scaled mean's primal rounding and record the linear derivative
+    # directly. Rescaling by a subnormal depth otherwise records 1 / scale
+    # before that factor can cancel in the pullback.
+    value = _mean3_scaled(a.val, b.val, c.val)
+    pair = _ad_record(value, (a, b), (1.0 / 3.0, 1.0 / 3.0))
+    return _ad_record(value, (pair, c), (1.0, 1.0 / 3.0))
 end
 
 @inline function _soft_sigmoid_derivative(x::Float64)
@@ -374,15 +420,20 @@ end
     color_diff * ((depth_weight * δ) / denom) +
     floor_bar * ((depth_weight * δ) / total - δ / coverage_sum)
 
-mutable struct _SoftADScalarAdjoints
-    sigma::Float64
-    gamma::Float64
-    eps::Float64
-    background_logit::Float64
-    bg_r::Float64
-    bg_g::Float64
-    bg_b::Float64
+mutable struct _SoftADScalarAdjoints{T}
+    sigma::T
+    gamma::T
+    gamma_tail::T
+    eps::T
+    background_logit::T
+    bg_r::T
+    bg_g::T
+    bg_b::T
 end
+
+@inline _soft_ad_scalars_finite(s::_SoftADScalarAdjoints) =
+    all(isfinite, (s.sigma, s.gamma, s.gamma_tail, s.eps, s.background_logit,
+                   s.bg_r, s.bg_g, s.bg_b))
 
 struct _SoftADPixelPullback{S,G,L}
     primal::Vector{_SoftScreenTriangle{Float64}}
@@ -409,20 +460,33 @@ function _soft_max_candidates(tiles, n_screen_tris::Int)
     return longest
 end
 
-function (pullback::_SoftADPixelPullback)(tape::Vector{ADVar})
+function (pullback::_SoftADPixelPullback)(tape::Vector{ADVar}, range::_ADRangeState)
+    if range.adjoints === nothing || isempty(range.adjoints)
+        return _soft_ad_pullback!(Float64, pullback, tape, range)
+    end
+    return _soft_ad_pullback!(_ADWide, pullback, tape, range)
+end
+
+@inline _soft_ad_seed(::Type{Float64}, range, node::ADVar) = node.adj
+@inline _soft_ad_seed(::Type{_ADWide}, range, node::ADVar) = _ad_as_wide(_ad_adjoint(range, node))
+
+function _soft_ad_pullback!(::Type{T}, pullback::_SoftADPixelPullback,
+                            tape::Vector{ADVar}, range::_ADRangeState) where {T}
     primal = pullback.primal
     n = length(primal)
     tiles = pullback.tiles
     use_relative = pullback.use_relative_depth
     σ = Float64(_primal_value(pullback.sigma))
     γ = Float64(_primal_value(pullback.gamma))
-    inv_γ = 1.0 / γ
     ε = pullback.eps.val
     bg = Color3(pullback.bg.r.val, pullback.bg.g.val, pullback.bg.b.val)
     background_logit = pullback.background_logit.val
-    # Per triangle: d/d(s1x, s1y, s2x, s2y, s3x, s3y, r, g, b, logit or depth).
-    acc = zeros(Float64, 10, n)
-    scalars = _SoftADScalarAdjoints(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    # Per triangle: six projected coordinates, RGB, and the logit or
+    # relative depth numerator. The extra relative-only row holds direct
+    # derivatives from weights whose primal value rounded to zero.
+    acc = zeros(T, use_relative ? 11 : 10, n)
+    z = zero(T)
+    scalars = _SoftADScalarAdjoints(z, z, z, z, z, z, z, z)
     capacity = _soft_max_candidates(tiles, n)
     faces = Vector{Int}(undef, capacity)
     xs = Vector{Float64}(undef, capacity)
@@ -434,41 +498,54 @@ function (pullback::_SoftADPixelPullback)(tape::Vector{ADVar})
     gamma_is_ad = pullback.gamma isa ADVar
     position = pullback.first_output
     @inbounds for py in 1:pullback.height, px in 1:pullback.width
-        g_r = tape[position].adj
-        g_g = tape[position + 1].adj
-        g_b = tape[position + 2].adj
+        g_r = _soft_ad_seed(T, range, tape[position])
+        g_g = _soft_ad_seed(T, range, tape[position + 1])
+        g_b = _soft_ad_seed(T, range, tape[position + 2])
         position += 3
         (iszero(g_r) && iszero(g_g) && iszero(g_b)) && continue
-        _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
+        needs_range = _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
             depth_weights, weights, distance_grads, primal, tiles, n,
-            px, py, g_r, g_g, g_b, σ, γ, inv_γ, ε, bg, background_logit,
+            px, py, g_r, g_g, g_b, σ, γ, ε, bg, background_logit,
             use_relative, gamma_is_ad)
+        needs_range === true && return _soft_ad_pullback!(_ADWide, pullback, tape, range)
+    end
+    # A finite seed and finite HDR colors can overflow when projected onto
+    # each other. No tape adjoints have been changed yet: reevaluate the same
+    # pullback in the wider exponent before committing its input adjoints.
+    if T === Float64 && (!all(isfinite, acc) || !_soft_ad_scalars_finite(scalars))
+        return _soft_ad_pullback!(_ADWide, pullback, tape, range)
     end
     triangles = pullback.triangles
     @inbounds for fi in 1:n
         t = triangles[fi]
-        _soft_ad_add!(t.s1.x, acc[1, fi]); _soft_ad_add!(t.s1.y, acc[2, fi])
-        _soft_ad_add!(t.s2.x, acc[3, fi]); _soft_ad_add!(t.s2.y, acc[4, fi])
-        _soft_ad_add!(t.s3.x, acc[5, fi]); _soft_ad_add!(t.s3.y, acc[6, fi])
-        _soft_ad_add!(t.color.r, acc[7, fi])
-        _soft_ad_add!(t.color.g, acc[8, fi])
-        _soft_ad_add!(t.color.b, acc[9, fi])
-        _soft_ad_add!(use_relative ? t.depth : t.logit, acc[10, fi])
+        _soft_ad_add!(range, t.s1.x, acc[1, fi]); _soft_ad_add!(range, t.s1.y, acc[2, fi])
+        _soft_ad_add!(range, t.s2.x, acc[3, fi]); _soft_ad_add!(range, t.s2.y, acc[4, fi])
+        _soft_ad_add!(range, t.s3.x, acc[5, fi]); _soft_ad_add!(range, t.s3.y, acc[6, fi])
+        _soft_ad_add!(range, t.color.r, acc[7, fi])
+        _soft_ad_add!(range, t.color.g, acc[8, fi])
+        _soft_ad_add!(range, t.color.b, acc[9, fi])
+        if use_relative
+            depth_bar = _ad_plus(_ad_divided(acc[10, fi], γ), acc[11, fi])
+            _soft_ad_add!(range, t.depth, depth_bar)
+        else
+            _soft_ad_add!(range, t.logit, acc[10, fi])
+        end
     end
-    _soft_ad_add!(pullback.sigma, scalars.sigma)
-    _soft_ad_add!(pullback.gamma, scalars.gamma)
-    _soft_ad_add!(pullback.eps, scalars.eps)
-    _soft_ad_add!(pullback.background_logit, scalars.background_logit)
-    _soft_ad_add!(pullback.bg.r, scalars.bg_r)
-    _soft_ad_add!(pullback.bg.g, scalars.bg_g)
-    _soft_ad_add!(pullback.bg.b, scalars.bg_b)
+    gamma_bar = use_relative ? _ad_plus(_ad_divided(scalars.gamma, γ), scalars.gamma_tail) : scalars.gamma
+    _soft_ad_add!(range, pullback.sigma, scalars.sigma)
+    _soft_ad_add!(range, pullback.gamma, gamma_bar)
+    _soft_ad_add!(range, pullback.eps, scalars.eps)
+    _soft_ad_add!(range, pullback.background_logit, scalars.background_logit)
+    _soft_ad_add!(range, pullback.bg.r, scalars.bg_r)
+    _soft_ad_add!(range, pullback.bg.g, scalars.bg_g)
+    _soft_ad_add!(range, pullback.bg.b, scalars.bg_b)
     return nothing
 end
 
 function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         depth_weights, weights, distance_grads, primal, tiles, n::Int,
-        px::Int, py::Int, g_r::Float64, g_g::Float64, g_b::Float64,
-        σ::Float64, γ::Float64, inv_γ::Float64, ε::Float64,
+        px::Int, py::Int, g_r, g_g, g_b,
+        σ::Float64, γ::Float64, ε::Float64,
         bg::Color3{Float64}, background_logit::Float64,
         use_relative::Bool, gamma_is_ad::Bool)
     cx = _soft_pixel_center(Float64, px)
@@ -524,7 +601,7 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         w = coverage * depth_weight
         next_total = total + w
         average = iszero(total) ? tri.color :
-            _stable_color_lerp(average, tri.color, w / next_total)
+            _soft_weighted_lerp(_stable_color_lerp, average, tri.color, total, w, next_total)
         total = next_total
         coverage_sum += coverage
         count += 1
@@ -559,7 +636,7 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
             w = coverage * depth_weight
             next_total = total + w
             average = iszero(total) ? tri.color :
-                _stable_color_lerp(average, tri.color, w / next_total)
+                _soft_weighted_lerp(_stable_color_lerp, average, tri.color, total, w, next_total)
             total = next_total
             coverage_sum += coverage
             kept += 1
@@ -580,6 +657,12 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         scalars.bg_r += g_r; scalars.bg_g += g_g; scalars.bg_b += g_b
         return nothing
     end
+    if _soft_needs_effective_weights(total)
+        return _soft_ad_effective_pixel_pullback!(acc, scalars, faces, xs,
+            coverages, faded, depth_weights, weights, distance_grads, primal,
+            count, covering, m, owner, g_r, g_g, g_b, σ, γ, ε, bg,
+            background_logit, use_relative, gamma_is_ad)
+    end
     bg_weight, bg_scaled, bg_varies = use_relative ?
         _soft_relative_weight_state(m, 1.0, γ) :
         (exp(background_logit - m), 0.0, true)
@@ -588,14 +671,38 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
     multi = covering > 1
     w_bg = bg_weight + (multi ? ε * (total / coverage_sum) : ε)
     denom = total + w_bg
-    color = _stable_color_lerp(average, bg, w_bg / denom)
+    color, surface_share, bg_share = if multi && iszero(bg_weight)
+        scale = coverage_sum + ε
+        (_soft_weighted_lerp(_stable_color_lerp, average, bg, coverage_sum, ε, scale),
+         coverage_sum / scale, ε / scale)
+    else
+        interpolated = count == 1 ? average :
+            _soft_weighted_lerp(_stable_color_lerp, average, bg, total, w_bg, denom)
+        (interpolated, total / denom, w_bg / denom)
+    end
     # Pixel P = (Σ w_f col_f + w_bg bg) / denom:  dP/dcol_f = w_f/denom,
     # dP/dw_f = (col_f - P)/denom, dP/dbg = w_bg/denom, dP/dw_bg = (bg - P)/denom.
-    bg_share = w_bg / denom
     scalars.bg_r += g_r * bg_share
     scalars.bg_g += g_g * bg_share
     scalars.bg_b += g_b * bg_share
-    bg_diff = g_r * (bg.r - color.r) + g_g * (bg.g - color.g) + g_b * (bg.b - color.b)
+    bg_average_diff = _soft_ad_color_difference(bg, average, g_r, g_g, g_b)
+    bg_average_diff === nothing && return true
+    centered_diff = zero(g_r)
+    if multi
+        matching = _soft_equal_color_channels(average, bg)
+        channels = (matching[1] && !iszero(g_r), matching[2] && !iszero(g_g),
+                    matching[3] && !iszero(g_b))
+        if any(channels) && _soft_ad_has_separated_weight(weights, count, total)
+            correction = _soft_ad_centered_difference(primal, faces, weights, count,
+                total, bg, channels, g_r, g_g, g_b)
+            correction === nothing && return true
+            centered_diff = correction
+            bg_average_diff += centered_diff
+        end
+    end
+    # Factor bg - P as (bg - A) * S / denom before P can round to bg.
+    bg_diff = bg_average_diff * surface_share
+    centered_pixel_diff = centered_diff * surface_share
     # With several covering faces the denominator can be as small as S, which
     # is tiny when the reference face barely covers the pixel; then an adjoint
     # with respect to a weight or coverage alone may overflow although its
@@ -607,9 +714,9 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
     # (through S), -w̄_bg eps S / C² to every c̄_f (through C) and w̄_bg S / C to
     # eps̄; floor_bar = bg_diff floor_share = w̄_bg eps S / C.
     if multi
-        floor_share = ε / (coverage_sum + coverage_sum * (bg_weight / total) + ε)
-        floor_bar = bg_diff * floor_share
-        scalars.eps += bg_diff * (floor_share / ε)
+        floor_denominator = coverage_sum + coverage_sum * (bg_weight / total) + ε
+        floor_bar = bg_diff * (ε / floor_denominator)
+        scalars.eps += bg_diff / floor_denominator
         bg_weight_bar = bg_diff * (bg_weight / denom)   # w̄_bg d_bg
     else
         floor_bar = 0.0
@@ -617,12 +724,35 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         scalars.eps += w_bg_bar
         bg_weight_bar = w_bg_bar * bg_weight
     end
+    # For several covering faces, write the pixel as
+    # (S*A + (B + eps*S/C)*bg) / denom. Differentiate its loss with respect
+    # to the face weights about the face-only average A. The floor term then
+    # cancels algebraically, and faces of equal projected colour have exactly
+    # zero depth derivative when B is zero. Reusing rounded RGB differences
+    # and floor shares instead can leave roundoff that division by γ amplifies.
+    projected_average = 0.0
+    projected_background_delta = 0.0
+    if use_relative && multi
+        running_weight = 0.0
+        @inbounds for j in 1:count
+            next_weight = running_weight + weights[j]
+            face_color = _soft_ad_project_color(primal[faces[j]].color, g_r, g_g, g_b)
+            projected_average = iszero(running_weight) ? face_color :
+                _soft_weighted_lerp(_stable_lerp, projected_average, face_color,
+                                    running_weight, weights[j], next_weight)
+            running_weight = next_weight
+        end
+        projected_background_delta =
+            ((projected_average - _soft_ad_project_color(bg, g_r, g_g, g_b)) - centered_diff) *
+            (bg_weight / denom)
+    end
     m_bar = 0.0
+    m_tail_bar = 0.0
     if use_relative
-        if bg_varies && !iszero(bg_weight_bar)
+        if owner != 0 && bg_varies && !iszero(bg_weight_bar)
             scaled_bar = -bg_weight_bar
-            m_bar -= scaled_bar * inv_γ
-            gamma_is_ad && (scalars.gamma += scaled_bar * (-bg_scaled / γ))
+            m_bar -= scaled_bar
+            gamma_is_ad && (scalars.gamma -= scaled_bar * bg_scaled)
         end
     else
         # With m held free, every weight and the floor eps * S / C scale with
@@ -643,14 +773,23 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         acc[7, fi] += g_r * share
         acc[8, fi] += g_g * share
         acc[9, fi] += g_b * share
-        color_diff = g_r * (tri.color.r - color.r) + g_g * (tri.color.g - color.g) +
-                     g_b * (tri.color.b - color.b)
+        color_diff = count == 1 ? -bg_average_diff * bg_share :
+            _soft_ad_color_difference(tri.color, color, g_r, g_g, g_b)
+        color_diff === nothing && return true
+        color_diff += centered_pixel_diff
         x = xs[j]
         depth_weight = depth_weights[j]
         if multi
-            iszero(color_diff) && iszero(floor_bar) && continue
+            if iszero(color_diff) && iszero(floor_bar) && !use_relative
+                continue
+            end
             # w̄_f c_f d_f, the adjoint of the depth weight times d_f.
-            weight_bar = color_diff * share + floor_bar * (weights[j] / total)
+            weight_bar = if use_relative
+                face_color = _soft_ad_project_color(tri.color, g_r, g_g, g_b)
+                share * ((face_color - projected_average) + centered_diff + projected_background_delta)
+            else
+                color_diff * share + floor_bar * (weights[j] / total)
+            end
             if faded[j]
                 # coverage = sigmoid(x) * s(t), t = |A| / ε (`_soft_degenerate_fade`).
                 fade = _soft_degenerate_fade(tri.area, ε)
@@ -681,13 +820,30 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
             end
         end
         if use_relative
-            weight, scaled, varies = _soft_relative_weight_state(m, tri.depth, γ)
-            if varies && !iszero(weight_bar)
-                scaled_bar = -weight_bar
-                delta_bar = scaled_bar * inv_γ
-                acc[10, fi] += delta_bar
-                m_bar -= delta_bar
-                gamma_is_ad && (scalars.gamma += scaled_bar * (-scaled / γ))
+            if fi != owner
+                if (iszero(depth_weight) || issubnormal(depth_weight)) && !iszero(coverages[j])
+                    projected_diff = if multi
+                        face_color = _soft_ad_project_color(tri.color, g_r, g_g, g_b)
+                        (face_color - projected_average) + centered_diff + projected_background_delta
+                    else
+                        color_diff
+                    end
+                    # A derivative can survive even when its face weight
+                    # rounded to zero. The quotient includes both gamma and
+                    # the pixel denominator before the decay term rounds.
+                    delta = tri.depth - m
+                    factors = (projected_diff, coverages[j])
+                    tail = _soft_ad_decay_term(delta, γ, factors, 1, denom)
+                    acc[11, fi] -= tail
+                    m_tail_bar += tail
+                    gamma_is_ad &&
+                        (scalars.gamma_tail += _soft_ad_decay_term(delta, γ, (factors..., delta), 2, denom))
+                elseif !iszero(weight_bar)
+                    scaled_bar = -weight_bar
+                    acc[10, fi] += scaled_bar
+                    m_bar -= scaled_bar
+                    gamma_is_ad && (scalars.gamma -= scaled_bar * ((tri.depth - m) / γ))
+                end
             end
         else
             logit_bar = weight_bar
@@ -712,6 +868,166 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         else
             @inbounds acc[10, owner] += m_bar
         end
+    end
+    if use_relative && owner != 0 && !iszero(m_tail_bar)
+        @inbounds acc[11, owner] += m_tail_bar
+    end
+    return nothing
+end
+
+@inline function _soft_ad_has_separated_weight(weights, count, total)
+    @inbounds for j in 1:count
+        weight = weights[j]
+        weight > 0 && total + weight == total && return true
+    end
+    return false
+end
+
+@noinline function _soft_ad_centered_difference(primal, faces, weights, count,
+        total, bg, channels, g_r, g_g, g_b)
+    zero_color = Color3(0.0, 0.0, 0.0)
+    offset = zero_color
+    @inbounds for j in 1:count
+        offset += _soft_centered_contribution(bg, primal[faces[j]].color,
+                                              weights[j] / total, channels)
+    end
+    return _soft_ad_color_difference(offset, zero_color, g_r, g_g, g_b)
+end
+
+# The effective-weight branch stores normalized face weights and log
+# coverages in the same scratch that held the raw weights and depth factors.
+# In log variables each pullback is a bounded mixture share, so no
+# reciprocal of the subnormal face or coverage sum is needed.
+function _soft_ad_effective_pixel_pullback!(acc, scalars, faces, xs,
+        coverages, faded, coverage_logs, weights, distance_grads, primal,
+        count::Int, covering::Int, reference::Float64, owner::Int,
+        g_r, g_g, g_b, σ::Float64, γ::Float64, ε::Float64,
+        bg::Color3{Float64}, background_logit::Float64, use_relative::Bool,
+        gamma_is_ad::Bool)
+    gamma = use_relative ? γ : 1.0
+    face_ref = coverage_ref = -Inf
+    anchor = 0
+    @inbounds for j in 1:count
+        iszero(coverages[j]) && continue
+        tri = primal[faces[j]]
+        log_c = _soft_log_coverage(xs[j], tri.area, ε)
+        delta = _soft_effective_delta(tri, reference, use_relative)
+        coverage_logs[j] = log_c
+        log_weight = log_c - delta / gamma
+        if log_weight > face_ref
+            face_ref = log_weight
+            anchor = j
+        end
+        coverage_ref = max(coverage_ref, log_c)
+    end
+
+    total = coverage_sum = 0.0
+    projected_anchor = @inbounds _soft_ad_project_color(primal[faces[anchor]].color, g_r, g_g, g_b)
+    projected_delta = zero(g_r)
+    @inbounds for j in 1:count
+        iszero(coverages[j]) && continue
+        tri = primal[faces[j]]
+        log_c = coverage_logs[j]
+        delta = _soft_effective_delta(tri, reference, use_relative)
+        weight = _soft_effective_weight(delta, gamma, log_c - face_ref)
+        weights[j] = weight
+        coverage_sum += exp(log_c - coverage_ref)
+        iszero(weight) && continue
+        if j != anchor
+            projection = _soft_ad_project_color(tri.color, g_r, g_g, g_b)
+            projected_delta += (projection - projected_anchor) * weight
+        end
+        total += weight
+    end
+    projected_delta /= total
+    bg_delta = _soft_effective_background_delta(reference, background_logit, use_relative)
+    mix = _soft_effective_mix(face_ref + log(total), coverage_ref + log(coverage_sum),
+                              bg_delta, gamma, ε, covering)
+    scalars.bg_r += g_r * mix.background
+    scalars.bg_g += g_g * mix.background
+    scalars.bg_b += g_b * mix.background
+
+    # A is the normalized face average. With F = eps*S/C and physical
+    # background B, changing a face weight moves A and changes the mix
+    # only against B. With one face, F is independent and joins B here.
+    bg_difference = (_soft_ad_project_color(bg, g_r, g_g, g_b) - projected_anchor) -
+                    projected_delta
+    log_eps_bar = bg_difference * (mix.surface * mix.floor)
+    scalars.eps += log_eps_bar / ε
+    multi = covering > 1
+    weight_bg_delta = bg_difference * (multi ? mix.physical : mix.background)
+    bg_phase_bar = bg_difference * (mix.surface * mix.physical)
+    reference_bar = zero(g_r)
+    reference_tail = zero(g_r)
+    if use_relative
+        if owner != 0 && !iszero(bg_phase_bar)
+            reference_bar += bg_phase_bar
+            gamma_is_ad && (scalars.gamma += bg_phase_bar * (bg_delta / γ))
+        end
+    else
+        scalars.background_logit += bg_phase_bar
+        reference_bar -= bg_phase_bar
+    end
+
+    @inbounds for j in 1:count
+        iszero(coverages[j]) && continue
+        fi = faces[j]
+        tri = primal[fi]
+        weight = weights[j]
+        share = mix.surface * (weight / total)
+        acc[7, fi] += g_r * share
+        acc[8, fi] += g_g * share
+        acc[9, fi] += g_b * share
+        projection = _soft_ad_project_color(tri.color, g_r, g_g, g_b)
+        weight_color = ((projection - projected_anchor) - projected_delta) - weight_bg_delta
+        phase_bar = weight_color * share
+        if fi != owner
+            if use_relative
+                delta = _soft_effective_delta(tri, reference, true)
+                if !iszero(phase_bar)
+                    acc[10, fi] -= phase_bar
+                    reference_bar += phase_bar
+                    gamma_is_ad && (scalars.gamma += phase_bar * (delta / γ))
+                elseif iszero(weight) && !iszero(weight_color)
+                    offset = coverage_logs[j] - mix.log_denominator
+                    tail = weight_color * _soft_shifted_decay_term(delta, γ, offset, (), 1)
+                    acc[11, fi] -= tail
+                    reference_tail += tail
+                    gamma_is_ad && (scalars.gamma_tail += weight_color *
+                        _soft_shifted_decay_term(delta, γ, offset, (delta,), 2))
+                end
+            else
+                acc[10, fi] += phase_bar
+                reference_bar -= phase_bar
+            end
+        end
+        coverage_bar = phase_bar
+        if multi
+            coverage_bar -= log_eps_bar * (exp(coverage_logs[j] - coverage_ref) / coverage_sum)
+        end
+        iszero(coverage_bar) && continue
+        if faded[j]
+            t = abs(tri.area) / ε
+            # t*s'(t)/s(t) for s(t)=t^2(3-2t) stays finite near zero.
+            area_elasticity = 6 * (1 - t) / (3 - 2t)
+            fade_bar = coverage_bar * area_elasticity
+            _soft_ad_area_pullback!(acc, fi, tri, fade_bar / tri.area)
+            scalars.eps -= fade_bar / ε
+        end
+        x = xs[j]
+        x_bar = coverage_bar * sigmoid_approx(-x)
+        iszero(x_bar) && continue
+        d_bar = x_bar / σ
+        scalars.sigma -= x_bar * (x / σ)
+        for i in 1:6
+            acc[i, fi] += d_bar * distance_grads[i, j]
+        end
+    end
+    if owner != 0
+        @inbounds acc[10, owner] += reference_bar
+        use_relative && (@inbounds acc[11, owner] += reference_tail)
+    elseif !use_relative
+        scalars.background_logit += reference_bar
     end
     return nothing
 end
@@ -795,19 +1111,19 @@ struct _ADImageLossPullback{I,T}
     output::Int
 end
 
-function (pullback::_ADImageLossPullback)(tape::Vector{ADVar})
-    adjoint = @inbounds tape[pullback.output].adj
+function (pullback::_ADImageLossPullback)(tape::Vector{ADVar}, range::_ADRangeState)
+    adjoint = @inbounds _ad_adjoint(range, tape[pullback.output])
     iszero(adjoint) && return nothing
-    scale = adjoint * pullback.inv_count
+    scale = _ad_times(adjoint, pullback.inv_count)
     differences = pullback.differences
     image = pullback.image
     target = pullback.target
     @inbounds for i in eachindex(differences)
         difference = differences[i]
-        element_bar = pullback.squared ? 2 * (scale * difference) :
+        element_bar = pullback.squared ? _ad_times(2.0, _ad_times(scale, difference)) :
             (difference < 0 ? -scale : scale)
-        image === nothing || (image[i].adj += element_bar)
-        target === nothing || (target[i].adj -= element_bar)
+        image === nothing || _ad_add_adjoint!(range, image[i], element_bar)
+        target === nothing || _ad_add_adjoint!(range, target[i], -element_bar)
     end
     return nothing
 end

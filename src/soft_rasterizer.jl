@@ -49,18 +49,152 @@ end
 
 # When `1/gamma` is not representable, absolute depth logits overflow before
 # max subtraction. A minimum-depth reference keeps every exponent non-positive.
-# Farther deltas that still overflow are beyond the representable softmax tail;
-# return a typed zero so ForwardDiff does not encounter `0 * Inf` partials.
-# Ties and underflowed weights are decided on primal values: a Dual delta with
-# a zero value but nonzero partials, or a weight whose value underflowed while
-# its partials hold `0 * Inf`, would otherwise poison the image with NaN.
-@inline function _soft_relative_depth_weight(nearest_depth, depth, gamma)
-    delta = depth - nearest_depth
-    iszero(_primal_value(delta)) && return one(delta)
-    scaled_delta = delta / gamma
-    isfinite(scaled_delta) || return zero(scaled_delta)
-    weight = exp(-scaled_delta)
-    return iszero(_primal_value(weight)) ? zero(weight) : weight
+# Farther deltas that still overflow are beyond the representable softmax tail.
+@inline _soft_relative_depth_weight(nearest_depth, depth, gamma) =
+    _soft_relative_depth_exp(depth - nearest_depth, gamma)
+
+@inline function _soft_relative_depth_exp(delta, gamma)
+    scaled = delta / gamma
+    return isfinite(_primal_value(scaled)) ? exp(-scaled) : zero(scaled)
+end
+
+@inline _soft_relative_depth_required(gamma, eps, scalar) = !isfinite(one(gamma) / gamma)
+
+@inline function _soft_relative_depth_required(gamma, eps, scalar::P) where {P<:Base.IEEEFloat}
+    # Clipping restricts faces to [eps - 1, eps + 1] in NDC. The largest
+    # relevant gap between those faces and the background at 1 is max(2, eps).
+    # Switch before a depth exponential loses precision in the subnormal range.
+    return gamma <= max(P(2), eps) / -log(floatmin(P))
+end
+
+# ForwardDiff's scalar division multiplies partials by inv(gamma), which can
+# overflow even when each partial divided by gamma is finite. Work recursively
+# on the partials so each nested ForwardDiff level retains its dependence.
+@inline _soft_depth_divide(a, b) = a / b
+
+@inline function _soft_depth_divide(a::ForwardDiff.Dual{Tag,V,N},
+                                   b::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    av, bv = ForwardDiff.value(a), ForwardDiff.value(b)
+    value = _soft_depth_divide(av, bv)
+    ap, bp = ForwardDiff.partials(a), ForwardDiff.partials(b)
+    partials = ntuple(i -> _soft_depth_divide(ap[i] - value * bp[i], bv), Val(N))
+    return ForwardDiff.Dual{Tag}(value, partials)
+end
+
+@inline _soft_depth_finite(x) = isfinite(_primal_value(x))
+@inline _soft_depth_finite(x::ForwardDiff.Dual) =
+    _soft_depth_finite(ForwardDiff.value(x)) && all(_soft_depth_finite, ForwardDiff.partials(x))
+
+@inline _soft_depth_weight_is_tiny(x) = iszero(x)
+@inline _soft_depth_weight_is_tiny(x::Base.IEEEFloat) = iszero(x) || issubnormal(x)
+
+@noinline function _soft_depth_derivative_overflow()
+    throw(OverflowError("soft_render relative depth weight derivative exceeds its scalar range"))
+end
+
+@inline function _soft_relative_depth_exp(delta::ForwardDiff.Dual, gamma)
+    return _soft_relative_depth_exp_dual(promote(delta, gamma)...)
+end
+
+# exp(-delta/gamma) can round to zero before division by gamma (or by a tiny
+# coverage denominator) brings an adjoint into range. Combine the factors
+# in log space before rounding the signed result to the scalar type.
+function _soft_decay_term(delta::T, gamma::T, factors::Tuple, power::Int,
+                          divisor::Real=one(T)) where {T<:AbstractFloat}
+    W = T <: Base.IEEEFloat ? Float64 : T
+    scaled = W(delta) / W(gamma)
+    isfinite(scaled) || return zero(T)
+    log_value = fma(-W(power), log(W(gamma)), -scaled) - log(W(divisor))
+    negative = false
+    for factor in factors
+        iszero(factor) && return zero(T)
+        log_value += log(abs(W(factor)))
+        negative = xor(negative, signbit(factor))
+    end
+    magnitude = T(exp(log_value))
+    return negative ? -magnitude : magnitude
+end
+
+# Differentiate a product times exp(-delta/gamma) / gamma^power. Keeping
+# the raw delta and gamma as separate arguments avoids forming an
+# infinite delta/gamma partial when its attenuated contribution is finite.
+function _soft_decay_term(delta::ForwardDiff.Dual{Tag,V,N},
+        gamma::ForwardDiff.Dual{Tag,V,N}, factors::NTuple{K,ForwardDiff.Dual{Tag,V,N}},
+        power::Int, divisor::Real=one(_primal_value(gamma))) where {Tag,V,N,K}
+    dv, gv = ForwardDiff.value(delta), ForwardDiff.value(gamma)
+    values = map(ForwardDiff.value, factors)
+    dp, gp = ForwardDiff.partials(delta), ForwardDiff.partials(gamma)
+    factor_partials = map(ForwardDiff.partials, factors)
+    value = _soft_decay_term(dv, gv, values, power, divisor)
+    parts = ntuple(Val(N)) do i
+        depth_part = _soft_decay_term(dv, gv, (values..., dp[i]), power + 1, divisor)
+        temp_phase = _soft_decay_term(dv, gv, (values..., dv, gp[i]), power + 2, divisor)
+        part = temp_phase - depth_part
+        if !iszero(power)
+            temp_scale = _soft_decay_term(dv, gv, (values..., gp[i]), power + 1, divisor)
+            part -= power * temp_scale
+        end
+        for k in 1:K
+            fs = Base.setindex(values, factor_partials[k][i], k)
+            part += _soft_decay_term(dv, gv, fs, power, divisor)
+        end
+        part
+    end
+    return ForwardDiff.Dual{Tag}(value, parts)
+end
+
+@inline function _soft_relative_depth_exp_dual(
+        delta::ForwardDiff.Dual{Tag,V,N}, gamma::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    dv, gv = ForwardDiff.value(delta), ForwardDiff.value(gamma)
+    scaled = _soft_depth_divide(dv, gv)
+    isfinite(_primal_value(scaled)) || return zero(delta)
+    weight = _soft_relative_depth_exp(dv, gv)
+    dp, gp = ForwardDiff.partials(delta), ForwardDiff.partials(gamma)
+    if _soft_depth_weight_is_tiny(_primal_value(weight))
+        parts = ntuple(Val(N)) do i
+            part = _soft_decay_term(dv, gv, (dv, gp[i]), 2) -
+                   _soft_decay_term(dv, gv, (dp[i],), 1)
+            _soft_depth_finite(part) || _soft_depth_derivative_overflow()
+            part
+        end
+        return ForwardDiff.Dual{Tag}(weight, parts)
+    end
+    parts = ntuple(Val(N)) do i
+        numerator = scaled * gp[i] - dp[i]
+        quotient = _soft_depth_divide(numerator, gv)
+        # Scale the denominator when the full quotient would overflow before
+        # multiplication by the depth weight attenuates it.
+        part = _soft_depth_finite(quotient) ? quotient * weight :
+               _soft_depth_divide(numerator, _soft_depth_divide(gv, weight))
+        _soft_depth_finite(part) || _soft_depth_derivative_overflow()
+        return part
+    end
+    return ForwardDiff.Dual{Tag}(weight, parts)
+end
+
+@inline _soft_zero_tangent(x) = iszero(x)
+@inline _soft_zero_tangent(x::ForwardDiff.Dual) =
+    _soft_zero_tangent(ForwardDiff.value(x)) && all(_soft_zero_tangent, ForwardDiff.partials(x))
+
+@inline function _soft_average_with_leading_tail(color, tail_color, tail_weight, next_weight)
+    return Color3(
+        color.r + _soft_depth_divide(tail_color.r - color.r * tail_weight, next_weight),
+        color.g + _soft_depth_divide(tail_color.g - color.g * tail_weight, next_weight),
+        color.b + _soft_depth_divide(tail_color.b - color.b * tail_weight, next_weight),
+    )
+end
+
+@inline _soft_screen_depth(a, b, c) = _mean3_scaled(a, b, c)
+
+# The depth is a linear mean. Transpose that mean through nested Dual values
+# and partials instead of differentiating the primal's rescaling operations.
+@inline function _soft_screen_depth(a::ForwardDiff.Dual{Tag,V,N},
+                                    b::ForwardDiff.Dual{Tag,V,N},
+                                    c::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    value = _soft_screen_depth(ForwardDiff.value(a), ForwardDiff.value(b), ForwardDiff.value(c))
+    ap, bp, cp = ForwardDiff.partials(a), ForwardDiff.partials(b), ForwardDiff.partials(c)
+    parts = ntuple(i -> _soft_screen_depth(ap[i], bp[i], cp[i]), Val(N))
+    return ForwardDiff.Dual{Tag}(value, parts)
 end
 
 @inline _soft_pixel_center(::Type{T}, index::Int) where {T} = T(index) - T(0.5)
@@ -88,7 +222,7 @@ struct _SoftScreenTriangle{T}
     s3::Vec3{T}
     color::Color3{T}
     depth::T       # mean NDC depth of the three vertices
-    logit::T       # depth softmax logit -depth/γ (depth when 1/γ overflows)
+    logit::T       # depth softmax logit -depth/γ (depth in the relative form)
     min_x::Int
     max_x::Int
     min_y::Int
@@ -237,6 +371,10 @@ serial render, so images and derivatives are bit-identical for any thread count.
 The parallel path allocates its task objects (a few kilobytes per call, also
 with a workspace); a single-threaded session keeps the allocation-free reuse.
 A workspace must not be shared by concurrent calls.
+
+At extreme depth temperatures, forward differentiation evaluates a pixel
+with extended-range intermediates if necessary. It raises `OverflowError`
+if a resulting pixel derivative exceeds the promoted scalar's range.
 """
 function soft_render(vertices::AbstractVector{Vec3{Tv}},
                      faces::Vector{NTuple{3,Int}},
@@ -292,7 +430,7 @@ function soft_render(vertices::AbstractVector{Vec3{Tv}},
     _soft_positive_finite(eps, "SoftRasterizerConfig eps")
     _soft_finite_color(bg, "SoftRasterizerConfig bg_color")
     γ_value = _primal_value(γ)
-    use_relative_depth = !isfinite(one(γ_value) / γ_value)
+    use_relative_depth = _soft_relative_depth_required(γ_value, _primal_value(eps), _primal_value(bg.r))
     n_faces == 0 && return _soft_background_image(T, H, W, bg, workspace)
     n_vertices = length(verts)
     for face in faces
@@ -434,6 +572,52 @@ end
 @inline _soft_covers(tri, px::Int, py::Int) =
     tri.valid && tri.min_x <= px <= tri.max_x && tri.min_y <= py <= tri.max_y
 
+@inline function _soft_weighted_lerp(interpolate, a, b, wa, wb, total)
+    # Start at the heavier colour and compute the smaller share directly.
+    # The larger share can round to one and erase a representable contribution.
+    from, to, smaller_weight = if _primal_value(wb) > _primal_value(wa)
+        (b, a, wa)
+    else
+        (a, b, wb)
+    end
+    return interpolate(from, to, smaller_weight / total)
+end
+
+@inline _soft_equal_color_channels(a, b) =
+    (_primal_value(a.r) == _primal_value(b.r),
+     _primal_value(a.g) == _primal_value(b.g),
+     _primal_value(a.b) == _primal_value(b.b))
+
+@inline function _soft_scaled_contrast(a, b, share)
+    # Opposite HDR endpoints can overflow on subtraction before weighting.
+    if signbit(_primal_value(a)) != signbit(_primal_value(b))
+        return a * share - b * share
+    end
+    return (a - b) * share
+end
+
+@inline function _soft_centered_contribution(a, b, share, channels)
+    return Color3(channels[1] ? _soft_scaled_contrast(a.r, b.r, share) : zero(a.r),
+                  channels[2] ? _soft_scaled_contrast(a.g, b.g, share) : zero(a.g),
+                  channels[3] ? _soft_scaled_contrast(a.b, b.b, share) : zero(a.b))
+end
+
+@inline _soft_restore_color_primal(original, corrected) = original
+
+@inline function _soft_restore_color_primal(original, corrected::ForwardDiff.Dual{Tag}) where {Tag}
+    value = _soft_restore_color_primal(_primal_value(original), ForwardDiff.value(corrected))
+    return ForwardDiff.Dual{Tag}(value, ForwardDiff.partials(corrected))
+end
+
+@inline _soft_primal_color(c) =
+    Color3(_primal_value(c.r), _primal_value(c.g), _primal_value(c.b))
+
+struct _SoftCenteredFaces{T}
+    background::Color3{T}
+    total::T
+    channels::NTuple{3,Bool}
+end
+
 # SoftRas aggregation for one pixel. The foreground face weights and a
 # background weight (a virtual surface at the far plane z=+1, hence exponent
 # -1/γ) form a softmax over {faces, background}, stabilized by the maximum
@@ -457,10 +641,10 @@ end
 # c exp(dz/γ) > 1. Convergence to the hard rasterizer therefore needs σ small
 # enough that off-face coverage is negligible against exp(-dz/γ).
 #
-# When 1/γ is not representable, pass 1 tracks the minimum depth instead and
-# pass 2 exponentiates only non-positive relative depth deltas. Both forms
-# include the z=+1 background and are mathematically equivalent; the relative
-# form avoids Inf-Inf.
+# At small depth temperatures, pass 1 tracks the minimum depth instead and
+# pass 2 exponentiates the relative depth deltas. Both forms include the
+# z=+1 background. The relative form keeps the decay and derivative scaling
+# together when intermediate weights or absolute logits exceed the scalar range.
 #
 # The reference m belongs to the faces that contribute. A candidate whose
 # coverage at the pixel is exactly zero (its bounding box, padded by the
@@ -487,7 +671,7 @@ end
         tri = screen_tris[fi]
         _soft_covers(tri, px, py) || continue
         if use_relative_depth
-            tri.depth < m && (m = tri.depth; owner = fi)
+            _primal_value(tri.depth) < _primal_value(m) && (m = tri.depth; owner = fi)
         else
             tri.logit > m && (m = tri.logit; owner = fi)
         end
@@ -495,28 +679,239 @@ end
     end
 
     any_face || return bg
-    total_weight, coverage_sum, average_color, covering, reference, reference_owner =
+    total_weight, coverage_sum, average_color, covering, reference, reference_owner, separated =
         _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi, px, py,
             cx, cy, σ, γ, eps, use_relative_depth, m, background_logit,
             false, zero_weight, zero_color)
-    if covering > 0 && reference_owner != owner
+    skip_uncovered = covering > 0 && reference_owner != owner
+    if skip_uncovered
         m = reference
-        total_weight, coverage_sum, average_color, _, _, _ =
+        total_weight, coverage_sum, average_color, _, _, _, separated =
             _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi,
                 px, py, cx, cy, σ, γ, eps, use_relative_depth, m,
                 background_logit, true, zero_weight, zero_color)
     end
     # The reference face has depth weight 1, so S > 0 whenever C > 0.
     iszero(_primal_value(total_weight)) && return bg
+    if _soft_needs_effective_weights(_primal_value(total_weight))
+        return _soft_effective_pixel_color(screen_tris, tiles, face_lo, face_hi,
+            px, py, cx, cy, σ, γ, bg, eps, use_relative_depth, m, background_logit,
+            zero_weight, zero_color)
+    end
 
     # With one covering face, the reference, S / C is identically 1 (value and
     # derivatives), so the floor is eps itself.
-    w_bg = (use_relative_depth ?
+    physical_bg = use_relative_depth ?
         _soft_relative_depth_weight(m, one(m), γ) :
-        exp(background_logit - m)) +
-        (covering > 1 ? eps * (total_weight / coverage_sum) : eps)
-    denom = total_weight + w_bg
-    return _stable_color_lerp(average_color, bg, w_bg / denom)
+        exp(background_logit - m)
+    surface, background = if covering > 1 && _soft_zero_tangent(physical_bg)
+        # With no physical background contribution, the common S/C cancels
+        # from both weights. Cancel it before differentiation as well.
+        (coverage_sum, eps)
+    else
+        floor = covering > 1 ? eps * (total_weight / coverage_sum) : eps
+        (total_weight, physical_bg + floor)
+    end
+    denom = surface + background
+    pixel = _soft_weighted_lerp(_stable_color_lerp, average_color, bg, surface, background, denom)
+    if separated
+        channels = _soft_equal_color_channels(average_color, bg)
+        if any(channels)
+            surface_is_heavier = _primal_value(surface) >= _primal_value(background)
+            share = _soft_depth_divide(surface_is_heavier ? background : surface, denom)
+            if !_soft_zero_tangent(share - _primal_value(share))
+                centered = _SoftCenteredFaces(_soft_primal_color(bg), _primal_value(total_weight), channels)
+                return _soft_replay_centered_pixel(pixel, average_color, bg,
+                    share, surface_is_heavier, centered,
+                    screen_tris, tiles, face_lo, face_hi, px, py, cx, cy, σ, γ,
+                    eps, use_relative_depth, m, background_logit, skip_uncovered,
+                    zero_weight, zero_color)
+            end
+        end
+    end
+    return pixel
+end
+
+@inline function _soft_replay_centered_channel(pixel, average, bg, offset, base, signed_share)
+    contrast = _soft_restore_color_primal(offset, average - bg)
+    return _soft_restore_color_primal(pixel, base + signed_share * contrast)
+end
+
+@noinline function _soft_replay_centered_pixel(pixel, average, bg, share, surface_is_heavier,
+        centered,
+        screen_tris, tiles, face_lo, face_hi, px, py, cx, cy, σ, γ, eps,
+        use_relative_depth, m, background_logit, skip_uncovered, zero_weight, zero_color)
+    _, _, offset, _, _, _, _ = _soft_accumulate_faces(screen_tris, tiles, face_lo, face_hi,
+        px, py, cx, cy, σ, γ, eps, use_relative_depth, m, background_logit,
+        skip_uncovered, zero_weight, zero_color, centered)
+    channels = centered.channels
+    base = surface_is_heavier ? average : bg
+    signed_share = surface_is_heavier ? -share : share
+    # Retain the original contrast tangents and restore its lost value.
+    # Using the smaller share keeps the derivative of either colour endpoint.
+    return Color3(
+        channels[1] ? _soft_replay_centered_channel(pixel.r, average.r, bg.r, offset.r, base.r, signed_share) : pixel.r,
+        channels[2] ? _soft_replay_centered_channel(pixel.g, average.g, bg.g, offset.g, base.g, signed_share) : pixel.g,
+        channels[3] ? _soft_replay_centered_channel(pixel.b, average.b, bg.b, offset.b, base.b, signed_share) : pixel.b,
+    )
+end
+
+@inline function _soft_face_distance(tri::_SoftScreenTriangle, cx, cy)
+    return _signed_distance_to_triangle_area(cx, cy,
+        tri.s1.x, tri.s1.y, tri.s2.x, tri.s2.y, tri.s3.x, tri.s3.y, tri.area)
+end
+
+@inline function _soft_sigmoid_coverage(x, area, eps)
+    coverage = sigmoid_approx(x)
+    return _soft_is_faded(area, eps) ? coverage * _soft_degenerate_fade(area, eps) : coverage
+end
+
+@inline _soft_face_coverage(tri::_SoftScreenTriangle, cx, cy, σ, eps) =
+    _soft_sigmoid_coverage(_soft_face_distance(tri, cx, cy) / σ, tri.area, eps)
+
+# A depth-only reference can leave every product cᵢ*dᵢ too small to
+# represent accurately. Recompute such pixels with an effective-weight
+# reference; normal sums stay on the direct accumulation path.
+@inline _soft_needs_effective_weights(value) = false
+@inline _soft_needs_effective_weights(value::Base.IEEEFloat) = issubnormal(value)
+
+@inline _soft_effective_log(value) = log(value)
+
+@inline function _soft_effective_log(value::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    scalar = ForwardDiff.value(value)
+    parts = ForwardDiff.partials(value)
+    slopes = ntuple(i -> _soft_depth_divide(parts[i], scalar), Val(N))
+    return ForwardDiff.Dual{Tag}(_soft_effective_log(scalar), slopes)
+end
+
+@inline function _soft_log_coverage(x, area, eps)
+    log_sigmoid = _primal_value(x) < 0 ? x - log1p(exp(x)) : -log1p(exp(-x))
+    _soft_is_faded(area, eps) || return log_sigmoid
+    t = _soft_depth_divide(abs(area), eps)
+    return log_sigmoid + 2 * _soft_effective_log(t) + log(3 - 2t)
+end
+
+@inline function _soft_effective_log_coverage(tri::_SoftScreenTriangle, cx, cy, σ, eps)
+    x = _soft_face_distance(tri, cx, cy) / σ
+    coverage = _soft_sigmoid_coverage(x, tri.area, eps)
+    # Keep the direct renderer's activity convention. A coverage rounded
+    # to zero cannot become the depth reference in the effective path.
+    iszero(_primal_value(coverage)) && return nothing
+    return _soft_log_coverage(x, tri.area, eps)
+end
+
+@inline _soft_effective_delta(tri, reference, use_relative::Bool) =
+    use_relative ? tri.depth - reference : reference - tri.logit
+
+@inline _soft_effective_background_delta(reference, background_logit, use_relative::Bool) =
+    use_relative ? one(reference) - reference : reference - background_logit
+
+# Split the offset into three exponential factors so none can overflow or
+# underflow on its own. Applying the remaining offset to a value of the
+# original type keeps its partials available to the shared decay rule.
+function _soft_shifted_decay_term(delta, gamma, log_offset, factors::Tuple, power::Int)
+    third = _primal_value(log_offset) / 3
+    factor = oftype(delta, exp(third))
+    remainder = exp(log_offset - 2third)
+    return _soft_decay_term(delta, gamma, (factors..., factor, factor, remainder), power)
+end
+
+@inline function _soft_effective_weight(delta, gamma, log_offset)
+    return _soft_effective_weight_promoted(promote(delta, gamma, log_offset)...)
+end
+
+@inline function _soft_effective_weight_promoted(delta, gamma, log_offset)
+    return exp(log_offset - delta / gamma)
+end
+
+function _soft_effective_weight_promoted(delta::ForwardDiff.Dual{Tag,V,N},
+        gamma::ForwardDiff.Dual{Tag,V,N}, offset::ForwardDiff.Dual{Tag,V,N}) where {Tag,V,N}
+    dv, gv, ov = ForwardDiff.value(delta), ForwardDiff.value(gamma), ForwardDiff.value(offset)
+    gap = _soft_depth_divide(dv, gv)
+    isfinite(_primal_value(gap)) || return zero(delta)
+    weight = _soft_effective_weight_promoted(dv, gv, ov)
+    dp, gp, op = ForwardDiff.partials(delta), ForwardDiff.partials(gamma), ForwardDiff.partials(offset)
+    parts = ntuple(Val(N)) do i
+        part = _soft_shifted_decay_term(dv, gv, ov, (dv, gp[i]), 2) -
+               _soft_shifted_decay_term(dv, gv, ov, (dp[i],), 1) +
+               _soft_shifted_decay_term(dv, gv, ov, (op[i],), 0)
+        _soft_depth_finite(part) || _soft_depth_derivative_overflow()
+        part
+    end
+    return ForwardDiff.Dual{Tag}(weight, parts)
+end
+
+# Lifting the whole mixture by a common log scale preserves both background
+# terms. In particular the one-face eps is in the original depth-relative
+# units, and for several faces the ratio S/C uses their unshifted sums.
+@inline function _soft_effective_mix(log_s, log_c, background_delta, gamma, eps,
+                                     covering::Int)
+    log_b = -_primal_value(background_delta) / _primal_value(gamma)
+    log_eps = _soft_effective_log(eps)
+    log_floor = covering > 1 ? log_eps + (log_s - log_c) : log_eps
+    reference = max(_primal_value(log_s), log_b, _primal_value(log_floor))
+    surfaces = exp(log_s - reference)
+    physical = _soft_effective_weight(background_delta, gamma, -reference)
+    floor = exp(log_floor - reference)
+    background = physical + floor
+    denominator = surfaces + background
+    return (surface=surfaces / denominator, background=background / denominator,
+            physical=physical / denominator, floor=floor / denominator,
+            log_denominator=reference + log(denominator))
+end
+
+@noinline function _soft_effective_pixel_color(screen_tris, tiles, face_lo, face_hi,
+        px, py, cx, cy, σ, γ, bg, eps, use_relative, m, background_logit,
+        zero_weight, zero_color)
+    gamma = use_relative ? γ : one(_primal_value(γ))
+    gamma_value = _primal_value(gamma)
+    face_ref = coverage_ref = oftype(gamma_value, -Inf)
+    covering = 0
+    for k in face_lo:face_hi
+        tri = screen_tris[_soft_pixel_face(tiles, k)]
+        _soft_covers(tri, px, py) || continue
+        coverage_log = _soft_effective_log_coverage(tri, cx, cy, σ, eps)
+        coverage_log === nothing && continue
+        log_c = _primal_value(coverage_log)
+        delta = _primal_value(_soft_effective_delta(tri, m, use_relative))
+        face_ref = max(face_ref, log_c - delta / gamma_value)
+        coverage_ref = max(coverage_ref, log_c)
+        covering += 1
+    end
+    isfinite(face_ref) || return bg
+
+    total = coverage_sum = zero_weight
+    average = leading_color = zero_color
+    for k in face_lo:face_hi
+        tri = screen_tris[_soft_pixel_face(tiles, k)]
+        _soft_covers(tri, px, py) || continue
+        coverage_log = _soft_effective_log_coverage(tri, cx, cy, σ, eps)
+        coverage_log === nothing && continue
+        delta = _soft_effective_delta(tri, m, use_relative)
+        weight = _soft_effective_weight(delta, gamma, coverage_log - face_ref)
+        next_total = total + weight
+        if iszero(_primal_value(total))
+            if iszero(_primal_value(next_total))
+                leading_color += tri.color * weight
+            else
+                average = _soft_average_with_leading_tail(tri.color, leading_color, total, next_total)
+            end
+        else
+            # Interpolate from the heavier side so the lighter contribution
+            # survives when the complementary ratio rounds to exactly one.
+            average = _primal_value(total) >= _primal_value(weight) ?
+                _stable_color_lerp(average, tri.color, weight / next_total) :
+                _stable_color_lerp(tri.color, average, total / next_total)
+        end
+        total = next_total
+        coverage_sum += exp(coverage_log - coverage_ref)
+    end
+    mix = _soft_effective_mix(face_ref + log(total), coverage_ref + log(coverage_sum),
+        _soft_effective_background_delta(m, background_logit, use_relative),
+        gamma, eps, covering)
+    return _primal_value(mix.surface) >= _primal_value(mix.background) ?
+        _stable_color_lerp(average, bg, mix.background) :
+        _stable_color_lerp(bg, average, mix.surface)
 end
 
 # Pass 2 (and pass 3) of `_soft_pixel_color`: the coverage- and depth-weighted
@@ -530,10 +925,13 @@ end
                                         face_hi::Int, px::Int, py::Int, cx, cy,
                                         σ, γ, eps, use_relative_depth::Bool, m,
                                         background_logit, skip_uncovered::Bool,
-                                        zero_weight, zero_color)
+                                        zero_weight, zero_color, centered=nothing)
     total_weight = zero_weight
+    minimum_weight = _primal_value(zero_weight)
     coverage_sum = zero_weight
-    average_color = zero_color
+    average_color = centered === nothing ? zero_color : _soft_primal_color(zero_color)
+    tail_color = zero_color
+    leading_tail = false
     covering = 0
     reference = background_logit
     reference_owner = 0
@@ -541,21 +939,18 @@ end
         fi = _soft_pixel_face(tiles, k)
         tri = screen_tris[fi]
         _soft_covers(tri, px, py) || continue
-        d = _signed_distance_to_triangle_area(cx, cy,
-            tri.s1.x, tri.s1.y, tri.s2.x, tri.s2.y, tri.s3.x, tri.s3.y,
-            tri.area)
-        coverage = sigmoid_approx(d / σ)
-        if _soft_is_faded(tri.area, eps)
-            coverage *= _soft_degenerate_fade(tri.area, eps)
-        end
+        coverage = _soft_face_coverage(tri, cx, cy, σ, eps)
         if iszero(_primal_value(coverage))
             # Against a reference below its logit the depth weight of a
-            # skipped face may overflow, and 0 * Inf is NaN.
-            skip_uncovered && continue
+            # skipped face may overflow. A zero-coverage term with zero
+            # tangents has no effect even when its depth derivative would
+            # exceed the scalar range by itself.
+            (skip_uncovered || (use_relative_depth && _soft_zero_tangent(coverage))) && continue
         else
             covering += 1
             if use_relative_depth
-                tri.depth < reference && (reference = tri.depth; reference_owner = fi)
+                _primal_value(tri.depth) < _primal_value(reference) &&
+                    (reference = tri.depth; reference_owner = fi)
             else
                 tri.logit > reference && (reference = tri.logit; reference_owner = fi)
             end
@@ -565,13 +960,43 @@ end
             exp(tri.logit - m)
         w = coverage * depth_weight
         next_weight = total_weight + w
-        average_color = iszero(_primal_value(total_weight)) ? tri.color :
-            _stable_color_lerp(average_color, tri.color, w / next_weight)
+        if centered !== nothing
+            fraction = _primal_value(w) / centered.total
+            average_color += _soft_centered_contribution(_soft_primal_color(tri.color), centered.background,
+                                                         fraction, centered.channels)
+        elseif iszero(_primal_value(total_weight))
+            average_color = tri.color
+            if use_relative_depth && w isa ForwardDiff.Dual
+                # Weights can have zero value and nonzero depth partials.
+                # Hold their weighted colours until a face supplies the first
+                # positive denominator for the running average.
+                if iszero(_primal_value(next_weight))
+                    if !_soft_zero_tangent(w)
+                        leading_tail = true
+                        tail_color += tri.color * w
+                    end
+                elseif leading_tail
+                    average_color = _soft_average_with_leading_tail(
+                        tri.color, tail_color, total_weight, next_weight)
+                end
+            end
+        else
+            average_color = _soft_weighted_lerp(_stable_color_lerp, average_color,
+                                               tri.color, total_weight, w, next_weight)
+        end
+        if centered === nothing && w isa ForwardDiff.Dual
+            weight = _primal_value(w)
+            if weight > zero(weight) && (iszero(minimum_weight) || weight < minimum_weight)
+                minimum_weight = weight
+            end
+        end
         total_weight = next_weight
         coverage_sum += coverage
     end
+    total = _primal_value(total_weight)
+    separated = !iszero(minimum_weight) && total + minimum_weight == total
     return total_weight, coverage_sum, average_color, covering, reference,
-        reference_owner
+        reference_owner, separated
 end
 
 # Image model at degeneracy. A triangle whose doubled screen area |A| is below
@@ -630,6 +1055,22 @@ end
     return cache.screen[index]
 end
 
+@inline _soft_logit_bounded(value) = isfinite(value)
+@inline _soft_logit_bounded(value::Base.IEEEFloat) = abs(value) <= floatmax(typeof(value)) / 2
+@inline _soft_logit_bounded(value::ForwardDiff.Dual) =
+    _soft_logit_bounded(ForwardDiff.value(value)) && all(_soft_logit_bounded, ForwardDiff.partials(value))
+
+@inline _soft_logit_differences_bounded(background, screen_tris, count) = true
+
+function _soft_logit_differences_bounded(background::ForwardDiff.Dual, screen_tris, count)
+    _soft_logit_bounded(background) || return false
+    @inbounds for i in 1:count
+        tri = screen_tris[i]
+        tri.valid && !_soft_logit_bounded(tri.logit) && return false
+    end
+    return true
+end
+
 function _soft_render_screen(::Type{T}, screen_tris, n_screen_tris::Int,
                              W::Int, H::Int, σ, γ, bg::Color3{T}, eps::T,
                              use_relative_depth::Bool, workspace) where {T}
@@ -640,6 +1081,12 @@ function _soft_render_screen(::Type{T}, screen_tris, n_screen_tris::Int,
     # Pixel-independent scalars are formed once, so heap-backed AD types do not
     # record or allocate them per pixel.
     background_logit = use_relative_depth ? one(T) : -one(T) / γ
+    if !use_relative_depth && !_soft_logit_differences_bounded(background_logit, screen_tris, n_screen_tris)
+        # The absolute logit or its difference can overflow before the weight
+        # attenuates a tangent. Reuse the projected depths in the relative form.
+        use_relative_depth = true
+        background_logit = one(T)
+    end
     zero_weight = zero(T)
     zero_color = Color3(zero_weight, zero_weight, zero_weight)
     image = workspace === nothing ? Array{T}(undef, H, W, 3) :
@@ -699,12 +1146,24 @@ function _soft_render_columns!(image::AbstractArray{T,3}, columns, screen_tris,
                                bg, eps, use_relative_depth::Bool,
                                background_logit, zero_weight,
                                zero_color) where {T}
+    # One choice per block lets the compiler omit relative-weight arithmetic
+    # and its tangent accumulators from the ordinary inner pixel loop.
+    depth_mode = use_relative_depth ? Val(true) : Val(false)
+    return _soft_render_columns!(image, columns, screen_tris, tiles, n_screen_tris,
+                                 H, σ, γ, bg, eps, depth_mode, background_logit,
+                                 zero_weight, zero_color)
+end
+
+function _soft_render_columns!(image::AbstractArray{T,3}, columns, screen_tris,
+                               tiles, n_screen_tris::Int, H::Int, σ, γ,
+                               bg, eps, ::Val{Relative}, background_logit,
+                               zero_weight, zero_color) where {T,Relative}
     for px in columns
         cx = _soft_pixel_center(T, px)
         for py in 1:H
-            color = _soft_pixel_color(screen_tris, tiles, n_screen_tris, px, py,
+            color = _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris, px, py,
                 cx, _soft_pixel_center(T, py),
-                σ, γ, bg, eps, use_relative_depth, background_logit,
+                σ, γ, bg, eps, Val(Relative), background_logit,
                 zero_weight, zero_color)
             image[py, px, 1] = color.r
             image[py, px, 2] = color.g
@@ -712,6 +1171,101 @@ function _soft_render_columns!(image::AbstractArray{T,3}, columns, screen_tris,
         end
     end
     return image
+end
+
+@inline function _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris,
+        px, py, cx, cy, σ, γ, bg, eps, ::Val{Relative}, background_logit,
+        zero_weight, zero_color) where {Relative}
+    return _soft_pixel_color(screen_tris, tiles, n_screen_tris, px, py, cx, cy,
+        σ, γ, bg, eps, Relative, background_logit, zero_weight, zero_color)
+end
+
+@inline _soft_wide_depth_type(::Type) = BigFloat
+@inline _soft_wide_depth_type(::Type{ForwardDiff.Dual{Tag,V,N}}) where {Tag,V,N} =
+    ForwardDiff.Dual{Tag,_soft_wide_depth_type(V),N}
+
+@inline _soft_color_as(::Type{T}, color) where {T} =
+    Color3{T}(T(color.r), T(color.g), T(color.b))
+
+struct _SoftCoveredFace{T}
+    depth::T
+    color::Color3{T}
+    coverage::T
+    distance::T
+    area::T
+end
+
+@inline _soft_covers(::_SoftCoveredFace, ::Int, ::Int) = true
+@inline _soft_face_coverage(face::_SoftCoveredFace, cx, cy, σ, eps) = face.coverage
+
+@inline function _soft_effective_log_coverage(face::_SoftCoveredFace, cx, cy, σ, eps)
+    iszero(_primal_value(face.coverage)) && return nothing
+    return _soft_log_coverage(_soft_depth_divide(face.distance, σ), face.area, eps)
+end
+
+@inline _soft_color_derivatives_finite(color) =
+    _soft_depth_finite(color.r) && _soft_depth_finite(color.g) && _soft_depth_finite(color.b)
+
+function _soft_pixel_color_for_depth(screen_tris, tiles, n_screen_tris, px, py,
+        cx::T, cy, σ, γ, bg, eps, ::Val{true}, background_logit,
+        zero_weight, zero_color) where {T<:ForwardDiff.Dual}
+    try
+        color = _soft_pixel_color(screen_tris, tiles, n_screen_tris, px, py, cx, cy,
+            σ, γ, bg, eps, true, background_logit, zero_weight, zero_color)
+        _soft_color_derivatives_finite(color) && return color
+    catch err
+        err isa OverflowError || rethrow()
+    end
+    return _soft_wide_pixel_color(screen_tris, tiles, n_screen_tris, px, py,
+        cx, cy, σ, γ, bg, eps, T)
+end
+
+@noinline function _soft_wide_pixel_color(screen_tris, tiles, n_screen_tris, px, py,
+        cx, cy, σ, γ, bg, eps, ::Type{T}) where {T}
+    W = _soft_wide_depth_type(T)
+    faces = _SoftCoveredFace{W}[]
+    reference = one(W)
+    face_lo, face_hi = _soft_pixel_face_range(tiles, n_screen_tris, px, py)
+    for k in face_lo:face_hi
+        tri = screen_tris[_soft_pixel_face(tiles, k)]
+        _soft_covers(tri, px, py) || continue
+        distance = _soft_face_distance(tri, cx, cy)
+        coverage = _soft_sigmoid_coverage(distance / σ, tri.area, eps)
+        _soft_zero_tangent(coverage) && continue
+        depth = W(tri.depth)
+        if !iszero(_primal_value(coverage)) && _primal_value(depth) < _primal_value(reference)
+            reference = depth
+        end
+        push!(faces, _SoftCoveredFace(depth, _soft_color_as(W, tri.color), W(coverage),
+                                     W(distance), W(tri.area)))
+    end
+    # Select the original pixel's normalization using its rounded face weights.
+    # In the effective path the original coverage selects active faces, while
+    # the log coverage is evaluated before rounding the sigmoid.
+    P = typeof(_primal_value(cx))
+    nearest = P(_primal_value(reference))
+    gamma = P(_primal_value(γ))
+    total = zero(P)
+    for face in faces
+        coverage = P(_primal_value(face.coverage))
+        iszero(coverage) && continue
+        depth = P(_primal_value(face.depth))
+        total += coverage * _soft_relative_depth_weight(nearest, depth, gamma)
+    end
+    zero_weight = zero(W)
+    zero_color = Color3(zero_weight, zero_weight, zero_weight)
+    wide_bg = _soft_color_as(W, bg)
+    color = if _soft_needs_effective_weights(total)
+        _soft_effective_pixel_color(faces, nothing, 1, length(faces), px, py, W(cx), W(cy),
+            W(σ), W(γ), wide_bg, W(eps), true, reference, one(W), zero_weight, zero_color)
+    else
+        _soft_pixel_color(faces, nothing, length(faces), px, py, W(cx), W(cy),
+            W(σ), W(γ), wide_bg, W(eps), true, one(W), zero_weight, zero_color)
+    end
+    result = _soft_color_as(T, color)
+    _soft_color_derivatives_finite(result) ||
+        throw(OverflowError("soft_render pixel derivative exceeds its scalar range"))
+    return result
 end
 
 function _soft_render_columns_parallel!(image, chunks::Int, screen_tris, tiles,
@@ -1026,7 +1580,7 @@ function _soft_screen_triangle(s1::Vec3{T}, s2::Vec3{T}, s3::Vec3{T},
                                use_relative_depth::Bool, W::Int, H::Int) where {T}
     area = edge_function(s1.x, s1.y, s2.x, s2.y, s3.x, s3.y)
     # Pixel-independent depth terms are formed once per triangle.
-    depth = _mean3_scaled(s1.z, s2.z, s3.z)
+    depth = _soft_screen_depth(s1.z, s2.z, s3.z)
     logit = use_relative_depth ? depth : -depth / γ
 
     # The sigmoid tail extends with sigma. Do not impose a fixed pixel cap here:
@@ -1084,7 +1638,17 @@ The logistic function `1 / (1 + exp(-x))`, evaluated in the form that cannot
 overflow for either sign of `x`. It is exact (not an approximation) and
 preserves the scalar type, so ForwardDiff and `ADVar` inputs differentiate it.
 """
-@inline function sigmoid_approx(x::T) where T
+@inline sigmoid_approx(x) = _soft_sigmoid(x)
+
+@inline function sigmoid_approx(x::ForwardDiff.Dual)
+    value = _primal_value(x)
+    # A distance divided by a tiny sigma can overflow even though the pixel
+    # has saturated coverage. The logistic's partials round to zero there.
+    isinf(value) && return value > zero(value) ? one(x) : zero(x)
+    return _soft_sigmoid(x)
+end
+
+@inline function _soft_sigmoid(x::T) where T
     if x >= zero(T)
         return one(T) / (one(T) + exp(-x))
     else
@@ -1162,7 +1726,10 @@ function _signed_distance_to_triangle_area(px, py, ax, ay, bx, by, cx, cy, area)
     w1 = edge_function(cx, cy, ax, ay, px, py) / area
     w2 = edge_function(ax, ay, bx, by, px, py) / area
 
-    if w0 >= 0 && w1 >= 0 && w2 >= 0
+    # A point on an edge uses the interior derivative for either winding.
+    # Compare primal coordinates so a Dual's tangents cannot turn a boundary
+    # point into an outside point and select the unsigned segment distance.
+    if _primal_value(w0) >= 0 && _primal_value(w1) >= 0 && _primal_value(w2) >= 0
         # Inside — distance is min distance to any edge
         d1 = _soft_inside_line_distance(px, py, ax, ay, bx, by, area)
         d2 = _soft_inside_line_distance(px, py, bx, by, cx, cy, area)

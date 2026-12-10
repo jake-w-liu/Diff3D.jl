@@ -24,17 +24,18 @@ function audit3_underflow_pixel(p)
     return image[4, 4, 1]
 end
 
-# gamma below 1/floatmax selects the relative-depth weights. Equal depths with
-# different partials, and a depth gap whose weight underflows while its
-# derivative is 0 * Inf, must not produce NaN gradients.
-function audit3_relative_depth_sum(p)
+# gamma below 1/floatmax selects the relative-depth weights. The distinct
+# depths below drop to an exactly zero weight in the Float64 image.
+function audit3_relative_depth_image(p)
     T = eltype(p)
     vertices = Vec3{T}[Vec3(-0.8, -0.8, p[1]), Vec3(0.8, -0.8, p[1]), Vec3(0.0, 0.8, p[1]),
                        Vec3(-0.6, -0.6, p[2]), Vec3(0.9, -0.5, p[2]), Vec3(0.1, 0.9, p[2])]
     colors = [Color3(T(0.9), T(0.1), T(0.1)), Color3(T(0.1), T(0.9), T(0.1))]
     config = SoftRasterizerConfig(sigma=T(1.0), gamma=T(1e-310))
-    return sum(soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4{T}(), 6, 6, config))
+    return soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4{T}(), 6, 6, config)
 end
+
+audit3_relative_depth_sum(p) = sum(audit3_relative_depth_image(p))
 
 @testset "Soft render ForwardDiff gradients stay finite when weights underflow" begin
     value = audit3_underflow_pixel([0.22])
@@ -45,11 +46,30 @@ end
     # contribution is far below Float64 resolution of the pixel: both AD modes
     # agree on zero.
     @test forward == reverse_gradient(audit3_underflow_pixel, [0.22])
-    for p in ([0.3, 0.3], [0.3, 0.31], [0.31, 0.3], [0.1, 0.3])
+    for p in ([0.3, 0.31], [0.31, 0.3], [0.1, 0.3])
         forward = ForwardDiff.gradient(audit3_relative_depth_sum, p)
         @test all(isfinite, forward)
         @test forward == reverse_gradient(audit3_relative_depth_sum, p)
     end
+end
+
+@testset "Subnormal-temperature per-channel range and reverse cancellation" begin
+    p = [0.3, 0.3]
+    tied_colors(q) = audit3_relative_depth_image(q)[3, 3, 1:2]
+    # The colours exchange equal red and green terms. At a depth tie each
+    # channel has a nonzero derivative above floatmax(Float64), while the
+    # sum is depth-independent. Reverse propagates the sum's seed across
+    # the channels before dividing by gamma.
+    setprecision(BigFloat, 2304) do
+        wide_p = BigFloat.(p)
+        channel_derivatives = ForwardDiff.jacobian(tied_colors, wide_p)
+        @test all(x -> abs(x) > floatmax(Float64), channel_derivatives)
+        @test channel_derivatives[1, 1] < 0 < channel_derivatives[2, 1]
+        @test all(iszero, Float64.(ForwardDiff.gradient(audit3_relative_depth_sum, wide_p)))
+    end
+    @test_throws OverflowError ForwardDiff.jacobian(tied_colors, p)
+    @test_throws OverflowError ForwardDiff.gradient(audit3_relative_depth_sum, p)
+    @test reverse_gradient(audit3_relative_depth_sum, p) == [0.0, 0.0]
 end
 
 @testset "Reverse rem and sign derivatives follow the primal branch" begin

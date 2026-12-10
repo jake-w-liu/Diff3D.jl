@@ -28,7 +28,7 @@ sg_screen(v, W, H) = Diff3D._soft_project_clip_to_screen(
     Diff3D.mat4_transform_vec4(SG_VP, Vec4(v.x, v.y, v.z, 1.0)), Float64(W), Float64(H))
 
 # The pixel stage in the relative-depth form (`use_relative_depth`), which
-# `soft_render` selects only when 1/γ overflows; the forms are mathematically
+# `soft_render` selects at small depth temperatures; the forms are mathematically
 # equivalent, so this renders the same image model at ordinary γ.
 function sg_relative_render(triangles, colors, σ, γ, bg, W, H; eps=1e-8)
     screen = [Diff3D._soft_screen_triangle(sg_screen(t[1], W, H), sg_screen(t[2], W, H),
@@ -46,6 +46,87 @@ function sg_render(triangles, colors, σ, γ, form; bg=SG_GREEN, W=9, H=9)
                        SoftRasterizerConfig(sigma=σ, gamma=γ, bg_color=bg))
 end
 
+Base.@kwdef struct SGOrdinaryWeightCase
+    gamma::Float64 = 0.01
+    gap::Float64 = 70.0
+    epsilon::Float64 = 1e-8
+    flipped::Bool = false
+    background_dominant::Bool = false
+    inverted::Bool = false
+    hdr::Bool = false
+end
+
+function (case::SGOrdinaryWeightCase)(p)
+    T = eltype(p)
+    gamma = T(case.gamma)
+    eps = T(case.epsilon) * (one(T) + p[2])
+    dark = Color3(case.hdr ? -1.6e308 : 0.0, 0.0, 0.0)
+    bright = case.hdr ? Color3(1.6e308, 0.0, 0.0) : SG_RED
+    surface_color, background_color = case.inverted ? (dark, bright) : (bright, dark)
+    if case.background_dominant
+        triangle = (Vec3(0.35, -0.4, 0.0), Vec3(0.85, -0.4, 0.0), Vec3(0.35, 0.6, 0.0))
+        screen = map(v -> sg_screen(v, 8, 8), triangle)
+        d = signed_distance_to_triangle(3.5, 3.5, screen[1].x, screen[1].y,
+            screen[2].x, screen[2].y, screen[3].x, screen[3].y)
+        sigma = T(-d / case.gap) * (one(T) + p[1])
+        vertices = Vec3{T}[convert(Vec3{T}, v) for v in triangle]
+        colors = [surface_color]
+    else
+        triangle = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+        sigma = T(0.1)
+        far_red = (T(case.gap) + p[1]) * gamma
+        depths = case.flipped ? (far_red, zero(T)) : (zero(T), far_red)
+        vertices = [Vec3(T(v.x), T(v.y), depth) for depth in depths for v in triangle]
+        colors = case.flipped ? [surface_color, background_color] : [background_color, surface_color]
+    end
+    faces = [(3i - 2, 3i - 1, 3i) for i in eachindex(colors)]
+    bg_color = Color3(background_color.r + p[3], background_color.g, background_color.b)
+    config = SoftRasterizerConfig(; sigma, gamma, eps, bg_color)
+    return soft_render(vertices, faces, colors, SG_VP, 8, 8, config)[4, 4, 1]
+end
+
+@testset "Ordinary mixtures preserve the lighter contribution" begin
+    cases = (SGOrdinaryWeightCase(),
+             SGOrdinaryWeightCase(flipped=true),
+             SGOrdinaryWeightCase(gap=36, flipped=true),
+             SGOrdinaryWeightCase(gamma=1e-310),
+             SGOrdinaryWeightCase(gamma=1e-310, flipped=true),
+             SGOrdinaryWeightCase(gamma=0.001, gap=92, background_dominant=true),
+             SGOrdinaryWeightCase(gamma=0.001, gap=92, background_dominant=true, inverted=true),
+             SGOrdinaryWeightCase(inverted=true),
+             SGOrdinaryWeightCase(flipped=true, inverted=true),
+             SGOrdinaryWeightCase(gamma=1e-310, flipped=true, inverted=true),
+             SGOrdinaryWeightCase(flipped=true, inverted=true, hdr=true),
+             SGOrdinaryWeightCase(epsilon=1e-18, flipped=true, inverted=true))
+    p = zeros(3)
+    wide = BigFloat.(p)
+    for case in cases
+        expected = Float64(case(wide))
+        gradient = Float64.(ForwardDiff.gradient(case, wide))
+        @test case.inverted ? expected == (case.hdr ? 1.6e308 : 1.0) : 0.0 < expected < 1e-14
+        @test !iszero(gradient[2])
+        @test gradient[3] > 0.0
+        @test case(p) ≈ expected rtol=5e-12
+        @test all(isapprox.(ForwardDiff.gradient(case, p), gradient; rtol=5e-12))
+        @test all(isapprox.(reverse_gradient(case, p), gradient; rtol=5e-12))
+    end
+end
+
+@testset "A subnormal floor retains its epsilon derivative" begin
+    function pixel(p)
+        T = eltype(p)
+        triangle = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+        vertices = [convert(Vec3{T}, v) for _ in 1:3 for v in triangle]
+        config = SoftRasterizerConfig(sigma=0.1, gamma=0.001, eps=T(nextfloat(0.0)) + p[1])
+        return soft_render(vertices, [(1, 2, 3), (4, 5, 6), (7, 8, 9)], fill(SG_RED, 3),
+                           SG_VP, 8, 8, config)[4, 4, 1]
+    end
+    expected = Float64.(ForwardDiff.gradient(pixel, BigFloat[0]))
+    @test expected[1] < -0.3
+    @test ForwardDiff.gradient(pixel, [0.0]) ≈ expected rtol=5e-12
+    @test reverse_gradient(pixel, [0.0]) ≈ expected rtol=5e-12
+end
+
 sg_screen_tris(triangles, colors, σ, γ, eps, relative, W, H) =
     [Diff3D._soft_screen_triangle(sg_screen(t[1], W, H), sg_screen(t[2], W, H),
                                   sg_screen(t[3], W, H), c, σ, γ, eps, relative, W, H)
@@ -54,7 +135,8 @@ sg_screen_tris(triangles, colors, σ, γ, eps, relative, W, H) =
 # Pixel (px, py) under the floor before this change, w_bg = d_bg + eps, for
 # pixels whose nearest candidate has non-zero coverage (passes 1 and 2 of
 # `_soft_pixel_color`, in the same order and with the same helpers). Returns
-# the colour, S against that reference and the number of covering faces.
+# the colour, S against that reference and the number of covering faces. With
+# one covering face, evaluate the same mixture from its weighted sum in high precision.
 function sg_old_floor_pixel(tris, px, py, σ, γ, eps, bg, relative)
     background = relative ? 1.0 : -1.0 / γ
     m = background
@@ -81,6 +163,12 @@ function sg_old_floor_pixel(tris, px, py, σ, γ, eps, bg, relative)
     end
     iszero(total) && return bg, total, covering
     w_bg = (relative ? Diff3D._soft_relative_depth_weight(m, 1.0, γ) : exp(background - m)) + eps
+    if covering == 1
+        surface, background = BigFloat(total), BigFloat(w_bg)
+        mix(a, b) = Float64((surface * a + background * b) / (surface + background))
+        return Color3(mix(average.r, bg.r), mix(average.g, bg.g), mix(average.b, bg.b)),
+               total, covering
+    end
     return Diff3D._stable_color_lerp(average, bg, w_bg / (total + w_bg)), total, covering
 end
 
@@ -278,6 +366,241 @@ end
     end
 end
 
+function sg_scaled_depth_pixel(p, gamma)
+    T = eltype(p)
+    floor = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+    vertices = Vec3{T}[Vec3(T(v.x), T(v.y), face == 1 ? zero(T) : p[1] * gamma)
+                       for face in 1:2 for v in floor]
+    colors = [Color3(1.0, 0.0, 0.0), Color3(0.0, 0.0, 1.0)]
+    config = SoftRasterizerConfig(sigma=0.1, gamma=(one(T) + p[2]) * gamma)
+    return soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4(), 8, 8, config)[4, 4, 1]
+end
+
+@testset "Subnormal depth derivatives preserve dimensionless perturbations" begin
+    normal(p) = sg_scaled_depth_pixel(p, 0.01)
+    subnormal(p) = sg_scaled_depth_pixel(p, 4e-309)
+    for x in (-0.3, 0.0, 0.3)
+        p = [x, 0.2]
+        @test subnormal(p) ≈ normal(p) rtol=1e-12
+        expected = ForwardDiff.gradient(normal, p)
+        @test abs(expected[1]) > 0.1
+        @test ForwardDiff.gradient(subnormal, p) ≈ expected rtol=1e-12
+        @test reverse_gradient(subnormal, p) ≈ expected rtol=1e-12
+        @test ForwardDiff.hessian(subnormal, p) ≈ ForwardDiff.hessian(normal, p) rtol=1e-12
+    end
+end
+
+function sg_underflowed_depth_pixel(p, flipped, gamma_base, gap)
+    T = eltype(p)
+    near, far = zero(T), T(gap * gamma_base) + p[1]
+    depths = flipped ? (far, near) : (near, far)
+    triangle = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+    vertices = Vec3{T}[Vec3(T(v.x), T(v.y), depth) for depth in depths for v in triangle]
+    dark, red = Color3(0.0, 0.0, 0.0), Color3(1.0, 0.0, 0.0)
+    colors = flipped ? [red, dark] : [dark, red]
+    config = SoftRasterizerConfig(sigma=0.1, gamma=T(gamma_base) + p[2])
+    return soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4(), 8, 8, config)[4, 4, 1]
+end
+
+@testset "Depth tails retain representable derivatives" begin
+    p = [0.0, 0.0]
+    for flipped in (false, true), gamma in (1e-310, 1e-300), gap in (740.0, 800.0)
+        pixel(q) = sg_underflowed_depth_pixel(q, flipped, gamma, gap)
+        # BigFloat differentiates the unrounded exponential in the logit form.
+        expected, expected_hessian = setprecision(BigFloat, 256) do
+            wide = BigFloat.(p)
+            (Float64.(ForwardDiff.gradient(pixel, wide)), Float64.(ForwardDiff.hessian(pixel, wide)))
+        end
+        @test gap == 800.0 ? pixel(p) === 0.0 : issubnormal(pixel(p))
+        @test expected[1] < 0 < expected[2]
+        @test all(isapprox.(ForwardDiff.gradient(pixel, p), expected; rtol=5e-12))
+        @test all(isapprox.(reverse_gradient(pixel, p), expected; rtol=5e-12))
+        @test all(isapprox.(ForwardDiff.hessian(pixel, p), expected_hessian; rtol=5e-12))
+    end
+end
+
+function sg_pixel_with_depth_scale(p, gamma, scale, offset, flipped;
+                                   base_depth=0.0, temperature_seed=0.0)
+    T = eltype(p)
+    base = T(base_depth)
+    other = base + T(offset) + p[1] * T(scale)
+    depths = flipped ? (other, base) : (base, other)
+    floor = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
+    vertices = [Vec3(T(v.x), T(v.y), d) for d in depths for v in floor]
+    colors = flipped ? [SG_BLUE, SG_RED] : [SG_RED, SG_BLUE]
+    config = SoftRasterizerConfig(sigma=0.1, gamma=T(gamma) + p[1] * T(temperature_seed))
+    image = soft_render(vertices, [(1, 2, 3), (4, 5, 6)], colors, Mat4(), 8, 8, config)
+    return image[4, 4, 1]
+end
+
+@testset "Forward depth weight intermediates can exceed the pixel derivative range" begin
+    for flipped in (false, true), (gamma, scale) in ((4e-309, 1.0), (8e-309, 4.0), (1e-307, 40.0))
+        pixel(p) = sg_pixel_with_depth_scale(p, gamma, scale, 0.0, flipped)
+        expected = Float64.(ForwardDiff.gradient(pixel, BigFloat[0]))
+        @test 0 < expected[1] < floatmax(Float64)
+        @test ForwardDiff.gradient(pixel, [0.0]) ≈ expected rtol=1e-12
+    end
+
+    pixel_hessian(p) = sg_pixel_with_depth_scale(p, 4e-309, 1e-154, 8e-310, false)
+    expected = Float64.(ForwardDiff.hessian(pixel_hessian, BigFloat[0]))
+    @test isfinite(expected[1]) && abs(expected[1]) > 1e306
+    @test ForwardDiff.hessian(pixel_hessian, [0.0]) ≈ expected rtol=1e-12
+
+    unrepresentable(p) = sg_pixel_with_depth_scale(p, 1e-310, 1.0, 0.0, false)
+    @test_throws OverflowError ForwardDiff.gradient(unrepresentable, [0.0])
+
+    uniform_depth(p) = sg_pixel_with_depth_scale(
+        p, 1e-200, 0.0, 0.0, false; base_depth=0.5, temperature_seed=1.0)
+    @test ForwardDiff.gradient(uniform_depth, [0.0]) == [0.0]
+end
+
+# All fixture variants share a ForwardDiff tag and compiled render path.
+Base.@kwdef struct SGEffectiveCase
+    flipped::Bool = false
+    inactive::Bool = false
+    one_face::Bool = false
+    faded::Bool = false
+    gap::Float64 = 800.0
+    direct_depth::Bool = false
+    base_gamma::Float64 = 1e-310
+    coverage_logit::Float64 = -730.0
+    red_intensity::Float64 = 1.0
+    channel::Int = 1
+end
+
+(case::SGEffectiveCase)(p) = sg_effective_pixel(p, case)[case.channel]
+
+function sg_effective_pixel(p, case::SGEffectiveCase)
+    T = eltype(p)
+    near_points = case.faded ?
+        (Vec3(0.35, -0.4, 0.0), Vec3(0.39, -0.4, 0.0), Vec3(0.35, -0.365, 0.0)) :
+        (Vec3(0.35, -0.4, 0.0), Vec3(0.85, -0.4, 0.0), Vec3(0.35, 0.6, 0.0))
+    screen = map(v -> Diff3D._soft_project_clip_to_screen(Vec4(v.x, v.y, v.z, 1.0),
+                                                         8.0, 8.0), near_points)
+    distance = signed_distance_to_triangle(3.5, 3.5, screen[1].x, screen[1].y,
+        screen[2].x, screen[2].y, screen[3].x, screen[3].y)
+    # A representable subnormal coverage in the near triangle.
+    sigma = T(distance / case.coverage_logit) * (one(T) + p[3])
+    gamma_base = T(case.base_gamma)
+    gamma = gamma_base * (one(T) + p[2])
+    gap = T(case.gap)
+    far_depth = case.direct_depth ? gap * gamma_base + p[1] : (gap + p[1]) * gamma_base
+    near = Vec3{T}[convert(Vec3{T}, v) for v in near_points]
+    far = Vec3{T}[Vec3(T(-0.8), T(-0.8), far_depth),
+                  Vec3(T(0.8), T(-0.8), far_depth), Vec3(zero(T), T(0.8), far_depth)]
+    dark, red = Color3(0.0, 0.0, 0.0), Color3(case.red_intensity, 0.0, 0.0)
+    if case.one_face
+        vertices, colors = near, [red]
+    elseif case.flipped
+        vertices, colors = [far; near], [red, dark]
+    else
+        vertices, colors = [near; far], [dark, red]
+    end
+    if case.inactive
+        # Its candidate box contains the pixel but coverage rounds to zero.
+        append!(vertices, map(v -> v + Vec3(T(0.1), zero(T), T(-0.1)), near_points))
+        push!(colors, Color3(0.9, 0.8, 0.7))
+    end
+    faces = [(3i - 2, 3i - 1, 3i) for i in eachindex(colors)]
+    eps = T(case.one_face ? 1e-310 : 0.04) * (one(T) + p[4])
+    config = SoftRasterizerConfig(sigma=sigma, gamma=gamma, eps=eps,
+                                  bg_color=Color3(0.0, 0.3, 0.25))
+    return soft_render(vertices, faces, colors, Mat4(), 8, 8, config)[4, 4, :]
+end
+
+@testset "Effective normalization keeps contributions below the raw weight range" begin
+    p = zeros(4)
+    for flipped in (false, true)
+        red = SGEffectiveCase(; flipped)
+        green = SGEffectiveCase(; flipped, channel=2)
+        wide_p = BigFloat.(p)
+        reference = Float64.(sg_effective_pixel(wide_p, red))
+        pixel = sg_effective_pixel(p, red)
+        @test 0 < reference[1] < 1e-28
+        @test reference[2] ≈ 0.3 * (0.04 / 1.04)
+        @test all(isapprox.(pixel, reference; rtol=5e-12))
+        @test sg_effective_pixel(p, SGEffectiveCase(; flipped, inactive=true)) == pixel
+        @test all(isapprox.(ForwardDiff.gradient(red, p),
+                           Float64.(ForwardDiff.gradient(red, wide_p)); rtol=5e-12, atol=1e-43))
+        @test all(isapprox.(reverse_gradient(red, p),
+                           Float64.(ForwardDiff.gradient(red, wide_p)); rtol=5e-12, atol=1e-43))
+        @test all(isapprox.(ForwardDiff.hessian(red, p),
+                           Float64.(ForwardDiff.hessian(red, wide_p)); rtol=5e-12, atol=1e-43))
+        @test all(isapprox.(ForwardDiff.gradient(green, p),
+                           Float64.(ForwardDiff.gradient(green, wide_p)); rtol=5e-12, atol=1e-15))
+        @test all(isapprox.(reverse_gradient(green, p),
+                           Float64.(ForwardDiff.gradient(green, wide_p)); rtol=5e-12, atol=1e-15))
+    end
+    # A single face keeps the constant epsilon in the original depth units.
+    single_red = SGEffectiveCase(one_face=true)
+    @test all(isapprox.(sg_effective_pixel(p, single_red),
+                       Float64.(sg_effective_pixel(BigFloat.(p), single_red)); rtol=5e-12))
+    single_gradient = Float64.(ForwardDiff.gradient(single_red, BigFloat.(p)))
+    @test ForwardDiff.gradient(single_red, p) ≈ single_gradient rtol=5e-12
+    @test reverse_gradient(single_red, p) ≈ single_gradient rtol=5e-12
+    # The area fade contributes to the epsilon derivative.
+    faded = SGEffectiveCase(base_gamma=1e-3, faded=true)
+    @test faded(p) ≈ Float64(faded(BigFloat.(p))) rtol=5e-12
+    expected_faded = Float64.(ForwardDiff.gradient(faded, BigFloat.(p)))
+    @test all(isapprox.(ForwardDiff.gradient(faded, p), expected_faded; rtol=5e-12))
+    @test all(isapprox.(reverse_gradient(faded, p), expected_faded; rtol=5e-12))
+    # This tail still rounds to zero after normalization, but its direct
+    # depth derivative is resurrected by division by gamma.
+    tail = SGEffectiveCase(gap=1500.0, direct_depth=true)
+    tail_reference = Float64(ForwardDiff.gradient(tail, BigFloat.(p))[1])
+    @test tail(p) === 0.0
+    @test tail_reference < 0.0
+    @test ForwardDiff.gradient(tail, p)[1] ≈ tail_reference rtol=5e-12
+    @test reverse_gradient(tail, p)[1] ≈ tail_reference rtol=5e-12
+end
+
+@testset "Wide replay retains the effective coverage model" begin
+    p = zeros(4)
+    for flipped in (false, true)
+        red = SGEffectiveCase(; flipped, gap=744.6, direct_depth=true,
+                              coverage_logit=-744.6, red_intensity=1e-200)
+        expected = Float64(ForwardDiff.gradient(red, BigFloat.(p))[1])
+        @test isfinite(expected) && expected < -1e109
+        @test ForwardDiff.gradient(red, p)[1] ≈ expected rtol=5e-12
+        @test reverse_gradient(red, p)[1] ≈ expected rtol=5e-12
+        green = SGEffectiveCase(; flipped, gap=744.6, direct_depth=true,
+                                coverage_logit=-744.6, red_intensity=1e-200, channel=2)
+        @test iszero(ForwardDiff.gradient(green, p)[1])
+        @test iszero(reverse_gradient(green, p)[1])
+        @test iszero(ForwardDiff.gradient(green, BigFloat.(p))[1])
+    end
+end
+
+function sg_edge_coverage(p, sigma, shift_scale, flipped)
+    T = eltype(p)
+    x = T(-0.125) + T(shift_scale) * p[1]
+    points = [Vec3(x, T(-0.8), zero(T)), Vec3(T(0.9), T(-0.8), zero(T)),
+              Vec3(x, T(0.9), zero(T))]
+    face = flipped ? (3, 2, 1) : (1, 2, 3)
+    config = SoftRasterizerConfig(sigma=T(sigma) * (one(T) + p[2]),
+                                  gamma=T(0.1), eps=T(0.1))
+    return soft_render(points, [face], [SG_RED], Mat4(), 8, 8, config)
+end
+
+@testset "Coverage differentiates through a pixel exactly on an edge" begin
+    # The x=-0.125 edge projects through pixel (4, 4). Increasing x moves
+    # the edge four pixels per NDC unit and decreases the sigmoid argument.
+    background_weight = exp(-10) + 0.1
+    for flipped in (false, true), (sigma, scale) in ((0.1, 0.1), (1e-310, 1e-310), (1e-310, 1e-30))
+        pixel(p) = sg_edge_coverage(p, sigma, scale, flipped)[4, 4, 1]
+        expected = [-background_weight / (0.5 + background_weight)^2 * (scale / sigma), 0.0]
+        @test ForwardDiff.gradient(pixel, zeros(2)) ≈ expected rtol=1e-12
+        @test reverse_gradient(pixel, zeros(2)) ≈ expected rtol=1e-12
+        if issubnormal(sigma)
+            # Seven pixel centres fall exactly on the moved edge. At this
+            # sigma the off-edge coverage derivatives round to zero.
+            image_sum(p) = sum(sg_edge_coverage(p, sigma, scale, flipped))
+            @test ForwardDiff.gradient(image_sum, zeros(2)) ≈ 7 .* expected rtol=1e-12
+            @test reverse_gradient(image_sum, zeros(2)) ≈ 7 .* expected rtol=1e-12
+        end
+    end
+end
+
 function sg_camera()
     camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=50.0)
     camera.position = Vec3(0.0, 0.0, 4.0)
@@ -339,14 +662,14 @@ end
     # background fraction moves from (b + eps) / (S + b + eps) to
     # (b + eps r) / (S + b + eps r), a difference of at most eps / (S + eps);
     # colours lie in [0, 1], so that bounds each channel. Exactly one covering
-    # face gives r = 1: the same bits as before.
+    # face gives r = 1 and keeps the original floor formula.
     disjoint = [[Vec3(-0.9, -0.9, 0.2), Vec3(-0.2, -0.8, 0.3), Vec3(-0.6, -0.1, 0.25)],
                 [Vec3(0.3, 0.3, -0.4), Vec3(0.9, 0.2, -0.3), Vec3(0.5, 0.9, -0.35)]]
     scenes = ((disjoint, [Color3(0.9, 0.2, 0.1), Color3(0.1, 0.3, 0.8)], 0.5, 0.05, 24),
               ([SG_FAR, SG_NEAR], [SG_RED, SG_BLUE], 0.3, 1e-4, 9),
               ([SG_FAR, SG_NEAR], [SG_RED, SG_BLUE], 0.3, 0.05, 9))
     bg = Color3(0.2, 0.6, 0.4)
-    counts = zeros(Int, 3)   # single-face pixels, multi-face pixels, changed multi-face pixels
+    counts = zeros(Int, 4)   # no-face, single-face, multi-face, changed multi-face pixels
     for (triangles, colors, σ, γ, W) in scenes, relative in (false, true), eps in (1e-8, 1e-3)
         tris = sg_screen_tris(triangles, colors, σ, γ, eps, relative, W, W)
         image = Diff3D._soft_render_screen(Float64, tris, length(tris), W, W, σ, γ, bg,
@@ -354,17 +677,21 @@ end
         for py in 1:W, px in 1:W
             old, total, covering = sg_old_floor_pixel(tris, px, py, σ, γ, eps, bg, relative)
             new = image[py, px, :]
-            if covering <= 1
+            if covering == 0
                 counts[1] += 1
-                @test new == [old.r, old.g, old.b]
-            else
+                @test new == [bg.r, bg.g, bg.b]
+            elseif covering == 1
                 counts[2] += 1
+                # The Float64 weight ratio and interpolation can each round.
+                @test all(isapprox.(new, [old.r, old.g, old.b]; rtol=4 * Base.eps(Float64)))
+            else
+                counts[3] += 1
                 change = maximum(abs, new .- [old.r, old.g, old.b])
-                change > 0 && (counts[3] += 1)
+                change > 0 && (counts[4] += 1)
                 @test change <= eps / (total + eps) * (1 + 1e-12) + 1e-15
             end
         end
     end
-    # Both kinds occur, and the floor does move multi-face pixels.
+    # All pixel categories occur, and the floor does move multi-face pixels.
     @test all(>(0), counts)
 end
