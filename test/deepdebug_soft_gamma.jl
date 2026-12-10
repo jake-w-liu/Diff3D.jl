@@ -54,6 +54,7 @@ Base.@kwdef struct SGOrdinaryWeightCase
     background_dominant::Bool = false
     inverted::Bool = false
     hdr::Bool = false
+    background_only::Bool = false
 end
 
 const SG_WEIGHT_TRIANGLE = (Vec3(-0.8, -0.8, 0.0), Vec3(0.8, -0.8, 0.0), Vec3(0.0, 0.8, 0.0))
@@ -81,9 +82,14 @@ function (case::SGOrdinaryWeightCase)(p)
         colors = case.flipped ? [surface_color, background_color] : [background_color, surface_color]
     end
     faces = [(3i - 2, 3i - 1, 3i) for i in eachindex(colors)]
-    bg_color = Color3(background_color.r + p[3], background_color.g, background_color.b)
+    bg_color = if case.background_only
+        Color3(zero(T), one(T) + p[3], zero(T))
+    else
+        Color3(background_color.r + p[3], background_color.g, background_color.b)
+    end
     config = SoftRasterizerConfig(; sigma, gamma, eps, bg_color)
-    return soft_render(vertices, faces, colors, SG_VP, 8, 8, config)[4, 4, 1]
+    image = soft_render(vertices, faces, colors, SG_VP, 8, 8, config)
+    return image[4, 4, case.background_only ? 2 : 1]
 end
 
 @testset "Ordinary mixtures preserve the lighter contribution" begin
@@ -134,6 +140,10 @@ end
     @test expected > 0.0
     @test Float64(ForwardDiff.derivative(background_sensitivity, BigFloat(0))) ≈ expected rtol=5e-12
     @test ForwardDiff.derivative(background_sensitivity, 0.0) ≈ expected rtol=5e-12
+
+    background_only = SGOrdinaryWeightCase(; epsilon=case.epsilon, flipped=true, background_only=true)
+    @test ForwardDiff.gradient(background_only, zeros(3))[1] ≈ expected rtol=5e-12
+    @test reverse_gradient(background_only, zeros(3))[1] ≈ expected rtol=5e-12
 end
 
 @testset "A subnormal floor retains its epsilon derivative" begin

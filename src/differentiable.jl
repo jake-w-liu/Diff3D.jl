@@ -414,11 +414,14 @@ end
 # covering faces (`_soft_ad_pixel_pullback!`). With color_diff = ḡ·(colour_f -
 # colour) and floor_bar = w̄_bg eps S / C, this is the colour term plus the
 # floor's terms through S and C, (w̄_bg eps / C) d_f δ - (w̄_bg eps S / C²) δ.
+# When the floor's surface term cancels in `color_diff`, only its C term remains.
 # Each quotient is at most 1: d_f δ <= w_f <= S <= denom and δ <= c_f <= C.
-@inline _soft_ad_coverage_term(color_diff, floor_bar, depth_weight, δ, denom, total,
-                               coverage_sum) =
-    color_diff * ((depth_weight * δ) / denom) +
-    floor_bar * ((depth_weight * δ) / total - δ / coverage_sum)
+@inline function _soft_ad_coverage_term(color_diff, floor_bar, depth_weight, δ,
+        denom, total, coverage_sum, floor_cancelled)
+    change = depth_weight * δ
+    floor_surface = floor_cancelled ? 0.0 : change / total
+    return color_diff * (change / denom) + floor_bar * (floor_surface - δ / coverage_sum)
+end
 
 mutable struct _SoftADScalarAdjoints{T}
     sigma::T
@@ -669,7 +672,9 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
     # Floor eps * S / C (see `_soft_pixel_color`). With one face of non-zero
     # coverage, the reference, S / C is identically 1 and the floor is eps.
     multi = covering > 1
-    w_bg = bg_weight + (multi ? ε * (total / coverage_sum) : ε)
+    floor_weight = multi ? ε * (total / coverage_sum) : ε
+    w_bg = bg_weight + floor_weight
+    background_absorbed = multi && !iszero(bg_weight) && w_bg == floor_weight
     denom = total + w_bg
     color, surface_share, bg_share = if multi && iszero(bg_weight)
         scale = coverage_sum + ε
@@ -703,6 +708,7 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
     # Factor bg - P as (bg - A) * S / denom before P can round to bg.
     bg_diff = bg_average_diff * surface_share
     centered_pixel_diff = centered_diff * surface_share
+    physical_color_delta = background_absorbed ? -bg_average_diff * (bg_weight / denom) : zero(g_r)
     # With several covering faces the denominator can be as small as S, which
     # is tiny when the reference face barely covers the pixel; then an adjoint
     # with respect to a weight or coverage alone may overflow although its
@@ -780,27 +786,37 @@ function _soft_ad_pixel_pullback!(acc, scalars, faces, xs, coverages, faded,
         x = xs[j]
         depth_weight = depth_weights[j]
         if multi
-            if iszero(color_diff) && iszero(floor_bar) && !use_relative
+            if iszero(color_diff) && iszero(floor_bar) && !use_relative && !background_absorbed
                 continue
+            end
+            coverage_color = color_diff
+            if background_absorbed
+                # The floor shares S with the surface, so the weight derivative
+                # can separate it from the smaller physical background term.
+                face_to_average = _soft_ad_color_difference(tri.color, average, g_r, g_g, g_b)
+                face_to_average === nothing && return true
+                coverage_color = face_to_average + centered_diff + physical_color_delta
             end
             # w̄_f c_f d_f, the adjoint of the depth weight times d_f.
             weight_bar = if use_relative
                 face_color = _soft_ad_project_color(tri.color, g_r, g_g, g_b)
                 share * ((face_color - projected_average) + centered_diff + projected_background_delta)
+            elseif background_absorbed
+                coverage_color * share
             else
                 color_diff * share + floor_bar * (weights[j] / total)
             end
             if faded[j]
                 # coverage = sigmoid(x) * s(t), t = |A| / ε (`_soft_degenerate_fade`).
                 fade = _soft_degenerate_fade(tri.area, ε)
-                fade_bar = _soft_ad_coverage_term(color_diff, floor_bar, depth_weight,
-                    sigmoid_approx(x), denom, total, coverage_sum)
-                x_bar = _soft_ad_coverage_term(color_diff, floor_bar, depth_weight,
-                    fade * _soft_sigmoid_derivative(x), denom, total, coverage_sum)
+                fade_bar = _soft_ad_coverage_term(coverage_color, floor_bar, depth_weight,
+                    sigmoid_approx(x), denom, total, coverage_sum, background_absorbed)
+                x_bar = _soft_ad_coverage_term(coverage_color, floor_bar, depth_weight,
+                    fade * _soft_sigmoid_derivative(x), denom, total, coverage_sum, background_absorbed)
             else
                 fade_bar = 0.0
-                x_bar = _soft_ad_coverage_term(color_diff, floor_bar, depth_weight,
-                    _soft_sigmoid_derivative(x), denom, total, coverage_sum)
+                x_bar = _soft_ad_coverage_term(coverage_color, floor_bar, depth_weight,
+                    _soft_sigmoid_derivative(x), denom, total, coverage_sum, background_absorbed)
             end
         else
             w_bar = color_diff / denom
