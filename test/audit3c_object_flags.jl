@@ -247,7 +247,7 @@ end
             cache = RenderCache()
             render!(RenderTarget(16, 16), scene, camera; shading=shading,
                     sort_objects=false, frustum_cull=frustum_cull, cache=cache)
-            !isempty(cache.bound_geometries)
+            !isempty(cache.bounds)
         end
         @test tested(true)
         @test !tested(false)
@@ -294,6 +294,35 @@ end
     @test proxy.frustum_culled === false
     sm.frustum_culled = true
     @test _OF._update_skinned_render_mesh!(proxy, sm).frustum_culled === true
+end
+
+@testset "Frame bounds follow geometry identity and mutations" begin
+    scene = Scene()
+    first, second = PlaneGeometry(), PlaneGeometry()
+    material = MeshBasicMaterial()
+    add!(scene, Mesh(first, material))
+    add!(scene, Mesh(first, material))
+    add!(scene, Mesh(second, material))
+    target, camera, cache = RenderTarget(32, 32), _of_camera(), RenderCache()
+    render!(target, scene, camera; cache)
+    @test any(isfinite, target.depth)
+    @test cache.bounds.first_geometry === first
+    @test length(cache.bounds.others) == 1
+    @test cache.bounds.first_sphere == cache.bounds.others[second]
+
+    for geometry in (first, second)
+        for i in 1:3:length(geometry.positions)
+            geometry.positions[i] += 100.0
+        end
+    end
+    render!(target, scene, camera; cache)
+    @test all(isinf, target.depth)
+    @test cache.bounds.first_sphere.center.x == 100.0
+    @test cache.bounds.others[second].center.x == 100.0
+
+    render!(target, Scene(), camera; cache)
+    @test isempty(cache.bounds)
+    @test isempty(cache.bounds.others)
 end
 
 @testset "frustum_culled never changes a CPU image" begin

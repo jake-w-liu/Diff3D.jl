@@ -66,7 +66,7 @@ using Test, Diff3D
     @test_throws ArgumentError Diff3D.dispatch_event!(nt, (object=1,))
     @test_throws ArgumentError Diff3D.dispatch_event!(nt, (type="drag",))
     @test_throws ArgumentError Diff3D.dispatch_event!(nt, :drag)
-    @test_throws ArgumentError Diff3D.add_event_listener!(Group(), :x, identity)
+    @test_throws ArgumentError Diff3D.add_event_listener!(nothing, :x, identity)
     @test !Diff3D.has_event_listener(Diff3D.EventDispatcher(), :x, identity)
     @test Diff3D.remove_event_listener!(Diff3D.EventDispatcher(), :x, identity) isa Diff3D.EventDispatcher
 end

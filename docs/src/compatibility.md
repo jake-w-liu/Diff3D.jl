@@ -149,6 +149,10 @@ three.js r186 on purpose:
   does. `Clock()` starts at construction. Keyframe times must be finite
   and strictly increasing. A morph-name track on a parent resolves the name on
   each driven mesh.
+- Scene graph: adding a child to its current parent moves it to the end of
+  the child list. The existing parent link stays in place, so this operation
+  emits no hierarchy events. See the `EventDispatcher` API for event order and
+  payloads.
 - Helpers are built once from the object's state at construction. `CameraHelper`
   and `PlaneHelper` draw Diff3D's own line sets unless `style=:threejs` is
   passed, and `color=` on a helper draws a single color.

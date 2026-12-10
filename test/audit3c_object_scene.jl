@@ -44,6 +44,96 @@ function _os_all_nodes()
     ]
 end
 
+@testset "Scene node listeners observe hierarchy changes" begin
+    for node in _os_all_nodes()
+        seen = Any[]
+        listener = event -> push!(seen, event)
+        @test !has_event_listener(node, :ready, listener)
+        @test _OS._object3d_listeners(node) === nothing
+        @test add_event_listener!(node, :ready, listener) === node
+        @test has_event_listener(node, :ready, listener)
+        dispatch_event!(node, (type=:ready, value=7))
+        @test only(seen) == (type=:ready, value=7, target=node)
+        @test remove_event_listener!(node, :ready, listener) === node
+        @test !has_event_listener(node, :ready, listener)
+    end
+
+    parent, other, child = Group(), LOD(), Object3D()
+    seen = Symbol[]
+    add_event_listener!(child, :added, event -> begin
+        @test event.target === child
+        @test child in event.target.parent.children
+        push!(seen, :added)
+    end)
+    add_event_listener!(child, :removed, event -> begin
+        @test event.target === child
+        @test child.parent === nothing
+        push!(seen, :removed)
+    end)
+    for node in (parent, other)
+        add_event_listener!(node, :childadded, event -> begin
+            @test event.target === node
+            @test event.child === child
+            @test child.parent === node
+            push!(seen, :childadded)
+        end)
+        add_event_listener!(node, :childremoved, event -> begin
+            @test event.target === node
+            @test event.child === child
+            @test child ∉ node.children
+            node isa LOD && @test isempty(node.levels)
+            push!(seen, :childremoved)
+        end)
+    end
+    add!(parent, child)
+    add!(parent, child)
+    @test seen == [:added, :childadded]
+    @test_throws ArgumentError add!(child, parent)
+    add_lod_level!(other, 0, child)
+    @test seen == [:added, :childadded, :removed, :childremoved, :added, :childadded]
+    @test lod_select(other, 0) === child
+    old_world = compute_world_matrix(child)
+    parent.position = Vec3(3.0, 4.0, 5.0)
+    attach!(parent, child)
+    @test compute_world_matrix(child) == old_world
+    clear_children!(parent)
+    @test seen[7:end] == [:removed, :childremoved, :added, :childadded, :removed, :childremoved]
+
+    listener = identity
+    add_event_listener!(child, :ready, listener)
+    @test !has_event_listener(clone(child), :ready, listener)
+    copy!(child, Object3D())
+    @test has_event_listener(child, :ready, listener)
+end
+
+@testset "Hierarchy stays consistent when a listener edits the tree or throws" begin
+    p, q, r = Group(), Group(), Group()
+    child = Object3D()
+    add!(p, child)
+    add_event_listener!(p, :childremoved, event -> add!(r, event.child))
+    @test_throws ArgumentError add!(q, child)
+    @test child.parent === r
+    @test only(r.children) === child
+    @test isempty(p.children) && isempty(q.children)
+
+    lod = LOD()
+    add_lod_level!(lod, 0, child)
+    later = Object3D()
+    add_lod_level!(lod, 1, later)
+    failure = ErrorException("listener failed")
+    add_event_listener!(child, :removed, _ -> throw(failure))
+    @test_throws failure clear_children!(lod)
+    @test child.parent === nothing
+    @test only(lod.children) === later
+    @test lod_select(lod, 2) === later
+
+    newcomer = Object3D()
+    add_event_listener!(later, :removed, _ -> add_lod_level!(lod, 2, newcomer))
+    clear_children!(lod)
+    @test only(lod.children) === newcomer
+    @test lod_select(lod, 2) === newcomer
+end
+
 const _OS_MINI_FBX = """
 ; FBX 7.4.0 project file
 FBXHeaderExtension:  {

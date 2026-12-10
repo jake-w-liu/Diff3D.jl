@@ -36,10 +36,11 @@ mutable struct _Object3DState
     # receive_shadow).
     cast_shadow::Bool
     receive_shadow::Bool
+    listeners::Union{Nothing,Dict{Symbol,Vector{Any}}}
 end
 
 _Object3DState() = _Object3DState(nothing, nothing, nothing, _DEFAULT_OBJECT_UP, nothing, true,
-                                  false, false)
+                                  false, false, nothing)
 
 # Value of the trailing `_object3d` field for a node built from an older
 # positional field list.
@@ -113,9 +114,21 @@ function Object3D(; name="")
 end
 
 function add!(parent::AbstractObject3D, child::AbstractObject3D)
+    _link_child!(parent, child) && _emit_child_added!(parent, child)
+    return parent
+end
+
+function _check_child_link(parent::AbstractObject3D, child::AbstractObject3D)
     parent === child && throw(ArgumentError("Object3D cannot be added as a child of itself"))
     _is_ancestor(child, parent) &&
         throw(ArgumentError("Object3D cannot be added to one of its descendants"))
+    return nothing
+end
+
+# Returns true on a new parent link. Reordering a child within its existing
+# parent leaves the link and any LOD levels for that child in place.
+function _link_child!(parent::AbstractObject3D, child::AbstractObject3D)
+    _check_child_link(parent, child)
     old_parent = get_parent(child)
     children = get_children(parent)
     if old_parent === parent
@@ -123,10 +136,14 @@ function add!(parent::AbstractObject3D, child::AbstractObject3D)
         index === nothing || deleteat!(children, index)
     elseif old_parent !== nothing
         remove!(old_parent, child)
+        # A removal listener may have moved either node before returning.
+        get_parent(child) === nothing ||
+            throw(ArgumentError("a removal listener reparented the child during add!"))
+        _check_child_link(parent, child)
     end
     push!(children, child)
     set_parent!(child, parent)
-    return parent
+    return old_parent !== parent
 end
 
 function _is_ancestor(candidate::AbstractObject3D, obj::AbstractObject3D)
@@ -144,9 +161,14 @@ function remove!(parent::AbstractObject3D, child::AbstractObject3D)
     if idx !== nothing
         deleteat!(children, idx)
         set_parent!(child, nothing)
+        _forget_child!(parent, child)
+        _emit_child_removed!(parent, child)
     end
     return parent
 end
+
+_forget_child!(::AbstractObject3D, ::AbstractObject3D) = nothing
+_forget_all_children!(::AbstractObject3D) = nothing
 
 # Default accessors for Object3D fields — subtypes override via their own fields
 get_position(o::Object3D) = o.position
@@ -1045,6 +1067,25 @@ Base.propertynames(obj::AbstractObject3D, private::Bool=false) =
     hasfield(typeof(obj), :_object3d) ?
         getfield(obj, :_object3d)::Union{Nothing,_Object3DState} : nothing
 
+@inline function _object3d_listeners(obj::AbstractObject3D)
+    state = _object3d_state(obj)
+    return state === nothing ? nothing : state.listeners
+end
+
+@inline function _emit_child_added!(parent, child)
+    _object3d_listeners(child) === nothing || _emit_event!(child, (type=:added,))
+    _object3d_listeners(parent) === nothing ||
+        _emit_event!(parent, (type=:childadded, child=child))
+    return nothing
+end
+
+@inline function _emit_child_removed!(parent, child)
+    _object3d_listeners(child) === nothing || _emit_event!(child, (type=:removed,))
+    _object3d_listeners(parent) === nothing ||
+        _emit_event!(parent, (type=:childremoved, child=child))
+    return nothing
+end
+
 # The node's state, created on first use (concurrent callers get one state).
 function _object3d_state!(obj::AbstractObject3D, name::Symbol)
     hasfield(typeof(obj), :_object3d) || _throw_object3d_state(obj, name)
@@ -1123,6 +1164,7 @@ end
 # (Object3D.js:1605-1652): the destination keeps its uuid, `userData` is
 # copied deeply (a JSON round trip there), `animations` is sliced, `up`,
 # `pivot`, `frustumCulled`, `castShadow` and `receiveShadow` are copied.
+# Listeners stay with the destination.
 function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
     hasfield(typeof(dest), :_object3d) || return dest
     from = _object3d_state(source)
@@ -1137,7 +1179,8 @@ function _copy_object3d_state!(dest::AbstractObject3D, source::AbstractObject3D)
                            from === nothing ? nothing : from.pivot,
                            from === nothing ? true : from.frustum_culled,
                            from === nothing ? false : from.cast_shadow,
-                           from === nothing ? false : from.receive_shadow)
+                           from === nothing ? false : from.receive_shadow,
+                           to === nothing ? nothing : to.listeners)
     @atomic dest._object3d = state
     return dest
 end
@@ -1319,10 +1362,20 @@ Remove every child of `object` (three.js `Object3D.clear`).
 """
 function clear_children!(obj::AbstractObject3D)
     children = get_children(obj)
-    for child in children
-        set_parent!(child, nothing)
+    if _has_listeners(_object3d_listeners(obj), :childremoved) ||
+       any(child -> _has_listeners(_object3d_listeners(child), :removed), children)
+        # As in three.js, listeners can edit the tree. Visit the original
+        # children in order and let remove! handle ones already detached.
+        for child in copy(children)
+            remove!(obj, child)
+        end
+    else
+        for child in children
+            set_parent!(child, nothing)
+        end
+        empty!(children)
+        _forget_all_children!(obj)
     end
-    empty!(children)
     return obj
 end
 
@@ -1623,10 +1676,11 @@ end
 """
     attach!(parent, child) -> parent
 
-Make `child` a child of `parent` while keeping its world transform (three.js
+Move `child` under `parent` using its current world transform (three.js
 `Object3D.attach`). The new local transform is decomposed into position,
-rotation (keeping the Euler order) and scale, so shear produced by non-uniform
-ancestor scales is dropped as in three.js.
+rotation (keeping the Euler order) and scale. Decomposition drops shear from
+non-uniform ancestor scales. A set `pivot` stays in place and is applied
+again after decomposition, as in [`apply_matrix4!`](@ref).
 """
 function attach!(parent::AbstractObject3D, child::AbstractObject3D)
     parent === child && throw(ArgumentError("Object3D cannot be added as a child of itself"))

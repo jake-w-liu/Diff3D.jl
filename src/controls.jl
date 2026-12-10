@@ -12,14 +12,21 @@
 A listener registry reproducing three.js `EventDispatcher`
 (src/core/EventDispatcher.js): [`add_event_listener!`](@ref),
 [`has_event_listener`](@ref), [`remove_event_listener!`](@ref) and
-[`dispatch_event!`](@ref) accept an `EventDispatcher` or an object that
-carries one: every camera control (`OrbitControls`, `MapControls`,
+[`dispatch_event!`](@ref) accept an `EventDispatcher`, any built-in scene
+node, every camera control (`OrbitControls`, `MapControls`,
 `TrackballControls`, `FlyControls`, `FirstPersonControls`,
 `PointerLockControls`, `DragControls`, `TransformControls`,
 `ArcballControls`) and `AnimationActionMixer`. Listeners are kept per event
 type (a `Symbol`) in the order they were added; the registry is created on
 the first `add_event_listener!`, so a dispatcher nobody listens to costs one
 `nothing` check per event.
+
+Linking a scene node emits `:added` on the child followed by `:childadded` on
+its parent. Detaching it emits `:removed` followed by `:childremoved`. The
+events see the updated links. Parent events also carry a `child` field.
+Reordering a child within its current parent keeps its link and emits no
+events. Scene node listeners belong to the original instance when cloning
+or copying nodes.
 
 The controls dispatch the events of their three.js counterparts, with the
 same types, at the same points and in the same order; each event is a
@@ -67,7 +74,18 @@ end
 
 _event_dispatcher(dispatcher::EventDispatcher) = dispatcher
 _event_dispatcher(target) = throw(ArgumentError(
-    "a $(typeof(target)) is not an event dispatcher; use an EventDispatcher, a camera control or an AnimationActionMixer"))
+    "a $(typeof(target)) is not an event dispatcher; use an EventDispatcher, a scene node, a camera control or an AnimationActionMixer"))
+_event_dispatcher!(target) = _event_dispatcher(target)
+_event_dispatcher!(target::AbstractObject3D) = _object3d_state!(target, :events)
+
+@inline _event_listeners(target) = _event_dispatcher(target).listeners
+@inline _event_listeners(target::AbstractObject3D) = _object3d_listeners(target)
+
+@inline function _has_listeners(listeners, type::Symbol)
+    listeners === nothing && return false
+    list = get(listeners, type, nothing)
+    return list !== nothing && !isempty(list)
+end
 
 @noinline function _throw_uncallable_listener(listener)
     throw(ArgumentError("an event listener must be callable, got a $(typeof(listener))"))
@@ -99,8 +117,8 @@ second time. Throws `ArgumentError` when `listener` has no methods (is not
 callable) or `target` carries no dispatcher.
 """
 function add_event_listener!(target, type::Symbol, listener)
-    dispatcher = _event_dispatcher(target)
     isempty(methods(listener)) && _throw_uncallable_listener(listener)
+    dispatcher = _event_dispatcher!(target)
     listeners = dispatcher.listeners
     if listeners === nothing
         listeners = Dict{Symbol, Vector{Any}}()
@@ -118,7 +136,7 @@ Whether `listener` is registered for `type` events of `target` (three.js
 `EventDispatcher.hasEventListener`).
 """
 function has_event_listener(target, type::Symbol, listener)
-    listeners = _event_dispatcher(target).listeners
+    listeners = _event_listeners(target)
     listeners === nothing && return false
     list = get(listeners, type, nothing)
     return list !== nothing && any(l -> l === listener, list)
@@ -132,7 +150,7 @@ Unregister `listener` from `type` events of `target` (three.js
 ignored.
 """
 function remove_event_listener!(target, type::Symbol, listener)
-    listeners = _event_dispatcher(target).listeners
+    listeners = _event_listeners(target)
     listeners === nothing && return target
     list = get(listeners, type, nothing)
     list === nothing || _remove_listener!(list, listener)
@@ -188,9 +206,8 @@ during the dispatch and `nothing` after it (three.js sets `event.target` to
 with the exception and leaves `:target` set.
 """
 function dispatch_event!(target, event)
-    dispatcher = _event_dispatcher(target)
+    listeners = _event_listeners(target)
     type = _event_type(event)
-    listeners = dispatcher.listeners
     listeners === nothing && return nothing
     list = get(listeners, type, nothing)
     list === nothing && return nothing
@@ -200,12 +217,12 @@ end
 # Events of the controls: free when nothing listens (one field load and a
 # `nothing` test), otherwise dispatched with the event built off the hot path.
 @inline function _emit!(target, type::Symbol)
-    _event_dispatcher(target).listeners === nothing && return nothing
+    _event_listeners(target) === nothing && return nothing
     return _emit_event!(target, (type=type,))
 end
 
 @inline function _emit!(target, event::NamedTuple)
-    _event_dispatcher(target).listeners === nothing && return nothing
+    _event_listeners(target) === nothing && return nothing
     return _emit_event!(target, event)
 end
 

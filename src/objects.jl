@@ -602,34 +602,28 @@ function add_lod_level!(lod::LOD, distance, obj::AbstractObject3D;
     hyst = _validated_lod_hysteresis(hysteresis)
     # add! first: it can throw (cycle/self guards). Pushing the level entry only
     # after it succeeds avoids leaving a phantom level whose object is not a child.
-    add!(lod, obj)
+    linked = _link_child!(lod, obj)
     push!(lod.levels, LODLevel(dist, hyst, obj))
     sort!(lod.levels, by = first)
     empty!(lod._camera_levels)
     lod._manual_level = 0
+    linked && _emit_child_added!(lod, obj)
     return lod
 end
 
-function remove!(lod::LOD, child::AbstractObject3D)
-    children = get_children(lod)
-    index = findfirst(candidate -> candidate === child, children)
-    if index !== nothing
-        deleteat!(children, index)
-        set_parent!(child, nothing)
-    end
+function _forget_child!(lod::LOD, child::AbstractObject3D)
     filter!(level -> level.object !== child, lod.levels)
     empty!(lod._camera_levels)
     lod._manual_level = 0
-    return lod
+    return nothing
 end
 
 # Removing every child drops every level, as `remove!` does one at a time.
-function clear_children!(lod::LOD)
-    invoke(clear_children!, Tuple{AbstractObject3D}, lod)
+function _forget_all_children!(lod::LOD)
     empty!(lod.levels)
     empty!(lod._camera_levels)
     lod._manual_level = 0
-    return lod
+    return nothing
 end
 
 """
