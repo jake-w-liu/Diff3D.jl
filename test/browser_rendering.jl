@@ -56,6 +56,121 @@ for mode in (:linear,:exponential,:transparent)
     save_webgl_html(joinpath(output,"fog_$mode.html"),fog_comparison_cases(mode))
 end
 
+function textured_background_cases()
+    stripes = zeros(2, 2, 3)
+    stripes[:, 2, :] .= 1
+    stripe_texture = Texture(stripes; colorspace=:srgb, wrap_s=:clamp, wrap_t=:clamp)
+    stripe_scene = Scene(background=stripe_texture)
+    foreground = Mesh(PlaneGeometry(width=0.25, height=0.25),
+                      MeshBasicMaterial(color=Color3(0.0, 0.0, 1.0)))
+    foreground.position = Vec3(-1.0, 0.0, 0.0)
+    add!(stripe_scene, foreground)
+    # sRGB backgrounds bypass tone mapping, even when another case uses it.
+    cases = [WebGLExportCase("normal-actual", "sRGB background", "",
+                            stripe_scene; tone_mapping=:cineon, camera=camera_at(0.0, 3.0),
+                            output_color_space=:linear)]
+    function solid_texture(color)
+        return Texture(reshape([color.r, color.g, color.b], 1, 1, 3); colorspace=:linear)
+    end
+    color = Color3(0.2, 0.4, 0.8)
+    exposure = 0.75
+    for (mode, cube) in ((:cineon, false), (:aces_filmic, false), (:agx, false),
+                         (:neutral, false), (:reinhard, false), (:agx, true))
+        id = cube ? "cube-agx" : string(mode)
+        texture = solid_texture(color)
+        background = cube ? CubeTexture(ntuple(_ -> texture, 6)) : texture
+        mapped = solid_texture(tone_map(color, mode; exposure))
+        push!(cases, WebGLExportCase(id, id, "", Scene(; background);
+                                    tone_mapping=mode, tone_exposure=exposure,
+                                    output_color_space=:linear))
+        push!(cases, WebGLExportCase("$id-reference", "$id reference", "",
+                                    Scene(background=mapped); output_color_space=:linear))
+    end
+    camera = camera_at(0.0, 3.0)
+    srgb_cube = CubeTexture(ntuple(_ -> stripe_texture, 6))
+    gray = Texture(fill(0.25, 2, 2, 3); colorspace=:linear)
+    mixed_cube = CubeTexture(ntuple(i -> i == 6 ? gray : stripe_texture, 6))
+    raw_face = Texture(fill(0.5, 2, 2, 3); colorspace=:srgb)
+    raw_cube = CubeTexture(ntuple(_ -> raw_face, 6))
+    reflect = Scene()
+    mirror = Mesh(PlaneGeometry(width=4.0, height=3.0),
+                  MeshBasicMaterial(color=Color3(1.0, 1.0, 1.0), envmap=raw_cube, combine=:mix))
+    add!(reflect, mirror)
+    for (id, root) in (("cube-srgb", Scene(background=srgb_cube)),
+                       ("cube-mixed", Scene(background=mixed_cube)),
+                       ("cube-raw-reflection", reflect))
+        push!(cases, WebGLExportCase(id, id, "", root; camera, output_color_space=:linear))
+    end
+    return cases
+end
+save_webgl_html(joinpath(output, "textured_background.html"), textured_background_cases())
+
+function stencil_cases()
+    function quad(scene, x, y, z, order; width=0.95, height=1.6,
+                  depth_write=false, kwargs...)
+        geometry = PlaneGeometry(; width, height)
+        mesh = Mesh(geometry, MeshBasicMaterial(; depth_write, kwargs...))
+        mesh.position = Vec3(x, y, z)
+        mesh.render_order = order
+        add!(scene, mesh)
+        return mesh
+    end
+    green = Color3(0.0, 1.0, 0.0)
+    red = Color3(1.0, 0.0, 0.0)
+    blue = Color3(0.0, 0.0, 1.0)
+    camera = camera_at(0.0, 3.0)
+    # Also exercise composition of the independent background and stencil clears.
+    mask = Scene(background=Texture(zeros(1, 1, 3); colorspace=:linear))
+    quad(mask, -0.8, 0.0, 0.0, 1; color_write=false, stencil_write=true,
+         stencil_ref=0xa0, stencil_z_pass=:replace)
+    sprite = Sprite(SpriteMaterial(transparent=false, depth_write=false, color_write=false,
+                     stencil_write=true, stencil_write_mask=0x0f,
+                     stencil_ref=0xb5, stencil_z_pass=:replace))
+    sprite.position = Vec3(-0.8, 0.0, 0.0)
+    sprite.scale = Vec3(0.95, 1.6, 1.0)
+    sprite.render_order = 2
+    add!(mask, sprite)
+    quad(mask, 0.0, -0.42, 0.0, 3; width=3.0, height=0.75, color=green,
+         stencil_write=true, stencil_write_mask=0x00, stencil_func=:equal, stencil_ref=0xa5)
+    quad(mask, 0.8, -0.42, 0.0, 4; height=0.75, color=red)
+    quad(mask, 0.0, 0.42, 0.0, 5; width=3.0, height=0.75, color=blue, opacity=0.5,
+         transparent=true, blending=:additive, stencil_write=true, stencil_write_mask=0x00,
+         stencil_func=:equal, stencil_ref=0xf5, stencil_func_mask=0x0f)
+
+    ops = Scene()
+    quad(ops, -0.8, 0.0, 0.0, 1; color=red, stencil_write=true,
+         stencil_func=:never, stencil_ref=3, stencil_fail=:replace)
+    quad(ops, 0.8, 0.0, 0.2, 1; depth_write=true, color_write=false)
+    quad(ops, 0.8, 0.0, 0.0, 2; color=red, stencil_write=true,
+         stencil_ref=7, stencil_z_fail=:replace)
+    quad(ops, 0.0, 0.0, 0.0, 2; opacity=0.0, alpha_test=0.5, stencil_write=true,
+         stencil_ref=7, stencil_z_pass=:replace)
+    quad(ops, -0.8, 0.0, 0.0, 3; color=green, stencil_write=true,
+         stencil_func=:equal, stencil_ref=3)
+    quad(ops, 0.4, 0.0, 0.0, 3; width=1.75, color=blue, depth_test=false, stencil_write=true,
+         stencil_func=:equal, stencil_ref=7)
+
+    views = Scene()
+    quad(views, -0.8, 0.0, 0.0, 1; color_write=false, stencil_write=true,
+         stencil_ref=7, stencil_z_pass=:replace)
+    reader = quad(views, -0.8, 0.0, 0.0, 2; color=green, stencil_write=true,
+                  stencil_func=:equal, stencil_ref=7)
+    witness = quad(views, 0.8, 0.0, 0.0, 3; color=blue)
+    for object in (reader, witness)
+        layers_set!(object_layers(object), 1)
+    end
+    second = camera_at(0.0, 3.0)
+    layers_set!(object_layers(second), 1)
+    viewport = (0, 0, 320, 240)
+    array = ArrayCamera([camera, second], [viewport, viewport])
+    return [WebGLExportCase("normal-actual", "Stencil masks", "", mask; camera, output_color_space=:linear),
+            WebGLExportCase("stencil-ops", "Stencil failure and depth failure", "", ops;
+                            camera, output_color_space=:linear),
+            WebGLExportCase("stencil-views", "Independent stencil viewports", "", views;
+                            camera=array, output_color_space=:linear)]
+end
+save_webgl_html(joinpath(output, "stencil.html"), stencil_cases())
+
 function lighting_energy_cases()
     result=WebGLExportCase[]
     view_camera=camera_at(0.0,5.0)

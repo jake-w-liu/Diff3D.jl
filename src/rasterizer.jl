@@ -13,6 +13,16 @@
 # polygon offset's slope is per output pixel. `alpha_to_coverage` is the
 # material's MaterialState.alpha_to_coverage; it masks samples only on a
 # supersampled target (`_coverage_active`).
+struct _StencilOps
+    func::UInt8
+    ref::UInt8
+    func_mask::UInt8
+    write_mask::UInt8
+    fail::UInt8
+    z_fail::UInt8
+    z_pass::UInt8
+end
+
 struct _FragmentOps
     depth_func::UInt8
     color_write::Bool
@@ -22,7 +32,12 @@ struct _FragmentOps
     offset_units::Float64
     sample_scale::Int
     alpha_to_coverage::Bool
+    stencil::Union{Nothing,_StencilOps}
 end
+_FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+             offset_units, sample_scale, alpha_to_coverage) =
+    _FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
+                 offset_units, sample_scale, alpha_to_coverage, nothing)
 _FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
              offset_units) =
     _FragmentOps(depth_func, color_write, dithering, polygon_offset, offset_factor,
@@ -40,16 +55,22 @@ const _POLYGON_OFFSET_R = 2.0^-24
 
 function _material_fragment_ops(state::MaterialState, dithers::Bool=true)
     func = UInt8(findfirst(==(state.depth_func), _DEPTH_FUNCS)::Int - 1)
+    stencil = state.stencil_write ? _StencilOps(
+        UInt8(findfirst(==(state.stencil_func), _DEPTH_FUNCS)::Int - 1),
+        state.stencil_ref, state.stencil_func_mask, state.stencil_write_mask,
+        UInt8(findfirst(==(state.stencil_fail), _STENCIL_OPS)::Int - 1),
+        UInt8(findfirst(==(state.stencil_z_fail), _STENCIL_OPS)::Int - 1),
+        UInt8(findfirst(==(state.stencil_z_pass), _STENCIL_OPS)::Int - 1)) : nothing
     return _FragmentOps(func, state.color_write, state.dithering && dithers,
                         state.polygon_offset,
                         state.polygon_offset ? state.polygon_offset_factor : 0.0,
                         state.polygon_offset ? state.polygon_offset_units * _POLYGON_OFFSET_R : 0.0,
-                        1, state.alpha_to_coverage)
+                        1, state.alpha_to_coverage, stencil)
 end
 
 @inline _default_fragment_ops(ops::_FragmentOps) =
     ops.depth_func === _DEPTH_FUNC_LEQUAL && ops.color_write && !ops.dithering &&
-    !ops.polygon_offset && !ops.alpha_to_coverage
+    !ops.polygon_offset && !ops.alpha_to_coverage && ops.stencil === nothing
 
 # Alpha to coverage (MaterialState.alpha_to_coverage) masks samples only when
 # the frame is multisampled: GL applies SAMPLE_ALPHA_TO_COVERAGE only with
@@ -120,26 +141,22 @@ end
 function _check_alpha_to_coverage_tree(object, renderer_planes::Bool)
     hasproperty(object, :material) &&
         _check_alpha_to_coverage_slot(getproperty(object, :material), renderer_planes)
-    if object isa LOD
-        for level in object.levels
-            _check_alpha_to_coverage_tree(level.object, renderer_planes)
-        end
-    end
-    for child in object.children
+    for child in get_children(object)
         _check_alpha_to_coverage_tree(child, renderer_planes)
     end
     return nothing
 end
 
-# `render_tiled!` checks its collected drawables before the bands run on worker
-# threads, so an invalid alpha_to_coverage material reaches the caller as an
-# ArgumentError instead of inside a TaskFailedException.
-@noinline function _check_alpha_to_coverage_drawables(meshes, instanced)
+# Validate before `render_tiled!` hands the drawables to workers.
+@noinline function _check_tiled_fragment_state(meshes, instanced, has_stencil::Bool)
     for mesh in meshes
         _check_alpha_to_coverage_slot(mesh.material, false)
+        has_stencil || !_material_stencil_write(mesh.material) || _throw_missing_stencil_buffer()
     end
     for im in instanced
-        _check_alpha_to_coverage_slot(_instanced_material(im), false)
+        mat = _instanced_material(im)
+        _check_alpha_to_coverage_slot(mat, false)
+        has_stencil || !_material_stencil_write(mat) || _throw_missing_stencil_buffer()
     end
     return nothing
 end
@@ -159,6 +176,8 @@ end
 @noinline _material_alpha_to_coverage(mat::AbstractMaterial) =
     material_state(mat).alpha_to_coverage
 _material_alpha_to_coverage(_) = false
+@noinline _material_stencil_write(mat::AbstractMaterial) = material_state(mat).stencil_write
+_material_stencil_write(_) = false
 
 # Shared only by the internal target wrapper for one render. These values are
 # fixed after construction; a reference keeps ordinary targets compact.
@@ -195,10 +214,12 @@ struct RenderTarget{T<:Real}
     color::Array{T, 3}    # H × W × 3 (RGB)
     depth::Matrix{T}      # H × W
     view_state::Union{Nothing,_ViewStates}
+    stencil::Union{Nothing,Matrix{UInt8}}
 
     function RenderTarget{T}(width::Int, height::Int, color::Array{T,3},
                              depth::Matrix{T},
-                             view_state::Union{Nothing,_ViewStates}=nothing) where {T<:Real}
+                             view_state::Union{Nothing,_ViewStates}=nothing,
+                             stencil::Union{Nothing,Matrix{UInt8}}=nothing) where {T<:Real}
         (width > 0 && height > 0) ||
             throw(ArgumentError("RenderTarget dimensions must be positive"))
         size(color) == (height, width, 3) ||
@@ -207,8 +228,10 @@ struct RenderTarget{T<:Real}
         size(depth) == (height, width) ||
             throw(ArgumentError(
                 "RenderTarget depth dimensions must be height×width"))
+        stencil === nothing || size(stencil) == (height, width) ||
+            throw(ArgumentError("RenderTarget stencil dimensions must be height×width"))
         _render_target_type(T)
-        return new{T}(width, height, color, depth, view_state)
+        return new{T}(width, height, color, depth, view_state, stencil)
     end
 end
 
@@ -230,7 +253,8 @@ end
         _RenderViewState{_FragmentOps}(model, convert(Mat4{Float64}, view), inv_log_far,
                                        scale, prior.ops) :
         _RenderViewState(model, convert(Mat4{Float64}, view), inv_log_far, scale)
-    return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
+    return RenderTarget{T}(target.width, target.height, target.color, target.depth,
+                           state, target.stencil)
 end
 
 # `target`, a frame `scale`× the output resolution in each direction, marked so
@@ -241,7 +265,8 @@ function _supersampled_target(target::RenderTarget{T}, scale::Int) where {T}
     # The geometryRoughness pixel scale stays what the caller set (`_render_msaa_target`).
     state = _RenderViewState{_FragmentOps}(nothing, Mat4{Float64}(), 0.0,
                                            _render_pixel_scale(target.view_state), ops)
-    return RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
+    return RenderTarget{T}(target.width, target.height, target.color, target.depth,
+                           state, target.stencil)
 end
 
 @inline _has_render_fog(::Nothing) = false
@@ -278,19 +303,23 @@ end
 end
 
 function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
+    ops.stencil === nothing || rt.stencil !== nothing || _throw_missing_stencil_buffer()
     state = rt.view_state
     # The target's supersampling factor applies to the material's operations.
     scale = _fragment_ops(state).sample_scale
     scale == ops.sample_scale ||
         (ops = _FragmentOps(ops.depth_func, ops.color_write, ops.dithering,
                             ops.polygon_offset, ops.offset_factor, ops.offset_units,
-                            scale, ops.alpha_to_coverage))
+                            scale, ops.alpha_to_coverage, ops.stencil))
     new_state = state === nothing ?
         _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
         _RenderViewState{_FragmentOps}(state.model, state.view, state.inv_log_far,
                                        state.pixel_scale, ops)
-    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state, rt.stencil)
 end
+
+@noinline _throw_missing_stencil_buffer() = throw(ArgumentError(
+    "a material with stencil_write=true needs a RenderTarget created with stencil=true"))
 
 # GL polygon offset (GL ES 3.0 §3.6.5) for one filled triangle: every fragment
 # depth moves by `factor·DZ + r·units` in window depth, with DZ the largest
@@ -362,7 +391,7 @@ end
                state.pixel_scale == 1.0 ? nothing :
         _RenderViewState(nothing, state.view, state.inv_log_far, state.pixel_scale,
                          state.ops)
-    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged)
+    return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, unfogged, rt.stencil)
 end
 
 @inline _render_encoded_depth(::Nothing, ndc_z, w) = ndc_z
@@ -427,7 +456,7 @@ function _render_target_type(::Type{T}) where {T}
     return infinity
 end
 
-function RenderTarget(width::Int, height::Int; T=Float64)
+function RenderTarget(width::Int, height::Int; T=Float64, stencil::Bool=false)
     (width > 0 && height > 0) || throw(ArgumentError("RenderTarget dimensions must be positive"))
     T isa Type ||
         throw(ArgumentError("RenderTarget element type must be a concrete Real type"))
@@ -436,7 +465,8 @@ function RenderTarget(width::Int, height::Int; T=Float64)
     _render_checked_mul(pixels, 3, "RenderTarget color element count")
     color = zeros(T, height, width, 3)
     depth = fill(infinity, height, width)
-    RenderTarget{T}(width, height, color, depth)
+    stencil_buffer = stencil ? zeros(UInt8, height, width) : nothing
+    RenderTarget{T}(width, height, color, depth, nothing, stencil_buffer)
 end
 
 function clear!(rt::RenderTarget, bg::Color3)
@@ -446,6 +476,8 @@ function clear!(rt::RenderTarget, bg::Color3)
     rt.color[:, :, 2] .= bg.g
     rt.color[:, :, 3] .= bg.b
     rt.depth .= eltype(rt.depth)(Inf)
+    rt.stencil === nothing || fill!(rt.stencil, 0x00)
+    return rt.depth
 end
 
 # Scissor-limited clear: only the pixel rectangle [xlo:xhi, ylo:yhi] (inclusive,
@@ -462,6 +494,9 @@ function clear_rect!(rt::RenderTarget, bg::Color3, xlo::Int, xhi::Int, ylo::Int,
         rt.color[py, px, 2] = bg.g
         rt.color[py, px, 3] = bg.b
         rt.depth[py, px] = eltype(rt.depth)(Inf)
+    end
+    if rt.stencil !== nothing
+        fill!(view(rt.stencil, ylo:yhi, xlo:xhi), 0x00)
     end
     return rt
 end
@@ -577,15 +612,46 @@ const _EMPTY_INT_STAMP = zeros(Int, 0, 0)
 @inline function _depth_passes(depth::AbstractMatrix{T}, z, py::Int, px::Int,
                                func::UInt8) where {T}
     func === _DEPTH_FUNC_LEQUAL && return _depth_passes(depth, z, py, px)
-    zt = convert(T, z)
-    stored = @inbounds depth[py, px]
+    return _fragment_compare(convert(T, z), @inbounds(depth[py, px]), func)
+end
+
+@inline function _fragment_compare(incoming, stored, func::UInt8)
     func === 0x00 && return false
     func === 0x01 && return true
-    func === 0x02 && return zt < stored
-    func === 0x04 && return zt == stored
-    func === 0x05 && return zt >= stored
-    func === 0x06 && return zt > stored
-    return zt != stored
+    func === 0x02 && return incoming < stored
+    func === 0x03 && return incoming <= stored
+    func === 0x04 && return incoming == stored
+    func === 0x05 && return incoming >= stored
+    func === 0x06 && return incoming > stored
+    return incoming != stored
+end
+
+@inline function _stencil_update(op::UInt8, stored::UInt8, ref::UInt8)
+    op === 0x01 && return 0x00
+    op === 0x02 && return ref
+    op === 0x03 && return stored === 0xff ? stored : stored + 0x01
+    op === 0x04 && return stored === 0x00 ? stored : stored - 0x01
+    op === 0x05 && return ~stored
+    op === 0x06 && return stored + 0x01
+    return stored - 0x01
+end
+
+# Called only after fragment clipping, alpha discard and the sample mask.
+@inline function _fragment_passes!(rt, ops::_FragmentOps, depth_passed::Bool,
+                                   py::Int, px::Int)
+    stencil = ops.stencil
+    stencil === nothing && return depth_passed
+    buffer = rt.stencil::Matrix{UInt8}
+    stored = @inbounds buffer[py, px]
+    stencil_passed = _fragment_compare(stencil.ref & stencil.func_mask,
+                                       stored & stencil.func_mask, stencil.func)
+    op = stencil_passed ? (depth_passed ? stencil.z_pass : stencil.z_fail) : stencil.fail
+    mask = stencil.write_mask
+    if op !== 0x00 && mask !== 0x00
+        updated = _stencil_update(op, stored, stencil.ref)
+        @inbounds buffer[py, px] = (updated & mask) | (stored & ~mask)
+    end
+    return stencil_passed && depth_passed
 end
 @inline _inside_near_clip(z) = isfinite(z) && z >= -one(z)
 
@@ -676,7 +742,8 @@ end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 z = _offset_depth(z, zoff)
-                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                if depth_passed || ops.stencil !== nothing
                     if has_clip || has_alpha || has_fog
                         # Perspective-correct world position (weight by 1/w).
                         iw = w0*iw1 + w1*iw2 + w2*iw3
@@ -699,6 +766,7 @@ end
                             coverage && !_coverage_keep(ops, frag_alpha, px, py) && continue
                         end
                     end
+                    _fragment_passes!(rt, ops, depth_passed, py, px) || continue
                     depth_write && (rt.depth[py, px] = z)
                     if ops.color_write
                         fragment_color = _fragment_color(ops, fragment_color, px, py, H)
@@ -754,7 +822,8 @@ end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 z = _offset_depth(z, zoff)
-                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                if depth_passed || ops.stencil !== nothing
                     iw = w0*iw1 + w1*iw2 + w2*iw3
                     a0 = w0*iw1/iw; a1 = w1*iw2/iw; a2 = w2*iw3/iw
                     if has_clip || has_fog
@@ -772,6 +841,7 @@ end
                                                  u, v, u2, v2)
                     frag_alpha >= alpha_test || continue
                     coverage && !_coverage_keep(ops, frag_alpha, px, py) && continue
+                    _fragment_passes!(rt, ops, depth_passed, py, px) || continue
                     depth_write && (rt.depth[py, px] = z)
                     if ops.color_write
                         fragment_color = _fragment_color(ops, fragment_color, px, py, H)
@@ -1136,7 +1206,8 @@ end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
             z = _offset_depth(z, zoff)
-            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
+            depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+            (depth_passed || ops.stencil !== nothing) || continue
             frag_alpha = alpha_base
             # Perspective-correct interpolation: weight by 1/w.
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
@@ -1532,6 +1603,7 @@ end
             col = _fragment_color(ops, col, px, py, H)
             coverage && !_coverage_keep(ops, _material_fragment_alpha(
                 material, frag_alpha, lights, shadow_fn, wp, wn), px, py) && continue
+            _fragment_passes!(rt, ops, depth_passed, py, px) || continue
             if blend
                 # Transparent smooth pass: the material's blend equation after
                 # half-open fill ownership has assigned this sample to exactly
@@ -1658,7 +1730,8 @@ end
             z = b0 * z1 + b1 * z2 + b2 * z3
             _inside_far_clip(z) || continue
             z = _offset_depth(z, zoff)
-            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
+            depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+            (depth_passed || ops.stencil !== nothing) || continue
             alpha_base < alpha_test && continue
             iw = b0 * iw1 + b1 * iw2 + b2 * iw3
             a0 = b0 * iw1 / iw; a1 = b1 * iw2 / iw; a2 = b2 * iw3 / iw
@@ -1704,6 +1777,7 @@ end
             col = _fragment_color(ops, col, px, py, H)
             coverage && !_coverage_keep(ops, _material_fragment_alpha(
                 material, alpha_base, lights, shadow_fn, wp, wn), px, py) && continue
+            _fragment_passes!(rt, ops, depth_passed, py, px) || continue
             if blend
                 ops.color_write && _blend_pixel!(rt, py, px, col,
                     _material_fragment_alpha(material, alpha_base, lights, shadow_fn, wp, wn),
@@ -2698,13 +2772,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     # View-projection frustum for culling whole meshes that fall offscreen.
     frustum = frustum_cull ? frustum_from_matrix(proj * view) : nothing
     # Local bounding spheres serve both culling and draw-order depths.
-    bounds_cache = if cache === nothing
-        (BufferGeometry[], BoundingSphere{Float64}[])
-    else
-        empty!(cache.bound_geometries)
-        empty!(cache.bounds)
-        (cache.bound_geometries, cache.bounds)
-    end
+    bounds_cache = cache === nothing ? _MeshBoundsCache() : cache.bounds
 
     # Reused scratch buffers (bounded allocation per frame).
     if cache === nothing
@@ -3361,17 +3429,42 @@ end
     return _compute_position_bounding_sphere(geo)
 end
 
+# Keep the common shared-geometry case in one slot. Other geometries use
+# identity equality and hashing in a typed Dict with inline sphere values.
+mutable struct _MeshBoundsCache
+    first_geometry::Union{Nothing,BufferGeometry}
+    first_sphere::BoundingSphere{Float64}
+    others::Union{Nothing,Dict{BufferGeometry,BoundingSphere{Float64}}}
+end
+
+_MeshBoundsCache() = _MeshBoundsCache(nothing, BoundingSphere(Vec3(), 0.0), nothing)
+Base.isempty(cache::_MeshBoundsCache) = cache.first_geometry === nothing
+
+function Base.empty!(cache::_MeshBoundsCache)
+    cache.first_geometry = nothing
+    others = cache.others
+    others === nothing || isempty(others) || empty!(others)
+    return cache
+end
+
 @inline function _mesh_local_bounding_sphere(geo::BufferGeometry,
-                                             bounds_cache::Tuple{Vector{BufferGeometry},
-                                                                 Vector{BoundingSphere{Float64}}})
-    bound_geometries, bounds = bounds_cache
-    @inbounds for i in eachindex(bound_geometries)
-        bound_geometries[i] === geo && return bounds[i]
+                                             bounds_cache::_MeshBoundsCache)
+    first = bounds_cache.first_geometry
+    first === geo && return bounds_cache.first_sphere
+    if first === nothing
+        sphere = _compute_position_bounding_sphere(geo)
+        bounds_cache.first_geometry = geo
+        bounds_cache.first_sphere = sphere
+        return sphere
     end
-    bs = _compute_position_bounding_sphere(geo)
-    push!(bound_geometries, geo)
-    push!(bounds, bs)
-    return bs
+    others = bounds_cache.others
+    if others === nothing
+        others = Dict{BufferGeometry,BoundingSphere{Float64}}()
+        bounds_cache.others = others
+    end
+    return get!(others, geo) do
+        _compute_position_bounding_sphere(geo)
+    end
 end
 
 @inline function _mesh_in_frustum(frustum::Frustum, geo::BufferGeometry,
@@ -4740,7 +4833,8 @@ end
                 z = w0 * z1 + w1 * z2 + w2 * z3
                 _inside_far_clip(z) || continue
                 z = _offset_depth(z, zoff)
-                if !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+                if _fragment_passes!(rt, ops, depth_passed, py, px)
                     ops.color_write && _blend_pixel!(rt, py, px,
                         _fragment_color(ops, fragment_color, px, py, H), frag_alpha, blending)
                     depth_write && (rt.depth[py, px] = z)

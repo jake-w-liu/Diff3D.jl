@@ -413,8 +413,8 @@ def verify_fragment_precision(page) -> None:
     print("BROWSER_FRAGMENT_PRECISION_OK", result["selected"].strip(), result["formats"], flush=True)
 
 
-def verify_cube_texture_storage(page) -> None:
-    results = page.evaluate("""() => {
+def verify_cube_texture_storage(page, *, srgb: bool = False) -> None:
+    results = page.evaluate("""checkSrgb => {
         const previous={framebuffer:gl.getParameter(gl.FRAMEBUFFER_BINDING),
             program:gl.getParameter(gl.CURRENT_PROGRAM),viewport:gl.getParameter(gl.VIEWPORT),
             active:gl.getParameter(gl.ACTIVE_TEXTURE),flip:gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),
@@ -440,21 +440,27 @@ def verify_cube_texture_storage(page) -> None:
             for(const capability of capabilities) gl.disable(capability);
             gl.colorMask(true,true,true,true); gl.viewport(0,0,4,4);
             gl.useProgram(samplingProgram); gl.uniform1i(uniformLocation(samplingProgram,'uCube'),0);
-            const results=[];
-            for(const size of [1,3,4,8,12]) for(const chain of ['none','complete','partial']){
+            const results=[], nativeSrgb=checkSrgb&&!!gl.getExtension('EXT_sRGB');
+            const chains=checkSrgb?['none','complete','partial','base_only']:['none','complete','partial'];
+            for(const size of (checkSrgb?[4,8]:[1,3,4,8,12])) for(const chain of chains){
                 const face=(width,color)=>({width,height:width,
                     data:Array.from({length:width*width},()=>color).flat(),
                     minFilter:'linear_mipmap_linear',magFilter:'nearest'});
                 const env={faces:Array.from({length:6},()=>{
                     const result=face(size,[31,63,127,255]); result.mipmaps=[];
-                    if(chain!=='none') for(let width=size>>1;width;width>>=1)
+                    if(checkSrgb){ result.colorspace='srgb';
+                        if(chain==='base_only') result.minFilter='linear';
+                        for(let i=0;i<size*size;i++){ const c=chain==='base_only'?128:(i%2===0?0:255);
+                            result.data[4*i]=result.data[4*i+1]=result.data[4*i+2]=c; }
+                    }
+                    if(chain==='complete'||chain==='partial') for(let width=size>>1;width;width>>=1)
                         result.mipmaps.push(face(width,[93,127,191,255]));
                     if(chain==='partial') result.mipmaps.pop();
                     return result;
                 })};
-                const levels=[];
-                gl.texImage2D=function(...args){ levels.push(args[1]); return upload.apply(this,args); };
-                const result=makeCubeTexture(env); textures.push(result.texture);
+                const levels=[], formats=[];
+                gl.texImage2D=function(...args){ levels.push(args[1]); formats.push(args[2]); return upload.apply(this,args); };
+                const result=makeCubeTexture(env,checkSrgb); textures.push(result.texture);
                 gl.texImage2D=upload;
                 gl.uniform1f(uniformLocation(samplingProgram,'uBias'),16);
                 gl.drawArrays(gl.POINTS,0,1);
@@ -466,9 +472,10 @@ def verify_cube_texture_storage(page) -> None:
                 gl.drawArrays(gl.POINTS,0,1);
                 const supplied=new Uint8Array(4*4*4);
                 gl.readPixels(0,0,4,4,gl.RGBA,gl.UNSIGNED_BYTE,supplied);
-                results.push({size,chain,maxLod:result.maxLod,levels,pixels:Array.from(pixels),
+                results.push({size,chain,maxLod:result.maxLod,levels,formats,nativeSrgb,
+                              decodeSrgb:!!result.decodeSrgb,pixels:Array.from(pixels),
                               supplied:Array.from(supplied),
-                              reused:makeCubeTexture(env)===result,error:gl.getError()});
+                              reused:makeCubeTexture(env,checkSrgb)===result,error:gl.getError()});
             }
             return results;
         } finally {
@@ -485,17 +492,36 @@ def verify_cube_texture_storage(page) -> None:
             gl.viewport(...previous.viewport); gl.colorMask(...previous.mask);
             capabilities.forEach((capability,index)=>enabled[index]?gl.enable(capability):gl.disable(capability));
         }
-    }""")
+    }""", srgb)
     for result in results:
         full_lod = {1: 0, 4: 2, 8: 3}.get(result["size"], 0)
         authored_lod = (full_lod if result["chain"] == "complete" else
                         max(0, full_lod-1) if result["chain"] == "partial" else 0)
         levels = [level for level in range(authored_lod+1) for _ in range(6)]
+        max_lod = authored_lod or full_lod
         base, authored = [31, 63, 127, 255], [93, 127, 191, 255]
+        if srgb:
+            native = result["nativeSrgb"]
+            base = [128, 128, 128, 255]
+            if native:
+                # The missing levels are regenerated from the base in linear
+                # light, then the independent authored prefix is uploaded.
+                levels = ([0] * 6 + list(range(authored_lod + 1, full_lod + 1)) * 6
+                          + [level for level in range(1, authored_lod + 1) for _ in range(6)])
+                authored = [round(255 * ((value / 255 + 0.055) / 1.055) ** 2.4)
+                            for value in authored[:3]] + [255]
+                if result["chain"] == "base_only":
+                    levels, max_lod = [0] * 6, 0
+                    base = [55, 55, 55, 255]
+            if (any(fmt != (0x8C42 if native else 0x1908) for fmt in result["formats"])
+                    or result["decodeSrgb"] == native):
+                raise AssertionError(f"Unexpected color cube format or transfer: {result}")
         pixel = authored if authored_lod and authored_lod == full_lod else base
         supplied = authored if authored_lod else base
-        if (result["maxLod"] != (authored_lod or full_lod) or result["levels"] != levels
-                or result["pixels"] != pixel*16 or result["supplied"] != supplied*16
+        tolerance = 1 if srgb else 0
+        if (result["maxLod"] != max_lod or result["levels"] != levels
+                or any(abs(a - b) > tolerance for a, b in zip(result["pixels"], pixel * 16))
+                or any(abs(a - b) > tolerance for a, b in zip(result["supplied"], supplied * 16))
                 or not result["reused"] or result["error"]):
             raise AssertionError(f"Cube texture upload/sampling: {result}")
 
@@ -847,7 +873,8 @@ def verify_frame_diagnostics(browser, fixture_path: Path) -> None:
     print("BROWSER_FRAME_DIAGNOSTICS_OK", flush=True)
 
 
-def verify_context_loss_recovery(browser, fixture_path: Path, startup: bool = False) -> None:
+def verify_context_loss_recovery(browser, fixture_path: Path, startup: bool = False,
+                                 case_id: str | None = None) -> None:
     """A lost WebGL context is reported, counts no frames, and comes back exactly as it was.
 
     three.js calls preventDefault() on webglcontextlost, draws nothing while the context is lost
@@ -865,6 +892,8 @@ def verify_context_loss_recovery(browser, fixture_path: Path, startup: bool = Fa
             target.append(message.text) if message.type == "error" else None)
     try:
         page.goto(fixture_path.as_uri(), timeout=120000)
+        if case_id is not None:
+            page.evaluate("id => setCase(id)", case_id)
         page.wait_for_function(
             "window.__diff3dDebug && window.__diff3dDebug.renderedFrames() > 2", timeout=120000)
         result = page.evaluate("""async () => {
@@ -1080,6 +1109,93 @@ def select_render_case(page, case_id: str) -> None:
     }""", case_id)
 
 
+def verify_textured_background(page) -> None:
+    def sample(case_id):
+        select_render_case(page, case_id)
+        result = page.evaluate("""() => {
+            const x=Math.floor(canvas.width/2), y=Math.floor(canvas.height/2);
+            const value=new Uint8Array(4);
+            gl.readPixels(x,y,1,1,gl.RGBA,gl.UNSIGNED_BYTE,value);
+            return {rgba:Array.from(value), u:(x+.5)/canvas.width,
+                    srgb:!!gl.getExtension('EXT_sRGB'), error:gl.getError()};
+        }""")
+        if result["error"]:
+            raise AssertionError(f"{case_id}: background draw raised WebGL error {result['error']}")
+        return result
+
+    stripe = sample("normal-actual")
+    # At u=0.5 the linear sample of the two texels is 0.5. Account for the
+    # pixel centre landing slightly away from that midpoint in an even buffer.
+    value = 2 * stripe["u"] - 0.5
+    if not stripe["srgb"]:
+        value = ((value + 0.055) / 1.055) ** 2.4
+    expected = [round(255 * value)] * 3 + [255]
+    if any(abs(a - b) > 1 for a, b in zip(stripe["rgba"], expected)):
+        raise AssertionError(f"Textured sRGB background {stripe}, expected {expected}")
+
+    # References use the Julia tone_map and the same texture quantization.
+    for mode in ("cineon", "aces_filmic", "agx", "neutral", "reinhard", "cube-agx"):
+        actual = sample(mode)["rgba"]
+        reference = sample(f"{mode}-reference")["rgba"]
+        if any(abs(a - b) > 1 for a, b in zip(actual, reference)):
+            raise AssertionError(f"Textured background {mode}: {actual}, expected {reference}")
+    cube = sample("cube-srgb")
+    for actual, target in ((cube["rgba"], 128 if cube["srgb"] else 55),
+                           (sample("cube-mixed")["rgba"], 64),
+                           (sample("cube-raw-reflection")["rgba"], 128)):
+        expected = [target] * 3 + [255]
+        if any(abs(a - b) > 1 for a, b in zip(actual, expected)):
+            raise AssertionError(f"Cube background or reflection {actual}, expected {expected}")
+
+
+def verify_stencil(page) -> None:
+    coordinates = [(0.25, 0.34), (0.75, 0.34), (0.25, 0.66),
+                   (0.50, 0.66), (0.50, 0.50), (0.75, 0.50)]
+    black = [0, 0, 0]
+    red = [255, 0, 0]
+    green = [0, 255, 0]
+    blue = [0, 0, 255]
+    expected = {
+        "normal-actual": [green, red, [0, 0, 128], black, black, black],
+        "stencil-ops": [green, blue, green, black, black, blue],
+        "stencil-views": [black, blue, black, black, black, blue],
+    }
+
+    def read_pixels():
+        return page.evaluate("""coords => {
+            const {width,height}=canvas, rgba=new Uint8Array(4);
+            const pixels=coords.map(([x,y])=>{
+                gl.readPixels(Math.floor(width*x),Math.floor(height*y),1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+                return Array.from(rgba.slice(0,3));
+            });
+            return {pixels, bits:gl.getParameter(gl.STENCIL_BITS), error:gl.getError(),
+                    views:window.__diff3dDebug.activeViewCount()};
+        }""", coordinates)
+
+    def check(case_id):
+        result = read_pixels()
+        if (result["bits"] != 8 or result["error"]
+                or result["views"] != (2 if case_id == "stencil-views" else 1)
+                or any(abs(actual - wanted) > 1
+                       for pixel, reference in zip(result["pixels"], expected[case_id])
+                       for actual, wanted in zip(pixel, reference))):
+            raise AssertionError(f"{case_id}: stencil {result}, expected {expected[case_id]}")
+
+    for case_id in expected:
+        select_render_case(page, case_id)
+        check(case_id)
+    # Simulate stale stencil contents and a zero write mask. Clearing a stencil
+    # buffer respects its write mask, so the first draw must still see zero.
+    page.evaluate("""() => {
+        gl.stencilMask(0xff);
+        gl.clearStencil(0xa5);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        gl.stencilMask(0);
+    }""")
+    select_render_case(page, "normal-actual")
+    check("normal-actual")
+
+
 def verify_opaque_output_and_uniform_reuse(page) -> None:
     """Opaque draws keep the canvas opaque, and a warmed frame re-sends almost no uniforms.
 
@@ -1177,7 +1293,7 @@ def main() -> None:
                 "skin_wireframe_detached", "wireframe_morph", "instanced_wireframe",
                 "sprite_orthographic", "sprite_perspective", "blend_order", "unlit_colors", "point_texture", "point_attenuation",
                 "gltf_texture_uv0", "gltf_texture_uv1", "gltf_texture_mirrored",
-                "fog_linear", "fog_exponential", "fog_transparent", "lighting_energy",
+                "fog_linear", "fog_exponential", "fog_transparent", "lighting_energy", "textured_background", "stencil",
                 "iridescence_range_ascending", "iridescence_range_descending",
                 "matcap_normal_tangent", "matcap_normal_derivative", "toon_normal_tangent", "toon_normal_derivative",
                 "gltf_view_camera", "gltf_view_lights", "gltf_view_pole",
@@ -1194,7 +1310,8 @@ def main() -> None:
                       "iridescence_range_ascending", "iridescence_range_descending",
                 "matcap_normal_tangent", "matcap_normal_derivative", "toon_normal_tangent", "toon_normal_derivative",
                 "gltf_view_camera", "gltf_view_lights", "gltf_view_pole"}
-    controlled_fixtures = baked_fixtures | {"unlit_colors", "point_texture", "point_attenuation", "lighting_energy"}
+    controlled_fixtures = baked_fixtures | {"unlit_colors", "point_texture", "point_attenuation",
+                                            "lighting_energy", "textured_background", "stencil"}
     if args.only and set(args.only) - set(fixtures):
         parser.error("unknown fixture: " + ", ".join(sorted(set(args.only) - set(fixtures))))
     cases = [(name, enabled) for name in fixtures if not args.only or name in args.only
@@ -1268,6 +1385,8 @@ def main() -> None:
                             verify_shared_texture_refresh(page)
                             verify_cube_texture_storage(page)
                             checked_texture_storage = True
+                        if name == "textured_background":
+                            verify_cube_texture_storage(page, srgb=True)
                         if not checked_render_recovery:
                             verify_render_loop_recovery(
                                 browser, Path(directory) / "orbit_zoom_limits.html")
@@ -1298,9 +1417,11 @@ def main() -> None:
                         if name in ("fog_linear", "instanced_triangles"):
                             verify_vertex_attribute_state(page, name, instancing_enabled)
                         if instancing_enabled and name in ("orbit_zoom_limits", "layered_shadows", "skin_normals_texture",
-                                                           "gltf_texture_uv1", "instanced_triangles", "point_texture"):
+                                                           "gltf_texture_uv1", "instanced_triangles", "point_texture",
+                                                           "textured_background", "stencil"):
                             verify_context_loss_recovery(browser, Path(directory) / f"{name}.html",
-                                                         startup=name == "orbit_zoom_limits")
+                                                         startup=name == "orbit_zoom_limits",
+                                                         case_id="cube-srgb" if name == "textured_background" else None)
                         for width, height in ((1024, 800), (900, 720)):
                             page.set_viewport_size({"width": width, "height": height})
                             if name in controlled_fixtures:
@@ -1345,7 +1466,13 @@ def main() -> None:
                             if pixels["error"] != 0 or pixels["glErrors"] or errors:
                                 raise AssertionError(f"{name}: WebGL errors {pixels['error']}, "
                                                      f"drained {pixels['glErrors']}, {errors}")
-                            if name == "lighting_energy":
+                            if name == "stencil":
+                                verify_stencil(page)
+                                correct = True
+                            elif name == "textured_background":
+                                verify_textured_background(page)
+                                correct = True
+                            elif name == "lighting_energy":
                                 # Ambient light 0.5 on albedo (0.4,0.6,0.8) through three.js BRDF_Lambert
                                 # (albedo/pi, common.glsl.js): 255*0.5*albedo/pi = (16.2,24.4,32.5).
                                 expected_cases={**{f"dark-{kind}":[0,0,0] for kind in ("lambert","phong","standard","physical")},

@@ -118,6 +118,125 @@ const _MS_ORACLES = [
     @test _ms_pixel(rt, 32, 18)[1] == 255 && _ms_pixel(rt, 32, 18)[2] < 255
 end
 
+@testset "Stencil state validates and survives material copies" begin
+    for constructor in (MeshBasicMaterial, MeshLambertMaterial, MeshPhongMaterial,
+                        MeshToonMaterial, MeshMatcapMaterial, MeshNormalMaterial,
+                        MeshDepthMaterial, MeshDistanceMaterial, MeshStandardMaterial,
+                        MeshPhysicalMaterial, LineBasicMaterial, LineDashedMaterial,
+                        PointsMaterial, SpriteMaterial, ShadowMaterial, ShaderMaterial)
+        material = constructor(stencil_write=true, stencil_ref=0xbd,
+                               stencil_func=:greater, stencil_z_pass=:replace)
+        state = material_state(material)
+        @test state.stencil_write && state.stencil_ref === 0xbd
+        @test state.stencil_func === :greater && state.stencil_z_pass === :replace
+        @test material_state(constructor()).stencil_write === false
+    end
+    material = MeshBasicMaterial(stencil_ref=3, stencil_write=true)
+    @test material_state(clone(material)) == material_state(material)
+    @test hash(material_state(clone(material))) == hash(material_state(material))
+    @test_throws ArgumentError MaterialState(stencil_write=1)
+    @test_throws ArgumentError MaterialState(stencil_ref=-1)
+    @test_throws ArgumentError MaterialState(stencil_write_mask=256)
+    @test_throws ArgumentError MaterialState(stencil_func_mask=true)
+    @test_throws ArgumentError MaterialState(stencil_func=:bad)
+    @test_throws ArgumentError MaterialState(stencil_z_fail=:bad)
+end
+
+@testset "CPU stencil masking, clear, and fragment-test order" begin
+    camera = OrthographicCamera(left=-1., right=1., bottom=-1., top=1.)
+    scene = Scene()
+    _ms_quad!(scene, 1., 2., _MS_RED; pos=(-0.5, 0., 0.), depth_write=false,
+              color_write=false, stencil_write=true, stencil_ref=0xb5,
+              stencil_write_mask=0x0f, stencil_z_pass=:replace)
+    _ms_quad!(scene, 2., 2., _MS_GREEN; order=1, stencil_write=true,
+              stencil_func=:equal, stencil_ref=0xa5, stencil_func_mask=0x0f)
+    W = H = 40
+    left = (16, 7)
+    right = (16, 34)
+    cache = RenderCache()
+    tiled = [RenderCache() for _ in 1:Threads.nthreads()]
+    for draw! in (rt -> render!(rt, scene, camera; threaded=false),
+                  rt -> render!(rt, scene, camera; shading=:smooth, cache),
+                  rt -> render_pooled!(rt, scene, camera, cache),
+                  rt -> render_tiled!(rt, scene, camera; tiles=4, cache=tiled),
+                  rt -> render_msaa!(rt, scene, camera; cache))
+        rt = RenderTarget(W, H; stencil=true)
+        fill!(rt.stencil, 0xff)
+        draw!(rt)
+        @test _ms_pixel(rt, left...) == (0, 255, 0)
+        @test _ms_pixel(rt, right...) == (0, 0, 0)
+        @test rt.stencil[left...] == 0x05
+        @test rt.stencil[right...] == 0x00
+    end
+    @test_throws ArgumentError render!(RenderTarget(W, H), scene, camera)
+    @test_throws ArgumentError render_tiled!(RenderTarget(W, H), scene, camera; tiles=4)
+    @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
+    aa = render_aa(scene, camera, W, H; stencil=true)
+    @test aa[left..., 2] == 1.0
+
+    rt = RenderTarget(W, H; stencil=true)
+    fill!(rt.stencil, 0xfe)
+    render!(rt, scene, camera; scissor_test=true, scissor=(0, 0, W ÷ 2, H))
+    @test rt.stencil[left...] == 0x05
+    @test rt.stencil[right...] == 0xfe
+    clear!(rt, _MS_WHITE)
+    @test all(iszero, rt.stencil)
+
+    failures = Scene()
+    _ms_quad!(failures, 2., 2., _MS_RED)
+    _ms_quad!(failures, 2., 2., _MS_WHITE; pos=(0., 0., -1.), order=1,
+              stencil_write=true, stencil_ref=7, stencil_z_fail=:replace,
+              clipping_planes=[Plane(Vec3(-1., 0., 0.), 0.0)])
+    _ms_quad!(failures, 2., 2., _MS_WHITE; order=2, stencil_write=true,
+              stencil_func=:never, stencil_ref=9, stencil_fail=:replace,
+              clipping_planes=[Plane(Vec3(1., 0., 0.), 0.0)])
+    for shading in (:flat, :smooth)
+        render!(rt, failures, camera; shading)
+        @test _ms_pixel(rt, left...) == _ms_pixel(rt, right...) == (255, 0, 0)
+        @test rt.stencil[left...] == 7
+        @test rt.stencil[right...] == 9
+    end
+
+    multisampled = Scene()
+    _ms_quad!(multisampled, 2., 2., _MS_RED; opacity=0.5, alpha_to_coverage=true,
+              color_write=false, depth_write=false, stencil_write=true,
+              stencil_ref=1, stencil_z_pass=:replace)
+    _ms_quad!(multisampled, 2., 2., _MS_GREEN; order=1, stencil_write=true,
+              stencil_func=:equal, stencil_ref=1)
+    for shading in (:flat, :smooth)
+        render_msaa!(rt, multisampled, camera; shading, cache)
+        @test rt.color[left..., 2] == 0.5
+        @test rt.stencil[left...] == 0x01
+    end
+end
+
+@testset "Stencil sample operations use eight-bit saturation and wrap" begin
+    rt = RenderTarget(1, 1; stencil=true)
+    for (operation, initial, expected) in
+            ((:keep, 0xff, 0xff), (:zero, 0xff, 0x00), (:replace, 0xff, 0x19),
+             (:invert, 0x0f, 0xf0), (:increment, 0x80, 0x81), (:increment, 0xff, 0xff),
+             (:decrement, 0x80, 0x7f), (:decrement, 0x00, 0x00),
+             (:increment_wrap, 0xff, 0x00), (:decrement_wrap, 0x00, 0xff))
+        state = MaterialState(stencil_write=true, stencil_ref=0x19, stencil_z_pass=operation)
+        ops = Diff3D._material_fragment_ops(state)
+        rt.stencil[1, 1] = initial
+        @test Diff3D._fragment_passes!(rt, ops, true, 1, 1)
+        @test rt.stencil[1, 1] === expected
+    end
+    for (comparison, pass) in ((:less, true), (:greater, false))
+        state = MaterialState(stencil_write=true, stencil_ref=0x13,
+                              stencil_func=comparison, stencil_func_mask=0x0f)
+        rt.stencil[1, 1] = 0x05
+        @test Diff3D._fragment_passes!(rt, Diff3D._material_fragment_ops(state),
+                                      true, 1, 1) == pass
+    end
+    sample_depth = [0.5 0.2; -0.5 Inf]
+    sample_stencil = UInt8[1 2; 3 4]
+    Diff3D._resolve_min_depth!(rt.depth, sample_depth, 2, rt.stencil, sample_stencil)
+    @test rt.depth[1, 1] == -0.5
+    @test rt.stencil[1, 1] == 0x03
+end
+
 @testset "MaterialState on render_pooled!, render_tiled! and render_msaa!" begin
     camera = _ms_camera()
     for name in ("depthfunc", "colorwrite", "offset_pull", "offset_push", "offset_tilt",

@@ -92,6 +92,12 @@ For tiled rendering, supply at least
 `min(tiles, target.height, Threads.nthreads())` distinct caches. The function
 does not enlarge a caller-supplied cache vector.
 
+For a CPU scene that uses material stencil testing, construct its render
+target with `stencil=true`. The stencil buffer clears alongside color and
+depth, including within a scissor or array-camera viewport. The browser
+export requests a stencil buffer when any exported material enables it.
+`soft_render_scene` raises `ArgumentError` for a stencil-enabled material.
+
 The browser export raises `ArgumentError` for scene content its viewer cannot
 represent rather than dropping it: `ShaderMaterial`, a displacement map on a
 skinned or morphed mesh, a `normal_scale` whose two components differ, and

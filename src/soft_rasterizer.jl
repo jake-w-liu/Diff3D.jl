@@ -813,6 +813,8 @@ function _soft_check_material_state(material::AbstractMaterial)
         throw(ArgumentError("soft_render_scene cannot apply color_write=false; use render!"))
     _material_dithers(material) &&
         throw(ArgumentError("soft_render_scene cannot apply dithering; use render!"))
+    state.stencil_write &&
+        throw(ArgumentError("soft_render_scene cannot apply stencil_write; use render! with a stencil target"))
     # The soft image is not multisampled, so alpha_to_coverage draws as without
     # it (GL applies no sample mask without sample buffers), except where
     # three.js's ALPHA_TO_COVERAGE shader forms an fwidth.
@@ -1619,7 +1621,7 @@ sharp limit the nearest covering face takes the pixel whatever its weight),
 `alpha_hash`, a bump map, blending other than `:normal`, and the per-fragment
 [`MaterialState`](@ref) operations the soft image has no buffer for (a
 `depth_func` other than `:lequal`, `polygon_offset`, `color_write=false` and
-`dithering`). An `alpha_to_coverage` material draws as without it, since the
+`dithering`, or `stencil_write`). An `alpha_to_coverage` material draws as without it, since the
 soft image is not multisampled, and raises as in `render!` with `alpha_test`
 or clipping planes. A `transparent`
 material with opacity 1 and no texture alpha blends to the same image as an

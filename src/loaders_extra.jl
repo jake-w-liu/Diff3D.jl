@@ -14868,7 +14868,7 @@ _material_state_with_name(s::MaterialState, name::AbstractString) =
     MaterialState(name, s.visible, s.tone_mapped, s.color_write, s.depth_func,
                   s.polygon_offset, s.polygon_offset_factor, s.polygon_offset_units,
                   s.shadow_side, s.clip_intersection, s.clip_shadows, s.dithering, s.fog,
-                  s.alpha_to_coverage)
+                  s.alpha_to_coverage, _material_stencil_state(s))
 
 _gltf_copy_state(new::AbstractMaterial, old::AbstractMaterial) =
     _with_material_state(new, material_state(old))

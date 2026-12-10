@@ -22,6 +22,61 @@ function _ddv_page(cases)
     end
 end
 
+@testset "The viewer enables stencil only for materials that use it" begin
+    scene = Scene()
+    mesh = Mesh(BoxGeometry(), MeshBasicMaterial(stencil_func=:never))
+    add!(scene, mesh)
+    cases = [WebGLExportCase("stencil", "Stencil", "", scene)]
+    @test !Diff3D._web_cases_viewer_features(cases).stencil
+    plain = _ddv_page(cases)
+    @test !occursin("stencil:true", plain)
+    @test !occursin("\"stencil\":", plain)
+
+    mesh.material = MeshBasicMaterial(transparent=true, blending=:additive, alpha_to_coverage=true,
+                                      stencil_write=true, stencil_func=:greater,
+                                      stencil_ref=0xa5, stencil_func_mask=0xf0,
+                                      stencil_write_mask=0x0f, stencil_fail=:zero,
+                                      stencil_z_fail=:decrement_wrap, stencil_z_pass=:invert)
+    scene.background = Texture(zeros(1, 1, 3); colorspace=:linear)
+    @test Diff3D._web_cases_viewer_features(cases).stencil
+    @test Diff3D._web_node_has_material_state(scene)
+    io = IOBuffer()
+    Diff3D._web_write_data_json(io, cases)
+    data = String(take!(io))
+    @test Diff3D._web_data_viewer_features(data).stencil
+    stencil = only(only(Diff3D._json_parse(data)["cases"])["objects"])["materialState"]["stencil"]
+    @test stencil == Dict("writeMask" => 15, "func" => 0x0204, "ref" => 165,
+                          "funcMask" => 240, "fail" => 0, "zFail" => 0x8508,
+                          "zPass" => 0x150a)
+    page = _ddv_page(cases)
+    for (needle, replacement) in Diff3D._WEB_STENCIL_REWRITES
+        @test count(needle, plain) == 1
+        @test occursin(replacement, page)
+    end
+    @test count("gl.STENCIL_BUFFER_BIT", page) == 2
+end
+
+@testset "Only sharp sRGB cube backgrounds select native color cube uploads" begin
+    srgb = Texture(fill(0.5, 4, 4, 3); colorspace=:srgb)
+    linear = Texture(fill(0.5, 4, 4, 3); colorspace=:linear)
+    cube = CubeTexture(ntuple(_ -> srgb, 6))
+    raw = add!(Scene(), Mesh(PlaneGeometry(), MeshBasicMaterial(envmap=cube)))
+    for (scene, needs_color_upload) in (
+            (Scene(background=cube), true),
+            (Scene(background=CubeTexture(ntuple(_ -> linear, 6))), false),
+            (Scene(background=cube, background_blurriness=0.5), false),
+            (raw, false))
+        cases = [WebGLExportCase("cube", "Cube", "", scene)]
+        @test Diff3D._web_cases_viewer_features(cases).srgb_cube_background == needs_color_upload
+        io = IOBuffer()
+        Diff3D._web_write_data_json(io, cases)
+        data = String(take!(io))
+        @test Diff3D._web_data_viewer_features(data).srgb_cube_background == needs_color_upload
+        html = _ddv_page(cases)
+        @test occursin("function makeCubeTexture(env,colors=false)", html) == needs_color_upload
+    end
+end
+
 # The top-level viewer function `name`: its one line, or through the line that closes it at
 # the viewer's two-space indentation.
 function _ddv_function(html::AbstractString, name::AbstractString)
@@ -394,7 +449,7 @@ end
     m = _ddv_node_json(html, ["linearToSrgb", "srgbToLinear", "uploadSrgbMipmaps"], """
         const levels=[]; const gl={TEXTURE_2D:0x0DE1,UNSIGNED_BYTE:0x1401,texImage2D:(target,level,f,w,h,b,f2,type,data)=>levels.push([level,w,h,Array.from(data)])};
         uploadSrgbMipmaps({width:2,height:1,data:[0,0,0,255,255,255,255,255]});
-        console.log(JSON.stringify(levels));"""; prelude="const srgbExt={SRGB_ALPHA_EXT:0x8C42};")
+        console.log(JSON.stringify(levels));"""; prelude="const srgbExt={SRGB_ALPHA_EXT:0x8C42}; let srgbMipDecode=null;")
     m === nothing || @test m == [[1, 1, 1, [188, 188, 188, 255]]]
     # Headless Chromium against three.js r186 (black/white one-texel stripes in sRGB: a
     # magnified 2x2, an NPOT 3x2, a mipmapped 4x4 and a minified mipmapped 64x64): every

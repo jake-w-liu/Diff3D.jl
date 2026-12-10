@@ -1068,6 +1068,36 @@ end
                                                                    premultiplied_alpha=true)))
     s2 = Scene(); add!(s2, lod2)
     @test Diff3D._web_node_has_material_features(s2)
+
+    # One object can be shared across several thresholds. Nested levels
+    # must be visited once through their scene links, including hidden levels
+    # that the viewer can select later and ordinary children of an LOD.
+    map = Texture(fill(0.65, 2, 2, 3); colorspace=:srgb)
+    featured_level = Mesh(BoxGeometry(), MeshStandardMaterial(; map, dithering=true))
+    featured_level.visible = false
+    node = featured_level
+    for _ in 1:8
+        lod = LOD()
+        add_lod_level!(lod, 0.0, node)
+        add_lod_level!(lod, 1.0, node)
+        node = lod
+    end
+    add!(node, Mesh(BoxGeometry(), MeshBasicMaterial()))
+    nested = add!(Scene(), node)
+    visits = Ref(0)
+    found = Diff3D._web_node_any_material(nested) do _
+        visits[] += 1
+        false
+    end
+    @test !found
+    @test visits[] == 2
+    nested_page = page(nested)
+    @test occursin("srgbUpload(t)", nested_page)
+    @test occursin("uMatDither", nested_page)
+
+    stale = LOD()
+    push!(stale.levels, first(node.levels))
+    @test_throws ArgumentError page(add!(Scene(), stale))
 end
 
 # ---------------------------------------------------------------------------

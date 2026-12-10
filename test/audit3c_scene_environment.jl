@@ -715,15 +715,19 @@ end
     html(features) = _SE._webgl_html("{\"cases\":[]}", "scene-environment"; viewer_features=features)
     plain = html(_SE._WEB_NO_VIEWER_FEATURES)
     every = html(map(_ -> true, _SE._WEB_NO_VIEWER_FEATURES))
-    for (name, group) in ((:scene_irradiance, _SE._WEB_SCENE_IRRADIANCE_REWRITES),
-                          (:background_texture, _SE._WEB_BACKGROUND_TEXTURE_REWRITES))
+    for (name, group, combined) in (
+            (:scene_irradiance, _SE._WEB_SCENE_IRRADIANCE_REWRITES,
+                                _SE._WEB_SCENE_IRRADIANCE_REWRITES),
+            (:background_texture, _SE._WEB_BACKGROUND_TEXTURE_REWRITES,
+                                  _SE._WEB_BACKGROUND_TEXTURE_THREE_TONE_REWRITES))
         only = html(merge(_SE._WEB_NO_VIEWER_FEATURES, NamedTuple{(name,)}((true,))))
-        for (needle, replacement) in group
+        for ((needle, replacement), (combined_needle, combined_replacement)) in zip(group, combined)
+            @test needle == combined_needle
             @test count(needle, plain) == 1
             @test !occursin(replacement, plain)
             @test occursin(replacement, only)
             # No other group's splice swallows this one's site.
-            @test occursin(replacement, every)
+            @test occursin(combined_replacement, every)
         end
     end
     # Only exports with a scene environment get the irradiance code.

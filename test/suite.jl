@@ -14806,12 +14806,14 @@ end
             shared_cache = RenderCache()
             rt_shared = RenderTarget(8, 8)
             render!(rt_shared, shared_scene, cam; cache=shared_cache, frustum_cull=true)
-            @test length(shared_cache.bounds) == 1
-            first_center = first(shared_cache.bounds).center
+            @test shared_cache.bounds.first_geometry === shared_geo
+            @test shared_cache.bounds.others === nothing
+            first_center = shared_cache.bounds.first_sphere.center
             shared_geo.positions[1] = 10.0
             render!(rt_shared, shared_scene, cam; cache=shared_cache, frustum_cull=true)
-            @test length(shared_cache.bounds) == 1
-            @test first(shared_cache.bounds).center != first_center
+            @test shared_cache.bounds.first_geometry === shared_geo
+            @test shared_cache.bounds.others === nothing
+            @test shared_cache.bounds.first_sphere.center != first_center
             @test_opt_alloc 4096 render!(rt_shared, shared_scene, cam;
                                           cache=shared_cache, frustum_cull=true)
         end

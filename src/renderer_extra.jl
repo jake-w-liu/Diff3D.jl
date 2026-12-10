@@ -316,7 +316,8 @@ function downsample!(out::AbstractArray, img::AbstractArray, ss::Int)
     return out
 end
 
-function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int)
+function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int,
+                             out_stencil=nothing, stencil=nothing)
     ss > 0 || throw(ArgumentError("depth resolve scale must be positive"))
     Hb, Wb = size(depth)
     (Hb % ss == 0 && Wb % ss == 0) ||
@@ -324,29 +325,44 @@ function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int
     H, W = Hb ÷ ss, Wb ÷ ss
     size(out) == (H, W) ||
         throw(ArgumentError("depth output dimensions must match input ÷ scale"))
+    if out_stencil !== nothing
+        stencil !== nothing && size(out_stencil) == (H, W) && size(stencil) == (Hb, Wb) ||
+            throw(ArgumentError("stencil dimensions must match the corresponding depth buffers"))
+    end
     @inbounds for j in 1:W, i in 1:H
         d = eltype(out)(Inf)
+        y0 = (i - 1) * ss + 1
+        x0 = (j - 1) * ss + 1
+        sample_y, sample_x = y0, x0
         for dj in 0:ss-1, di in 0:ss-1
-            sample = depth[(i - 1) * ss + di + 1, (j - 1) * ss + dj + 1]
-            sample < d && (d = sample)
+            y, x = y0 + di, x0 + dj
+            sample = depth[y, x]
+            if sample < d
+                d = sample
+                sample_y, sample_x = y, x
+            end
         end
         out[i, j] = d
+        if out_stencil !== nothing
+            out_stencil[i, j] = stencil[sample_y, sample_x]
+        end
     end
     return out
 end
 
-"""Render at `ss`× resolution and box-downsample — supersampled anti-aliasing.
+"""Render at `ss`× resolution and box-downsample for supersampled anti-aliasing.
 An `alpha_to_coverage` material covers samples of each output pixel as under
-[`render_msaa!`](@ref) with `samples = ss²`."""
+[`render_msaa!`](@ref) with `samples = ss²`. Pass `stencil=true` when drawing
+stencil-enabled materials."""
 function render_aa(scene::Scene, camera::AbstractCamera, width::Int, height::Int;
                    ss::Int=2, shading::Symbol=:flat, shadows::Bool=false,
-                   logarithmic_depth::Bool=false)
+                   logarithmic_depth::Bool=false, stencil::Bool=false)
     ss > 0 || throw(ArgumentError("render_aa ss must be positive"))
     (width > 0 && height > 0) ||
         throw(ArgumentError("render_aa dimensions must be positive"))
     big_w = _render_checked_mul(width, ss, "render_aa supersampled width")
     big_h = _render_checked_mul(height, ss, "render_aa supersampled height")
-    rt = RenderTarget(big_w, big_h)
+    rt = RenderTarget(big_w, big_h; stencil)
     # Dithering and the polygon offset slope follow the output pixels.
     _object_tree_has_per_pixel_state(scene) && (rt = _supersampled_target(rt, ss))
     render!(rt, scene, camera; shading=shading, shadows=shadows,
@@ -362,6 +378,10 @@ box-downsample into `rt.color`. Unlike `render_aa` (which returns an array), thi
 fills the supplied `RenderTarget`, so the renderer itself yields an AA frame.
 Pass `cache=RenderCache()` to reuse the internal high-resolution render target
 and renderer scratch buffers across frames.
+
+With `RenderTarget(...; stencil=true)`, stencil operations run per sample.
+The resolved stencil value comes from the same minimum-depth sample as the
+resolved depth, using the first sample when depths tie.
 
 A material with `alpha_to_coverage` (see [`MaterialState`](@ref)) covers, of the
 ⌈√samples⌉² samples of each output pixel, a number that grows with its fragment
@@ -390,8 +410,9 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
         rt.height, ss, "render_msaa! supersampled height")
     # The supersampled target carries the factor, so the smooth rasterizers' screen
     # derivatives (geometryRoughness) span one output pixel, as the GPU's do under MSAA.
-    big = cache === nothing ? _render_msaa_target(RenderTarget(big_w, big_h), ss) :
-          _render_cache_msaa_target!(cache, big_w, big_h, ss)
+    stencil = rt.stencil !== nothing
+    big = cache === nothing ? _render_msaa_target(RenderTarget(big_w, big_h; stencil), ss) :
+          _render_cache_msaa_target!(cache, big_w, big_h, ss; stencil)
     # A GPU runs the fragment shader once per pixel under MSAA: dithering hashes
     # the pixel's gl_FragCoord and the polygon offset's slope is per pixel, so
     # the supersampled frame takes both from the output pixel; alpha to coverage
@@ -401,7 +422,7 @@ function render_msaa!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
             logarithmic_depth=logarithmic_depth,
             cache=cache === nothing ? nothing : cache)
     downsample!(rt.color, big.color, ss)
-    _resolve_min_depth!(rt.depth, big.depth, ss)
+    _resolve_min_depth!(rt.depth, big.depth, ss, rt.stencil, big.stencil)
     return rt
 end
 
@@ -581,8 +602,7 @@ mutable struct RenderCache
     smooth_clipped::Vector{ShadeVtx}
     smooth_iw::Vector{Float64}
     msaa_target::Union{Nothing,RenderTarget{Float64}}
-    bound_geometries::Vector{BufferGeometry}
-    bounds::Vector{BoundingSphere{Float64}}
+    bounds::_MeshBoundsCache
     shadow_depths::Vector{Matrix{Float64}}
     shadow_maps::IdDict{AbstractLight,ShadowMap}
     mesh_depths::Vector{Float64}
@@ -623,7 +643,7 @@ function RenderCache()
                 Set{Tuple{Int,Int}}(),
                 _SpriteRenderState(nothing, 0), _RenderPrimitiveFlags(),
                 Vector{ShadeVtx}(undef, 3), scl, Vector{Float64}(undef, 8), nothing,
-                BufferGeometry[], BoundingSphere{Float64}[],
+                _MeshBoundsCache(),
                 Matrix{Float64}[], IdDict{AbstractLight,ShadowMap}(),
                 Float64[], _TransparentRenderItem[], Mat4{Float64}[],
                 Vec3{Float64}[], _TiledTri[], _TiledAttrTri[], _TiledFlatDraw[],
@@ -650,7 +670,6 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     empty!(cache.smooth_worlds)
     empty!(cache.wireframe_meshes)
     empty!(cache.wireframe_worlds)
-    empty!(cache.bound_geometries)
     empty!(cache.bounds)
     isempty(cache.shadow_maps) || empty!(cache.shadow_maps)
     # Draw records reference material planes and textures.
@@ -661,11 +680,11 @@ end
 # The cached supersampled target owns its view state (only the pixel scale changes
 # between calls), so `render_msaa!` with a cache allocates nothing per frame.
 function _render_cache_msaa_target!(cache::RenderCache, width::Int, height::Int,
-                                    pixel_scale::Int=1)
+                                    pixel_scale::Int=1; stencil::Bool=false)
     target = cache.msaa_target
     if target === nothing || target.width != width || target.height != height ||
-       target.view_state === nothing
-        target = _render_msaa_target(RenderTarget(width, height),
+       target.view_state === nothing || (target.stencil !== nothing) != stencil
+        target = _render_msaa_target(RenderTarget(width, height; stencil),
                                      _RenderViewState(nothing, Mat4(), 0.0, 1.0))
         cache.msaa_target = target
     end
@@ -684,7 +703,8 @@ _render_msaa_target(target::RenderTarget, pixel_scale::Int) =
                         _PIXEL_SCALE_STATES[pixel_scale] :
                         _RenderViewState(nothing, Mat4(), 0.0, Float64(pixel_scale)))
 _render_msaa_target(target::RenderTarget{T}, state::_RenderViewState) where {T} =
-    RenderTarget{T}(target.width, target.height, target.color, target.depth, state)
+    RenderTarget{T}(target.width, target.height, target.color, target.depth,
+                    state, target.stencil)
 
 @inline _instanced_geometry(mesh::InstancedMesh)::BufferGeometry = mesh.geometry
 @inline _instanced_material(mesh::InstancedMesh)::AbstractMaterial = mesh.material
@@ -1472,9 +1492,7 @@ function _sorted_opaque_meshes!(cache::RenderCache, meshes::Vector{Mesh},
         end
     end
     # Rebuilt each frame as in `render!`: geometry may change between frames.
-    empty!(cache.bound_geometries)
-    empty!(cache.bounds)
-    bounds_cache = (cache.bound_geometries, cache.bounds)
+    bounds_cache = cache.bounds
     _sort_meshes_by_depth!(flat, flat_worlds, view, true, cache.mesh_depths, bounds_cache)
     _sort_meshes_by_depth!(smooth, smooth_worlds, view, true, cache.mesh_depths,
                            bounds_cache)
@@ -1593,7 +1611,8 @@ end
     (1 <= x <= rt.width && 1 <= y <= rt.height && xlo <= x <= xhi && ylo <= y <= yhi) || return false
     (_inside_near_clip(z) && _inside_far_clip(z)) || return false
     ops = _fragment_ops(rt.view_state)
-    @inbounds if !depth_test || _depth_passes(rt.depth, z, y, x, ops.depth_func)
+    depth_passed = !depth_test || _depth_passes(rt.depth, z, y, x, ops.depth_func)
+    @inbounds if _fragment_passes!(rt, ops, depth_passed, y, x)
         depth_write && (rt.depth[y, x] = z)
         col = _fragment_color(ops, col, x, y, rt.height)
         if !ops.color_write
@@ -2572,7 +2591,8 @@ end
             z = b0 * z1 + b1 * z2 + b2 * z3
             (_inside_near_clip(z) && _inside_far_clip(z)) || continue
             z = _offset_depth(z, zoff)
-            (!depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)) || continue
+            depth_passed = !depth_test || _depth_passes(rt.depth, z, py, px, ops.depth_func)
+            (depth_passed || ops.stencil !== nothing) || continue
             a0 = b0; a1 = b1; a2 = b2
             if has_clip || needs_uv || has_fog
                 iw = b0*iw1 + b1*iw2 + b2*iw3
@@ -2595,6 +2615,7 @@ end
                 frag_alpha = _fragment_alpha(Float64(alpha), tex, alpha_map, u, v, u, v)
                 frag_alpha >= alpha_test || continue
             end
+            _fragment_passes!(rt, ops, depth_passed, py, px) || continue
             col = clamp_color(col)
             has_fog && (col = _render_fog_color(rt.view_state,col,wp))
             col = _fragment_color(ops, col, px, py, H)
@@ -4510,8 +4531,7 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
                                              instanced::Vector{InstancedMesh},
                                              instanced_worlds::Vector{Mat4{Float64}},
                                              view::Mat4, frustum::Frustum,
-                                             bounds_cache::Tuple{Vector{BufferGeometry},
-                                                                 Vector{BoundingSphere{Float64}}},
+                                             bounds_cache::_MeshBoundsCache,
                                              group_orders::Bool=true)
     empty!(items)
     @inbounds for (instanced_slot, im) in pairs(instanced)
@@ -4618,7 +4638,7 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
     _prepare_scene_environment!(meshes, scene)
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
-    Base.inferencebarrier(_check_alpha_to_coverage_drawables)(meshes, instanced)
+    Base.inferencebarrier(_check_tiled_fragment_state)(meshes, instanced, rt.stencil !== nothing)
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _validate_instanced_mesh(im, "render_tiled!")
@@ -4635,7 +4655,7 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
     wireframe_items = _tiled_transparent_wireframe_items!(
         shared_cache.transparent_items, meshes, mesh_worlds, instanced,
         instanced_worlds, view, frustum_from_matrix(proj * view),
-        (shared_cache.bound_geometries, shared_cache.bounds), group_orders)
+        shared_cache.bounds, group_orders)
     order_count, order_keys = _render_order_buckets(shared_cache.mesh_depths, meshes,
                                                     instanced, (), group_orders)
     try

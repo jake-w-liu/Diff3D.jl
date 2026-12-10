@@ -3304,7 +3304,8 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, _web_material_depth_test(mat) ? "true" : "false")
     write(io, ",\"depthWrite\":")
     write(io, _web_material_depth_write(mat) ? "true" : "false")
-    _web_write_material_state(io, blend_material, num_buf)
+    _web_write_material_state(io, transform_obj isa Sprite ? transform_obj.material : blend_material,
+                              num_buf)
     write(io, ",\"clippingPlanes\":[")
     for (i, plane) in enumerate(shaded_wire ? _NO_PLANES : _web_material_clipping_planes(mat))
         i == 1 || write(io, ',')
@@ -6760,8 +6761,11 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_POINT_SHADOW_CELL_REWRITES...))
     viewer_features.camera_offsets &&
         (all_rewrites = (all_rewrites..., _WEB_CAMERA_OFFSET_REWRITES...))
-    viewer_features.srgb_textures &&
+    srgb_cube_background = get(viewer_features, :srgb_cube_background, false)
+    (viewer_features.srgb_textures || srgb_cube_background) &&
         (all_rewrites = (all_rewrites..., _WEB_SRGB_TEXTURE_REWRITES...))
+    srgb_cube_background &&
+        (all_rewrites = (all_rewrites..., _WEB_SRGB_CUBE_REWRITES...))
     viewer_features.dfg_lut &&
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     get(viewer_features, :normal_maps, false) &&
@@ -6776,12 +6780,17 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_PINGPONG_FINISH_REWRITES...))
     get(viewer_features, :environment_rotation, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ENVIRONMENT_ROTATION_REWRITES...))
-    get(viewer_features, :background_texture, false) &&
-        (all_rewrites = (all_rewrites..., _WEB_BACKGROUND_TEXTURE_REWRITES...))
+    if get(viewer_features, :background_texture, false)
+        background_rewrites = three_tone_mapping ? _WEB_BACKGROUND_TEXTURE_THREE_TONE_REWRITES :
+                                                   _WEB_BACKGROUND_TEXTURE_REWRITES
+        all_rewrites = (all_rewrites..., background_rewrites...)
+    end
     get(viewer_features, :scene_irradiance, false) &&
         (all_rewrites = (all_rewrites..., _WEB_SCENE_IRRADIANCE_REWRITES...))
     get(viewer_features, :shaded_wireframes, false) &&
         (all_rewrites = (all_rewrites..., _WEB_SHADED_WIREFRAME_REWRITES...))
+    get(viewer_features, :stencil, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_STENCIL_REWRITES...))
     _web_write_rewritten(io, html, all_rewrites)
     return nothing
 end
@@ -6877,6 +6886,7 @@ const _WEB_MATERIAL_FEATURE_REWRITES = (
 # gl.depthFunc values of `_DEPTH_FUNCS` (NEVER, ALWAYS, LESS, LEQUAL, EQUAL,
 # GEQUAL, GREATER, NOTEQUAL), as WebGLState.setFunc maps three.js's constants.
 const _WEB_GL_DEPTH_FUNCS = (0x0200, 0x0207, 0x0201, 0x0203, 0x0202, 0x0206, 0x0204, 0x0205)
+const _WEB_GL_STENCIL_OPS = (0x1e00, 0x0000, 0x1e01, 0x1e02, 0x1e03, 0x150a, 0x8507, 0x8508)
 
 # Whether a material's MaterialState draws as the default state does: every
 # field but `name`, which does not render, equals the default (fog off for the
@@ -6892,7 +6902,7 @@ function _web_material_state_renders_default(mat)
            (!s.polygon_offset || (s.polygon_offset_factor == 0 && s.polygon_offset_units == 0)) &&
            s.shadow_side === d.shadow_side && s.clip_intersection == d.clip_intersection &&
            s.clip_shadows == d.clip_shadows && !_material_dithers(mat) && s.fog == d.fog &&
-           !s.alpha_to_coverage
+           !s.alpha_to_coverage && !s.stencil_write
 end
 
 # The material state the viewer applies per draw (`_WEB_MATERIAL_STATE_REWRITES`),
@@ -6922,6 +6932,23 @@ function _web_write_material_state(io::IO, mat, num_buf)
     write(io, ",\"clipShadows\":", s.clip_shadows ? "true" : "false")
     write(io, ",\"clipIntersection\":", s.clip_intersection ? "true" : "false")
     s.alpha_to_coverage && write(io, ",\"alphaToCoverage\":true")
+    if s.stencil_write
+        write(io, ",\"stencil\":{\"writeMask\":")
+        _web_print_int(io, Int(s.stencil_write_mask))
+        write(io, ",\"func\":")
+        _web_print_int(io, Int(_WEB_GL_DEPTH_FUNCS[findfirst(==(s.stencil_func), _DEPTH_FUNCS)]))
+        write(io, ",\"ref\":")
+        _web_print_int(io, Int(s.stencil_ref))
+        write(io, ",\"funcMask\":")
+        _web_print_int(io, Int(s.stencil_func_mask))
+        for (field, op) in ((",\"fail\":", s.stencil_fail),
+                            (",\"zFail\":", s.stencil_z_fail),
+                            (",\"zPass\":", s.stencil_z_pass))
+            write(io, field)
+            _web_print_int(io, Int(_WEB_GL_STENCIL_OPS[findfirst(==(op), _STENCIL_OPS)]))
+        end
+        write(io, '}')
+    end
     write(io, '}')
     return nothing
 end
@@ -6937,19 +6964,8 @@ _web_material_slot_has_state(mat) = !_web_material_state_renders_default(mat)
 
 # Whether any node of the export cases, visible or not (including LOD levels),
 # has a material whose state needs `_WEB_MATERIAL_STATE_REWRITES`.
-function _web_node_has_material_state(node::AbstractObject3D)
-    hasproperty(node, :material) &&
-        _web_material_slot_has_state(getproperty(node, :material)) && return true
-    if node isa LOD
-        for level in node.levels
-            _web_node_has_material_state(level.object) && return true
-        end
-    end
-    for child in get_children(node)
-        _web_node_has_material_state(child) && return true
-    end
-    return false
-end
+_web_node_has_material_state(node::AbstractObject3D) =
+    _web_node_any_material(_web_material_slot_has_state, node)
 
 # Viewer code for MaterialState (WebGLState.setMaterial and the material
 # shader chunks): the depth function, colour mask and polygon offset of each
@@ -6988,6 +7004,37 @@ const _WEB_MATERIAL_STATE_REWRITES = (
         "const baseClip=clip||{count:0,planes:new Array(16).fill(0)}, objClip=shadowClipping(o,baseClip); uniform1i(p,\"uShadowClipCount\",objClip.count); uniform1i(p,\"uShadowClipIntersectFrom\",clipIntersectFrom(o,baseClip,objClip));",
     "bool shadowDepthClipped(vec3 p){ for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; if(dot(pl.xyz,p)+pl.w<0.0) return true; } return false; }" =>
         "uniform int uShadowClipIntersectFrom; bool shadowDepthClipped(vec3 p){ bool inter=uShadowClipIntersectFrom<uShadowClipCount; for(int i=0;i<MAX_SHADOW_CLIP;i++){ if(i>=uShadowClipCount) break; vec4 pl=uShadowClipPlane[i]; bool outside=dot(pl.xyz,p)+pl.w<0.0; if(i<uShadowClipIntersectFrom){ if(outside) return true; } else if(!outside) inter=false; } return inter; }",
+)
+
+# Stencil state is fixed-function. Only the default framebuffer has a stencil
+# attachment, so the shadow pass retains its own color and depth clears.
+const _WEB_STENCIL_REWRITES = (
+    "  const gl = canvas.getContext(\"webgl\", {antialias:true, preserveDrawingBuffer:true});" =>
+        "  const gl = canvas.getContext(\"webgl\", {antialias:true, preserveDrawingBuffer:true, stencil:true});",
+    "    if(gl.isContextLost()) throw contextLostError(\"capability check\");" =>
+        "    if(gl.isContextLost()) throw contextLostError(\"capability check\");\n" *
+        "    if(gl.getParameter(gl.STENCIL_BITS)!==8) throw new Error(\"the WebGL context requires an eight-bit stencil buffer for this export\");",
+    "  function setLineWidth(w){" =>
+        "  let stencilState=null;\n" *
+        "  function applyStencilState(s){\n" *
+        "    setCapability(gl.STENCIL_TEST,\"stencil\",!!s);\n" *
+        "    if(!s||s===stencilState) return;\n" *
+        "    const prev=stencilState;\n" *
+        "    if(!prev||s.writeMask!==prev.writeMask) gl.stencilMask(s.writeMask);\n" *
+        "    if(!prev||s.func!==prev.func||s.ref!==prev.ref||s.funcMask!==prev.funcMask) gl.stencilFunc(s.func,s.ref,s.funcMask);\n" *
+        "    if(!prev||s.fail!==prev.fail||s.zFail!==prev.zFail||s.zPass!==prev.zPass) gl.stencilOp(s.fail,s.zFail,s.zPass);\n" *
+        "    stencilState=s;\n" *
+        "  }\n" *
+        "  function setLineWidth(w){",
+    "    gl.disable(gl.SCISSOR_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.POLYGON_OFFSET_FILL);" =>
+        "    gl.disable(gl.SCISSOR_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.POLYGON_OFFSET_FILL);\n" *
+        "    gl.stencilMask(0xff); gl.clearStencil(0); glCache.stencil=false; stencilState=null;",
+    "    setDepthTest(o.depthTest!==false);\n" =>
+        "    setDepthTest(o.depthTest!==false);\n    applyStencilState(o.materialState?.stencil);\n",
+    "gl.enable(gl.SCISSOR_TEST); setDepthMask(true); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);" =>
+        "gl.enable(gl.SCISSOR_TEST); setDepthMask(true); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT);",
+    "if(!(viewScratch.length===1&&coversCanvas(viewScratch[0].viewport))) gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);" =>
+        "if(!(viewScratch.length===1&&coversCanvas(viewScratch[0].viewport))) gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT);",
 )
 
 # `_WEB_MATERIAL_FEATURE_REWRITES` with its replacement text adjusted for two
@@ -7079,14 +7126,9 @@ _web_basic_specular_env(mat) =
     _web_material_env_combine(mat) != 0
 
 # Whether any node of a scene, visible or not (including LOD levels), carries a
-# material for which `predicate` holds. The walk creates no objects.
+# material for which `predicate` holds. LOD level objects are already children.
 function _web_node_any_material(predicate, node::AbstractObject3D)
     hasproperty(node, :material) && predicate(getproperty(node, :material)) && return true
-    if node isa LOD
-        for level in node.levels
-            _web_node_any_material(predicate, level.object) && return true
-        end
-    end
     for child in get_children(node)
         _web_node_any_material(predicate, child) && return true
     end
@@ -7114,19 +7156,8 @@ function _web_cases_have_material_features(cases::AbstractVector{WebGLExportCase
     return false
 end
 
-function _web_node_has_material_features(node::AbstractObject3D)
-    hasproperty(node, :material) &&
-        _web_material_uses_features(getproperty(node, :material)) && return true
-    if node isa LOD
-        for level in node.levels
-            _web_node_has_material_features(level.object) && return true
-        end
-    end
-    for child in get_children(node)
-        _web_node_has_material_features(child) && return true
-    end
-    return false
-end
+_web_node_has_material_features(node::AbstractObject3D) =
+    _web_node_any_material(_web_material_uses_features, node)
 
 # Viewer code for exports that use it, spliced in by `_web_write_webgl_html` as
 # `_WEB_MATERIAL_FEATURE_REWRITES` is, so an export without the feature keeps the
@@ -7225,7 +7256,28 @@ const _WEB_SRGB_TEXTURE_REWRITES = (
             "  // EXT_sRGB cannot generateMipmap, so the mip chain of an sRGB texture is built here: each\n" *
             "  // level the 2x2 box average of the one above in linear light, as generateMipmap does for\n" *
             "  // three.js's SRGB8_ALPHA8 textures, re-encoded to sRGB bytes.\n" *
-            "  function uploadSrgbMipmaps(t){ let w=t.width, h=t.height, src=new Float32Array(w*h*4), level=0; const d=t.data; for(let i=0;i<w*h*4;i++) src[i]=(i&3)===3?d[i]/255:srgbToLinear(d[i]/255); while(w>1||h>1){ const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1), sx=w>1?2:1, sy=h>1?2:1, dst=new Float32Array(nw*nh*4), bytes=new Uint8Array(nw*nh*4); for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){ let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=src[4*((sy*y+dy)*w+sx*x+dx)+c]; const v=sum/(sx*sy), k=4*(y*nw+x)+c; dst[k]=v; bytes[k]=Math.round(255*Math.min(1,Math.max(0,c===3?v:linearToSrgb(v)))); } level++; gl.texImage2D(gl.TEXTURE_2D,level,srgbExt.SRGB_ALPHA_EXT,nw,nh,0,srgbExt.SRGB_ALPHA_EXT,gl.UNSIGNED_BYTE,bytes); src=dst; w=nw; h=nh; } }\n" *
+            "  let srgbMipDecode=null;\n" *
+            "  function uploadSrgbMipmaps(t,target=gl.TEXTURE_2D,firstLevel=1){\n" *
+            "    let w=t.width, h=t.height, level=0; const src=new Float32Array(w*h*4), d=t.data;\n" *
+            "    if(t.colorspace===\"linear\"){ for(let i=0;i<src.length;i++) src[i]=d[i]/255; }\n" *
+            "    else {\n" *
+            "      if(!srgbMipDecode) srgbMipDecode=Float32Array.from({length:256},(_,i)=>srgbToLinear(i/255));\n" *
+            "      for(let i=0;i<src.length;i+=4){ src[i]=srgbMipDecode[d[i]]; src[i+1]=srgbMipDecode[d[i+1]]; src[i+2]=srgbMipDecode[d[i+2]]; src[i+3]=d[i+3]/255; }\n" *
+            "    }\n" *
+            "    while(w>1||h>1){\n" *
+            "      const nw=Math.max(1,w>>1), nh=Math.max(1,h>>1), sx=w>1?2:1, sy=h>1?2:1;\n" *
+            "      const bytes=++level>=firstLevel?new Uint8Array(nw*nh*4):null;\n" *
+            "      // Each output index is at or before the first source index it consumes,\n" *
+            "      // and no later box reads those inputs, so every level reuses src.\n" *
+            "      for(let y=0;y<nh;y++) for(let x=0;x<nw;x++) for(let c=0;c<4;c++){\n" *
+            "        let sum=0; for(let dy=0;dy<sy;dy++) for(let dx=0;dx<sx;dx++) sum+=src[4*((sy*y+dy)*w+sx*x+dx)+c];\n" *
+            "        const v=sum/(sx*sy), k=4*(y*nw+x)+c; src[k]=v;\n" *
+            "        if(bytes) bytes[k]=Math.round(255*Math.min(1,Math.max(0,c===3?v:linearToSrgb(v))));\n" *
+            "      }\n" *
+            "      if(bytes) gl.texImage2D(target,level,srgbExt.SRGB_ALPHA_EXT,nw,nh,0,srgbExt.SRGB_ALPHA_EXT,gl.UNSIGNED_BYTE,bytes);\n" *
+            "      w=nw; h=nh;\n" *
+            "    }\n" *
+            "  }\n" *
             "  function uploadTextureData(t,tex){\n" *
             "    if(!validTexturePayload(t)) throw new Error(\"Texture payload is invalid\");\n" *
             "    const srgb=tex===t.__webglSrgbTexture;\n",
@@ -7266,6 +7318,44 @@ const _WEB_SRGB_TEXTURE_REWRITES = (
         "o.sheenColorTex=physicalTexturesEnabled?makeColorTexture(o.sheenColorTexture)",
     "o.specularColorTex=physicalTexturesEnabled?makeTexture(o.specularColorTexture)" =>
         "o.specularColorTex=physicalTexturesEnabled?makeColorTexture(o.specularColorTexture)",
+)
+
+# Background cubes sample colors. Drawable environment maps continue to use
+# CubeTexture's raw-data reflection semantics, and have their own upload cache.
+const _WEB_SRGB_CUBE_REWRITES = (
+    "  function makeCubeTexture(env){\n" =>
+        "  let cubeLinearToSrgb=null;\n" *
+        "  function cubeFaceBytes(data,encode){\n" *
+        "    const bytes=new Uint8Array(data);\n" *
+        "    if(encode){\n" *
+        "      if(!cubeLinearToSrgb) cubeLinearToSrgb=Uint8Array.from({length:256},(_,i)=>Math.round(255*linearToSrgb(i/255)));\n" *
+        "      for(let i=0;i<bytes.length;i+=4){ bytes[i]=cubeLinearToSrgb[bytes[i]]; bytes[i+1]=cubeLinearToSrgb[bytes[i+1]]; bytes[i+2]=cubeLinearToSrgb[bytes[i+2]]; }\n" *
+        "    }\n" *
+        "    return bytes;\n" *
+        "  }\n" *
+        "  function fillCubeMipTail(faces,nativeSrgb,mipCount){\n" *
+        "    if(!nativeSrgb){ gl.generateMipmap(gl.TEXTURE_CUBE_MAP); return; }\n" *
+        "    const first=faces[0];\n" *
+        "    if(usesMipmaps(first.minFilter||first.filter)) for(let i=0;i<6;i++) uploadSrgbMipmaps(faces[i],cubeTargets[i],mipCount+1);\n" *
+        "  }\n" *
+        "  function makeCubeTexture(env,colors=false){\n",
+    "    if(env.__webglCubeTexture) return env.__webglCubeTexture;" =>
+        "    const srgb=colors&&env.faces.some(f=>f?.colorspace===\"srgb\");\n" *
+        "    const cache=srgb?\"__webglSrgbCubeTexture\":\"__webglCubeTexture\";\n" *
+        "    if(env[cache]) return env[cache];\n" *
+        "    const nativeSrgb=srgb&&!!srgbExt, format=nativeSrgb?srgbExt.SRGB_ALPHA_EXT:gl.RGBA;",
+    "      gl.texImage2D(cubeTargets[i],0,gl.RGBA,f.width,f.height,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(f.data));" =>
+        "      gl.texImage2D(cubeTargets[i],0,format,f.width,f.height,0,format,gl.UNSIGNED_BYTE,cubeFaceBytes(f.data,srgb&&f.colorspace!==\"srgb\"));",
+    "if(mipCount<Math.floor(Math.log2(first.width))) gl.generateMipmap(gl.TEXTURE_CUBE_MAP);" =>
+        "if(mipCount<Math.floor(Math.log2(first.width))) fillCubeMipTail(env.faces,nativeSrgb,mipCount);",
+    "            gl.texImage2D(cubeTargets[i],level,gl.RGBA,m.width,m.height,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(m.data));" =>
+        "            gl.texImage2D(cubeTargets[i],level,format,m.width,m.height,0,format,gl.UNSIGNED_BYTE,cubeFaceBytes(m.data,srgb&&env.faces[i].colorspace!==\"srgb\"));",
+    "if(pot&&!uploadedMipmaps) gl.generateMipmap(gl.TEXTURE_CUBE_MAP);" =>
+        "if(pot&&!uploadedMipmaps) fillCubeMipTail(env.faces,nativeSrgb,0);",
+    "    const maxLod=uploadedMipmaps?mipCount:(pot?Math.floor(Math.log2(first.width)):0);" =>
+        "    const maxLod=uploadedMipmaps?mipCount:(pot&&(!nativeSrgb||usesMipmaps(minFilter))?Math.floor(Math.log2(first.width)):0);",
+    "    env.__webglCubeTexture={texture:tex,maxLod:maxLod};\n    return env.__webglCubeTexture;" =>
+        "    env[cache]={texture:tex,maxLod:maxLod,decodeSrgb:srgb&&!nativeSrgb};\n    return env[cache];",
 )
 
 # The DFG lookup table, for exports with a physically based ("lit") material.
@@ -7517,7 +7607,7 @@ const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, came
                                  shadow_material=false, distance_material=false,
                                  point_shadows=false, environment_rotation=false,
                                  background_texture=false, scene_irradiance=false,
-                                 shaded_wireframes=false)
+                                 shaded_wireframes=false, stencil=false, srgb_cube_background=false)
 
 
 # cube_uv_reflection_fragment.glsl.js (getFace, getUV, bilinearCubeUV,
@@ -7574,6 +7664,7 @@ const _WEB_SCENE_IRRADIANCE_REWRITES = (
 const _WEB_BACKGROUND_TEXTURE_REWRITES = (
     "  function initGLResources(){\n" =>
         "  let backgroundProgram=null, backgroundQuad=null;\n" *
+        "  const backgroundColorTexture=typeof makeColorTexture===\"function\"?makeColorTexture:makeTexture;\n" *
         "  const BACKGROUND_VSH=\"attribute vec2 aPosition; varying vec2 vNdc; void main(){ vNdc=aPosition; gl_Position=vec4(aPosition,1.0,1.0); }\";\n" *
         "  function backgroundFragmentShader(){ return \"#ifdef GL_FRAGMENT_PRECISION_HIGH\\nprecision highp float;\\n#else\\nprecision mediump float;\\n#endif\\n\"+\n" *
         "    \"varying vec2 vNdc; uniform float uKind, uOrtho, uIntensity, uBlur, uCubeUVMaxMip, uSrgb, uToneMapped, uToneExposure; uniform int uToneMapping, uOutputColorSpace; uniform samplerCube uCube; uniform sampler2D uTex, uCubeUV; uniform mat4 uInvPV; uniform vec3 uEye, uForward; uniform mat3 uRot, uUvTransform;\"+\n" *
@@ -7585,7 +7676,7 @@ const _WEB_BACKGROUND_TEXTURE_REWRITES = (
         "    \" c=uBlur>0.0?cubeUVTexture(uCubeUV,d,uBlur,uCubeUVMaxMip):textureCube(uCube,d).rgb;\"+\n" *
         "    \" } else { vec2 uv=(uUvTransform*vec3((vNdc+1.0)*0.5,1.0)).xy; c=texture2D(uTex,uv).rgb; } if(uSrgb>0.5) c=srgbToLinear(c); c*=uIntensity; if(uToneMapped>0.5) c=toneMap(c); gl_FragColor=vec4(outputColor(c),1.0); }\"; }\n" *
         "  function drawBackgroundTexture(b,state,tm){\n" *
-        "    const cube=b.kind===\"cube\", blurred=cube&&!!b.cubeUV, ct=cube&&!blurred?makeCubeTexture(b.env):null, atlas=blurred?makeTexture(b.cubeUV):null, tex=cube?null:makeTexture(b.texture);\n" *
+        "    const cube=b.kind===\"cube\", blurred=cube&&!!b.cubeUV, ct=cube&&!blurred?makeCubeTexture(b.env,true):null, atlas=blurred?makeTexture(b.cubeUV):null, tex=cube?null:backgroundColorTexture(b.texture);\n" *
         "    if(cube?(blurred?!atlas:!ct):!tex) return;\n" *
         "    if(!backgroundProgram){ backgroundProgram=program(BACKGROUND_VSH,backgroundFragmentShader()); backgroundQuad=buf([-1,-1,3,-1,-1,3]); }\n" *
         "    const p=backgroundProgram, v=state.view, ortho=!!(state.camera&&state.camera.type===\"orthographic\");\n" *
@@ -7596,8 +7687,8 @@ const _WEB_BACKGROUND_TEXTURE_REWRITES = (
         "    uniform1i(p,\"uCube\",0); uniform1i(p,\"uTex\",1); uniform1i(p,\"uCubeUV\",2);\n" *
         "    if(blurred) bindTextureUnit(2,gl.TEXTURE_2D,atlas); else if(cube) bindTextureUnit(0,gl.TEXTURE_CUBE_MAP,ct.texture); else { bindTextureUnit(1,gl.TEXTURE_2D,tex); uniformTexMatrix(p,\"uUvTransform\",b.texture); }\n" *
         "    uniform1f(p,\"uKind\",cube?1:2); uniform1f(p,\"uOrtho\",ortho?1:0); uniform1f(p,\"uIntensity\",b.intensity); uniform1f(p,\"uBlur\",blurred?b.blurriness:0); uniform1f(p,\"uCubeUVMaxMip\",blurred?b.maxMip:0);\n" *
-        "    // The PMREM is linear (PMREMGenerator decodes an sRGB cube when it samples it).\n" *
-        "    const srgbSource=cube?(blurred?\"linear\":(b.env.faces[0]&&b.env.faces[0].colorspace)):b.texture.colorspace; uniform1f(p,\"uSrgb\",srgbSource===\"srgb\"?1:0);\n" *
+        "    // PMREM and native sRGB uploads already return linear colors.\n" *
+        "    const srgb=cube?Number(!!ct?.decodeSrgb):textureColorSpace(b.texture); uniform1f(p,\"uSrgb\",srgb);\n" *
         "    uniform1f(p,\"uToneMapped\",b.toneMapped?1:0); uniform1i(p,\"uToneMapping\",tm.mode); uniform1f(p,\"uToneExposure\",tm.exposure); uniform1i(p,\"uOutputColorSpace\",tm.output);\n" *
         "    uniformMat4(p,\"uInvPV\",M4.inv(M4.mul(state.proj,v))); uniform3v(p,\"uEye\",state.eye); uniform3v(p,\"uForward\",[-v[2],-v[6],-v[10]]);\n" *
         "    uniformMat3(p,\"uRot\",b.rotation||[1,0,0,0,1,0,0,0,1]);\n" *
@@ -7606,10 +7697,18 @@ const _WEB_BACKGROUND_TEXTURE_REWRITES = (
         "  function initGLResources(){\n    backgroundProgram=null; backgroundQuad=null;\n",
     "  function resetTextureUploads(c){\n" =>
         "  function resetTextureUploads(c){\n" *
-        "    const bt=c.backgroundTexture; if(bt){ if(bt.env) delete bt.env.__webglCubeTexture; if(bt.texture) delete bt.texture.__webglTexture; if(bt.cubeUV) delete bt.cubeUV.__webglTexture; }\n",
-    "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); currentDrawCamera=state.camera;" =>
-        "gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); if(active.backgroundTexture) drawBackgroundTexture(active.backgroundTexture,state,tm); currentDrawCamera=state.camera;",
+        "    const bt=c.backgroundTexture; if(bt){ if(bt.env){ delete bt.env.__webglCubeTexture; delete bt.env.__webglSrgbCubeTexture; } if(bt.texture){ delete bt.texture.__webglTexture; delete bt.texture.__webglSrgbTexture; } if(bt.cubeUV) delete bt.cubeUV.__webglTexture; }\n",
+    " currentDrawCamera=state.camera;" =>
+        " if(active.backgroundTexture) drawBackgroundTexture(active.backgroundTexture,state,tm); currentDrawCamera=state.camera;",
 )
+
+# The background shader itself is inserted by a rewrite, so the tone mapping
+# rewrite does not see it. Apply the same substitution when building its variant.
+const _WEB_BACKGROUND_TEXTURE_THREE_TONE_REWRITES = let
+    needle, replacement = first(_WEB_BACKGROUND_TEXTURE_REWRITES)
+    (needle => replace(replacement, only(_WEB_THREE_TONE_MAPPING_REWRITES)),
+     Base.tail(_WEB_BACKGROUND_TEXTURE_REWRITES)...)
+end
 
 # The texture background of a case (`Scene.background` holding a Texture or
 # CubeTexture), written only when the scene has one.
@@ -7680,6 +7779,7 @@ mutable struct _WebViewerFeatureScan
     const textures::_WebTextureRegistry
     normal_maps::Bool
     shaded_wireframes::Bool
+    stencil::Bool
 end
 
 # Which of the rewrite groups above an export needs. Like
@@ -7688,15 +7788,20 @@ end
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, false, false, false,
-                                 _web_texture_registry(), false, false)
+                                 _web_texture_registry(), false, false, false)
     camera_offsets = three_tone_mapping = false
-    bezier = zero_length = pingpong = environment_rotation = background_texture = false
-    scene_irradiance = false
+    bezier = zero_length = pingpong = environment_rotation = background_texture = srgb = false
+    scene_irradiance = srgb_cube_background = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         environment_rotation |= _scene_render_environment(case.scene) isa _RotatedEnvironmentMap
         scene_irradiance |= _scene_environment(case.scene) !== nothing
-        background_texture |= _scene_background_texture(case.scene) !== nothing
+        background = _scene_background_texture(case.scene)
+        background_texture |= background !== nothing
+        srgb |= background isa Texture && background.colorspace === :srgb
+        srgb_cube_background |= background isa CubeTexture &&
+            iszero(_scene_background_blurriness(case.scene)) &&
+            any(face -> face.colorspace === :srgb, background.faces)
         camera_offsets |= _web_camera_has_offset(case.camera)
         three_tone_mapping |= _web_tone_mapping_id(case.tone_mapping) > 3
         for clip in case.animations
@@ -7707,9 +7812,9 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
             end
         end
     end
-    srgb = any(tex -> tex.colorspace === :srgb ||
-                      (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
-               scan.textures.textures)
+    srgb = srgb || any(tex -> tex.colorspace === :srgb ||
+                               (tex.colorspace isa AbstractString && tex.colorspace == "srgb"),
+                       scan.textures.textures)
     return (light_probes=scan.light_probes, shadow_settings=scan.shadow_settings,
             camera_offsets=camera_offsets, srgb_textures=srgb, dfg_lut=scan.dfg_lut,
             normal_maps=scan.normal_maps, three_tone_mapping=three_tone_mapping,
@@ -7717,7 +7822,8 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
             shadow_material=scan.shadow_material, distance_material=scan.distance_material,
             point_shadows=scan.point_shadows,
             environment_rotation=environment_rotation, background_texture=background_texture,
-            scene_irradiance=scene_irradiance, shaded_wireframes=scan.shaded_wireframes)
+            scene_irradiance=scene_irradiance, shaded_wireframes=scan.shaded_wireframes,
+            stencil=scan.stencil, srgb_cube_background=srgb_cube_background)
 end
 
 _web_clamped_pingpong_clip(loop, repetitions, clamp) =
@@ -7756,11 +7862,6 @@ function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractO
             _web_material_type(mat) == "lit" && (scan.dfg_lut = true)
         end
     end
-    if node isa LOD
-        for level in node.levels
-            _web_scan_viewer_features!(scan, level.object)
-        end
-    end
     for child in get_children(node)
         _web_scan_viewer_features!(scan, child)
     end
@@ -7779,6 +7880,7 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
             (scan.normal_maps = true)
         mat isa ShadowMaterial && (scan.shadow_material = true)
         mat isa MeshDistanceMaterial && (scan.distance_material = true)
+        scan.stencil |= material_state(mat).stencil_write
         _web_register_material_textures!(scan.textures, mat)
     end
     return nothing
@@ -7801,7 +7903,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     bezier = zero_length = pingpong = false
     shadow_material = distance_material = point_shadows = false
     environment_rotation = background_texture = scene_irradiance = false
-    shaded_wireframes = false
+    shaded_wireframes = stencil = srgb_cube_background = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7836,9 +7938,22 @@ function _web_data_viewer_features(data_json::AbstractString)
             obj isa AbstractDict && haskey(obj, "envIrradiance") && (scene_irradiance = true)
             obj isa AbstractDict && get(obj, "wireframe", false) === true &&
                 (shaded_wireframes = true)
+            if obj isa AbstractDict
+                state = get(obj, "materialState", nothing)
+                state isa AbstractDict && haskey(state, "stencil") && (stencil = true)
+            end
         end
-        if case isa AbstractDict && get(case, "backgroundTexture", nothing) isa AbstractDict
+        background = get(case, "backgroundTexture", nothing)
+        if background isa AbstractDict
             background_texture = true
+            texture = get(background, "texture", nothing)
+            texture isa AbstractDict && get(texture, "colorspace", nothing) == "srgb" && (srgb = true)
+            env = get(background, "env", nothing)
+            if env isa AbstractDict
+                srgb_cube_background |= any(_web_json_list(env, "faces")) do face
+                    face isa AbstractDict && get(face, "colorspace", nothing) == "srgb"
+                end
+            end
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
@@ -7861,7 +7976,8 @@ function _web_data_viewer_features(data_json::AbstractString)
             shadow_material=shadow_material, distance_material=distance_material,
             point_shadows=point_shadows, environment_rotation=environment_rotation,
             background_texture=background_texture, scene_irradiance=scene_irradiance,
-            shaded_wireframes=shaded_wireframes)
+            shaded_wireframes=shaded_wireframes, stencil=stencil,
+            srgb_cube_background=srgb_cube_background)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)
