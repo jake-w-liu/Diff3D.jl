@@ -190,6 +190,10 @@ Run browser verification for every non-planned parity registry entry:
 python examples/verify_examples_registry.py
 ```
 
+## Contributors
+
+- Codex contributed implementation, debugging, performance work, and verification to the 2.1 audit.
+
 ## License
 
 Diff3D.jl is released under the MIT License ([`LICENSE`](LICENSE)). It ports
