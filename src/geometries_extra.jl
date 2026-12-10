@@ -1919,6 +1919,7 @@ struct _CompositeTables
     cumulative::Vector{Float64}
     piece_lengths::Vector{Float64}
     piece_tables::Vector{Vector{Float64}}
+    nested::Union{Nothing,Vector{Union{Nothing,_CompositeTables}}}
 end
 
 function _composite_tables(c::_CompositeCurve)
@@ -1927,15 +1928,24 @@ function _composite_tables(c::_CompositeCurve)
     cumulative = Vector{Float64}(undef, n)
     piece_lengths = Vector{Float64}(undef, n)
     piece_tables = Vector{Vector{Float64}}(undef, n)
+    nested = nothing
     sum = 0.0
     for (i, curve) in enumerate(c.curves)
-        table = get_lengths(curve)
-        piece_tables[i] = table
-        piece_lengths[i] = curve isa _CompositeCurve ? get_length(curve) : table[end]
+        if curve isa _CompositeCurve
+            tables = _composite_tables(curve)
+            nested === nothing && (nested = Vector{Union{Nothing,_CompositeTables}}(nothing, n))
+            nested[i] = tables
+            piece_tables[i] = _composite_chord_lengths(curve, tables, _CURVE_ARC_LENGTH_DIVISIONS)
+            piece_lengths[i] = tables.cumulative[end]
+        else
+            table = get_lengths(curve)
+            piece_tables[i] = table
+            piece_lengths[i] = table[end]
+        end
         sum += piece_lengths[i]
         cumulative[i] = sum
     end
-    return _CompositeTables(cumulative, piece_lengths, piece_tables)
+    return _CompositeTables(cumulative, piece_lengths, piece_tables, nested)
 end
 
 # Curve.getPointAt with the piece's get_lengths table already computed.
@@ -1953,7 +1963,11 @@ function _composite_point(c::_CompositeCurve, t::Float64, tables::_CompositeTabl
         if total >= d
             segment_length = tables.piece_lengths[i]
             u = segment_length == 0 ? 0.0 : 1 - (total - d) / segment_length
-            return _point_at_with_table(c.curves[i], u, tables.piece_tables[i])
+            curve = c.curves[i]
+            table = tables.piece_tables[i]
+            nested = tables.nested === nothing ? nothing : tables.nested[i]
+            nested === nothing && return _point_at_with_table(curve, u, table)
+            return _composite_point(curve::_CompositeCurve, _u_to_t_mapping(table, u, nothing), nested)
         end
     end
     throw(ArgumentError("$(nameof(typeof(c))) parameter must lie in [0, 1]"))
@@ -1976,9 +1990,11 @@ end
 
 function get_lengths(c::_CompositeCurve, divisions::Integer=_CURVE_ARC_LENGTH_DIVISIONS)
     n = _geometry_positive_int(divisions, "get_lengths divisions")
-    tables = _composite_tables(c)
-    return _curve_chord_lengths(t -> _composite_point(c, t, tables), n)
+    return _composite_chord_lengths(c, _composite_tables(c), n)
 end
+
+_composite_chord_lengths(c::_CompositeCurve, tables::_CompositeTables, n::Int) =
+    _curve_chord_lengths(t -> _composite_point(c, t, tables), n)
 
 function _curve_chord_lengths(point::F, n::Int) where {F}
     lengths = Vector{Float64}(undef, n + 1)
@@ -2056,6 +2072,26 @@ Point at arc-length fraction `u ∈ [0, 1]` (three.js `Curve.getPointAt`).
 get_point_at(c::Curve, u::Real) = get_point(c, get_u_to_t_mapping(c, u))
 get_point_at(c::Union{LineCurve,LineCurve3}, u::Real) = get_point(c, u)
 
+# Bulk sampling can reuse a table within a call. Build it only for curves
+# whose arc-length methods Diff3D owns, so subtype overrides still dispatch.
+_curve_arc_table(::Curve) = nothing
+_curve_arc_table(c::Union{QuadraticBezierCurve,QuadraticBezierCurve3,CubicBezierCurve,
+                         CubicBezierCurve3,EllipseCurve,SplineCurve}) = get_lengths(c)
+
+struct _CompositeArcTable
+    lengths::Vector{Float64}
+    pieces::_CompositeTables
+end
+
+function _curve_arc_table(c::_CompositeCurve)
+    pieces = _composite_tables(c)
+    return _CompositeArcTable(_composite_chord_lengths(c, pieces, _CURVE_ARC_LENGTH_DIVISIONS), pieces)
+end
+
+_point_at_with_table(c::Curve, u::Float64, ::Nothing) = get_point_at(c, u)
+_point_at_with_table(c::_CompositeCurve, u::Float64, table::_CompositeArcTable) =
+    _composite_point(c, _u_to_t_mapping(table.lengths, u, nothing), table.pieces)
+
 """
     get_points(curve, divisions=5)
 
@@ -2110,7 +2146,8 @@ first point when `auto_close` is set.
 """
 function get_spaced_points(c::Curve, divisions::Integer=5)
     n = _geometry_positive_int(divisions, "get_spaced_points divisions")
-    return [get_point_at(c, d / n) for d in 0:n]
+    table = _curve_arc_table(c)
+    return [_point_at_with_table(c, d / n, table) for d in 0:n]
 end
 
 function get_spaced_points(c::_CompositeCurve, divisions::Integer=40)
@@ -2143,14 +2180,15 @@ Unit tangent at parameter `t` (three.js `Curve.getTangent`): the normalized
 difference of the points at `t ± 1e-4`, clamped to `[0, 1]`. Lines return
 their direction.
 """
-function get_tangent(c::Curve, t::Real)
-    t = _curve_t(t)
+get_tangent(c::Curve, t::Real) = _curve_tangent(t -> get_point(c, t), _curve_t(t))
+get_tangent(c::Union{LineCurve,LineCurve3}, t::Real) = _curve_normalize(c.v2 - c.v1)
+
+function _curve_tangent(point::F, t::Float64) where {F}
     delta = 0.0001
     t1 = max(t - delta, 0.0)
     t2 = min(t + delta, 1.0)
-    return _curve_normalize(get_point(c, t2) - get_point(c, t1))
+    return _curve_normalize(point(t2) - point(t1))
 end
-get_tangent(c::Union{LineCurve,LineCurve3}, t::Real) = _curve_normalize(c.v2 - c.v1)
 
 """
     get_tangent_at(curve, u)
@@ -2159,6 +2197,12 @@ Unit tangent at arc-length fraction `u` (three.js `Curve.getTangentAt`).
 """
 get_tangent_at(c::Curve, u::Real) = get_tangent(c, get_u_to_t_mapping(c, u))
 get_tangent_at(c::Union{LineCurve,LineCurve3}, u::Real) = get_tangent(c, u)
+
+_tangent_at_with_table(c::Curve, u::Float64, ::Nothing) = get_tangent_at(c, u)
+_tangent_at_with_table(c::Curve, u::Float64, table::Vector{Float64}) =
+    get_tangent(c, _u_to_t_mapping(table, u, nothing))
+_tangent_at_with_table(c::_CompositeCurve, u::Float64, table::_CompositeArcTable) =
+    _curve_tangent(t -> _composite_point(c, t, table.pieces), _u_to_t_mapping(table.lengths, u, nothing))
 
 # Matrix4.makeRotationAxis applied to a point (Matrix4.js:1040-1067).
 @inline function _rotate_about_axis(p::Vec3{Float64}, axis::Vec3{Float64}, angle::Float64)
@@ -2192,7 +2236,11 @@ tuple `(tangents, normals, binormals)` of `Vector{Vec3{Float64}}`.
 """
 function compute_frenet_frames(c::Curve{Vec3{Float64}}, segments::Integer, closed::Bool=false)
     n = _geometry_positive_int(segments, "compute_frenet_frames segments")
-    tangents = [get_tangent_at(c, i / n) for i in 0:n]
+    return _compute_frenet_frames(c, n, closed, _curve_arc_table(c))
+end
+
+function _compute_frenet_frames(c::Curve{Vec3{Float64}}, n::Int, closed::Bool, table)
+    tangents = [_tangent_at_with_table(c, i / n, table) for i in 0:n]
     normals = Vector{Vec3{Float64}}(undef, n + 1)
     binormals = Vector{Vec3{Float64}}(undef, n + 1)
     # Curve.js:330-356: start from the axis of the tangent's smallest component.
@@ -2423,18 +2471,20 @@ function TubeGeometry(path::Curve{Vec3{Float64}}; tubular_segments::Integer=64,
     ts = _geometry_positive_int(tubular_segments, "TubeGeometry tubular_segments")
     rs = _geometry_positive_int(radial_segments, "TubeGeometry radial_segments")
     r = _geometry_finite_float(radius, "TubeGeometry radius")
-    frames = compute_frenet_frames(path, ts, closed)
     row = _geometry_checked_add(rs, 1, "TubeGeometry radial_segments")
     n_vertices = _geometry_checked_mul(ts + 1, row, "TubeGeometry vertex count")
     n_faces = _geometry_checked_mul(2ts, rs, "TubeGeometry face count")
     position_len, uv_len, index_len = _geometry_mesh_buffer_lengths(n_vertices, n_faces, "TubeGeometry")
+    table = _curve_arc_table(path)
+    frames = table === nothing ? compute_frenet_frames(path, ts, closed) :
+             _compute_frenet_frames(path, ts, closed, table)
     positions = Vector{Float64}(undef, position_len)
     normals = Vector{Float64}(undef, position_len)
     uvs = Vector{Float64}(undef, uv_len)
     # TubeGeometry.js:100-160.
     for i in 0:ts
         k = closed && i == ts ? 0 : i
-        center = get_point_at(path, k / ts)
+        center = _point_at_with_table(path, k / ts, table)
         n_frame = frames.normals[k + 1]
         b_frame = frames.binormals[k + 1]
         for j in 0:rs
@@ -2681,6 +2731,8 @@ struct CatmullRomCurve <: Curve{Vec3{Float64}}
     closed::Bool
     tension::Float64
 end
+
+_curve_arc_table(c::CatmullRomCurve) = get_lengths(c)
 
 const _CATMULL_ROM_CURVE_TYPES = (:catmullrom, :centripetal, :chordal)
 
@@ -3022,6 +3074,8 @@ struct NURBSCurve <: Curve{Vec3{Float64}}
         return new(p, _nurbs_knots(knots, p, length(cps), "NURBSCurve"), cps)
     end
 end
+
+_curve_arc_table(c::NURBSCurve) = get_lengths(c)
 
 struct NURBSSurface
     degree_u::Int

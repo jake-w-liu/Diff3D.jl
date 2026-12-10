@@ -2126,12 +2126,14 @@ for (name, default) in ((:HeartCurve, 5.0), (:VivianiCurve, 70.0), (:TrefoilKnot
             scale::Float64
             $name(scale::Real=$default) = new(_geometry_finite_float(scale, $label))
         end
+        _curve_arc_table(c::$name) = get_lengths(c)
         @doc (@doc GrannyKnot) $name
     end
 end
 
 struct KnotCurve <: Curve{Vec3{Float64}} end
 struct HelixCurve <: Curve{Vec3{Float64}} end
+_curve_arc_table(c::Union{GrannyKnot,KnotCurve,HelixCurve}) = get_lengths(c)
 @doc (@doc GrannyKnot) KnotCurve
 @doc (@doc GrannyKnot) HelixCurve
 

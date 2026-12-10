@@ -603,7 +603,7 @@ end
     end
     tube(p) = TubeGeometry(p; tubular_segments=64)
     tube(path)
-    @test (@allocated tube(path)) < 100_000_000
+    @test (@allocated tube(path)) < 500_000
     # The table-based point equals the piece-by-piece definition
     # (CurvePath.js:90-117, lengths accumulated in order as getCurveLengths does).
     lengths = [D.get_length(c) for c in path.curves]
@@ -617,6 +617,66 @@ end
         i = findfirst(>=(t * total[end]), total)
         u = 1 - (total[i] - t * total[end]) / lengths[i]
         @test D.get_point(path, t) == D.get_point_at(path.curves[i], u)
+    end
+end
+
+struct _BulkSamplingCurve <: Curve{Vec3{Float64}} end
+Diff3D.get_point_at(::_BulkSamplingCurve, u::Real) = Vec3(u, 3.0, 0.0)
+Diff3D.get_tangent_at(::_BulkSamplingCurve, ::Real) = Vec3(1.0, 0.0, 0.0)
+
+@testset "Bulk curve sampling shares fresh arc-length tables" begin
+    a = Vec3(0.0, 0.0, 0.0)
+    b = Vec3(1.0, 2.0, 1.0)
+    c = Vec3(2.0, -2.0, -1.0)
+    d = Vec3(3.0, 0.0, 1.0)
+    curve = CubicBezierCurve3(a, b, c, d)
+    spline = CatmullRomCurve([a, b, c, d])
+    line = LineCurve3(a, b)
+    custom = _BulkSamplingCurve()
+    nested = CurvePath{Vec3{Float64}}()
+    add!(nested, curve)
+    path = CurvePath{Vec3{Float64}}()
+    add!(path, nested)
+    add!(path, LineCurve3(d, d + b))
+
+    n = 24
+    fractions = (0:n) ./ n
+    for p in (curve, spline, line, custom, path)
+        # Composite paths space samples in their own piece-length parameter.
+        reference = p isa CurvePath ? [get_point(p, u) for u in fractions] :
+                    [get_point_at(p, u) for u in fractions]
+        @test get_spaced_points(p, n) == reference
+        @test compute_frenet_frames(p, n).tangents == [get_tangent_at(p, u) for u in fractions]
+        for closed in (false, true)
+            geometry = TubeGeometry(p; tubular_segments=n, radial_segments=3, radius=0.0, closed)
+            for i in eachindex(fractions)
+                u = closed && i == length(fractions) ? 0.0 : fractions[i]
+                center = get_point_at(p, u)
+                j = 12(i - 1)
+                @test (geometry.positions[j + 1], geometry.positions[j + 2],
+                       geometry.positions[j + 3]) == (center.x, center.y, center.z)
+            end
+        end
+    end
+
+    original_path = get_spaced_points(path, n)
+    original_spline = get_spaced_points(spline, n)
+    nested.curves[1] = CubicBezierCurve3(a, b + c, c, d)
+    spline.points[2] = b + c
+    @test get_spaced_points(path, n) != original_path
+    @test get_spaced_points(path, n) == [get_point(path, u) for u in fractions]
+    @test get_spaced_points(spline, n) != original_spline
+    @test get_spaced_points(spline, n) == [get_point_at(spline, u) for u in fractions]
+    @test_throws ArgumentError TubeGeometry(path; tubular_segments=4_000, radial_segments=1_000)
+    @test_throws ArgumentError get_spaced_points(curve, 0)
+
+    # The public calls allocate their output vectors, one short chord table,
+    # and, for a tube, mesh metadata. They must not allocate one table per ring.
+    for (build, budget) in ((c -> get_spaced_points(c, 1024), 100_000),
+                            (c -> compute_frenet_frames(c, 1024), 170_000),
+                            (c -> TubeGeometry(c; tubular_segments=1024), 1_500_000))
+        build(curve)
+        @test minimum(@allocated(build(curve)) for _ in 1:3) < budget
     end
 end
 
