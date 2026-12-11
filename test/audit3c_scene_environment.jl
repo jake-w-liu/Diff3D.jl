@@ -24,6 +24,59 @@ function _se_cube(n::Int=64)
     end, 6))
 end
 
+@noinline function _se_cached_environment_refs()
+    cube = _se_cube(16)
+    map = _SE._cube_uv_map(cube)
+    return (WeakRef.(cube.faces)..., WeakRef(map.data))
+end
+
+@testset "PMREM cache follows texture lifetimes and edits" begin
+    cube = _se_cube(16)
+    map = _SE._cube_uv_map(cube)
+    references = _se_cached_environment_refs()
+    GC.gc(true)
+    @test _SE._cube_uv_map(cube) === map
+    GC.gc(true)
+    @test all(ref -> ref.value === nothing, references)
+
+    shared = CubeTexture((cube.faces[1], _se_cube(16).faces[2:end]...))
+    @test _SE._cube_uv_map(shared) !== map
+    before = _SE._cube_uv_map(cube)
+    cube.faces[2].data[:, :, 1] .= 0.75
+    after = _SE._cube_uv_map(cube)
+    @test after !== before && after.data != before.data
+    cube.faces[2].mag_filter = :nearest
+    @test _SE._cube_uv_map(cube) !== after
+end
+
+@testset "Seamless cube sampling respects face data and filtering" begin
+    linear = 0.5
+    srgb = _SE.linear_to_srgb(linear)
+    mixed = CubeTexture(ntuple(i -> i in (3, 5) ?
+        Texture(fill(srgb, 2, 2, 3); colorspace=:srgb) :
+        Texture(fill(linear, 2, 2, 3); colorspace=:linear), 6))
+    for d in (Vec3(1.0, 1.0, 0.0), Vec3(0.999, 1.0, 0.0), Vec3(1.0, 1.0, 1.0))
+        color = _SE._sample_cube_seamless(mixed, d)
+        @test all(channel -> isapprox(channel, linear; atol=2eps(linear), rtol=0),
+                  (color.r, color.g, color.b))
+    end
+
+    pixels = reshape([0.0, 0.0, 1.0, 1.0], 2, 2, 1)
+    face = Texture(pixels; filter=:bilinear, mag_filter=:nearest)
+    cube = CubeTexture(ntuple(_ -> face, 6))
+    @test _SE._sample_cube_seamless(cube, Vec3(1.0, 0.0, 0.0)).r == 1.0
+    @test sample_cube(cube, Vec3(1.0, 0.0, 0.0)).r == 0.5
+
+    for dims in ((0, 2, 3), (2, 0, 3), (2, 2, 0))
+        invalid = Texture(zeros(dims))
+        valid = Texture(fill(0.5, 2, 2, 3))
+        bad_origin = CubeTexture(ntuple(i -> i == 1 ? invalid : valid, 6))
+        bad_neighbor = CubeTexture(ntuple(i -> i == 3 ? invalid : valid, 6))
+        @test_throws ArgumentError _SE._sample_cube_seamless(bad_origin, Vec3(1.0, 0.0, 0.0))
+        @test_throws ArgumentError _SE._sample_cube_seamless(bad_neighbor, Vec3(1.0, 1.0, 0.0))
+    end
+end
+
 # Patterned linear faces: smooth gradients that differ per face, every value
 # k/255 (so three.js's 8-bit upload holds them exactly), and a bright square
 # near each face's top-left corner, so a flipped or swapped face shows. The

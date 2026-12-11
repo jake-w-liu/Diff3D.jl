@@ -1008,25 +1008,26 @@ struct CubeTexture
 end
 
 function _cube_face_uv(dir::Vec3)
-    ax, ay, az = abs(dir.x), abs(dir.y), abs(dir.z)
-    # Test the primal values: ForwardDiff comparisons also order the partials,
-    # so `Dual(0, 1) == 0` is false and a zero direction would reach the 0/0
-    # face division below.
-    if iszero(_primal_value(ax)) && iszero(_primal_value(ay)) &&
-       iszero(_primal_value(az))
+    x, y, z = _primal_value(dir.x), _primal_value(dir.y), _primal_value(dir.z)
+    ax, ay, az = abs(x), abs(y), abs(z)
+    # ForwardDiff also orders the partials. Use the primal values for the
+    # discrete face choice, including the tie order and zero direction.
+    if iszero(ax) && iszero(ay) && iszero(az)
         # Face center as a constant of the direction's scalar type.
-        center = zero(ax / one(ax)) + 0.5
+        center = zero(dir.x / one(dir.x)) + 0.5
         return 1, center, center
     end
     if ax >= ay && ax >= az
-        if dir.x > 0; return 1, 0.5 - (dir.z/dir.x)/2, 0.5 + (dir.y/ax)/2
-        else;         return 2, 0.5 - (dir.z/dir.x)/2, 0.5 + (dir.y/ax)/2; end
+        face = x > 0 ? 1 : 2
+        return face, 0.5 - (dir.z / dir.x) / 2, 0.5 + (dir.y / abs(dir.x)) / 2
     elseif ay >= ax && ay >= az
-        if dir.y > 0; return 3, 0.5 + (dir.x/ay)/2, 0.5 - (dir.z/ay)/2
-        else;         return 4, 0.5 + (dir.x/ay)/2, 0.5 + (dir.z/ay)/2; end
+        magnitude = abs(dir.y)
+        u = 0.5 + (dir.x / magnitude) / 2
+        v_offset = (dir.z / magnitude) / 2
+        return y > 0 ? (3, u, 0.5 - v_offset) : (4, u, 0.5 + v_offset)
     else
-        if dir.z > 0; return 5, 0.5 + (dir.x/dir.z)/2, 0.5 + (dir.y/az)/2
-        else;         return 6, 0.5 + (dir.x/dir.z)/2, 0.5 + (dir.y/az)/2; end
+        face = z > 0 ? 5 : 6
+        return face, 0.5 + (dir.x / dir.z) / 2, 0.5 + (dir.y / abs(dir.z)) / 2
     end
 end
 
@@ -1324,11 +1325,12 @@ function _cube_seamless_texel(ct::CubeTexture, face::Int, x::Int, y::Int, decode
         face == 4 ? Vec3(2u - 1, -1.0, 2v - 1) :
         face == 5 ? Vec3(2u - 1, 2v - 1, 1.0) : Vec3(1 - 2u, 2v - 1, -1.0)
     other, u2, v2 = _cube_face_uv(d)
-    data2 = ct.faces[other].data
-    H2, W2, _ = size(data2)
+    other_tex = ct.faces[other]
+    data2 = other_tex.data
+    H2, W2, _ = _checked_texture_data_size(data2, "sample_cube")
     ix = clamp(floor(Int, _sanitize_uv(u2) * W2), 0, W2 - 1)
     iy = clamp(floor(Int, (1 - _sanitize_uv(v2)) * H2), 0, H2 - 1)
-    return _texel_data(data2, :clamp, :clamp, ix, iy, decode)
+    return _texel_data(data2, :clamp, :clamp, ix, iy, _texture_decodes_srgb(other_tex))
 end
 
 # A cube-map lookup as WebGL 2 performs it: base level, the face's
@@ -1341,11 +1343,11 @@ function _sample_cube_seamless(ct::CubeTexture, dir::Vec3)
     decode = _texture_decodes_srgb(tex)
     u = _sanitize_uv(u)
     v = _sanitize_uv(v)
-    if _texture_filter_symbol(tex.filter) === :nearest
+    if _texture_mag_filter_symbol(tex.mag_filter) === :nearest
         return _sample_texture_data(tex.data, :clamp, :clamp, :nearest, u, v, "sample_cube",
                                     true, decode)
     end
-    H, W, _ = size(tex.data)
+    H, W, _ = _checked_texture_data_size(tex, "sample_cube")
     fx = u * W - 0.5
     fy = (1 - v) * H - 0.5
     x0 = floor(Int, fx); y0 = floor(Int, fy)
@@ -1608,8 +1610,8 @@ end
 
 # The PMREM of a cube is computed once per cube and pixel content, like
 # WebGLEnvironments caches it per texture (and rebuilds it on a new version).
-const _CUBE_UV_LOCK = ReentrantLock()
-const _CUBE_UV_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,Texture},UInt64,_CubeUVMap}}()
+# The value must also hold the faces weakly or it would keep the key alive.
+const _CUBE_UV_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,WeakRef},UInt64,_CubeUVMap}}()
 
 # FNV-1a over every texel bit pattern, the size, filter and colour space of
 # the six faces, so an edited face invalidates the cached PMREM.
@@ -1618,7 +1620,7 @@ const _CUBE_UV_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,Texture},UInt64,_CubeU
 function _cube_content_key(cube::CubeTexture)
     h = 0xcbf29ce484222325
     for face in cube.faces
-        h = _fnv1a(h, UInt64(objectid(face.filter)))
+        h = _fnv1a(h, UInt64(objectid(face.mag_filter)))
         h = _fnv1a(h, UInt64(objectid(face.colorspace)))
         for n in size(face.data)
             h = _fnv1a(h, UInt64(n))
@@ -1632,15 +1634,18 @@ end
 
 function _cube_uv_map(cube::CubeTexture)
     key = _cube_content_key(cube)
-    cached = lock(() -> get(_CUBE_UV_CACHE, cube.faces[1], nothing), _CUBE_UV_LOCK)
+    cached = lock(_CUBE_UV_CACHE) do
+        # WeakKeyDict cleans dead entries on the emptiness check.
+        isempty(_CUBE_UV_CACHE) && return nothing
+        return get(_CUBE_UV_CACHE, cube.faces[1], nothing)
+    end
     if cached !== nothing
         faces, cached_key, map = cached
-        faces === cube.faces && cached_key == key && return map
+        cached_key == key &&
+            all(i -> faces[i].value === cube.faces[i], eachindex(faces)) && return map
     end
     map = _build_cube_uv_map(cube)
-    lock(_CUBE_UV_LOCK) do
-        _CUBE_UV_CACHE[cube.faces[1]] = (cube.faces, key, map)
-    end
+    _CUBE_UV_CACHE[cube.faces[1]] = (WeakRef.(cube.faces), key, map)
     return map
 end
 

@@ -227,6 +227,20 @@ end
           sample_texture(cube.faces[1], 0.5, 0.5)
 end
 
+@testset "Cubemap face ties depend on the primal direction" begin
+    cube = CubeTexture(ntuple(i -> Texture(fill(i / 6, 1, 1, 3)), 6))
+    for (coords, partials) in (((1.0, 1.0, 0.0), (0.0, 1.0, 0.0)),
+                               ((-1.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+                               ((0.0, -1.0, 1.0), (0.0, 0.0, 1.0)))
+        direction = Vec3(coords...)
+        dual_direction = Vec3(ForwardDiff.Dual.(coords, partials)...)
+        @test ForwardDiff.value(sample_cube(cube, dual_direction).r) ==
+              sample_cube(cube, direction).r
+        @test ForwardDiff.value(sample_cube_lod(cube, dual_direction, 0).r) ==
+              sample_cube_lod(cube, direction, 0).r
+    end
+end
+
 function _audit3_sampler_allocations(texture, mipmapped, cube)
     sample_texture(texture, 0.3, 0.7)
     sample_texture_linear(texture, 0.3, 0.7)
