@@ -617,6 +617,58 @@ end
         UInt32(rec[off]) | (UInt32(rec[off + 1]) << 8) |
         (UInt32(rec[off + 2]) << 16) | (UInt32(rec[off + 3]) << 24)))
 
+const _STL_FACET_COLOR_TO_LINEAR = ntuple(i -> srgb_to_linear((i - 1) / 31), 32)
+
+# Specialize the facet loop on the presence of a default color.
+function _read_stl_batch_facets!(io::IO, ntri::Int, positions, normals, indices,
+                                 colors, default_color::C) where {C}
+    # A small batch amortizes stream reads while bounding scratch space.
+    batch_facets = 16
+    rec = Vector{UInt8}(undef, min(batch_facets, ntri) * _STL_BINARY_FACET_BYTES)
+    p = 1; vi = 0
+    for start in 1:batch_facets:ntri
+        count = min(batch_facets, ntri - start + 1)
+        batch_bytes = count * _STL_BINARY_FACET_BYTES
+        readbytes!(io, rec, batch_bytes) == batch_bytes ||
+            error("binary STL ended inside a facet record")
+        @inbounds for offset in 0:_STL_BINARY_FACET_BYTES:(batch_bytes - _STL_BINARY_FACET_BYTES)
+            nx = _stl_f32_le(rec, offset + 1); ny = _stl_f32_le(rec, offset + 5); nz = _stl_f32_le(rec, offset + 9)
+            isfinite(nx) || error("binary STL facet normal x must be finite")
+            isfinite(ny) || error("binary STL facet normal y must be finite")
+            isfinite(nz) || error("binary STL facet normal z must be finite")
+            for v in 0:2
+                x = _stl_f32_le(rec, offset + 13 + 12v)
+                y = _stl_f32_le(rec, offset + 17 + 12v)
+                z = _stl_f32_le(rec, offset + 21 + 12v)
+                isfinite(x) || error("binary STL vertex x must be finite")
+                isfinite(y) || error("binary STL vertex y must be finite")
+                isfinite(z) || error("binary STL vertex z must be finite")
+                positions[p] = x; positions[p+1] = y; positions[p+2] = z
+                normals[p] = nx; normals[p+1] = ny; normals[p+2] = nz
+                p += 3; vi += 1; indices[vi] = vi
+            end
+            if default_color !== nothing
+                # STLLoader.js parseBinary: attribute bit 15 clear means the facet
+                # carries its own 5-bit RGB (red in bits 0-4); set means the header
+                # default. Channels are sRGB and stored linear, like setRGB(...,
+                # SRGBColorSpace).
+                packed = UInt16(rec[offset + 49]) | (UInt16(rec[offset + 50]) << 8)
+                lr, lg, lb = if packed & 0x8000 == 0
+                    @inbounds (_STL_FACET_COLOR_TO_LINEAR[Int(packed & 0x1f) + 1],
+                               _STL_FACET_COLOR_TO_LINEAR[Int((packed >> 5) & 0x1f) + 1],
+                               _STL_FACET_COLOR_TO_LINEAR[Int((packed >> 10) & 0x1f) + 1])
+                else
+                    default_color
+                end
+                for c in (p - 9):3:(p - 3)
+                    colors[c] = lr; colors[c + 1] = lg; colors[c + 2] = lb
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function _load_stl_binary(path::String)
     open(path, "r") do io
         head = read(io, 80)
@@ -628,53 +680,11 @@ function _load_stl_binary(path::String)
         positions = Vector{Float64}(undef, ntri * 9)
         normals = Vector{Float64}(undef, ntri * 9)
         indices = Vector{Int}(undef, ntri * 3)
-        default_color = _stl_header_default_color(head)
+        header_color = _stl_header_default_color(head)
+        default_color = header_color === nothing ? nothing :
+            map(code -> srgb_to_linear(code / 255), header_color)
         colors = default_color === nothing ? Float64[] : Vector{Float64}(undef, ntri * 9)
-        # A small batch amortizes stream reads while bounding scratch space.
-        batch_facets = 16
-        rec = Vector{UInt8}(undef, min(batch_facets, ntri) * _STL_BINARY_FACET_BYTES)
-        p = 1; vi = 0
-        for start in 1:batch_facets:ntri
-            count = min(batch_facets, ntri - start + 1)
-            batch_bytes = count * _STL_BINARY_FACET_BYTES
-            readbytes!(io, rec, batch_bytes) == batch_bytes ||
-                error("binary STL ended inside a facet record")
-            for offset in 0:_STL_BINARY_FACET_BYTES:(batch_bytes - _STL_BINARY_FACET_BYTES)
-                nx = _stl_f32_le(rec, offset + 1); ny = _stl_f32_le(rec, offset + 5); nz = _stl_f32_le(rec, offset + 9)
-                isfinite(nx) || error("binary STL facet normal x must be finite")
-                isfinite(ny) || error("binary STL facet normal y must be finite")
-                isfinite(nz) || error("binary STL facet normal z must be finite")
-                for v in 0:2
-                    x = _stl_f32_le(rec, offset + 13 + 12v)
-                    y = _stl_f32_le(rec, offset + 17 + 12v)
-                    z = _stl_f32_le(rec, offset + 21 + 12v)
-                    isfinite(x) || error("binary STL vertex x must be finite")
-                    isfinite(y) || error("binary STL vertex y must be finite")
-                    isfinite(z) || error("binary STL vertex z must be finite")
-                    positions[p] = x; positions[p+1] = y; positions[p+2] = z
-                    normals[p] = nx; normals[p+1] = ny; normals[p+2] = nz
-                    p += 3; vi += 1; indices[vi] = vi
-                end
-                if default_color !== nothing
-                    # STLLoader.js parseBinary: attribute bit 15 clear means the facet
-                    # carries its own 5-bit RGB (red in bits 0-4); set means the header
-                    # default. Channels are sRGB and stored linear, like setRGB(...,
-                    # SRGBColorSpace).
-                    packed = UInt16(rec[offset + 49]) | (UInt16(rec[offset + 50]) << 8)
-                    r, g, b = if packed & 0x8000 == 0
-                        ((packed & 0x1f) / 31, ((packed >> 5) & 0x1f) / 31,
-                         ((packed >> 10) & 0x1f) / 31)
-                    else
-                        (default_color[1] / 255, default_color[2] / 255,
-                         default_color[3] / 255)
-                    end
-                    lr = srgb_to_linear(r); lg = srgb_to_linear(g); lb = srgb_to_linear(b)
-                    for c in (p - 9):3:(p - 3)
-                        colors[c] = lr; colors[c + 1] = lg; colors[c + 2] = lb
-                    end
-                end
-            end
-        end
+        _read_stl_batch_facets!(io, ntri, positions, normals, indices, colors, default_color)
         geo = BufferGeometry(positions, normals, Float64[], indices, ntri * 3, ntri)
         default_color === nothing || set_attribute!(geo, :color, colors, 3)
         return geo
