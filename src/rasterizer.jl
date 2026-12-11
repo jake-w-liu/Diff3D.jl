@@ -2638,6 +2638,31 @@ const _UNUSED_SHADE_IW = Float64[]
     return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
 end
 
+@noinline function _validate_render_triangles!(meshes, instanced)
+    # Within this validation pass, successive drawables that share the same
+    # geometry also share its index check. Keep no validation between frames
+    # because the geometry's public buffers can be edited in place.
+    last_geometry = nothing
+    for mesh in meshes
+        geometry = _mesh_geometry(mesh)
+        if geometry !== last_geometry
+            _validate_triangle_geometry_indices(geometry, "render!")
+            last_geometry = geometry
+        end
+    end
+    for mesh in instanced
+        _validate_instanced_mesh(mesh, "render!")
+        _check_instanced_bump(_instanced_material(mesh), "render!")
+        _instanced_triangle_drawable(mesh) || continue
+        geometry = _instanced_geometry(mesh)
+        if geometry !== last_geometry
+            _validate_triangle_geometry_indices(geometry, "render!")
+            last_geometry = geometry
+        end
+    end
+    return nothing
+end
+
 function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
                          viewport::Union{Nothing,NTuple{4,Int}},
                          light_buffer::Vector{SceneLight};
@@ -2740,15 +2765,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _prepare_scene_environment!(meshes, scene)
     # Validate every triangle drawable before frustum, shadow, shader, or
     # rasterization code can index its buffers. The checks are allocation-free.
-    for mesh in meshes
-        _validate_triangle_geometry_indices(_mesh_geometry(mesh), "render!")
-    end
-    for im in instanced
-        _validate_instanced_mesh(im, "render!")
-        _check_instanced_bump(_instanced_material(im), "render!")
-        _instanced_triangle_drawable(im) || continue
-        _validate_triangle_geometry_indices(_instanced_geometry(im), "render!")
-    end
+    _validate_render_triangles!(meshes, instanced)
     shadow_fn = if shadows
         # The world matrices of this frame's single traversal (three.js
         # updateMatrixWorld once per frame), not a walk to the root per caster.

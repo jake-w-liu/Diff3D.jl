@@ -317,6 +317,41 @@ function audit3_cached_frame_allocations(target, scene, camera, cache, shading)
     return @allocated render!(target, scene, camera; shading=shading, cache=cache)
 end
 
+@testset "Shared index validation stays within the current frame" begin
+    material = MeshBasicMaterial(color=Color3(0.2, 0.4, 0.6), side=:double)
+    camera = audit3_front_camera()
+    target = RenderTarget(24, 24)
+    for cache in (nothing, RenderCache())
+        scene = Scene()
+        shared = PlaneGeometry()
+        separate = PlaneGeometry()
+        for geometry in (shared, shared, separate, shared)
+            mesh = Mesh(geometry, material)
+            mesh.position = Vec3(100.0, 0.0, 0.0)
+            add!(scene, mesh)
+        end
+        instances = InstancedMesh(shared, material, 1)
+        add!(scene, instances)
+        render!(target, scene, camera; cache)
+        @test any(>(0.0), target.color)
+        color, depth = copy(target.color), copy(target.depth)
+
+        for geometry in (shared, separate)
+            original = geometry.indices[1]
+            geometry.indices[1] = 0
+            @test_throws ArgumentError render!(target, scene, camera; cache)
+            geometry.indices[1] = original
+        end
+
+        instance_color = pop!(instances.instance_colors)
+        @test_throws ArgumentError render!(target, scene, camera; cache)
+        push!(instances.instance_colors, instance_color)
+        render!(target, scene, camera; cache)
+        @test target.color == color
+        @test target.depth == depth
+    end
+end
+
 @testset "Cached frames with many meshes do not allocate per mesh" begin
     # Mirror flags, bounding-sphere sort depths and id tie-breaks are computed
     # without per-mesh heap work; a cached frame stays bounded as meshes grow.
