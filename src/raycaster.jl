@@ -1051,10 +1051,11 @@ function _raycast_bounds_miss(rc::Raycaster, bounds::NTuple{2,Vec3{Float64}},
 end
 
 function _raycast_points!(hits,rc::Raycaster,obj,geo::BufferGeometry,wm::Mat4,
-                            morphed_positions,instance_id=nothing)
+                            morphed_positions,instance_id=nothing,bounds=nothing)
     o,d = rc.ray.origin,rc.ray.direction
     thr = rc.point_threshold
-    _raycast_bounds_miss(rc, geo, morphed_positions, wm, thr) && return hits
+    bounds === nothing && (bounds = _raycast_local_bounds(geo, morphed_positions))
+    _raycast_bounds_miss(rc, bounds, wm, thr) && return hits
     filter = _ray_lateral_filter(rc, wm, thr)
     @inbounds for entry in _draw_entry_range(geo)
         vi = _draw_vertex_index(geo, entry)
@@ -1074,7 +1075,7 @@ function _raycast_points!(hits,rc::Raycaster,obj,geo::BufferGeometry,wm::Mat4,
 end
 
 function _raycast_lines!(hits,rc::Raycaster,obj,geo::BufferGeometry,wm::Mat4,
-                           morphed_positions,mode::Symbol,instance_id=nothing)
+                           morphed_positions,mode::Symbol,instance_id=nothing,bounds=nothing)
     o,d = rc.ray.origin,rc.ray.direction
     thr = rc.line_threshold
     # LineSegments: disjoint pairs. LineObject: consecutive vertices.
@@ -1082,7 +1083,8 @@ function _raycast_lines!(hits,rc::Raycaster,obj,geo::BufferGeometry,wm::Mat4,
     step = mode === :lines ? 2 : 1
     entries = _draw_entry_range(geo)
     isempty(entries) && return hits
-    _raycast_bounds_miss(rc, geo, morphed_positions, wm, thr) && return hits
+    bounds === nothing && (bounds = _raycast_local_bounds(geo, morphed_positions))
+    _raycast_bounds_miss(rc, bounds, wm, thr) && return hits
     codes = _ray_lateral_codes!(rc, geo, morphed_positions, wm, thr)
     first_entry = first(entries)
     last_entry = last(entries)
@@ -1188,6 +1190,7 @@ function _raycast_object!(hits::Vector{Intersection}, rc::Raycaster,
             _validate_indexed_geometry(geo,"raycast")
         end
         side = triangle_mode ? material_side(_instanced_material(obj)) : :double
+        point_mode = _instanced_point_drawable(obj)
         bounds = _raycast_local_bounds(geo, nothing)
         @inbounds for (instance_index,im) in pairs(obj.instance_matrices)
             m = wm*im
@@ -1195,10 +1198,10 @@ function _raycast_object!(hits::Vector{Intersection}, rc::Raycaster,
                 _raycast_bounds_miss(rc, bounds, m, 0.0) && continue
                 _raycast_triangles!(hits, rc, obj, geo, nothing, m, side,
                                     instance_index)
-            elseif _instanced_point_drawable(obj)
-                _raycast_points!(hits,rc,obj,geo,m,nothing,instance_index)
+            elseif point_mode
+                _raycast_points!(hits,rc,obj,geo,m,nothing,instance_index,bounds)
             else
-                _raycast_lines!(hits,rc,obj,geo,m,nothing,obj.draw_mode,instance_index)
+                _raycast_lines!(hits,rc,obj,geo,m,nothing,obj.draw_mode,instance_index,bounds)
             end
         end
     elseif obj isa SkinnedMesh
