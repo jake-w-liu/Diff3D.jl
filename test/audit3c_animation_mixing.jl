@@ -575,3 +575,97 @@ end
         @test (@allocated mixer_set_time!(mixer, 0.4)) == 0
     end
 end
+
+@noinline function _mixing_retire_morph_clip!(mixer, mesh, mode)
+    track = MorphWeightsKeyframeTrack(mesh, :morph_target_influences, [0.0, 1.0],
+                                     [[0.8, 0.2], [0.2, 0.8]])
+    if mode === :failed_bind
+        invalid = NumberKeyframeTrack(Group(), "morphTargetInfluences[2]", [0.0], [1.0])
+        clip = AnimationClip("invalid", AbstractKeyframeTrack[track, invalid])
+        @test_throws ArgumentError mixer_clip_action(mixer, clip)
+    else
+        root = Group()
+        clip = AnimationClip("transient", [track])
+        action_play!(mixer_clip_action(mixer, clip; root=root))
+        mixer_update!(mixer, 0.125)
+        if mode === :clip
+            mixer_uncache_clip!(mixer, clip)
+        elseif mode === :action
+            mixer_uncache_action!(mixer, clip; root=root)
+        else
+            mixer_uncache_root!(mixer, root)
+        end
+    end
+    return WeakRef(track.values)
+end
+
+@noinline function _mixing_retire_group_morph_clip!(mixer)
+    track = NamedKeyframeTrack(".morphTargetInfluences", :number, [0.0, 1.0],
+                               [1.0, 0.0, 0.0, 1.0])
+    transient = AnimationClip("transient", [track])
+    action_play!(mixer_clip_action(mixer, transient))
+    other = NamedKeyframeTrack(".morphTargetInfluences", :number, [0.0, 1.0],
+                               [0.0, 1.0, 1.0, 0.0])
+    keeper = AnimationClip("keeper", [other])
+    action_play!(mixer_clip_action(mixer, keeper))
+    mixer_update!(mixer, 0.25)
+    mixer_uncache_clip!(mixer, transient)
+    return WeakRef(track.values)
+end
+
+@testset "audit3c mixing: uncache and failed binds release shared morph keyframes" begin
+    mesh = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.1, 0.2])
+    track = MorphWeightsKeyframeTrack(mesh, :morph_target_influences, [0.0, 1.0],
+                                     [[0.0, 1.0], [1.0, 0.0]])
+    mixer = AnimationActionMixer(mesh)
+    keeper = AnimationClip("keeper", [track])
+    action_play!(mixer_clip_action(mixer, keeper))
+    retired = [_mixing_retire_morph_clip!(mixer, mesh, mode)
+               for mode in (:clip, :action, :root, :failed_bind)]
+    GC.gc()
+    @test all(ref -> ref.value === nothing, retired)
+    @test mixer_stats(mixer).actions == (total=1, in_use=1)
+    @test mixer_stats(mixer).bindings == (total=1, in_use=1)
+    mixer_update!(mixer, 0.125)
+    @test mesh.morph_target_influences == [0.5, 0.5]
+
+    member = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.1, 0.2])
+    group = AnimationObjectGroup(member)
+    group_mixer = AnimationActionMixer(group)
+    retired_group = _mixing_retire_group_morph_clip!(group_mixer)
+    GC.gc()
+    @test retired_group.value === nothing
+    @test mixer_stats(group_mixer).bindings == (total=1, in_use=1)
+    extra = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.1, 0.2])
+    animation_group_add!(group, extra)
+    mixer_update!(group_mixer, 0.125)
+    @test member.morph_target_influences == extra.morph_target_influences == [0.375, 0.625]
+end
+
+@testset "audit3c mixing: cached actions sharing a track protect its keyframes" begin
+    mesh = Mesh(BoxGeometry(), MeshBasicMaterial(); morph_target_influences=[0.1, 0.2])
+    track = MorphWeightsKeyframeTrack(mesh, :morph_target_influences, [0.0, 1.0],
+                                     [[0.0, 1.0], [1.0, 0.0]])
+    # The first action binds the same source twice. Forgetting it must
+    # remove both ownership entries and leave the other action's entry.
+    first = AnimationClip("first", [track, track])
+    second = AnimationClip("second", [track])
+    mixer = AnimationActionMixer(mesh)
+    first_action = action_play!(mixer_clip_action(mixer, first))
+    action_play!(mixer_clip_action(mixer, second))
+    mixer_update!(mixer, 0.25)
+    mixer_uncache_clip!(mixer, first)
+    mesh.morph_target_influences = track.values[1]
+    mixer_update!(mixer, 0.25)
+    @test mesh.morph_target_influences == [0.5, 0.5]
+    @test track.values == [[0.0, 1.0], [1.0, 0.0]]
+
+    action_play!(first_action)
+    mixer_uncache_action!(mixer, second)
+    mesh.morph_target_influences = track.values[2]
+    mixer_update!(mixer, 0.125)
+    @test mesh.morph_target_influences == [0.375, 0.625]
+    @test track.values == [[0.0, 1.0], [1.0, 0.0]]
+    mixer_uncache_clip!(mixer, first)
+    @test mixer_stats(mixer).bindings == (total=0, in_use=0)
+end

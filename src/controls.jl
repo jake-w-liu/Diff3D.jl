@@ -10318,6 +10318,18 @@ end
 # ---- Multi-action mixing (three.js AnimationMixer / AnimationAction /
 # PropertyMixer) ------------------------------------------------------------
 
+# The owning action's track-bindings vector identifies each registration
+# even if several actions share the same keyframe track object.
+struct _BindingTrackOwner
+    track_bindings::Any
+    named::Union{Nothing,NamedKeyframeTrack}
+end
+
+struct _BindingTrackSource
+    track::AbstractKeyframeTrack
+    owners::Vector{_BindingTrackOwner}
+end
+
 # One animated property of one object: three.js PropertyMixer with its
 # PropertyBinding. `buffer` holds `stride` values per region, in the
 # three.js layout [incoming | accu0 | accu1 | orig | additive | work].
@@ -10343,8 +10355,9 @@ mutable struct _AnimationBinding
     # come back exactly rather than as the quaternion's canonical Euler
     # angles (nothing for other bindings).
     original_rotation::Any
-    # Vector tracks bound here: their keyframe vectors must not be written.
-    vector_tracks::Vector{AbstractKeyframeTrack}
+    # Cached vector tracks protect their keyframe storage from writes.
+    # Composite bindings also keep a live name-based source for new members.
+    track_sources::Vector{_BindingTrackSource}
     # The six regions of a string binding (three.js PropertyMixer's Array
     # buffer for 'string'); empty for numeric bindings.
     strings::Vector{String}
@@ -11848,8 +11861,8 @@ function _binding_set_vector!(node, b::_AnimationBinding, o::Int)
 end
 
 function _binding_aliases_keyframes(b::_AnimationBinding, values::Vector{Float64})
-    for tr in b.vector_tracks
-        _morph_buffer_aliases_track(values, tr) && return true
+    for source in b.track_sources
+        _morph_buffer_aliases_track(values, source.track) && return true
     end
     return false
 end
@@ -11959,7 +11972,7 @@ function _group_member_bindings(comp::_AnimationBinding, object::AbstractObject3
             "property on a member than on the first member"))
         push!(out, _AnimationBinding(node, property, component, kind, stride, comp.buffer,
                                      0.0, 0.0, 0, 0, 0, 0, Float64[], nothing,
-                                     comp.vector_tracks, comp.strings,
+                                     comp.track_sources, comp.strings,
                                      Vector{_AnimationBinding}[], nothing))
     end
     return out
@@ -12114,7 +12127,7 @@ end
 function _group_composite_binding(group::AnimationObjectGroup, named::NamedKeyframeTrack,
                                   kind::Int, stride::Int)
     comp = _AnimationBinding(group, Symbol(named.name), 0, kind, stride, zeros(6 * stride),
-                             0.0, 0.0, 0, 0, 0, 0, Float64[], nothing, AbstractKeyframeTrack[],
+                             0.0, 0.0, 0, 0, 0, 0, Float64[], nothing, _BindingTrackSource[],
                              kind == _BINDING_STRING ? fill("", 6) : String[],
                              Vector{_AnimationBinding}[], named)
     for (i, object) in enumerate(group.objects)
@@ -12464,6 +12477,19 @@ _binding_matches(b::_AnimationBinding, spec::_BindingSpec) =
     b.node === spec[1] && b.property === spec[2] && b.component == spec[3] &&
     b.kind == spec[4] && b.stride == spec[5]
 
+function _register_binding_track!(b::_AnimationBinding, track_bindings,
+                                  track::AbstractKeyframeTrack, named)
+    sources = b.track_sources
+    index = findfirst(source -> source.track === track, sources)
+    owner = _BindingTrackOwner(track_bindings, named)
+    if index === nothing
+        push!(sources, _BindingTrackSource(track, [owner]))
+    else
+        push!(sources[index].owners, owner)
+    end
+    return nothing
+end
+
 # three.js AnimationMixer._bindAction: each track's properties get the
 # mixer's existing PropertyMixer or a new one. New bindings are read once
 # (so an unreadable property fails here) and join the mixer only after every
@@ -12496,14 +12522,11 @@ function _bind_action_tracks!(mixer::AnimationActionMixer,
                     _group_composite_binding(root, group_track, kind, stride) :
                     _AnimationBinding(node, property, component, kind, stride,
                                       zeros(6 * stride), 0.0, 0.0, 0, 0, 0, 0, Float64[],
-                                      nothing, AbstractKeyframeTrack[],
+                                      nothing, _BindingTrackSource[],
                                       kind == _BINDING_STRING ? fill("", 6) : String[],
                                       Vector{_AnimationBinding}[], nothing)
                 _binding_get!(node, b)
                 push!(added, b)
-            end
-            if b.kind == _BINDING_VECTOR && !any(t -> t === tr, b.vector_tracks)
-                push!(b.vector_tracks, tr)
             end
             push!(bound, b)
         end
@@ -12514,7 +12537,12 @@ function _bind_action_tracks!(mixer::AnimationActionMixer,
         b.cache_index = length(mixer.bindings)
         b.node isa AnimationObjectGroup && _group_subscribe!(b.node, b)
     end
-    for bound in track_bindings, b in bound
+    # An unreadable later track must leave shared bindings as they were.
+    for (i, bound) in enumerate(track_bindings), b in bound
+        if b.kind == _BINDING_VECTOR || b.node isa AnimationObjectGroup
+            named = b.node isa AnimationObjectGroup ? clip.tracks[i]::NamedKeyframeTrack : nothing
+            _register_binding_track!(b, track_bindings, tracks[i], named)
+        end
         b.reference_count += 1
     end
     return track_bindings
@@ -12577,10 +12605,29 @@ function _remove_inactive_binding!(mixer::AnimationActionMixer, b::_AnimationBin
     return nothing
 end
 
+function _forget_binding_track!(b::_AnimationBinding, track_bindings)
+    sources = b.track_sources
+    for (i, source) in enumerate(sources)
+        owners = source.owners
+        index = findfirst(owner -> owner.track_bindings === track_bindings, owners)
+        index === nothing && continue
+        deleteat!(owners, index)
+        isempty(owners) && deleteat!(sources, i)
+        if b.node isa AnimationObjectGroup
+            b.group_track = isempty(sources) ? nothing : first(first(sources).owners).named
+        end
+        return nothing
+    end
+    error("animation binding has no registered source for this action")
+end
+
 # AnimationMixer._removeInactiveBindingsForAction.
 function _remove_inactive_bindings_for_action!(mixer::AnimationActionMixer,
                                                a::_MixerAction)
     for b in a.bindings
+        if b.kind == _BINDING_VECTOR || b.node isa AnimationObjectGroup
+            _forget_binding_track!(b, a.track_bindings)
+        end
         b.reference_count -= 1
         b.reference_count == 0 && _remove_inactive_binding!(mixer, b)
     end
