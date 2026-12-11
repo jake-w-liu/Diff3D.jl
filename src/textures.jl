@@ -1375,26 +1375,29 @@ mutable struct _CubeUVMap
     const data::Array{Float32,3}
     const lod_max::Int
     const cube_size::Int
+    const texture_lock::ReentrantLock
     texture::Union{Nothing,Texture}
 end
 
 _CubeUVMap(data::Array{Float32,3}, lod_max::Int, cube_size::Int) =
-    _CubeUVMap(data, lod_max, cube_size, nothing)
+    _CubeUVMap(data, lod_max, cube_size, ReentrantLock(), nothing)
 
 # The atlas as a linear, bilinear, clamp-to-edge `Texture` whose first row is
 # the top row, so `sample_texture(tex, u, v)` reads GL texture coordinate (u, v).
 function _cube_uv_texture(map::_CubeUVMap)
-    tex = map.texture
-    tex === nothing || return tex
-    H, W, _ = size(map.data)
-    data = Array{Float64}(undef, H, W, 3)
-    @inbounds for c in 1:3, x in 1:W, y in 1:H
-        data[y, x, c] = map.data[H - y + 1, x, c]
+    return lock(map.texture_lock) do
+        tex = map.texture
+        tex === nothing || return tex
+        H, W, _ = size(map.data)
+        data = Array{Float64}(undef, H, W, 3)
+        @inbounds for c in 1:3, x in 1:W, y in 1:H
+            data[y, x, c] = map.data[H - y + 1, x, c]
+        end
+        tex = Texture(data; colorspace=:linear, filter=:bilinear, min_filter=:linear,
+                      wrap_s=:clamp, wrap_t=:clamp)
+        map.texture = tex
+        return tex
     end
-    tex = Texture(data; colorspace=:linear, filter=:bilinear, min_filter=:linear,
-                  wrap_s=:clamp, wrap_t=:clamp)
-    map.texture = tex
-    return tex
 end
 
 const _CUBEUV_LOD_MIN = 4          # PMREMGenerator.js LOD_MIN
@@ -1611,7 +1614,14 @@ end
 # The PMREM of a cube is computed once per cube and pixel content, like
 # WebGLEnvironments caches it per texture (and rebuilds it on a new version).
 # The value must also hold the faces weakly or it would keep the key alive.
-const _CUBE_UV_CACHE = WeakKeyDict{Texture,Tuple{NTuple{6,WeakRef},UInt64,_CubeUVMap}}()
+mutable struct _CubeUVCacheEntry
+    const faces::NTuple{6,WeakRef}
+    const content_key::UInt64
+    const build_lock::ReentrantLock
+    map::Union{Nothing,_CubeUVMap}
+end
+
+const _CUBE_UV_CACHE = WeakKeyDict{Texture,_CubeUVCacheEntry}()
 
 # FNV-1a over every texel bit pattern, the size, filter and colour space of
 # the six faces, so an edited face invalidates the cached PMREM.
@@ -1634,19 +1644,27 @@ end
 
 function _cube_uv_map(cube::CubeTexture)
     key = _cube_content_key(cube)
-    cached = lock(_CUBE_UV_CACHE) do
+    first_face = cube.faces[1]
+    entry = lock(_CUBE_UV_CACHE) do
         # WeakKeyDict cleans dead entries on the emptiness check.
-        isempty(_CUBE_UV_CACHE) && return nothing
-        return get(_CUBE_UV_CACHE, cube.faces[1], nothing)
+        cached = isempty(_CUBE_UV_CACHE) ? nothing : get(_CUBE_UV_CACHE, first_face, nothing)
+        if cached !== nothing && cached.content_key == key &&
+            all(i -> cached.faces[i].value === cube.faces[i], eachindex(cube.faces))
+            return cached
+        end
+        replacement = _CubeUVCacheEntry(WeakRef.(cube.faces), key, ReentrantLock(), nothing)
+        _CUBE_UV_CACHE[first_face] = replacement
+        return replacement
     end
-    if cached !== nothing
-        faces, cached_key, map = cached
-        cached_key == key &&
-            all(i -> faces[i].value === cube.faces[i], eachindex(faces)) && return map
+    # Only callers building the same cube wait here. A failed build leaves
+    # the entry empty so the next caller can try again.
+    return lock(entry.build_lock) do
+        map = entry.map
+        map === nothing || return map
+        built = _build_cube_uv_map(cube)
+        entry.map = built
+        return built
     end
-    map = _build_cube_uv_map(cube)
-    _CUBE_UV_CACHE[cube.faces[1]] = (WeakRef.(cube.faces), key, map)
-    return map
 end
 
 # ========================== Procedural textures ==========================

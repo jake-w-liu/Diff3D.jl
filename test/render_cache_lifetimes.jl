@@ -153,3 +153,30 @@ end
         @test scene_reset_allocations(cache) == 0
     end
 end
+
+function concurrent_cube_cache_reads(f::F) where {F}
+    start = Base.Event()
+    ready = Threads.Atomic{Int}(0)
+    tasks = [Threads.@spawn begin
+        Threads.atomic_add!(ready, 1)
+        wait(start)
+        f()
+    end for _ in 1:4]
+    while ready[] < length(tasks)
+        yield()
+    end
+    notify(start)
+    return fetch.(tasks)
+end
+
+@testset "Simultaneous cubemap consumers share each atlas" begin
+    cube = CubeTexture(ntuple(i -> Texture(fill(i / 6, 16, 16, 3)), 6))
+    maps = concurrent_cube_cache_reads(() -> Diff3D._cube_uv_map(cube))
+    @test all(map -> map === maps[1], maps)
+
+    data = fill(Float32(0.5), 512, 384, 3)
+    map = Diff3D._CubeUVMap(data, 7, 128)
+    textures = concurrent_cube_cache_reads(() -> Diff3D._cube_uv_texture(map))
+    @test all(texture -> texture === textures[1], textures)
+    @test all(==(0.5), textures[1].data)
+end
