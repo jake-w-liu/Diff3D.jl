@@ -508,33 +508,6 @@ end
 
 @inline _hit_max_abs(v::Vec3{Float64}) = max(abs(v.x), abs(v.y), abs(v.z))
 
-# three.js Triangle.getBarycoord: weights of `p` for (a, b, c), zero for a
-# degenerate triangle. Offsets are scaled by an exact power of two first so
-# extreme world coordinates neither overflow nor underflow the dot products.
-function _hit_barycoord(p::Vec3{Float64}, a::Vec3{Float64}, b::Vec3{Float64},
-                        c::Vec3{Float64})
-    v0 = c - a
-    v1 = b - a
-    v2 = p - a
-    magnitude = max(_hit_max_abs(v0), _hit_max_abs(v1))
-    (isfinite(magnitude) && magnitude > 0.0) || return Vec3(0.0, 0.0, 0.0)
-    k = -exponent(magnitude)
-    v0 = _hit_ldexp(v0, k)
-    v1 = _hit_ldexp(v1, k)
-    v2 = _hit_ldexp(v2, k)
-    dot00 = dot(v0, v0)
-    dot01 = dot(v0, v1)
-    dot02 = dot(v0, v2)
-    dot11 = dot(v1, v1)
-    dot12 = dot(v1, v2)
-    denominator = dot00 * dot11 - dot01 * dot01
-    denominator == 0.0 && return Vec3(0.0, 0.0, 0.0)
-    inverse = 1.0 / denominator
-    u = (dot11 * dot02 - dot01 * dot12) * inverse
-    v = (dot00 * dot12 - dot01 * dot02) * inverse
-    return Vec3(1.0 - u - v, v, u)
-end
-
 # three.js Triangle.getInterpolatedAttribute for flat attribute storage.
 @inline function _hit_interpolate2(data::AbstractVector, stride::Int, i1::Int,
                                    i2::Int, i3::Int, w::Vec3{Float64})
@@ -602,11 +575,11 @@ function _triangle_intersection(obj, distance::Float64, rc::Raycaster,
                                 face::Int, instance_id, geo::BufferGeometry,
                                 i1::Int, i2::Int, i3::Int, a::Vec3{Float64},
                                 b::Vec3{Float64}, c::Vec3{Float64},
-                                local_triangle, m::Mat4{Float64})
+                                weights::Vec3{Float64}, local_triangle,
+                                m::Mat4{Float64})
     o = rc.ray.origin
     d = rc.ray.direction
     point = o + d * distance
-    weights = _hit_barycoord(point, a, b, c)
     n = geo.n_vertices
     uv = length(geo.uvs) >= 2n ? _hit_interpolate2(geo.uvs, 2, i1, i2, i3, weights) : nothing
     uv1_attribute = _uv2_attribute(geo)
@@ -640,13 +613,18 @@ end
 # Woop, Benthin and Wald (JCGT 2(1), 2013). The shear makes an edge shared by
 # two triangles evaluate identically for both, so a ray through an edge or a
 # corner hits instead of slipping between them, and edges are inclusive.
-# Returns the ray parameter `t >= 0` in units of `dir`, or `nothing`. `side`
+# Returns the ray parameter `t >= 0` and barycentric weights, or `nothing`. `side`
 # culls like three.js checkIntersection: `:front` passes (a, b, c) with
 # backface culling, `:back` passes (c, b, a) with culling, `:double` neither.
 @inline function _ray_triangle_watertight(origin::Vec3{Float64}, dir::Vec3{Float64},
                                           a::Vec3{Float64}, b::Vec3{Float64},
                                           c::Vec3{Float64}, side::Symbol)
-    side === :back && return _ray_triangle_watertight(origin, dir, c, b, a, true)
+    if side === :back
+        hit = _ray_triangle_watertight(origin, dir, c, b, a, true)
+        hit === nothing && return nothing
+        t, weights = hit
+        return t, Vec3(weights.z, weights.y, weights.x)
+    end
     return _ray_triangle_watertight(origin, dir, a, b, c, side === :front)
 end
 
@@ -753,7 +731,9 @@ end
     (det > 0.0 ? t_scaled < 0.0 : t_scaled > 0.0) && return nothing
     t = ldexp(t_scaled / det, shift)
     isfinite(t) || return nothing
-    return t
+    # The projected edge areas already carry the barycentric weights,
+    # including for triangles too thin for a dot-product determinant.
+    return t, Vec3(u / det, v / det, w / det)
 end
 
 # The ray in the local space of the affine world matrix `m`, as three.js
@@ -814,8 +794,9 @@ function _raycast_triangles!(hits::Vector{Intersection}, rc::Raycaster, obj,
         a = _geometry_vertex(geo, positions, i1)
         b = _geometry_vertex(geo, positions, i2)
         c = _geometry_vertex(geo, positions, i3)
-        t = _ray_triangle_watertight(lo, ld, a, b, c, side)
-        t === nothing && continue
+        hit = _ray_triangle_watertight(lo, ld, a, b, c, side)
+        hit === nothing && continue
+        t, weights = hit
         local_point = lo + ld * t
         point = mat4_transform_point(m, local_point)
         # three.js measures |point - origin|; the world step M·(ld t) is that
@@ -823,7 +804,7 @@ function _raycast_triangles!(hits::Vector{Intersection}, rc::Raycaster, obj,
         distance = t * norm(world_step)
         rc.near <= distance <= rc.far || continue
         push!(hits, _local_triangle_intersection(obj, distance, point,
-                                                 local_point, ld, fi,
+                                                 weights, ld, fi,
                                                  instance_id, geo, i1, i2, i3,
                                                  a, b, c))
     end
@@ -845,12 +826,13 @@ function _raycast_world_triangles!(hits::Vector{Intersection}, rc::Raycaster,
         a = mat4_transform_point(m, la)
         b = mat4_transform_point(m, lb)
         c = mat4_transform_point(m, lc)
-        t = _ray_triangle_watertight(o, d, a, b, c, world_side)
-        if t !== nothing && rc.near <= t <= rc.far
-            push!(hits, _triangle_intersection(obj, t, rc, fi, instance_id, geo,
-                                               i1, i2, i3, a, b, c,
-                                               (la, lb, lc), m))
-        end
+        hit = _ray_triangle_watertight(o, d, a, b, c, world_side)
+        hit === nothing && continue
+        t, weights = hit
+        rc.near <= t <= rc.far || continue
+        push!(hits, _triangle_intersection(obj, t, rc, fi, instance_id, geo,
+                                           i1, i2, i3, a, b, c, weights,
+                                           (la, lb, lc), m))
     end
     return hits
 end
@@ -859,11 +841,10 @@ end
 # barycentric weights, face normal and the ray-facing interpolated normal all
 # come from the local triangle and the local ray direction `ld`.
 function _local_triangle_intersection(obj, distance::Float64, point::Vec3{Float64},
-                                      local_point::Vec3{Float64}, ld::Vec3{Float64},
+                                      weights::Vec3{Float64}, ld::Vec3{Float64},
                                       face::Int, instance_id, geo::BufferGeometry,
                                       i1::Int, i2::Int, i3::Int, a::Vec3{Float64},
                                       b::Vec3{Float64}, c::Vec3{Float64})
-    weights = _hit_barycoord(local_point, a, b, c)
     n = geo.n_vertices
     uv = length(geo.uvs) >= 2n ? _hit_interpolate2(geo.uvs, 2, i1, i2, i3, weights) : nothing
     uv1_attribute = _uv2_attribute(geo)
@@ -1142,33 +1123,29 @@ function _raycast_sprite_quad!(hits, rc::Raycaster, obj::Sprite, material,
     wm = @inbounds rc.worlds[end]
     a,b,c,d = _sprite_quad_corners(obj,material,camera,wm,view_matrix(camera))
     origin,direction = rc.ray.origin,rc.ray.direction
-    first_hit = _ray_triangle_intersect_unchecked(origin,direction,a,b,c,1e-9,:double)
-    second_hit = _ray_triangle_intersect_unchecked(origin,direction,a,c,d,1e-9,:double)
-    distance = first_hit === nothing ? second_hit :
-               second_hit === nothing ? first_hit : min(first_hit,second_hit)
-    if distance !== nothing && rc.near <= distance <= rc.far
-        point = origin + direction * distance
-        # three.js Sprite.raycast interpolates the corner UVs (0,0), (1,0),
-        # (1,1) over the first triangle, or (0,0), (0,1), (1,1) over (a, d, c).
-        uv = if distance === first_hit
-            w = _hit_barycoord(point, a, b, c)
-            Vec2(w.y + w.z, w.z)
-        else
-            w = _hit_barycoord(point, a, d, c)
-            Vec2(w.z, w.y + w.z)
-        end
-        push!(hits, Intersection(distance, point, obj, 0, nothing, nothing, nothing,
-                                 nothing, uv, nothing, nothing, nothing))
-    end
+    first_hit = _ray_triangle_watertight(origin, direction, a, b, c, false)
+    second_hit = _ray_triangle_watertight(origin, direction, a, c, d, false)
+    first_hit !== nothing && first(first_hit) <= 1e-9 && (first_hit = nothing)
+    second_hit !== nothing && first(second_hit) <= 1e-9 && (second_hit = nothing)
+    use_first = first_hit !== nothing &&
+                (second_hit === nothing || first(first_hit) <= first(second_hit))
+    hit = use_first ? first_hit : second_hit
+    hit === nothing && return hits
+    distance, weights = hit
+    rc.near <= distance <= rc.far || return hits
+    point = origin + direction * distance
+    # a, b, c, d have corner UVs (0,0), (1,0), (1,1), (0,1).
+    uv = use_first ? Vec2(weights.y + weights.z, weights.z) :
+                    Vec2(weights.y, weights.y + weights.z)
+    push!(hits, Intersection(distance, point, obj, 0, nothing, nothing, nothing,
+                             nothing, uv, nothing, nothing, nothing))
     return hits
 end
 
 # Test a single object's own geometry against the ray, appending any hits to
-# `hits`. Layers and visibility are already checked by the caller. Mesh uses the
-# Möller–Trumbore triangle path; PointsObject uses per-vertex pick radius;
-# LineObject/LineSegments use per-segment pick radius. Other object types (Group,
-# Scene, Bone, ...) carry no testable geometry and add nothing. Sprites use
-# their camera-facing quad.
+# `hits`. Layers and visibility are already checked by the caller. Meshes and
+# sprites use watertight triangle tests. Points use a per-vertex pick radius,
+# and lines use a per-segment pick radius.
 function _raycast_object!(hits::Vector{Intersection}, rc::Raycaster,
                           obj::AbstractObject3D, wm::Mat4{Float64})
     o = rc.ray.origin; d = rc.ray.direction
@@ -1227,12 +1204,13 @@ function _raycast_object!(hits::Vector{Intersection}, rc::Raycaster,
             a = posed[i1]
             b = posed[i2]
             c = posed[i3]
-            t = _ray_triangle_watertight(o, d, a, b, c, side)
-            if t !== nothing && rc.near <= t <= rc.far
-                push!(hits, _triangle_intersection(obj, t, rc, fi, nothing, geo,
-                                                   i1, i2, i3, a, b, c,
-                                                   nothing, wm))
-            end
+            hit = _ray_triangle_watertight(o, d, a, b, c, side)
+            hit === nothing && continue
+            t, weights = hit
+            rc.near <= t <= rc.far || continue
+            push!(hits, _triangle_intersection(obj, t, rc, fi, nothing, geo,
+                                               i1, i2, i3, a, b, c, weights,
+                                               nothing, wm))
         end
     elseif obj isa PointsObject
         geo = _points_geometry(obj)
@@ -1319,8 +1297,8 @@ _intersection_distance_lt(a::Intersection, b::Intersection) =
 Intersect the ray with `root` and (when `recursive`) every descendant, returning
 `Intersection`s sorted by distance (nearest first) and filtered to `[near, far]`.
 
-Meshes are tested with the Möller–Trumbore triangle path; `PointsObject`
-vertices and line segments, including instanced draw modes, use the raycaster's
+Meshes use watertight triangle tests. `PointsObject` vertices and line
+segments, including instanced draw modes, use the raycaster's
 `point_threshold`/`line_threshold` pick radii (three.js `params.Points`/`Line`).
 Instance hits carry a 1-based `instance_id`. Sprites use their camera-facing quad;
 configure their camera with `set_from_camera!` or `Raycaster(...; camera=camera)`.

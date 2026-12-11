@@ -120,8 +120,8 @@ function audit3_bruteforce_hits(mesh::Mesh, rc::Raycaster)
     for face in 1:geometry.n_faces
         a, b, c = (get_vertex(geometry, index)
                    for index in Diff3D.get_face(geometry, face))
-        t = Diff3D._ray_triangle_watertight(origin, direction, a, b, c, :double)
-        t === nothing || push!(hits, (t * step, face))
+        hit = Diff3D._ray_triangle_watertight(origin, direction, a, b, c, :double)
+        hit === nothing || push!(hits, (first(hit) * step, face))
     end
     return sort!(hits; by=first)
 end
@@ -331,6 +331,43 @@ audit3_close(a::Vec2, b) = maximum(abs, (a.x - b[1], a.y - b[2]))
         sprite_hit = only(raycast(Raycaster(Vec3(), Vec3(x, y, -3.0); camera=camera), sprite))
         @test sprite_hit.distance ≈ distance rtol = 1e-12
         @test audit3_close(sprite_hit.uv, uv) < 1e-12
+    end
+end
+
+@testset "Thin triangle hits interpolate attributes in vertex order" begin
+    for height in (2.0^-30, 2.0^-500)
+        geometry = BufferGeometry([0.0, 0, 0, 1, 0, 0, 1, height, 0],
+                                  [1.0, 0, 0, 0, 1, 0, 0, 0, 1],
+                                  [0.0, 0, 1, 0, 1, 1], [1, 2, 3], 3, 1)
+        set_attribute!(geometry, :uv2, [1.0, 0, 0, 1, 0, 0], 2)
+        weights = Vec3(0.25, 0.625, 0.125)
+        for (side, z) in ((:front, 1.0), (:back, -1.0), (:double, 1.0))
+            mesh = Mesh(geometry, MeshBasicMaterial(side=side))
+            rc = Raycaster(Vec3(0.75, height / 8, z), Vec3(0.0, 0.0, -z))
+            hit = only(raycast(rc, mesh))
+            @test hit.point == Vec3(0.75, height / 8, 0.0)
+            @test hit.barycoord == weights
+            @test hit.uv == Vec2(0.75, 0.125)
+            @test hit.uv1 == Vec2(0.25, 0.625)
+            @test hit.normal == z * weights
+        end
+    end
+end
+
+@testset "Thin sprites interpolate UVs on both triangles" begin
+    camera = OrthographicCamera(left=-1.0, right=1.0, bottom=-1.0, top=1.0,
+                                near=0.1, far=10.0)
+    camera.position = Vec3()
+    camera.target = Vec3(0.0, 0.0, -1.0)
+    sprite = Sprite(SpriteMaterial())
+    height = 2.0^-28
+    sprite.scale = Vec3(1.0, height, 1.0)
+    sprite.position = Vec3(0.0, 0.0, -2.0)
+    for sign in (-1, 1)
+        xy = Vec3(sign * 0.25, -sign * height / 4, 0.0)
+        rc = Raycaster(xy, Vec3(0.0, 0.0, -1.0); camera)
+        hit = only(raycast(rc, sprite))
+        @test hit.uv == Vec2(0.5 + sign * 0.25, 0.5 - sign * 0.25)
     end
 end
 
