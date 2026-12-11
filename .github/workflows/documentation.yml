@@ -9,6 +9,11 @@ name: Documentation
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  # Branch and tag deployments both write to gh-pages.
+  group: ${{ github.event_name == 'push' && 'documentation-gh-pages' || format('documentation-build-{0}', github.run_id) }}
+  queue: max
+
 jobs:
   build:
     permissions:
