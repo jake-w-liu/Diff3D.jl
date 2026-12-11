@@ -885,6 +885,31 @@ end
     @test Diff3D.triangle_is_front_facing(tri, Vec3(0.0, 0.0, -1.0))
 end
 
+@testset "Ray queries preserve small separations and reject empty boxes" begin
+    axis_ray = Ray(Vec3(), Vec3(1.0, 0.0, 0.0))
+    for along in (1e8, 1e150)
+        a, b = Vec3(along, 1.0, 0.0), Vec3(2along, 1.0, 0.0)
+        distance_squared, on_ray, on_segment = ray_distance_sq_to_segment(axis_ray, a, b)
+        @test distance_squared ≈ 1.0
+        @test on_ray == Vec3(2along, 0.0, 0.0)
+        @test on_segment == b
+    end
+
+    plane = Plane(Vec3(1.0, 0.0, 0.0), 0.0)
+    for x in (1e-200, -1e-200)
+        toward = Ray(Vec3(x, 0.0, 0.0), Vec3(-x, 1.0, 0.0))
+        away = Ray(toward.origin, -toward.direction)
+        @test ray_intersect_plane(toward, plane) == Vec3(0.0, 1.0, 0.0)
+        @test ray_intersects_plane(toward, plane)
+        @test !ray_intersects_plane(away, plane)
+    end
+
+    min_corner = Vec3(2.0, -1.0, -1.0)
+    @test ray_intersect_box(axis_ray, Box3(min_corner, Vec3(1.0, 1.0, 1.0))) === nothing
+    @test !ray_intersects_box(axis_ray, Box3())
+    @test ray_intersect_box(axis_ray, Box3(min_corner, Vec3(2.0, 1.0, 1.0))) == Vec3(2.0, 0.0, 0.0)
+end
+
 @testset "Ray-sphere intersection preserves the perpendicular distance" begin
     ray = Ray(Vec3(), Vec3(1.0, 0.0, 0.0))
     center = Vec3(1e9, 0.0, 0.0)

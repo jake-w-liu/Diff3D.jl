@@ -432,33 +432,21 @@ function _ray_segment_distance(
         return (zero(T), T(NaN), Vec3(T(NaN), T(NaN), T(NaN)))
 
     if segment_squared.nonzero
-        direction_segment = _float_representation_dot(direction, segment)
-        direction_offset = _float_representation_dot(
-            direction, origin_offset)
-        segment_offset = _float_representation_dot(segment, origin_offset)
         perpendicular = _float_representation_cross(direction, segment)
         denominator = _float_representation_dot(perpendicular, perpendicular)
-        segment_scale = _float_representation_add(
-            segment_squared,
-            _float_difference_representation(zero(T), one(T)),
-        )
-        relative_denominator =
-            _float_representation_ratio(denominator, segment_scale)
-        if denominator.nonzero && relative_denominator > eps(T)
-            numerator = _float_representation_add(
-                _float_representation_multiply(
-                    direction_squared, segment_offset),
-                _float_representation_negate(
-                    _float_representation_multiply(
-                        direction_segment, direction_offset)),
-            )
+        if denominator.nonzero
+            # Project the origin and segment perpendicular to the ray.
+            # The cross products retain separation for tiny segments and
+            # for segments tilted only slightly away from the ray.
+            origin_perpendicular = _float_representation_cross(direction, origin_offset)
+            numerator = _float_representation_dot(perpendicular, origin_perpendicular)
             segment_parameter =
                 _float_representation_ratio(numerator, denominator)
         else
             # Parallel: the segment end farthest along the ray, as three.js
             # `Ray.distanceSqToSegment` does (Ray.js:274-277).
-            along = _float_representation_ratio(direction_segment, segment_squared)
-            segment_parameter = along < zero(T) ? zero(T) : one(T)
+            along = _float_representation_dot(direction, segment)
+            segment_parameter = along.mantissa < zero(T) ? zero(T) : one(T)
         end
         segment_parameter =
             clamp(segment_parameter, zero(T), one(T))

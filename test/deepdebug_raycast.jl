@@ -48,6 +48,20 @@ function deepdebug_raycast_allocations(raycaster, object)
     return @allocated raycast(raycaster, object)
 end
 
+@testset "Short and nearly parallel lines remain pickable" begin
+    for width in (2.0^-30, 2.0^-500), depth in (0.0, 1.0), order in (-1, 1)
+        a = Vec3(order * width, 0.0, -2.0 + depth)
+        b = Vec3(-order * width, 0.0, -2.0 - depth)
+        geometry = BufferGeometry([a.x, a.y, a.z, b.x, b.y, b.z],
+                                  Float64[], Float64[], Int[], 2, 0)
+        line = LineSegments(geometry, LineBasicMaterial())
+        raycaster = Raycaster(Vec3(), Vec3(0.0, 0.0, -1.0); line_threshold=width / 4)
+        hit = only(raycast(raycaster, line))
+        @test hit.point == Vec3(0.0, 0.0, -2.0)
+        @test hit.distance == 2.0
+    end
+end
+
 @testset "sprite and LOD raycasts do not box matrices" begin
     camera = PerspectiveCamera(fov=pi / 3, aspect=1.0, near=0.1, far=50.0)
     camera.position = Vec3(0.0, 0.0, 5.0)

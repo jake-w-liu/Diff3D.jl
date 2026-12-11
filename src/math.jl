@@ -3032,7 +3032,6 @@ function ray_distance_sq_to_segment(ray::Ray, v0::Vec3, v1::Vec3)
     a01 = -dot(ray.direction, segment_direction)
     b0 = dot(diff, ray.direction)
     b1 = -dot(diff, segment_direction)
-    c = _squared_length(diff)
     det = abs(1 - a01 * a01)
     if det > 0
         s0 = a01 * b1 - b0
@@ -3044,38 +3043,33 @@ function ray_distance_sq_to_segment(ray::Ray, v0::Vec3, v1::Vec3)
                     inv_det = 1 / det
                     s0 *= inv_det
                     s1 *= inv_det
-                    sqr = s0 * (s0 + a01 * s1 + 2 * b0) + s1 * (a01 * s0 + s1 + 2 * b1) + c
                 else
                     s1 = extent
                     s0 = max(zero(s0), -(a01 * s1 + b0))
-                    sqr = -s0 * s0 + s1 * (s1 + 2 * b1) + c
                 end
             else
                 s1 = -extent
                 s0 = max(zero(s0), -(a01 * s1 + b0))
-                sqr = -s0 * s0 + s1 * (s1 + 2 * b1) + c
             end
         else
             if s1 <= -ext_det
                 s0 = max(zero(s0), -(-a01 * extent + b0))
                 s1 = s0 > 0 ? -extent : min(max(-extent, -b1), extent)
-                sqr = -s0 * s0 + s1 * (s1 + 2 * b1) + c
             elseif s1 <= ext_det
                 s0 = zero(s0)
                 s1 = min(max(-extent, -b1), extent)
-                sqr = s1 * (s1 + 2 * b1) + c
             else
                 s0 = max(zero(s0), -(a01 * extent + b0))
                 s1 = s0 > 0 ? extent : min(max(-extent, -b1), extent)
-                sqr = -s0 * s0 + s1 * (s1 + 2 * b1) + c
             end
         end
     else
         s1 = a01 > 0 ? -extent : extent
         s0 = max(zero(a01), -(a01 * s1 + b0))
-        sqr = -s0 * s0 + s1 * (s1 + 2 * b1) + c
     end
-    return sqr, ray.origin + ray.direction * s0, center + segment_direction * s1
+    on_ray = ray.origin + ray.direction * s0
+    on_segment = center + segment_direction * s1
+    return vec3_distance_squared(on_ray, on_segment), on_ray, on_segment
 end
 
 """
@@ -3307,9 +3301,10 @@ Whether `ray` starts on or points toward `plane` (three.js
 `Ray.intersectsPlane`).
 """
 function ray_intersects_plane(ray::Ray, plane::Plane)
-    to_point = plane_distance_to_point(plane, ray.origin)
-    iszero(_primal_value(to_point)) && return true
-    return dot(plane.normal, ray.direction) * to_point < 0
+    to_point = _primal_value(plane_distance_to_point(plane, ray.origin))
+    iszero(to_point) && return true
+    direction = _primal_value(dot(plane.normal, ray.direction))
+    return (to_point > 0 && direction < 0) || (to_point < 0 && direction > 0)
 end
 
 """
@@ -3319,6 +3314,7 @@ First point of `box` hit by `ray` (the exit point when the origin is inside);
 `nothing` for a miss (three.js `Ray.intersectBox` slab test).
 """
 function ray_intersect_box(ray::Ray, box::Box3)
+    box3_is_empty(box) && return nothing
     o = ray.origin
     inv_x = 1 / ray.direction.x
     inv_y = 1 / ray.direction.y
