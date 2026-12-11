@@ -18305,25 +18305,36 @@ function _gltfx_user_extras(obj::AbstractObject3D)
     state = _object3d_state(obj)
     data = state === nothing ? nothing : (@atomic state.user_data)
     (data === nothing || isempty(data)) && return nothing
-    _gltfx_check_json_data(data, obj)
+    _gltfx_check_json_data(data, obj, Base.IdSet{Any}())
     return Dict{String,Any}(data)
 end
 
-function _gltfx_check_json_data(x, obj::AbstractObject3D)
-    x isa Union{Nothing,Bool,Integer,AbstractString} && return nothing
-    x isa AbstractFloat && isfinite(x) && return nothing
-    if x isa AbstractVector
-        foreach(v -> _gltfx_check_json_data(v, obj), x)
+function _gltfx_check_json_data(x, obj::AbstractObject3D, ancestors::Base.IdSet{Any})
+    x isa Union{Nothing,Bool,AbstractString} && return nothing
+    if x isa Union{Integer,AbstractFloat}
+        isfinite(Float64(x)) ||
+            _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) holds an out-of-range $(typeof(x)); glTF extras (JSON) numbers must be finite Float64 values")
         return nothing
-    elseif x isa AbstractDict
+    end
+    x isa Union{AbstractVector,AbstractDict} ||
+        _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) holds a $(typeof(x)) value, which glTF extras (JSON) cannot store")
+    x in ancestors &&
+        _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) has a circular reference; glTF extras (JSON) require acyclic containers")
+    # Track only the current path. The same container may appear at multiple keys.
+    push!(ancestors, x)
+    if x isa AbstractVector
+        for v in x
+            _gltfx_check_json_data(v, obj, ancestors)
+        end
+    else
         for (k, v) in x
             k isa AbstractString ||
                 _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) has a $(typeof(k)) key; glTF extras (JSON) keys are strings")
-            _gltfx_check_json_data(v, obj)
+            _gltfx_check_json_data(v, obj, ancestors)
         end
-        return nothing
     end
-    _gltfx_error("the user_data of $(nameof(typeof(obj))) $(repr(obj.name)) holds a $(typeof(x)) value, which glTF extras (JSON) cannot store")
+    delete!(ancestors, x)
+    return nothing
 end
 
 _gltfx_json(io::IO, ::Nothing) = print(io, "null")
@@ -18347,8 +18358,9 @@ end
 _gltfx_json(io::IO, x::Bool) = print(io, x ? "true" : "false")
 _gltfx_json(io::IO, x::Integer) = print(io, x)
 function _gltfx_json(io::IO, x::AbstractFloat)
-    isfinite(x) || _gltfx_error("JSON numbers must be finite, got $x")
-    print(io, repr(Float64(x)))
+    value = Float64(x)
+    isfinite(value) || _gltfx_error("JSON numbers must be finite, got $x")
+    print(io, repr(value))
 end
 function _gltfx_json(io::IO, x::AbstractVector)
     print(io, '[')

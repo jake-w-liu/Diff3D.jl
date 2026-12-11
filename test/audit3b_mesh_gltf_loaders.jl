@@ -763,6 +763,39 @@ end
     @test only(o for o in _a3b_objects(load_gltf(out)) if o isa Group).name == "a\"b\\c\nd\u01"
 end
 
+@testset "glTF extras require finite numbers and acyclic containers" begin
+    mktempdir() do dir
+        node = Group(; name="metadata")
+        data = object_user_data(node)
+        shared = Any[big"1.5", floatmax(Float64), nextfloat(0.0)]
+        data["shared"] = Any[shared, shared]
+        vector_cycle = Any[]
+        push!(vector_cycle, vector_cycle)
+        dict_cycle = Dict{String,Any}()
+        dict_cycle["back"] = Any[dict_cycle]
+
+        for (ext, load) in (("gltf", load_gltf), ("glb", load_glb))
+            path = joinpath(dir, "metadata.$ext")
+            @test save_gltf(path, node) == path
+            original = read(path)
+            loaded = only(load(path).children)
+            @test object_user_data(loaded)["shared"] == [Float64.(shared), Float64.(shared)]
+
+            for invalid in (big"1e1000", big(10)^1000, Inf, NaN)
+                data["invalid"] = invalid
+                @test_throws "numbers must be finite Float64 values" save_gltf(path, node)
+                @test read(path) == original
+            end
+            for invalid in (data, vector_cycle, dict_cycle)
+                data["invalid"] = invalid
+                @test_throws "circular reference" save_gltf(path, node)
+                @test read(path) == original
+            end
+            delete!(data, "invalid")
+        end
+    end
+end
+
 @testset "glTF export round-trips complete draw entries and finite normal directions" begin
     mktempdir() do dir
         positions = [0.0, 0, 0, 1, 0, 0, 0, 1, 0]
