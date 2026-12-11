@@ -22,6 +22,24 @@ end
 mod_rand(r, n, scale) = [Float64(Float32(r() * scale)) for _ in 1:n]
 mod_sha32(data) = bytes2hex(sha256(reinterpret(UInt8, Float32.(collect(data)))))
 
+@testset "Tessellation keeps the longest edge at extreme scales" begin
+    for scale in (1e200, 1e-200, 64nextfloat(0.0))
+        positions = [0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale / 4, 0.0]
+        geo = BufferGeometry(positions, Float64[], Float64[], [1, 2, 3], 3, 1)
+        out = tessellate_geometry(geo; max_edge_length=0.75scale, max_iterations=1)
+        @test out.n_faces == 2
+        @test out.positions[7:9] == [scale / 2, scale / 8, 0.0]
+    end
+    scale = 1.2e308
+    positions = [-scale, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 4e307, 0.0]
+    geo = BufferGeometry(positions, Float64[], Float64[], [1, 2, 3], 3, 1)
+    out = tessellate_geometry(geo; max_edge_length=1.3e308, max_iterations=1)
+    @test out.n_faces == 2
+    @test all(isfinite, out.positions)
+    @test all(iszero, out.positions[4:6])
+    @test tessellate_geometry(geo; max_edge_length=Inf).positions == positions
+end
+
 @testset "tessellate_geometry matches TessellateModifier.js" begin
     # Case A: indexed geometry with position, normal, color, uv and uv1 (`:uv2`).
     r = ModXorshift(1234)
@@ -571,6 +589,31 @@ end
     mc3 = Diff3D.MarchingCubes(8)
     Diff3D.marching_cubes_add_ball!(mc3, 0.5, 0.5, 0.5, 0.01, 0)
     @test all(isfinite, mc3.field) && all(isfinite, mc3.palette)
+end
+
+@testset "marching_cubes handles finite extremes" begin
+    for (magnitude, spacing_x) in ((1e308, 1.0), (1e200, 1.0), (1e-200, 1.0), (1.0, 1e-308))
+        field = [i == 1 ? -magnitude : magnitude for i in 1:2, j in 1:2, k in 1:2]
+        surface = marching_cubes(field, 0.0; spacing=Vec3(spacing_x, 1.0, 1.0))
+        @test length(surface.vertices) == 4
+        @test all(v -> v.x == spacing_x / 2, surface.vertices)
+        @test all(n -> n.x == -1 && iszero(n.y) && iszero(n.z), surface.normals)
+    end
+
+    field = [Float64(i - 1) for i in 1:3, j in 1:2, k in 1:2]
+    surface = marching_cubes(field, 1.8; origin=Vec3(-1e308, 0.0, 0.0),
+                             spacing=Vec3(1e308, 1.0, 1.0))
+    @test all(v -> isapprox(v.x, 8e307; rtol=2eps(Float64)), surface.vertices)
+
+    huge = [i == 1 ? -1e308 : 1e308 for i in 1:2, j in 1:2, k in 1:2]
+    dx = ForwardDiff.derivative(level -> marching_cubes(huge, level).vertices[1].x, 0.0)
+    @test isapprox(dx, 5e-309; atol=nextfloat(0.0), rtol=0)
+
+    offset = Int64(1) << 54
+    integers = [offset + (i == 1 ? 3 : 9) for i in 1:2, j in 1:2, k in 1:2]
+    surface = marching_cubes(integers, Float64(offset + 4))
+    @test all(v -> v.x == 1 / 6, surface.vertices)
+    @test all(n -> n.x == -1 && iszero(n.y) && iszero(n.z), surface.normals)
 end
 
 @testset "marching_cubes on a sampled field is differentiable" begin

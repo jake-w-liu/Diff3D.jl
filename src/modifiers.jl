@@ -103,6 +103,40 @@ end
     return dx * dx + dy * dy + dz * dz
 end
 
+@noinline function _tessellate_scaled_edges(buf, a, b, c, max_edge)
+    point(i) = @inbounds Vec3(buf[i + 1], buf[i + 2], buf[i + 3])
+    p, q, r = point(a), point(b), point(c)
+    pq, qr, pr = q - p, r - q, r - p
+    scale = max(max_edge, _vec3_max_abs(pq), _vec3_max_abs(qr), _vec3_max_abs(pr))
+    iszero(scale) && return (0.0, 0.0, 0.0, 0.0)
+    if !isfinite(scale)
+        scale = max(max_edge, _vec3_max_abs(p), _vec3_max_abs(q), _vec3_max_abs(r))
+    end
+    # Use the same scale for the edge ordering and the length threshold.
+    return _squared_length(_difference_divided_by(p, q, pq, scale)),
+           _squared_length(_difference_divided_by(q, r, qr, scale)),
+           _squared_length(_difference_divided_by(p, r, pr, scale)),
+           (max_edge / scale)^2
+end
+
+@inline function _tessellate_longest(dab, dbc, dac)
+    dab >= dbc && dab >= dac && return dab, 0x01
+    return dbc >= dac ? (dbc, 0x02) : (dac, 0x03)
+end
+
+@inline function _tessellate_split_edge(buf, a, b, c, max_edge, max_sq, normal_threshold)
+    dab = _tessellate_distance_squared(buf, a, b)
+    dbc = _tessellate_distance_squared(buf, b, c)
+    dac = _tessellate_distance_squared(buf, a, c)
+    longest, edge = _tessellate_longest(dab, dbc, dac)
+    if normal_threshold && longest < Inf
+        return longest > max_sq ? edge : 0x00
+    end
+    dab, dbc, dac, threshold = _tessellate_scaled_edges(buf, a, b, c, max_edge)
+    longest, edge = _tessellate_longest(dab, dbc, dac)
+    return longest > threshold ? edge : 0x00
+end
+
 @inline function _tessellate_copy!(dst::Vector{Float64}, w::Int, src::Vector{Float64},
                                    p::Int, stride::Int)
     @inbounds for k in 1:stride
@@ -115,44 +149,44 @@ end
 @inline function _tessellate_mid!(dst::Vector{Float64}, w::Int, src::Vector{Float64},
                                   p::Int, q::Int, stride::Int)
     @inbounds for k in 1:stride
-        a = src[p + k]
-        dst[w + k] = a + (src[q + k] - a) * 0.5
+        a, b = src[p + k], src[q + k]
+        delta = b - a
+        dst[w + k] = isfinite(delta) ? fma(0.5, delta, a) : _stable_midpoint(a, b)
     end
     return w + stride
 end
 
 # TessellateModifier.js:224-301 (the iteration loop), on interleaved records.
-function _tessellate_iterate(src::Vector{Float64}, stride::Int, max_sq::Float64,
+function _tessellate_iterate(src::Vector{Float64}, stride::Int, max_edge::Float64,
                              max_iterations::Int)
+    isinf(max_edge) && return src
+    max_sq = max_edge * max_edge
+    normal_threshold = floatmin(Float64) <= max_sq < Inf
     dst = Float64[]
+    split_edges = UInt8[]
     tri = 3stride
-    iteration = 0
-    tessellating = true
-    while tessellating && iteration < max_iterations
-        iteration += 1
-        tessellating = false
+    for _ in 1:max_iterations
         n_tri = length(src) ÷ tri
+        resize!(split_edges, n_tri)
         splits = 0
         @inbounds for t in 0:(n_tri - 1)
             a = t * tri
             b = a + stride
             c = b + stride
-            (_tessellate_distance_squared(src, a, b) > max_sq ||
-             _tessellate_distance_squared(src, b, c) > max_sq ||
-             _tessellate_distance_squared(src, a, c) > max_sq) && (splits += 1)
+            edge = _tessellate_split_edge(src, a, b, c, max_edge, max_sq, normal_threshold)
+            split_edges[t + 1] = edge
+            splits += edge != 0x00
         end
+        splits == 0 && break
         resize!(dst, _geometry_checked_mul(n_tri + splits, tri, "tessellate_geometry output"))
         w = 0
         @inbounds for t in 0:(n_tri - 1)
             a = t * tri
             b = a + stride
             c = b + stride
-            dab = _tessellate_distance_squared(src, a, b)
-            dbc = _tessellate_distance_squared(src, b, c)
-            dac = _tessellate_distance_squared(src, a, c)
-            if dab > max_sq || dbc > max_sq || dac > max_sq
-                tessellating = true
-                if dab >= dbc && dab >= dac
+            edge = split_edges[t + 1]
+            if edge != 0x00
+                if edge == 0x01
                     # addTriangle(0, 3, 2); addTriangle(3, 1, 2) with m = lerp(a, b).
                     w = _tessellate_copy!(dst, w, src, a, stride)
                     m = w
@@ -161,7 +195,7 @@ function _tessellate_iterate(src::Vector{Float64}, stride::Int, max_sq::Float64,
                     w = _tessellate_copy!(dst, w, dst, m, stride)
                     w = _tessellate_copy!(dst, w, src, b, stride)
                     w = _tessellate_copy!(dst, w, src, c, stride)
-                elseif dbc >= dab && dbc >= dac
+                elseif edge == 0x02
                     # addTriangle(0, 1, 3); addTriangle(3, 2, 0) with m = lerp(b, c).
                     w = _tessellate_copy!(dst, w, src, a, stride)
                     w = _tessellate_copy!(dst, w, src, b, stride)
@@ -252,8 +286,7 @@ function tessellate_geometry(geo::BufferGeometry; max_edge_length::Real=0.1,
     stride = 3 + 3 * (normals !== nothing) + 3 * (colors !== nothing) +
              2 * (uvs !== nothing) + 2 * (uv1s !== nothing)
     buf = isempty(corners) ? Float64[] : _tessellate_gather(corners, sources, stride)
-    # three.js compares squared distances with maxEdgeLength * maxEdgeLength.
-    buf = _tessellate_iterate(buf, stride, edge * edge, iterations)
+    buf = _tessellate_iterate(buf, stride, edge, iterations)
     n = length(buf) ÷ stride
     offset = 3
     out_normals = Float64[]
@@ -2239,21 +2272,100 @@ const _MC_CORNERS = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
 const _MC_EDGES = ((0, 1), (1, 2), (3, 2), (0, 3), (4, 5), (5, 6), (7, 6), (4, 7),
                    (0, 4), (1, 5), (2, 6), (3, 7))
 
+_mc_wide_type(::Type) = BigFloat
+_mc_wide_type(::Type{ForwardDiff.Dual{Tag,T,N}}) where {Tag,T,N} =
+    ForwardDiff.Dual{Tag,_mc_wide_type(T),N}
+
+@inline _mc_rounded_integer(a, converted) = false
+@inline _mc_rounded_integer(a::Integer, converted) = a != _primal_value(converted)
+
+@noinline function _mc_wide_difference(a, b, ::Type{T}) where {T}
+    W = _mc_wide_type(T)
+    return T(W(b) - W(a))
+end
+
+@inline function _mc_difference(a, b, ::Type{T}) where {T}
+    af, bf = T(a), T(b)
+    if _mc_rounded_integer(a, af) || _mc_rounded_integer(b, bf)
+        return _mc_wide_difference(a, b, T)
+    end
+    return bf - af
+end
+
 @inline function _mc_gradient(field::AbstractArray{<:Real,3}, i::Int, j::Int, k::Int,
                               ::Type{T}) where {T}
     nx, ny, nz = size(field)
     @inbounds begin
-        gx = i == 1 ? T(field[2, j, k]) - T(field[1, j, k]) :
-             i == nx ? T(field[nx, j, k]) - T(field[nx - 1, j, k]) :
-             (T(field[i + 1, j, k]) - T(field[i - 1, j, k])) / 2
-        gy = j == 1 ? T(field[i, 2, k]) - T(field[i, 1, k]) :
-             j == ny ? T(field[i, ny, k]) - T(field[i, ny - 1, k]) :
-             (T(field[i, j + 1, k]) - T(field[i, j - 1, k])) / 2
-        gz = k == 1 ? T(field[i, j, 2]) - T(field[i, j, 1]) :
-             k == nz ? T(field[i, j, nz]) - T(field[i, j, nz - 1]) :
-             (T(field[i, j, k + 1]) - T(field[i, j, k - 1])) / 2
+        gx = i == 1 ? _mc_difference(field[1, j, k], field[2, j, k], T) :
+             i == nx ? _mc_difference(field[nx - 1, j, k], field[nx, j, k], T) :
+             _mc_difference(field[i - 1, j, k], field[i + 1, j, k], T) / 2
+        gy = j == 1 ? _mc_difference(field[i, 1, k], field[i, 2, k], T) :
+             j == ny ? _mc_difference(field[i, ny - 1, k], field[i, ny, k], T) :
+             _mc_difference(field[i, j - 1, k], field[i, j + 1, k], T) / 2
+        gz = k == 1 ? _mc_difference(field[i, j, 1], field[i, j, 2], T) :
+             k == nz ? _mc_difference(field[i, j, nz - 1], field[i, j, nz], T) :
+             _mc_difference(field[i, j, k - 1], field[i, j, k + 1], T) / 2
     end
     return gx, gy, gz
+end
+
+@noinline function _mc_wide_crossing(a, b, iso::T) where {T}
+    W = _mc_wide_type(T)
+    af, bf = W(a), W(b)
+    return T((W(iso) - af) / (bf - af))
+end
+
+@inline function _mc_crossing(a, b, iso::T) where {T}
+    af, bf = T(a), T(b)
+    difference = bf - af
+    magnitude = _primal_value(difference)
+    if isfinite(magnitude) && !iszero(magnitude) &&
+        !(_mc_rounded_integer(a, af) || _mc_rounded_integer(b, bf))
+        return (iso - af) / difference
+    end
+    return _mc_wide_crossing(a, b, iso)
+end
+
+@inline function _mc_world_coordinate(origin::T, spacing::T, offset::T) where {T}
+    result = origin + spacing * offset
+    isfinite(_primal_value(result)) && return result
+    # The product can overflow before addition to an opposite-signed origin.
+    T <: AbstractFloat && return fma(spacing, offset, origin)
+    W = _mc_wide_type(T)
+    return T(W(origin) + W(spacing) * W(offset))
+end
+
+@inline function _mc_edge_gradient(field, a, b, mu, spacing::Vec3{T}) where {T}
+    g1 = _mc_gradient(field, a..., T)
+    g2 = _mc_gradient(field, b..., T)
+    return Vec3(-(g1[1] + (g2[1] - g1[1]) * mu) / spacing.x,
+                -(g1[2] + (g2[2] - g1[2]) * mu) / spacing.y,
+                -(g1[3] + (g2[3] - g1[3]) * mu) / spacing.z)
+end
+
+@noinline function _mc_wide_normal(field, a, b, iso::T, spacing) where {T}
+    # Widen the stencil before any subtraction or division by spacing.
+    W = _mc_wide_type(T)
+    wide_spacing = Vec3(W(spacing.x), W(spacing.y), W(spacing.z))
+    mu = _mc_crossing(field[a...], field[b...], W(iso))
+    gradient = _mc_edge_gradient(field, a, b, mu, wide_spacing)
+    length_squared = _squared_length(gradient)
+    iszero(_primal_value(length_squared)) && return Vec3{T}(zero(T), zero(T), zero(T))
+    return convert(Vec3{T}, gradient / sqrt(length_squared))
+end
+
+@inline function _mc_edge_normal(field, a, b, iso::T, mu, spacing) where {T}
+    gradient = _mc_edge_gradient(field, a, b, mu, spacing)
+    length_squared = _squared_length(gradient)
+    magnitude = _primal_value(length_squared)
+    if isfinite(magnitude) && !iszero(magnitude) &&
+        !(magnitude isa Base.IEEEFloat && issubnormal(magnitude))
+        return gradient / sqrt(length_squared)
+    elseif T <: AbstractFloat
+        scale = _vec3_max_abs(gradient)
+        isfinite(scale) && !iszero(scale) && return normalize(gradient)
+    end
+    return _mc_wide_normal(field, a, b, iso, spacing)
 end
 
 function _marching_cubes_kernel(field::AbstractArray{<:Real,3}, iso::T, origin::Vec3{T},
@@ -2296,20 +2408,11 @@ function _marching_cubes_kernel(field::AbstractArray{<:Real,3}, iso::T, origin::
                 layer = a[3] - k + 1
                 slot = @inbounds edge_vertex[axis, a[1], a[2], layer]
                 if slot == 0
-                    f1 = T(field[a[1], a[2], a[3]])
-                    f2 = T(field[b[1], b[2], b[3]])
-                    mu = (iso - f1) / (f2 - f1)
-                    p = Vec3{T}(origin.x + spacing.x * (a[1] - 1 + (axis == 1 ? mu : zero(T))),
-                                origin.y + spacing.y * (a[2] - 1 + (axis == 2 ? mu : zero(T))),
-                                origin.z + spacing.z * (a[3] - 1 + (axis == 3 ? mu : zero(T))))
-                    g1 = _mc_gradient(field, a[1], a[2], a[3], T)
-                    g2 = _mc_gradient(field, b[1], b[2], b[3], T)
-                    gx = -(g1[1] + (g2[1] - g1[1]) * mu) / spacing.x
-                    gy = -(g1[2] + (g2[2] - g1[2]) * mu) / spacing.y
-                    gz = -(g1[3] + (g2[3] - g1[3]) * mu) / spacing.z
-                    len = sqrt(gx * gx + gy * gy + gz * gz)
-                    n = iszero(len) ? Vec3{T}(zero(T), zero(T), zero(T)) :
-                        Vec3{T}(gx / len, gy / len, gz / len)
+                    mu = _mc_crossing(field[a...], field[b...], iso)
+                    p = Vec3{T}(_mc_world_coordinate(origin.x, spacing.x, a[1] - 1 + (axis == 1 ? mu : zero(T))),
+                                _mc_world_coordinate(origin.y, spacing.y, a[2] - 1 + (axis == 2 ? mu : zero(T))),
+                                _mc_world_coordinate(origin.z, spacing.z, a[3] - 1 + (axis == 3 ? mu : zero(T))))
+                    n = _mc_edge_normal(field, a, b, iso, mu, spacing)
                     push!(vertices, p)
                     push!(normals, n)
                     slot = length(vertices)
