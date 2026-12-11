@@ -1139,6 +1139,59 @@ end
     end
 end
 
+struct _CodecShiftedImage{T,N} <: AbstractArray{T,N}
+    data::Array{T,N}
+    origin::NTuple{N,Int}
+end
+
+Base.size(img::_CodecShiftedImage) = size(img.data)
+function Base.axes(img::_CodecShiftedImage{T,N}) where {T,N}
+    return ntuple(i -> Base.IdentityUnitRange(range(img.origin[i]; length=size(img, i))), N)
+end
+
+@inline function Base.getindex(img::_CodecShiftedImage{T,N}, index::Vararg{Int,N}) where {T,N}
+    @boundscheck checkbounds(img, index...)
+    parent_index = ntuple(i -> index[i] - img.origin[i] + 1, N)
+    return img.data[parent_index...]
+end
+
+@testset "Image output uses the actual input axes" begin
+    grayscale = reshape(collect(range(0.0, 1.0; length=6)), 2, 3)
+    rgba = reshape(UInt8.(0:23), 2, 3, 4)
+    shifted_gray = _CodecShiftedImage(grayscale, (-3, 6))
+    shifted_rgba = _CodecShiftedImage(rgba, (-3, 6, 11))
+    gray_alpha = cat(grayscale, 1 .- grayscale; dims=3)
+    shifted_gray_alpha = _CodecShiftedImage(gray_alpha, (-3, 6, 11))
+    gray16 = reshape(grayscale, 2, 3, 1)
+    shifted_gray16 = _CodecShiftedImage(gray16, (-3, 6, 11))
+    mktempdir() do directory
+        for (writer, ordinary, shifted) in (
+            (save_png, grayscale, shifted_gray),
+            (save_png, rgba, shifted_rgba),
+            (save_png, gray_alpha, shifted_gray_alpha),
+            (save_png_rgba, rgba, shifted_rgba),
+            (save_png16, grayscale, shifted_gray),
+            (save_png16, gray16, shifted_gray16),
+            (save_pdf, grayscale, shifted_gray),
+            (save_pdf, rgba, shifted_rgba),
+        )
+            expected = writer(joinpath(directory, "ordinary"), ordinary)
+            actual = writer(joinpath(directory, "shifted"), shifted)
+            @test read(actual) == read(expected)
+        end
+    end
+    for (ordinary, shifted) in ((grayscale, shifted_gray), (rgba, shifted_rgba),
+                                (gray_alpha, shifted_gray_alpha))
+        @test Diff3D.image_to_uint8(shifted) == Diff3D.image_to_uint8(ordinary)
+    end
+    normalized = Float64.(rgba) ./ 255
+    shifted_normalized = _CodecShiftedImage(normalized, (-3, 6, 11))
+    for flip_rows in (false, true)
+        @test Diff3D._png_encode_bytes(shifted_normalized; flip_rows) ==
+              Diff3D._png_encode_bytes(normalized; flip_rows)
+    end
+end
+
 @testset "DEFLATE encoder round-trips through inflate" begin
     for d in _sv_inputs()
         z = Diff3D._zlib_deflate(d)

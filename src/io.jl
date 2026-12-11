@@ -154,20 +154,20 @@ function image_to_uint8(img::AbstractArray)
     eltype(img) === UInt8 && C == 3 && !isgray2d && return img
     isu8 = eltype(img) === UInt8
     out = Array{UInt8}(undef, H, W, 3)
+    rows = enumerate(axes(img, 1))
+    columns = enumerate(axes(img, 2))
+    first_channel = isgray2d ? 1 : firstindex(img, 3)
     if isgray2d
-        @inbounds for c in 1:3, j in 1:W, i in 1:H
-            v = img[i, j]
-            out[i, j, c] = isu8 ? UInt8(v) : round(UInt8, _clamp01(v) * 255)
+        @inbounds for c in 1:3, (j, col) in columns, (i, row) in rows
+            out[i, j, c] = _png_u8(img[row, col], isu8)
         end
     elseif C >= 3
-        @inbounds for c in 1:3, j in 1:W, i in 1:H
-            v = img[i, j, c]
-            out[i, j, c] = isu8 ? UInt8(v) : round(UInt8, _clamp01(v) * 255)
+        @inbounds for c in 1:3, (j, col) in columns, (i, row) in rows
+            out[i, j, c] = _png_u8(img[row, col, first_channel + (c - 1)], isu8)
         end
     else
-        @inbounds for c in 1:3, j in 1:W, i in 1:H
-            v = img[i, j, 1]     # broadcast channel 1 for <3-channel grayscale input
-            out[i, j, c] = isu8 ? UInt8(v) : round(UInt8, _clamp01(v) * 255)
+        @inbounds for c in 1:3, (j, col) in columns, (i, row) in rows
+            out[i, j, c] = _png_u8(img[row, col, first_channel], isu8)
         end
     end
     return out
@@ -349,47 +349,16 @@ end
 @inline _png_u8(v, isu8::Bool) =
     isu8 ? UInt8(v) : round(UInt8, _clamp01(v) * 255)
 
-function _png_fill_rgb_scanline!(line::Vector{UInt8}, img::AbstractArray,
-                                 row::Int, width::Int, channels::Int,
-                                 isgray2d::Bool, isu8::Bool)
-    line[1] = 0x00
-    k = 2
-    if isgray2d
-        @inbounds for col in 1:width
-            px = _png_u8(img[row, col], isu8)
-            line[k] = px
-            line[k + 1] = px
-            line[k + 2] = px
-            k += 3
-        end
-    elseif channels >= 3
-        @inbounds for col in 1:width
-            line[k] = _png_u8(img[row, col, 1], isu8)
-            line[k + 1] = _png_u8(img[row, col, 2], isu8)
-            line[k + 2] = _png_u8(img[row, col, 3], isu8)
-            k += 3
-        end
-    else
-        @inbounds for col in 1:width
-            px = _png_u8(img[row, col, 1], isu8)
-            line[k] = px
-            line[k + 1] = px
-            line[k + 2] = px
-            k += 3
-        end
-    end
-    return line
-end
-
 function _png_fill_rgba_scanline!(line::Vector{UInt8}, img::AbstractArray,
-                                  row::Int, width::Int, isu8::Bool)
+                                  row::Int, isu8::Bool)
     line[1] = 0x00
     k = 2
-    @inbounds for col in 1:width
-        line[k] = _png_u8(img[row, col, 1], isu8)
-        line[k + 1] = _png_u8(img[row, col, 2], isu8)
-        line[k + 2] = _png_u8(img[row, col, 3], isu8)
-        line[k + 3] = _png_u8(img[row, col, 4], isu8)
+    c = firstindex(img, 3)
+    @inbounds for col in axes(img, 2)
+        line[k] = _png_u8(img[row, col, c], isu8)
+        line[k + 1] = _png_u8(img[row, col, c + 1], isu8)
+        line[k + 2] = _png_u8(img[row, col, c + 2], isu8)
+        line[k + 3] = _png_u8(img[row, col, c + 3], isu8)
         k += 4
     end
     return line
@@ -398,18 +367,19 @@ end
 @inline _png_u16(v) = round(UInt16, _clamp01(v) * 65535)
 
 function _png_fill_gray16_scanline!(line::Vector{UInt8}, img::AbstractArray,
-                                    row::Int, width::Int, isgray3d::Bool)
+                                    row::Int, isgray3d::Bool)
     line[1] = 0x00
     k = 2
     if isgray3d
-        @inbounds for col in 1:width
-            v = _png_u16(img[row, col, 1])
+        c = firstindex(img, 3)
+        @inbounds for col in axes(img, 2)
+            v = _png_u16(img[row, col, c])
             line[k] = UInt8(v >> 8)
             line[k + 1] = UInt8(v & 0xff)
             k += 2
         end
     else
-        @inbounds for col in 1:width
+        @inbounds for col in axes(img, 2)
             v = _png_u16(img[row, col])
             line[k] = UInt8(v >> 8)
             line[k + 1] = UInt8(v & 0xff)
@@ -474,7 +444,9 @@ function _png_write_idat_rgb(io::IO, img::AbstractArray, height::Int, width::Int
                              channels::Int, isgray2d::Bool, isu8::Bool)
     line = Vector{UInt8}(undef, 1 + width * 3)
     return _png_write_idat_scanlines(io, height, line) do dst, row
-        _png_fill_rgb_scanline!(dst, img, row, width, channels, isgray2d, isu8)
+        dst[1] = 0x00
+        src = firstindex(img, 1) + (row - 1)
+        _fill_rgb_u8_row!(dst, img, src, channels, isgray2d, isu8, 2)
     end
 end
 
@@ -482,7 +454,8 @@ function _png_write_idat_rgba(io::IO, img::AbstractArray, height::Int,
                               width::Int, isu8::Bool)
     line = Vector{UInt8}(undef, 1 + width * 4)
     return _png_write_idat_scanlines(io, height, line) do dst, row
-        _png_fill_rgba_scanline!(dst, img, row, width, isu8)
+        src = firstindex(img, 1) + (row - 1)
+        _png_fill_rgba_scanline!(dst, img, src, isu8)
     end
 end
 
@@ -490,7 +463,8 @@ function _png_write_idat_gray16(io::IO, img::AbstractArray, height::Int,
                                 width::Int, isgray3d::Bool)
     line = Vector{UInt8}(undef, 1 + width * 2)
     return _png_write_idat_scanlines(io, height, line) do dst, row
-        _png_fill_gray16_scanline!(dst, img, row, width, isgray3d)
+        src = firstindex(img, 1) + (row - 1)
+        _png_fill_gray16_scanline!(dst, img, src, isgray3d)
     end
 end
 
@@ -517,10 +491,10 @@ function _png_encode_bytes(img::AbstractArray{<:Real,3}; flip_rows::Bool=false)
     _png_write_ihdr_chunk(io, W, H, 0x08, color_type)
     line = Vector{UInt8}(undef, scanline_size)
     _png_write_idat_scanlines(io, H, line) do dst, row
-        src = flip_rows ? H - row + 1 : row
+        src = flip_rows ? lastindex(img, 1) - (row - 1) : firstindex(img, 1) + (row - 1)
         dst[1] = 0x00
         k = 2
-        @inbounds for col in 1:W, c in 1:C
+        @inbounds for col in axes(img, 2), c in axes(img, 3)
             dst[k] = round(UInt8, img[src, col, c] * 255)
             k += 1
         end
@@ -531,11 +505,10 @@ function _png_encode_bytes(img::AbstractArray{<:Real,3}; flip_rows::Bool=false)
 end
 
 function _fill_rgb_u8_row!(rowbuf::Vector{UInt8}, img::AbstractArray,
-                            row::Int, width::Int, channels::Int,
-                            isgray2d::Bool, isu8::Bool)
-    k = 1
+                            row::Int, channels::Int,
+                            isgray2d::Bool, isu8::Bool, k::Int=1)
     if isgray2d
-        @inbounds for col in 1:width
+        @inbounds for col in axes(img, 2)
             px = _png_u8(img[row, col], isu8)
             rowbuf[k] = px
             rowbuf[k + 1] = px
@@ -543,15 +516,17 @@ function _fill_rgb_u8_row!(rowbuf::Vector{UInt8}, img::AbstractArray,
             k += 3
         end
     elseif channels >= 3
-        @inbounds for col in 1:width
-            rowbuf[k] = _png_u8(img[row, col, 1], isu8)
-            rowbuf[k + 1] = _png_u8(img[row, col, 2], isu8)
-            rowbuf[k + 2] = _png_u8(img[row, col, 3], isu8)
+        c = firstindex(img, 3)
+        @inbounds for col in axes(img, 2)
+            rowbuf[k] = _png_u8(img[row, col, c], isu8)
+            rowbuf[k + 1] = _png_u8(img[row, col, c + 1], isu8)
+            rowbuf[k + 2] = _png_u8(img[row, col, c + 2], isu8)
             k += 3
         end
     else
-        @inbounds for col in 1:width
-            px = _png_u8(img[row, col, 1], isu8)
+        c = firstindex(img, 3)
+        @inbounds for col in axes(img, 2)
+            px = _png_u8(img[row, col, c], isu8)
             rowbuf[k] = px
             rowbuf[k + 1] = px
             rowbuf[k + 2] = px
@@ -565,8 +540,9 @@ function _write_rgb_u8_stream(io::IO, img::AbstractArray, height::Int,
                                width::Int, channels::Int, isgray2d::Bool,
                                isu8::Bool)
     rowbuf = Vector{UInt8}(undef, 3 * width)
-    for row in 1:height
-        _fill_rgb_u8_row!(rowbuf, img, row, width, channels, isgray2d, isu8)
+    first_row = firstindex(img, 1)
+    for row in first_row:(first_row + (height - 1))
+        _fill_rgb_u8_row!(rowbuf, img, row, channels, isgray2d, isu8)
         write(io, rowbuf)
     end
     return nothing
