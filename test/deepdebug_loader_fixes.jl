@@ -1,4 +1,5 @@
 using Test, Diff3D
+using Base64: base64encode
 
 # Regression tests for the loader issues found by the real-file audit
 # (three.js r186 examples/jsm/loaders as the oracle). Every fixture is built
@@ -149,7 +150,7 @@ _ldf_3ds(map, bump) = _ldf_tds(0x4D4D, _ldf_tds(0x3D3D, _ldf_tds(0xAFFF,
 function _ldf_gltf(images)
     positions = Float32[0, 0, 0, 1, 0, 0, 0, 1, 0]
     bytes = reinterpret(UInt8, positions)
-    buffer = "data:application/octet-stream;base64," * Diff3D._gltfx_base64(collect(bytes))
+    buffer = "data:application/octet-stream;base64," * base64encode(bytes)
     tex(i) = Dict("index" => i)
     return sprint(Diff3D._gltfx_json, Dict(
         "asset" => Dict("version" => "2.0"),
@@ -594,7 +595,7 @@ function _ldf_gltf_doc(arrays, extra)
         push!(accessors, acc)
     end
     doc = Dict{String,Any}("asset" => Dict("version" => "2.0"),
-        "buffers" => [Dict("uri" => "data:application/octet-stream;base64," * Diff3D._gltfx_base64(bytes),
+        "buffers" => [Dict("uri" => "data:application/octet-stream;base64," * base64encode(bytes),
                            "byteLength" => length(bytes))],
         "bufferViews" => views, "accessors" => accessors, "scenes" => [Dict("nodes" => [0])], "scene" => 0)
     return sprint(Diff3D._gltfx_json, merge(doc, extra))

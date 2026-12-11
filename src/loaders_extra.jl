@@ -17122,7 +17122,7 @@ function _gltfx_image!(w::_GLTFExportWriter, tex::Texture, what::String)
     if w.binary
         def["bufferView"] = _gltfx_buffer_view!(w, bytes, nothing)
     else
-        def["uri"] = "data:image/png;base64," * _gltfx_base64(bytes)
+        def["uri"] = _gltfx_base64_uri("data:image/png;base64,", bytes)
     end
     push!(w.images, def)
     idx = length(w.images) - 1
@@ -18342,6 +18342,11 @@ _gltfx_json(io::IO, ::Nothing) = print(io, "null")
 function _gltfx_json(io::IO, x::AbstractString)
     isvalid(x) || _gltfx_error("strings must be valid UTF-8")
     print(io, '"')
+    # Embedded base64 buffers are large UTF-8 strings with no characters to escape.
+    if x isa String && !any(b -> b < 0x20 || b == 0x22 || b == 0x5c, codeunits(x))
+        write(io, x)
+        return print(io, '"')
+    end
     for c in x
         if c == '"'
             print(io, "\\\"")
@@ -18383,9 +18388,11 @@ end
 
 const _GLTFX_BASE64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-function _gltfx_base64(bytes::Vector{UInt8})
-    out = Vector{UInt8}(undef, 4 * cld(length(bytes), 3))
-    j = 1
+function _gltfx_base64_uri(prefix::String, bytes::Vector{UInt8})
+    prefix_size = ncodeunits(prefix)
+    out = Vector{UInt8}(undef, prefix_size + 4 * cld(length(bytes), 3))
+    copyto!(out, 1, codeunits(prefix), 1, prefix_size)
+    j = prefix_size + 1
     for i in 1:3:length(bytes)
         has2 = i + 1 <= length(bytes)
         has3 = i + 2 <= length(bytes)
@@ -18547,7 +18554,7 @@ function save_gltf(path::AbstractString, object::AbstractObject3D;
     else
         if !isempty(bin)
             doc["buffers"][1]["uri"] =
-                "data:application/octet-stream;base64," * _gltfx_base64(bin)
+                _gltfx_base64_uri("data:application/octet-stream;base64,", bin)
         end
         io = IOBuffer()
         _gltfx_json(io, doc)
