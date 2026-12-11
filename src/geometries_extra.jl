@@ -6674,13 +6674,32 @@ end
 @inline _decal_distance(p::Vec3{Float64}, axis::Int, sgn::Float64, s::Float64) =
     sgn * _axis_component(p, axis) - s
 
+@noinline function _decal_exact_clip(p0, p1, axis, plane)
+    a = convert(Vec3{Rational{BigInt}}, p0)
+    b = convert(Vec3{Rational{BigInt}}, p1)
+    edge = b - a
+    fraction = (Rational{BigInt}(plane) - _axis_component(a, axis)) / _axis_component(edge, axis)
+    point = a + edge * fraction
+    return Vec3(_round_rational_ieee(Float64, point.x),
+                _round_rational_ieee(Float64, point.y),
+                _round_rational_ieee(Float64, point.z)), _round_rational_ieee(Float64, fraction)
+end
+
 @inline function _decal_clip(p0::Vec3{Float64}, n0::Vec3{Float64}, p1::Vec3{Float64},
                              n1::Vec3{Float64}, axis::Int, sgn::Float64, s::Float64)
     d0 = _decal_distance(p0, axis, sgn, s)
     d1 = _decal_distance(p1, axis, sgn, s)
-    s0 = d0 / (d0 - d1)
-    return (Vec3(p0.x + s0 * (p1.x - p0.x), p0.y + s0 * (p1.y - p0.y), p0.z + s0 * (p1.z - p0.z)),
-            Vec3(n0.x + s0 * (n1.x - n0.x), n0.y + s0 * (n1.y - n0.y), n0.z + s0 * (n1.z - n0.z)))
+    span = d0 - d1
+    s0 = d0 / span
+    point = Vec3(p0.x + s0 * (p1.x - p0.x), p0.y + s0 * (p1.y - p0.y), p0.z + s0 * (p1.z - p0.z))
+    plane = sgn * s
+    # A long edge can overflow its span or lose the plane coordinate during
+    # interpolation. Keep the ratio exact through the point calculation.
+    if (!isfinite(span) || !_finite_vec3(point) || abs(_axis_component(point, axis) - plane) > 8eps(s)) &&
+        _finite_vec3(p0) && _finite_vec3(p1)
+        point, s0 = _decal_exact_clip(p0, p1, axis, plane)
+    end
+    return point, Vec3(n0.x + s0 * (n1.x - n0.x), n0.y + s0 * (n1.y - n0.y), n0.z + s0 * (n1.z - n0.z))
 end
 
 function _decal_clip_plane!(out_points::Vector{Vec3{Float64}}, out_normals,

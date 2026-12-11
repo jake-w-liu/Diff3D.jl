@@ -430,6 +430,23 @@ end
     @test empty.n_vertices == 0 && isempty(empty.positions)
 end
 
+@testset "Decal clipping preserves a small projector on giant triangles" begin
+    for scale in (1e200, 1e308)
+        positions = [-scale, -scale, 0.0, scale, -scale, 0.0, 0.0, scale, 0.0]
+        geometry = BufferGeometry(positions, Float64[], Float64[], [1, 2, 3], 3, 1)
+        mesh = Mesh(geometry, MeshBasicMaterial())
+        decal = DecalGeometry(mesh, Vec3(), Euler(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 2.0))
+        @test all(value -> isfinite(value) && abs(value) <= 1.0, decal.positions)
+        @test all(value -> 0.0 <= value <= 1.0, decal.uvs)
+        area = 0.0
+        for face in 1:decal.n_faces
+            a, b, c = map(i -> get_vertex(decal, i), Diff3D.get_face(decal, face))
+            area += ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2
+        end
+        @test area ≈ 4.0
+    end
+end
+
 @testset "Curve hierarchy matches three.js" begin
     D = Diff3D
     V2(x, y) = Vec2(Float64(x), Float64(y))
