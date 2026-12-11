@@ -465,6 +465,13 @@ mutable struct _SpriteRenderState
     stamp_id::Int
 end
 
+@inline function _next_primitive_stamp!(stamp, stamp_id::Int)
+    stamp_id != typemax(Int) && return stamp_id + 1
+    # Zero is reserved for pixels that have not yet been stamped.
+    stamp === nothing || fill!(stamp, 0)
+    return 1
+end
+
 mutable struct _RenderPrimitiveFlags
     sprites::Bool
     lines::Bool
@@ -1919,7 +1926,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
         i2 = _draw_vertex_index(geo, i + 1)
         a = mat4_transform_point(wm, _geometry_vertex(geo, morphed_positions, i1))
         b = mat4_transform_point(wm, _geometry_vertex(geo, morphed_positions, i2))
-        stamp_id += 1
+        stamp_id = _next_primitive_stamp!(stamp, stamp_id)
         attributes = _line_segment_attributes(color_attribute, distance_attribute, material, i1, i2)
         _draw_segment_near_clipped!(rt, proj, view, near, a, b, col, linewidth,
                                     xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
@@ -1931,7 +1938,7 @@ function _draw_line_geometry_stamped!(rt::RenderTarget, geo, material, wm::Mat4,
         i2 = _draw_vertex_index(geo, first_entry)
         a = mat4_transform_point(wm, _geometry_vertex(geo, morphed_positions, i1))
         b = mat4_transform_point(wm, _geometry_vertex(geo, morphed_positions, i2))
-        stamp_id += 1
+        stamp_id = _next_primitive_stamp!(stamp, stamp_id)
         attributes = _line_segment_attributes(color_attribute, distance_attribute, material, i1, i2)
         _draw_segment_near_clipped!(rt, proj, view, near, a, b, col, linewidth,
                                     xlo, xhi, ylo, yhi, depth_test, depth_write, alpha,
@@ -2644,9 +2651,6 @@ end
 function _draw_primitive_object!(object::Sprite, args)
     (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
      cache, sprite_state, primitive_stamp) = args
-    fill!(primitive_stamp, 0)
-    sprite_state.stamp = primitive_stamp
-    sprite_state.stamp_id = 0
     _draw_sprite_object!(rt, object, world, camera, view, vp, W, H, clipping_planes, xlo,
                          xhi, ylo, yhi, cache, sprite_state)
     return nothing
@@ -2655,10 +2659,10 @@ end
 function _draw_primitive_object!(object::Union{LineObject,LineSegments,LineLoop}, args)
     (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
      cache, sprite_state, primitive_stamp) = args
-    fill!(primitive_stamp, 0)
-    _draw_line_object!(rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
-                       primitive_stamp, 0,
-                       cache === nothing ? nothing : cache.morph_positions)
+    sprite_state.stamp_id = _draw_line_object!(
+        rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
+        primitive_stamp, sprite_state.stamp_id,
+        cache === nothing ? nothing : cache.morph_positions)
     return nothing
 end
 
@@ -2674,9 +2678,9 @@ function _draw_primitive_object!(object::InstancedMesh, args)
     (rt, world, camera, proj, view, vp, near, W, H, clipping_planes, xlo, xhi, ylo, yhi,
      cache, sprite_state, primitive_stamp) = args
     if _instanced_line_drawable(object)
-        fill!(primitive_stamp, 0)
-        _draw_instanced_lines!(rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
-                               primitive_stamp, 0)
+        sprite_state.stamp_id = _draw_instanced_lines!(
+            rt, object, world, proj, view, near, xlo, xhi, ylo, yhi,
+            primitive_stamp, sprite_state.stamp_id)
     else
         _draw_instanced_points!(rt, object, world, camera, proj, view, near, W, H, xlo,
                                 xhi, ylo, yhi)
@@ -2713,8 +2717,8 @@ function _draw_sprite_object_material!(rt::RenderTarget, obj::Sprite, mat,
     _validate_material_parameters(mat)
     rt = _material_fog_target(rt, mat)
     _coverage_active(_fragment_ops(rt.view_state)) && _throw_alpha_to_coverage_primitive("sprite")
-    state.stamp_id += 1
-    stamp_id = state.stamp_id
+    stamp_id = _next_primitive_stamp!(state.stamp, state.stamp_id)
+    state.stamp_id = stamp_id
     tint = _material_field(mat, :color)
     tint === nothing && (tint = Color3(1.0, 1.0, 1.0))
     alpha = clamp(Float64(material_opacity(mat)), 0.0, 1.0)

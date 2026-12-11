@@ -24,6 +24,70 @@ function renderer_audit_points(positions...)
     return geometry
 end
 
+@testset "Sprites and lines keep independent stamps in a shared frame" begin
+    scene = Scene()
+    camera = renderer_audit_ortho()
+    geometry = renderer_audit_points((-0.75, 0.0, 0.0), (0.75, 0.0, 0.0))
+    red = Color3(1.0, 0.0, 0.0)
+    base = Color3(0.25, 0.0, 0.0)
+    opaque = Sprite(SpriteMaterial(color=base, transparent=false))
+    opaque.position = Vec3(0.0, 0.0, -0.5)
+    add!(scene, opaque)
+    opaque_lines = InstancedMesh(geometry, LineBasicMaterial(color=base, linewidth=3.0),
+                                 1; draw_mode=:lines)
+    opaque_lines.position = Vec3(0.0, 0.0, -0.25)
+    add!(scene, opaque_lines)
+    faded_sprite = SpriteMaterial(color=red, opacity=0.5, depth_write=false)
+    faded_line = LineBasicMaterial(color=red, linewidth=3.0, opacity=0.5, depth_write=false)
+    add!(scene, Sprite(faded_sprite))
+    add!(scene, LineObject(geometry, faded_line))
+    last_sprite = Sprite(faded_sprite)
+    last_sprite.render_order = 1.0
+    add!(scene, last_sprite)
+    add!(scene, LineSegments(geometry, faded_line))
+    add!(scene, InstancedMesh(geometry, faded_line, 2; draw_mode=:lines))
+
+    # Each transparent layer halves the remaining distance to full red.
+    expected = [1.0 - (1.0 - base.r) / 2^6, 0.0, 0.0]
+    for cache in (nothing, RenderCache())
+        target = RenderTarget(32, 32)
+        render!(target, scene, camera; cache)
+        @test target.color[16, 16, :] ≈ expected
+        color, depth = copy(target.color), copy(target.depth)
+        stamp = cache === nothing ? nothing : cache.primitive_stamp
+        render_sprites!(target, scene, camera; cache)
+        render!(target, scene, camera; cache)
+        @test target.color == color && target.depth == depth
+        if cache !== nothing
+            @test cache.primitive_stamp === stamp
+        end
+
+        center = last_sprite.center
+        last_sprite.center = Vec2(NaN, center.y)
+        @test_throws ArgumentError render!(target, scene, camera; cache)
+        @test base.r < target.color[16, 16, 1] < expected[1]
+        last_sprite.center = center
+        render!(target, scene, camera; cache)
+        @test target.color == color && target.depth == depth
+
+        resized = RenderTarget(40, 28)
+        fill!(resized.color, 0.375)
+        render!(resized, scene, camera; cache, scissor_test=true, scissor=(12, 10, 12, 8))
+        @test resized.color[14, 20, :] ≈ expected
+        @test resized.color[1, 1, :] == fill(0.375, 3)
+        if cache !== nothing
+            @test size(cache.primitive_stamp) == (28, 40)
+            @test cache.primitive_stamp !== stamp
+        end
+    end
+
+    stamp = fill(7, 2, 3)
+    @test Diff3D._next_primitive_stamp!(stamp, 7) == 8
+    @test all(==(7), stamp)
+    @test Diff3D._next_primitive_stamp!(stamp, typemax(Int)) == 1
+    @test all(iszero, stamp)
+end
+
 @testset "Primitives blend only when their material is transparent" begin
     red = Color3(1.0, 0.0, 0.0)
     rgba = zeros(1, 1, 4); rgba[:, :, 1] .= 1.0; rgba[:, :, 4] .= 0.5

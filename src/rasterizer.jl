@@ -2908,8 +2908,16 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     else
         _EMPTY_INT_STAMP
     end
-    sprite_state = cache === nothing ?
-        _SpriteRenderState(primitive_stamp, 0) : cache.sprite_state
+    # Opaque and transparent primitives share one sequence of stamp IDs for
+    # this frame, so drawing another object does not clear the whole viewport.
+    sprite_state = if cache === nothing
+        _SpriteRenderState(primitive_stamp, 0)
+    else
+        state = cache.sprite_state
+        state.stamp = primitive_stamp
+        state.stamp_id = 0
+        state
+    end
     vp = proj * view
     for order_bucket in 1:order_count
         for i in eachindex(opaque_flat)
@@ -3188,18 +3196,17 @@ function _render_transparent_pass!(rt, transparent, transparent_worlds, instance
                                 sprite_state, primitive_stamp),
                                primitives[primitive_index])
             elseif item.kind == _TRANSPARENT_INSTANCED_LINE_ITEM
-                fill!(primitive_stamp, 0)
                 primitive_index = item.object_index
                 object = primitives[primitive_index]::InstancedMesh
                 instance_index = item.instance_index
                 geo = _instanced_geometry(object)
                 _validate_indexed_geometry(geo, "render_lines!")
-                _draw_line_geometry_from_material!(
+                sprite_state.stamp_id = _draw_line_geometry_from_material!(
                     rt, geo, _instanced_material(object),
                     primitive_worlds[primitive_index] *
                     object.instance_matrices[instance_index],
                     object.draw_mode, proj, view, near,
-                    xlo, xhi, ylo, yhi, primitive_stamp, 0, nothing,
+                    xlo, xhi, ylo, yhi, primitive_stamp, sprite_state.stamp_id, nothing,
                     object.instance_colors[instance_index])
             else
                 primitive_index = item.object_index
