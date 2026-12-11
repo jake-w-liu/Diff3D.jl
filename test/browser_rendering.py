@@ -755,8 +755,12 @@ def verify_error_surface(browser, fixture_path: Path) -> None:
             gl.enable(0x1234);
             // The error flag stays set until it is read, so the viewer's own next drain must report it.
             const raisedAt=performance.now();
+            // An expensive earlier drain can schedule the next attempt past the whole
+            // observation window. Allow the same time to observe a drain once it is due.
+            const scheduledInMs=Math.max(0,nextGlErrorDrainMs-raisedAt);
             const skippedBefore=d.glErrorDrainsSkipped();
-            while(d.glErrorTotal()===before&&performance.now()-raisedAt<10000) await new Promise(r=>requestAnimationFrame(r));
+            while(d.glErrorTotal()===before&&performance.now()-raisedAt<scheduledInMs+10000)
+                await new Promise(r=>requestAnimationFrame(r));
             const reportedAfterMs=performance.now()-raisedAt, autoReported=d.glErrorTotal()!==before;
             // A saturated pipeline (frames over the drain budget) puts drains off by design;
             // the skip counter proves that, and a drain then reports what was queued.
@@ -768,7 +772,8 @@ def verify_error_surface(browser, fixture_path: Path) -> None:
             style.textContent='header,.top,.bar,#cases{display:none!important}';
             document.head.appendChild(style);
             const diag=document.getElementById('diag');
-            return {cadence, reportedAfterMs, autoReported, skipped, advanced, counted:d.glErrorTotal()-before, last:d.lastGlError(),
+            return {cadence, scheduledInMs, reportedAfterMs, autoReported, skipped, advanced,
+                    counted:d.glErrorTotal()-before, last:d.lastGlError(),
                     queued:gl.getError(), text:diag?diag.textContent:null,
                     visible:!!diag&&getComputedStyle(diag).display!=='none'&&diag.getBoundingClientRect().height>0};
         }""")
@@ -784,6 +789,64 @@ def verify_error_surface(browser, fixture_path: Path) -> None:
             or not any("synthetic start-up failure" in message for message in console_errors)):
         raise AssertionError(f"GL and start-up errors must stay reported: {result}, console {console_errors}")
     print("BROWSER_ERROR_SURFACE_OK", flush=True)
+
+
+def verify_error_drain_backoff(browser, fixture_path: Path) -> None:
+    """A costly drain delays another, and a slow due frame leaves the error queued."""
+    page = browser.new_page(viewport={"width": 320, "height": 240})
+    try:
+        # Drive the real renderer with controlled elapsed time while keeping the WebGL
+        # calls and error queue real. This also prevents unrelated frames between probes.
+        page.add_init_script("window.requestAnimationFrame = () => 0;")
+        page.goto(fixture_path.as_uri(), timeout=120000)
+        result = page.evaluate("""() => {
+            const d=window.__diff3dDebug, getError=gl.getError, drawElements=gl.drawElements;
+            const initialErrors=d.glErrorTotal(), initialSkips=d.glErrorDrainsSkipped();
+            let now=performance.now(), calls=0;
+            // 620 ms of readback at the viewer's 20× multiplier exceeds a ten-second wait.
+            const readDelay=620, readBackoff=readDelay*GL_ERROR_DRAIN_BACKOFF;
+            performance.now=()=>now;
+            gl.getError=function(){
+                const error=getError.call(this);
+                if(calls++===0) now+=readDelay;
+                return error;
+            };
+            const frameAt=at=>{ now=at; render(now); };
+            const observe=()=>({calls, errors:d.glErrorTotal()-initialErrors,
+                                skipped:d.glErrorDrainsSkipped()-initialSkips});
+            try{
+                frameAt(Math.ceil(nextGlErrorDrainMs));
+                const raisedAt=now, nextDue=nextGlErrorDrainMs;
+                gl.enable(0x1234);
+                frameAt(raisedAt+10000);
+                const waiting=observe();
+                gl.drawElements=function(...args){
+                    now+=GL_ERROR_DRAIN_FRAME_BUDGET_MS+1;
+                    return drawElements.apply(this,args);
+                };
+                frameAt(nextDue);
+                const deferred=observe(), retryInMs=nextGlErrorDrainMs-now;
+                delete gl.drawElements;
+                frameAt(nextGlErrorDrainMs);
+                return {backoffMs:nextDue-raisedAt, readBackoff, waiting, deferred, retryInMs,
+                        retryInterval:GL_ERROR_DRAIN_INTERVAL_MS, reported:observe(),
+                        last:d.lastGlError(), frames:d.renderedFrames()};
+            } finally {
+                delete performance.now;
+                delete gl.getError;
+                delete gl.drawElements;
+            }
+        }""")
+    finally:
+        page.close()
+    if (result["backoffMs"] != result["readBackoff"] or result["backoffMs"] <= 10000
+            or result["waiting"] != {"calls": 1, "errors": 0, "skipped": 0}
+            or result["deferred"] != {"calls": 1, "errors": 0, "skipped": 1}
+            or result["retryInMs"] != result["retryInterval"]
+            or result["reported"] != {"calls": 3, "errors": 1, "skipped": 1}
+            or result["last"] != 1280 or result["frames"] != 4):
+        raise AssertionError(f"WebGL error drains must resume after adaptive backoff: {result}")
+    print("BROWSER_ERROR_DRAIN_BACKOFF_OK", flush=True)
 
 
 def verify_state_reset(browser, fixture_path: Path) -> None:
@@ -1391,6 +1454,7 @@ def main() -> None:
                             verify_render_loop_recovery(
                                 browser, Path(directory) / "orbit_zoom_limits.html")
                             verify_error_surface(browser, Path(directory) / "orbit_zoom_limits.html")
+                            verify_error_drain_backoff(browser, Path(directory) / "orbit_zoom_limits.html")
                             verify_state_reset(browser, Path(directory) / "orbit_zoom_limits.html")
                             verify_frame_diagnostics(browser, Path(directory) / "orbit_zoom_limits.html")
                             checked_render_recovery = True
