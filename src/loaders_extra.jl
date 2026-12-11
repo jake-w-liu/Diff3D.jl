@@ -1925,6 +1925,7 @@ function _decode_tga(bytes::AbstractVector{UInt8})
     id_length = Int(bytes[1])
     colormap_type = Int(bytes[2])
     image_type = Int(bytes[3])
+    colormap_first = Int(bytes[4]) | (Int(bytes[5]) << 8)
     colormap_length = Int(bytes[6]) | (Int(bytes[7]) << 8)
     colormap_size = Int(bytes[8])
     width = Int(bytes[13]) | (Int(bytes[14]) << 8)
@@ -1986,7 +1987,7 @@ function _decode_tga(bytes::AbstractVector{UInt8})
         copyto!(short, 1, bytes, offset + 1, n - offset)
         short
     end
-    return _tga_rgba(pixels, width, height, pixel_size, use_grey, use_pal, palette,
+    return _tga_rgba(pixels, width, height, pixel_size, use_grey, use_pal, palette, colormap_first,
                      (flags & 0x30) >> 4)
 end
 
@@ -2033,7 +2034,8 @@ end
 # origin bits (0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right); row 1
 # of the result is the top of the image. Values are the RGBA bytes / 255.
 function _tga_rgba(pixels::AbstractVector{UInt8}, width::Int, height::Int, pixel_size::Int,
-                   use_grey::Bool, use_pal::Bool, palette::Vector{UInt8}, origin::Int)
+                   use_grey::Bool, use_pal::Bool, palette::Vector{UInt8},
+                   colormap_first::Int, origin::Int)
     img = Array{Float64}(undef, height, width, 4)
     top = origin >= 2
     right = origin == 1 || origin == 3
@@ -2049,8 +2051,10 @@ function _tga_rgba(pixels::AbstractVector{UInt8}, width::Int, height::Int, pixel
             r = gr = b = g
             a = pixel_size == 16 ? pixels[q + 1] : 0xff
         elseif use_pal
-            k = 3 * Int(pixels[q])
-            k + 3 <= length(palette) || _decoder_error("TGA colour index $(pixels[q]) is outside the colour map")
+            index = Int(pixels[q])
+            k = 3 * (index - colormap_first)
+            0 <= k <= length(palette) - 3 ||
+                _decoder_error("TGA colour index $index is outside the colour map")
             # tgaGetImageData8bits: palette entries are stored B, G, R.
             r, gr, b, a = palette[k + 3], palette[k + 2], palette[k + 1], 0xff
         elseif pixel_size == 16
@@ -2080,7 +2084,8 @@ Decode a Truevision Targa (`.tga`) image into an H×W×4 RGBA array with values
 in [0, 1] and row 1 at the top of the image, as three.js `TGALoader` does:
 colour-mapped (24-bit palettes of up to 256 entries), true-colour (16, 24 and
 32-bit) and greyscale (8-bit, or 16-bit grey + alpha) images, raw or
-run-length encoded, in any of the four origins. 16-bit colour pixels follow
+run-length encoded, in any of the four origins. Palette lookup uses the
+first-entry index in the file header. 16-bit colour pixels follow
 `TGALoader`: each 5-bit channel `c` becomes `8c / 255`, and the pixel is
 transparent when its top bit is set. Uncompressed true-colour and greyscale
 pixel data that its exporter wrote short, before a TGA 2.0 footer, is read as

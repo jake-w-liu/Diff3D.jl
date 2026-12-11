@@ -634,6 +634,20 @@ end
             write(path, bytes)
             @test Diff3D.load_tga(path) == _a3c_rgba_rows(rgba, w, h)
         end
+        # Truevision TGA 2.0 field 4.1 gives the index of the first stored entry.
+        expected = _a3c_rgba_rows([255, 0, 0, 255, 0, 255, 0, 255], 2, 1)
+        path = joinpath(dir, "palette-origin.tga")
+        for (kind, prefix) in ((1, UInt8[]), (9, UInt8[1]))
+            header = UInt8[0, 1, kind, 254, 0, 2, 0, 24, 0, 0, 0, 0, 2, 0, 1, 0, 8, 32]
+            colors = UInt8[0, 0, 255, 0, 255, 0]
+            write(path, vcat(header, colors, prefix, UInt8[254, 255]))
+            @test Diff3D.load_tga(path) == expected
+            write(path, vcat(header, colors, prefix, UInt8[253, 255]))
+            @test_throws "TGA colour index 253 is outside the colour map" Diff3D.load_tga(path)
+            header[5] = 1
+            write(path, vcat(header, colors, prefix, UInt8[254, 255]))
+            @test_throws "TGA colour index 254 is outside the colour map" Diff3D.load_tga(path)
+        end
         path = joinpath(dir, "rgb24_bl.tga")
         tex = Diff3D.TGALoader(path; wrap_s=:clamp)
         @test tex isa Texture && tex.data == Diff3D.load_tga(path) && tex.wrap_s === :clamp
