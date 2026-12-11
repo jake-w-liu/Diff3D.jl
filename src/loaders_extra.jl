@@ -16985,7 +16985,7 @@ function _gltfx_use_extension!(w::_GLTFExportWriter, name::String; required::Boo
     return w
 end
 
-function _gltfx_buffer_view!(w::_GLTFExportWriter, bytes::AbstractVector{UInt8}, target)
+function _gltfx_reserve_buffer_view!(w::_GLTFExportWriter, byte_length::Int, target)
     # Accessor offsets must be multiples of the component size and vertex
     # attribute elements 4-byte aligned (glTF 2.0 §3.6.2.4); starting every
     # view on a 4-byte boundary covers every type written here.
@@ -16993,11 +16993,17 @@ function _gltfx_buffer_view!(w::_GLTFExportWriter, bytes::AbstractVector{UInt8},
         push!(w.bin, 0x00)
     end
     view = Dict{String,Any}("buffer" => 0, "byteOffset" => length(w.bin),
-                            "byteLength" => length(bytes))
+                            "byteLength" => byte_length)
     target === nothing || (view["target"] = target)
-    append!(w.bin, bytes)
+    resize!(w.bin, length(w.bin) + byte_length)
     push!(w.buffer_views, view)
     return length(w.buffer_views) - 1
+end
+
+function _gltfx_buffer_view!(w::_GLTFExportWriter, bytes::AbstractVector{UInt8}, target)
+    index = _gltfx_reserve_buffer_view!(w, length(bytes), target)
+    copyto!(w.bin, length(w.bin) - length(bytes) + 1, bytes, firstindex(bytes), length(bytes))
+    return index
 end
 
 const _GLTFX_TYPES = Dict(1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", 16 => "MAT4")
@@ -17009,20 +17015,23 @@ function _gltfx_float_accessor!(w::_GLTFExportWriter, data::AbstractVector, ncom
     isempty(data) && _gltfx_error("$what is empty")
     length(data) % ncomp == 0 ||
         _gltfx_error("$what has $(length(data)) values, not a multiple of $ncomp")
-    values = Vector{Float32}(undef, length(data))
-    for i in eachindex(data)
-        v = data[i]
+    # Convert into the aligned BIN storage without staging a Float32 vector.
+    byte_length = sizeof(Float32) * length(data)
+    buffer_view = _gltfx_reserve_buffer_view!(w, byte_length, target)
+    values = reinterpret(Float32, w.bin)
+    offset = length(values) - length(data)
+    for (i, v) in enumerate(data)
         v isa Real && !(v isa Bool) || _gltfx_error("$what value $(repr(v)) is not a real number")
         x = Float32(v)
         isfinite(x) || _gltfx_error("$what value $v is not a finite 32-bit float")
-        values[i] = x
+        @inbounds values[offset + i] = x
     end
-    acc = Dict{String,Any}("bufferView" => _gltfx_buffer_view!(w, reinterpret(UInt8, values), target),
-                           "componentType" => 5126, "count" => length(values) ÷ ncomp,
+    acc = Dict{String,Any}("bufferView" => buffer_view,
+                           "componentType" => 5126, "count" => length(data) ÷ ncomp,
                            "type" => _GLTFX_TYPES[ncomp])
     if minmax
-        acc["min"] = [Float64(minimum(@view values[k:ncomp:end])) for k in 1:ncomp]
-        acc["max"] = [Float64(maximum(@view values[k:ncomp:end])) for k in 1:ncomp]
+        acc["min"] = [Float64(minimum(@view values[(offset + k):ncomp:end])) for k in 1:ncomp]
+        acc["max"] = [Float64(maximum(@view values[(offset + k):ncomp:end])) for k in 1:ncomp]
     end
     push!(w.accessors, acc)
     return length(w.accessors) - 1
@@ -17519,7 +17528,7 @@ end
 # glTF normals are unit length (glTF 2.0 §3.7.2.1). Normalize before reducing
 # to Float32, so very large or small finite source directions are preserved.
 function _gltfx_unit_normals(normals::Vector{Float64})
-    out = similar(normals)
+    out = similar(normals, Float32)
     @inbounds for i in 1:3:length(normals)
         x, y, z = normals[i], normals[i + 1], normals[i + 2]
         isfinite(x) && isfinite(y) && isfinite(z) && !(iszero(x) && iszero(y) && iszero(z)) ||
