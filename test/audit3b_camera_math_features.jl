@@ -604,6 +604,57 @@ end
     @test_throws ArgumentError Diff3D.attach!(singular, Object3D())
 end
 
+@testset "Camera attach completes the aim before addition events" begin
+    for kind in (PerspectiveCamera, OrthographicCamera), ignore_scale in (false, true)
+        camera = kind()
+        camera.ignore_parent_scale = ignore_scale
+        camera.position = Vec3(1.0, 3.0, 4.0)
+        camera.target = Vec3(1.0, 3.0, 0.0)
+        parent = Group()
+        parent.position = Vec3(10.0, 2.0, 0.0)
+        parent.rotation = Euler(0.1, 0.2, -0.3)
+        parent.scale = Vec3(2.0, 0.5, 1.5)
+        view_before = collect(view_matrix(camera).e)
+        seen = Symbol[]
+        add_event_listener!(camera, :added, event -> begin
+            @test event.target === camera && get_parent(camera) === parent
+            @test isapprox(collect(view_matrix(camera).e), view_before; atol=1e-13)
+            push!(seen, :added)
+        end)
+        add_event_listener!(parent, :childadded, event -> begin
+            @test event.child === camera
+            @test isapprox(collect(view_matrix(camera).e), view_before; atol=1e-13)
+            push!(seen, :childadded)
+        end)
+        @test attach!(parent, camera) === parent
+        @test attach!(parent, camera) === parent
+        @test seen == [:added, :childadded]
+    end
+
+    parent = Group()
+    parent.position = Vec3(10.0, 2.0, 0.0)
+    camera = PerspectiveCamera()
+    aim_before = get_world_direction(camera)
+    add_event_listener!(camera, :added, _ -> error("camera addition failed"))
+    @test_throws "camera addition failed" attach!(parent, camera)
+    @test get_parent(camera) === parent
+    @test get_world_direction(camera) == aim_before
+
+    camera = PerspectiveCamera()
+    changed_target = Vec3(1.0, 2.0, 3.0)
+    add_event_listener!(camera, :added, _ -> (camera.target = changed_target))
+    attach!(parent, camera)
+    @test camera.target == changed_target
+
+    destination = Group()
+    destination.position = Vec3(4.0, 2.0, 0.0)
+    local_pose = (camera.position, camera.rotation, camera.scale, camera.target, camera.up)
+    add_event_listener!(camera, :removed, _ -> error("camera removal failed"))
+    @test_throws "camera removal failed" attach!(destination, camera)
+    @test get_parent(camera) === nothing
+    @test (camera.position, camera.rotation, camera.scale, camera.target, camera.up) == local_pose
+end
+
 @testset "audit3b: Object3D traversal, lookup and removal match three.js" begin
     root = Group(name="root")
     a = Group(name="a")

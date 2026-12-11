@@ -1683,9 +1683,16 @@ non-uniform ancestor scales. A set `pivot` stays in place and is applied
 again after decomposition, as in [`apply_matrix4!`](@ref).
 """
 function attach!(parent::AbstractObject3D, child::AbstractObject3D)
-    parent === child && throw(ArgumentError("Object3D cannot be added as a child of itself"))
-    _is_ancestor(child, parent) &&
-        throw(ArgumentError("Object3D cannot be added to one of its descendants"))
+    position, rotation, scale = _attached_object_trs(parent, child)
+    child.position = position
+    child.rotation = rotation
+    child.scale = scale
+    add!(parent, child)
+    return parent
+end
+
+function _attached_object_trs(parent::AbstractObject3D, child::AbstractObject3D)
+    _check_child_link(parent, child)
     _validate_object_transform(child)
     old_parent = get_parent(child)
     parent_world = compute_world_matrix(parent)
@@ -1698,9 +1705,5 @@ function attach!(parent::AbstractObject3D, child::AbstractObject3D)
     all(isfinite, (position.x, position.y, position.z, quaternion.x, quaternion.y,
                    quaternion.z, quaternion.w, scale.x, scale.y, scale.z)) ||
         throw(ArgumentError("attach! produces a non-finite local transform"))
-    child.position = position
-    child.rotation = euler_from_quaternion(quaternion, get_rotation(child).order)
-    child.scale = scale
-    add!(parent, child)
-    return parent
+    return position, euler_from_quaternion(quaternion, get_rotation(child).order), scale
 end

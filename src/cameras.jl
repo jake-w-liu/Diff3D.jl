@@ -816,14 +816,14 @@ end
 
 # Local (parent-space) target and up that reproduce a world-space aim, the
 # inverse of `_camera_world_pose`.
-function _camera_local_aim(camera::AbstractCamera, world_target::Vec3, world_up::Vec3)
-    parent = get_parent(camera)
+function _camera_local_aim(camera::AbstractCamera, world_target::Vec3, world_up::Vec3,
+                           parent=get_parent(camera), position=camera.position)
     parent === nothing && return world_target, world_up
     parent_world = _node_world_matrix(parent)
     if camera.ignore_parent_scale
         rotation = mat4_transpose(_rotation_without_scale(parent))
-        world_position = mat4_transform_point(parent_world, camera.position)
-        local_target = camera.position +
+        world_position = mat4_transform_point(parent_world, position)
+        local_target = position +
             mat4_transform_direction(rotation, world_target - world_position)
         return local_target, normalize(mat4_transform_direction(rotation, world_up))
     end
@@ -963,11 +963,20 @@ function attach!(parent::AbstractObject3D, camera::AbstractCamera)
     camera.rotation_driven && return invoke(
         attach!, Tuple{AbstractObject3D, AbstractObject3D}, parent, camera)
     _, world_target, world_up = _camera_world_pose(camera)
-    invoke(attach!, Tuple{AbstractObject3D, AbstractObject3D}, parent, camera)
-    local_target, local_up = _camera_local_aim(camera, world_target, world_up)
+    position, rotation, scale = _attached_object_trs(parent, camera)
+    local_target, local_up = _camera_local_aim(camera, world_target, world_up, parent, position)
     kind = nameof(typeof(camera))
-    camera.target = _validated_camera_vector(local_target, kind, :target)
-    camera.up = _validated_camera_vector(local_up, kind, :up)
+    target = _validated_camera_vector(local_target, kind, :target)
+    up = _validated_camera_vector(local_up, kind, :up)
+    # A removal callback can throw or reparent the camera. Apply its new
+    # local pose once linked, before the addition callbacks can inspect it.
+    linked = _link_child!(parent, camera)
+    camera.position = position
+    camera.rotation = rotation
+    camera.scale = scale
+    camera.target = target
+    camera.up = up
+    linked && _emit_child_added!(parent, camera)
     return parent
 end
 
