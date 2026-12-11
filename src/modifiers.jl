@@ -345,6 +345,7 @@ function _edge_split_vertex!(records::Vector{NTuple{3,Int}}, groups::Vector{Int}
             if count > best_count
                 best = first
                 best_count = count
+                count == length(list) && break
             end
         end
         @inbounds ax, ay, az = unit[3best + 1], unit[3best + 2], unit[3best + 3]
@@ -961,6 +962,7 @@ function _meshopt_simplify(indices_in::Vector{Int}, positions_in::Vector{Float32
                            target_error::Float32)
     index_count = length(indices_in)
     result = copy(indices_in)
+    target_index_count >= index_count && return result
     adj = _MeshoptAdjacency(zeros(Int, vertex_count + 1), Vector{Int}(undef, index_count),
                             Vector{Int}(undef, index_count))
     no_remap = Int[]
