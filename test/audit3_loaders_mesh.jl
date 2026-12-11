@@ -168,6 +168,35 @@ const _AUDIT3_STL_COLOR = base64decode(
     @test !has_attribute(load_stl(_audit3_file(plain, ".stl")), :color)
 end
 
+@testset "binary STL reads complete facet batches and a short final batch" begin
+    reference = load_stl(_audit3_file(_AUDIT3_STL_COLOR, ".stl"))
+    mktempdir() do dir
+        path = joinpath(dir, "batches.stl")
+        for ntri in (0, 15, 16, 17, 32, 33)
+            open(path, "w") do io
+                write(io, view(_AUDIT3_STL_COLOR, 1:80), htol(UInt32(ntri)))
+                for i in 1:ntri
+                    start = isodd(i) ? 85 : 135
+                    write(io, view(_AUDIT3_STL_COLOR, start:(start + 49)))
+                end
+            end
+            geo = load_stl(path)
+            n = 9 * ntri
+            repeats = cld(ntri, 2)
+            @test geo.n_faces == ntri
+            @test geo.positions == repeat(reference.positions, repeats)[1:n]
+            @test geo.normals == repeat(reference.normals, repeats)[1:n]
+            @test geo.indices == collect(1:(3ntri))
+            @test get_attribute(geo, :color).data == repeat(get_attribute(reference, :color).data,
+                                                            repeats)[1:n]
+            if ntri > 0
+                write(path, read(path)[1:(end - 1)])
+                @test_throws "truncated/corrupt" load_stl(path)
+            end
+        end
+    end
+end
+
 @testset "ASCII STL tokens accept any whitespace" begin
     # STLLoader.js parseASCII matches /normal[\s]+.../ and /vertex[\s]+.../
     # inside /facet([\s\S]*?)endfacet/, so CR-only line ends, tabs, repeated

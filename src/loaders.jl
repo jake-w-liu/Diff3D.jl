@@ -630,42 +630,48 @@ function _load_stl_binary(path::String)
         indices = Vector{Int}(undef, ntri * 3)
         default_color = _stl_header_default_color(head)
         colors = default_color === nothing ? Float64[] : Vector{Float64}(undef, ntri * 9)
-        rec = Vector{UInt8}(undef, _STL_BINARY_FACET_BYTES)
+        # A small batch amortizes stream reads while bounding scratch space.
+        batch_facets = 16
+        rec = Vector{UInt8}(undef, min(batch_facets, ntri) * _STL_BINARY_FACET_BYTES)
         p = 1; vi = 0
-        for _ in 1:ntri
-            readbytes!(io, rec, _STL_BINARY_FACET_BYTES) == _STL_BINARY_FACET_BYTES ||
+        for start in 1:batch_facets:ntri
+            count = min(batch_facets, ntri - start + 1)
+            batch_bytes = count * _STL_BINARY_FACET_BYTES
+            readbytes!(io, rec, batch_bytes) == batch_bytes ||
                 error("binary STL ended inside a facet record")
-            nx = _stl_f32_le(rec, 1); ny = _stl_f32_le(rec, 5); nz = _stl_f32_le(rec, 9)
-            isfinite(nx) || error("binary STL facet normal x must be finite")
-            isfinite(ny) || error("binary STL facet normal y must be finite")
-            isfinite(nz) || error("binary STL facet normal z must be finite")
-            for v in 0:2
-                x = _stl_f32_le(rec, 13 + 12v)
-                y = _stl_f32_le(rec, 17 + 12v)
-                z = _stl_f32_le(rec, 21 + 12v)
-                isfinite(x) || error("binary STL vertex x must be finite")
-                isfinite(y) || error("binary STL vertex y must be finite")
-                isfinite(z) || error("binary STL vertex z must be finite")
-                positions[p] = x; positions[p+1] = y; positions[p+2] = z
-                normals[p] = nx; normals[p+1] = ny; normals[p+2] = nz
-                p += 3; vi += 1; indices[vi] = vi
-            end
-            if default_color !== nothing
-                # STLLoader.js parseBinary: attribute bit 15 clear means the facet
-                # carries its own 5-bit RGB (red in bits 0-4); set means the header
-                # default. Channels are sRGB and stored linear, like setRGB(...,
-                # SRGBColorSpace).
-                packed = UInt16(rec[49]) | (UInt16(rec[50]) << 8)
-                r, g, b = if packed & 0x8000 == 0
-                    ((packed & 0x1f) / 31, ((packed >> 5) & 0x1f) / 31,
-                     ((packed >> 10) & 0x1f) / 31)
-                else
-                    (default_color[1] / 255, default_color[2] / 255,
-                     default_color[3] / 255)
+            for offset in 0:_STL_BINARY_FACET_BYTES:(batch_bytes - _STL_BINARY_FACET_BYTES)
+                nx = _stl_f32_le(rec, offset + 1); ny = _stl_f32_le(rec, offset + 5); nz = _stl_f32_le(rec, offset + 9)
+                isfinite(nx) || error("binary STL facet normal x must be finite")
+                isfinite(ny) || error("binary STL facet normal y must be finite")
+                isfinite(nz) || error("binary STL facet normal z must be finite")
+                for v in 0:2
+                    x = _stl_f32_le(rec, offset + 13 + 12v)
+                    y = _stl_f32_le(rec, offset + 17 + 12v)
+                    z = _stl_f32_le(rec, offset + 21 + 12v)
+                    isfinite(x) || error("binary STL vertex x must be finite")
+                    isfinite(y) || error("binary STL vertex y must be finite")
+                    isfinite(z) || error("binary STL vertex z must be finite")
+                    positions[p] = x; positions[p+1] = y; positions[p+2] = z
+                    normals[p] = nx; normals[p+1] = ny; normals[p+2] = nz
+                    p += 3; vi += 1; indices[vi] = vi
                 end
-                lr = srgb_to_linear(r); lg = srgb_to_linear(g); lb = srgb_to_linear(b)
-                for c in (p - 9):3:(p - 3)
-                    colors[c] = lr; colors[c + 1] = lg; colors[c + 2] = lb
+                if default_color !== nothing
+                    # STLLoader.js parseBinary: attribute bit 15 clear means the facet
+                    # carries its own 5-bit RGB (red in bits 0-4); set means the header
+                    # default. Channels are sRGB and stored linear, like setRGB(...,
+                    # SRGBColorSpace).
+                    packed = UInt16(rec[offset + 49]) | (UInt16(rec[offset + 50]) << 8)
+                    r, g, b = if packed & 0x8000 == 0
+                        ((packed & 0x1f) / 31, ((packed >> 5) & 0x1f) / 31,
+                         ((packed >> 10) & 0x1f) / 31)
+                    else
+                        (default_color[1] / 255, default_color[2] / 255,
+                         default_color[3] / 255)
+                    end
+                    lr = srgb_to_linear(r); lg = srgb_to_linear(g); lb = srgb_to_linear(b)
+                    for c in (p - 9):3:(p - 3)
+                        colors[c] = lr; colors[c + 1] = lg; colors[c + 2] = lb
+                    end
                 end
             end
         end
