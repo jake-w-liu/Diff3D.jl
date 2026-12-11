@@ -6676,19 +6676,24 @@ end
             Vec3(n0.x + s0 * (n1.x - n0.x), n0.y + s0 * (n1.y - n0.y), n0.z + s0 * (n1.z - n0.z)))
 end
 
-function _decal_clip_plane(points::Vector{Vec3{Float64}}, normals::Vector{Vec3{Float64}},
-                           axis::Int, sgn::Float64, s::Float64)
-    out_points = Vec3{Float64}[]
-    out_normals = Vec3{Float64}[]
-    sizehint!(out_points, length(points))
-    sizehint!(out_normals, length(points))
-    keep(p, n) = (push!(out_points, p); push!(out_normals, n))
-    for i in 1:3:length(points)
+function _decal_clip_plane!(out_points::Vector{Vec3{Float64}}, out_normals,
+                            points::Vector{Vec3{Float64}}, normals,
+                            axis::Int, sgn::Float64, s::Float64)
+    empty!(out_points)
+    out_normals === nothing || empty!(out_normals)
+    function keep(p, n)
+        push!(out_points, p)
+        out_normals === nothing || push!(out_normals, n)
+        return nothing
+    end
+    @inbounds for i in 1:3:length(points)
         q = (points[i], points[i + 1], points[i + 2])
-        m = (normals[i], normals[i + 1], normals[i + 2])
         out = (_decal_distance(q[1], axis, sgn, s) > 0, _decal_distance(q[2], axis, sgn, s) > 0,
                _decal_distance(q[3], axis, sgn, s) > 0)
         total = count(out)
+        total == 3 && continue
+        m = normals === nothing ? (Vec3(), Vec3(), Vec3()) :
+            (normals[i], normals[i + 1], normals[i + 2])
         if total == 0
             for k in 1:3
                 keep(q[k], m[k])
@@ -6715,7 +6720,7 @@ function _decal_clip_plane(points::Vector{Vec3{Float64}}, normals::Vector{Vec3{F
             keep(_decal_clip(q[k], m[k], q[prev], m[prev], axis, sgn, s)...)
         end
     end
-    return out_points, out_normals
+    return nothing
 end
 
 """
@@ -6751,7 +6756,7 @@ function DecalGeometry(mesh::Mesh, position::Vec3, orientation::Euler, size::Vec
     rem(length(entries), 3) == 0 ||
         throw(ArgumentError("DecalGeometry mesh must consist of whole triangles"))
     world = compute_world_matrix(mesh)
-    normal_matrix = _geometry_normal_matrix(world)
+    normal_matrix = has_normals ? _geometry_normal_matrix(world) : nothing
     # Matrix4.makeRotationFromEuler(orientation).setPosition(position).
     rotation = quat_to_mat4(quat_from_euler(Float64(orientation.x), Float64(orientation.y),
                                             Float64(orientation.z); order=orientation.order))
@@ -6760,17 +6765,26 @@ function DecalGeometry(mesh::Mesh, position::Vec3, orientation::Euler, size::Vec
                       center.x, center.y, center.z, 1.0))
     projector_inverse = mat4_inverse(projector)
     points = Vector{Vec3{Float64}}(undef, length(entries))
-    normals = Vector{Vec3{Float64}}(undef, length(entries))
+    normals = has_normals ? Vector{Vec3{Float64}}(undef, length(entries)) : nothing
     for (k, vi) in enumerate(entries)
         points[k] = mat4_transform_point(projector_inverse, mat4_transform_point(world, get_vertex(geo, vi)))
-        normals[k] = has_normals ?
-            first(_transform_geometry_direction_pair(normal_matrix, get_normal(geo, vi), Vec3(), 1.0)) :
-            Vec3(0.0, 0.0, 0.0)
+        if normals !== nothing
+            normals[k] = first(_transform_geometry_direction_pair(normal_matrix, get_normal(geo, vi), Vec3(), 1.0))
+        end
     end
     # DecalGeometry.js:100-105: +x, -x, +y, -y, +z, -z.
+    clipped_points = nothing
+    clipped_normals = nothing
     for (axis, sgn) in ((1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0), (3, 1.0), (3, -1.0))
         half = 0.5 * abs(axis == 1 ? sx : axis == 2 ? sy : sz)
-        points, normals = _decal_clip_plane(points, normals, axis, sgn, half)
+        any(p -> _decal_distance(p, axis, sgn, half) > 0, points) || continue
+        if clipped_points === nothing
+            clipped_points = sizehint!(Vec3{Float64}[], length(points))
+            clipped_normals = has_normals ? sizehint!(Vec3{Float64}[], length(points)) : nothing
+        end
+        _decal_clip_plane!(clipped_points, clipped_normals, points, normals, axis, sgn, half)
+        points, clipped_points = clipped_points, points
+        normals, clipped_normals = clipped_normals, normals
     end
     n = length(points)
     out_positions = Vector{Float64}(undef, 3n)

@@ -414,6 +414,22 @@ end
                                                     Euler(0.0, 0.0, 0.0, :XYZ), Vec3(1.0, 0.0, 1.0))
 end
 
+@testset "Decal clipping can preserve an absent normal attribute" begin
+    positions = [-2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.4, 0.0]
+    normals = repeat([0.0, 0.0, 1.0], 3)
+    geometry(data) = BufferGeometry(positions, data, Float64[], [1, 2, 3], 3, 1)
+    orientation = Euler(0.0, 0.0, 0.0)
+    size = Vec3(1.0, 1.0, 1.0)
+    a = DecalGeometry(Mesh(geometry(normals), MeshBasicMaterial()), Vec3(), orientation, size)
+    b = DecalGeometry(Mesh(geometry(Float64[]), MeshBasicMaterial()), Vec3(), orientation, size)
+    @test a.n_vertices > 3
+    @test b.positions == a.positions && b.uvs == a.uvs && b.indices == a.indices
+    @test isempty(b.normals)
+    empty = DecalGeometry(Mesh(geometry(Float64[]), MeshBasicMaterial()), Vec3(0.0, 0.0, 2.0),
+                          orientation, size)
+    @test empty.n_vertices == 0 && isempty(empty.positions)
+end
+
 @testset "Curve hierarchy matches three.js" begin
     D = Diff3D
     V2(x, y) = Vec2(Float64(x), Float64(y))
