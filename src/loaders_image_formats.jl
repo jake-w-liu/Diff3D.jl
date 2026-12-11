@@ -352,17 +352,25 @@ end
 const _TIFF_THUNDER_D2 = (0, 1, 0, -1)
 const _TIFF_THUNDER_D3 = (0, 1, 2, 3, 0, -3, -2, -1)
 
-@inline function _tiff_thunder_put!(tgt::Vector{UInt8}, nt::Int, q::Int, v::Int)
+@inline function _tiff_thunder_put!(tgt::Vector{UInt8}, nt::Int, q::Int, v::Int,
+                                    row_end::Int, row_stride::Int, padding::Int)
     k = q >>> 1
-    k < nt && (@inbounds tgt[k + 1] = (Int(tgt[k + 1]) | (v << (4 * ((1 - q) & 1)))) % UInt8)
-    return nothing
+    k < nt || return q, row_end
+    @inbounds tgt[k + 1] |= UInt8(v << (4 * ((1 - q) & 1)))
+    q += 1
+    return q == row_end ? (q + padding, row_end + row_stride) : (q, row_end)
 end
 
-function _tiff_thunder!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8}, toff::Int)
+function _tiff_thunder!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UInt8},
+                        toff::Int, w::Int, h::Int)
     data = ctx.bytes
-    nt = length(tgt)
+    rowbytes = cld(w, 2)
+    nt = toff + min(length(tgt) - toff, h * rowbytes)
     lim = off + len
     qoff = toff * 2
+    row_end = qoff + w
+    row_stride = 2 * rowbytes
+    padding = row_stride - w
     px = 0
     @inbounds while off < lim && (qoff >>> 1) < nt
         b = Int(data[off + 1])
@@ -371,32 +379,31 @@ function _tiff_thunder!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector
         off += 1
         if msk == 3
             px = n & 15
-            _tiff_thunder_put!(tgt, nt, qoff, px)
-            qoff += 1
+            qoff, row_end = _tiff_thunder_put!(tgt, nt, qoff, px, row_end, row_stride, padding)
         elseif msk == 0
             for _ in 1:n
-                _tiff_thunder_put!(tgt, nt, qoff, px)
-                qoff += 1
+                qoff, row_end = _tiff_thunder_put!(tgt, nt, qoff, px, row_end, row_stride, padding)
             end
         elseif msk == 2
             for i in 0:1
                 d = (n >>> (3 * (1 - i))) & 7
                 if d != 4
-                    px += _TIFF_THUNDER_D3[d + 1]
-                    _tiff_thunder_put!(tgt, nt, qoff, px)
-                    qoff += 1
+                    px = (px + _TIFF_THUNDER_D3[d + 1]) & 15
+                    qoff, row_end = _tiff_thunder_put!(tgt, nt, qoff, px, row_end, row_stride, padding)
                 end
             end
         else
             for i in 0:2
                 d = (n >>> (2 * (2 - i))) & 3
                 if d != 2
-                    px += _TIFF_THUNDER_D2[d + 1]
-                    _tiff_thunder_put!(tgt, nt, qoff, px)
-                    qoff += 1
+                    px = (px + _TIFF_THUNDER_D2[d + 1]) & 15
+                    qoff, row_end = _tiff_thunder_put!(tgt, nt, qoff, px, row_end, row_stride, padding)
                 end
             end
         end
+        # A new scanline starts with predictor zero. Keep decoding a legacy
+        # run that spans rows, and reset when the next code starts a row.
+        qoff == row_end - w && (px = 0)
     end
     return nothing
 end
@@ -718,7 +725,7 @@ function _tiff_decompress!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vec
     elseif cmpr == 32773
         _tiff_packbits!(ctx, off, len, tgt, toff)
     else
-        _tiff_thunder!(ctx, off, len, tgt, toff)
+        _tiff_thunder!(ctx, off, len, tgt, toff, w, h)
     end
     bps = ctx.bps
     noc = ctx.noc

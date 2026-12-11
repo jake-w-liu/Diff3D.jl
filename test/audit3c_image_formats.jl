@@ -648,6 +648,40 @@ end
     end
 end
 
+@testset "TIFF ThunderScan scanline and strip boundaries" begin
+    w, h, rps = 17, 5, 2
+    samples = [(x + 3y) % 16 for y in 0:(h - 1), x in 0:(w - 1)]
+    samples[:, 1] .= 0
+    samples[:, 2] .= 15
+    # Each row starts with one repeat of the reset predictor and a -1 delta.
+    row_codes = [UInt8[0x01, 0x7a, (0xc0 .| samples[y, 3:end])...] for y in 1:h]
+    strips = [vcat(row_codes[y:min(y + rps - 1, h)]...) for y in 1:rps:h]
+
+    tile_w, tile_h = 16, 16
+    tiles = [0xc0 .| chunk for chunk in
+             _tf_tiles(UInt8[samples[y, x] for y in 1:h for x in 1:w], w, h, 1, tile_w, tile_h)]
+    mktempdir() do dir
+        path = joinpath(dir, "thunder.tif")
+        for fill_order in (1, 2)
+            encode(chunks) = fill_order == 2 ? [bitreverse.(chunk) for chunk in chunks] : chunks
+            fill_tag = _TF[266 => (3, [fill_order])]
+            tags = _tf_basic_tags(w, h, [4], 0, 32809; rps=rps, extra=fill_tag)
+            write(path, _tf_tiff(tags, encode(strips)))
+            @test Diff3D.load_tiff(path)[:, :, 1] == (15 .- samples) ./ 15
+
+            tiles_tags = vcat(tags, _TF[322 => (4, [tile_w]), 323 => (4, [tile_h])])
+            write(path, _tf_tiff(tiles_tags, encode(tiles); tiled=true))
+            @test Diff3D.load_tiff(path)[:, :, 1] == (15 .- samples) ./ 15
+
+            # The first strip's oversized repeat cannot contaminate the next
+            # strip even when it is accepted for compatibility with UTIF.
+            tags = _tf_basic_tags(w, 2, [4], 0, 32809; rps=1, extra=fill_tag)
+            write(path, _tf_tiff(tags, encode([UInt8[0xc1, 0x3f], UInt8[0xc2, w - 1]])))
+            @test Diff3D.load_tiff(path)[:, :, 1] == [fill(14 / 15, 1, w); fill(13 / 15, 1, w)]
+        end
+    end
+end
+
 function _tf_decode_allocations(bytes)
     Diff3D._tiff_decode_rgba8(bytes)
     return @allocated Diff3D._tiff_decode_rgba8(bytes)
