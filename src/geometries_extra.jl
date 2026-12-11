@@ -4633,16 +4633,25 @@ function _shape_normalized_points(shape::Vector{Vec2{Float64}})
                  (point.y - cy) / yscale) for point in shape]
 end
 
-@inline function _shape_point_on_segment(point::Vec2, a::Vec2, b::Vec2,
-                                         tolerance::Float64)
-    abs(_shape_turn(a, b, point)) <= tolerance || return false
+@inline function _shape_segment_bounds_contain(point::Vec2, a::Vec2, b::Vec2,
+                                                tolerance::Float64)
     return min(a.x, b.x) - tolerance <= point.x <= max(a.x, b.x) + tolerance &&
            min(a.y, b.y) - tolerance <= point.y <= max(a.y, b.y) + tolerance
+end
+
+@inline function _shape_separated_on_axis(a, b, c, d, tolerance)
+    lo1, hi1 = minmax(a, b)
+    lo2, hi2 = minmax(c, d)
+    return (hi1 + tolerance < lo2 && hi1 < lo2 - tolerance) ||
+           (hi2 + tolerance < lo1 && hi2 < lo1 - tolerance)
 end
 
 @inline function _shape_segments_intersect(a::Vec2, b::Vec2,
                                            c::Vec2, d::Vec2,
                                            tolerance::Float64)
+    # Collinear point checks extend the bounds by the same tolerance.
+    (_shape_separated_on_axis(a.x, b.x, c.x, d.x, tolerance) ||
+     _shape_separated_on_axis(a.y, b.y, c.y, d.y, tolerance)) && return false
     ab_c = _shape_turn(a, b, c)
     ab_d = _shape_turn(a, b, d)
     cd_a = _shape_turn(c, d, a)
@@ -4652,13 +4661,13 @@ end
     ((cd_a > tolerance && cd_b < -tolerance) ||
      (cd_a < -tolerance && cd_b > tolerance)) && return true
     abs(ab_c) <= tolerance &&
-        _shape_point_on_segment(c, a, b, tolerance) && return true
+        _shape_segment_bounds_contain(c, a, b, tolerance) && return true
     abs(ab_d) <= tolerance &&
-        _shape_point_on_segment(d, a, b, tolerance) && return true
+        _shape_segment_bounds_contain(d, a, b, tolerance) && return true
     abs(cd_a) <= tolerance &&
-        _shape_point_on_segment(a, c, d, tolerance) && return true
+        _shape_segment_bounds_contain(a, c, d, tolerance) && return true
     return abs(cd_b) <= tolerance &&
-           _shape_point_on_segment(b, c, d, tolerance)
+           _shape_segment_bounds_contain(b, c, d, tolerance)
 end
 
 function _shape_validate_simple(points::Vector{Vec2{Float64}},
@@ -4960,7 +4969,7 @@ end
 function _extrude_clean_shape(shape::AbstractVector{<:Vec2})
     length(shape) >= 3 || throw(ArgumentError("ExtrudeGeometry shape needs at least three points"))
     raw = Vector{Vec2{Float64}}(undef, length(shape))
-    for (index, point) in pairs(shape)
+    for (index, point) in enumerate(shape)
         raw[index] = Vec2{Float64}(
             _geometry_finite_float(
                 point.x, "ExtrudeGeometry shape points"),
@@ -4975,25 +4984,23 @@ function _extrude_clean_shape(shape::AbstractVector{<:Vec2})
     cy = _geometry_midpoint(ymin, ymax)
     xscale = max(abs(xmin - cx), abs(xmax - cx))
     yscale = max(abs(ymin - cy), abs(ymax - cy))
-    clean = Vec2{Float64}[]
-    sizehint!(clean, length(raw))
-    for point in raw
-        if isempty(clean) ||
-           !_extrude_shape_points_close(
-               point, clean[end], xscale, yscale)
-            push!(clean, point)
+    kept = 0
+    @inbounds for point in raw
+        if kept == 0 || !_extrude_shape_points_close(point, raw[kept], xscale, yscale)
+            kept += 1
+            raw[kept] = point
         end
     end
-    if length(clean) > 1 && _extrude_shape_points_close(
-            clean[end], clean[1], xscale, yscale)
-        pop!(clean)
+    if kept > 1 && _extrude_shape_points_close(raw[kept], raw[1], xscale, yscale)
+        kept -= 1
     end
-    length(clean) >= 3 || throw(ArgumentError("ExtrudeGeometry shape needs at least three points"))
-    area2 = _shape_area2(clean)
+    kept >= 3 || throw(ArgumentError("ExtrudeGeometry shape needs at least three points"))
+    resize!(raw, kept)
+    area2 = _shape_area2(raw)
     abs(area2) > 1.0e-12 ||
         throw(ArgumentError("ExtrudeGeometry shape area must be non-zero"))
-    area2 > 0.0 || reverse!(clean)
-    return clean
+    area2 > 0.0 || reverse!(raw)
+    return raw
 end
 
 @inline function _extrude_path_points_close(a::Vec3{Float64},

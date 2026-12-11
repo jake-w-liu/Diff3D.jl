@@ -265,6 +265,32 @@ function _geometry_audit_area_xy(geo, faces=1:geo.n_faces)
     return area
 end
 
+struct _GeometryAuditShiftedLoop <: AbstractVector{Vec2{Float64}}
+    points::Vector{Vec2{Float64}}
+end
+Base.size(loop::_GeometryAuditShiftedLoop) = size(loop.points)
+Base.axes(loop::_GeometryAuditShiftedLoop) = (Base.IdentityUnitRange(-2:(length(loop.points) - 3)),)
+Base.IndexStyle(::Type{_GeometryAuditShiftedLoop}) = IndexLinear()
+@inline function Base.getindex(loop::_GeometryAuditShiftedLoop, index::Int)
+    @boundscheck checkbounds(loop, index)
+    return loop.points[index + 3]
+end
+
+@testset "Geometry holes respect shifted point indices" begin
+    rectangle(low, high) = [Vec2(low, low), Vec2(high, low), Vec2(high, high), Vec2(low, high)]
+    outer = rectangle(0.0, 10.0)
+    hole = rectangle(2.0, 4.0)
+    closed = vcat(hole, first(hole))
+    for generator in (ShapeGeometry, ExtrudeGeometry)
+        ordinary = generator(outer; holes=[hole])
+        shifted = generator(outer; holes=[_GeometryAuditShiftedLoop(closed)])
+        @test shifted.positions == ordinary.positions
+        @test shifted.indices == ordinary.indices
+        @test shifted.uvs == ordinary.uvs
+    end
+    @test length(closed) == 5 && closed[end] == hole[1]
+end
+
 @testset "geometry audit: shape holes" begin
     square = [Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 4.0), Vec2(0.0, 4.0)]
     hole_a = [Vec2(1.0, 1.0), Vec2(1.0, 2.0), Vec2(2.0, 2.0), Vec2(2.0, 1.0)]   # CW
