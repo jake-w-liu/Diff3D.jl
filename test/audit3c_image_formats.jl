@@ -600,6 +600,54 @@ end
     @test maximum(abs.(mid .- utif_mid)) <= 2
 end
 
+@testset "TIFF honors low-bit-first strips" begin
+    w, h, rps = 19, 11, 4
+    bilevel = _tf_bilevel(w, h)
+    rowlen = cld(w, 8)
+    raw = _tf_strips(_tf_pack_bits(bilevel), rowlen, h, rps)
+    pack_rows(strip) = vcat(_tf_packbits.(_tf_strips(strip, rowlen, length(strip) ÷ rowlen, 1))...)
+    fill_lsb = _TF[266 => (3, [2])]
+    mktempdir() do dir
+        path = joinpath(dir, "low-bit-first.tif")
+        for (compression, encode) in ((1, identity), (5, _tf_lzw), (8, Diff3D._zlib_deflate),
+                                      (32946, Diff3D._zlib_deflate), (32773, pack_rows))
+            chunks = [bitreverse.(encode(strip)) for strip in raw]
+            tags = _tf_basic_tags(w, h, [1], 0, compression; rps=rps, extra=fill_lsb)
+            write(path, _tf_tiff(tags, chunks))
+            img = Diff3D.load_tiff(path)
+            @test img[:, :, 1] == 1 .- bilevel
+            @test all(==(1.0), img[:, :, 4])
+        end
+
+        for (_, compression, t4, rows, payloads) in _TF_CCITT
+            tags = _tf_basic_tags(61, 19, [1], 0, compression; rps=rows, extra=fill_lsb)
+            t4 === nothing || push!(tags, 292 => (4, [t4]))
+            write(path, _tf_tiff(tags, [bitreverse.(base64decode(data)) for data in payloads]))
+            @test Diff3D.load_tiff(path)[:, :, 1] == 1 .- _tf_bilevel(61, 19)
+        end
+
+        # ThunderScan code 11xxxxxx stores a literal four-bit sample.
+        samples = [(x + 3y) % 16 for y in 0:2, x in 0:15]
+        thunder = [UInt8(0xc0 | samples[y, x]) for y in axes(samples, 1) for x in axes(samples, 2)]
+        tags = _tf_basic_tags(16, 3, [4], 0, 32809; extra=fill_lsb)
+        write(path, _tf_tiff(tags, [bitreverse.(thunder)]))
+        @test Diff3D.load_tiff(path)[:, :, 1] == (15 .- samples) ./ 15
+
+        # JPEG strip bytes retain the JPEG bit order regardless of FillOrder.
+        jpeg = [base64decode(_TF_JPEG_PROG)]
+        tags = _tf_basic_tags(16, 12, [8, 8, 8], 2, 7)
+        write(path, _tf_tiff(tags, jpeg))
+        expected = Diff3D.load_tiff(path)
+        append!(tags, fill_lsb)
+        write(path, _tf_tiff(tags, jpeg))
+        @test Diff3D.load_tiff(path) == expected
+
+        tags = _tf_basic_tags(w, h, [1], 0, 1; rps=rps, extra=_TF[266 => (3, [3])])
+        write(path, _tf_tiff(tags, raw))
+        @test_throws "TIFF FillOrder 3 is invalid" Diff3D.load_tiff(path)
+    end
+end
+
 function _tf_decode_allocations(bytes)
     Diff3D._tiff_decode_rgba8(bytes)
     return @allocated Diff3D._tiff_decode_rgba8(bytes)

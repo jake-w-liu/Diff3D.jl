@@ -136,9 +136,19 @@ end
 
 # ---- strip and tile decompressors: UTIF.decode._decompress ----
 
+# Strip and tile readers can normalize FillOrder 2 without copying the compressed
+# data. Keep the file's metadata in the original byte order.
+struct _TiffReversedBits <: AbstractVector{UInt8}
+    data::Vector{UInt8}
+end
+Base.size(bytes::_TiffReversedBits) = size(bytes.data)
+Base.IndexStyle(::Type{_TiffReversedBits}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(bytes::_TiffReversedBits, i::Int) =
+    bitreverse(bytes.data[i])
+
 # Decoding state shared by the decompressors of one image.
-mutable struct _TiffDecodeContext
-    bytes::Vector{UInt8}
+mutable struct _TiffDecodeContext{Data<:AbstractVector{UInt8}}
+    bytes::Data
     ifd::_TiffIFD
     width::Int
     cmpr::Int
@@ -244,10 +254,10 @@ function _tiff_lzw!(ctx::_TiffDecodeContext, off::Int, len::Int, tgt::Vector{UIn
     return nothing
 end
 
-@inline _tiff_byte_or_zero(data::Vector{UInt8}, n::Int, s::Int) =
+@inline _tiff_byte_or_zero(data::AbstractVector{UInt8}, n::Int, s::Int) =
     s < n ? Int(@inbounds data[s + 1]) : 0
 
-@inline function _tiff_lzw_code(data::Vector{UInt8}, n::Int, e::Int, V::Int)
+@inline function _tiff_lzw_code(data::AbstractVector{UInt8}, n::Int, e::Int, V::Int)
     s = e >>> 3
     A = (_tiff_byte_or_zero(data, n, s) << 16) | (_tiff_byte_or_zero(data, n, s + 1) << 8) |
         _tiff_byte_or_zero(data, n, s + 2)
@@ -1104,7 +1114,7 @@ function _tiff_decode_rgba8(bytes::Vector{UInt8})
     cmpr in (1, 2, 3, 4, 5, 7, 8, 32946, 32773, 32809) ||
         _image_format_error("TIFF compression $(get(_TIFF_COMPRESSION_NAMES, cmpr, string(cmpr))) is not supported")
     fo = get1(266, 1)
-    cmpr in (2, 3, 4) && !(fo in (1, 2)) && _image_format_error("TIFF FillOrder $fo is invalid")
+    fo in (1, 2) || _image_format_error("TIFF FillOrder $fo is invalid")
     t258 = _tiff_has(ifd, 258) ? _tiff_ints(bytes, ifd, 258) : Int[]
     _tiff_has(ifd, 258) && isempty(t258) && _image_format_error("TIFF BitsPerSample has no values")
     cmpr == 7 && length(t258) > 3 && (t258 = t258[1:3])
@@ -1197,7 +1207,10 @@ function _tiff_decode_rgba8(bytes::Vector{UInt8})
     end
     jpeg_tables = cmpr == 7 && _tiff_has(ifd, 347) ? _tiff_ints(bytes, ifd, 347) .% UInt8 : UInt8[]
     swap16 = bps == 16 && !ifd.le && !_tiff_has(ifd, 33422)
-    ctx = _TiffDecodeContext(bytes, ifd, w, cmpr, fo, (get1(292, 0) & 1) == 1, jpeg_tables,
+    # CCITT readers already select the stream's bit order. A TIFF FillOrder
+    # of 2 does not reverse ordinary JPEG marker streams.
+    payload = fo == 2 && !(cmpr in (2, 3, 4, 7)) ? _TiffReversedBits(bytes) : bytes
+    ctx = _TiffDecodeContext(payload, ifd, w, cmpr, fo, (get1(292, 0) & 1) == 1, jpeg_tables,
                              intp, bps, separate ? 1 : spp, predictor, swap16, ifd.le)
     lzw = cmpr == 5 ? Vector{UInt32}(undef, 4096 * 4) : UInt32[]
     row = predictor == 3 ? Vector{UInt8}(undef, separate ? cld(w * bps0, 8) : cld(w * bipp, 8)) :
@@ -1288,6 +1301,9 @@ hold a negative sample. Beyond three.js, planar (`PlanarConfiguration = 2`) imag
 floating-point predictor are decoded; three.js throws on the first and
 ignores the second. 2-bit white-is-zero and 4-bit black-is-zero images, which
 UTIF leaves transparent black, are scaled like the other depths.
+
+Low-bit-first (FillOrder 2) strips and tiles follow libtiff's byte order for
+the chosen codec. JPEG streams are passed to the JPEG decoder in stored order.
 
 Malformed and unsupported files raise an `ArgumentError`, including those
 three.js decodes to scrambled or blank pixels: old-style JPEG and the raw
