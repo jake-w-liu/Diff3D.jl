@@ -446,25 +446,7 @@ produce more bytes raises an error.
 inflate(data::AbstractVector{UInt8}; max_output::Union{Nothing,Int}=nothing) =
     _inflate_stream!(_BitReader(data), max_output)
 
-# zlib Adler-32 (RFC 1950 §8.2). 5552 is the largest n for which the sums of n
-# bytes cannot overflow 32 bits before reduction (zlib's NMAX).
-function _zlib_adler32(data::AbstractVector{UInt8})
-    a = UInt32(1)
-    b = UInt32(0)
-    i = firstindex(data)
-    stop = lastindex(data)
-    @inbounds while i <= stop
-        chunk_stop = min(stop, i + 5551)
-        while i <= chunk_stop
-            a += data[i]
-            b += a
-            i += 1
-        end
-        a %= UInt32(65521)
-        b %= UInt32(65521)
-    end
-    return (b << 16) | a
-end
+_zlib_adler32(data::AbstractVector{UInt8}) = _adler32(data)
 
 """
     zlib_inflate(data; max_output=nothing) -> Vector{UInt8}
@@ -543,45 +525,6 @@ end
 
 @inline _png_chunk_is_critical(bytes::AbstractVector{UInt8}, start::Int) =
     @inbounds (bytes[start] & 0x20) == 0
-
-# CRC-32 (PNG Annex D, polynomial 0xedb88320) eight bytes per step
-# ("slicing-by-8"): column k+1 advances a byte through k further zero bytes.
-const _CRC32_SLICE8 = let
-    table = Matrix{UInt32}(undef, 256, 8)
-    for n in 0:255
-        c = UInt32(n)
-        for _ in 1:8
-            c = (c & 0x00000001) != 0 ? 0xedb88320 ⊻ (c >> 1) : c >> 1
-        end
-        table[n + 1, 1] = c
-    end
-    for k in 2:8, n in 1:256
-        prev = table[n, k - 1]
-        table[n, k] = (prev >> 8) ⊻ table[(prev & 0xff) + 1, 1]
-    end
-    table
-end
-
-function _crc32_update_range(crc::UInt32, data::AbstractVector{UInt8},
-                             first::Int, last::Int)
-    checkbounds(data, first:last)
-    t = _CRC32_SLICE8
-    i = first
-    @inbounds while i + 7 <= last
-        lo = crc ⊻ (UInt32(data[i]) | (UInt32(data[i + 1]) << 8) |
-                    (UInt32(data[i + 2]) << 16) | (UInt32(data[i + 3]) << 24))
-        crc = t[(lo & 0xff) + 1, 8] ⊻ t[((lo >> 8) & 0xff) + 1, 7] ⊻
-              t[((lo >> 16) & 0xff) + 1, 6] ⊻ t[(lo >> 24) + 1, 5] ⊻
-              t[Int(data[i + 4]) + 1, 4] ⊻ t[Int(data[i + 5]) + 1, 3] ⊻
-              t[Int(data[i + 6]) + 1, 2] ⊻ t[Int(data[i + 7]) + 1, 1]
-        i += 8
-    end
-    @inbounds while i <= last
-        crc = t[((crc ⊻ data[i]) & 0xff) + 1, 1] ⊻ (crc >> 8)
-        i += 1
-    end
-    return crc
-end
 
 function _png_crc_matches(bytes::AbstractVector{UInt8}, ctype_start::Int,
                           data_start::Int, data_stop::Int, expected::UInt32)

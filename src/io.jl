@@ -185,6 +185,40 @@ const _CRC32_TABLE = let tbl = Vector{UInt32}(undef, 256)
     tbl
 end
 
+# Column k + 1 advances a byte through k further zero bytes.
+const _CRC32_SLICE8 = let
+    table = Matrix{UInt32}(undef, 256, 8)
+    for n in eachindex(_CRC32_TABLE)
+        table[n, 1] = _CRC32_TABLE[n]
+    end
+    for k in 2:8, n in 1:256
+        prev = table[n, k - 1]
+        table[n, k] = (prev >> 8) ⊻ table[(prev & 0xff) + 1, 1]
+    end
+    table
+end
+
+function _crc32_update_range(crc::UInt32, data::AbstractVector{UInt8},
+                             first::Int, last::Int)
+    checkbounds(data, first:last)
+    t = _CRC32_SLICE8
+    i = first
+    @inbounds while i + 7 <= last
+        lo = crc ⊻ (UInt32(data[i]) | (UInt32(data[i + 1]) << 8) |
+                    (UInt32(data[i + 2]) << 16) | (UInt32(data[i + 3]) << 24))
+        crc = t[(lo & 0xff) + 1, 8] ⊻ t[((lo >> 8) & 0xff) + 1, 7] ⊻
+              t[((lo >> 16) & 0xff) + 1, 6] ⊻ t[(lo >> 24) + 1, 5] ⊻
+              t[Int(data[i + 4]) + 1, 4] ⊻ t[Int(data[i + 5]) + 1, 3] ⊻
+              t[Int(data[i + 6]) + 1, 2] ⊻ t[Int(data[i + 7]) + 1, 1]
+        i += 8
+    end
+    @inbounds while i <= last
+        crc = t[((crc ⊻ data[i]) & 0xff) + 1, 1] ⊻ (crc >> 8)
+        i += 1
+    end
+    return crc
+end
+
 function _crc32_update(c::UInt32, data)
     @inbounds for b in data
         c = _CRC32_TABLE[((c ⊻ UInt32(b)) & 0xff) + 1] ⊻ (c >> 8)
@@ -208,20 +242,28 @@ function _crc32_concat(a, b)
     return _crc32_finish(c)
 end
 
-function _adler32(data)
-    a = UInt32(1)
-    b = UInt32(0)
-    @inbounds for byte in data
-        a = (a + UInt32(byte)) % 65521
-        b = (b + a) % 65521
+# zlib's NMAX (5552) bounds the unreduced sums to 32 bits, even for
+# maximal incoming states and a run of 0xff bytes.
+function _adler32_update_range(a::UInt32, b::UInt32, data::AbstractVector{UInt8},
+                               first::Int, last::Int)
+    checkbounds(data, first:last)
+    i = first
+    @inbounds while i <= last
+        stop = i + min(last - i, 5551)
+        while i <= stop
+            a += data[i]
+            b += a
+            i += 1
+        end
+        a %= UInt32(65521)
+        b %= UInt32(65521)
     end
-    return (b << 16) | a
+    return a, b
 end
 
-@inline function _adler32_update_byte(a::UInt32, b::UInt32, byte::UInt8)
-    a = (a + UInt32(byte)) % UInt32(65521)
-    b = (b + a) % UInt32(65521)
-    return a, b
+function _adler32(data::AbstractVector{UInt8})
+    a, b = _adler32_update_range(UInt32(1), UInt32(0), data, firstindex(data), lastindex(data))
+    return (b << 16) | a
 end
 
 # Wrap raw bytes in a zlib stream using DEFLATE stored (BTYPE=00) blocks.
@@ -294,11 +336,9 @@ end
 function _png_write_crc_adler_slice(io::IO, data::Vector{UInt8}, pos::Int,
                                     len::Int, crc::UInt32,
                                     adler_a::UInt32, adler_b::UInt32)
-    @inbounds for k in pos:(pos + len - 1)
-        byte = data[k]
-        crc = _crc32_update_byte(crc, byte)
-        adler_a, adler_b = _adler32_update_byte(adler_a, adler_b, byte)
-    end
+    stop = pos + len - 1
+    crc = _crc32_update_range(crc, data, pos, stop)
+    adler_a, adler_b = _adler32_update_range(adler_a, adler_b, data, pos, stop)
     GC.@preserve data unsafe_write(io, pointer(data, pos), len)
     return crc, adler_a, adler_b
 end
@@ -470,10 +510,12 @@ function _png_encode_bytes(img::AbstractArray{<:Real,3}; flip_rows::Bool=false)
             throw(ArgumentError("PNG image values must be finite and within [0, 1]; got $v"))
     end
     color_type = (0x00, 0x04, 0x02, 0x06)[C]
-    io = IOBuffer()
+    scanline_size = 1 + W * C
+    # The signature, IHDR, IDAT framing and IEND take 57 bytes in total.
+    io = IOBuffer(sizehint=57 + _zlib_store_length(H * scanline_size))
     _png_write_signature(io)
     _png_write_ihdr_chunk(io, W, H, 0x08, color_type)
-    line = Vector{UInt8}(undef, 1 + W * C)
+    line = Vector{UInt8}(undef, scanline_size)
     _png_write_idat_scanlines(io, H, line) do dst, row
         src = flip_rows ? H - row + 1 : row
         dst[1] = 0x00

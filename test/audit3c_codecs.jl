@@ -1120,6 +1120,25 @@ function _sv_inputs()
     ]
 end
 
+@testset "PNG checksums and row order across stored blocks" begin
+    max_state = UInt32(65_520)
+    for n in (0, 5_551, 5_552, 5_553, 65_535, 65_536)
+        data = fill(0xff, n + 2)
+        a, b = Diff3D._adler32_update_range(max_state, max_state, data, 2, n + 1)
+        @test a == mod(Int64(max_state) + 255n, 65_521)
+        @test b == mod(Int64(max_state) * (n + 1) + 255 * Int64(n) * (n + 1) ÷ 2, 65_521)
+    end
+
+    # A single RGB row crosses the 65,535-byte stored-block boundary.
+    image = ones(2, 21_846, 3)
+    image[2, :, 1] .= 0.0
+    for flip_rows in (false, true)
+        bytes = Diff3D._png_encode_bytes(image; flip_rows)
+        expected = flip_rows ? reverse(image; dims=1) : image
+        @test Diff3D._decode_png(bytes) == expected
+    end
+end
+
 @testset "DEFLATE encoder round-trips through inflate" begin
     for d in _sv_inputs()
         z = Diff3D._zlib_deflate(d)
