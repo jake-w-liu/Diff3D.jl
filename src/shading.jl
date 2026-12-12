@@ -533,8 +533,15 @@ function _cotangent_frame_seed(p1::Vec3{Float64}, p2::Vec3{Float64}, p3::Vec3{Fl
         e2 = q3 - q1
     end
     ke = _seed_power2(max(_seed_maxabs(e1), _seed_maxabs(e2)))
-    e1 = e1 * ldexp(1.0, -ke)
-    e2 = e2 * ldexp(1.0, -ke)
+    # A subnormal delta can have a power-of-two reciprocal beyond Float64.
+    # Divide by the original power in that case, keeping zero components zero.
+    if -ke > exponent(floatmax(Float64))
+        divisor = ldexp(1.0, ke)
+        e1, e2 = e1 / divisor, e2 / divisor
+    else
+        factor = ldexp(1.0, -ke)
+        e1, e2 = e1 * factor, e2 * factor
+    end
     du1 = uv2[1] - uv1[1]; dv1 = uv2[2] - uv1[2]
     du2 = uv3[1] - uv1[1]; dv2 = uv3[2] - uv1[2]
     if !isfinite(max(abs(du1), abs(dv1), abs(du2), abs(dv2)))
@@ -544,7 +551,12 @@ function _cotangent_frame_seed(p1::Vec3{Float64}, p2::Vec3{Float64}, p3::Vec3{Fl
         du1 = uv2[1] * s - uv1[1] * s; dv1 = uv2[2] * s - uv1[2] * s
         du2 = uv3[1] * s - uv1[1] * s; dv2 = uv3[2] * s - uv1[2] * s
     end
-    s = ldexp(1.0, -_seed_power2(max(abs(du1), abs(dv1), abs(du2), abs(dv2))))
+    ku = _seed_power2(max(abs(du1), abs(dv1), abs(du2), abs(dv2)))
+    if -ku > exponent(floatmax(Float64))
+        divisor = ldexp(1.0, ku)
+        return (e1, e2, du1 / divisor, dv1 / divisor, du2 / divisor, dv2 / divisor)
+    end
+    s = ldexp(1.0, -ku)
     return (e1, e2, du1 * s, dv1 * s, du2 * s, dv2 * s)
 end
 
@@ -562,8 +574,28 @@ end
     s = sample_texture(nmap, u, v)
     nsx, nsy = _normal_scale_xy(normal_scale)
     p = T * ((s.r * 2 - 1) * nsx) + B * ((s.g * 2 - 1) * nsy) + n * (s.b * 2 - 1)
-    l2 = dot(p, p)
+    l2 = p.x * p.x + p.y * p.y + p.z * p.z
+    if p isa Vec3{Float64} && !(floatmin(Float64) <= l2 <= floatmax(Float64))
+        return _scaled_frame_normal(n, T, B, s, nsx, nsy)
+    end
     return l2 > 0 ? p / sqrt(l2) : n
+end
+
+# A finite scale can overflow a sum of frame columns or underflow a texel
+# product before normalization. Keep separate exponents until the direction
+# is known. Subtracting 0.5 from each channel drops a common factor of two.
+@noinline function _scaled_frame_normal(n, T, B, s, nsx, nsy)
+    all(isfinite, (s.r, s.g, s.b, nsx, nsy)) || return n
+    x = _float_representation_multiply(_float_value_representation(s.r - 0.5),
+                                       _float_value_representation(nsx))
+    y = _float_representation_multiply(_float_value_representation(s.g - 0.5),
+                                       _float_value_representation(nsy))
+    z = _float_value_representation(s.b - 0.5)
+    component(t, b, a) = _float_representation_dot(
+        (_float_value_representation(Float64(t)), _float_value_representation(Float64(b)),
+         _float_value_representation(Float64(a))), (x, y, z))
+    normal = (component(T.x, B.x, n.x), component(T.y, B.y, n.y), component(T.z, B.z, n.z))
+    return _float_representation_unit(normal, n)
 end
 
 @inline function _apply_normal_map_cotangent(n::Vec3, nmap, u, v, seed, winding,
@@ -583,7 +615,13 @@ end
 # vTangent = normalize(modelView·tangent.xyz) and vBitangent =
 # normalize(cross(vNormal, vTangent)·tangent.w); the fragment frame is
 # (normalize(vTangent), normalize(vBitangent), N), not re-orthogonalized.
-@inline _frame_unit(v::Vec3) = (l2 = dot(v, v); l2 > 0 ? v / sqrt(l2) : v)
+@inline function _frame_unit(v::Vec3)
+    l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 isa Base.IEEEFloat && !(floatmin(typeof(l2)) <= l2 <= floatmax(typeof(l2)))
+        return normalize(v)
+    end
+    return l2 > 0 ? v / sqrt(l2) : v
+end
 
 # World tangent and bitangent of vertex `i` (world_mat's linear part on the tangent, as
 # modelViewMatrix in view space; the view rotation carries one to the other).

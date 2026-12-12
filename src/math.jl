@@ -1964,12 +1964,15 @@ function triangle_normal(tri::Triangle{T}) where {T<:AbstractFloat}
         _float_vector_difference(tri.a, tri.b),
         _float_vector_difference(tri.a, tri.c),
     )
+    return _float_representation_unit(normal, Vec3(zero(T), zero(T), zero(T)))
+end
+
+function _float_representation_unit(normal::NTuple{3,_FloatRepresentation{T}},
+                                    fallback::Vec3) where {T<:AbstractFloat}
     has_x = normal[1].nonzero
     has_y = normal[2].nonzero
     has_z = normal[3].nonzero
-    if !(has_x || has_y || has_z)
-        return Vec3(zero(T), zero(T), zero(T))
-    end
+    (has_x || has_y || has_z) || return fallback
     exponent = has_x ? normal[1].exponent :
                (has_y ? normal[2].exponent : normal[3].exponent)
     has_y && normal[2].exponent > exponent &&

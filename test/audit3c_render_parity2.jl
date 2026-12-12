@@ -105,6 +105,35 @@ _rp2_shade(material, light, n) =
     # within 2/255. A mirrored sphere went from 207/255 to 8/255.
 end
 
+@testset "normal maps preserve direction across the Float64 range" begin
+    x, y, z = Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0)
+    seed(a, b) = Diff3D._cotangent_frame_seed(
+        Vec3(), x * a, y * a, (0.0, 0.0), (b, 0.0), (0.0, b))
+    tiny = nextfloat(0.0)
+    for scale in (tiny, ldexp(1.0, -1024), ldexp(1.0, -1023), ldexp(1.0, 1023))
+        @test seed(scale, 1.0) == seed(1.0, 1.0)
+        @test seed(1.0, scale) == seed(1.0, 1.0)
+        @test Diff3D._frame_unit(x * scale) == x
+    end
+    tex = _rp2_normal_texture((0.5, 0.0, 0.0))
+    for scale in (tiny, 1e-160, 1.0, 1e200, floatmax(Float64))
+        @test Diff3D._apply_normal_map_cotangent(
+            z, tex, 0.5, 0.5, seed(tiny, tiny), 1.0, scale) == x
+        flipped = Diff3D._normal_from_frame(z, x, y, tex, 0.5, 0.5, Vec2(-scale, 1.0))
+        @test (flipped.x, flipped.y, flipped.z) == (-1.0, 0.0, 0.0)
+    end
+    @test Diff3D._normal_from_frame(z, x, y, tex, 0.5, 0.5, 0.0) == z
+    # The columns of a cotangent frame may point in the same direction.
+    both = _rp2_normal_texture((1.0, 1.0, 0.0))
+    @test Diff3D._normal_from_frame(z, x, x, both, 0.5, 0.5, floatmax(Float64)) == x
+    for shading in (:smooth, :flat)
+        mat = MeshLambertMaterial(normal_map=tex, normal_scale=1e200)
+        pixel, light = _rp2_plane_pixel(mat; shading=shading)
+        expected = _rp2_shade(mat, light, x)
+        @test pixel ≈ [expected.r, expected.g, expected.b] atol=1e-6
+    end
+end
+
 @testset "exported normal maps use three.js r186 tangent frames" begin
     tex = _rp2_normal_texture((0.0, 0.6, 0.4))
     scene = Scene()
