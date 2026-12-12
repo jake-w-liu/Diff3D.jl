@@ -2512,6 +2512,8 @@ culling off for every node whatever its `frustum_culled`.
 `clipping_planes` (default empty) is a set of world-space [`Plane`](@ref)s. Each
 fragment on the negative side of any plane is discarded (three.js
 `renderer.clippingPlanes`), applied per pixel in both the flat and smooth paths.
+Renderer planes affect the camera view only. A clipped object still casts
+shadows. To clip the caster itself, use material planes with `clip_shadows=true`.
 
 `scissor_test=false` and `scissor=nothing` mirror the WebGLRenderer scissor state
 (`setScissorTest`, `setScissor`). When `scissor_test` is set and a rectangle
@@ -2762,12 +2764,12 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         if cache === nothing
             _build_shadow_query_from_drawables!(IdDict{AbstractLight,ShadowMap}(), nothing,
                 lights, meshes, mesh_worlds, instanced, instanced_worlds;
-                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                resolution=shadow_resolution,
                 primitives=primitives, primitive_worlds=primitive_worlds)
         else
             _build_shadow_query_from_drawables!(cache.shadow_maps, cache.shadow_depths,
                 lights, meshes, mesh_worlds, instanced, instanced_worlds;
-                resolution=shadow_resolution, clipping_planes=clipping_planes,
+                resolution=shadow_resolution,
                 primitives=primitives, primitive_worlds=primitive_worlds,
                 morph_scratch=cache.morph_positions)
         end

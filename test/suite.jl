@@ -3974,8 +3974,15 @@ end
         @test occursin("\"shadow\":{\"type\":\"directionalStatic\"", static_shadow_json)
         @test occursin("\"shadow\":{\"type\":\"pointDynamic\"", static_shadow_json)
         @test occursin("\"shadow\":{\"type\":\"spotStatic\"", static_shadow_json)
+        # The case exports its camera planes but keeps the light maps intact.
+        # Passing planes directly to a shadow map still clips the caster.
+        hide_scene = [Plane(Vec3(0.0, 1.0, 0.0), -10.0)]
+        clipped_case = WebGLExportCase("hidden", "Hidden", "", static_shadow_scene;
+                                       clipping_planes=hide_scene)
+        @test occursin("\"clippingPlanes\":[[0,1,0,-10]],\"lights\":" * static_shadow_json,
+                       Diff3D._web_case_json(clipped_case))
         clipped_shadow_json = Diff3D._web_shadow_json(static_shadow_scene, static_dir;
-            clipping_planes=[Plane(Vec3(0.0, 1.0, 0.0), -10.0)])
+            clipping_planes=hide_scene)
         clipped_shadow_data = match(r"\"data\":\[(.*?)\]", clipped_shadow_json)
         @test clipped_shadow_data !== nothing
         @test all(==(255), parse.(Int, split(clipped_shadow_data.captures[1], ",")))
@@ -4534,7 +4541,7 @@ end
         @test occursin("t.__webglTexture=tex", html)
         @test occursin("function refreshObjectTextures(o)", html)
         @test occursin("for(const o of visibleScratch) refreshObjectTextures(o);", html)
-        @test occursin("updateDynamicShadows(active,viewVisibleScratch,clip,mask);", html)
+        @test occursin("updateDynamicShadows(active,viewVisibleScratch,shadowClip,mask);", html)
         @test occursin("\"needsUpdate\":false", html)
         @test occursin("if(packed){ if(o.physicalScalarTex) uploadTextureData(packed,o.physicalScalarTex);", html)
         @test occursin("\"maxAnisotropy\":8", html)
@@ -5350,6 +5357,7 @@ end
         @test occursin("function renderDynamicPointShadow", html)
         @test occursin("function renderDynamicSpotShadow", html)
         @test occursin("function updateDynamicShadows", html)
+        @test occursin("const shadowClip=clipping({});", html)
         @test occursin("function bindShadowMaterialState", html)
         @test occursin("uShadowAlphaTest", html)
         @test occursin("uShadowOpacity", html)
@@ -5363,7 +5371,7 @@ end
         @test occursin("function drawShadowCaster(o,viewProj,clip)", html)
         @test occursin("function drawPointShadowCaster(o,viewProj,pos,far,clip)", html)
         @test occursin("else if(l.shadow.type===\"pointDynamic\") renderDynamicPointShadow(l,visible,clip)", html)
-        @test occursin("updateDynamicShadows(active,viewVisibleScratch,clip,mask); const light=lighting(active,mask)", html)
+        @test occursin("updateDynamicShadows(active,viewVisibleScratch,shadowClip,mask); const light=lighting(active,mask)", html)
         @test occursin("uShadowMode[0]", html)
         @test occursin("uShadowPointMatrix0[0]", html)
         @test occursin("pointShadowSample0", html)

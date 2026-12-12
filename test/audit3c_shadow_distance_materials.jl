@@ -516,17 +516,12 @@ end
     # plane z >= 0 removes the part of the green box at z < 0 but no ground pixel.
     scene, camera = _sd_multi_scene("multi")
     rt = RenderTarget(64, 64)
-    render!(rt, scene, camera; shadows=true, shadow_resolution=1024,
-            clipping_planes=[Plane(Vec3(0.0, 0.0, 1.0), 0.0)])
-    for ((row, col), want) in _SD_MULTI_ORACLE["multi"]
-        if (row, col) == (24, 33)
-            # three.js does not apply renderer planes in the shadow pass
-            # (WebGLClipping.beginShadows projects no planes), so the clipped
-            # part of the green box still casts the spot shadow here; render!
-            # clips shadow casters with the renderer planes for every receiver
-            # material (release-2.1 behaviour, outside this material's scope).
-            @test_broken isapprox(rt.color[row, col, :], want; atol=1e-5)
-        else
+    # WebGLClipping.beginShadows drops the renderer planes. The hidden part
+    # of the green box still casts the spot shadow at (24, 33).
+    for (shading, cache) in ((:flat, nothing), (:smooth, RenderCache()))
+        render!(rt, scene, camera; shadows=true, shadow_resolution=1024, shading=shading,
+                cache=cache, clipping_planes=[Plane(Vec3(0.0, 0.0, 1.0), 0.0)])
+        for ((row, col), want) in _SD_MULTI_ORACLE["multi"]
             @test isapprox(rt.color[row, col, :], want; atol=1e-5)
         end
     end
