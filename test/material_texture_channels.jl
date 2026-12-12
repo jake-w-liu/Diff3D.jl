@@ -152,3 +152,24 @@ end
         @test target.color[9, 9, :] ≈ fill(0.125, 3)
     end
 end
+
+@testset "Cached flat cutouts do not allocate per secondary UV" begin
+    function cutout_allocations(geo)
+        scene = Scene()
+        mask = Texture(reshape([1.0, 0.0], 1, 2, 1); filter=:nearest, tex_coord=1)
+        add!(scene, Mesh(geo, MeshBasicMaterial(alpha_map=mask, alpha_test=0.5)))
+        camera = PerspectiveCamera()
+        target = RenderTarget(17, 17)
+        cache = RenderCache()
+        draw!() = render!(target, scene, camera; shading=:flat, cache=cache)
+        draw!()
+        @test any(isfinite, target.depth)
+        return minimum(_ -> @allocated(draw!()), 1:3)
+    end
+    for T in (Float32, Float64)
+        geo = PlaneGeometry(width_segments=12, height_segments=12)
+        set_attribute!(geo, :uv2, T.(geo.uvs), 2)
+        delete_attribute!(geo, :uv)
+        @test cutout_allocations(geo) == 0
+    end
+end

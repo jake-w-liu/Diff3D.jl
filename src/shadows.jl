@@ -516,11 +516,6 @@ struct _ShadowClipVertex
     uv2::Vec2{Float64}
 end
 
-@inline function _shadow_uv2(attribute::BufferAttribute, index::Int)
-    u, v = _vertex_uv_attr(attribute, index)
-    return Vec2{Float64}(Float64(u), Float64(v))
-end
-
 @inline _shadow_near_distance(vertex::_ShadowClipVertex) =
     vertex.clip.z + vertex.clip.w
 
@@ -665,9 +660,9 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
             uv2v = Vec2(_vertex_uv(geo, i2)...)
             uv3 = Vec2(_vertex_uv(geo, i3)...)
             # Concrete in both branches, so the coordinates are not boxed.
-            uv2_1 = uv2_attr === nothing ? uv1 : _shadow_uv2(uv2_attr, i1)
-            uv2_2 = uv2_attr === nothing ? uv2v : _shadow_uv2(uv2_attr, i2)
-            uv2_3 = uv2_attr === nothing ? uv3 : _shadow_uv2(uv2_attr, i3)
+            uv2_1 = uv2_attr === nothing ? uv1 : _raster_uv2(uv2_attr, i1)
+            uv2_2 = uv2_attr === nothing ? uv2v : _raster_uv2(uv2_attr, i2)
+            uv2_3 = uv2_attr === nothing ? uv3 : _raster_uv2(uv2_attr, i3)
         end
         wp1 = has_clip ? mat4_transform_point(world_mat, v1) : _ZERO_V3
         wp2 = has_clip ? mat4_transform_point(world_mat, v2) : _ZERO_V3

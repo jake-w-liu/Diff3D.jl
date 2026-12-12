@@ -140,6 +140,20 @@ end
     (attr.data[b + 1], attr.data[b + 2])
 end
 
+# Flat cutouts and shadow passes read this attribute through the geometry's
+# abstract dictionary. Keep the common float storage types concrete so a UV
+# pair does not allocate on every triangle corner.
+@inline function _raster_uv2(@nospecialize(attr::BufferAttribute), i::Int)
+    if attr isa BufferAttribute{Float64}
+        return Vec2(_vertex_uv_attr(attr, i)...)
+    elseif attr isa BufferAttribute{Float32}
+        return Vec2{Float64}(_vertex_uv_attr(attr, i)...)
+    end
+    return _read_uv2(attr, i)::Vec2{Float64}
+end
+
+_read_uv2(attr::BufferAttribute, i::Int) = Vec2{Float64}(_vertex_uv_attr(attr, i)...)
+
 @inline _texture_uv_set(tex) =
     tex isa Texture ? _texture_tex_coord(tex.tex_coord) : 0
 @inline _map_uv(tex, u, v, u2, v2; default_uv2::Bool=false) =

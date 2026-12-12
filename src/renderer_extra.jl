@@ -3788,12 +3788,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
         if use_fragment_alpha
             for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
                 uv = Vec2(_vertex_uv(geo, vi)...)
-                uv2v = if uv2_attr === nothing
-                    uv
-                else
-                    uv2_tuple = _vertex_uv_attr(uv2_attr::BufferAttribute, vi)
-                    Vec2(uv2_tuple[1], uv2_tuple[2])
-                end
+                uv2v = uv2_attr === nothing ? uv : _raster_uv2(uv2_attr, vi)
                 attr_tri[slot] = ShadeVtx(tri[slot], mat4_transform_point(world_mat, vtx),
                                           _ZERO_V3, uv, uv2v, Color3(1.0, 1.0, 1.0))
             end

@@ -4602,33 +4602,11 @@ function _rasterize_geo_flat_body!(rt::RenderTarget, geo, world_mat::Mat4, face_
             invw_scratch = siw::Vector{Float64}
             alpha_albedo_map = albedo_map isa Texture ? albedo_map::Texture : nothing
             alpha_alpha_map = alpha_map isa Texture ? alpha_map::Texture : nothing
-            if uv2_attr === nothing
-                @inbounds for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
-                    uv = Vec2(_vertex_uv(geo, vi)...)
-                    tri_attr[slot] = ShadeVtx(
-                        tri[slot],
-                        mat4_transform_point(world_mat, vtx),
-                        _ZERO_V3,
-                        uv,
-                        uv,
-                        Color3(1.0, 1.0, 1.0),
-                    )
-                end
-            else
-                uv2_data = uv2_attr::BufferAttribute
-                @inbounds for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
-                    uv = Vec2(_vertex_uv(geo, vi)...)
-                    uv2_tuple = _vertex_uv_attr(uv2_data, vi)
-                    uv2v = Vec2(uv2_tuple[1], uv2_tuple[2])
-                    tri_attr[slot] = ShadeVtx(
-                        tri[slot],
-                        mat4_transform_point(world_mat, vtx),
-                        _ZERO_V3,
-                        uv,
-                        uv2v,
-                        Color3(1.0, 1.0, 1.0),
-                    )
-                end
+            @inbounds for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
+                uv = Vec2(_vertex_uv(geo, vi)...)
+                uv2v = uv2_attr === nothing ? uv : _raster_uv2(uv2_attr, vi)
+                tri_attr[slot] = ShadeVtx(tri[slot], mat4_transform_point(world_mat, vtx),
+                                          _ZERO_V3, uv, uv2v, Color3(1.0, 1.0, 1.0))
             end
 
             m = _clip_near_attr!(clipped_attr, tri_attr, 3, near)
