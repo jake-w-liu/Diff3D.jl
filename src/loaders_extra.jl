@@ -17616,23 +17616,43 @@ function _gltfx_draw_range_indices(geo::BufferGeometry, mode::Int)
 end
 
 function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
-                          vertex_colors::Bool, skip_skin_attributes::Bool)
+                          vertex_colors::Bool, skip_skin_attributes::Bool, skin_bytes::Int=0)
     n = geo.n_vertices
-    n > 0 && length(geo.positions) == 3n ||
+    0 < n <= typemax(Int) ÷ 3 && length(geo.positions) == 3n ||
         _gltfx_error("geometry must have 3 position values for each of its $n vertices")
     indices = _gltfx_draw_range_indices(geo, mode)
     indices === nothing && !isempty(geo.indices) && (indices = geo.indices)
     count, source = indices === nothing ? (n, "vertex") : (length(indices), "index")
     _gltf_validate_primitive_cardinality(mode, count, source, _gltfx_error)
+    # Check shapes before using any attribute length to reserve storage.
+    isempty(geo.normals) || length(geo.normals) == 3n ||
+        _gltfx_error("geometry normals do not match its vertices")
+    isempty(geo.uvs) || length(geo.uvs) == 2n ||
+        _gltfx_error("geometry uvs do not match its vertices")
+    floats = length(geo.positions) + length(geo.normals) + length(geo.uvs)
+    for (name, attr) in geo.attributes
+        0 < attr.item_size <= typemax(Int) ÷ n && attr.item_size * n == length(attr.data) ||
+            _gltfx_error("geometry attribute :$name does not match its vertices")
+        name === :color && !vertex_colors && continue
+        name in (:skinIndex, :skinWeight) && skip_skin_attributes && continue
+        # Larger custom attributes are rejected below with a specific diagnostic.
+        attr.item_size <= 4 && (floats += length(attr.data))
+    end
+    # Reserve the first primitive together. Let Vector grow geometrically
+    # after that to avoid copying the scene for each successive primitive.
+    if isempty(w.bin)
+        index_bytes = indices === nothing ? 0 :
+                      length(indices) * (n <= typemax(UInt16) ? sizeof(UInt16) : sizeof(UInt32))
+        bytes = sizeof(Float32) * floats + index_bytes + mod(-index_bytes, 4) + skin_bytes
+        sizehint!(w.bin, bytes)
+    end
     attrs = Dict{String,Any}()
     attrs["POSITION"] = _gltfx_float_accessor!(w, geo.positions, 3, "POSITION";
                                                minmax=true, target=34962)
     if !isempty(geo.normals)
-        length(geo.normals) == 3n || _gltfx_error("geometry normals do not match its vertices")
         attrs["NORMAL"] = _gltfx_direction_accessor!(w, geo.normals, Val(3))
     end
     if !isempty(geo.uvs)
-        length(geo.uvs) == 2n || _gltfx_error("geometry uvs do not match its vertices")
         attrs["TEXCOORD_0"] = _gltfx_float_accessor!(w, geo.uvs, 2, "TEXCOORD_0"; target=34962)
     end
     uv_count = Int(!isempty(geo.uvs))
@@ -17640,8 +17660,6 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
     targets = Dict{Int,Dict{String,Any}}()
     for name in sort!(collect(keys(geo.attributes)))
         attr = geo.attributes[name]
-        attr.item_size * n == length(attr.data) ||
-            _gltfx_error("geometry attribute :$name does not match its vertices")
         slot = _gltfx_morph_slot(name)
         if slot !== nothing
             gltf_name, k = slot
@@ -17736,7 +17754,16 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
     # Within one export, the geometry and its draw range are shared by identity.
     # The mode and the emitted attribute set determine which accessors can be reused.
     geometry = get!(w.geometry_records, (geo, mode, vertex_colors, skip_skin_attributes)) do
-        _gltfx_geometry!(w, geo, mode, vertex_colors, skip_skin_attributes)
+        # A skin adds four weights and up to four UInt16 joint codes per
+        # vertex, plus a 4x4 inverse bind matrix for each bone.
+        skin_bytes = if skinned && isempty(w.bin)
+            4 * length(obj.skin_weights) * sizeof(Float32) +
+                4 * length(obj.skin_indices) * sizeof(UInt16) +
+                16 * length(obj.skeleton.bones) * sizeof(Float32)
+        else
+            0
+        end
+        _gltfx_geometry!(w, geo, mode, vertex_colors, skip_skin_attributes, skin_bytes)
     end
     ntargets = length(geometry.targets)
     obj isa InstancedMesh && ntargets > 0 &&
