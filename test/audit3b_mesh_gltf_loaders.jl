@@ -1026,3 +1026,29 @@ end
         end
     end
 end
+
+@testset "glTF tangent directions are unit vectors with a handedness sign" begin
+    mktempdir() do dir
+        geo = PlaneGeometry()
+        mesh = Mesh(geo, MeshStandardMaterial())
+        source = [3e200, 4e200, 0, 1, -3e-200, 4e-200, 0, -1,
+                  floatmax(Float64), 0, 0, 1, 0, nextfloat(0.0), 0, -1]
+        unit = [0.6, 0.8, 0, 1, -0.6, 0.8, 0, -1, 1, 0, 0, 1, 0, 1, 0, -1]
+        for (ext, load) in (("gltf", load_gltf), ("glb", load_glb))
+            path = joinpath(dir, "frames.$ext")
+            set_attribute!(geo, :tangent, copy(source), 4)
+            save_gltf(path, mesh)
+            @test get_attribute(geo, :tangent).data == source
+            saved = read(path)
+            result = only(_a3b_meshes(load(path))).geometry
+            @test get_attribute(result, :tangent).data ≈ unit atol=eps(Float32)
+            for bad in ([0.0, 0, 0, 1], [0.0, NaN, 1, -1], [Inf, 0, 0, 1],
+                        [1.0, 0, 0, 0], [1.0, 0, 0, 2], [1.0, 0, 0, NaN],
+                        Any[true, 0, 0, 1], Any[1, 0, 0, true], Any[1, "0", 0, 1])
+                set_attribute!(geo, :tangent, repeat(bad, geo.n_vertices), 4)
+                @test_throws "geometry tangent" save_gltf(path, mesh)
+                @test read(path) == saved
+            end
+        end
+    end
+end

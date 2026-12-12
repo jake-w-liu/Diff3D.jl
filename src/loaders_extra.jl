@@ -17479,16 +17479,27 @@ end
 
 # ---- meshes ----
 
-# glTF normals are unit length (glTF 2.0 §3.7.2.1). Normalize before reducing
-# to Float32, so very large or small finite source directions are preserved.
-function _gltfx_normal_accessor!(w::_GLTFExportWriter, normals::Vector{Float64})
-    _, out = _gltfx_reserve_accessor!(w, Float32, length(normals), 3, 34962)
-    @inbounds for i in 1:3:length(normals)
-        x, y, z = normals[i], normals[i + 1], normals[i + 2]
-        isfinite(x) && isfinite(y) && isfinite(z) && !(iszero(x) && iszero(y) && iszero(z)) ||
-            _gltfx_error("geometry normal $((i + 2) ÷ 3) is zero or not finite")
-        n = normalize(Vec3(x, y, z))
+# glTF requires unit normal and tangent directions (glTF 2.0 §3.7.2.1).
+# Normalize before narrowing to Float32 to preserve extreme finite scales.
+function _gltfx_direction_accessor!(w::_GLTFExportWriter, data::Vector, ::Val{N}) where {N}
+    _, out = _gltfx_reserve_accessor!(w, Float32, length(data), N, 34962)
+    what = N == 3 ? "normal" : "tangent"
+    @inbounds for i in 1:N:length(data)
+        x, y, z = data[i], data[i + 1], data[i + 2]
+        x isa Real && y isa Real && z isa Real && !(x isa Bool || y isa Bool || z isa Bool) ||
+            _gltfx_error("geometry $what components must be real numbers")
+        v = Vec3(Float64(x), Float64(y), Float64(z))
+        isfinite(v.x) && isfinite(v.y) && isfinite(v.z) &&
+            !(iszero(v.x) && iszero(v.y) && iszero(v.z)) ||
+            _gltfx_error("geometry $what $(cld(i, N)) is zero or not finite")
+        n = normalize(v)
         out[i], out[i + 1], out[i + 2] = n.x, n.y, n.z
+        if N == 4
+            sign = data[i + 3]
+            sign isa Real && !(sign isa Bool) && (sign == -1 || sign == 1) ||
+                _gltfx_error("geometry tangent $(cld(i, N)) must have handedness -1 or 1")
+            out[i + 3] = sign
+        end
     end
     return length(w.accessors) - 1
 end
@@ -17573,7 +17584,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
                                                minmax=true, target=34962)
     if !isempty(geo.normals)
         length(geo.normals) == 3n || _gltfx_error("geometry normals do not match its vertices")
-        attrs["NORMAL"] = _gltfx_normal_accessor!(w, geo.normals)
+        attrs["NORMAL"] = _gltfx_direction_accessor!(w, geo.normals, Val(3))
     end
     if !isempty(geo.uvs)
         length(geo.uvs) == 2n || _gltfx_error("geometry uvs do not match its vertices")
@@ -17614,7 +17625,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
             attrs[gltf_name] = _gltfx_float_accessor!(w, attr.data, 2, gltf_name; target=34962)
         elseif name === :tangent
             attr.item_size == 4 || _gltfx_error("tangent attribute must have 4 components")
-            attrs["TANGENT"] = _gltfx_float_accessor!(w, attr.data, 4, "TANGENT"; target=34962)
+            attrs["TANGENT"] = _gltfx_direction_accessor!(w, attr.data, Val(4))
         elseif name === :skinIndex || name === :skinWeight
             # A SkinnedMesh writes its own skin_indices/skin_weights; on other
             # objects these are the JOINTS_0/WEIGHTS_0 data load_gltf keeps.
@@ -18443,8 +18454,9 @@ Exported:
   extents, not GLTFExporter's doubled `xmag`), and directional, point and spot
   lights (`KHR_lights_punctual`, decay 2). A camera or light aimed through its
   `target` gets the matching node rotation.
-- Geometry: positions, normals (normalised), uvs, `:uv2`, `:tangent`, `:color`
-  (components in `[0, 1]`, for a mesh only when its material uses vertex colours), skin joints and
+- Geometry: positions, normalised normals and `:tangent` directions (tangent
+  handedness must be -1 or 1), uvs, `:uv2`, `:color` (components in `[0, 1]`,
+  for a mesh only when its material uses vertex colours), skin joints and
   weights, indices, morph targets, influences and target names, other
   attributes as custom `_NAME` attributes (read back by
   `load_gltf(path; custom_attributes=true)`), and the draw range (as the index
