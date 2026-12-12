@@ -8145,7 +8145,7 @@ function _linear_track_sample(times::AbstractVector, values::AbstractVector, t)
     t >= times[n] && return values[n]
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
-    α = (t - times[lo]) / (times[hi] - times[lo])
+    α = _interpolation_fraction(times[lo], times[hi], t)
     return _lerp_value(values[lo], values[hi], α)
 end
 
@@ -8346,7 +8346,7 @@ function _track_value(tr::QuaternionKeyframeTrack, t)
     lo = searchsortedlast(times, t; lt=(<))
     tr.interpolation === :step && return values[lo]
     hi = lo + 1
-    α = (t - times[lo]) / (times[hi] - times[lo])
+    α = _interpolation_fraction(times[lo], times[hi], t)
     return quat_slerp(values[lo], values[hi], α)
 end
 
@@ -8369,7 +8369,7 @@ function _track_value(tr::MorphWeightsKeyframeTrack, t)
     lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     tr.interpolation === :step && return copy(values[lo])
-    α = (t - times[lo]) / (times[hi] - times[lo])
+    α = _interpolation_fraction(times[lo], times[hi], t)
     length(values[lo]) == length(values[hi]) ||
         error("morph-weight keyframes must have matching lengths")
     return [_stable_lerp(values[lo][i], values[hi][i], α) for i in eachindex(values[lo])]
@@ -8422,7 +8422,7 @@ function _sample_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTr
     length(p1) == length(p2) ||
         error("morph-weight keyframes must have matching lengths")
     resize!(out, length(p1))
-    α = (t - times[lo]) / (times[hi] - times[lo])
+    α = _interpolation_fraction(times[lo], times[hi], t)
     @inbounds for i in eachindex(p1)
         out[i] = _stable_lerp(p1[i], p2[i], α)
     end
@@ -8886,7 +8886,7 @@ function _interpolant_interpolate!(it::LinearInterpolant, i1::Int, t0, t, t1)
     stride = it.value_size
     offset1 = i1 * stride
     offset0 = offset1 - stride
-    weight1 = (t - t0) / (t1 - t0)
+    weight1 = _interpolation_fraction(t0, t1, t)
     weight0 = 1 - weight1
     @inbounds for i in 1:stride
         result[i] = values[offset0 + i] * weight0 + values[offset1 + i] * weight1
@@ -8924,7 +8924,7 @@ end
 function _interpolant_interpolate!(it::QuaternionLinearInterpolant, i1::Int, t0, t, t1)
     result = it.result_buffer
     v = it.sample_values
-    alpha = (t - t0) / (t1 - t0)
+    alpha = _interpolation_fraction(t0, t1, t)
     o1 = i1 * 4
     o0 = o1 - 4
     @inbounds begin

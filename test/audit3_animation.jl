@@ -327,3 +327,27 @@ end
         @test all(isfinite, out)
     end
 end
+
+@testset "Linear and quaternion tracks with wide time spans" begin
+    m = floatmax(Float64)
+    times = [-m, m]
+    obj = Group()
+    number = NumberKeyframeTrack(obj, "position[x]", times, [1.0, 5.0])
+    morph = MorphWeightsKeyframeTrack(obj, :morph_target_influences, times, [[1.0], [5.0]])
+    q0 = Quaternion(0.0, 0.0, 0.0, 1.0)
+    q1 = Quaternion(0.0, 1.0, 0.0, 0.0)
+    rotation = QuaternionKeyframeTrack(obj, :quaternion, times, [q0, q1])
+    linear = track_create_interpolant(number)
+    quaternion = track_create_interpolant(rotation)
+    for (t, weight) in ((0.0, 0.5), (m / 2, 0.75), (-m / 2, 0.25))
+        expected = 1.0 + 4weight
+        @test sample_track(number, t) == interpolant_evaluate(linear, t)[1] == expected
+        @test sample_track(morph, t) == [expected]
+        @test Diff3D._sample_morph_weights!(Float64[], morph, t) == [expected]
+        q = _audit3_q(quat_slerp(q0, q1, weight))
+        @test _audit3_q(sample_track(rotation, t)) ≈ q
+        @test interpolant_evaluate(quaternion, t) ≈ q
+    end
+    keys = [typemin(Int), typemax(Int)]
+    @test interpolant_evaluate(LinearInterpolant(keys, [0, 1], 1), 0)[1] ≈ 0.5
+end
