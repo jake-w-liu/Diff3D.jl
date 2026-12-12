@@ -480,6 +480,34 @@ end
     copy!(group, group)
     @test length(group.children) == 2
 
+    # An existing destination may be a descendant of the source. Snapshot
+    # its name and children before earlier siblings are appended to it.
+    root = Group(name="root")
+    branch = Group(name="branch")
+    nested = Group(name="nested")
+    add!(root, Group(name="sibling"))
+    add!(root, branch)
+    add!(branch, nested)
+    original = Group(name="original")
+    add!(nested, original)
+    copy!(nested, root)
+    @test nested.parent === branch && nested.children[1] === original
+    @test [node.name for node in nested.children] == ["original", "sibling", "branch"]
+    copied_nested = only(nested.children[3].children)
+    @test copied_nested !== nested && copied_nested.name == "nested"
+    @test only(copied_nested.children).name == "original"
+    @test only(copied_nested.children).parent === copied_nested
+
+    parent_lod, inner_lod = LOD(), LOD()
+    inner_lod.name = "inner"
+    add_lod_level!(parent_lod, 0.0, Group())
+    add_lod_level!(parent_lod, 2.0, inner_lod; hysteresis=0.2)
+    copy!(inner_lod, parent_lod; recursive=false)
+    @test length(inner_lod.levels) == 2
+    inner_copy = inner_lod.levels[2].object
+    @test inner_copy.name == "inner" && isempty(inner_copy.levels)
+    @test inner_copy.parent === inner_lod && inner_lod.levels[2].hysteresis == 0.2
+
     lod = LOD()
     near = Mesh(BoxGeometry(), MeshBasicMaterial())
     far = Mesh(BoxGeometry(), MeshBasicMaterial())

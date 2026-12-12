@@ -1809,17 +1809,26 @@ const _OBJECT_COPIED_VECTORS = (:morph_target_influences, :morph_target_names,
     name === :layers ? Layers(value.mask) :
     name === :material && value isa AbstractVector ? copy(value) : value
 
-function _copy_object_fields!(dest::T, source::T) where {T<:AbstractObject3D}
-    for name in fieldnames(T)
+# Like the clone shell below, use constant field indices so copying the
+# heterogeneous fields of a node does not box each matrix, vector or scalar.
+@generated function _copy_object_fields!(dest::T, source::T) where {T<:AbstractObject3D}
+    assignments = Expr[]
+    for (index, name) in enumerate(fieldnames(T))
         name in _OBJECT_COPY_LINK_FIELDS && continue
-        # three.js copies `layers.mask` into the destination's own Layers
-        # (Object3D.js:1622); `_copy_object_layers!` does that.
+        # The destination keeps its Layers object. Only its mask is copied.
         name === :layers && continue
-        _object_copy_skips_field(dest, name) && continue
-        setfield!(dest, name, _object_copy_value(name, getfield(source, name)))
+        field = QuoteNode(name)
+        push!(assignments, quote
+            if !_object_copy_skips_field(dest, $field)
+                setfield!(dest, $index, _object_copy_value($field, getfield(source, $index)))
+            end
+        end)
     end
-    _copy_object3d_state!(dest, source)
-    return dest
+    return quote
+        $(assignments...)
+        _copy_object3d_state!(dest, source)
+        dest
+    end
 end
 
 # Type-specific state that is not a plain field copy.
@@ -1848,28 +1857,21 @@ function _object_has_layer_state(obj::AbstractObject3D)
     end
 end
 
-function _copy_object_children!(dest::AbstractObject3D, source::AbstractObject3D,
-                                recursive::Bool)
-    recursive || return dest
-    # Snapshot: copying an object into its own subtree must not visit the
-    # clones it adds.
-    for child in copy(get_children(source))
-        add!(dest, clone(child))
-    end
-    return dest
+_object_copy_children(::AbstractObject3D, source::AbstractObject3D, recursive::Bool) =
+    recursive ? get_children(source) : ()
+
+# three.js LOD.copy (src/objects/LOD.js:87-105) ignores `recursive` and
+# copies only level objects, with their distances and hysteresis.
+function _object_copy_children(::LOD, source::LOD, ::Bool)
+    _validate_lod_levels(source, "LOD copy")
+    return source.levels
 end
 
-# three.js LOD.copy (src/objects/LOD.js:87-105) ignores `recursive`: it copies
-# the Object3D part without children and adds a clone of each level object at
-# the level's distance and hysteresis. Other children are not cloned.
-function _copy_object_children!(dest::LOD, source::LOD, ::Bool)
-    _validate_lod_levels(source, "LOD copy")
-    for level in copy(source.levels)
-        add_lod_level!(dest, level.distance, clone(level.object);
-                       hysteresis=level.hysteresis)
-    end
-    return dest
-end
+_clone_child(child::AbstractObject3D) = clone(child)
+_clone_child(level::LODLevel) = LODLevel(level.distance, level.hysteresis, clone(level.object))
+_add_cloned_child!(dest::AbstractObject3D, child::AbstractObject3D) = add!(dest, child)
+_add_cloned_child!(dest::LOD, level::LODLevel) =
+    add_lod_level!(dest, level.distance, level.object; hysteresis=level.hysteresis)
 
 """
     copy!(dest::T, source::T; recursive=true) where {T<:AbstractObject3D} -> dest
@@ -1890,9 +1892,15 @@ a clone of each level object is added as a level, and other children are not
 copied.
 """
 function Base.copy!(dest::T, source::T; recursive::Bool=true) where {T<:AbstractObject3D}
+    # Take the snapshot before writing fields or firing child-added events.
+    # A destination inside the source tree is itself part of the copy.
+    children = _object_copy_children(dest, source, recursive)
+    copies = isempty(children) ? () : map(_clone_child, children)
     _copy_object_fields!(dest, source)
     _copy_object_layers!(dest, source)
-    _copy_object_children!(dest, source, recursive)
+    for child in copies
+        _add_cloned_child!(dest, child)
+    end
     return dest
 end
 
@@ -1938,7 +1946,20 @@ function clone(source::AbstractObject3D; recursive::Bool=true)
     dest = _object_clone_shell(source)
     _copy_object3d_state!(dest, source)
     _copy_object_layers!(dest, source)
-    _copy_object_children!(dest, source, recursive)
+    return _copy_object_children!(dest, source, recursive)
+end
+
+# Clone shells and the groups built by SceneUtils are detached, so adding
+# each copy cannot modify the source tree. Avoid allocating a snapshot.
+function _copy_object_children!(dest::AbstractObject3D, source::AbstractObject3D,
+                                recursive::Bool)
+    children = _object_copy_children(dest, source, recursive)
+    isempty(children) && return dest
+    existing = get_children(dest)
+    sizehint!(existing, length(existing) + length(children))
+    for child in children
+        _add_cloned_child!(dest, _clone_child(child))
+    end
     return dest
 end
 
