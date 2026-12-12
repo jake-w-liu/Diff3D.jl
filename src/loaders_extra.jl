@@ -16951,6 +16951,23 @@ end
 
 const _GLTFX_TYPES = Dict(1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", 16 => "MAT4")
 
+_gltfx_component_type(::Type{UInt8}) = 5121
+_gltfx_component_type(::Type{UInt16}) = 5123
+_gltfx_component_type(::Type{UInt32}) = 5125
+_gltfx_component_type(::Type{Float32}) = 5126
+
+# Fill the aligned BIN region directly. The returned view is only used until
+# this accessor is complete, before a subsequent reservation can resize w.bin.
+function _gltfx_reserve_accessor!(w::_GLTFExportWriter, ::Type{T}, nvalues::Int,
+                                  ncomp::Int, target) where {T}
+    buffer_view = _gltfx_reserve_buffer_view!(w, sizeof(T) * nvalues, target)
+    values = reinterpret(T, w.bin)
+    acc = Dict{String,Any}("bufferView" => buffer_view, "componentType" => _gltfx_component_type(T),
+                           "count" => nvalues ÷ ncomp, "type" => _GLTFX_TYPES[ncomp])
+    push!(w.accessors, acc)
+    return acc, @view values[end - nvalues + 1:end]
+end
+
 # A FLOAT accessor of `ncomp`-component items; min/max are written where glTF
 # requires them (POSITION, animation inputs).
 function _gltfx_float_accessor!(w::_GLTFExportWriter, data::AbstractVector, ncomp::Int,
@@ -16958,25 +16975,17 @@ function _gltfx_float_accessor!(w::_GLTFExportWriter, data::AbstractVector, ncom
     isempty(data) && _gltfx_error("$what is empty")
     length(data) % ncomp == 0 ||
         _gltfx_error("$what has $(length(data)) values, not a multiple of $ncomp")
-    # Convert into the aligned BIN storage without staging a Float32 vector.
-    byte_length = sizeof(Float32) * length(data)
-    buffer_view = _gltfx_reserve_buffer_view!(w, byte_length, target)
-    values = reinterpret(Float32, w.bin)
-    offset = length(values) - length(data)
+    acc, values = _gltfx_reserve_accessor!(w, Float32, length(data), ncomp, target)
     for (i, v) in enumerate(data)
         v isa Real && !(v isa Bool) || _gltfx_error("$what value $(repr(v)) is not a real number")
         x = Float32(v)
         isfinite(x) || _gltfx_error("$what value $v is not a finite 32-bit float")
-        @inbounds values[offset + i] = x
+        @inbounds values[i] = x
     end
-    acc = Dict{String,Any}("bufferView" => buffer_view,
-                           "componentType" => 5126, "count" => length(data) ÷ ncomp,
-                           "type" => _GLTFX_TYPES[ncomp])
     if minmax
-        acc["min"] = [Float64(minimum(@view values[(offset + k):ncomp:end])) for k in 1:ncomp]
-        acc["max"] = [Float64(maximum(@view values[(offset + k):ncomp:end])) for k in 1:ncomp]
+        acc["min"] = [Float64(minimum(@view values[k:ncomp:end])) for k in 1:ncomp]
+        acc["max"] = [Float64(maximum(@view values[k:ncomp:end])) for k in 1:ncomp]
     end
-    push!(w.accessors, acc)
     return length(w.accessors) - 1
 end
 
@@ -17000,22 +17009,20 @@ function _gltfx_joint_accessor!(w::_GLTFExportWriter, values::Vector{Int}, what:
 end
 
 function _gltfx_index_accessor!(w::_GLTFExportWriter, indices::AbstractVector{Int}, nverts::Int)
-    for i in indices
-        1 <= i <= nverts || _gltfx_error("geometry index $i is out of bounds for $nverts vertices")
-    end
     # The largest value of the component type is reserved for primitive
     # restart (glTF 2.0 §3.7.2.1), so 16-bit indices reach 65534.
-    if nverts <= 65535
-        bytes = reinterpret(UInt8, UInt16[i - 1 for i in indices])
-        ctype = 5123
-    else
-        nverts <= 4294967295 || _gltfx_error("geometry has too many vertices for 32-bit indices")
-        bytes = reinterpret(UInt8, UInt32[i - 1 for i in indices])
-        ctype = 5125
+    nverts <= typemax(UInt32) || _gltfx_error("geometry has too many vertices for 32-bit indices")
+    T = nverts <= typemax(UInt16) ? UInt16 : UInt32
+    return _gltfx_write_indices!(w, indices, nverts, T)
+end
+
+function _gltfx_write_indices!(w::_GLTFExportWriter, indices::AbstractVector{Int},
+                               nverts::Int, ::Type{T}) where {T}
+    _, out = _gltfx_reserve_accessor!(w, T, length(indices), 1, 34963)
+    for (k, i) in enumerate(indices)
+        1 <= i <= nverts || _gltfx_error("geometry index $i is out of bounds for $nverts vertices")
+        @inbounds out[k] = htol(T(i - 1))
     end
-    push!(w.accessors, Dict{String,Any}("bufferView" => _gltfx_buffer_view!(w, bytes, 34963),
-                                        "componentType" => ctype, "count" => length(indices),
-                                        "type" => "SCALAR"))
     return length(w.accessors) - 1
 end
 
@@ -17470,8 +17477,8 @@ end
 
 # glTF normals are unit length (glTF 2.0 §3.7.2.1). Normalize before reducing
 # to Float32, so very large or small finite source directions are preserved.
-function _gltfx_unit_normals(normals::Vector{Float64})
-    out = similar(normals, Float32)
+function _gltfx_normal_accessor!(w::_GLTFExportWriter, normals::Vector{Float64})
+    _, out = _gltfx_reserve_accessor!(w, Float32, length(normals), 3, 34962)
     @inbounds for i in 1:3:length(normals)
         x, y, z = normals[i], normals[i + 1], normals[i + 2]
         isfinite(x) && isfinite(y) && isfinite(z) && !(iszero(x) && iszero(y) && iszero(z)) ||
@@ -17479,7 +17486,7 @@ function _gltfx_unit_normals(normals::Vector{Float64})
         n = normalize(Vec3(x, y, z))
         out[i], out[i + 1], out[i + 2] = n.x, n.y, n.z
     end
-    return out
+    return length(w.accessors) - 1
 end
 
 const _GLTFX_MORPH_KINDS = (("morphPosition", "POSITION"), ("morphNormal", "NORMAL"),
@@ -17562,8 +17569,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
                                                minmax=true, target=34962)
     if !isempty(geo.normals)
         length(geo.normals) == 3n || _gltfx_error("geometry normals do not match its vertices")
-        attrs["NORMAL"] = _gltfx_float_accessor!(w, _gltfx_unit_normals(geo.normals), 3,
-                                                 "NORMAL"; target=34962)
+        attrs["NORMAL"] = _gltfx_normal_accessor!(w, geo.normals)
     end
     if !isempty(geo.uvs)
         length(geo.uvs) == 2n || _gltfx_error("geometry uvs do not match its vertices")

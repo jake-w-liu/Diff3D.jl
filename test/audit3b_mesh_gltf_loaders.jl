@@ -934,3 +934,36 @@ end
         end
     end
 end
+
+function _a3b_geometry_allocations(writer, geo)
+    empty!(writer.bin)
+    empty!(writer.accessors)
+    empty!(writer.buffer_views)
+    return @allocated Diff3D._gltfx_geometry!(writer, geo, 4, false, false)
+end
+
+@testset "glTF mesh accessors write aligned data without full-size staging arrays" begin
+    w = Diff3D._GLTFExportWriter(true)
+    push!(w.bin, 0xab)
+    for (n, T, component) in ((65535, UInt16, 5123), (65536, UInt32, 5125))
+        indices = [0, n, 1, 2, 0]
+        idx = Diff3D._gltfx_index_accessor!(w, view(indices, 2:4), n)
+        acc = w.accessors[idx + 1]
+        @test acc["componentType"] == component
+        @test acc["count"] == 3
+        v = w.buffer_views[acc["bufferView"] + 1]
+        @test v["target"] == 34963
+        @test v["byteOffset"] % 4 == 0
+        @test v["byteLength"] == 3sizeof(T)
+        @test w.bin[v["byteOffset"]+1:end] == reinterpret(UInt8, htol.(T[n - 1, 0, 1]))
+        @test_throws ArgumentError Diff3D._gltfx_index_accessor!(w, [1, 2, n + 1], n)
+    end
+    @test w.bin[1:4] == [0xab, 0x00, 0x00, 0x00]
+    if Base.JLOptions().opt_level > 0
+        geo = SphereGeometry(width_segments=128, height_segments=64)
+        _a3b_geometry_allocations(w, geo)
+        # The output buffer is warm. Either a normal or an index copy alone
+        # would allocate over 90 KiB for this geometry.
+        @test _a3b_geometry_allocations(w, geo) < 64 * 1024
+    end
+end
