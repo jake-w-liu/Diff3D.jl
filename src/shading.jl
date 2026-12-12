@@ -81,6 +81,21 @@ end
 
 lerp_scalar(a, b, t) = a + (b - a) * t
 
+# Face direction is independent of triangle area. Use the ordinary cross
+# product where its squared length is representable and the scaled triangle
+# calculation when a difference, product or squared length is out of range.
+@inline function _winding_normal(a::Vec3, b::Vec3, c::Vec3, mirrored::Bool=false)
+    n = cross(b - a, c - a)
+    squared = n.x * n.x + n.y * n.y + n.z * n.z
+    if floatmin(Float64) <= squared <= floatmax(Float64)
+        unit = n / sqrt(squared)
+    else
+        unit = triangle_normal(Triangle(a, b, c))
+        iszero(unit.x) && iszero(unit.y) && iszero(unit.z) && return Vec3(0.0, 0.0, 1.0)
+    end
+    return mirrored ? -unit : unit
+end
+
 # Flat-shading face normal: average of the authored per-vertex normals
 # transformed to world space, so orientation follows the geometry's normals
 # rather than its (possibly inconsistent) triangle winding. Falls back to the
@@ -95,12 +110,13 @@ lerp_scalar(a, b, t) = a + (b - a) * t
             mat4_transform_direction(normal_mat, get_normal(geo, i2)),
             mat4_transform_direction(normal_mat, get_normal(geo, i3)),
         )
-        nl = norm(n)
-        nl > 1e-12 && return normalize(n)
+        if !iszero(n.x) || !iszero(n.y) || !iszero(n.z)
+            return normalize(n)
+        end
     end
-    tri = Triangle(v1, v2, v3)
-    return triangle_area(tri) > 5e-13 ?
-        triangle_normal(tri) : Vec3(0.0, 0.0, 1.0)
+    # The cross product of world edges acquires the determinant sign of
+    # the transform. Undo it to match an inverse-transpose vertex normal.
+    return _winding_normal(v1, v2, v3, _world_mirrors_faces(normal_mat))
 end
 
 # Optional material texture field (nothing if the material has no such map).

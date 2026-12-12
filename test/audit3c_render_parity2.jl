@@ -105,6 +105,41 @@ _rp2_shade(material, light, n) =
     # within 2/255. A mirrored sphere went from 207/255 to 8/255.
 end
 
+@testset "Missing face normals follow winding across scales and reflections" begin
+    # This slope faces (1, 0, 1) at every size. A reflection in Y preserves
+    # its normal while reversing the winding of the world-space edges.
+    for w in (1.0, 1e-8), sy in (1.0, -1.0)
+        positions = w .* [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0]
+        geo = BufferGeometry(positions, Float64[], Float64[], [1, 2, 3], 3, 1)
+        scene = Scene()
+        mesh = Mesh(geo, MeshLambertMaterial())
+        mesh.scale = Vec3(1.0, sy, 1.0)
+        add!(scene, mesh)
+        add!(scene, DirectionalLight(position=Vec3(1.0, 0.0, 0.0), intensity=π))
+        camera = OrthographicCamera(left=-w, right=w, bottom=-w, top=w, near=0.1, far=10.0)
+        camera.position = Vec3(0.0, 0.0, 5.0)
+        for shading in (:flat, :smooth)
+            rt = render!(RenderTarget(21, 21), scene, camera; shading=shading)
+            @test rt.color[11, 11, :] ≈ fill(inv(sqrt(2.0)), 3)
+        end
+    end
+    for w in (nextfloat(0.0), 1e-200, 1e200, floatmax(Float64))
+        @test Diff3D._winding_normal(Vec3(), Vec3(0.0, w, 0.0),
+                                    Vec3(0.0, 0.0, w)) == Vec3(1.0, 0.0, 0.0)
+    end
+    @test Diff3D._winding_normal(Vec3(), Vec3(), Vec3()) == Vec3(0.0, 0.0, 1.0)
+
+    # A large world scale shortens the inverse-transformed authored normal
+    # without changing its direction. It still overrides the geometric normal.
+    geo = PlaneGeometry()
+    fill!(geo.normals, 0.0)
+    geo.normals[1:3:end] .= 1.0
+    normal_mat = Diff3D.mat4_scaling(1e-20, 1.0, 1.0)
+    @test Diff3D._flat_face_normal(geo, 1, 2, 3, Vec3(), Vec3(1.0, 0.0, 0.0),
+                                  Vec3(0.0, 1.0, 0.0), normal_mat, true) ==
+          Vec3(1.0, 0.0, 0.0)
+end
+
 @testset "normal maps preserve direction across the Float64 range" begin
     x, y, z = Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0)
     seed(a, b) = Diff3D._cotangent_frame_seed(

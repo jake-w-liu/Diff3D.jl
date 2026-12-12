@@ -1996,10 +1996,8 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
         # fallback in the flat path) instead of indexing the empty buffer.
         fallback_n = _ZERO_V3
         if !has_normals
-            p1 = get_vertex(geo, i1); p2 = get_vertex(geo, i2); p3 = get_vertex(geo, i3)
-            gn = cross(p2 - p1, p3 - p1)
-            gl = norm(gn)
-            fallback_n = gl > 1e-12 ? gn / gl : Vec3(0.0, 0.0, 1.0)
+            fallback_n = _winding_normal(get_vertex(geo, i1), get_vertex(geo, i2),
+                                         get_vertex(geo, i3))
         end
         @inbounds begin
             tri[1] = _shade_vertex(geo, i1, world_mat, normal_mat, modelview,
