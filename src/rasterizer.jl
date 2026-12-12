@@ -2316,7 +2316,7 @@ function _render_smooth_opaque!(rt::RenderTarget, meshes, worlds, lights, proj, 
     end
     if cache === nothing
         scratch = [_SmoothBandScratch() for _ in 1:workers]
-        counter = Threads.Atomic{Int}(0)
+        counter = Threads.Atomic{Int}(workers)
         failures = Vector{Any}(nothing, workers)
     else
         scratch = cache.smooth_bands
@@ -2324,7 +2324,7 @@ function _render_smooth_opaque!(rt::RenderTarget, meshes, worlds, lights, proj, 
             push!(scratch, _SmoothBandScratch())
         end
         counter = cache.smooth_band_counter
-        counter[] = 0
+        counter[] = workers
         failures = cache.smooth_band_failures
         resize!(failures, workers)
         fill!(failures, nothing)
@@ -2351,13 +2351,14 @@ function _run_smooth_bands!(rt::RenderTarget, meshes, worlds, lights, proj, view
                             ortho_dir, scratch::Vector{_SmoothBandScratch},
                             counter::Threads.Atomic{Int}, failures::Vector{Any},
                             band_rows::Int, bands::Int, workers::Int)
-    Threads.@threads for worker in 1:workers
+    function draw_bands(worker)
         s = scratch[worker]
         previous_calls = _install_material_calls!(s.calls)
         try
-            while true
-                band = Threads.atomic_add!(counter, 1) + 1
-                band > bands && break
+            # Reserve one band per worker. An idle worker drops its material
+            # slots at frame end and would have to allocate them again.
+            band = worker
+            while band <= bands
                 band_lo = ylo + (band - 1) * band_rows
                 band_hi = min(band_lo + band_rows - 1, yhi)
                 _render_smooth!(rt, meshes, lights, proj, view, near, cam_pos, shadow_fn;
@@ -2368,6 +2369,8 @@ function _run_smooth_bands!(rt::RenderTarget, meshes, worlds, lights, proj, view
                                 smooth_clipped=s.clipped, smooth_sx=s.sx,
                                 smooth_sy=s.sy, smooth_sz=s.sz, smooth_iw=s.iw,
                                 worlds=worlds)
+                workers == bands && break
+                band = Threads.atomic_add!(counter, 1) + 1
             end
         catch err
             failures[worker] = err
@@ -2375,6 +2378,16 @@ function _run_smooth_bands!(rt::RenderTarget, meshes, worlds, lights, proj, view
         finally
             _restore_material_calls!(previous_calls)
         end
+        return nothing
+    end
+    # Share the frame arguments once. Each task captures only a reference
+    # and a scratch index. The caller handles one share of the work.
+    job = Ref(draw_bands)
+    @sync begin
+        for worker in 2:workers
+            Threads.@spawn job[](worker)
+        end
+        draw_bands(1)
     end
     return nothing
 end

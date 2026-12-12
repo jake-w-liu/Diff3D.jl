@@ -40,6 +40,16 @@ end
             @test banded.color == serial.color
             @test banded.depth == serial.depth
         end
+        if Threads.nthreads() > 1
+            # Each worker gets a band even when another worker finishes
+            # first. Its dispatch slots should survive for the next frame.
+            @test all(b -> !isempty(b.calls.slots), cache.smooth_bands)
+            first_slots = [first(b.calls.slots) for b in cache.smooth_bands]
+            render!(banded, scene, camera; shading=:smooth, shadows=true, cache=cache)
+            @test all(i -> first(cache.smooth_bands[i].calls.slots) === first_slots[i],
+                      eachindex(first_slots))
+            @test banded.color == serial.color && banded.depth == serial.depth
+        end
         box = (3, 5, size - 9, size - 12)
         render!(serial, scene, camera; shading=:smooth, scissor=box, scissor_test=true,
                 threaded=false)
@@ -58,4 +68,8 @@ end
     @test_throws ArgumentError render!(RenderTarget(64, 64), scene, camera;
                                        shading=:smooth, cache=cache)
     @test all(isnothing, cache.smooth_band_failures)
+    tex.wrap_s = :repeat
+    banded = render!(RenderTarget(64, 64), scene, camera; shading=:smooth, cache=cache)
+    serial = render!(RenderTarget(64, 64), scene, camera; shading=:smooth, threaded=false)
+    @test banded.color == serial.color && banded.depth == serial.depth
 end
