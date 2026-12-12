@@ -25,6 +25,8 @@ general rendering superiority for either engine.
 
 ## Installation
 
+Diff3D requires Julia 1.13.x. With Juliaup, launch it with `julia +1.13`.
+
 Install the registered package with:
 
 ```julia
@@ -116,8 +118,7 @@ include("docs/make.jl")
 ```
 
 The documentation environment refers to this checkout by a relative path, so it
-needs no development path of its own. Build it with the Julia version the
-documentation workflow pins.
+needs no development path of its own. Build it with Julia 1.13.
 
 After a successful build, open the local documentation at:
 

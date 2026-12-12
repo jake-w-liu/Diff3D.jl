@@ -2518,8 +2518,7 @@ function _render_wireframe_mesh_from_mesh!(rt::RenderTarget, mesh::Mesh, world::
                                            xlo::Int, xhi::Int, ylo::Int, yhi::Int,
                                            cache::Union{Nothing,RenderCache},
                                            lights=nothing, cam_pos=nothing, shadow_fn=nothing)
-    # Branch rather than pass `receives ? shadow_fn : nothing`: a union-typed
-    # argument made the calls below dynamic on Julia 1.10.
+    # Keep the shadow argument concrete at each call site.
     if shadow_fn !== nothing && !object_receives_shadow(mesh)
         return _render_wireframe_mesh_from_mesh!(rt, mesh, world, proj, view, near,
                                                  xlo, xhi, ylo, yhi, cache, lights,

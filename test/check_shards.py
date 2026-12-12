@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 from pathlib import Path
+import re
 import tomllib
 
 
@@ -37,6 +38,8 @@ def validate_reports(reports: list[dict], *, groups: int, revision: str) -> list
         key = tuple(report.get(field) for field in ("julia", "os", "arch"))
         if not all(isinstance(value, str) and value for value in key):
             raise ValueError("shard environment is missing")
+        if not re.fullmatch(r"1\.13\.[0-9]+", key[0]):
+            raise ValueError(f"expected a Julia 1.13 release, got {key[0]}")
         by_environment[key].append(report)
     if len(by_environment) != groups:
         raise ValueError(f"expected {groups} runtime/platform groups, found {len(by_environment)}")

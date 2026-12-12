@@ -482,8 +482,7 @@ struct LODLevel
 end
 
 # Preserve the tuple-like surface used by existing code while keeping each
-# level's scalar fields in a concrete layout. A vector of abstract-field tuples
-# boxes every scalar field access on Julia 1.10 and 1.12.
+# level's scalar fields in a concrete layout to avoid boxing on access.
 Base.length(::LODLevel) = 3
 Base.firstindex(::LODLevel) = 1
 Base.lastindex(::LODLevel) = 3

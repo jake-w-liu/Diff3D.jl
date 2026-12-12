@@ -713,8 +713,7 @@ end
     @test light_cache_depth(light) == 0
 end
 
-# Measured through a function: on Julia 1.10 `@allocated` on a loop variable at
-# testset top level counts 144 bytes even for a camera under a Group.
+# Measure the camera call inside a function to exclude testset loop overhead.
 view_matrix_allocations(camera) = @allocated view_matrix(camera)
 
 @testset "view_matrix of a camera under a light, LOD, sprite or line does not allocate" begin

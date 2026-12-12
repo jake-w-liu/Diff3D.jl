@@ -57,11 +57,10 @@ libraries, use `python -m playwright install --with-deps chromium`.
 
 ## CI Coverage
 
-- `.github/workflows/ci.yml` runs package tests on the minimum supported Julia
-  release (1.10) and the current stable release (1.13), plus the full
-  registered-example browser smoke sweep through
-  `examples/verify_examples_registry.py`. Both versions are named explicitly so
-  a recorded result stays reproducible after a newer stable Julia appears.
+- `.github/workflows/ci.yml` runs all six package test shards on Julia 1.13
+  and checks registered examples through `examples/verify_examples_registry.py`.
+  Routine CI covers Linux. Release validation adds macOS and Windows and
+  checks all 18 native shard reports against the same commit.
 - `test/check_no_local_paths.py` rejects machine-specific filesystem paths in
   every tracked file and inside every tracked evidence archive, because a
   registered package ships all of them.

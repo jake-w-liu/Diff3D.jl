@@ -567,10 +567,8 @@ function _of_instanced_frame_allocations(rt, scene, camera, cache; kw...)
 end
 
 @testset "an instanced mesh adds no per-frame allocation for either frustum_culled" begin
-    # Passing `frustum_culled ? frustum : nothing` to the opaque instanced
-    # draw allocated 784 bytes per InstancedMesh per cached frame on Julia
-    # 1.10 (64 -> 848 bytes flat, 352 -> 1136 smooth with shadows), where
-    # release-2.1 adds nothing over a scene without the instanced mesh.
+    # Passing a union-typed frustum to the opaque draw previously allocated
+    # once per instanced mesh in every cached frame.
     if Base.JLOptions().opt_level > 0
         camera = _of_camera()
         rt = RenderTarget(32, 32)

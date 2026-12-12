@@ -136,8 +136,7 @@ end
     # A sprite is drawn in the transparent pass. The cached item list used to be
     # shrunk by a size hint every frame and regrown by the push, and the
     # render-order key of each line, point or sprite object was boxed by a
-    # dynamically dispatched call: 600 bytes per frame on Julia 1.10, where 2.0
-    # accounted 376.
+    # dynamically dispatched call.
     camera = PerspectiveCamera(fov=π / 4, aspect=1.0, near=0.1, far=100.0)
     texture = Texture(ones(Float64, 2, 2, 3); filter=:nearest, colorspace=:linear)
     scene = Scene(background=Color3(0.0, 0.0, 0.0))

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Diff3D now requires Julia 1.13.x for the package, documentation, and CI.
+  Release validation still covers Linux, macOS, and Windows.
+
 ## 2.1.0
 
 A feature and performance release. 2.1 adds most of the three.js r186 example

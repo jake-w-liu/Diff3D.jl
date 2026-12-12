@@ -2334,7 +2334,6 @@ end
         geo = PlaneGeometry(width=4.0, height=4.0)
         @test geo.n_vertices == 4
         @test geo.n_faces == 2
-        # Julia 1.10 accounts 1,368 bytes here; Julia 1.12 accounts 912.
         @test_opt_alloc 1536 PlaneGeometry(width=4.0, height=4.0)
     end
 
@@ -2375,7 +2374,6 @@ end
         @test all(isfinite, geo.positions)
         @test all(isfinite, geo.normals)
         @test all(isfinite, geo.uvs)
-        # Julia 1.10 accounts 4,128 bytes here; Julia 1.12 accounts 3,664.
         @test_opt_alloc 4352 CircleGeometry(radius=1.0)
     end
 
@@ -4445,7 +4443,6 @@ end
                                                             light_alloc_scene;
                                                             num_buf=light_num_buf)
         Diff3D._web_lights_json(light_alloc_scene)
-        # Julia 1.10/1.12 account 50,368/32,160 bytes, respectively.
         @test_opt_alloc 53248 Diff3D._web_lights_json(light_alloc_scene)
         light_alloc_case = WebGLExportCase("light_alloc", "Light Alloc", "streamed",
                                            light_alloc_scene; radius=4.0)
@@ -6136,7 +6133,6 @@ end
         loaded = load_stl(f)
         @test loaded.n_faces == geo.n_faces
         @test loaded.n_vertices == geo.n_faces * 3    # STL: independent verts
-        # Julia 1.10/1.12 account 1,176/656 bytes, respectively.
         @test_opt_alloc 1280 save_stl_binary(f, geo)
         stress = PlaneGeometry(width_segments=32, height_segments=32)
         save_stl_binary(f, stress)
@@ -6174,7 +6170,6 @@ end
         @test geo.n_vertices == 3
         @test get_vertex(geo, 2).x ≈ 1.0
         @test get_normal(geo, 1).z ≈ 1.0
-        # Julia 1.10/1.12 account 1,432/880 bytes, respectively.
         @test_opt_alloc 1536 Diff3D._looks_binary_stl(f)
         @test_opt_alloc 6000 load_stl(f)
         stress_io = IOBuffer()
@@ -6940,7 +6935,6 @@ end
         cube_hull = ConvexGeometry(cube_points)
         @test cube_hull.n_faces == 12
         @test cube_hull.n_vertices == 36
-        # Julia 1.10/1.12 account 18,208/14,048 bytes, respectively.
         @test_opt_alloc 18432 ConvexGeometry(cube_points)
         cube_box = compute_bounding_box(cube_hull)
         @test cube_box.min == Vec3(-1.0, -1.0, -1.0)
@@ -7021,7 +7015,6 @@ end
         @test geo.n_faces == 0
         @test get_vertex(geo, 1) == Vec3(0.0, 0.0, 0.0)
         @test get_vertex(geo, 10) == Vec3(3.0, 1.0, 0.0)
-        # Julia 1.10/1.12 account 1,336/800 bytes, respectively.
         @test_opt_alloc 1536 CatmullRomCurveGeometry(curve; segments=9)
 
         for mode in (:centripetal, :chordal)
@@ -7106,11 +7099,7 @@ end
         @test csg_evaluate(cube, shifted, :addition).n_faces == union_geo.n_faces
         @test csg_evaluate(cube, shifted, :subtraction).n_faces == subtract_geo.n_faces
         @test csg_evaluate(cube, shifted, :intersection).n_faces == intersect_geo.n_faces
-        # Vector backing-store allocation differs across supported Julia lines.
-        # Keep a tight ratchet for each line instead of relaxing the latest limit.
-        csg_alloc_limits = VERSION < v"1.11" ? (105_000, 102_000, 95_000) :
-                           VERSION < v"1.12" ? (100_000, 94_000, 85_000) :
-                           (80_000, 78_000, 78_000)
+        csg_alloc_limits = (80_000, 78_000, 78_000)
         @test_opt_alloc csg_alloc_limits[1] csg_union(cube, shifted)
         @test_opt_alloc csg_alloc_limits[2] csg_subtract(cube, shifted)
         @test_opt_alloc csg_alloc_limits[3] csg_intersect(cube, shifted)
@@ -7180,7 +7169,6 @@ end
         @test param.n_vertices == 12
         @test param.n_faces == 12
         @test length(param.uvs) == 24
-        # Julia 1.10/1.12 account 1,304/752 bytes, respectively.
         @test_opt_alloc 1536 NURBSCurveGeometry(line_curve; segments=4)
         @test_opt_alloc 4096 NURBSSurfaceGeometry(surface; slices=4, stacks=2)
         @test_opt_alloc 3072 ParametricGeometry((u, v) -> Vec3(u, v, u + v), 3, 2)
@@ -7226,7 +7214,6 @@ end
         ]
         closed_ex = ExtrudeGeometry(tri; extrude_path=closed_path)
         @test closed_ex.n_faces == 4 * 3 * 2
-        # Julia 1.10/1.12 account 4,256/3,600 bytes, respectively.
         @test_opt_alloc 4352 ExtrudeGeometry(tri; extrude_path=closed_path)
         @test_throws ArgumentError ExtrudeGeometry(sq; extrude_path=[Vec3(0.0, 0.0, 0.0)])
         @test_throws ArgumentError ExtrudeGeometry([Vec2(0.0, 0.0), Vec2(1.0, 0.0)];
@@ -11693,15 +11680,15 @@ end
         grid64 = GridHelper(10.0, 64)
         @test grid64.geometry.n_vertices == 260                  # 65 lines × 2 dirs × 2 verts
         # GridHelper.js also fills a colour buffer as large as the positions
-        # (65 x 4 vertices x 3 floats); Julia 1.13/1.10 account 15,552/14,448 bytes.
+        # (65 x 4 vertices x 3 floats). Julia 1.13 accounts for 15,552 bytes.
         @test has_attribute(grid64.geometry, :color)
         @test_opt_alloc 16384 GridHelper(10.0, 64)
         helper_mesh = Mesh(BoxGeometry(width=2.0,height=2.0,depth=2.0), MeshBasicMaterial())
         bh = BoxHelper(helper_mesh)
         @test bh.geometry.n_vertices == 24                       # 12 edges × 2 verts
-        # Julia 1.13/1.10 account 1,424/2,064 bytes. Since 2.1 the helper's
+        # Julia 1.13 accounts for 1,424 bytes. Since 2.1 the helper's
         # line object carries a render order and its material the blending
-        # state (96 bytes); 2.0 accounted 2,032 bytes on Julia 1.10.
+        # state (96 bytes).
         @test_opt_alloc 2096 BoxHelper(helper_mesh)
         helper_camera = PerspectiveCamera()
         @test CameraHelper(helper_camera).geometry.n_vertices == 24
@@ -12992,9 +12979,7 @@ end
             add!(scene, amb_light)
             add!(scene, d)
             lights = Diff3D.collect_lights(scene)
-            # Julia 1.9 can materialize structurally equal `Union` objects with
-            # distinct identities, so compare the type values rather than
-            # their internal object identities.
+            # Compare the element type by value, independent of object identity.
             @test eltype(lights) == Diff3D.SceneLight
             c = Diff3D.shade_face(n, vd, p, mat, lights)
             # Independent hand recomputation of the same accumulation order: emissive + ambient fill + lambert direct.
@@ -14357,7 +14342,6 @@ end
             ph = PlaneHelper(pl, 2.0)
             @test ph isa LineSegments
             @test ph.geometry.n_vertices == 10
-            # Julia 1.10/1.12 account 1,664/992 bytes, respectively.
             @test_opt_alloc 1792 PlaneHelper(pl, 2.0)
 
             # PolarGridHelper: 16 spokes + 8 rings * 64 chords = 528 segs = 1056 verts.
@@ -14366,7 +14350,7 @@ end
             @test pg.geometry.n_vertices == 1056
             @test iseven(pg.geometry.n_vertices)
             # PolarGridHelper.js also fills a colour buffer as large as the
-            # positions; Julia 1.13/1.10 account 58,560/52,176 bytes.
+            # positions. Julia 1.13 accounts for 58,560 bytes.
             @test_opt_alloc 64000 PolarGridHelper(10.0, 16, 8)
         end
 
@@ -18555,10 +18539,7 @@ end
         end
 
         @testset "docs" begin
-            # docs.jl: doc-attachment loop must not call Base.Docs.hasdoc unguarded
-            # (it only exists on Julia >= 1.11; on 1.9/1.10 the old code made
-            # `using Diff3D` fail outright, so reaching this point plus an attached
-            # docstring exercises the guarded path).
+            @test Base.Docs.hasdoc(Diff3D, :Euler)
             euler_doc = string(@doc Euler)
             @test occursin("Euler(x, y, z[, order])", euler_doc)
             # Old docstring advertised a nonexistent keyword method `Euler(x, y, z; order=:XYZ)`.
@@ -24468,9 +24449,7 @@ end
     union_probe()
     subtract_probe()
     intersect_probe()
-    csg_alloc_limits = VERSION < v"1.11" ? (105_000, 102_000, 95_000) :
-                       VERSION < v"1.12" ? (100_000, 94_000, 85_000) :
-                       (80_000, 78_000, 78_000)
+    csg_alloc_limits = (80_000, 78_000, 78_000)
     @test !DIFF3D_ALLOC_ASSERTIONS_ENABLED || frame_probe() == 0
     @test !DIFF3D_ALLOC_ASSERTIONS_ENABLED ||
           union_probe() <= csg_alloc_limits[1]

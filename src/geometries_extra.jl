@@ -5106,9 +5106,8 @@ end
 @inline _extrude_next(ranges::Vector{UnitRange{Int}}, k::Int, j::Int) =
     j == last(ranges[k]) ? first(ranges[k]) : j + 1
 
-# Top-level rather than a closure over `moves`/`offsets`/`base`: Julia ≤ 1.10
-# cannot infer captured variables, so each closure call boxed its Vec2 result
-# (~4 KiB per extrusion). The same is true of `_extrude_write_vertex!`.
+# Pass the layer arrays explicitly to keep the Vec2 result unboxed in
+# the extrusion loop. The same applies to `_extrude_write_vertex!`.
 @inline function _extrude_layer_point(moves::Union{Nothing,Vector{Vec2{Float64}}},
                                       base::Vector{Vec2{Float64}},
                                       offsets::Vector{Float64}, l::Int, j::Int)

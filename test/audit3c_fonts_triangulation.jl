@@ -862,13 +862,11 @@ end
     zig = [Vec3(0.0, 0, 0), Vec3(1.0, 0, 0), Vec3(1.0, 1, 0), Vec3(1.0, 1, 1), Vec3(0.0, 1, 1)]
     # Counts, index-weighted index sum, and plain and index-weighted sums of
     # positions, normals and uvs: any reordering or value change above ~1e-10
-    # shows. The buffers are byte-identical to v2.0.0 on a given Julia, but sin,
-    # cos and friends differ by an ulp between Julia 1.10 and 1.13, hence the
-    # tolerance instead of a byte hash.
+    # shows. Allow for rounding differences in trigonometric functions.
     checksums(g) = (g.n_vertices, g.n_faces, sum(k * i for (k, i) in enumerate(g.indices)),
         [f(v) for v in (g.positions, g.normals, g.uvs)
               for f in (v -> sum(v), v -> sum(k * x for (k, x) in enumerate(v)))]...)
-    # v2.0.0 (6b7e848) values, computed on Julia 1.10.12
+    # Reference values from v2.0.0 (6b7e848).
     expected = [
         (420, 796, 773827205, 821.6813487046278, 648780.9515647277, 3.0718200903607054,
          3005.0056086681757, 379.9999999999998, 180112.19528199025),

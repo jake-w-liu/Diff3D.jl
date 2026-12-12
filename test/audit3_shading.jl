@@ -238,8 +238,7 @@ end
     @test isnan(nan.r)
 end
 
-# Explicit-argument wrappers: Julia 1.10 reports a spurious allocation when
-# `@allocated` measures a splatted call.
+# Measure the call without including the cost of splatting arguments.
 audit3_shade_bytes(n, v, p, m, lights) =
     (shade_face(n, v, p, m, lights); @allocated shade_face(n, v, p, m, lights))
 audit3_vertex_bytes(m, n, v, p, lights, c) =

@@ -262,9 +262,7 @@ function _geometry_finite_float(value, label::String)
     return out
 end
 
-# Julia ≤ 1.10 boxes `out` where it crosses the try/catch above, so every call
-# through the generic method allocates there. The concrete method keeps the
-# common Float64 path allocation-free on every supported release.
+# Keep the common Float64 path out of the generic conversion and its try/catch.
 @inline function _geometry_finite_float(value::Float64, label::String)
     isfinite(value) || throw(ArgumentError("$label must be finite"))
     return value

@@ -3122,7 +3122,7 @@ end
 end
 
 @testset "USD review: variant prims with multi-byte names" begin
-    # Found by mutation fuzzing on Julia 1.10: a variant-set prim whose name
+    # Mutation fuzzing found that a variant-set prim whose name
     # ends in a multi-byte character raised StringIndexError, because the
     # ancestor walk sliced at byte offsets.
     for nm in ("Aé", "A€", "A\U1F600")

@@ -13,67 +13,25 @@ defaults:
 
 jobs:
   install:
-    name: Installed consumer (${{ matrix.os }}, Julia ${{ matrix.julia }})
+    name: Installed consumer (${{ matrix.os }}, Julia 1.13)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        julia: ["1.10", "1.13"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: ${{ matrix.julia }}
+          version: "1.13"
       - name: Install committed package and exercise public workflows
         run: julia --startup-file=no release/1.0/consumer_install.jl consumer-results ${{ github.sha }}
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: consumer-${{ matrix.os }}-${{ matrix.julia }}
+          name: consumer-${{ matrix.os }}-1.13
           path: consumer-results/
-          if-no-files-found: error
-
-  install-macos:
-    name: Installed consumers (macos-latest, Julia 1.10 and 1.13)
-    runs-on: macos-latest
-    timeout-minutes: 120
-    steps:
-      - id: checkout
-        uses: actions/checkout@v7
-      # Run both consumers on the same hosted Mac and keep independent reports.
-      - id: julia_110
-        uses: julia-actions/setup-julia@v3
-        with:
-          version: "1.10"
-      - name: Exercise Julia 1.10 as an installed consumer
-        id: consumer_110
-        env:
-          CONSUMER_JULIA_BINDIR: ${{ steps.julia_110.outputs.julia-bindir }}
-        run: '"$CONSUMER_JULIA_BINDIR/julia" --startup-file=no release/1.0/consumer_install.jl consumer-results-1.10 ${{ github.sha }}'
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && (steps.consumer_110.outcome == 'success' || steps.consumer_110.outcome == 'failure') }}
-        with:
-          name: consumer-macos-latest-1.10
-          path: consumer-results-1.10/
-          if-no-files-found: error
-      - id: julia_113
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        uses: julia-actions/setup-julia@v3
-        with:
-          version: "1.13"
-      - name: Exercise Julia 1.13 as an installed consumer
-        id: consumer_113
-        if: ${{ !cancelled() && steps.julia_113.outcome == 'success' }}
-        env:
-          CONSUMER_JULIA_BINDIR: ${{ steps.julia_113.outputs.julia-bindir }}
-        run: '"$CONSUMER_JULIA_BINDIR/julia" --startup-file=no release/1.0/consumer_install.jl consumer-results-1.13 ${{ github.sha }}'
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && (steps.consumer_113.outcome == 'success' || steps.consumer_113.outcome == 'failure') }}
-        with:
-          name: consumer-macos-latest-1.13
-          path: consumer-results-1.13/
           if-no-files-found: error
 
   browser:

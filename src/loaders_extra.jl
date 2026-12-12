@@ -16470,7 +16470,6 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                                node_primitives::Union{Nothing,Dict{Int,Vector{AbstractObject3D}}}=nothing)
     haskey(gltf, "animations") || return AnimationClip[]
     clips = AnimationClip[]
-    # Base.IdSet is unexported before Julia 1.11.
     node_object_set = Base.IdSet{Any}(values(node_objects))
     animations = _gltf_list(gltf, "animations")
     for ai in eachindex(animations)

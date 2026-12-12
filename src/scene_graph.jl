@@ -259,8 +259,7 @@ function compute_local_matrix(obj::AbstractObject3D)
     scl = get_scale(obj)
     q = quat_from_euler(rot.x, rot.y, rot.z; order=rot.order)
     composed = mat4_compose(pos, q, scl)
-    # One body (no out-of-line composition call): Julia 1.10 does not inline
-    # a separate helper here, which cost 10-25% per node matrix.
+    # Keep pivot adjustment in the same body as matrix composition for inlining.
     local_matrix = _compose_matches_product(composed, quat_to_mat4(q), scl) ? composed :
         mat4_translation(pos.x, pos.y, pos.z) * quat_to_mat4(q) *
         mat4_scaling(scl.x, scl.y, scl.z)

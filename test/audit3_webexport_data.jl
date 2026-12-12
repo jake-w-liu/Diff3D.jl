@@ -20,7 +20,7 @@ function _audit3_num_allocations(io, xs, buf)
 end
 
 @testset "WebGL export numbers keep the exact %.17g text" begin
-    # Hard-coded "%.17g" outputs (Printf/Ryu on Julia 1.10 and 1.13). The
+    # Hard-coded "%.17g" outputs (Printf/Ryu on Julia 1.13). The
     # 1 + k * 2^-17 values are exact ties at the 17th significant digit:
     # Ryu rounds them half to even (base/ryu/fixed.jl `roundUp == 2`).
     expected = [
@@ -305,7 +305,7 @@ end
         case = _audit3_many_objects_case(count)
         io = IOBuffer(sizehint=4_000_000)
         bytes = _audit3_data_json_allocations(case, io)
-        # v1.1.1 allocated about 2.9 KiB (1.13) to 3.3 KiB (1.10) per drawable
+        # v1.1.1 allocated about 2.9 KiB per drawable on Julia 1.13
         # through boxed texture registries and per-integer strings; the
         # remaining cost is matrix/material boxing at dynamic call sites.
         @test bytes <= 2400 * count

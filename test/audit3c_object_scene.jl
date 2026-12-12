@@ -693,9 +693,8 @@ end
 end
 
 @testset "clone allocates no more than release 2.1" begin
-    # release 2.1 measured: clone(Group) 512 B (1.13) / 608 B (1.10), clone of
-    # a Mesh 2512 / 2576 B, of a SpotLight 2672 / 2864 B (a tuple of field
-    # values built in a loop is boxed); the generated shell does not box.
+    # Before the generated shell, release 2.1 allocated 512 B for a Group,
+    # 2512 B for a Mesh and 2672 B for a SpotLight on Julia 1.13.
     clone_bytes(x) = (clone(x); @allocated clone(x))
     if Base.JLOptions().opt_level > 0
         @test clone_bytes(Group()) <= 512

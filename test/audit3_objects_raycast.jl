@@ -167,8 +167,7 @@ end
         # Only the returned single-hit vector is allocated, at its exact size:
         # the per-vertex pruning codes (8385 vertices would need 8 KB) and the
         # hit scratch live in the raycaster. Growing a fresh vector by push!
-        # reserved several 256-byte Intersections (848 B on 1.13, 2240 B on
-        # 1.10, over the suite's 1024 B raycast budget).
+        # reserved several 256-byte Intersections (848 B on Julia 1.13).
         @test (@allocated raycast(rc, mesh)) < 512
     end
     @test length(rc.vertex_codes) >= geometry.n_vertices

@@ -611,7 +611,7 @@ end
 @testset "CSG builds back chains in place" begin
     # A convex operand's BSP tree is a chain of back nodes. Building it by
     # copying the remaining polygons at every level allocated about 112 MB
-    # (Julia 1.13) / 105 MB (1.10) for this union; compacting each back list
+    # on Julia 1.13 for this union. Compacting each back list
     # in place and building no discarded back fragments while clipping brings
     # it to about 47 MB / 77 MB with the same output (1663 triangles).
     sphere = SphereGeometry(radius=1.0, width_segments=32, height_segments=16)

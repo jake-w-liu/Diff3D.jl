@@ -3325,9 +3325,7 @@ function _draw_transparent_instance!(base_material::AbstractMaterial, shaded::Bo
         end
         return nothing
     end
-    # Branch instead of forming `receives ? shadow_fn : nothing`: on Julia 1.10
-    # a union-typed argument reaching the keyword call below made that call
-    # dynamic, boxing each instance's matrices and keyword tuple.
+    # Pass a concrete shadow callback or `nothing` to each keyword call.
     if object_receives_shadow(im)
         _draw_transparent_instance_shaded!(
             rt, geo, instance_material, world, base, shading, lights, proj, view,
@@ -3931,9 +3929,7 @@ function _render_opaque_instanced_all!(rt, instanced, instanced_worlds, shading,
     for (instanced_slot, im) in pairs(instanced)
         _instanced_triangle_drawable(im) || continue
         _in_render_order_bucket(im, order_keys, order_bucket, order_count) || continue
-        # Two calls, each with a concretely typed frustum argument: passing
-        # `culled ? frustum : nothing` (a Union) allocated 784 bytes per
-        # instanced mesh per frame on Julia 1.10.
+        # Keep the frustum argument concrete for each draw.
         if _object_frustum_culled(im)
             _render_opaque_instanced_split!(
                 _instanced_material(im), rt, im, instanced_worlds[instanced_slot],
@@ -4459,10 +4455,8 @@ end
 # caller's scratch buffers. Shared by the mesh loop and the InstancedMesh loop.
 # The front-face flip follows `world_mat` unless the caller passes the flip of
 # the object matrix (an InstancedMesh, whose instance matrices do not flip
-# faces in three.js). The flip is positional because a seventeenth keyword
-# stops Julia 1.10 inlining the keyword sorter; a Union-typed `clipping_planes`
-# keyword is then not split and every call dispatches dynamically and
-# allocates. Hot callers use the form with the flip for the same reason.
+# faces in three.js). Passing the flip positionally keeps the keyword sorter
+# small enough to inline and specialize on the clipping plane type.
 @inline _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, mat,
                              lights, proj::Mat4, view::Mat4, near, cam_pos::Vec3,
                              tri, clipped, sx, sy, sz; kwargs...) =
@@ -4484,8 +4478,7 @@ function _rasterize_geo_flat!(rt::RenderTarget, geo, world_mat::Mat4, face_flip:
                               flat_iw=nothing)
     # Alpha to coverage on a supersampled target takes the Val(true) variant of
     # the body (see `_coverage_on`), entered through an inference barrier so a
-    # frame without it never compiles that variant. `a2c` is positional for the
-    # reason above: as a seventeenth keyword it made every Julia 1.10 call allocate.
+    # frame without it never compiles that variant. Keep `a2c` positional too.
     # The body draws into the material's fog/fragment-op view of `rt`.
     rt = _material_fog_target(rt, mat)
     if _coverage_active(_fragment_ops(rt.view_state))

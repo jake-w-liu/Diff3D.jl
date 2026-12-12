@@ -263,8 +263,7 @@ end
     @test point_segment_distance(h(1), h(0), h(0), h(0), h(2), h(0)) == sqrt(1e-12)
     @test ForwardDiff.derivative(
         t -> point_segment_distance(h(1), t, h(0), h(0), h(2), h(0)), h(0)) == 0
-    # 224 faces, 64 x 64: a Float32 workspace render is allocation-free (the
-    # round-1 lead reported 4.75 MB; no allocation reproduced on 1.10 or 1.13).
+    # A 224-face, 64 x 64 Float32 workspace render should be allocation-free.
     vertices, faces, colors, vp, config = audit3b_sphere_inputs(Float32)
     @test length(faces) == 224
     image = soft_render(vertices, faces, colors, vp, 64, 64, config)

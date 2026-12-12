@@ -5,14 +5,6 @@
 # Julia help-mode/Documenter docstrings to the broad exported surface.
 # --------------------------------------------------------------------------
 
-# `Base.Docs.hasdoc` was added in Julia 1.11; on older releases check the
-# module's docstring metadata directly so existing docs are never clobbered.
-@static if isdefined(Base.Docs, :hasdoc)
-    const _hasdoc = Base.Docs.hasdoc
-else
-    _hasdoc(m::Module, s::Symbol) = haskey(Base.Docs.meta(m), Base.Docs.Binding(m, s))
-end
-
 const _API_TYPE_DOCS = Dict{Symbol,String}(
     :Vec2 => """
         Vec2(x, y)
@@ -458,7 +450,7 @@ const _GENERIC_DOCS = Dict{Symbol,String}(
 for docs in (_API_TYPE_DOCS, _API_FUNCTION_DOCS, _GENERIC_DOCS)
     for (name, text) in docs
         isdefined(@__MODULE__, name) || continue
-        _hasdoc(@__MODULE__, name) && continue
+        Base.Docs.hasdoc(@__MODULE__, name) && continue
         @eval @doc $text $name
     end
 end

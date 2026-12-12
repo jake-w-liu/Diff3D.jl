@@ -37,7 +37,7 @@ Base.convert(::Type{Vec4{T}}, v::Vec4) where {T<:Real} =
     Vec4{T}(convert(T, v.x), convert(T, v.y), convert(T, v.z), convert(T, v.w))
 
 @inline _vec3_eltype(::Vec3{T}) where {T} = T
-# Fixed arities (no varargs closure) so Julia 1.10 infers the promoted type.
+# Fixed arities keep the promoted vector type inferable.
 @inline function _promote_vec3s(a::Vec3, b::Vec3)
     T = promote_type(_vec3_eltype(a), _vec3_eltype(b))
     return convert(Vec3{T}, a), convert(Vec3{T}, b)

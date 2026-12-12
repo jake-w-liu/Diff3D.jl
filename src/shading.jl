@@ -1902,9 +1902,8 @@ end
 @inline _is_fill_light(l::AbstractLight) =
     (l isa AmbientLight) || (l isa HemisphereLight) || (l isa LightProbe)
 
-# Julia 1.9 does not reliably union-split iteration over the seven-member
-# `SceneLight` union. Explicitly narrow each built-in light before entering a
-# shading operation so its return value stays unboxed in per-fragment loops.
+# Narrow each built-in SceneLight before shading so the return value
+# stays unboxed in per-fragment loops.
 @inline function _dispatch_scene_light(f, light::SceneLight, args...)
     if light isa AmbientLight
         return f(light, args...)

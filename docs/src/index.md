@@ -3,7 +3,7 @@
 Diff3D.jl is a Julia-native 3D graphics and differentiable rendering package.
 It combines a three.js-inspired scene API with CPU rendering, differentiable
 soft rasterization, asset loaders, animation/control helpers, and standalone
-WebGL HTML export.
+WebGL HTML export. Diff3D requires Julia 1.13.x.
 
 ## Minimal Render
 

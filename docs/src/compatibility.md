@@ -275,12 +275,10 @@ renderer dispatch and generated browser JavaScript are not plugin interfaces.
 
 ## Platform and validation policy
 
-Diff3D 2.x supports Julia 1.10 and later in the 1.x series, as declared in
-`Project.toml`. Release validation runs the minimum supported version,
-Julia 1.10, and the current stable release, Julia 1.13, on Linux, macOS, and
-Windows. Both versions are pinned in the workflows so recorded evidence names an
-exact runtime; a newer stable Julia is added to the matrix rather than replacing
-a supported version silently. Browser export is validated with Chromium, Firefox,
+Diff3D supports Julia 1.13.x only. Both the package and the documentation
+environment declare `julia = "~1.13"`. Release validation runs the package and
+installed consumer tests on Linux, macOS, and Windows. Reports record the
+exact patch version. Browser export is validated with Chromium, Firefox,
 and WebKit; a working WebGL context is required. All three engines run on Linux
 with software rendering — Chromium through SwiftShader, Firefox and WebKit
 through Mesa — and each runs the full rendering-contract suite and the

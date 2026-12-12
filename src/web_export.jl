@@ -8084,8 +8084,7 @@ function save_webgl_html(path::String, cases::AbstractVector{WebGLExportCase};
         if isfile(destination) && !islink(destination)
             chmod(temporary, filemode(destination) & 0o777)
         end
-        # Commit without a delete/copy fallback. Julia 1.10's mv/rename can
-        # fall back to copying; use the same libuv primitive directly instead.
+        # Commit with a single libuv rename to avoid a delete or copy fallback.
         result = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), temporary, destination)
         result < 0 && Base.uv_error("rename WebGL export to $(repr(path))", result)
     end

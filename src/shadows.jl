@@ -422,9 +422,7 @@ end
                                     alpha_map, uv1, uv2, uv3, uv2_1, uv2_2, uv2_3)
 end
 
-# Positional form of `_raster_depth!`. The shadow pass calls it once per
-# triangle; a keyword call whose map arguments are not concretely typed was
-# dispatched dynamically on Julia 1.10, boxing every argument.
+# Keep per-triangle shadow arguments positional to avoid boxing map arguments.
 @inline function _raster_depth_fragments!(depth::AbstractMatrix{Float64}, W, H,
                                           s1x, s1y, z1, s2x, s2y, z2, s3x, s3y, z3,
                                           clipping_planes, wp1::Vec3, wp2::Vec3,
@@ -610,8 +608,7 @@ function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int,
     has_uvs = _has_texture_uvs(geo)
     # Material map fields are untyped, and only a `Texture` contributes alpha
     # (`_texture_alpha_channel`, `_has_alpha_map`). Branching on that gives the
-    # per-triangle code concrete map types: an untyped map argument made the
-    # per-triangle call dynamic on Julia 1.10 (hundreds of bytes per triangle).
+    # per-triangle code concrete map types.
     albedo_field = has_uvs ? _material_field(mat, :map) : nothing
     alpha_field = has_uvs ? _material_field(mat, :alpha_map) : nothing
     if albedo_field isa Texture
@@ -764,9 +761,7 @@ function _raster_shadow_views!(depth::Matrix{Float64}, res::Int, vps::Vector{Mat
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
                                                      _material_shadow_clipping_planes(mat),
                                                      _material_clip_intersection(mat))
-    # The combined plane list is a union; resolve it once per drawable so the
-    # per-view calls are static (Julia 1.10 otherwise dispatched each one
-    # dynamically, boxing its matrices).
+    # Resolve the plane list type once per drawable to keep per-view calls static.
     if mesh_clipping_planes isa Vector{Plane{Float64}}
         _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes)
     else

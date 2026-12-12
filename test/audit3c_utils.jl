@@ -241,9 +241,7 @@ end
     @test_throws ArgumentError Diff3D.SimplexNoise(random=() -> -0.25)
 end
 
-# Measured inside fixed-arity functions after a warm-up call, as
-# test/camera_pose_allocations.jl does (on 1.10 a testset-scope call boxes the
-# result and a varargs helper is not specialized).
+# Use warmed fixed-arity functions as in test/camera_pose_allocations.jl.
 simplex_allocations(noise, x, y) =
     (Diff3D.simplex_noise(noise, x, y); @allocated Diff3D.simplex_noise(noise, x, y))
 simplex_allocations(noise, x, y, z) =

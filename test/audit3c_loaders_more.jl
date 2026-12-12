@@ -1238,7 +1238,7 @@ end
 @testset "LWO reading allocates a small multiple of its result" begin
     # The chunk arrays are sized by a counting pass instead of grown, and the
     # layer's single object takes over its arrays: about 2.9 times the result
-    # buffers on Julia 1.10 and 1.13 (5.2 times before).
+    # buffers on Julia 1.13 (5.2 times before).
     n = 240
     pts = [(i, j, 0.25 * ((i + j) % 4)) for j in 0:n-1 for i in 0:n-1]
     quads = [[j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i] for j in 0:n-2 for i in 0:n-2]
