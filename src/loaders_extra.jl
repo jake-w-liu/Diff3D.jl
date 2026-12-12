@@ -16897,7 +16897,7 @@ mutable struct _GLTFExportWriter
     meshes::Vector{Any}
     geometry_records::IdDict{_GLTFGeometryKey,_GLTFGeometryRecord}
     materials::Vector{Any}
-    material_index::Dict{Any,Int}
+    material_index::Dict{Any,Tuple{Int,Int}}  # material index and highest requested UV set
     node_index::IdDict{Any,Int}
     morph_counts::IdDict{Any,Int}
     extensions_used::Vector{String}
@@ -16917,7 +16917,7 @@ end
 
 _GLTFExportWriter(binary::Bool=false) =
     _GLTFExportWriter(UInt8[], Any[], Any[], Any[], Any[],
-                      IdDict{_GLTFGeometryKey,_GLTFGeometryRecord}(), Any[], Dict{Any,Int}(),
+                      IdDict{_GLTFGeometryKey,_GLTFGeometryRecord}(), Any[], Dict{Any,Tuple{Int,Int}}(),
                       IdDict{Any,Int}(), IdDict{Any,Int}(), String[], String[],
                       Any[], IdDict{Any,Int}(), Any[], IdDict{Any,Int}(), Any[],
                       Dict{Any,Texture}(), Any[], Any[], Any[], Any[], binary)
@@ -17371,11 +17371,14 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
     haskey(_GLTFX_MATERIAL_MAPS, T) ||
         _gltfx_error("$(nameof(T)) cannot be exported; use MeshStandardMaterial, MeshPhysicalMaterial, MeshBasicMaterial, MeshPhongMaterial, MeshLambertMaterial, LineBasicMaterial or PointsMaterial")
     slots = _GLTFX_MATERIAL_MAPS[T]
+    uv_set = -1
     for f in fieldnames(T)
         name = String(f)
         if (name == "map" || endswith(name, "_map") || name == "envmap" || name == "matcap") &&
-           getfield(mat, f) !== nothing && !(f in slots)
-            _gltfx_error("$(nameof(T)).$name is set; glTF has no slot for it")
+           getfield(mat, f) !== nothing
+            f in slots || _gltfx_error("$(nameof(T)).$name is set; glTF has no slot for it")
+            tex = getfield(mat, f)
+            tex isa Texture && (uv_set = max(uv_set, _texture_tex_coord(tex.tex_coord)))
         end
     end
     hasfield(T, :clipping_planes) && !isempty(mat.clipping_planes) &&
@@ -17486,17 +17489,16 @@ function _gltfx_material_def(w::_GLTFExportWriter, mat)
     # GLTFExporter.processMaterialAsync: `if ( material.name !== '' ) materialDef.name`.
     name = material_state(mat).name
     isempty(name) || (def["name"] = name)
-    return def
+    return def, uv_set
 end
 
 function _gltfx_material!(w::_GLTFExportWriter, mat)
     mat isa AbstractMaterial || _gltfx_error("objects need a single material, not $(typeof(mat))")
-    idx = get(w.material_index, mat, nothing)
-    idx === nothing || return idx
-    push!(w.materials, _gltfx_material_def(w, mat))
-    idx = length(w.materials) - 1
-    w.material_index[mat] = idx
-    return idx
+    return get!(w.material_index, mat) do
+        def, uv_set = _gltfx_material_def(w, mat)
+        push!(w.materials, def)
+        return length(w.materials) - 1, uv_set
+    end
 end
 
 # ---- meshes ----
@@ -17562,6 +17564,27 @@ function _gltfx_uv_set(name::Symbol, attr)
     return n >= 3 ? n - 1 : nothing
 end
 
+# A sparse semantic such as :uv999999999 must not expand to a billion
+# dictionary entries. Limit only automatic padding, never explicit sets.
+const _GLTFX_MAX_UV_GAPS = 16
+
+function _gltfx_complete_uv_sets!(w::_GLTFExportWriter, attrs, n, highest, present)
+    missing = highest + 1 - present
+    missing == 0 && return
+    missing <= _GLTFX_MAX_UV_GAPS ||
+        _gltfx_error("TEXCOORD_$highest requires $missing missing UV sets; supply consecutive sets")
+    # glTF 2.0 §3.7.2.1 requires continuous semantics. The renderers use
+    # (0,0) for a missing primary UV and the primary UV for a missing :uv2.
+    if !haskey(attrs, "TEXCOORD_0")
+        # An accessor without a bufferView is implicitly filled with zeros.
+        push!(w.accessors, Dict{String,Any}("componentType" => 5126, "type" => "VEC2", "count" => n))
+        attrs["TEXCOORD_0"] = length(w.accessors) - 1
+    end
+    for k in 1:(highest - 1)
+        get!(attrs, "TEXCOORD_$k", attrs["TEXCOORD_0"])
+    end
+end
+
 function _gltfx_mode(obj)
     if obj isa InstancedMesh
         return Dict(:triangles => 4, :points => 0, :lines => 1, :line_loop => 2,
@@ -17612,6 +17635,8 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
         length(geo.uvs) == 2n || _gltfx_error("geometry uvs do not match its vertices")
         attrs["TEXCOORD_0"] = _gltfx_float_accessor!(w, geo.uvs, 2, "TEXCOORD_0"; target=34962)
     end
+    uv_count = Int(!isempty(geo.uvs))
+    highest_uv = uv_count - 1
     targets = Dict{Int,Dict{String,Any}}()
     for name in sort!(collect(keys(geo.attributes)))
         attr = geo.attributes[name]
@@ -17635,12 +17660,16 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
                                                       target=34962, unit_range=true)
         elseif name === :uv2
             attr.item_size == 2 || _gltfx_error("uv2 attribute must have 2 components")
+            uv_count += 1
+            highest_uv = max(highest_uv, 1)
             attrs["TEXCOORD_1"] = _gltfx_float_accessor!(w, attr.data, 2, "TEXCOORD_1";
                                                          target=34962)
         elseif (uv_set = _gltfx_uv_set(name, attr)) !== nothing
             # The n-th texture coordinate set :uv<n> (load_gltf's name for
             # TEXCOORD_<n-1>), written under that semantic as GLTFExporter
             # writes three.js uv2/uv3 (GLTFExporter.js:1906-1914).
+            uv_count += 1
+            highest_uv = max(highest_uv, uv_set)
             gltf_name = "TEXCOORD_$uv_set"
             haskey(attrs, gltf_name) &&
                 _gltfx_error("geometry attributes map to the same glTF attribute $gltf_name")
@@ -17675,6 +17704,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
                                                       "geometry attribute :$name"; target=34962)
         end
     end
+    _gltfx_complete_uv_sets!(w, attrs, n, highest_uv, uv_count)
     haskey(attrs, "JOINTS_0") == haskey(attrs, "WEIGHTS_0") ||
         _gltfx_error("geometry needs both :skinIndex and :skinWeight")
     # Geometry groups only select materials when an object has a material
@@ -17719,8 +17749,20 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
         attrs["JOINTS_0"] = _gltfx_joint_accessor!(w, reinterpret(Int, obj.skin_indices), 1)
         attrs["WEIGHTS_0"] = _gltfx_skin_weights!(w, obj)
     end
-    prim = Dict{String,Any}("attributes" => attrs, "mode" => mode,
-                            "material" => _gltfx_material!(w, mat))
+    material, uv_set = _gltfx_material!(w, mat)
+    if uv_set >= 0
+        # With neither UV set the CPU ignores maps. Supplying zeros here
+        # would activate them and change the rendered material on reload.
+        _has_primary_uvs(geo) || has_attribute(geo, :uv2) ||
+            _gltfx_error("a textured material requires geometry with :uv or :uv2")
+        if uv_set == 1 && !haskey(attrs, "TEXCOORD_1")
+            # Only this primitive needs the alias. Keep the geometry cache
+            # unchanged for siblings using a different material.
+            attrs === geometry.attributes && (attrs = copy(attrs))
+            attrs["TEXCOORD_1"] = attrs["TEXCOORD_0"]
+        end
+    end
+    prim = Dict{String,Any}("attributes" => attrs, "mode" => mode, "material" => material)
     geometry.indices === nothing || (prim["indices"] = geometry.indices)
     ntargets == 0 || (prim["targets"] = geometry.targets)
     mesh = Dict{String,Any}("primitives" => Any[prim])
@@ -18483,6 +18525,9 @@ Exported:
   `load_gltf(path; custom_attributes=true)`), and the draw range (as the index
   list of what the renderers draw). Geometry groups select nothing for a
   single-material object and are not written (GLTFExporter.js:2117).
+  Textured meshes need `:uv` or `:uv2`. To keep glTF texture coordinates
+  consecutive, missing primary UVs use zeros and later gaps reuse the primary
+  accessor. At most 16 missing sets are filled automatically.
 - Materials: [`MeshStandardMaterial`](@ref), [`MeshPhysicalMaterial`](@ref)
   (`KHR_materials_clearcoat`, `_transmission`, `_volume`, `_ior`, `_specular`,
   `_sheen` with the sheen strength folded into the colour, `_iridescence`,

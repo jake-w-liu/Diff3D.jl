@@ -1074,3 +1074,43 @@ end
         end
     end
 end
+
+@testset "glTF primitives supply continuous UV sets for their material" begin
+    mktempdir() do dir
+        tex = Texture(reshape([0.5, 0.25, 1.0], 1, 1, 3); colorspace=:srgb, tex_coord=1)
+        mapped = MeshStandardMaterial(map=tex)
+        plain = MeshStandardMaterial()
+        for (ext, load) in (("gltf", load_gltf), ("glb", load_glb))
+            path = joinpath(dir, "coords.$ext")
+            geo = PlaneGeometry()
+            uv = copy(geo.uvs)
+            scene = Scene()
+            for mat in (mapped, plain, mapped)
+                add!(scene, Mesh(geo, mat))
+            end
+            save_gltf(path, scene)
+            doc = ext == "gltf" ? Diff3D._json_parse(read(path, String)) : first(Diff3D._parse_glb(path))
+            attrs = [only(m["primitives"])["attributes"] for m in doc["meshes"]]
+            @test attrs[1]["TEXCOORD_1"] == attrs[1]["TEXCOORD_0"] == attrs[2]["TEXCOORD_0"]
+            @test attrs[3] == attrs[1]
+            @test !haskey(attrs[2], "TEXCOORD_1")
+            @test !has_attribute(geo, :uv2)
+            @test get_attribute(first(_a3b_meshes(load(path))).geometry, :uv2).data == uv
+
+            set_attribute!(geo, :uv2, uv, 2)
+            delete_attribute!(geo, :uv)
+            save_gltf(path, Mesh(geo, mapped))
+            result = only(_a3b_meshes(load(path))).geometry
+            @test isempty(geo.uvs)
+            @test result.uvs == zeros(length(uv))
+            @test get_attribute(result, :uv2).data == uv
+            saved = read(path)
+            delete_attribute!(geo, :uv2)
+            @test_throws "requires geometry with :uv or :uv2" save_gltf(path, Mesh(geo, mapped))
+            @test read(path) == saved
+            set_attribute!(geo, :uv999999999, uv, 2)
+            @test_throws "supply consecutive sets" save_gltf(path, Mesh(geo, plain))
+            @test read(path) == saved
+        end
+    end
+end

@@ -655,7 +655,10 @@ end
         written = Diff3D._json_parse(read(out, String))
         names = sort!(collect(keys(only(only(written["meshes"])["primitives"])["attributes"])))
         @test names == ["POSITION", "TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3",
-                        "TEXCOORD_4", "TEXCOORD_7"]
+                        "TEXCOORD_4", "TEXCOORD_5", "TEXCOORD_6", "TEXCOORD_7"]
+        # glTF requires consecutive set indices. Fill gaps without duplicating the UV data.
+        exported = only(only(written["meshes"])["primitives"])["attributes"]
+        @test exported["TEXCOORD_5"] == exported["TEXCOORD_6"] == exported["TEXCOORD_0"]
         found = Any[]
         Diff3D.traverse(load_gltf(out), o -> hasproperty(o, :geometry) && push!(found, o))
         geo = only(found).geometry
