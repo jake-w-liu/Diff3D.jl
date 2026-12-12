@@ -8075,34 +8075,57 @@ function _cubic_interpolant_sample(times::AbstractVector, values::AbstractVector
     return _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_end)
 end
 
-function _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_end)
+# The cubic tangents are weighted by half the current interval divided
+# by its neighbour. Rescale only when a difference overflows, and take the
+# ratio first if halving a subnormal interval would lose precision.
+@inline function _cubic_weight(t0, t1, a, b)
+    dt = _interpolation_delta(t1, t0)
+    adjacent = _interpolation_delta(b, a)
+    if !isfinite(_primal_value(dt)) || !isfinite(_primal_value(adjacent))
+        half_dt = isfinite(_primal_value(dt)) ? dt / 2 : t1 / 2 - t0 / 2
+        half_adjacent = isfinite(_primal_value(adjacent)) ? adjacent / 2 : b / 2 - a / 2
+        return (half_dt / 2) / half_adjacent
+    end
+    half_dt = dt / 2
+    v = _primal_value(half_dt)
+    if v isa Base.IEEEFloat && abs(v) < floatmin(typeof(v))
+        return (dt / adjacent) / 2
+    end
+    return half_dt / adjacent
+end
+
+# Return neighbours on the time array's own axis. Express the endings as
+# interval ratios without extrapolating past the representable time range.
+@inline function _cubic_neighbors(times, lo, t0, t1, ending_start, ending_end)
     start = firstindex(times)
     stop = lastindex(times)
     hi = lo + 1
+    half = one(t0) / 2
+    iprev, wp = if lo > start
+        lo - 1, _cubic_weight(t0, t1, times[lo - 1], t0)
+    elseif ending_start === :wrap_around
+        stop - 1, _cubic_weight(t0, t1, times[stop - 1], times[stop])
+    else
+        hi, ending_start === :zero_slope ? half : -half
+    end
+    inext, wn = if hi < stop
+        hi + 1, _cubic_weight(t0, t1, t1, times[hi + 1])
+    elseif ending_end === :wrap_around
+        start + 1, _cubic_weight(t0, t1, times[start], times[start + 1])
+    elseif ending_end === :zero_slope
+        hi, half
+    else
+        lo, -half
+    end
+    return iprev, inext, wp, wn
+end
+
+function _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_end)
+    hi = lo + 1
     t0 = times[lo]
     t1 = times[hi]
-    iprev, tprev = if lo > start
-        lo - 1, times[lo - 1]
-    elseif ending_start === :zero_slope         # f'(t0) = 0
-        hi, 2 * t0 - t1
-    elseif ending_start === :wrap_around        # continue from the other end
-        stop - 1, t0 + times[stop - 1] - times[stop]
-    else                                        # f''(t0) = 0
-        hi, t1
-    end
-    inext, tnext = if hi < stop
-        hi + 1, times[hi + 1]
-    elseif ending_end === :zero_slope           # f'(tN) = 0
-        hi, 2 * t1 - t0
-    elseif ending_end === :wrap_around
-        start + 1, t1 + times[start + 1] - times[start]
-    else                                        # f''(tN) = 0
-        lo, t0
-    end
-    half_dt = (t1 - t0) / 2
-    wp = half_dt / (t0 - tprev)
-    wn = half_dt / (tnext - t1)
-    p = (t - t0) / (t1 - t0)
+    iprev, inext, wp, wn = _cubic_neighbors(times, lo, t0, t1, ending_start, ending_end)
+    p = _interpolation_fraction(t0, t1, t)
     pp = p * p
     ppp = pp * p
     half = oftype(wp, 0.5)
@@ -8111,7 +8134,7 @@ function _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_e
     s0 = (1 + wp) * ppp + (-three_halves - 2 * wp) * pp + (-half + wp) * p + 1
     s1 = (-1 - wn) * ppp + (three_halves + wn) * pp + half * p
     sn = wn * ppp - wn * pp
-    offset = firstindex(values) - start
+    offset = firstindex(values) - firstindex(times)
     return _cr_add(_cr_add(_cr_add(_cr_scale(values[iprev + offset], sp),
                                    _cr_scale(values[lo + offset], s0)),
                            _cr_scale(values[hi + offset], s1)),
@@ -8735,11 +8758,11 @@ The interpolated values at `t` in the interpolant's `result_buffer` (three.js
 evaluation found (`cached_index`): forward and backward by up to two keys,
 else by binary search on the side of `t`, so evaluating at increasing or
 decreasing times costs O(1) per call; before the first key the first values
-and from the last key on the last values are copied. The search, its
-boundary cases and each interpolant's arithmetic follow three.js r186
-operation for operation. Evaluation allocates nothing. It writes the
-interpolant's state, so one interpolant must not be evaluated from several
-tasks at once (see [`AbstractInterpolant`](@ref)). Throws `ArgumentError` if
+and from the last key on the last values are copied. The search and
+boundary cases follow three.js r186. Interval weights use equivalent
+ratios for extreme times to avoid overflow. Evaluation allocates nothing.
+It writes the interpolant's state, so one interpolant must not be evaluated
+from several tasks at once (see [`AbstractInterpolant`](@ref)). Throws `ArgumentError` if
 the interpolant's vectors were resized so that they no longer hold
 `value_size` values per position.
 """
@@ -8837,41 +8860,13 @@ _interpolant_interval_changed!(::AbstractInterpolant, i1, t0, t1) = nothing
 
 # CubicInterpolant.intervalChanged_.
 function _interpolant_interval_changed!(it::CubicInterpolant, i1::Int, t0, t1)
-    pp = it.parameter_positions
-    i_prev = i1 - 2
-    i_next = i1 + 1
-    prev_d, t_prev = _interpolant_position(pp, i_prev)
-    next_d, t_next = _interpolant_position(pp, i_next)
-    if !prev_d
-        if it.ending_start === :zero_slope              # f'(t0) = 0
-            i_prev = i1
-            t_prev = 2 * t0 - t1
-        elseif it.ending_start === :wrap_around         # the other end of the curve
-            i_prev = length(pp) - 2
-            t_prev = t0 + pp[i_prev + 1] - pp[i_prev + 2]
-        else                                            # f''(t0) = 0, a natural spline
-            i_prev = i1
-            t_prev = t1
-        end
-    end
-    if !next_d
-        if it.ending_end === :zero_slope                # f'(tN) = 0
-            i_next = i1
-            t_next = 2 * t1 - t0
-        elseif it.ending_end === :wrap_around
-            i_next = 1
-            t_next = t1 + pp[2] - pp[1]
-        else                                            # f''(tN) = 0
-            i_next = i1 - 1
-            t_next = t0
-        end
-    end
-    half_dt = (t1 - t0) * 0.5
-    stride = it.value_size
-    it.weight_prev = half_dt / (t0 - t_prev)
-    it.weight_next = half_dt / (t_next - t1)
-    it.offset_prev = i_prev * stride
-    it.offset_next = i_next * stride
+    # i1 is the zero-based upper key, hence also the Julia lower key.
+    prev, next, wp, wn = _cubic_neighbors(it.parameter_positions, i1, t0, t1,
+                                            it.ending_start, it.ending_end)
+    it.weight_prev = wp
+    it.weight_next = wn
+    it.offset_prev = (prev - 1) * it.value_size
+    it.offset_next = (next - 1) * it.value_size
     return nothing
 end
 
@@ -8905,7 +8900,7 @@ function _interpolant_interpolate!(it::CubicInterpolant, i1::Int, t0, t, t1)
     oN = it.offset_next
     wP = it.weight_prev
     wN = it.weight_next
-    p = (t - t0) / (t1 - t0)
+    p = _interpolation_fraction(t0, t1, t)
     pp = p * p
     ppp = pp * p
     sP = -wP * ppp + 2 * wP * pp - wP * p

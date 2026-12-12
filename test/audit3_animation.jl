@@ -351,3 +351,22 @@ end
     keys = [typemin(Int), typemax(Int)]
     @test interpolant_evaluate(LinearInterpolant(keys, [0, 1], 1), 0)[1] ≈ 0.5
 end
+
+@testset "Cubic tangent weights depend on interval ratios across time scales" begin
+    m = floatmax(Float64)
+    tiny = nextfloat(0.0)
+    for (times, reference, t, u) in (([-m, m], [-1.0, 1.0], m / 2, 0.5),
+                                    ([-m, m / 2, m], [-1.0, 0.5, 1.0], 0.0, 0.0),
+                                    ([-m, -m / 2, m], [-1.0, -0.5, 1.0], -m * 0.75, -0.75),
+                                    ([0.0, 3tiny, 6tiny], [0.0, 3.0, 6.0], tiny, 1.0))
+        values = [2.0, -1.0, 5.0][1:length(times)]
+        @test interpolate_catmull_rom(times, values, t) ≈
+              interpolate_catmull_rom(reference, values, u)
+        for ending in (:zero_curvature, :zero_slope, :wrap_around)
+            it = CubicInterpolant(times, values, 1; ending_start=ending, ending_end=ending)
+            ref = CubicInterpolant(reference, values, 1; ending_start=ending, ending_end=ending)
+            @test interpolant_evaluate(it, t) ≈ interpolant_evaluate(ref, u)
+        end
+    end
+    @test interpolate_catmull_rom([typemin(Int), typemax(Int)], [0.0, 1.0], 0) ≈ 0.5
+end
