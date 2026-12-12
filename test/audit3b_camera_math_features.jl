@@ -1167,3 +1167,16 @@ end
     @test ForwardDiff.derivative(x -> inverse_lerp(1.0, 5.0, x), 2.0) == 0.25
     @test ForwardDiff.derivative(x -> inverse_lerp(x, x, 4.0), 2.0) == 0.0
 end
+
+@testset "Linear mapping with wide or descending ranges" begin
+    m = floatmax(Float64)
+    @test map_linear(0.0, -m, m, 0.0, 1.0) == 0.5
+    @test map_linear(0.5, 0.0, 1.0, -m, m) == 0.0
+    @test map_linear(5.0, 0.0, 10.0, 0.0, m) == m / 2
+    @test map_linear(0x18, 0x10, 0x20, 0x20, 0x10) == 24.0
+    @test map_linear(1, 0, 2, typemax(Int), typemin(Int)) == -0.5
+    @test map_linear(1e-300, 0.0, 1e300, 0.0, 1e300) ≈ 1e-300
+    @test map_linear(1e300, 0.0, 1e-300, 0.0, 1e-300) ≈ 1e300
+    @test isnan(map_linear(2.0, 2.0, 2.0, 0.0, 1.0))
+    @test ForwardDiff.derivative(x -> map_linear(x, 0.0, 2.0, 5.0, -1.0), 0.0) == -3.0
+end

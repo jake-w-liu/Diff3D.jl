@@ -147,6 +147,13 @@ end
     R = promote_type(typeof(a), typeof(b), typeof(t))
     constant_parameter && iszero(t) && return convert(R, a)
     constant_parameter && t == one(t) && return convert(R, b)
+    if a isa Base.BitInteger && b isa Base.BitInteger && t isa Base.IEEEFloat &&
+       t == oftype(t, 0.5)
+        # Add before conversion so opposite values beyond the floating
+        # significand's precision still give their exact midpoint.
+        W = widen(signed(promote_type(typeof(a), typeof(b))))
+        return convert(R, (W(a) + W(b)) / 2)
+    end
     same_sign = (a >= zero(a) && b >= zero(b)) ||
                 (a <= zero(a) && b <= zero(b))
     result = if same_sign
@@ -3464,6 +3471,17 @@ Linear map of `x` from the range `[a1, a2]` to `[b1, b2]` (three.js
 `MathUtils.mapLinear`).
 """
 map_linear(x, a1, a2, b1, b2) = b1 + (x - a1) * (b2 - b1) / (a2 - a1)
+function map_linear(x::Real, a1::Real, a2::Real, b1::Real, b2::Real)
+    t = _interpolation_fraction(a1, a2, x)
+    # A representable result can still have an unrepresentable fraction.
+    # In that case scale by the output span before dividing.
+    if !isfinite(_primal_value(t)) ||
+       (iszero(_primal_value(t)) && _primal_value(x) != _primal_value(a1))
+        return b1 + _interpolation_delta(x, a1) * _interpolation_delta(b2, b1) /
+                    _interpolation_delta(a2, a1)
+    end
+    return _stable_lerp(b1, b2, t)
+end
 
 """
     euclidean_modulo(n, m)
