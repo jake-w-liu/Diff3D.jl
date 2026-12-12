@@ -8203,11 +8203,21 @@ end
 
 @inline function _cubic_bezier_slope(s, p0, p1, p2, p3)
     k = 1 - s
-    return 3 * k * k * (p1 - p0) + 6 * k * s * (p2 - p1) + 3 * s * s * (p3 - p2)
+    return 3 * k * k * _interpolation_delta(p1, p0) +
+           6 * k * s * _interpolation_delta(p2, p1) +
+           3 * s * s * _interpolation_delta(p3, p2)
 end
 
 @inline function _solve_bezier_parameter(x, x0, x1, x2, x3)
-    s = (x - x0) / (x3 - x0)
+    # The derivative combines three control-point differences with
+    # coefficients summing to three. Leave headroom for six times the
+    # largest magnitude when the controls have opposite signs.
+    scale = max(abs(_primal_value(x0)), abs(_primal_value(x1)),
+                abs(_primal_value(x2)), abs(_primal_value(x3)))
+    if scale isa Base.IEEEFloat && scale > floatmax(typeof(scale)) / 6 && isfinite(scale)
+        x, x0, x1, x2, x3 = x / scale, x0 / scale, x1 / scale, x2 / scale, x3 / scale
+    end
+    s = _interpolation_fraction(x0, x3, x)
     for _ in 1:8
         err = _cubic_bezier(s, x0, x1, x2, x3) - x
         abs(err) < 1e-10 && break

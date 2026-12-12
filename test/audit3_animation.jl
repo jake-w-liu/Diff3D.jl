@@ -391,3 +391,23 @@ end
         @test Diff3D._sample_morph_weights!(Float64[], track, t) == [m / 4]
     end
 end
+
+@testset "Bezier time inversion is invariant under very large time scales" begin
+    function curve(scale, mid)
+        NumberKeyframeTrack(Group(), "position[x]", [-scale, scale], [0.0, 1.0];
+                            interpolation=:bezier,
+                            in_tangents=[-scale, 0.0, mid * scale, 2/3],
+                            out_tangents=[-mid * scale, 1/3, scale, 1.0])
+    end
+    m = floatmax(Float64)
+    for mid in (1/3, 0.8)
+        ref = curve(1.0, mid)
+        track = curve(m, mid)
+        cached = track_create_interpolant(track)
+        for u in (-0.75, -0.5, 0.0, 0.25, 0.5, 0.75)
+            expected = sample_track(ref, u)
+            @test sample_track(track, m * u) ≈ expected
+            @test interpolant_evaluate(cached, m * u)[1] ≈ expected
+        end
+    end
+end
