@@ -108,8 +108,15 @@ end
 @inline _material_scalar(m, f::Symbol, default::Float64=1.0) =
     hasfield(typeof(m), f) ? Float64(getfield(m, f)) : default
 
-# Centroid UV of a face (average of its three vertex UVs).
+@inline _has_primary_uvs(geo::BufferGeometry) = length(geo.uvs) ÷ 2 >= geo.n_vertices
+@inline _uv2_attribute(geo::BufferGeometry) = _geometry_attribute_for_components(geo, :uv2, 2)
+@inline _has_texture_uvs(geo::BufferGeometry) =
+    _has_primary_uvs(geo) || _uv2_attribute(geo) !== nothing
+
+# A mesh can supply only TEXCOORD_1. Match the exported viewer's zero
+# primary coordinates while keeping the two UV sets independent.
 @inline function _face_centroid_uv(geo::BufferGeometry, i1, i2, i3)
+    _has_primary_uvs(geo) || return (0.0, 0.0)
     b1 = (i1-1)*2; b2 = (i2-1)*2; b3 = (i3-1)*2
     (_mean3_scaled(
          geo.uvs[b1+1], geo.uvs[b2+1], geo.uvs[b3+1]),
@@ -117,13 +124,8 @@ end
          geo.uvs[b1+2], geo.uvs[b2+2], geo.uvs[b3+2]))
 end
 
-@inline _vertex_uv(geo::BufferGeometry, i) = (geo.uvs[(i-1)*2+1], geo.uvs[(i-1)*2+2])
-
-@inline function _uv2_attribute(geo::BufferGeometry)
-    has_attribute(geo, :uv2) || return nothing
-    attr = get_attribute(geo, :uv2)
-    attr.item_size >= 2 && length(attr.data) >= geo.n_vertices * attr.item_size ? attr : nothing
-end
+@inline _vertex_uv(geo::BufferGeometry, i) =
+    _has_primary_uvs(geo) ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
 
 @inline function _face_centroid_uv_attr(attr::BufferAttribute, i1, i2, i3)
     s = attr.item_size
@@ -1563,7 +1565,8 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
     normal_mat = mat4_transpose(mat4_inverse(world_mat))
     side = material_side(material)
     has_normals = length(geo.normals) >= geo.n_vertices * 3
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    uv2_attr = _uv2_attribute(geo)
+    has_uvs = _has_primary_uvs(geo) || uv2_attr !== nothing
     albedo_map = _material_field(material, :map)
     ao_map = _material_field(material, :ao_map)
     emissive_map = _material_field(material, :emissive_map)
@@ -1581,7 +1584,6 @@ function _shade_mesh_faces_impl!(colors::Vector{Color3{Float64}},
                            specular_map !== nothing || glossiness_map !== nothing ||
                            physical_pbr_map !== nothing || light_map !== nothing ||
                            clearcoat_normal_map !== nothing)
-    uv2_attr = _uv2_attribute(geo)
 
     # Per-vertex color modulation: material opt-in AND a geometry :color attribute
     # with at least RGB components. Resolved once so the hot loop stays type-stable.
@@ -1789,9 +1791,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
         specular_strength = 1.0
 
         if use_maps
-            u, v = _face_centroid_uv(geo, i1, i2, i3)
-            u2, v2 = uv2_attr === nothing ? (u, v) : _face_centroid_uv_attr(uv2_attr, i1, i2, i3)
-            specular_strength = _env_specular_strength(material, specular_map, u, v, u2, v2)
+            specular_strength = _env_specular_strength(material, specular_map, u, v, u2, v2uv)
             # three.js keeps emission OUT of the diffuse map chain: remove the
             # base `emissive · intensity` added by `shade_face` before the
             # multiplicative maps below, and add the modulated form
@@ -1813,13 +1813,13 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
                     direct_color.b - em.b * emi * layer)
             end
             if albedo_map !== nothing && !base_albedo_map
-                tu, tv = _map_uv(albedo_map, u, v, u2, v2)
+                tu, tv = _map_uv(albedo_map, u, v, u2, v2uv)
                 albedo = sample_texture_linear(albedo_map, tu, tv)
                 color = color * albedo
                 direct_color = direct_color * albedo
             end
             if ao_map !== nothing
-                tu, tv = _map_uv(ao_map, u, v, u2, v2; default_uv2=true)
+                tu, tv = _map_uv(ao_map, u, v, u2, v2uv; default_uv2=true)
                 aoi = _material_scalar(material, :ao_map_intensity)
                 ao = _ambient_occlusion_factor(ao_map, tu, tv, aoi)
                 ao_factor = ao
@@ -1829,7 +1829,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
             # MeshBasicMaterial (meshbasic.glsl.js) it replaces the unit indirect
             # diffuse light, lightMap · lightMapIntensity · RECIPROCAL_PI.
             if light_map !== nothing && material isa MeshBasicMaterial
-                tu, tv = _map_uv(light_map, u, v, u2, v2; default_uv2=true)
+                tu, tv = _map_uv(light_map, u, v, u2, v2uv; default_uv2=true)
                 lm = sample_texture(light_map, tu, tv)
                 lmi = _material_scalar(material, :light_map_intensity) / π
                 color = Color3(color.r*lm.r*lmi, color.g*lm.g*lmi, color.b*lm.b*lmi)
@@ -1837,7 +1837,7 @@ function _shade_mesh_faces_mapped!(colors::Vector{Color3{Float64}},
             if em !== nothing
                 t = Color3(1.0, 1.0, 1.0)
                 if emissive_map !== nothing
-                    tu, tv = _map_uv(emissive_map, u, v, u2, v2)
+                    tu, tv = _map_uv(emissive_map, u, v, u2, v2uv)
                     t = sample_texture_linear(emissive_map, tu, tv)
                 end
                 color = color + Color3(em.r * t.r * emi * layer, em.g * t.g * emi * layer,

@@ -109,3 +109,46 @@ using Diff3D
                                       0.5, 0.5, 0.5, 0.5)
     end
 end
+
+@testset "Secondary UVs work independently of the primary attribute" begin
+    geometry = PlaneGeometry(width=2.0, height=2.0)
+    # A third, unused component distinguishes the attribute stride from the UV size.
+    set_attribute!(geometry, :uv2, repeat([0.75, 0.5, 0.0], geometry.n_vertices), 3)
+    delete_attribute!(geometry, :uv)
+    camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=100.0)
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    light = SpotLight(position=camera.position, angle=π/4, target=Vec3())
+    data = ones(1, 2, 4)
+    data[1, 2, :] .= (0.25, 0.6, 0.9, 0.0)
+    tex = Texture(data; filter=:nearest, colorspace=:linear, tex_coord=1)
+    mask = Texture(reshape([1.0, 0.0], 1, 2, 1); filter=:nearest, tex_coord=1)
+    for (material, visible) in (
+            (MeshBasicMaterial(map=tex, side=:double), true),
+            (MeshBasicMaterial(map=tex, alpha_test=0.5, side=:double), false),
+            (MeshBasicMaterial(alpha_map=mask, alpha_test=0.5, side=:double), false))
+        scene = Scene()
+        add!(scene, Mesh(geometry, material; cast_shadow=true))
+        for draw! in (rt -> render!(rt, scene, camera; shading=:smooth),
+                      rt -> render!(rt, scene, camera; shading=:flat),
+                      rt -> render_pooled!(rt, scene, camera, RenderCache()),
+                      rt -> render_tiled!(rt, scene, camera; tiles=2))
+            target = RenderTarget(17, 17)
+            draw!(target)
+            @test isfinite(target.depth[9, 9]) == visible
+            @test target.color[9, 9, :] ≈ (visible ? [0.25, 0.6, 0.9] : zeros(3))
+        end
+        shadow = compute_shadow_map(scene, light; resolution=32)
+        @test any(isfinite, shadow.depth) == visible
+    end
+
+    # Default AO reads UV2. An absent primary set supplies zeros, as in the viewer.
+    albedo = Texture(reshape([0.5, 1.0], 1, 2, 1); filter=:nearest, colorspace=:linear)
+    ao = Texture(reshape([1.0, 0.25], 1, 2, 1); filter=:nearest, colorspace=:linear)
+    scene = Scene()
+    add!(scene, Mesh(geometry, MeshBasicMaterial(map=albedo, ao_map=ao)))
+    for shading in (:flat, :smooth)
+        target = RenderTarget(17, 17)
+        render!(target, scene, camera; shading=shading)
+        @test target.color[9, 9, :] ≈ fill(0.125, 3)
+    end
+end

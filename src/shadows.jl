@@ -612,7 +612,7 @@ _raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
 function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                                          geo, world_mat::Mat4, mvp::Mat4, mat,
                                          clipping_planes)
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    has_uvs = _has_texture_uvs(geo)
     # Material map fields are untyped, and only a `Texture` contributes alpha
     # (`_texture_alpha_channel`, `_has_alpha_map`). Branching on that gives the
     # per-triangle code concrete map types: an untyped map argument made the
@@ -622,22 +622,22 @@ function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int,
     if albedo_field isa Texture
         if alpha_field isa Texture
             return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                         clipping_planes, has_uvs, albedo_field,
+                                         clipping_planes, albedo_field,
                                          alpha_field)
         end
         return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                     clipping_planes, has_uvs, albedo_field, nothing)
+                                     clipping_planes, albedo_field, nothing)
     elseif alpha_field isa Texture
         return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                     clipping_planes, has_uvs, nothing, alpha_field)
+                                     clipping_planes, nothing, alpha_field)
     end
     return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                 clipping_planes, has_uvs, nothing, nothing)
+                                 clipping_planes, nothing, nothing)
 end
 
 function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                                geo, world_mat::Mat4, mvp::Mat4, mat, clipping_planes,
-                               has_uvs::Bool, albedo_map::Union{Nothing,Texture},
+                               albedo_map::Union{Nothing,Texture},
                                alpha_map::Union{Nothing,Texture})
     # three.js approximates alphaToCoverage in the shadow pass by alphaTest 0.5
     # on its depth material, whose opacity is 1 (WebGLShadowMap.js:447,493).
@@ -661,9 +661,9 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
         uv1 = _ZERO_V2; uv2v = _ZERO_V2; uv3 = _ZERO_V2
         uv2_1 = _ZERO_V2; uv2_2 = _ZERO_V2; uv2_3 = _ZERO_V2
         if use_fragment_alpha
-            uv1 = has_uvs ? Vec2(geo.uvs[(i1-1)*2+1], geo.uvs[(i1-1)*2+2]) : _ZERO_V2
-            uv2v = has_uvs ? Vec2(geo.uvs[(i2-1)*2+1], geo.uvs[(i2-1)*2+2]) : _ZERO_V2
-            uv3 = has_uvs ? Vec2(geo.uvs[(i3-1)*2+1], geo.uvs[(i3-1)*2+2]) : _ZERO_V2
+            uv1 = Vec2(_vertex_uv(geo, i1)...)
+            uv2v = Vec2(_vertex_uv(geo, i2)...)
+            uv3 = Vec2(_vertex_uv(geo, i3)...)
             # Concrete in both branches, so the coordinates are not boxed.
             uv2_1 = uv2_attr === nothing ? uv1 : _shadow_uv2(uv2_attr, i1)
             uv2_2 = uv2_attr === nothing ? uv2v : _shadow_uv2(uv2_attr, i2)

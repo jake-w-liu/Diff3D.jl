@@ -1220,9 +1220,8 @@ function _collect_instanced_into_visit!(out::Vector{InstancedMesh}, obj::Abstrac
 end
 
 function _render_pooled_uses_fragment_alpha(geo::BufferGeometry, mat)
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
-    has_uvs || return false
     material_alpha_test(mat) > 0.0 || return false
+    _has_texture_uvs(geo) || return false
     return _has_texture_alpha(_material_field(mat, :map)) ||
            _has_alpha_map(_material_field(mat, :alpha_map))
 end
@@ -3747,7 +3746,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
         _shade_mesh_faces_flip!(colorbuf, geo, world_mat, mat, lights, cam_pos,
                                 face_flip; camera_view=view, ortho_dir=ortho_dir)
     end
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    has_uvs = _has_texture_uvs(geo)
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     alpha_map = has_uvs ? _material_field(mat, :alpha_map) : nothing
     alpha_albedo_map = albedo_map isa Texture ? albedo_map::Texture : nothing
@@ -3788,7 +3787,7 @@ function _record_tiled_flat!(scratch::RenderCache, worker::Int, rt::RenderTarget
         tri[3] = mat4_transform_vec4(modelview, Vec4(v3.x, v3.y, v3.z, 1.0))
         if use_fragment_alpha
             for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
-                uv = Vec2(geo.uvs[(vi-1)*2+1], geo.uvs[(vi-1)*2+2])
+                uv = Vec2(_vertex_uv(geo, vi)...)
                 uv2v = if uv2_attr === nothing
                     uv
                 else

@@ -1815,7 +1815,9 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     # Per-pixel material maps, applied only when the
     # geometry carries UVs and the material exposes the map. Matches the flat
     # path's material-map handling so textured surfaces agree.
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    has_primary_uvs = _has_primary_uvs(geo)
+    uv2_attr = _uv2_attribute(geo)
+    has_uvs = has_primary_uvs || uv2_attr !== nothing
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     normal_map = has_uvs ? _material_field(mat, :normal_map) : nothing
     roughness_map = has_uvs ? _material_field(mat, :roughness_map) : nothing
@@ -1845,7 +1847,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
                         length(color_attr.data) >= geo.n_vertices * color_attr.item_size
     args = (rt, geo, mat, world_mat, lights, proj, view, near, cam_pos, mesh_shadow_fn, tri,
             clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth,
-            inv_log_far, ortho_dir, stamp, stamp_id, mirrored, has_uvs, has_mapped_inputs,
+            inv_log_far, ortho_dir, stamp, stamp_id, mirrored, has_primary_uvs, has_mapped_inputs,
             use_vertex_colors)
     if !has_mapped_inputs && !use_vertex_colors
         _render_smooth_geometry_maps!(nothing, nothing, nothing, nothing, nothing, nothing,
@@ -1858,7 +1860,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     # own (concretely typed) arguments, so building it boxes nothing.
     _dispatch_refs(_render_smooth_geometry_maps!, args, albedo_map, alpha_map, normal_map,
                    roughness_map, metalness_map, specular_map, glossiness_map,
-                   physical_pbr_map, ao_map, emissive_map, light_map, _uv2_attribute(geo),
+                   physical_pbr_map, ao_map, emissive_map, light_map, uv2_attr,
                    use_vertex_colors ? color_attr : nothing, _normal_map_tangents(geo, normal_map))
     return nothing
 end
@@ -4527,7 +4529,7 @@ function _rasterize_geo_flat_body!(rt::RenderTarget, geo, world_mat::Mat4, face_
             geo, world_mat, mat, lights, cam_pos, face_flip;
             shadow_fn=shadow_fn, camera_view=view, ortho_dir=ortho_dir)
     end
-    has_uvs = length(geo.uvs) >= geo.n_vertices * 2
+    has_uvs = _has_texture_uvs(geo)
     albedo_map = has_uvs ? _material_field(mat, :map) : nothing
     alpha_map = has_uvs ? _material_field(mat, :alpha_map) : nothing
     alpha_test = material_alpha_test(mat)
@@ -4598,7 +4600,7 @@ function _rasterize_geo_flat_body!(rt::RenderTarget, geo, world_mat::Mat4, face_
             alpha_alpha_map = alpha_map isa Texture ? alpha_map::Texture : nothing
             if uv2_attr === nothing
                 @inbounds for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
-                    uv = Vec2(geo.uvs[(vi-1)*2+1], geo.uvs[(vi-1)*2+2])
+                    uv = Vec2(_vertex_uv(geo, vi)...)
                     tri_attr[slot] = ShadeVtx(
                         tri[slot],
                         mat4_transform_point(world_mat, vtx),
@@ -4611,7 +4613,7 @@ function _rasterize_geo_flat_body!(rt::RenderTarget, geo, world_mat::Mat4, face_
             else
                 uv2_data = uv2_attr::BufferAttribute
                 @inbounds for (slot, vi, vtx) in ((1, i1, v1), (2, i2, v2), (3, i3, v3))
-                    uv = Vec2(geo.uvs[(vi-1)*2+1], geo.uvs[(vi-1)*2+2])
+                    uv = Vec2(_vertex_uv(geo, vi)...)
                     uv2_tuple = _vertex_uv_attr(uv2_data, vi)
                     uv2v = Vec2(uv2_tuple[1], uv2_tuple[2])
                     tri_attr[slot] = ShadeVtx(
