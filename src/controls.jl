@@ -8372,7 +8372,7 @@ function _track_value(tr::MorphWeightsKeyframeTrack, t)
     α = (t - times[lo]) / (times[hi] - times[lo])
     length(values[lo]) == length(values[hi]) ||
         error("morph-weight keyframes must have matching lengths")
-    return [values[lo][i] + (values[hi][i] - values[lo][i]) * α for i in eachindex(values[lo])]
+    return [_stable_lerp(values[lo][i], values[hi][i], α) for i in eachindex(values[lo])]
 end
 
 function _track_value(tr::CubicSplineMorphWeightsKeyframeTrack, t)
@@ -8424,7 +8424,7 @@ function _sample_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTr
     resize!(out, length(p1))
     α = (t - times[lo]) / (times[hi] - times[lo])
     @inbounds for i in eachindex(p1)
-        out[i] = p1[i] + (p2[i] - p1[i]) * α
+        out[i] = _stable_lerp(p1[i], p2[i], α)
     end
     return out
 end

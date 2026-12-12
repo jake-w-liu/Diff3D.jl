@@ -313,3 +313,17 @@ end
         @test obj.position.y ≈ interpolant_evaluate(cy, t)[1]
     end
 end
+
+@testset "Morph weight sampling keeps finite blends of opposite extremes" begin
+    m = floatmax(Float64)
+    track = MorphWeightsKeyframeTrack(Group(), :morph_target_influences, [0.0, 1.0],
+                                     [[m, -m, 1.0], [-m, m, 3.0]])
+    out = Float64[]
+    for t in (0.0, 0.25, 0.5, 0.75, 1.0)
+        expected = [m * (1 - 2t), m * (2t - 1), 1 + 2t]
+        @test all(isapprox.(sample_track(track, t), expected))
+        @test Diff3D._sample_morph_weights!(out, track, t) === out
+        @test all(isapprox.(out, expected))
+        @test all(isfinite, out)
+    end
+end
