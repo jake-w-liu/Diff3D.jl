@@ -296,3 +296,20 @@ end
         @test sample_track(step, nextfloat(key)) == 2.0
     end
 end
+
+@testset "Cubic mixer tracks follow separate intervals across seeks and reversals" begin
+    obj = Group()
+    times = [0.0, 0.5, 1.25, 2.0]
+    values = [2.0, -1.0, 3.0, 0.0]
+    x = NumberKeyframeTrack(obj, "position[x]", times, values; interpolation=:cubic)
+    y = NumberKeyframeTrack(obj, "position[y]", times[2:3], values[2:3]; interpolation=:cubic)
+    mixer = AnimationMixer(AnimationClip("seek", AbstractKeyframeTrack[x, y]; loop=:pingpong))
+    expected(tr) = CubicInterpolant(tr.times, tr.values, 1;
+                                     ending_start=:zero_slope, ending_end=:zero_slope)
+    cx, cy = expected(x), expected(y)
+    for t in (0.0, 0.5, 0.55, 0.7, 1.25, 1.5, 2.0, 1.0, 0.1, 0.0, 0.9)
+        mixer_set_time!(mixer, t)
+        @test obj.position.x ≈ interpolant_evaluate(cx, t)[1]
+        @test obj.position.y ≈ interpolant_evaluate(cy, t)[1]
+    end
+end

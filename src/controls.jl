@@ -8071,9 +8071,13 @@ function _cubic_interpolant_sample(times::AbstractVector, values::AbstractVector
                                    ending_end::Symbol=:zero_curvature)
     t <= first(times) && return first(values)
     t >= last(times) && return last(values)
+    lo = searchsortedlast(times, t; lt=(<))
+    return _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_end)
+end
+
+function _cubic_interpolant_segment(times, values, t, lo, ending_start, ending_end)
     start = firstindex(times)
     stop = lastindex(times)
-    lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     t0 = times[lo]
     t1 = times[hi]
@@ -11340,14 +11344,18 @@ function _mixer_track_value(tr::Union{KeyframeTrack,NumberKeyframeTrack},
         mixer.cubic_interval[i] = 0
         return t < times[1] ? tr.values[1] : tr.values[n]
     end
-    interval = searchsortedlast(times, t; lt=(<))
-    if mixer.cubic_interval[i] != interval
+    # Reuse the interval during playback. Check both bounds so reverse
+    # playback, loop transitions and arbitrary seeks can fall back to search.
+    interval = mixer.cubic_interval[i]
+    if !(1 <= interval < n && times[interval] <= t < times[interval + 1])
+        interval = searchsortedlast(times, t; lt=(<))
         mixer.cubic_interval[i] = interval
         mixer.cubic_ending_start[i] = mixer.ending_start
         mixer.cubic_ending_end[i] = mixer.ending_end
     end
-    return _cubic_interpolant_sample(times, tr.values, t, mixer.cubic_ending_start[i],
-                                     mixer.cubic_ending_end[i])
+    t == times[1] && return tr.values[1]
+    return _cubic_interpolant_segment(times, tr.values, t, interval,
+                                       mixer.cubic_ending_start[i], mixer.cubic_ending_end[i])
 end
 
 _apply_track!(target, tr::AbstractKeyframeTrack, mixer::AnimationMixer) =
