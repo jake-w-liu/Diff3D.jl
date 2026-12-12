@@ -1141,3 +1141,29 @@ Base.getindex(a::_ShiftedKeys, i::Int) = a.data[i - a.start + 1]
         @test f(_ShiftedKeys([2.0], 0), _ShiftedKeys([7.0], 5), 1.0) == 7.0
     end
 end
+
+@testset "Interpolation fractions span finite endpoints without wrapping" begin
+    for T in (Float16, Float32, Float64)
+        m = floatmax(T)
+        @test (@inferred inverse_lerp(-m, m, zero(T))) === T(0.5)
+        @test inverse_lerp(m, -m, m / 2) === T(0.25)
+        @test inverse_lerp(-m, zero(T), m) === T(2)
+        @test smoothstep(zero(T), -m, m) === T(0.5)
+        @test smootherstep(zero(T), -m, m) === T(0.5)
+        @test interpolate_linear([-m, m], T[1, 5], m / 2) === T(4)
+    end
+    for T in (Int8, Int, Int128)
+        a, b = typemin(T), typemax(T)
+        exact = Float64(-big(a) // (big(b) - big(a)))
+        @test inverse_lerp(a, b, zero(T)) ≈ exact
+        @test interpolate_linear([a, b], [0, 1], zero(T)) ≈ exact
+        @test inverse_lerp(b - T(2), b, b - T(1)) == 0.5
+    end
+    @test (@inferred inverse_lerp(1, 3, 2f0)) === 0.5f0
+    @test (@inferred inverse_lerp(1f0, 3f0, 2)) === 0.5f0
+    @test inverse_lerp(0x10, 0x20, 0x05) == -11/16
+    @test inverse_lerp(0x20, 0x10, 0x14) == 0.75
+    @test interpolate_linear([0.0, 1.0], UInt8[32, 16], 0.5) == 24.0
+    @test ForwardDiff.derivative(x -> inverse_lerp(1.0, 5.0, x), 2.0) == 0.25
+    @test ForwardDiff.derivative(x -> inverse_lerp(x, x, 4.0), 2.0) == 0.0
+end

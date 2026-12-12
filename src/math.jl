@@ -106,6 +106,36 @@ function normalize(a::Vec3)
     return scaled / _norm3(scaled.x, scaled.y, scaled.z)
 end
 
+# Interpolation needs the signed distance even for descending unsigned
+# samples and for keys spanning the full range of a machine integer.
+@inline _interpolation_delta(a, b) = a - b
+@inline function _interpolation_delta(a::Base.BitInteger, b::Base.BitInteger)
+    W = widen(signed(promote_type(typeof(a), typeof(b))))
+    if W === BigInt
+        # Keep machine integer division in Float64. Even at 128 bits,
+        # same-type distances fit in the corresponding unsigned type.
+        if typeof(a) === typeof(b)
+            return a >= b ? Float64(unsigned(a) - unsigned(b)) :
+                            -Float64(unsigned(b) - unsigned(a))
+        end
+        return Float64(W(a) - W(b))
+    end
+    return W(a) - W(b)
+end
+
+@inline function _interpolation_fraction(lo, hi, x)
+    num = _interpolation_delta(x, lo)
+    den = _interpolation_delta(hi, lo)
+    if !isfinite(_primal_value(den)) || !isfinite(_primal_value(num))
+        # Halve both differences if a subtraction overflowed. Divide the
+        # operands separately only for a difference that did overflow.
+        half_num = isfinite(_primal_value(num)) ? num / 2 : x / 2 - lo / 2
+        half_den = isfinite(_primal_value(den)) ? den / 2 : hi / 2 - lo / 2
+        return oftype(num / den, half_num / half_den)
+    end
+    return num / den
+end
+
 @inline function _stable_lerp(a, b, t)
     # Constant endpoint parameters can return the endpoint exactly. AD
     # parameters must still execute the interpolation so their endpoint
@@ -122,6 +152,8 @@ end
     result = if same_sign
         if a isa AbstractFloat && b isa AbstractFloat && constant_parameter
             _stable_float_lerp_fallback(a, b, t)
+        elseif a isa Base.BitInteger && b isa Base.BitInteger && !(t isa Integer)
+            a + _interpolation_delta(b, a) * t
         else
             a + (b - a) * t
         end
@@ -2334,7 +2366,7 @@ function interpolate_linear(times::AbstractVector, values::AbstractVector, t)
     t >= last(times) && return _lerp_value(last(values), last(values), endpoint_weight)
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
-    α = (t - times[lo]) / (times[hi] - times[lo])
+    α = _interpolation_fraction(times[lo], times[hi], t)
     i = firstindex(values) + (lo - firstindex(times))
     return _lerp_value(values[i], values[i + 1], α)
 end
@@ -3448,7 +3480,7 @@ Fraction of the way `value` lies from `x` to `y`; zero when `x == y`
 (three.js `MathUtils.inverseLerp`).
 """
 function inverse_lerp(x, y, value)
-    _primal_value(x) != _primal_value(y) && return (value - x) / (y - x)
+    _primal_value(x) != _primal_value(y) && return _interpolation_fraction(x, y, value)
     return zero((value - x) / one(y - x))
 end
 
@@ -3480,7 +3512,7 @@ Cubic Hermite step: 0 for `x <= min`, 1 for `x >= max`, `t²(3-2t)` between
 function smoothstep(x, lo, hi)
     x <= lo && return zero((x - lo) / one(hi - lo))
     x >= hi && return one((x - lo) / one(hi - lo))
-    t = (x - lo) / (hi - lo)
+    t = _interpolation_fraction(lo, hi, x)
     return t * t * (3 - 2 * t)
 end
 
@@ -3493,7 +3525,7 @@ Ken Perlin's quintic step `t³(t(6t-15)+10)`, clamped like
 function smootherstep(x, lo, hi)
     x <= lo && return zero((x - lo) / one(hi - lo))
     x >= hi && return one((x - lo) / one(hi - lo))
-    t = (x - lo) / (hi - lo)
+    t = _interpolation_fraction(lo, hi, x)
     return t * t * t * (t * (t * 6 - 15) + 10)
 end
 
