@@ -462,6 +462,22 @@ function _rp2_wrap_allocations(target, scale)
     return @allocated Diff3D._render_msaa_target(target, scale)
 end
 
+@testset "cached smooth rendering keeps vertex tangent frames allocation-free" begin
+    scene = Scene()
+    camera = PerspectiveCamera()
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    geo = PlaneGeometry(width_segments=8, height_segments=8)
+    compute_tangents!(geo)
+    mat = MeshPhysicalMaterial(normal_map=_rp2_normal_texture((0.6, 0.0, 0.8)),
+                               clearcoat=0.7,
+                               clearcoat_normal_map=_rp2_normal_texture((0.0, 0.6, 0.8)))
+    mesh = Mesh(geo, mat)
+    mesh.flat_shading = false
+    add!(scene, mesh)
+    add!(scene, DirectionalLight(position=Vec3(1.0, 1.0, 1.0)))
+    @test _rp2_msaa_allocations(scene, camera, RenderCache()) == 0
+end
+
 @testset "geometryRoughness adds no per-frame allocation" begin
     camera = PerspectiveCamera(fov=0.8, aspect=1.0, near=0.1, far=20.0)
     camera.position = Vec3(0.3, 0.4, 3.0)

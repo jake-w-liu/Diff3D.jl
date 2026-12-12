@@ -1164,7 +1164,7 @@ end
     winding = positive_area ? normal_sign : -normal_sign
     zero_seed = (wp1 - wp1, wp1 - wp1, 0.0, 0.0, 0.0, 0.0)
     normal_cotangent = zero_seed
-    if has_normalmap
+    if vertex_tangents === nothing && has_normalmap
         normal_uvs = _texture_uv_set(normal_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
@@ -1172,7 +1172,7 @@ end
         normal_cotangent = _cotangent_frame_seed(wp1, wp2, wp3, tuv[1], tuv[2], tuv[3])
     end
     clearcoat_cotangent = zero_seed
-    if has_clearcoat_map
+    if vertex_tangents === nothing && has_clearcoat_map
         clearcoat_uvs = _texture_uv_set(clearcoat_map) == 1 ?
             ((uv2_1.x, uv2_1.y), (uv2_2.x, uv2_2.y), (uv2_3.x, uv2_3.y)) :
             ((uv1.x, uv1.y), (uv2.x, uv2.y), (uv3.x, uv3.y))
@@ -1850,7 +1850,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     if !has_mapped_inputs && !use_vertex_colors
         _render_smooth_geometry_maps!(nothing, nothing, nothing, nothing, nothing, nothing,
                                       nothing, nothing, nothing, nothing, nothing, nothing,
-                                      nothing, args)
+                                      nothing, nothing, args)
         return nothing
     end
     # The maps come from untyped material fields: pass them as references so the
@@ -1859,7 +1859,7 @@ function _render_smooth_geometry!(rt::RenderTarget, geo::BufferGeometry,
     _dispatch_refs(_render_smooth_geometry_maps!, args, albedo_map, alpha_map, normal_map,
                    roughness_map, metalness_map, specular_map, glossiness_map,
                    physical_pbr_map, ao_map, emissive_map, light_map, _uv2_attribute(geo),
-                   use_vertex_colors ? color_attr : nothing)
+                   use_vertex_colors ? color_attr : nothing, _normal_map_tangents(geo, normal_map))
     return nothing
 end
 
@@ -1868,7 +1868,7 @@ end
 function _render_smooth_geometry_maps!(albedo_map, alpha_map, normal_map, roughness_map,
                                        metalness_map, specular_map, glossiness_map,
                                        physical_pbr_map, ao_map, emissive_map, light_map,
-                                       uv2_attr, color_attr, args)
+                                       uv2_attr, color_attr, tangents, args)
     (rt, geo, mat, world_mat, lights, proj, view, near, cam_pos, mesh_shadow_fn, tri,
      clipped, sx, sy, sz, iw, clipping_planes, xlo, xhi, ylo, yhi, log_depth, inv_log_far,
      ortho_dir, stamp, stamp_id, mirrored, has_uvs, has_mapped_inputs,
@@ -1895,7 +1895,7 @@ function _render_smooth_geometry_maps!(albedo_map, alpha_map, normal_map, roughn
                               metalness_map, specular_map, glossiness_map,
                               physical_pbr_map, ao_map, emissive_map, light_map,
                               _material_normal_scale(mat), has_mapped_inputs, uv2_attr,
-                              color_attr, use_vertex_colors)
+                              color_attr, tangents, use_vertex_colors)
     return nothing
 end
 
@@ -1941,7 +1941,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                                    specular_map, glossiness_map, physical_pbr_map,
                                    ao_map, emissive_map, light_map,
                                    normal_scale::Vec2{Float64}, has_uv_maps::Bool,
-                                   uv2_attr, color_attr,
+                                   uv2_attr, color_attr, tangents,
                                    use_vertex_colors::Bool,
                                    a2c::Val=Val(false)) where {M<:AbstractMaterial}
     # Alpha to coverage on a supersampled target: the Val(true) variant (see
@@ -1954,7 +1954,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
             mesh_clipping_planes, depth_test, depth_write, side, mirrored, has_normals,
             has_uvs, albedo_map, alpha_map, normal_map, roughness_map, metalness_map,
             specular_map, glossiness_map, physical_pbr_map, ao_map, emissive_map,
-            light_map, normal_scale, has_uv_maps, uv2_attr, color_attr,
+            light_map, normal_scale, has_uv_maps, uv2_attr, color_attr, tangents,
             use_vertex_colors, Val(true))
         return nothing
     end
@@ -1965,7 +1965,6 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     # faces then front faces (WebGLRenderer.js:2165-2175), so the far side is
     # blended first whatever the face order.
     passes = material_transparent(mat) && side === :double ? (1:2) : (0:0)
-    tangents = _normal_map_tangents(geo, normal_map)
     # Drawing only some rows (a band of the banded pass, or a scissor box), skip
     # triangles wholly outside them before their per-vertex shading.
     row_cull = (ylo > 1 || yhi < H) && _affine_mat4(modelview)
@@ -2032,7 +2031,10 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
         face_tangents = tangents !== nothing ?
             _face_vertex_tangents(tangents, i1, i2, i3, tri, world_mat) : nothing
         @inbounds for k in 2:(m - 1)
-            if has_uv_maps && face_tangents !== nothing
+            if has_uv_maps
+                vertex_tangents = face_tangents === nothing ? nothing :
+                    _clipped_vertex_tangents(face_tangents, tri, clipped[1].wp,
+                                             clipped[k].wp, clipped[k+1].wp)
                 _rasterize_tri_smooth!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
                     sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,
@@ -2048,25 +2050,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                     use_vertex_colors=use_vertex_colors, blend=blend,
                     normal_sign=normal_sign, inv_world=inv_world,
                     orthographic=ortho_dir !== nothing,
-                    vertex_tangents=_clipped_vertex_tangents(
-                        face_tangents, tri, clipped[1].wp, clipped[k].wp, clipped[k+1].wp),
-                    a2c=a2c)
-            elseif has_uv_maps
-                _rasterize_tri_smooth!(rt,
-                    sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
-                    sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,
-                    sx[k+1], sy[k+1], sz[k+1], iw[k+1], -clipped[k+1].vp.z, clipped[k+1].wp, clipped[k+1].wn, clipped[k+1].uv, clipped[k+1].uv2, clipped[k+1].vc,
-                    mat, lights, cam_pos, camera_view, mesh_shadow_fn,
-                    albedo_map, alpha_map,
-                    normal_map, roughness_map, metalness_map, specular_map,
-                    glossiness_map, physical_pbr_map,
-                    ao_map, emissive_map, light_map, normal_scale, mesh_clipping_planes;
-                    xlo=xlo, xhi=xhi, ylo=ylo, yhi=yhi,
-                    depth_test=depth_test, depth_write=depth_write,
-                    stamp=nothing, stamp_id=0,
-                    use_vertex_colors=use_vertex_colors, blend=blend,
-                    normal_sign=normal_sign, inv_world=inv_world,
-                    orthographic=ortho_dir !== nothing, a2c=a2c)
+                    vertex_tangents=vertex_tangents, a2c=a2c)
             else
                 _rasterize_tri_smooth_nomaps!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].vc,
