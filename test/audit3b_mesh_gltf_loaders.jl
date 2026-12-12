@@ -1003,3 +1003,26 @@ end
         @test read(path) == saved
     end
 end
+
+@testset "glTF vertex colours respect the unit range when exported" begin
+    mktempdir() do dir
+        path = joinpath(dir, "colour.glb")
+        geo = PlaneGeometry()
+        mesh = Mesh(geo, MeshStandardMaterial(vertex_colors=true))
+        for ncomp in (3, 4)
+            data = repeat([0.0, 1.0, 0.5, 0.25][1:ncomp], geo.n_vertices)
+            set_attribute!(geo, :color, data, ncomp)
+            save_glb(path, mesh)
+            loaded = only(_a3b_meshes(load_glb(path)))
+            @test get_attribute(loaded.geometry, :color).data == data
+            saved = read(path)
+            for bad in (-0.01, nextfloat(1.0), NaN, Inf)
+                data[end] = bad
+                @test_throws "COLOR_0" save_glb(path, mesh)
+                @test read(path) == saved
+            end
+            save_glb(path, Mesh(geo, MeshStandardMaterial()))
+            @test !has_attribute(only(_a3b_meshes(load_glb(path))).geometry, :color)
+        end
+    end
+end

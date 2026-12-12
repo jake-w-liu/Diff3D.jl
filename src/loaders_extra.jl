@@ -16971,13 +16971,14 @@ end
 # A FLOAT accessor of `ncomp`-component items; min/max are written where glTF
 # requires them (POSITION, animation inputs).
 function _gltfx_float_accessor!(w::_GLTFExportWriter, data::AbstractVector, ncomp::Int,
-                                what::String; minmax::Bool=false, target=nothing)
+                                what::String; minmax::Bool=false, target=nothing, unit_range::Bool=false)
     isempty(data) && _gltfx_error("$what is empty")
     length(data) % ncomp == 0 ||
         _gltfx_error("$what has $(length(data)) values, not a multiple of $ncomp")
     acc, values = _gltfx_reserve_accessor!(w, Float32, length(data), ncomp, target)
     for (i, v) in enumerate(data)
         v isa Real && !(v isa Bool) || _gltfx_error("$what value $(repr(v)) is not a real number")
+        unit_range && !(0 <= v <= 1) && _gltfx_error("$what value $v is outside [0, 1]")
         x = Float32(v)
         isfinite(x) || _gltfx_error("$what value $v is not a finite 32-bit float")
         @inbounds values[i] = x
@@ -17598,7 +17599,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
             # ignores the attribute keeps it out of the file.
             vertex_colors || continue
             attrs["COLOR_0"] = _gltfx_float_accessor!(w, attr.data, attr.item_size, "COLOR_0";
-                                                      target=34962)
+                                                      target=34962, unit_range=true)
         elseif name === :uv2
             attr.item_size == 2 || _gltfx_error("uv2 attribute must have 2 components")
             attrs["TEXCOORD_1"] = _gltfx_float_accessor!(w, attr.data, 2, "TEXCOORD_1";
@@ -18443,7 +18444,7 @@ Exported:
   lights (`KHR_lights_punctual`, decay 2). A camera or light aimed through its
   `target` gets the matching node rotation.
 - Geometry: positions, normals (normalised), uvs, `:uv2`, `:tangent`, `:color`
-  (for a mesh only when its material uses vertex colours), skin joints and
+  (components in `[0, 1]`, for a mesh only when its material uses vertex colours), skin joints and
   weights, indices, morph targets, influences and target names, other
   attributes as custom `_NAME` attributes (read back by
   `load_gltf(path; custom_attributes=true)`), and the draw range (as the index
