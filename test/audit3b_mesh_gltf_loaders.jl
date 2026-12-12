@@ -967,3 +967,39 @@ end
         @test _a3b_geometry_allocations(w, geo) < 64 * 1024
     end
 end
+
+@testset "glTF joint indices use checked zero-based codes" begin
+    mktempdir() do dir
+        geo = PlaneGeometry()
+        mesh = Mesh(geo, MeshStandardMaterial())
+        weights = repeat([0.5, 0.25, 0.125, 0.125], geo.n_vertices)
+        set_attribute!(geo, :skinWeight, weights, 4)
+        path = joinpath(dir, "joints.glb")
+        @test_throws "both :skinIndex and :skinWeight" save_glb(path, mesh)
+        for (maxjoint, component) in ((255, 5121), (256, 5123), (65535, 5123))
+            indices = repeat([0, maxjoint, 1, 2], geo.n_vertices)
+            set_attribute!(geo, :skinIndex, indices, 4)
+            save_glb(path, mesh)
+            doc, _, _ = Diff3D._parse_glb(path)
+            attrs = only(only(doc["meshes"])["primitives"])["attributes"]
+            @test doc["accessors"][Int(attrs["JOINTS_0"]) + 1]["componentType"] == component
+            result = only(_a3b_meshes(load_glb(path))).geometry
+            @test get_attribute(result, :skinIndex).data == indices
+            @test get_attribute(result, :skinWeight).data == weights
+            w = Diff3D._GLTFExportWriter()
+            Diff3D._gltfx_joint_accessor!(w, indices .+ 1, 1)
+            @test only(w.accessors)["componentType"] == component
+            @test Int.(ltoh.(reinterpret(component == 5121 ? UInt8 : UInt16, w.bin))) == indices
+        end
+        saved = read(path)
+        for bad in (-1, 65536, 1e100, typemax(UInt64), 0.5, NaN, Inf, true)
+            set_attribute!(geo, :skinIndex, fill(bad, 4geo.n_vertices), 4)
+            @test_throws ArgumentError save_glb(path, mesh)
+            @test read(path) == saved
+        end
+        set_attribute!(geo, :skinIndex, zeros(4geo.n_vertices), 4)
+        delete_attribute!(geo, :skinWeight)
+        @test_throws "both :skinIndex and :skinWeight" save_glb(path, mesh)
+        @test read(path) == saved
+    end
+end

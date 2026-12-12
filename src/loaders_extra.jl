@@ -16989,22 +16989,25 @@ function _gltfx_float_accessor!(w::_GLTFExportWriter, data::AbstractVector, ncom
     return length(w.accessors) - 1
 end
 
-# An UNSIGNED_BYTE or UNSIGNED_SHORT accessor of 0-based integer values (JOINTS_n).
-function _gltfx_joint_accessor!(w::_GLTFExportWriter, values::Vector{Int}, what::String)
-    isempty(values) && _gltfx_error("$what is empty")
-    for v in values
-        0 <= v <= 65535 || _gltfx_error("$what value $v is outside 0:65535")
+# Geometry attributes contain zero-based joints. SkinnedMesh tuples are one-based.
+function _gltfx_joint_accessor!(w::_GLTFExportWriter, joints::AbstractVector, base::Int)
+    use_bytes = true
+    for v in joints
+        v isa Real && !(v isa Bool) && isinteger(v) ||
+            _gltfx_error("skinIndex attribute values must be integers")
+        base <= v <= base + typemax(UInt16) ||
+            _gltfx_error("JOINTS_0 value $v is outside $(base):$(base + typemax(UInt16))")
+        use_bytes &= v <= base + typemax(UInt8)
     end
-    if maximum(values) <= 255
-        bytes = Vector{UInt8}(UInt8.(values))
-        ctype = 5121
-    else
-        bytes = Vector{UInt8}(reinterpret(UInt8, UInt16.(values)))
-        ctype = 5123
+    return _gltfx_write_joints!(w, joints, base, use_bytes ? UInt8 : UInt16)
+end
+
+function _gltfx_write_joints!(w::_GLTFExportWriter, joints::AbstractVector,
+                              base::Int, ::Type{T}) where {T}
+    _, out = _gltfx_reserve_accessor!(w, T, length(joints), 4, 34962)
+    for (i, value) in enumerate(joints)
+        @inbounds out[i] = htol(T(Int(value) - base))
     end
-    push!(w.accessors, Dict{String,Any}("bufferView" => _gltfx_buffer_view!(w, bytes, 34962),
-                                        "componentType" => ctype,
-                                        "count" => length(values) ÷ 4, "type" => "VEC4"))
     return length(w.accessors) - 1
 end
 
@@ -17617,13 +17620,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
             skip_skin_attributes && continue
             attr.item_size == 4 || _gltfx_error("$name attribute must have 4 components")
             if name === :skinIndex
-                joints = Int[]
-                for v in attr.data
-                    v isa Real && isinteger(v) ||
-                        _gltfx_error("skinIndex attribute values must be integers")
-                    push!(joints, Int(v))
-                end
-                attrs["JOINTS_0"] = _gltfx_joint_accessor!(w, joints, "JOINTS_0")
+                attrs["JOINTS_0"] = _gltfx_joint_accessor!(w, attr.data, 0)
             else
                 attrs["WEIGHTS_0"] = _gltfx_float_accessor!(w, attr.data, 4, "WEIGHTS_0";
                                                             target=34962)
@@ -17644,6 +17641,8 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
                                                       "geometry attribute :$name"; target=34962)
         end
     end
+    haskey(attrs, "JOINTS_0") == haskey(attrs, "WEIGHTS_0") ||
+        _gltfx_error("geometry needs both :skinIndex and :skinWeight")
     # Geometry groups only select materials when an object has a material
     # array (GLTFExporter.js:2117-2118); Diff3D objects have one material, so
     # the groups are not written.
@@ -17682,10 +17681,10 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
     if skinned
         _validate_skinned_mesh(obj, "save_gltf SkinnedMesh")
         attrs = copy(attrs)
-        attrs["JOINTS_0"] = _gltfx_joint_accessor!(
-            w, [i - 1 for t in obj.skin_indices for i in t], "JOINTS_0")
+        # The NTuple vectors already have the packed VEC4 layout.
+        attrs["JOINTS_0"] = _gltfx_joint_accessor!(w, reinterpret(Int, obj.skin_indices), 1)
         attrs["WEIGHTS_0"] = _gltfx_float_accessor!(
-            w, [x for t in obj.skin_weights for x in t], 4, "WEIGHTS_0"; target=34962)
+            w, reinterpret(Float64, obj.skin_weights), 4, "WEIGHTS_0"; target=34962)
     end
     prim = Dict{String,Any}("attributes" => attrs, "mode" => mode,
                             "material" => _gltfx_material!(w, mat))
