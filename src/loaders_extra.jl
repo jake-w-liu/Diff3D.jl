@@ -17012,6 +17012,28 @@ function _gltfx_write_joints!(w::_GLTFExportWriter, joints::AbstractVector,
     return length(w.accessors) - 1
 end
 
+# glTF forbids two nonzero weights for the same joint at one vertex. They
+# multiply the same transform, so combine them before rounding to Float32.
+function _gltfx_skin_weights!(w::_GLTFExportWriter, obj::SkinnedMesh)
+    _, out = _gltfx_reserve_accessor!(w, Float32, 4length(obj.skin_weights), 4, 34962)
+    @inbounds for i in eachindex(obj.skin_weights, obj.skin_indices)
+        joints, weights = obj.skin_indices[i], obj.skin_weights[i]
+        for k in 1:4
+            weight = weights[k]
+            if weight > 0
+                for j in (k + 1):4
+                    if joints[j] == joints[k] && weights[j] > 0
+                        weight += weights[j]
+                        weights = Base.setindex(weights, 0.0, j)
+                    end
+                end
+            end
+            out[4(i - 1) + k] = weight
+        end
+    end
+    return length(w.accessors) - 1
+end
+
 function _gltfx_index_accessor!(w::_GLTFExportWriter, indices::AbstractVector{Int}, nverts::Int)
     # The largest value of the component type is reserved for primitive
     # restart (glTF 2.0 §3.7.2.1), so 16-bit indices reach 65534.
@@ -17693,10 +17715,9 @@ function _gltfx_mesh!(w::_GLTFExportWriter, obj)
     if skinned
         _validate_skinned_mesh(obj, "save_gltf SkinnedMesh")
         attrs = copy(attrs)
-        # The NTuple vectors already have the packed VEC4 layout.
+        # The NTuple vector already has the packed VEC4 layout.
         attrs["JOINTS_0"] = _gltfx_joint_accessor!(w, reinterpret(Int, obj.skin_indices), 1)
-        attrs["WEIGHTS_0"] = _gltfx_float_accessor!(
-            w, reinterpret(Float64, obj.skin_weights), 4, "WEIGHTS_0"; target=34962)
+        attrs["WEIGHTS_0"] = _gltfx_skin_weights!(w, obj)
     end
     prim = Dict{String,Any}("attributes" => attrs, "mode" => mode,
                             "material" => _gltfx_material!(w, mat))
@@ -18475,7 +18496,7 @@ Exported:
   samplers, texture coordinate sets and `KHR_texture_transform`. Different
   roughness and metalness maps are merged into one metallic-roughness image.
 - Skins (`inverseBindMatrices = bind_inverse * bind_matrix` of attached
-  skins), and [`AnimationClip`](@ref)s with position, scale, rotation and
+  skins, combining repeated nonzero weights for the same joint at a vertex), and [`AnimationClip`](@ref)s with position, scale, rotation and
   morph-weight tracks (linear, step or cubic spline); scalar
   `morph_target_influences` tracks are merged per object as GLTFExporter does.
   Smooth (`:cubic`) tracks raise `ArgumentError` (GLTFExporter writes them as

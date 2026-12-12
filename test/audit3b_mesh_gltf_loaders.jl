@@ -1052,3 +1052,25 @@ end
         end
     end
 end
+
+@testset "glTF combines active weights for repeated joint references" begin
+    mktempdir() do dir
+        geo = PlaneGeometry()
+        bones = [Bone(), Bone()]
+        joints = [(1, 1, 1, 1), (1, 2, 1, 2), (1, 1, 2, 1), (1, 1, 1, 1)]
+        weights = [(0.125, 0.25, 0.125, 0.5), (0.125, 0.25, 0.125, 0.5),
+                   (0.0, 0.5, 0.25, 0.25), (0.0, 0.0, 0.0, 1.0)]
+        obj = SkinnedMesh(geo, MeshStandardMaterial(), Skeleton(bones), copy(joints), copy(weights))
+        foreach(bone -> add!(obj, bone), bones)
+        for (ext, load) in (("gltf", load_gltf), ("glb", load_glb))
+            path = joinpath(dir, "skin.$ext")
+            save_gltf(path, obj)
+            result = only(o for o in _a3b_objects(load(path)) if o isa SkinnedMesh)
+            @test result.skin_indices == joints
+            @test result.skin_weights == [(1.0, 0.0, 0.0, 0.0), (0.25, 0.75, 0.0, 0.0),
+                                          (0.0, 0.75, 0.25, 0.0), (0.0, 0.0, 0.0, 1.0)]
+            @test obj.skin_indices == joints
+            @test obj.skin_weights == weights
+        end
+    end
+end
