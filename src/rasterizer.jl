@@ -4024,23 +4024,9 @@ material_side(m::AbstractMaterial) =
 # WebGLState.js:761). Mirroring reverses the transformed winding, so XOR-ing
 # this flag into the winding test keeps the faces whose transformed normals face
 # the camera front-facing. three.js tests the object's matrixWorld only, so an
-# InstancedMesh passes its base world matrix, not each instance's. Entries are
-# normalized by their largest magnitude so tiny or huge scales cannot underflow
-# or overflow the determinant's sign; singular and non-finite matrices keep the
-# unflipped winding.
-@inline function _world_mirrors_faces(world::Mat4)
-    e = world.e
-    scale = max(abs(e[1]), abs(e[2]), abs(e[3]), abs(e[5]), abs(e[6]),
-                abs(e[7]), abs(e[9]), abs(e[10]), abs(e[11]))
-    (iszero(scale) || !isfinite(scale)) && return false
-    n11 = e[1] / scale; n12 = e[5] / scale; n13 = e[9] / scale
-    n21 = e[2] / scale; n22 = e[6] / scale; n23 = e[10] / scale
-    n31 = e[3] / scale; n32 = e[7] / scale; n33 = e[11] / scale
-    determinant = n11 * (n22 * n33 - n23 * n32) -
-                  n12 * (n21 * n33 - n23 * n31) +
-                  n13 * (n21 * n32 - n22 * n31)
-    return determinant < 0
-end
+# InstancedMesh passes its base world matrix, not each instance's. Singular and
+# non-finite matrices keep the unflipped winding.
+@inline _world_mirrors_faces(world::Mat4) = _mat4_linear_orientation_sign(world) < 0
 
 # Draw-order depth: the view-space z (more negative = farther) of a drawable's
 # world bounding-sphere centre, the point three.js projectObject projects for

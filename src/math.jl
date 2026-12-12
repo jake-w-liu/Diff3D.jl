@@ -845,35 +845,37 @@ function mat4_normal_matrix(m::Mat4)
     return mat4_transpose(mat4_inverse(m))
 end
 
-function _mat4_linear_orientation_sign(matrix::Mat4)
-    values = matrix.e
-    a, b, c = values[1], values[5], values[9]
-    d, e, f = values[2], values[6], values[10]
-    g, h, i = values[3], values[7], values[11]
-    scale = maximum(abs, (a, b, c, d, e, f, g, h, i))
-    iszero(_primal_value(scale)) && return 0
-    an, bn, cn = a / scale, b / scale, c / scale
-    dn, en, fn = d / scale, e / scale, f / scale
-    gn, hn, inn = g / scale, h / scale, i / scale
-    terms = (
-        an * en * inn, -an * fn * hn,
-        -bn * dn * inn, bn * fn * gn,
-        cn * dn * hn, -cn * en * gn,
-    )
-    determinant = sum(terms)
-    permanent = sum(abs, terms)
-    error_bound = 64 * eps(Float64) * permanent
-    isfinite(determinant) && abs(determinant) > error_bound &&
-        return determinant < 0.0 ? -1 : 1
-    return setprecision(BigFloat, 256) do
-        ab, bb, cb = BigFloat(a), BigFloat(b), BigFloat(c)
-        db, eb, fb = BigFloat(d), BigFloat(e), BigFloat(f)
-        gb, hb, ib = BigFloat(g), BigFloat(h), BigFloat(i)
-        determinant_b = ab * (eb * ib - fb * hb) -
-                        bb * (db * ib - fb * gb) +
-                        cb * (db * hb - eb * gb)
-        determinant_b < 0 ? -1 : determinant_b > 0 ? 1 : 0
+# Orientation is discrete. Ignore derivatives and divide each column by
+# its own positive scale so independent axis scales cannot mask a reflection.
+@inline function _mat4_linear_orientation_sign(matrix::Mat4)
+    m = matrix.e
+    a, d, g = _primal_value(m[1]), _primal_value(m[2]), _primal_value(m[3])
+    b, e, h = _primal_value(m[5]), _primal_value(m[6]), _primal_value(m[7])
+    c, f, i = _primal_value(m[9]), _primal_value(m[10]), _primal_value(m[11])
+    sx = max(abs(a), abs(d), abs(g))
+    sy = max(abs(b), abs(e), abs(h))
+    sz = max(abs(c), abs(f), abs(i))
+    (iszero(min(sx, sy, sz)) || !isfinite(max(sx, sy, sz))) && return 0
+
+    an, dn, gn = a / sx, d / sx, g / sx
+    bn, en, hn = b / sy, e / sy, h / sy
+    cn, fn, inn = c / sz, f / sz, i / sz
+    determinant = an * (en * inn - fn * hn) - bn * (dn * inn - fn * gn) +
+                  cn * (dn * hn - en * gn)
+    # With entries bounded by one, the six signed products have absolute
+    # sum at most six. Allow for the divisions, products and additions.
+    if determinant isa AbstractFloat && abs(determinant) > 64 * eps(one(determinant))
+        return determinant < 0 ? -1 : 1
     end
+    return _exact_linear_orientation_sign(a, b, c, d, e, f, g, h, i)
+end
+
+# Cancellation can leave a sign below any fixed working precision. Use
+# the original entries, without changing BigFloat precision in other tasks.
+@noinline function _exact_linear_orientation_sign(values::Vararg{Real,9})
+    a, b, c, d, e, f, g, h, i = map(Rational{BigInt}, values)
+    determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    return iszero(determinant) ? 0 : determinant < 0 ? -1 : 1
 end
 
 # ========================== Mat3 ==========================

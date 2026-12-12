@@ -31006,6 +31006,21 @@ end
     @test transform_geometry(triangle, reflected).indices == [1, 3, 2]
     @test Diff3D._mat4_linear_orientation_sign(Mat4()) == 1
     @test_opt_alloc 0 Diff3D._mat4_linear_orientation_sign(Mat4())
+
+    # The exact determinant is -t². Rounding 1 - t² to 1 erases its sign
+    # even with a 256-bit significand.
+    t = 2.0^-200
+    tiny_reflection = Mat4((1.0, 1.0, 0.0, 0.0,
+                            1.0, 1.0, t, 0.0,
+                            0.0, t, 1.0, 0.0,
+                            0.0, 0.0, 0.0, 1.0))
+    @test Diff3D._mat4_linear_orientation_sign(tiny_reflection) == -1
+    @test Diff3D._world_mirrors_faces(tiny_reflection)
+    @test !Diff3D._world_mirrors_faces(mat4_scaling(0.0, -1.0, 1.0))
+    @test !Diff3D._world_mirrors_faces(mat4_scaling(Inf, -1.0, 1.0))
+    stretched = mat4_scaling(-1e-200, 1.0, 1e200)
+    @test Diff3D._world_mirrors_faces(stretched)
+    @test_opt_alloc 0 Diff3D._world_mirrors_faces(stretched)
 end
 
 @testset "fresh audit round 265 fixes" begin
@@ -32184,6 +32199,17 @@ end
         near=0.1, far=10.0)
     orthographic.position = Vec3(0.0, 0.0, 3.0)
     orthographic.target = Vec3()
+
+    # Compensate a huge local width by the reciprocal object scale. The
+    # triangle projects to the same pixels even with extreme axis ratios.
+    stretched = culling_scene(1.0, :front; reflected=true)
+    stretched_mesh = only(stretched.children)
+    stretched_mesh.geometry.positions[1:3:end] .*= 2.0^400
+    stretched_mesh.scale = Vec3(-2.0^-400, 1.0, 2.0^400)
+    for shading in (:flat, :smooth)
+        reference = render_culling(culling_scene(1.0, :front), orthographic, shading)
+        @test render_culling(stretched, orthographic, shading).color == reference.color
+    end
 
     for camera in (perspective, orthographic), shading in (:flat, :smooth)
         authored_front = render_culling(
