@@ -919,50 +919,55 @@ end
     return (T1, T2, T3, B1, B2, B3)
 end
 
-# The face tangents at the vertices of one near-clipped sub-triangle: clipping makes each
-# vertex an affine combination of the face's vertices, recovered from its world position,
-# so interpolating these is the perspective-correct interpolation of the face's varyings.
-@inline function _clipped_vertex_tangents(face::NTuple{6,Vec3{Float64}}, tri::Vector{ShadeVtx},
-                                          q1::Vec3, q2::Vec3, q3::Vec3)
-    @inbounds p1, p2, p3 = tri[1].wp, tri[2].wp, tri[3].wp
-    (q1 === p1 && q2 === p2 && q3 === p3) && return face
-    e1 = p2 - p1; e2 = p3 - p1
-    d11 = dot(e1, e1); d12 = dot(e1, e2); d22 = dot(e2, e2)
-    den = d11 * d22 - d12 * d12
-    function at(q)
-        den == 0 && return (face[1], face[4])
-        r = q - p1
-        r1 = dot(r, e1); r2 = dot(r, e2)
-        b2 = (d22 * r1 - d12 * r2) / den
-        b3 = (d11 * r2 - d12 * r1) / den
-        b1 = 1.0 - b2 - b3
-        return (face[1] * b1 + face[2] * b2 + face[3] * b3,
-                face[4] * b1 + face[5] * b2 + face[6] * b3)
+# Tangents use the very same edge and parameter as the clipped position.
+# Recovering barycentrics from world-space dot products loses the short axis
+# of long, narrow triangles, even when they cover a large area on screen.
+@inline function _clipped_vertex_tangents(face::NTuple{6,Vec3{Float64}}, origins, k)
+    @inline function at(slot)
+        a, b, t = origins[slot]
+        a == b && return face[a], face[a + 3]
+        return (face[a] + (face[b] - face[a]) * t,
+                face[a + 3] + (face[b + 3] - face[a + 3]) * t)
     end
-    T1, B1 = at(q1); T2, B2 = at(q2); T3, B3 = at(q3)
+    T1, B1 = at(1)
+    T2, B2 = at(k)
+    T3, B3 = at(k + 1)
     return (T1, T2, T3, B1, B2, B3)
 end
 
-function _clip_near_attr!(out::Vector{ShadeVtx}, verts::Vector{ShadeVtx}, n::Int, near)
+_clip_near_attr!(out, verts, n, near) =
+    first(_clip_near_attr!(out, verts, n, near, Val(false)))
+
+function _clip_near_attr!(out::Vector{ShadeVtx}, verts::Vector{ShadeVtx}, n::Int, near,
+                          ::Val{TrackTangents}) where {TrackTangents}
     empty!(out)
+    # One plane clips a triangle to at most four vertices. Only draws with
+    # tangent attributes need the source indices and interpolation weights.
+    origins = TrackTangents ? ntuple(i -> (i, i, 0.0), 4) : nothing
     @inbounds for i in 1:n
+        j = i == 1 ? n : i - 1
         cur = verts[i]
-        prv = verts[i == 1 ? n : i - 1]
+        prv = verts[j]
         cur_in = cur.vp.z <= -near
         prv_in = prv.vp.z <= -near
-        if cur_in
-            if !prv_in
-                # Interpolate from the kept vertex (see `_clip_near!`).
-                t = (-near - cur.vp.z) / (prv.vp.z - cur.vp.z)
-                push!(out, _lerp_shadevtx(cur, prv, t))
+        if cur_in != prv_in
+            # Interpolate from the kept vertex (see `_clip_near!`).
+            a, b = cur_in ? (i, j) : (j, i)
+            kept, removed = verts[a], verts[b]
+            t = (-near - kept.vp.z) / (removed.vp.z - kept.vp.z)
+            push!(out, _lerp_shadevtx(kept, removed, t))
+            if TrackTangents
+                origins = Base.setindex(origins, (a, b, t), length(out))
             end
+        end
+        if cur_in
             push!(out, cur)
-        elseif prv_in
-            t = (-near - prv.vp.z) / (cur.vp.z - prv.vp.z)
-            push!(out, _lerp_shadevtx(prv, cur, t))
+            if TrackTangents && length(out) != i
+                origins = Base.setindex(origins, (i, i, 0.0), length(out))
+            end
         end
     end
-    return length(out)
+    return length(out), origins
 end
 
 # Two triangles sharing an edge traverse it in opposite directions. Evaluating
@@ -2014,7 +2019,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
                 wc, cam_pos, ortho_dir) != mirrored
         end
         normal_sign = front_facing ? 1.0 : -1.0
-        m = _clip_near_attr!(clipped, tri, 3, near)
+        m, origins = _clip_near_attr!(clipped, tri, 3, near, Val(tangents !== nothing))
         m < 3 && continue
         @inbounds for k in 1:m
             cv = mat4_transform_vec4(proj, clipped[k].vp)
@@ -2035,8 +2040,7 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
         @inbounds for k in 2:(m - 1)
             if has_uv_maps
                 vertex_tangents = face_tangents === nothing ? nothing :
-                    _clipped_vertex_tangents(face_tangents, tri, clipped[1].wp,
-                                             clipped[k].wp, clipped[k+1].wp)
+                    _clipped_vertex_tangents(face_tangents, origins, k)
                 _rasterize_tri_smooth!(rt,
                     sx[1], sy[1], sz[1], iw[1], -clipped[1].vp.z, clipped[1].wp, clipped[1].wn, clipped[1].uv, clipped[1].uv2, clipped[1].vc,
                     sx[k], sy[k], sz[k], iw[k], -clipped[k].vp.z, clipped[k].wp, clipped[k].wn, clipped[k].uv, clipped[k].uv2, clipped[k].vc,

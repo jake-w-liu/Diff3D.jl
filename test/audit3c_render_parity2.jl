@@ -134,6 +134,34 @@ end
     end
 end
 
+@testset "near clipping preserves the tangent frame of a narrow triangle" begin
+    function clipped_plane(width, z)
+        positions = [0.0, -width, z[1], width, width, z[2], -width, width, z[3]]
+        geo = BufferGeometry(positions, repeat([0.0, 0.0, 1.0], 3),
+                             [0.0, 0.0, 1.0, 1.0, 0.0, 1.0], [1, 2, 3], 3, 1)
+        set_attribute!(geo, :tangent, [1.0, 0.0, 0.0, 1.0,
+                                       0.0, 1.0, 0.0, 1.0,
+                                       0.0, 1.0, 0.0, 1.0], 4)
+        scene = Scene()
+        mat = MeshLambertMaterial(normal_map=_rp2_normal_texture((1.0, 0.0, 0.0)))
+        add!(scene, Mesh(geo, mat))
+        add!(scene, DirectionalLight(position=Vec3(0.0, 1.0, 0.0), intensity=π))
+        camera = OrthographicCamera(left=-width, right=width, bottom=-width, top=width,
+                                    near=1.0, far=6.0)
+        camera.position = Vec3(0.0, 0.0, 5.0)
+        return render!(RenderTarget(24, 24), scene, camera; shading=:smooth)
+    end
+    # Matching the orthographic bounds to the XY extent preserves the projected
+    # triangle and all its varyings. The near plane at z=4 cuts one or two vertices.
+    for z in ((4.5, 3.5, 3.5), (3.5, 4.5, 4.5))
+        reference = clipped_plane(1.0, z)
+        narrow = clipped_plane(2.0^-32, z)
+        @test maximum(reference.color) > 0.5
+        @test narrow.color ≈ reference.color
+        @test narrow.depth == reference.depth
+    end
+end
+
 @testset "exported normal maps use three.js r186 tangent frames" begin
     tex = _rp2_normal_texture((0.0, 0.6, 0.4))
     scene = Scene()
