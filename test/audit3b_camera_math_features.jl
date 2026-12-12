@@ -1113,3 +1113,31 @@ end
     @test (@inferred Diff3D.mat3_inverse(Mat3{Float32}(Float32.(a.e)))) isa Mat3{Float32}
     @test (@inferred Diff3D.mat3_set_uv_transform(0f0, 0f0, 1f0, 1f0, 0.5f0, 0f0, 0f0)) isa Mat3{Float32}
 end
+
+# Keep the interpolation tests independent of an external offset-array package.
+struct _ShiftedKeys{T} <: AbstractVector{T}
+    data::Vector{T}
+    start::Int
+end
+Base.size(a::_ShiftedKeys) = size(a.data)
+Base.axes(a::_ShiftedKeys) = (Base.IdentityUnitRange(a.start:(a.start + length(a) - 1)),)
+Base.IndexStyle(::Type{<:_ShiftedKeys}) = IndexLinear()
+Base.getindex(a::_ShiftedKeys, i::Int) = a.data[i - a.start + 1]
+
+@testset "Interpolation pairs samples by position across different vector axes" begin
+    times = Float32[0, 1, 2, 4]
+    values = Float32[1, 3, -1, 7]
+    for f in (interpolate_linear, interpolate_catmull_rom)
+        for (keys, samples) in ((_ShiftedKeys(times, -2), values),
+                                (times, _ShiftedKeys(values, 0)),
+                                (_ShiftedKeys(times, 7), _ShiftedKeys(values, -4)))
+            for t in (-Inf32, 0f0, 0.5f0, 1f0, 1.5f0, 3f0, 4f0, Inf32)
+                @test f(keys, samples, t) === f(times, values, t)
+            end
+            @test ForwardDiff.derivative(t -> f(keys, samples, t), 1.5f0) ==
+                  ForwardDiff.derivative(t -> f(times, values, t), 1.5f0)
+            @test_throws ArgumentError f(keys, samples, NaN)
+        end
+        @test f(_ShiftedKeys([2.0], 0), _ShiftedKeys([7.0], 5), 1.0) == 7.0
+    end
+end

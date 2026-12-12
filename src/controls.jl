@@ -8069,28 +8069,29 @@ end
 function _cubic_interpolant_sample(times::AbstractVector, values::AbstractVector, t,
                                    ending_start::Symbol=:zero_curvature,
                                    ending_end::Symbol=:zero_curvature)
-    n = length(times)
-    t <= times[1] && return values[1]
-    t >= times[n] && return values[n]
+    t <= first(times) && return first(values)
+    t >= last(times) && return last(values)
+    start = firstindex(times)
+    stop = lastindex(times)
     lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     t0 = times[lo]
     t1 = times[hi]
-    iprev, tprev = if lo > 1
+    iprev, tprev = if lo > start
         lo - 1, times[lo - 1]
     elseif ending_start === :zero_slope         # f'(t0) = 0
         hi, 2 * t0 - t1
     elseif ending_start === :wrap_around        # continue from the other end
-        n - 1, t0 + times[n - 1] - times[n]
+        stop - 1, t0 + times[stop - 1] - times[stop]
     else                                        # f''(t0) = 0
         hi, t1
     end
-    inext, tnext = if hi < n
+    inext, tnext = if hi < stop
         hi + 1, times[hi + 1]
     elseif ending_end === :zero_slope           # f'(tN) = 0
         hi, 2 * t1 - t0
     elseif ending_end === :wrap_around
-        2, t1 + times[2] - times[1]
+        start + 1, t1 + times[start + 1] - times[start]
     else                                        # f''(tN) = 0
         lo, t0
     end
@@ -8106,10 +8107,11 @@ function _cubic_interpolant_sample(times::AbstractVector, values::AbstractVector
     s0 = (1 + wp) * ppp + (-three_halves - 2 * wp) * pp + (-half + wp) * p + 1
     s1 = (-1 - wn) * ppp + (three_halves + wn) * pp + half * p
     sn = wn * ppp - wn * pp
-    return _cr_add(_cr_add(_cr_add(_cr_scale(values[iprev], sp),
-                                   _cr_scale(values[lo], s0)),
-                           _cr_scale(values[hi], s1)),
-                   _cr_scale(values[inext], sn))
+    offset = firstindex(values) - start
+    return _cr_add(_cr_add(_cr_add(_cr_scale(values[iprev + offset], sp),
+                                   _cr_scale(values[lo + offset], s0)),
+                           _cr_scale(values[hi + offset], s1)),
+                   _cr_scale(values[inext + offset], sn))
 end
 
 """

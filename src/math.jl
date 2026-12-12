@@ -2323,18 +2323,20 @@ Piecewise-linear interpolation of `values` sampled at sorted `times`, evaluated
 at `t`, clamped to the endpoints. `values` may be reals or `Vec3`.
 """
 function interpolate_linear(times::AbstractVector, values::AbstractVector, t)
-    n = _validate_interpolant_inputs("interpolate_linear", times, values)
+    _validate_interpolant_inputs("interpolate_linear", times, values)
     isnan(t) && throw(ArgumentError("interpolate_linear: query time t must not be NaN"))
     # Clamped endpoints go through the interpolation with a zero weight of the
     # interior weight's type, so integer or narrower values (and AD query
     # times) return the same type as an interior evaluation.
-    endpoint_weight = zero((t - times[1]) / one(times[1] - times[1]))
-    t <= times[1] && return _lerp_value(values[1], values[1], endpoint_weight)
-    t >= times[n] && return _lerp_value(values[n], values[n], endpoint_weight)
+    start = first(times)
+    endpoint_weight = zero((t - start) / one(start - start))
+    t <= start && return _lerp_value(first(values), first(values), endpoint_weight)
+    t >= last(times) && return _lerp_value(last(values), last(values), endpoint_weight)
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     α = (t - times[lo]) / (times[hi] - times[lo])
-    return _lerp_value(values[lo], values[hi], α)
+    i = firstindex(values) + (lo - firstindex(times))
+    return _lerp_value(values[i], values[i + 1], α)
 end
 _lerp_value(a::Real, b::Real, α) = _stable_lerp(a, b, α)
 _lerp_value(a::Vec3, b::Vec3, α) = lerp(a, b, α)
