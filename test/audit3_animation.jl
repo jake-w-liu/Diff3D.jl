@@ -370,3 +370,24 @@ end
     end
     @test interpolate_catmull_rom([typemin(Int), typemax(Int)], [0.0, 1.0], 0) ≈ 0.5
 end
+
+@testset "glTF cubic splines scale derivatives without overflowing intermediate products" begin
+    m = floatmax(Float64)
+    times = [-m, m]
+    obj = Group()
+    zeros3 = fill(Vec3(), 2)
+    pos = CubicSplineKeyframeTrack(obj, :position, times, [Vec3(), Vec3(2.0, 4.0, 6.0)],
+                                   zeros3, zeros3)
+    @test sample_track(pos, 0.0) == Vec3(1.0, 2.0, 3.0)
+    zeros4 = fill(Quaternion(0.0, 0.0, 0.0, 0.0), 2)
+    rotations = [Quaternion(0.0, 0.0, 0.0, 1.0), Quaternion(0.0, 1.0, 0.0, 0.0)]
+    rot = CubicSplineQuaternionKeyframeTrack(obj, :quaternion, times, rotations, zeros4, zeros4)
+    @test _audit3_q(sample_track(rot, 0.0)) ≈ [0.0, sqrt(0.5), 0.0, sqrt(0.5)]
+    for (keys, tangent, t) in ((times, 1.0, 0.0), ([0.0, 2.0], m, 1.0))
+        track = CubicSplineMorphWeightsKeyframeTrack(obj, :morph_target_influences,
+                    keys, [[0.0], [0.0]], [[0.0], [0.0]], [[tangent], [0.0]])
+        # At the midpoint h10 = 1/8, and the unweighted tangent is 2m.
+        @test sample_track(track, t) == [m / 4]
+        @test Diff3D._sample_morph_weights!(Float64[], track, t) == [m / 4]
+    end
+end

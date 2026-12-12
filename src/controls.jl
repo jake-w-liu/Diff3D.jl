@@ -8046,17 +8046,37 @@ CubicSplineMorphWeightsKeyframeTrack(target::AbstractObject3D,
 @inline _cr_add(a::Real, b::Real) = a + b
 @inline _cr_add(a::Vec3, b::Vec3) = a + b
 
-# Hermite/Catmull-Rom evaluation between p1 (at α=0) and p2 (at α=1) with
-# tangents m1, m2 (already scaled to the local segment), parameter α∈[0,1].
-@inline function _hermite(p1, p2, m1, m2, α)
+@inline _cr_add(a::Quaternion, b::Quaternion) =
+    Quaternion(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
+@inline _cr_scale(a::Quaternion, s) =
+    Quaternion(a.x * s, a.y * s, a.z * s, a.w * s)
+
+# glTF spline tangents are derivatives per second. If converting to the
+# local interval overflows, apply the (bounded) Hermite weight first.
+@inline function _hermite_tangent(m::Real, t0, t1, weight)
+    dt = t1 - t0
+    scaled = m * dt
+    isfinite(scaled) && return scaled * weight
+    return isfinite(dt) ? m * (dt * weight) : m * ((t1 / 2 - t0 / 2) * (2 * weight))
+end
+@inline _hermite_tangent(m::Vec3, t0, t1, w) =
+    Vec3(_hermite_tangent(m.x, t0, t1, w), _hermite_tangent(m.y, t0, t1, w),
+         _hermite_tangent(m.z, t0, t1, w))
+@inline _hermite_tangent(m::Quaternion, t0, t1, w) =
+    Quaternion(_hermite_tangent(m.x, t0, t1, w), _hermite_tangent(m.y, t0, t1, w),
+               _hermite_tangent(m.z, t0, t1, w), _hermite_tangent(m.w, t0, t1, w))
+
+@inline function _hermite_weights(t0, t1, t)
+    α = _interpolation_fraction(t0, t1, t)
     α2 = α * α
     α3 = α2 * α
-    h00 = 2α3 - 3α2 + 1
-    h10 = α3 - 2α2 + α
-    h01 = -2α3 + 3α2
-    h11 = α3 - α2
-    _cr_add(_cr_add(_cr_scale(p1, h00), _cr_scale(m1, h10)),
-            _cr_add(_cr_scale(p2, h01), _cr_scale(m2, h11)))
+    return 2α3 - 3α2 + 1, α3 - 2α2 + α, -2α3 + 3α2, α3 - α2
+end
+
+@inline function _hermite(p1, p2, m1, m2, t0, t1, t)
+    h00, h10, h01, h11 = _hermite_weights(t0, t1, t)
+    return _cr_add(_cr_add(_cr_scale(p1, h00), _hermite_tangent(m1, t0, t1, h10)),
+                   _cr_add(_cr_scale(p2, h01), _hermite_tangent(m2, t0, t1, h11)))
 end
 
 # three.js CubicInterpolant (InterpolateSmooth) (src/math/interpolants/
@@ -8314,27 +8334,8 @@ function _track_value(tr::CubicSplineKeyframeTrack, t)
     t >= times[n] && return tr.values[n]
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
-    h = times[hi] - times[lo]
-    α = (t - times[lo]) / h
-    return _hermite(tr.values[lo], tr.values[hi],
-                    tr.out_tangents[lo] * h, tr.in_tangents[hi] * h, α)
-end
-
-@inline _quat_add(a::Quaternion, b::Quaternion) =
-    Quaternion(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
-@inline _quat_scale(a::Quaternion, s) =
-    Quaternion(a.x * s, a.y * s, a.z * s, a.w * s)
-
-function _quat_hermite(p1::Quaternion, p2::Quaternion,
-                       m1::Quaternion, m2::Quaternion, α)
-    α2 = α * α
-    α3 = α2 * α
-    h00 = 2α3 - 3α2 + 1
-    h10 = α3 - 2α2 + α
-    h01 = -2α3 + 3α2
-    h11 = α3 - α2
-    quat_normalize(_quat_add(_quat_add(_quat_scale(p1, h00), _quat_scale(m1, h10)),
-                             _quat_add(_quat_scale(p2, h01), _quat_scale(m2, h11))))
+    return _hermite(tr.values[lo], tr.values[hi], tr.out_tangents[lo], tr.in_tangents[hi],
+                    times[lo], times[hi], t)
 end
 
 function _track_value(tr::CubicSplineQuaternionKeyframeTrack, t)
@@ -8348,11 +8349,9 @@ function _track_value(tr::CubicSplineQuaternionKeyframeTrack, t)
     t >= times[n] && return tr.values[n]
     lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
-    h = times[hi] - times[lo]
-    α = (t - times[lo]) / h
-    return _quat_hermite(tr.values[lo], tr.values[hi],
-                         _quat_scale(tr.out_tangents[lo], h),
-                         _quat_scale(tr.in_tangents[hi], h), α)
+    q = _hermite(tr.values[lo], tr.values[hi], tr.out_tangents[lo], tr.in_tangents[hi],
+                 times[lo], times[hi], t)
+    return quat_normalize(q)
 end
 
 """Slerp a quaternion track between adjacent keyframes (clamped at the ends)."""
@@ -8407,20 +8406,14 @@ function _track_value(tr::CubicSplineMorphWeightsKeyframeTrack, t)
     t >= times[n] && return copy(values[n])
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
-    h = times[hi] - times[lo]
-    α = (t - times[lo]) / h
+    t0, t1 = times[lo], times[hi]
     p1 = values[lo]; p2 = values[hi]
     m1 = tr.out_tangents[lo]; m2 = tr.in_tangents[hi]
     length(p1) == length(p2) == length(m1) == length(m2) ||
         error("morph-weight cubic spline keyframes must have matching lengths")
-    α2 = α * α
-    α3 = α2 * α
-    h00 = 2α3 - 3α2 + 1
-    h10 = α3 - 2α2 + α
-    h01 = -2α3 + 3α2
-    h11 = α3 - α2
-    return [p1[i] * h00 + (m1[i] * h) * h10 +
-            p2[i] * h01 + (m2[i] * h) * h11 for i in eachindex(p1)]
+    h00, h10, h01, h11 = _hermite_weights(t0, t1, t)
+    return [p1[i] * h00 + _hermite_tangent(m1[i], t0, t1, h10) +
+            p2[i] * h01 + _hermite_tangent(m2[i], t0, t1, h11) for i in eachindex(p1)]
 end
 
 function _copy_morph_weights!(out::Vector{Float64}, src::Vector{Float64})
@@ -8462,22 +8455,16 @@ function _sample_morph_weights!(out::Vector{Float64},
     t >= times[n] && return _copy_morph_weights!(out, values[n])
     hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
-    h = times[hi] - times[lo]
-    α = (t - times[lo]) / h
+    t0, t1 = times[lo], times[hi]
     p1 = values[lo]; p2 = values[hi]
     m1 = tr.out_tangents[lo]; m2 = tr.in_tangents[hi]
     length(p1) == length(p2) == length(m1) == length(m2) ||
         error("morph-weight cubic spline keyframes must have matching lengths")
     resize!(out, length(p1))
-    α2 = α * α
-    α3 = α2 * α
-    h00 = 2α3 - 3α2 + 1
-    h10 = α3 - 2α2 + α
-    h01 = -2α3 + 3α2
-    h11 = α3 - α2
+    h00, h10, h01, h11 = _hermite_weights(t0, t1, t)
     @inbounds for i in eachindex(p1)
-        out[i] = p1[i] * h00 + (m1[i] * h) * h10 +
-                 p2[i] * h01 + (m2[i] * h) * h11
+        out[i] = p1[i] * h00 + _hermite_tangent(m1[i], t0, t1, h10) +
+                 p2[i] * h01 + _hermite_tangent(m2[i], t0, t1, h11)
     end
     return out
 end
