@@ -8072,7 +8072,7 @@ function _cubic_interpolant_sample(times::AbstractVector, values::AbstractVector
     n = length(times)
     t <= times[1] && return values[1]
     t >= times[n] && return values[n]
-    lo = searchsortedlast(times, t)
+    lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     t0 = times[lo]
     t1 = times[hi]
@@ -8137,7 +8137,7 @@ function _linear_track_sample(times::AbstractVector, values::AbstractVector, t)
     n = length(times)
     t <= times[1] && return values[1]
     t >= times[n] && return values[n]
-    hi = searchsortedfirst(times, t)
+    hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     α = (t - times[lo]) / (times[hi] - times[lo])
     return _lerp_value(values[lo], values[hi], α)
@@ -8194,7 +8194,7 @@ end
     n = length(times)
     t < times[1] && return 0
     t >= times[n] && return n + 1
-    return searchsortedlast(times, t)
+    return searchsortedlast(times, t; lt=(<))
 end
 
 function _bezier_track_value(tr::KeyframeTrack, t)
@@ -8247,7 +8247,7 @@ function _track_value(tr::KeyframeTrack, t)
         n == 0 && error("cannot sample an empty KeyframeTrack")
         t <= tr.times[1] && return tr.values[1]
         t >= tr.times[n] && return tr.values[n]
-        return tr.values[searchsortedlast(tr.times, t)]
+        return tr.values[searchsortedlast(tr.times, t; lt=(<))]
     else
         return _linear_track_sample(tr.times, tr.values, t)
     end
@@ -8262,7 +8262,7 @@ function _track_value(tr::NumberKeyframeTrack, t)
         n == 0 && error("cannot sample an empty NumberKeyframeTrack")
         t <= tr.times[1] && return tr.values[1]
         t >= tr.times[n] && return tr.values[n]
-        return tr.values[searchsortedlast(tr.times, t)]
+        return tr.values[searchsortedlast(tr.times, t; lt=(<))]
     else
         return _linear_track_sample(tr.times, tr.values, t)
     end
@@ -8274,7 +8274,7 @@ function _track_value(tr::_DiscreteTrack, t)
     times = tr.times
     t < times[1] && return tr.values[1]
     t >= times[end] && return tr.values[end]
-    return tr.values[searchsortedlast(times, t)]
+    return tr.values[searchsortedlast(times, t; lt=(<))]
 end
 
 function _track_value(tr::CubicSplineKeyframeTrack, t)
@@ -8283,7 +8283,7 @@ function _track_value(tr::CubicSplineKeyframeTrack, t)
     n == 0 && error("cannot sample an empty CubicSplineKeyframeTrack")
     t <= times[1] && return tr.values[1]
     t >= times[n] && return tr.values[n]
-    hi = searchsortedfirst(times, t)
+    hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     h = times[hi] - times[lo]
     α = (t - times[lo]) / h
@@ -8317,7 +8317,7 @@ function _track_value(tr::CubicSplineQuaternionKeyframeTrack, t)
     # interpolates (p = 0) and the result is normalized.
     t < times[1] && return tr.values[1]
     t >= times[n] && return tr.values[n]
-    lo = searchsortedlast(times, t)
+    lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     h = times[hi] - times[lo]
     α = (t - times[lo]) / h
@@ -8337,7 +8337,7 @@ function _track_value(tr::QuaternionKeyframeTrack, t)
     # three.js Interpolant.evaluate. On an interior key slerp then runs with
     # alpha = 0 and returns that key itself, not its negation from the
     # previous key's hemisphere (QuaternionLinearInterpolant.interpolate_).
-    lo = searchsortedlast(times, t)
+    lo = searchsortedlast(times, t; lt=(<))
     tr.interpolation === :step && return values[lo]
     hi = lo + 1
     α = (t - times[lo]) / (times[hi] - times[lo])
@@ -8360,7 +8360,7 @@ function _track_value(tr::MorphWeightsKeyframeTrack, t)
     end
     t <= times[1] && return copy(values[1])
     t >= times[n] && return copy(values[n])
-    lo = searchsortedlast(times, t)
+    lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     tr.interpolation === :step && return copy(values[lo])
     α = (t - times[lo]) / (times[hi] - times[lo])
@@ -8376,7 +8376,7 @@ function _track_value(tr::CubicSplineMorphWeightsKeyframeTrack, t)
     n == 0 && error("cannot sample an empty CubicSplineMorphWeightsKeyframeTrack")
     t <= times[1] && return copy(values[1])
     t >= times[n] && return copy(values[n])
-    hi = searchsortedfirst(times, t)
+    hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     h = times[hi] - times[lo]
     α = (t - times[lo]) / h
@@ -8408,7 +8408,7 @@ function _sample_morph_weights!(out::Vector{Float64}, tr::MorphWeightsKeyframeTr
     tr.interpolation === :bezier && return _bezier_morph_weights!(out, tr, t)
     t <= times[1] && return _copy_morph_weights!(out, values[1])
     t >= times[n] && return _copy_morph_weights!(out, values[n])
-    lo = searchsortedlast(times, t)
+    lo = searchsortedlast(times, t; lt=(<))
     hi = lo + 1
     tr.interpolation === :step && return _copy_morph_weights!(out, values[lo])
     p1 = values[lo]
@@ -8431,7 +8431,7 @@ function _sample_morph_weights!(out::Vector{Float64},
     n == 0 && error("cannot sample an empty CubicSplineMorphWeightsKeyframeTrack")
     t <= times[1] && return _copy_morph_weights!(out, values[1])
     t >= times[n] && return _copy_morph_weights!(out, values[n])
-    hi = searchsortedfirst(times, t)
+    hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     h = times[hi] - times[lo]
     α = (t - times[lo]) / h
@@ -11338,7 +11338,7 @@ function _mixer_track_value(tr::Union{KeyframeTrack,NumberKeyframeTrack},
         mixer.cubic_interval[i] = 0
         return t < times[1] ? tr.values[1] : tr.values[n]
     end
-    interval = searchsortedlast(times, t)
+    interval = searchsortedlast(times, t; lt=(<))
     if mixer.cubic_interval[i] != interval
         mixer.cubic_interval[i] = interval
         mixer.cubic_ending_start[i] = mixer.ending_start

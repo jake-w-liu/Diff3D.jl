@@ -264,3 +264,35 @@ end
     @test_throws ArgumentError NumberKeyframeTrack(mesh, "morphTargetInfluences[blink]",
                                                    [0.0, 1.0], [0.0, 1.0])
 end
+
+@testset "Animation lookup treats opposite signed zeros as the same key" begin
+    obj = Group()
+    q = Quaternion(0.0, 0.0, 0.0, 1.0)
+    neg = Quaternion(0.0, 0.0, 0.0, -1.0)
+    zero_tangent = Quaternion(0.0, 0.0, 0.0, 0.0)
+    for key in (0.0, -0.0)
+        times = [-1.0, key, 1.0]
+        first_key = [key, 1.0]
+        flag = BooleanKeyframeTrack(obj, :visible, first_key, [true, false])
+        label = StringKeyframeTrack(obj, :name, first_key, ["first", "last"])
+        tangents = [zero_tangent, zero_tangent]
+        spline = CubicSplineQuaternionKeyframeTrack(obj, :quaternion, first_key,
+                                                     [q, neg], tangents, tangents)
+        step = NumberKeyframeTrack(obj, "position[x]", times, [1.0, 2.0, 3.0];
+                                   interpolation=:step)
+        rot = QuaternionKeyframeTrack(obj, :quaternion, times, [q, neg, q])
+        morph = MorphWeightsKeyframeTrack(obj, :morph_target_influences, times,
+                                          [[0.0], [1.0], [2.0]]; interpolation=:step)
+        cached = track_create_interpolant(step)
+        for t in (-key, Float32(-key))
+            @test sample_track(flag, t)
+            @test sample_track(label, t) == "first"
+            @test sample_track(spline, t) == q
+            @test sample_track(step, t) == interpolant_evaluate(cached, t)[1] == 2.0
+            @test sample_track(rot, t) == neg
+            @test sample_track(morph, t) == Diff3D._sample_morph_weights!(Float64[], morph, t) == [1.0]
+        end
+        @test sample_track(step, prevfloat(key)) == 1.0
+        @test sample_track(step, nextfloat(key)) == 2.0
+    end
+end

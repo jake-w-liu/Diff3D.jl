@@ -2299,6 +2299,8 @@ cartesian_to_cylindrical(v::Vec3) =
 
 # ========================== Interpolant ==========================
 
+# Search validated key times with numeric < throughout. Julia's default
+# isless distinguishes signed zeros, but both zeros name the same key.
 function _validate_interpolant_inputs(kind::AbstractString, times::AbstractVector,
                                       values::AbstractVector)
     length(times) == length(values) ||
@@ -2329,7 +2331,7 @@ function interpolate_linear(times::AbstractVector, values::AbstractVector, t)
     endpoint_weight = zero((t - times[1]) / one(times[1] - times[1]))
     t <= times[1] && return _lerp_value(values[1], values[1], endpoint_weight)
     t >= times[n] && return _lerp_value(values[n], values[n], endpoint_weight)
-    hi = searchsortedfirst(times, t)
+    hi = searchsortedfirst(times, t; lt=(<))
     lo = hi - 1
     α = (t - times[lo]) / (times[hi] - times[lo])
     return _lerp_value(values[lo], values[hi], α)
