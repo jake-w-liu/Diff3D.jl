@@ -902,3 +902,35 @@ end
         end
     end
 end
+
+@testset "glTF export checks morph semantics against the primitive" begin
+    mktempdir() do dir
+        for (ext, load) in (("gltf", load_gltf), ("glb", load_glb))
+            path = joinpath(dir, "morph.$ext")
+            geo = PlaneGeometry()
+            mesh = Mesh(geo, MeshStandardMaterial())
+            n = geo.n_vertices
+            set_attribute!(geo, :morphPosition0, fill(0.125, 3n), 3)
+            set_attribute!(geo, :morphNormal0, zeros(3n), 3)
+            set_attribute!(geo, :morphTangent0, zeros(3n), 3)
+            set_attribute!(geo, :tangent, repeat([1.0, 0, 0, 1], n), 4)
+            save_gltf(path, mesh)
+            saved = read(path)
+            result = only(_a3b_meshes(load(path))).geometry
+            for name in (:morphPosition0, :morphNormal0, :morphTangent0)
+                @test get_attribute(result, name).data == get_attribute(geo, name).data
+                alias = Symbol(name, "0")
+                set_attribute!(geo, alias, fill(0.75, 3n), 3)
+                @test_throws "duplicate morph target 0" save_gltf(path, mesh)
+                delete_attribute!(geo, alias)
+                @test read(path) == saved
+            end
+            for name in (:normal, :tangent)
+                invalid = deepcopy(geo)
+                delete_attribute!(invalid, name)
+                @test_throws "requires a base" save_gltf(path, Mesh(invalid, mesh.material))
+                @test read(path) == saved
+            end
+        end
+    end
+end

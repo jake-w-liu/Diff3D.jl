@@ -17579,6 +17579,7 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
             gltf_name, k = slot
             attr.item_size == 3 || _gltfx_error("morph attribute :$name must have 3 components")
             t = get!(() -> Dict{String,Any}(), targets, k)
+            haskey(t, gltf_name) && _gltfx_error("duplicate morph target $k $gltf_name attribute :$name")
             t[gltf_name] = _gltfx_float_accessor!(w, attr.data, 3, "morph attribute :$name";
                                                   minmax=gltf_name == "POSITION", target=34962)
         elseif name === :color
@@ -17644,6 +17645,11 @@ function _gltfx_geometry!(w::_GLTFExportWriter, geo::BufferGeometry, mode::Int,
     target_indices = 0:(length(targets) - 1)
     for k in target_indices
         haskey(targets, k) || _gltfx_error("morph target $k has no attributes")
+        # The base TANGENT may be visited after its morph deltas.
+        for semantic in keys(targets[k])
+            haskey(attrs, semantic) ||
+                _gltfx_error("morph target $k requires a base $semantic attribute")
+        end
     end
     return _GLTFGeometryRecord(attrs, index_accessor, Dict{String,Any}[targets[k] for k in target_indices])
 end
