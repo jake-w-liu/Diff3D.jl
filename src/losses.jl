@@ -130,7 +130,7 @@ integer `>= 3` no larger than either image dimension.
 With several Julia threads, at least 1024 windows and an isbits accumulator
 (`Float32`, `Float64`, ForwardDiff duals), windows are evaluated in parallel
 and summed in the serial order, so the result does not depend on the thread
-count; that path allocates one buffer of window values.
+count. That path stores one partial sum per window column and channel.
 """
 function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
                    window_size=7, C1=0.01^2, C2=0.03^2) where {T, S}
@@ -151,18 +151,17 @@ function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
     constant_scales = (sqrt(C1), sqrt(C2))
     windows_i = (hw + 1):(H - hw)
     windows_j = (hw + 1):(W - hw)
-    if _ssim_parallel(A, length(windows_i) * length(windows_j) * C)
-        loss_sum, count = _ssim_parallel_sum(image, target, windows_i,
-                                             windows_j, C, hw, C1, C2, constant_scales)
+    count = length(windows_i) * length(windows_j) * C
+    if _ssim_parallel(A, count)
+        loss_sum = _ssim_parallel_sum(image, target, windows_i,
+                                      windows_j, C, hw, C1, C2, constant_scales)
     else
         loss_sum = zero(A)
-        count = 0
-        for c in 1:C, j in windows_j, i in windows_i
-            loss_sum += _ssim_window_loss(image, target, i, j, c, hw, C1, C2, constant_scales)
-            count += 1
+        for c in 1:C, j in windows_j
+            loss_sum += _ssim_column(image, target, windows_i, j, c, hw,
+                                     C1, C2, constant_scales)
         end
     end
-
     return convert(R, loss_sum / count)
 end
 
@@ -171,28 +170,31 @@ end
 _ssim_parallel(::Type{R}, windows::Int) where {R} =
     Threads.nthreads() > 1 && isbitstype(R) && windows >= 1024
 
-# Windows are independent: evaluate them in parallel tasks, then sum in the
-# serial (channel, column, row) order, so the result is bit-identical for any
-# thread count. A separate function keeps the task closure from capturing (and
-# boxing) the caller's reassigned locals.
+# Use the same per-column reduction in serial and parallel, retaining
+# only one scalar per column rather than every overlapping window.
+function _ssim_column(image, target, windows_i, j, c, hw, C1::R, C2::R, scales) where {R}
+    total = zero(R)
+    for i in windows_i
+        total += _ssim_window_loss(image, target, i, j, c, hw, C1, C2, scales)
+    end
+    return total
+end
+
 function _ssim_parallel_sum(image, target, windows_i, windows_j, C::Int,
                             hw::Int, C1::R, C2::R, constant_scales) where {R}
-    values = Array{R}(undef, length(windows_i), length(windows_j), C)
     columns = length(windows_j)
-    Threads.@threads for column in 1:(C * columns)
+    partials = Vector{R}(undef, columns * C)
+    Threads.@threads for column in eachindex(partials)
         c = (column - 1) ÷ columns + 1
-        jj = (column - 1) % columns + 1
-        j = windows_j[jj]
-        @inbounds for (ii, i) in enumerate(windows_i)
-            values[ii, jj, c] = _ssim_window_loss(image, target, i, j, c, hw, C1, C2,
-                                             constant_scales)
-        end
+        j = windows_j[(column - 1) % columns + 1]
+        partials[column] = _ssim_column(image, target, windows_i, j, c, hw,
+                                        C1, C2, constant_scales)
     end
-    loss_sum = zero(R)
-    for value in values
-        loss_sum += value
+    total = zero(R)
+    for value in partials
+        total += value
     end
-    return loss_sum, length(values)
+    return total
 end
 
 # Write luminance as (L+ - L-)/(L+ + L-), where L± are the squared

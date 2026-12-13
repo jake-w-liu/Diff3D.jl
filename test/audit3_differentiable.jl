@@ -487,3 +487,23 @@ end
     @test ForwardDiff.gradient(objective, p) ≈ ForwardDiff.gradient(analytic, p)
     @test reverse_gradient(objective, p) ≈ ForwardDiff.gradient(analytic, p)
 end
+
+@testset "Threaded SSIM sums one column at a time in serial order" begin
+    x = reshape([sin(i / 9) for i in 1:48*36*2], 48, 36, 2)
+    y = reverse(x; dims=1)
+    c1, c2 = 0.0001, 0.0009
+    scales = (sqrt(c1), sqrt(c2))
+    rows, cols = 4:45, 4:33
+    for image in (x, ForwardDiff.Dual.(x, y))
+        total = zero(eltype(image))
+        for c in 1:2, j in cols
+            subtotal = zero(total)
+            for i in rows
+                subtotal += Diff3D._ssim_window_loss(image, y, i, j, c, 3,
+                    convert(eltype(image), c1), convert(eltype(image), c2), scales)
+            end
+            total += subtotal
+        end
+        @test loss_ssim(image, y) === total / (length(rows) * length(cols) * 2)
+    end
+end
