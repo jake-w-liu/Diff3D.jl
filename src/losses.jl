@@ -339,50 +339,41 @@ function loss_silhouette_iou(image::Array{T, 3}, target::Array{S, 3};
                               threshold=0.05) where {T, S}
     H, W, _ = _checked_loss_image_size(image, target, "loss_silhouette_iou")
     threshold = _checked_silhouette_threshold(threshold)
-    # Accumulating a large mask in Float16 stops changing once the running
-    # count reaches 2048, which can turn a valid IoU into an image-size-
-    # dependent result.  Keep the public numeric promotion behavior, but use
-    # at least Float32 for the occupancy sums.
-    R = promote_type(Float32,
-                     float(promote_type(T, S, typeof(threshold))))
-    threshold_r = convert(R, threshold)
-    slope = convert(R, 200)
+    R = promote_type(Float32, float(promote_type(T, S, typeof(threshold))))
+    A = _loss_computation_type(R)
+    level = convert(A, threshold)
+    slope = 200
+    black = exp(-level * slope)
 
-    # Convert to grayscale silhouettes via soft thresholding
-    intersection = zero(R)
-    union_val = zero(R)
-
-    # Residual occupancy of a true-black pixel; subtracted below so exact
-    # background reads occupancy 0 and empty silhouettes give union ~ 0.
-    occ0 = sigmoid_approx(-threshold_r * slope)
-
-    for j in 1:W
-        for i in 1:H
-            # Brightness as max over the available channels (handles grayscale).
-            img_val = convert(R, _silhouette_brightness(image, i, j))
-            tgt_val = convert(R, _silhouette_brightness(target, i, j))
-
-            # Soft occupancy. The slope must be steep enough that a true-black
-            # background (brightness 0) reads ~0 occupancy: at slope 200 and
-            # threshold 0.05, background -> sigmoid(-10) ~ 5e-5, while any lit
-            # object pixel (>~0.08) -> ~1, so disjoint silhouettes give IoU ~ 0.
-            img_occ = clamp(
-                (sigmoid_approx((img_val - threshold_r) * slope) - occ0) /
-                (one(R) - occ0), zero(R), one(R))
-            tgt_occ = clamp(
-                (sigmoid_approx((tgt_val - threshold_r) * slope) - occ0) /
-                (one(R) - occ0), zero(R), one(R))
-
-            intersection += min(img_occ, tgt_occ)
-            union_val += max(img_occ, tgt_occ)
+    # Write occupancy at x as (1 - exp(-s*x)) / (1 + exp(s*(level-x))).
+    # Clip negative brightness first. Since level <= 1, the exponent is at
+    # most 200, which fits the widened accumulator even for Float16 masks.
+    difference = zero(A)
+    union_val = zero(A)
+    for j in 1:W, i in 1:H
+        x = max(convert(A, _silhouette_brightness(image, i, j)), zero(A))
+        y = max(convert(A, _silhouette_brightness(target, i, j)), zero(A))
+        hi = max(x, y)
+        lo = min(x, y)
+        A <: AbstractFloat && iszero(hi) && continue
+        u = exp((level - hi) * slope)
+        weight = inv(one(A) + u)
+        # Use expm1 for nearby arguments, where subtracting the two
+        # exponentials would sacrifice precision.
+        scaled = hi * slope
+        occupancy = weight * (_primal_value(scaled) < 0.5 ?
+                              -expm1(-scaled) : one(A) - black * u)
+        union_val += occupancy
+        if A <: AbstractFloat && iszero(lo)
+            difference += occupancy
+        else
+            # Sum union minus intersection directly. Factoring the
+            # difference also resolves nearly saturated silhouettes.
+            v = exp((level - lo) * slope)
+            gap = (hi - lo) * slope
+            delta = 0 < _primal_value(gap) < 0.5 ? -v * expm1(-gap) : v - u
+            difference += (delta / (one(A) + v)) * weight * (one(A) + black)
         end
     end
-
-    # Smoothed IoU: two empty silhouettes give ε/ε = 1, i.e. loss 0. The
-    # decimal guard rounds to zero in Float16, so fall back to that type's
-    # smallest positive value when conversion underflows.
-    smoothing = convert(R, 1e-8)
-    smoothing > zero(R) || (smoothing = nextfloat(zero(R)))
-    iou = (intersection + smoothing) / (union_val + smoothing)
-    return one(R) - iou
+    return convert(R, difference / (union_val + convert(A, 1e-8)))
 end

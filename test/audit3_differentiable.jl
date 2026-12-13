@@ -426,3 +426,40 @@ end
         @test task_local_storage(:__diff3d_material_calls) === :foreign
     end
 end
+
+@testset "Silhouette IoU resolves small occupancies and near-matching masks" begin
+    # Evaluate the original definition in high precision, independently of
+    # the factored differences used for machine floats.
+    function reference(x, y, level, n)
+        sigmoid(z) = inv(1 + exp(-z))
+        black = sigmoid(-200 * big(level))
+        occupancy(a) = (sigmoid(200 * (big(a) - big(level))) - black) / (1 - black)
+        a, b = occupancy(x), occupancy(y)
+        return abs(a - b) / (max(a, b) + big(1e-8) / n)
+    end
+    for T in (Float32, Float64)
+        for (x, y, level) in ((T(1e-20), zero(T), zero(T)),
+                              (T(1e-20), zero(T), T(0.05)),
+                              (T(0.047), T(0.051), T(0.05)),
+                              (T(0.28), T(0.29), T(0.05)))
+            for side in (1, 128)
+                a = fill(x, side, side, 1)
+                b = fill(y, side, side, 1)
+                expected = T(reference(x, y, level, length(a)))
+                result = loss_silhouette_iou(a, b; threshold=level)
+                @test result isa T
+                @test result ≈ expected rtol=2e-12 + 4eps(T)
+                @test result == loss_silhouette_iou(b, a; threshold=level)
+            end
+        end
+    end
+    white = fill(Inf, 2, 2, 1)
+    @test loss_silhouette_iou(white, white) == 0.0
+    @test loss_silhouette_iou(white, -white) ≈ 4 / (4 + 1e-8)
+    objective(q) = loss_silhouette_iou(fill(q[1], 2, 1, 1), fill(q[2], 2, 1, 1);
+                                       threshold=q[3])
+    p = [0.047, 0.051, 0.05]
+    gradient = ForwardDiff.gradient(objective, p)
+    @test reverse_gradient(objective, p) ≈ gradient rtol=1e-12
+    @test numerical_gradient(objective, p; δ=1e-7) ≈ gradient rtol=1e-8
+end
