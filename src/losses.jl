@@ -123,7 +123,8 @@ Structural-similarity loss `1 - mean(SSIM)`, so minimizing it maximizes SSIM.
 SSIM is evaluated per channel on every fully contained `window_size` x
 `window_size` uniform window (no padding), using window means, unbiased
 (`n - 1`) variances and covariance, and the stabilizing constants `C1`, `C2`;
-the mean runs over all windows of all channels. `window_size` must be an odd
+the mean runs over all windows of all channels. Float16 and Float32 inputs
+accumulate in Float64. `window_size` must be an odd
 integer `>= 3` no larger than either image dimension.
 
 With several Julia threads, at least 1024 windows and an isbits accumulator
@@ -139,13 +140,10 @@ function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
     window_size = _checked_ssim_window_size(window_size)
     C1 = _checked_ssim_constant(C1, "C1")
     C2 = _checked_ssim_constant(C2, "C2")
-    # A Float16 sum stops resolving unit-sized SSIM contributions after 2048
-    # windows.  Include the constants in numeric promotion and accumulate in
-    # at least Float32 so the result does not depend on image dimensions.
-    R = promote_type(
-        Float32, float(promote_type(T, S, typeof(C1), typeof(C2))))
-    C1 = convert(R, C1)
-    C2 = convert(R, C2)
+    R = promote_type(Float32, float(promote_type(T, S, typeof(C1), typeof(C2))))
+    A = _loss_computation_type(R)
+    C1 = convert(A, C1)
+    C2 = convert(A, C2)
     if min(H, W) < window_size
         throw(ArgumentError("loss_ssim: image of size $(H)x$(W) is smaller than the SSIM window (window_size=$(window_size))"))
     end
@@ -153,20 +151,19 @@ function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
     constant_scales = (sqrt(C1), sqrt(C2))
     windows_i = (hw + 1):(H - hw)
     windows_j = (hw + 1):(W - hw)
-    if _ssim_parallel(R, length(windows_i) * length(windows_j) * C)
-        ssim_sum, count = _ssim_parallel_sum(image, target, windows_i,
+    if _ssim_parallel(A, length(windows_i) * length(windows_j) * C)
+        loss_sum, count = _ssim_parallel_sum(image, target, windows_i,
                                              windows_j, C, hw, C1, C2, constant_scales)
     else
-        ssim_sum = zero(R)
+        loss_sum = zero(A)
         count = 0
         for c in 1:C, j in windows_j, i in windows_i
-            ssim_sum += _ssim_window(image, target, i, j, c, hw, C1, C2, constant_scales)
+            loss_sum += _ssim_window_loss(image, target, i, j, c, hw, C1, C2, constant_scales)
             count += 1
         end
     end
 
-    mean_ssim = ssim_sum / count
-    return one(R) - mean_ssim
+    return convert(R, loss_sum / count)
 end
 
 # Window evaluation is threaded only for isbits accumulators (no shared heap
@@ -187,19 +184,29 @@ function _ssim_parallel_sum(image, target, windows_i, windows_j, C::Int,
         jj = (column - 1) % columns + 1
         j = windows_j[jj]
         @inbounds for (ii, i) in enumerate(windows_i)
-            values[ii, jj, c] = _ssim_window(image, target, i, j, c, hw, C1, C2,
+            values[ii, jj, c] = _ssim_window_loss(image, target, i, j, c, hw, C1, C2,
                                              constant_scales)
         end
     end
-    ssim_sum = zero(R)
+    loss_sum = zero(R)
     for value in values
-        ssim_sum += value
+        loss_sum += value
     end
-    return ssim_sum, length(values)
+    return loss_sum, length(values)
 end
 
-# SSIM of the window centred at (i, j) in channel c, in accumulator type R.
-function _ssim_window(image, target, i::Int, j::Int, c::Int, hw::Int,
+# Write luminance as (L+ - L-)/(L+ + L-), where L± are the squared
+# sum and difference of the means, with 2C1 added to L+. Structure
+# has the same form with variances of x ± y and 2C2. Expanding one
+# minus their product avoids subtracting almost identical numbers.
+@inline function _ssim_loss(lp, lm, sp, sm)
+    l = lp + lm
+    s = sp + sm
+    return 2 * ((lp / l) * (sm / s) + (lm / l) * (sp / s))
+end
+
+# Loss of the window centred at (i, j) in channel c, in accumulator type R.
+function _ssim_window_loss(image, target, i::Int, j::Int, c::Int, hw::Int,
                       C1::R, C2::R, constant_scales) where {R}
     sqrt_C1, sqrt_C2 = constant_scales
     # Local means
@@ -226,19 +233,16 @@ function _ssim_window(image, target, i::Int, j::Int, c::Int, hw::Int,
         end
     end
 
-    structure = _ssim_structure(image, target, i, j, c, hw, C2, sqrt_C2, μx, μy,
-                                raw_scale, n)
+    sp, sm = _ssim_structure(image, target, i, j, c, hw, C2, sqrt_C2, μx, μy,
+                             raw_scale, n)
     mean_scale = max(abs(μx), abs(μy), sqrt_C1)
-    scaled_μx = μx / mean_scale
-    scaled_μy = μy / mean_scale
+    # Subtract before scaling if the operands have the same sign. The
+    # larger of the sum and difference can overflow without scaling.
+    same_sign = signbit(_primal_value(μx)) == signbit(_primal_value(μy))
+    plus = same_sign ? μx / mean_scale + μy / mean_scale : (μx + μy) / mean_scale
+    minus = same_sign ? (μx - μy) / mean_scale : μx / mean_scale - μy / mean_scale
     scaled_C1 = (C1 / mean_scale) / mean_scale
-    luminance = (
-        2 * scaled_μx * scaled_μy + scaled_C1
-    ) / (
-        scaled_μx * scaled_μx +
-        scaled_μy * scaled_μy + scaled_C1
-    )
-    return luminance * structure
+    return _ssim_loss(plus * plus + 2scaled_C1, minus * minus, sp, sm)
 end
 
 function _ssim_structure(image, target, i, j, c, hw, C2::R, sqrt_C2, μx, μy,
@@ -250,12 +254,11 @@ function _ssim_structure(image, target, i, j, c, hw, C2::R, sqrt_C2, μx, μy,
     if R <: Base.IEEEFloat && C2 >= floatmin(R) && raw_scale <= sqrt(floatmax(R) / n) / 4
         return _ssim_unscaled_structure(image, target, i, j, c, hw, C2, μx, μy, n)
     end
-    # Local variances and covariance. Keep the accumulators scaled
+    # Variances of x + y and x - y. Keep the accumulators scaled
     # to the largest deviation seen so squared HDR values cannot
     # overflow before the bounded SSIM ratio is formed.
-    σx2 = zero(R)
-    σy2 = zero(R)
-    σxy = zero(R)
+    plus2 = zero(R)
+    minus2 = zero(R)
     deviation_scale = sqrt_C2
     @inbounds for dj in -hw:hw
         for di in -hw:hw
@@ -272,9 +275,8 @@ function _ssim_structure(image, target, i, j, c, hw, C2::R, sqrt_C2, μx, μy,
             if next_scale > deviation_scale
                 ratio = deviation_scale / next_scale
                 ratio2 = ratio * ratio
-                σx2 *= ratio2
-                σy2 *= ratio2
-                σxy *= ratio2
+                plus2 *= ratio2
+                minus2 *= ratio2
                 deviation_scale = next_scale
             end
             scaled_dx = finite_dx ?
@@ -285,33 +287,25 @@ function _ssim_structure(image, target, i, j, c, hw, C2::R, sqrt_C2, μx, μy,
                 dy / deviation_scale :
                 y / deviation_scale -
                 μy / deviation_scale
-            σx2 += scaled_dx * scaled_dx
-            σy2 += scaled_dy * scaled_dy
-            σxy += scaled_dx * scaled_dy
+            plus2 += (scaled_dx + scaled_dy)^2
+            minus2 += (scaled_dx - scaled_dy)^2
         end
     end
-    σx2 /= (n - 1)
-    σy2 /= (n - 1)
-    σxy /= (n - 1)
-
-    scaled_C2 =
-        (C2 / deviation_scale) / deviation_scale
-    return (2 * σxy + scaled_C2) / (σx2 + σy2 + scaled_C2)
+    scaled_C2 = (C2 / deviation_scale) / deviation_scale
+    return plus2 / (n - 1) + 2scaled_C2, minus2 / (n - 1)
 end
 
 function _ssim_unscaled_structure(image, target, i, j, c, hw, C2::R, μx, μy,
                                   n) where {R}
-    σx2 = zero(R)
-    σy2 = zero(R)
-    σxy = zero(R)
+    plus2 = zero(R)
+    minus2 = zero(R)
     @inbounds for dj in -hw:hw, di in -hw:hw
         dx = convert(R, image[i+di, j+dj, c]) - μx
         dy = convert(R, target[i+di, j+dj, c]) - μy
-        σx2 += dx * dx
-        σy2 += dy * dy
-        σxy += dx * dy
+        plus2 += (dx + dy)^2
+        minus2 += (dx - dy)^2
     end
-    return (2 * (σxy / (n - 1)) + C2) / ((σx2 + σy2) / (n - 1) + C2)
+    return plus2 / (n - 1) + 2C2, minus2 / (n - 1)
 end
 
 # Per-pixel brightness as the max over the channels that exist, so a grayscale

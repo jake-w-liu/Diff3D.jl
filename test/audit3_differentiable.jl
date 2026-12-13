@@ -463,3 +463,27 @@ end
     @test reverse_gradient(objective, p) ≈ gradient rtol=1e-12
     @test numerical_gradient(objective, p; δ=1e-7) ≈ gradient rtol=1e-8
 end
+
+@testset "SSIM loss resolves small differences independently of the image size" begin
+    for T in (Float32, Float64)
+        a = T(0.5)
+        c1, c2 = T(1e-4), T(9e-4)
+        for b in (nextfloat(a), T(0.501), T(0.51)), side in (3, 96)
+            # Constant windows have unit structure and a known luminance loss.
+            expected = T((big(a)-big(b))^2 / (big(a)^2 + big(b)^2 + c1))
+            loss = loss_ssim(fill(a, side, side, 1), fill(b, side, side, 1);
+                             window_size=3, C1=c1, C2=c2)
+            @test loss isa T
+            @test loss ≈ expected rtol=5e-12 + 2eps(T)
+        end
+    end
+    # With zero means and variances a² and b² only the structure term varies.
+    w = reshape([1.0,-1.0,1.0,-1.0,0.0,1.0,-1.0,1.0,-1.0], 3, 3, 1)
+    a, b = 0.5, 0.5 + 1e-8
+    @test loss_ssim(a .* w, b .* w; window_size=3) ≈ (a-b)^2 / (a^2 + b^2 + 0.0009)
+    objective(q) = loss_ssim(fill(q[1], 3, 3, 1), fill(q[2], 3, 3, 1); window_size=3)
+    p = [0.5, 0.501]
+    analytic(q) = (q[1] - q[2])^2 / (q[1]^2 + q[2]^2 + 0.0001)
+    @test ForwardDiff.gradient(objective, p) ≈ ForwardDiff.gradient(analytic, p)
+    @test reverse_gradient(objective, p) ≈ ForwardDiff.gradient(analytic, p)
+end
