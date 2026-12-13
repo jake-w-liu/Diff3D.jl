@@ -244,11 +244,13 @@ const _AD_SPARE_TAPE_CAPACITY = 1 << 20
 
 function _ad_tape_state()
     tls = task_local_storage()
-    state = get(tls, :diff3d_ad_tape_state, nothing)
+    # Key by the module's own type. A second loaded copy of Diff3D on
+    # this task has identically named but incompatible scratch types.
+    state = get(tls, _ADTapeState, nothing)
     if state === nothing
         state = _ADTapeState(Vector{ADVar}[], Vector{ADVar}[],
                              Vector{Pair{Int,Any}}[], _ADRangeState[])
-        tls[:diff3d_ad_tape_state] = state
+        tls[_ADTapeState] = state
     end
     return state::_ADTapeState
 end

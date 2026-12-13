@@ -4795,7 +4795,7 @@ mutable struct _WebStagingSlot
     lent::Bool
 end
 
-const _WEB_STAGING_KEY = :Diff3D_web_staging_slot
+const _WEB_STAGING_KEY = _WebStagingSlot
 
 function _web_staging_slot()
     return get!(() -> _WebStagingSlot(Vector{UInt8}(undef, _WEB_STAGING_BYTES), false),

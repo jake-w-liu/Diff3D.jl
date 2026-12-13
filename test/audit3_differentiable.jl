@@ -409,3 +409,20 @@ end
         end, p) == zeros(2)
     end
 end
+
+@testset "Task-local scratch slots are private to the loaded module" begin
+    # Simulate the bindings left by a separately loaded copy of the package.
+    # The dynamic scope restores any prior bindings even if a test fails.
+    task_local_storage(:diff3d_ad_tape_state, :foreign) do
+        @test reverse_gradient(x -> x[1]^2, [2.0]) == [4.0]
+        @test task_local_storage(:diff3d_ad_tape_state) === :foreign
+    end
+    task_local_storage(:Diff3D_web_staging_slot, :foreign) do
+        @test Diff3D._web_staging_slot() === Diff3D._web_staging_slot()
+        @test task_local_storage(:Diff3D_web_staging_slot) === :foreign
+    end
+    task_local_storage(:__diff3d_material_calls, :foreign) do
+        @test Diff3D._material_call_slot(Tuple{Int}) isa Diff3D._MaterialCall{Tuple{Int}}
+        @test task_local_storage(:__diff3d_material_calls) === :foreign
+    end
+end

@@ -36,7 +36,7 @@ end
 
 _MaterialCallTable() = _MaterialCallTable(DataType[], Any[], Int[], 0)
 
-const _MATERIAL_CALLS_KEY = :__diff3d_material_calls
+const _MATERIAL_CALLS_KEY = _MaterialCallTable
 
 @inline function _material_call_slot(::Type{A}) where {A<:Tuple}
     table = get(task_local_storage(), _MATERIAL_CALLS_KEY, nothing)
