@@ -346,3 +346,19 @@ end
     end
     @test concurrent == serial
 end
+
+@testset "Image losses preserve differences between wide integer samples" begin
+    for T in (Int64, UInt64, Int128, UInt128)
+        a = typemax(T)
+        b = typemin(T)
+        image = reshape(T[a, b, a], 1, 3, 1)
+        target = reshape(T[a - 1, b + 2, a - 3], 1, 3, 1)
+        for (x, y) in ((image, target), (target, image))
+            @test (@inferred loss_l1(x, y)) === 2.0
+            @test (@inferred loss_mse(x, y)) === 14 / 3
+        end
+    end
+    x = fill(typemax(Int64), 1, 1, 1)
+    y = fill(UInt64(1) << 63, 1, 1, 1)
+    @test loss_l1(x, y) == loss_mse(y, x) == 1
+end

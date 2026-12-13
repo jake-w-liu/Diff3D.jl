@@ -46,6 +46,13 @@ end
 @inline _loss_computation_type(::Type{R}) where {R} =
     R <: Union{Float16,Float32} ? Float64 : R
 
+@inline _loss_difference(::Type{A}, x, y) where {A} = convert(A, x) - convert(A, y)
+
+# Adjacent large integers can round to the same float. Compute the signed
+# distance before conversion, including when the inputs are unsigned.
+@inline _loss_difference(::Type{A}, x::Base.BitInteger, y::Base.BitInteger) where {A} =
+    convert(A, _interpolation_delta(x, y))
+
 @noinline function _loss_precise_average(
         image::Array{T,3}, target::Array{S,3}, ::Type{R}, squared::Bool
     ) where {T,S,R<:AbstractFloat}
@@ -76,8 +83,7 @@ function loss_mse(image::Array{T, 3}, target::Array{S, 3}) where {T, S}
     for c in 1:C
         for j in 1:W
             for i in 1:H
-                d = convert(A, image[i, j, c]) -
-                    convert(A, target[i, j, c])
+                d = _loss_difference(A, image[i, j, c], target[i, j, c])
                 term = d * d
                 if A <: AbstractFloat && !isfinite(term)
                     return _loss_precise_average(
@@ -113,8 +119,7 @@ function loss_l1(image::Array{T, 3}, target::Array{S, 3}) where {T, S}
     for c in 1:C
         for j in 1:W
             for i in 1:H
-                term = abs(convert(A, image[i, j, c]) -
-                           convert(A, target[i, j, c]))
+                term = abs(_loss_difference(A, image[i, j, c], target[i, j, c]))
                 if A <: AbstractFloat && !isfinite(term)
                     return _loss_precise_average(
                         image, target, R, false)
