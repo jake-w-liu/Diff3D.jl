@@ -362,3 +362,27 @@ end
     y = fill(UInt64(1) << 63, 1, 1, 1)
     @test loss_l1(x, y) == loss_mse(y, x) == 1
 end
+
+@testset "Forward image losses keep finite averages through overflowing sums" begin
+    m = floatmax(Float64)
+    for (loss, x, value, slope) in ((loss_l1, m, m, 1.0),
+                                   (loss_mse, sqrt(0.75m), sqrt(0.75m)^2, 2sqrt(0.75m)))
+        objective(t) = loss(fill(t, 1, 4, 1), zeros(1, 4, 1))
+        y = objective(ForwardDiff.Dual(x, 1.0))
+        @test ForwardDiff.value(y) == objective(x) == value
+        @test ForwardDiff.partials(y)[1] == slope
+        @test ForwardDiff.derivative(t -> ForwardDiff.derivative(objective, t), x) ==
+              (loss === loss_mse ? 2.0 : 0.0)
+    end
+    # Even with an ordinary primal, the directional derivative of the sum
+    # can overflow before division by the element count.
+    seed = ForwardDiff.Dual(0.25, m)
+    result = loss_mse(fill(seed, 3, 1, 1), zeros(3, 1, 1))
+    @test ForwardDiff.value(result) == 0.0625
+    @test ForwardDiff.partials(result)[1] == m / 2
+    large = ForwardDiff.Dual(sqrt(0.75f0 * floatmax(Float32)), 1f0)
+    avg = loss_mse(fill(large, 1, 2, 1), zeros(Float32, 1, 2, 1))
+    @test avg isa typeof(large)
+    @test ForwardDiff.value(avg) == ForwardDiff.value(large)^2
+    @test ForwardDiff.partials(avg)[1] == 2 * ForwardDiff.value(large)
+end

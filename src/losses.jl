@@ -45,6 +45,8 @@ end
 
 @inline _loss_computation_type(::Type{R}) where {R} =
     R <: Union{Float16,Float32} ? Float64 : R
+@inline _loss_computation_type(::Type{ForwardDiff.Dual{Tag,V,N}}) where {Tag,V,N} =
+    ForwardDiff.Dual{Tag,_loss_computation_type(V),N}
 
 @inline _loss_difference(::Type{A}, x, y) where {A} = convert(A, x) - convert(A, y)
 
@@ -55,15 +57,38 @@ end
 
 @noinline function _loss_precise_average(
         image::Array{T,3}, target::Array{S,3}, ::Type{R}, squared::Bool
-    ) where {T,S,R<:AbstractFloat}
+    ) where {T,S,R}
+    # Widen all partials along with the primal, including for nested duals.
+    W = _soft_wide_depth_type(R)
     return setprecision(BigFloat, 512) do
-        total = zero(BigFloat)
+        total = zero(W)
         @inbounds for index in eachindex(image, target)
-            difference = BigFloat(image[index]) - BigFloat(target[index])
+            difference = convert(W, image[index]) - convert(W, target[index])
             total += squared ? difference * difference : abs(difference)
         end
-        return convert(R, total / BigFloat(length(image)))
+        return convert(R, total / length(image))
     end
+end
+
+@inline function _loss_average(image::Array{T,3}, target::Array{S,3}, squared::Bool) where {T,S}
+    R = _loss_accumulator_type(T, S)
+    A = _loss_computation_type(R)
+    total = zero(A)
+    correction = zero(A)
+    @inbounds for i in eachindex(image, target)
+        d = _loss_difference(A, image[i], target[i])
+        term = squared ? d * d : abs(d)
+        adjusted = term - correction
+        next_total = total + adjusted
+        correction = (next_total - total) - adjusted
+        total = next_total
+    end
+    # An overflowing term or partial sum stays nonfinite through the
+    # recurrence. Check once, including derivative lanes, outside the loop.
+    if A <: Union{AbstractFloat,ForwardDiff.Dual} && !_soft_depth_finite(total)
+        return _loss_precise_average(image, target, R, squared)
+    end
+    return convert(R, total / length(image))
 end
 
 """
@@ -75,32 +100,8 @@ The result type is `promote_type(Float32, float(promote_type(T, S)))`;
 `Float16` and `Float32` data are accumulated in `Float64`.
 """
 function loss_mse(image::Array{T, 3}, target::Array{S, 3}) where {T, S}
-    H, W, C = _checked_loss_image_size(image, target, "loss_mse")
-    R = _loss_accumulator_type(T, S)
-    A = _loss_computation_type(R)
-    total = zero(A)
-    correction = zero(A)
-    for c in 1:C
-        for j in 1:W
-            for i in 1:H
-                d = _loss_difference(A, image[i, j, c], target[i, j, c])
-                term = d * d
-                if A <: AbstractFloat && !isfinite(term)
-                    return _loss_precise_average(
-                        image, target, R, true)
-                end
-                adjusted = term - correction
-                next_total = total + adjusted
-                if A <: AbstractFloat && !isfinite(next_total)
-                    return _loss_precise_average(
-                        image, target, R, true)
-                end
-                correction = (next_total - total) - adjusted
-                total = next_total
-            end
-        end
-    end
-    return convert(R, total / length(image))
+    _checked_loss_image_size(image, target, "loss_mse")
+    return _loss_average(image, target, true)
 end
 
 """
@@ -111,31 +112,8 @@ Mean absolute error `sum(abs(image - target)) / length(image)` between two
 of [`loss_mse`](@ref).
 """
 function loss_l1(image::Array{T, 3}, target::Array{S, 3}) where {T, S}
-    H, W, C = _checked_loss_image_size(image, target, "loss_l1")
-    R = _loss_accumulator_type(T, S)
-    A = _loss_computation_type(R)
-    total = zero(A)
-    correction = zero(A)
-    for c in 1:C
-        for j in 1:W
-            for i in 1:H
-                term = abs(_loss_difference(A, image[i, j, c], target[i, j, c]))
-                if A <: AbstractFloat && !isfinite(term)
-                    return _loss_precise_average(
-                        image, target, R, false)
-                end
-                adjusted = term - correction
-                next_total = total + adjusted
-                if A <: AbstractFloat && !isfinite(next_total)
-                    return _loss_precise_average(
-                        image, target, R, false)
-                end
-                correction = (next_total - total) - adjusted
-                total = next_total
-            end
-        end
-    end
-    return convert(R, total / length(image))
+    _checked_loss_image_size(image, target, "loss_l1")
+    return _loss_average(image, target, false)
 end
 
 """
