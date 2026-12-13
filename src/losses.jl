@@ -124,8 +124,8 @@ SSIM is evaluated per channel on every fully contained `window_size` x
 `window_size` uniform window (no padding), using window means, unbiased
 (`n - 1`) variances and covariance, and the stabilizing constants `C1`, `C2`;
 the mean runs over all windows of all channels. Float16 and Float32 inputs
-accumulate in Float64. `window_size` must be an odd
-integer `>= 3` no larger than either image dimension.
+accumulate in Float64. `window_size` must be an odd integer `>= 3` no larger
+than either image dimension.
 
 With several Julia threads, at least 1024 windows and an isbits accumulator
 (`Float32`, `Float64`, ForwardDiff duals), windows are evaluated in parallel
@@ -207,9 +207,52 @@ end
     return 2 * ((lp / l) * (sm / s) + (lm / l) * (sp / s))
 end
 
+# Compute the moments of x + y and x - y from differences relative to
+# each image's own center sample. That keeps the variance accurate
+# for a small signal on a large constant background. Use a second pass
+# for the centered variances to avoid subtracting nearly equal squares.
+function _ssim_centered_window(image, target, i, j, c, hw, C1::R, C2::R) where {R}
+    rows = (i - hw):(i + hw)
+    cols = (j - hw):(j + hw)
+    n = length(rows) * length(cols)
+    x0, y0 = image[i, j, c], target[i, j, c]
+    p0 = convert(R, x0) + convert(R, y0)
+    m0 = _loss_difference(R, x0, y0)
+    ps, ms = zero(R), zero(R)
+    @inbounds for col in cols
+        for row in rows
+            dx = _loss_difference(R, image[row, col, c], x0)
+            dy = _loss_difference(R, target[row, col, c], y0)
+            ps += dx + dy
+            ms += dx - dy
+        end
+    end
+    dp, dm = ps / n, ms / n
+    vp, vm = zero(R), zero(R)
+    @inbounds for col in cols
+        for row in rows
+            dx = _loss_difference(R, image[row, col, c], x0)
+            dy = _loss_difference(R, target[row, col, c], y0)
+            vp += ((dx + dy) - dp)^2
+            vm += ((dx - dy) - dm)^2
+        end
+    end
+    lp, lm = (p0 + dp)^2 + 2C1, (m0 + dm)^2
+    sp, sm = vp / (n - 1) + 2C2, vm / (n - 1)
+    # If any intermediate exceeded Float64 range, use the scaled path.
+    isfinite(_primal_value(lp) + _primal_value(lm) + _primal_value(sp) + _primal_value(sm)) ||
+        return nothing
+    return _ssim_loss(lp, lm, sp, sm)
+end
+
 # Loss of the window centred at (i, j) in channel c, in accumulator type R.
 function _ssim_window_loss(image, target, i::Int, j::Int, c::Int, hw::Int,
-                      C1::R, C2::R, constant_scales) where {R}
+                           C1::R, C2::R, constant_scales) where {R}
+    if _primal_value(C1) isa Float64 &&
+       min(_primal_value(C1), _primal_value(C2)) >= floatmin(Float64)
+        value = _ssim_centered_window(image, target, i, j, c, hw, C1, C2)
+        value === nothing || return value
+    end
     sqrt_C1, sqrt_C2 = constant_scales
     # Local means
     μx = zero(R)

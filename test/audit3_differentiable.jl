@@ -507,3 +507,27 @@ end
         @test loss_ssim(image, y) === total / (length(rows) * length(cols) * 2)
     end
 end
+
+@testset "SSIM keeps texture contrast on a large constant background" begin
+    ramp = reshape(collect(-4:4), 3, 3, 1)
+    # A zero-mean ramp against its own mean has a luminance term of one.
+    # Its unbiased variance is 60 / 8, the covariance is zero.
+    expected = 60 / (60 + 8 * 0.0009)
+    for level in (0.0, 2.0^52, typemax(Int64) - 10, typemax(UInt64) - 10)
+        image = ramp .+ level
+        target = fill(level, 3, 3, 1)
+        @test loss_ssim(image, target; window_size=3) ≈ expected
+        @test loss_ssim(target, image; window_size=3) ≈ expected
+    end
+    # Ill-conditioned means of two nonconstant, offset windows.
+    x = reshape([2, -3, 1, 4, -5, 3, -2, -3, 1], 3, 3, 1)
+    level = 2.0^52
+    variance = (sum(abs2, ramp) + sum(abs2, x) - sum(x)^2 / 9) / 8
+    covariance = sum(ramp .* x) / 8
+    reference = (variance - 2covariance) / (variance + 0.0009)
+    target = level .+ x
+    @test loss_ssim(level .+ ramp, target; window_size=3) ≈ reference
+    objective(p) = loss_ssim((level .+ ramp) .* p[1], target; window_size=3)
+    @test ForwardDiff.value(objective([ForwardDiff.Dual(1.0, 1.0)])) ≈ reference
+    @test first(reverse_value_gradient(objective, [1.0])) ≈ reference
+end
