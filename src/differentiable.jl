@@ -1151,17 +1151,21 @@ end
 
 function _ad_image_loss(image::Array, target::Array, squared::Bool)
     image_values = _ad_loss_primal(image)
-    target_values = _ad_loss_primal(target)
+    target_values = image === target ? image_values : _ad_loss_primal(target)
     value = squared ? loss_mse(image_values, target_values) :
         loss_l1(image_values, target_values)
     output = _ad_dependent_leaf(Float64(value))
     if _ad_recording()
-        differences = Vector{Float64}(undef, length(image))
+        # At least one input holds ADVar nodes. Its private primal copy is
+        # no longer needed after the reduction and can retain the differences.
+        differences = vec(image isa Array{ADVar,3} ? image_values : target_values)
         @inbounds for i in eachindex(differences, image_values, target_values)
             differences[i] = Float64(image_values[i]) - Float64(target_values[i])
         end
+        image_nodes = _ad_loss_nodes(image)
+        target_nodes = image === target ? image_nodes : _ad_loss_nodes(target)
         _ad_record_pullback!(_ADImageLossPullback(
-            _ad_loss_nodes(image), _ad_loss_nodes(target), differences, squared,
+            image_nodes, target_nodes, differences, squared,
             1.0 / Float64(length(image)), length(_ad_tape_stack()[end])))
     end
     return output

@@ -386,3 +386,26 @@ end
     @test ForwardDiff.value(avg) == ForwardDiff.value(large)^2
     @test ForwardDiff.partials(avg)[1] == 2 * ForwardDiff.value(large)
 end
+
+@testset "Fused image loss pullbacks own their snapshots" begin
+    for loss in (loss_l1, loss_mse)
+        plain = reshape([1.0, -2.0], 1, 2, 1)
+        p = [3.0, -6.0]
+        expected = loss === loss_mse ? [2.0, -4.0] : [0.5, -0.5]
+        for target_active in (false, true)
+            grad = reverse_gradient(p) do q
+                active = reshape(copy(q), 1, 2, 1)
+                result = target_active ? loss(plain, active) : loss(active, plain)
+                # A later render can overwrite the workspace before backpropagation.
+                fill!(active, q[1])
+                return result
+            end
+            @test grad == expected
+            @test vec(plain) == [1.0, -2.0]
+        end
+        @test reverse_gradient(q -> begin
+            active = reshape(q, 1, 2, 1)
+            loss(active, active)
+        end, p) == zeros(2)
+    end
+end
