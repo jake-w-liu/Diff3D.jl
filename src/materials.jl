@@ -2822,9 +2822,8 @@ distance.glsl.js, the fragment alpha is `map.a · alpha_map.g` (each factor 1 wi
 map) and a fragment whose alpha is below `alpha_test` (in `[0, 1]`) is discarded; the
 texture colours never reach the output. `displacement_map` moves each vertex along its
 normal by `map.r · displacement_scale + displacement_bias` before the distance is taken
-(displacementmap_vertex.glsl.js), as for the other mesh materials, and is rejected on
-instanced meshes as they are. Casters with this material cut and displace their shadows
-by the same values.
+(displacementmap_vertex.glsl.js), as for the other mesh materials. Casters with this
+material cut and displace their shadows by the same values.
 
 The value is written as is: distance.glsl.js has no tone mapping, colour-space, fog or
 dithering chunk, so neither scene fog nor `dithering` affects it (the material has no `fog`).
@@ -2923,8 +2922,8 @@ end
     (object isa InstancedMesh && object.draw_mode === :triangles)
 
 # ========================== ShaderMaterial ==========================
-# GLSL strings are metadata; CPU shading executes `program` when supplied.
-# Browser export rejects this material because it cannot execute that callback.
+# CPU shading executes `program` when supplied; the browser export compiles the
+# GLSL strings instead and rejects a material without both of them.
 
 struct ShaderMaterial <: AbstractMaterial
     vertex_shader::String

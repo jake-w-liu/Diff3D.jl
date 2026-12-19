@@ -253,9 +253,10 @@ end
         @test !isfile(joinpath(dir, "a.gltf"))
         scene = Scene()
         add!(scene, obj)
+        # The exported player adds the clip to the pose (test/web_additive_clips.jl).
         case = WebGLExportCase("a", "A", "", scene; animations=[add])
-        @test_throws ArgumentError save_webgl_html(joinpath(dir, "a.html"), [case])
-        @test !isfile(joinpath(dir, "a.html"))
+        save_webgl_html(joinpath(dir, "a.html"), [case])
+        @test occursin("\"blendMode\":\"additive\"", read(joinpath(dir, "a.html"), String))
     end
 end
 

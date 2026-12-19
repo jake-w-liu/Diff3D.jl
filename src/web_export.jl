@@ -776,13 +776,19 @@ _web_material_metalness_texture(mat) =
     hasproperty(mat, :metalness_map) && getproperty(mat, :metalness_map) isa Texture ? getproperty(mat, :metalness_map) : nothing
 _web_material_normal_texture(mat) =
     hasproperty(mat, :normal_map) && getproperty(mat, :normal_map) isa Texture ? getproperty(mat, :normal_map) : nothing
-# The viewer has one normal-scale uniform per map, so a per-axis Vec2 exports
-# only when both components agree.
-function _web_scalar_normal_scale(scale, name::Symbol)
-    scale isa Vec2 || return scale
-    scale.x == scale.y ||
-        throw(ArgumentError("WebGL export supports $name with equal x and y components only, got $(scale)"))
-    return scale.x
+# A normal scale is written as one number when its axes agree and as [x, y] otherwise;
+# `_WEB_NORMAL_SCALE_XY_REWRITES` makes the viewer's uniforms vec2 for the latter.
+_web_normal_scale_value(scale) = scale
+_web_normal_scale_value(scale::Vec2) = scale.x == scale.y ? scale.x : scale
+_js_write_normal_scale(io::IO, scale::Real, num_buf::Vector{UInt8}) =
+    _js_write_num(io, scale, num_buf)
+function _js_write_normal_scale(io::IO, scale::Vec2, num_buf::Vector{UInt8})
+    write(io, '[')
+    _js_write_num(io, scale.x, num_buf)
+    write(io, ',')
+    _js_write_num(io, scale.y, num_buf)
+    write(io, ']')
+    return nothing
 end
 # A bump map is only active without a normal map (`_material_bump_active`), so the viewer
 # samples it through the normal-map slot; `bumpScale` in the JSON selects bump shading.
@@ -790,9 +796,8 @@ _web_material_normal_slot_texture(mat) =
     _material_bump_active(mat) ? _material_bump_map(mat) : _web_material_normal_texture(mat)
 _web_material_normal_scale(mat) =
     hasproperty(mat, :normal_scale) ?
-    _web_scalar_normal_scale(
-        _validated_material_normal_scale(getproperty(mat, :normal_scale)),
-        :normal_scale) : 1.0
+    _web_normal_scale_value(
+        _validated_material_normal_scale(getproperty(mat, :normal_scale))) : 1.0
 _web_material_matcap_texture(mat) =
     hasproperty(mat, :matcap) && getproperty(mat, :matcap) isa Texture ? getproperty(mat, :matcap) : nothing
 _web_material_gradient_texture(mat) =
@@ -805,10 +810,9 @@ _web_material_clearcoat_normal_texture(mat) =
     hasproperty(mat, :clearcoat_normal_map) && getproperty(mat, :clearcoat_normal_map) isa Texture ? getproperty(mat, :clearcoat_normal_map) : nothing
 _web_material_clearcoat_normal_scale(mat) =
     hasproperty(mat, :clearcoat_normal_scale) ?
-    _web_scalar_normal_scale(
+    _web_normal_scale_value(
         _validated_material_clearcoat_normal_scale(
-            getproperty(mat, :clearcoat_normal_scale)),
-        :clearcoat_normal_scale) : 1.0
+            getproperty(mat, :clearcoat_normal_scale))) : 1.0
 _web_material_transmission_texture(mat) =
     hasproperty(mat, :transmission_map) && getproperty(mat, :transmission_map) isa Texture ? getproperty(mat, :transmission_map) : nothing
 _web_material_thickness_texture(mat) =
@@ -1684,6 +1688,8 @@ function _web_register_material_textures!(registry::_WebTextureRegistry, mat)
     _web_register_texture!(registry, _web_material_specular_color_texture(mat))
     _web_register_texture!(registry, _web_material_anisotropy_texture(mat))
     _web_register_texture!(registry, _web_material_irradiance_texture(mat))
+    mat isa ShaderMaterial &&
+        foreach(t -> _web_register_texture!(registry, t), _web_shader_uniform_textures(mat))
     return nothing
 end
 
@@ -2875,6 +2881,7 @@ function _web_material_type(mat)
     mat isa MeshDistanceMaterial && return "distance"
     mat isa MeshLambertMaterial && return "lambert"
     mat isa MeshPhongMaterial && return "phong"
+    mat isa ShaderMaterial && return "shader"
     return "lit"
 end
 
@@ -3121,8 +3128,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         _wireframe_shaded(obj.material) ? _web_shaded_wireframe_geometry(obj.geometry) :
         _web_wireframe_geometry(obj.geometry)
     mat = obj.material
-    mat isa ShaderMaterial &&
-        throw(ArgumentError("WebGL export does not support ShaderMaterial; render it with the CPU path or use a built-in browser-exported material"))
+    mat isa ShaderMaterial && _web_validate_shader_material(mat, mode, wireframe)
     # The CPU renderers draw ShadowMaterial and MeshDistanceMaterial only on
     # meshes, skinned meshes and triangle instanced meshes.
     mat isa Union{ShadowMaterial,MeshDistanceMaterial} &&
@@ -3173,17 +3179,19 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
         Mat4()
     end
     positions = positions_override === nothing ? _web_positions(obj, geo) : positions_override
+    displacement = nothing
     if _material_displacement_active(blend_material)
         # The displacement is baked into the exported positions, which the
         # viewer's colour and shadow passes both draw, as three.js's colour and
-        # shadow-depth vertex shaders both displace. Posing in the viewer would
-        # have to run before the displacement, so skins, morph targets and
-        # instances are rejected.
-        (obj isa SkinnedMesh || !isempty(instance_matrices) || instance_matrix !== nothing ||
-         (hasproperty(obj, :morph_target_influences) &&
-          !isempty(getproperty(obj, :morph_target_influences)))) &&
-            throw(ArgumentError("WebGL export applies displacement_map only to unskinned, unmorphed, non-instanced meshes"))
-        positions = _displaced_geometry(geo, blend_material).positions
+        # shadow-depth vertex shaders both displace. displacementmap_vertex
+        # runs after morphing and skinning, so a posed mesh exports the height
+        # of each vertex and the viewer displaces the posed vertices. Instances
+        # share the displaced positions.
+        if _web_posed_displacement(obj)
+            displacement = _displacement_heights(geo, blend_material)
+        else
+            positions = _displaced_geometry(geo, blend_material).positions
+        end
     end
     # alphahash_fragment.glsl.js hashes vPosition, the undeformed `position`
     # attribute (begin_vertex.glsl.js); the CPU renderers only see posed
@@ -3209,6 +3217,11 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     write(io, effective_visible ? "true" : "false")
     _web_write_layer_mask(io, transform_obj, num_buf)
     _web_write_render_order(io, transform_obj, num_buf)
+    if displacement !== nothing
+        write(io, ",\"displacement\":")
+        _js_write_array(io, displacement, num_buf)
+    end
+    mat isa ShaderMaterial && _web_write_shader_json(io, mat, geo, num_buf, texture_registry)
     write(io, ",\"castShadow\":")
     write(io, object_casts_shadow(obj) ? "true" : "false")
     write(io, ",\"receiveShadow\":")
@@ -3357,7 +3370,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_normal_slot_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"normalScale\":")
-    _js_write_num(io, _web_material_normal_scale(mat), num_buf)
+    _js_write_normal_scale(io, _web_material_normal_scale(mat), num_buf)
     write(io, ",\"matcapTexture\":")
     _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_matcap_texture(mat)), num_buf,
                                    texture_registry)
@@ -3374,7 +3387,7 @@ function _web_write_drawable_json(io::IO, obj, world::Mat4, num_buf::Vector{UInt
     _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_clearcoat_normal_texture(mat)), num_buf,
                                    texture_registry)
     write(io, ",\"clearcoatNormalScale\":")
-    _js_write_num(io, _web_material_clearcoat_normal_scale(mat), num_buf)
+    _js_write_normal_scale(io, _web_material_clearcoat_normal_scale(mat), num_buf)
     write(io, ",\"transmissionTexture\":")
     _web_write_texture_or_ref_json(io, _web_edge_texture(shaded_wire, _web_material_transmission_texture(mat)), num_buf,
                                    texture_registry)
@@ -4480,6 +4493,7 @@ function _web_write_clip_json(io::IO, clip::AnimationClip, num_buf::Vector{UInt8
     write(io, clip.clamp_when_finished ? "true" : "false")
     write(io, ",\"timeScale\":")
     _js_write_num(io, clip.time_scale, num_buf)
+    clip.blend_mode === :additive && write(io, ",\"blendMode\":\"additive\"")
     write(io, ",\"tracks\":[")
     for (i, track) in enumerate(clip.tracks)
         i == 1 || write(io, ',')
@@ -6769,10 +6783,18 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
         (all_rewrites = (all_rewrites..., _WEB_DFG_LUT_REWRITES...))
     get(viewer_features, :normal_maps, false) &&
         (all_rewrites = (all_rewrites..., _WEB_NORMAL_MAP_REWRITES...))
+    get(viewer_features, :normal_scale_xy, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_NORMAL_SCALE_XY_REWRITES...))
     three_tone_mapping && !material_state &&
         (all_rewrites = (all_rewrites..., _WEB_THREE_TONE_MAPPING_REWRITES...))
     get(viewer_features, :bezier_tracks, false) &&
         (all_rewrites = (all_rewrites..., _WEB_BEZIER_TRACK_REWRITES...))
+    get(viewer_features, :shader_material, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_SHADER_MATERIAL_REWRITES...))
+    get(viewer_features, :posed_displacement, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_POSED_DISPLACEMENT_REWRITES...))
+    get(viewer_features, :additive_clips, false) &&
+        (all_rewrites = (all_rewrites..., _WEB_ADDITIVE_CLIP_REWRITES...))
     get(viewer_features, :zero_length_clips, false) &&
         (all_rewrites = (all_rewrites..., _WEB_ZERO_LENGTH_CLIP_REWRITES...))
     get(viewer_features, :pingpong_finish, false) &&
@@ -7423,6 +7445,35 @@ const _WEB_NORMAL_MAP_REWRITES = (
         "uniform1i(p,\"uUseTangents\",o.hasTangents&&!(o.flatShading&&derivativesExt)?1:0);",
 )
 
+# Per-axis normal scales (three.js `normalScale` and `clearcoatNormalScale` are Vector2,
+# `mapN.xy *= normalScale`, normal_fragment_maps.glsl.js), for exports with a scale whose
+# components differ or a track that drives one component. A scale written as one number
+# becomes a pair when such a track first sets one of its axes.
+const _WEB_NORMAL_SCALE_XY_REWRITES = (
+    "uEnvMapIntensity,uNormalScale,uClearcoatNormalScale," =>
+        "uEnvMapIntensity; uniform vec2 uNormalScale,uClearcoatNormalScale; uniform float ",
+    "uniform1f(p,\"uNormalScale\",o.normalScale==null?1:o.normalScale);" =>
+        "uniform2v(p,\"uNormalScale\",scalePair(o.normalScale));",
+    "uniform1f(p,\"uClearcoatNormalScale\",o.clearcoatNormalScale==null?1:o.clearcoatNormalScale);" =>
+        "uniform2v(p,\"uClearcoatNormalScale\",scalePair(o.clearcoatNormalScale));",
+    "  function cloneAnimValue(v){" =>
+        "  function scalePair(v){ return Array.isArray(v)?v:(v==null?[1,1]:[v,v]); }\n  function cloneAnimValue(v){",
+    "depthWrite:o.depthWrite,normalScale:o.normalScale," =>
+        "depthWrite:o.depthWrite,normalScale:cloneAnimValue(o.normalScale),",
+    "clearcoatNormalScale:o.clearcoatNormalScale," =>
+        "clearcoatNormalScale:cloneAnimValue(o.clearcoatNormalScale),",
+    "if(Array.isArray(o[prop])) assignComponent(o[prop],component,v);" =>
+        "if((prop===\"normalScale\"||prop===\"clearcoatNormalScale\")&&!Array.isArray(o[prop])&&(component>0||v.length>1)) o[prop]=scalePair(o[prop]); if(Array.isArray(o[prop])) assignComponent(o[prop],component,v);",
+)
+
+_web_per_axis_normal_scale(mat) =
+    _web_material_normal_scale(mat) isa Vec2 || _web_material_clearcoat_normal_scale(mat) isa Vec2
+
+# A track that sets one axis of a normal scale, or both axes separately.
+_web_normal_scale_axis_track(tr::AbstractKeyframeTrack) =
+    tr.property in (:normal_scale, :clearcoat_normal_scale) &&
+    !(tr isa NumberKeyframeTrack && tr.component == 0)
+
 # three.js r186 CineonToneMapping, ACESFilmicToneMapping, AgXToneMapping and
 # NeutralToneMapping (tonemapping_pars_fragment.glsl.js), for exports whose cases use
 # `tone_mapping=:cineon`, `:aces_filmic`, `:agx` or `:neutral` (modes 4-7). The viewer's
@@ -7543,6 +7594,151 @@ const _WEB_PINGPONG_FINISH_REWRITES = (
     "const ct=clipTime(clip,t)," => "const ct=clipTime(clip,t,prevT),",
 )
 
+# ShaderMaterial, for exports that use one with GLSL sources: the viewer compiles the material's
+# own program, with the prefix three.js gives it, and draws the mesh with it. Vertices are posed
+# before they reach the shader, as the CPU renderers pose them before `program` runs.
+const _WEB_SHADER_MATERIAL_REWRITES = (
+    "  function uploadObjectGPU(o){\n" =>
+        "  // ShaderMaterial (three.js WebGLProgram.js prefix): the material's GLSL after the uniforms and\n  // attributes three.js declares for it. #extension lines move to the top, as GLSL requires, and\n  // an opaque material writes alpha 1.\n  const SHADER_PRECISION=\"#ifdef GL_FRAGMENT_PRECISION_HIGH\\nprecision highp float; precision highp int;\\n#else\\nprecision mediump float; precision mediump int;\\n#endif\\n\";\n  function shaderStage(source,prefix,wrap){ const ext=[]; const body=source.replace(/^[ \\t]*#extension[^\\n]*\$/gm,m=>{ ext.push(m.trim()); return \"\"; }); if(wrap!==null&&/\\b(dFdx|dFdy|fwidth)\\b/.test(body)&&!ext.some(e=>e.includes(\"GL_OES_standard_derivatives\"))) ext.push(\"#extension GL_OES_standard_derivatives : enable\"); return ext.map(e=>e+\"\\n\").join(\"\")+prefix+(wrap?\"#define main shaderMain\\n\"+body+\"\\n#undef main\\nvoid main(){ shaderMain(); gl_FragColor.a=1.0; }\\n\":body); }\n  let shaderPrograms=new Map(), shaderProgramsBuild=-1;\n  function uploadShader(o){ if(shaderProgramsBuild!==glRebuildCount){ shaderPrograms=new Map(); shaderProgramsBuild=glRebuildCount; }\n    const vs=shaderStage(o.shader.vertex,\"precision highp float; precision highp int;\\nuniform mat4 modelMatrix,modelViewMatrix,projectionMatrix,viewMatrix; uniform mat3 normalMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\\nattribute vec3 position; attribute vec3 normal; attribute vec2 uv;\\n\",null), fs=shaderStage(o.shader.fragment,SHADER_PRECISION+\"uniform mat4 viewMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\\n\",!objectIsTransparent(o)), key=vs+\"\\u0000\"+fs;\n    if(!shaderPrograms.has(key)) shaderPrograms.set(key,program(vs,fs)); o.shaderProgram=shaderPrograms.get(key);\n    o.shaderBuffers=o.shader.attributes.map(a=>({name:a.name,size:a.size,buf:buf(a.data)})); let unit=0;\n    o.shaderTextures=o.shader.uniforms.filter(u=>u.texture).map(u=>({name:u.name,unit:unit++,tex:makeTexture(u.texture)}));\n    if(unit>maxTextureUnits) throw new Error(\"a ShaderMaterial uses \"+unit+\" textures; this device has \"+maxTextureUnits+\" texture units\"); }\n  const SHADER_UNIFORM_KINDS=()=>[UNIFORM_FLOAT,UNIFORM_INT,UNIFORM_VEC2,UNIFORM_VEC3,UNIFORM_VEC4,UNIFORM_MAT3,UNIFORM_MAT4];\n  function writeShaderUniform(p,name,value){ const entry=uniformEntry(p,name); if(!entry) return; const kind=SHADER_UNIFORM_KINDS().find(k=>k.types.includes(entry.type)); if(!kind) throw new Error(\"ShaderMaterial uniform \"+name+\" has an unsupported GLSL type\"); writeUniform(p,name,kind,value.length===1&&kind.one?value[0]:value); }\n  const shaderNormalScratch=new Array(9);\n  function drawShader(o,state){ const p=o.shaderProgram; useProgram(p); initAttribs();\n    attrib(p,\"position\",o.posBuf); attrib(p,\"normal\",o.nrmBuf); attrib(p,\"uv\",o.uvBuf,2); for(const a of o.shaderBuffers) attrib(p,a.name,a.buf,a.size);\n    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.idxBuf); disableUnusedAttribs();\n    writeShaderUniform(p,\"viewMatrix\",state.view); writeShaderUniform(p,\"projectionMatrix\",state.proj); writeShaderUniform(p,\"cameraPosition\",state.eye); writeShaderUniform(p,\"isOrthographic\",[currentDrawCamera&&currentDrawCamera.type===\"orthographic\"?1:0]);\n    for(const u of o.shader.uniforms) if(!u.texture) writeShaderUniform(p,u.name,u.value);\n    for(const t of o.shaderTextures){ bindTextureUnit(t.unit,gl.TEXTURE_2D,t.tex); writeShaderUniform(p,t.name,[t.unit]); }\n    for(const im of (o.instanceMatrices||[null])){ const model=im?M4.mul(o.matrix,im):o.matrix, view=M4.mul(state.view,model); writeShaderUniform(p,\"modelMatrix\",model); writeShaderUniform(p,\"modelViewMatrix\",view); writeShaderUniform(p,\"normalMatrix\",M4.normal3(view,shaderNormalScratch)); gl.drawElements(gl.TRIANGLES,o.count,o.indexType,drawOffset(o)); } }\n  function uploadObjectGPU(o){\n",
+    "    o.instanceBuf=instMats?buf(instMats.flat()):null;" =>
+        "    if(o.shader) uploadShader(o);\n    o.instanceBuf=instMats?buf(instMats.flat()):null;",
+    "    gl.bindAttribLocation(p,0,\"aPosition\");" =>
+        "    gl.bindAttribLocation(p,0,\"aPosition\"); gl.bindAttribLocation(p,0,\"position\");",
+    "    const p=drawProgram(o), info=linkedProgramInfo(p);" =>
+        "    if(o.shader){ drawShader(o,state); return; }\n    const p=drawProgram(o), info=linkedProgramInfo(p);",
+    "  function drawProgram(o){ return " =>
+        "  function drawProgram(o){ return o.shader?o.shaderProgram:",
+    "  function objectTextures(o){ return textureFields.map(f=>o[f]).filter(t=>t); }" =>
+        "  function objectTextures(o){ return textureFields.map(f=>o[f]).concat(o.shader?o.shader.uniforms.map(u=>u.texture):[]).filter(t=>t); }",
+    "  function resolveTextureRefs(c){ const table=new Map(); for(const e of (c.textures||[])) if(e&&e.id!=null) table.set(e.id,e.texture||null);" =>
+        "  function resolveTextureRefs(c){ const table=new Map(); for(const e of (c.textures||[])) if(e&&e.id!=null) table.set(e.id,e.texture||null); for(const o of (c.objects||[])) if(o.shader) for(const u of o.shader.uniforms) if(u.texture&&u.texture.ref!=null) u.texture=table.get(u.texture.ref)||null;",
+    "    o.skinDirty=!!(o.skin&&o.skin.bones&&o.skin.bones.length&&!(o.shaderSkin||o.textureSkin));" =>
+        "    if(o.shader) o.shaderSkin=o.textureSkin=false;\n    o.skinDirty=!!(o.skin&&o.skin.bones&&o.skin.bones.length&&!(o.shaderSkin||o.textureSkin));",
+)
+
+# Attributes the viewer always declares; a shader's other attributes come from the geometry.
+const _WEB_SHADER_BUILTIN_ATTRIBUTES = ("position", "normal", "uv")
+const _WEB_SHADER_ATTRIBUTE =
+    r"\battribute\s+(?:(?:lowp|mediump|highp)\s+)?(?:float|vec[234])\s+([A-Za-z_]\w*)"
+
+function _web_validate_shader_material(mat::ShaderMaterial, mode, wireframe::Bool)
+    (isempty(strip(mat.vertex_shader)) || isempty(strip(mat.fragment_shader))) &&
+        throw(ArgumentError("WebGL export does not support ShaderMaterial without both GLSL sources (vertex_shader and fragment_shader); its Julia `program` runs only in the CPU renderers"))
+    (mode == "triangles" && !wireframe) ||
+        throw(ArgumentError("WebGL export draws a ShaderMaterial only on meshes"))
+    for (name, source) in (("vertex_shader", mat.vertex_shader), ("fragment_shader", mat.fragment_shader))
+        occursin(r"^[ \t]*#include\b"m, source) &&
+            throw(ArgumentError("WebGL export cannot resolve three.js #include chunks in the $name of a ShaderMaterial"))
+        occursin(r"^[ \t]*#version\b"m, source) &&
+            throw(ArgumentError("WebGL export needs GLSL ES 1.00 in the $name of a ShaderMaterial, without a #version line"))
+    end
+    return nothing
+end
+
+# A uniform's value, or the `value` of a three.js `{ value: ... }` entry.
+_web_shader_uniform(v) = v
+_web_shader_uniform(v::AbstractDict) =
+    haskey(v, "value") ? v["value"] : haskey(v, :value) ? v[:value] : v
+_web_shader_uniform(v::NamedTuple) = haskey(v, :value) ? v.value : v
+
+_web_shader_numbers(name, v::Real) = Float64[v]
+_web_shader_numbers(name, v::Vec2) = Float64[v.x, v.y]
+_web_shader_numbers(name, v::Vec3) = Float64[v.x, v.y, v.z]
+_web_shader_numbers(name, v::Union{Vec4,Quaternion}) = Float64[v.x, v.y, v.z, v.w]
+_web_shader_numbers(name, v::Color3) = Float64[v.r, v.g, v.b]
+_web_shader_numbers(name, v::Union{Mat3,Mat4}) = collect(Float64, v.e)
+_web_shader_numbers(name, v::Union{AbstractVector,Tuple}) =
+    isempty(v) ? _web_shader_uniform_error(name, v) :
+    reduce(vcat, (_web_shader_numbers(name, x) for x in v))
+_web_shader_numbers(name, v) = _web_shader_uniform_error(name, v)
+@noinline _web_shader_uniform_error(name, v) = throw(ArgumentError(
+    "WebGL export cannot write the ShaderMaterial uniform $name of type $(typeof(v))"))
+
+_web_shader_uniform_textures(mat::ShaderMaterial) =
+    Texture[v for v in (_web_shader_uniform(mat.uniforms[k]) for k in sort!(collect(keys(mat.uniforms))))
+            if v isa Texture]
+
+function _web_write_shader_json(io::IO, mat::ShaderMaterial, geo::BufferGeometry,
+                                num_buf::Vector{UInt8}, texture_registry)
+    write(io, ",\"shader\":{\"vertex\":")
+    _js_write_str(io, mat.vertex_shader)
+    write(io, ",\"fragment\":")
+    _js_write_str(io, mat.fragment_shader)
+    write(io, ",\"uniforms\":[")
+    for (i, name) in enumerate(sort!(collect(keys(mat.uniforms))))
+        i == 1 || write(io, ',')
+        value = _web_shader_uniform(mat.uniforms[name])
+        write(io, "{\"name\":")
+        _js_write_str(io, name)
+        if value isa Texture
+            write(io, ",\"texture\":")
+            _web_write_texture_or_ref_json(io, value, num_buf, texture_registry)
+        else
+            write(io, ",\"value\":")
+            _js_write_array(io, _web_shader_numbers(name, value), num_buf)
+        end
+        write(io, '}')
+    end
+    write(io, "],\"attributes\":[")
+    names = unique(String(m.captures[1]) for m in eachmatch(_WEB_SHADER_ATTRIBUTE, mat.vertex_shader))
+    first = true
+    for name in names
+        name in _WEB_SHADER_BUILTIN_ATTRIBUTES && throw(ArgumentError(
+            "the vertex_shader of a ShaderMaterial must not declare `$name`, which is declared for it"))
+        # As in three.js, an attribute the geometry lacks reads its default value; uv1 is the
+        # second texture coordinate set.
+        key = name == "uv1" ? :uv2 : Symbol(name)
+        has_attribute(geo, key) || continue
+        attribute = get_attribute(geo, key)
+        1 <= attribute.item_size <= 4 || throw(ArgumentError(
+            "the attribute $name has $(attribute.item_size) components; a shader attribute holds 1 to 4"))
+        length(attribute.data) == attribute.item_size * geo.n_vertices || throw(ArgumentError(
+            "the attribute $name does not cover the geometry's $(geo.n_vertices) vertices"))
+        first ? (first = false) : write(io, ',')
+        write(io, "{\"name\":")
+        _js_write_str(io, name)
+        write(io, ",\"size\":")
+        _web_print_int(io, attribute.item_size)
+        write(io, ",\"data\":")
+        _js_write_array(io, attribute.data, num_buf)
+        write(io, '}')
+    end
+    write(io, "]}")
+    return nothing
+end
+
+# Displacement maps on skinned or morphed meshes: such a mesh is posed on the CPU and displaced
+# last, so its colour and shadow passes draw the same vertices.
+const _WEB_POSED_DISPLACEMENT_REWRITES = (
+    "  function updateMorph(o){" =>
+        "  // displacementmap_vertex.glsl.js on posed vertices: along the posed unit normal.\n  function displaceVertices(p,n,d){ for(let i=0;i<d.length;i++){ const x=n[3*i],y=n[3*i+1],z=n[3*i+2],l2=x*x+y*y+z*z; if(!(l2>0)) continue; const k=d[i]/Math.sqrt(l2); p[3*i]+=x*k; p[3*i+1]+=y*k; p[3*i+2]+=z*k; } }\n  function updateMorph(o){",
+    "normalizeTriples(n,3); if(tan) normalizeTriples(tan,4); o.morphedPositions=p;" =>
+        "normalizeTriples(n,3); if(tan) normalizeTriples(tan,4); if(o.displacement&&!o.skin) displaceVertices(p,n,o.displacement); o.morphedPositions=p;",
+    "o.positions=p; o.normals=n; sc.p32.set(p);" =>
+        "if(o.displacement) displaceVertices(p,n,o.displacement); o.positions=p; o.normals=n; sc.p32.set(p);",
+    "o.skin.bones.length<=MAX_BONES&&!o.hasMorphTargets);" =>
+        "o.skin.bones.length<=MAX_BONES&&!o.hasMorphTargets&&!o.displacement);",
+    "boneTexturesEnabled&&!o.hasMorphTargets);" =>
+        "boneTexturesEnabled&&!o.hasMorphTargets&&!o.displacement);",
+)
+
+_web_posed_displacement(obj) =
+    obj isa SkinnedMesh || (hasproperty(obj, :morph_target_influences) &&
+                            !isempty(getproperty(obj, :morph_target_influences)))
+
+# Additive clips, for exports with one (`AnimationClip` `blend_mode=:additive`). The player
+# plays them at weight 1, as `AnimationActionMixer` does for a playing action.
+const _WEB_ADDITIVE_CLIP_REWRITES = (
+    "for(const clip of c.animations){ " =>
+        "for(const clip of orderedClips(c)){ const additive=clip.blendMode===\"additive\"; ",
+    "if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice();" =>
+        "if(additive){ if(k>0) o.morphWeights[k-1]=(o.morphWeights[k-1]||0)+v[0]; else if(!tr.morphComponents) o.morphWeights=v.map((x,i)=>(o.morphWeights[i]||0)+x); o.morphDirty=true; continue; } if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice();",
+    "for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0);" =>
+        "if(additive){ addAnim(tr,v,lights); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0);",
+    "  function setNodeAnim(n,prop,v,component=0){" =>
+        "  // Additive clips (AdditiveAnimationBlendMode) play after the normal ones and add their values\n  // to what the target holds (PropertyMixer _lerpAdditive, _slerpAdditive at weight 1); a Bool\n  // track sets its value. A texture several drawables share takes a track's offset once.\n  function quatMul(a,b){ return [a[0]*b[3]+a[3]*b[0]+a[1]*b[2]-a[2]*b[1],a[1]*b[3]+a[3]*b[1]+a[2]*b[0]-a[0]*b[2],a[2]*b[3]+a[3]*b[2]+a[0]*b[1]-a[1]*b[0],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]; }\n  function orderedClips(c){ return c.orderedClips||(c.orderedClips=c.animations.filter(k=>k.blendMode!==\"additive\").concat(c.animations.filter(k=>k.blendMode===\"additive\"))); }\n  function offsetAnim(cur,tr,v){ if(cur==null||typeof cur===\"boolean\") return v; if(tr.kind===\"quat\") return quatMul(cur,v); const k=tr.component||0; if(k>0) return [(Array.isArray(cur)?cur[k-1]:cur)+v[0]]; return Array.isArray(cur)?v.map((x,i)=>(cur[i]||0)+x):[cur+v[0]]; }\n  function cameraAnimValue(cam,prop){ return prop===\"target\"?cam.localTarget:(prop===\"up\"?cam.localUp:cam[prop]); }\n  function nodeAnimValue(n,prop){ return prop===\"position\"?n.animPos:(prop===\"scale\"?n.animScale:(prop===\"quaternion\"?n.animQuat:(prop===\"rotation\"?n.animEuler:null))); }\n  function addAnim(tr,v,lights){ const prop=tr.property, k=tr.component||0, textures=new Set(); for(const l of lights) setLightAnim(l,prop,offsetAnim(l[prop],tr,v),k); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,prop,offsetAnim(cameraAnimValue(cam,prop),tr,v),k); for(const o of (objectById.get(tr.target)||[])){ const hit=textureAnimTarget(o,prop); if(hit&&hit[0]){ if(textures.has(hit[0])) continue; textures.add(hit[0]); } const cur=hit?(hit[0]&&hit[1]!==\"matrix_auto_update\"?hit[0][hit[1]]:null):o[prop]; if(!setRenderableAnim(o,prop,offsetAnim(cur,tr,v),k)) setNodeAnim(o,prop,offsetAnim(nodeAnimValue(o,prop),tr,v),k); } for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,prop,offsetAnim(nodeAnimValue(n,prop),tr,v),k); }\n  function setNodeAnim(n,prop,v,component=0){",
+)
+
 # A zero-length clip with finite repetitions finishes on its first frame
 # (AnimationAction._updateTime; _animation_loop_time): disabled, or held at time
 # 0 when clamped.
@@ -7606,7 +7802,9 @@ const _WEB_NO_VIEWER_FEATURES = (light_probes=false, shadow_settings=false, came
                                  shadow_material=false, distance_material=false,
                                  point_shadows=false, environment_rotation=false,
                                  background_texture=false, scene_irradiance=false,
-                                 shaded_wireframes=false, stencil=false, srgb_cube_background=false)
+                                 shaded_wireframes=false, stencil=false, srgb_cube_background=false,
+                                 normal_scale_xy=false, additive_clips=false,
+                                 posed_displacement=false, shader_material=false)
 
 
 # cube_uv_reflection_fragment.glsl.js (getFace, getUV, bilinearCubeUV,
@@ -7779,6 +7977,9 @@ mutable struct _WebViewerFeatureScan
     normal_maps::Bool
     shaded_wireframes::Bool
     stencil::Bool
+    normal_scale_xy::Bool
+    posed_displacement::Bool
+    shader_material::Bool
 end
 
 # Which of the rewrite groups above an export needs. Like
@@ -7787,10 +7988,11 @@ end
 # omits one whose data the export writes.
 function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
     scan = _WebViewerFeatureScan(false, false, false, false, false, false,
-                                 _web_texture_registry(), false, false, false)
+                                 _web_texture_registry(), false, false, false, false, false,
+                                 false)
     camera_offsets = three_tone_mapping = false
     bezier = zero_length = pingpong = environment_rotation = background_texture = srgb = false
-    scene_irradiance = srgb_cube_background = false
+    scene_irradiance = srgb_cube_background = additive = false
     for case in cases
         _web_scan_viewer_features!(scan, case.scene)
         environment_rotation |= _scene_render_environment(case.scene) isa _RotatedEnvironmentMap
@@ -7804,10 +8006,12 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
         camera_offsets |= _web_camera_has_offset(case.camera)
         three_tone_mapping |= _web_tone_mapping_id(case.tone_mapping) > 3
         for clip in case.animations
+            additive |= clip.blend_mode === :additive
             zero_length |= _web_zero_length_finite_clip(clip.duration, clip.loop, clip.repetitions)
             pingpong |= _web_clamped_pingpong_clip(clip.loop, clip.repetitions, clip.clamp_when_finished)
             for track in clip.tracks
                 bezier |= _web_bezier_track(track)
+                scan.normal_scale_xy |= _web_normal_scale_axis_track(track)
             end
         end
     end
@@ -7822,7 +8026,9 @@ function _web_cases_viewer_features(cases::AbstractVector{WebGLExportCase})
             point_shadows=scan.point_shadows,
             environment_rotation=environment_rotation, background_texture=background_texture,
             scene_irradiance=scene_irradiance, shaded_wireframes=scan.shaded_wireframes,
-            stencil=scan.stencil, srgb_cube_background=srgb_cube_background)
+            stencil=scan.stencil, srgb_cube_background=srgb_cube_background,
+            normal_scale_xy=scan.normal_scale_xy, additive_clips=additive,
+            posed_displacement=scan.posed_displacement, shader_material=scan.shader_material)
 end
 
 _web_clamped_pingpong_clip(loop, repetitions, clamp) =
@@ -7852,6 +8058,8 @@ function _web_scan_viewer_features!(scan::_WebViewerFeatureScan, node::AbstractO
                      (node isa InstancedMesh && node.draw_mode === :triangles)) &&
                     !(mat isa AbstractMaterial && material_wireframe(mat))
         _web_scan_viewer_material!(scan, mat, triangles)
+        mat isa AbstractMaterial && _material_displacement_active(mat) &&
+            _web_posed_displacement(node) && (scan.posed_displacement = true)
         # A shaded wireframe runs the mesh program too, without texture maps
         # (`_wireframe_shaded`).
         if (node isa Union{Mesh,SkinnedMesh} ||
@@ -7877,8 +8085,11 @@ function _web_scan_viewer_material!(scan::_WebViewerFeatureScan, mat, triangles:
         triangles && (_web_material_normal_texture(mat) !== nothing ||
                       _web_material_clearcoat_normal_texture(mat) !== nothing) &&
             (scan.normal_maps = true)
+        # Also for a shaded wireframe, which runs the mesh program and writes its scale.
+        _web_per_axis_normal_scale(mat) && (scan.normal_scale_xy = true)
         mat isa ShadowMaterial && (scan.shadow_material = true)
         mat isa MeshDistanceMaterial && (scan.distance_material = true)
+        mat isa ShaderMaterial && (scan.shader_material = true)
         scan.stencil |= material_state(mat).stencil_write
         _web_register_material_textures!(scan.textures, mat)
     end
@@ -7902,7 +8113,7 @@ function _web_data_viewer_features(data_json::AbstractString)
     bezier = zero_length = pingpong = false
     shadow_material = distance_material = point_shadows = false
     environment_rotation = background_texture = scene_irradiance = false
-    shaded_wireframes = stencil = srgb_cube_background = false
+    shaded_wireframes = stencil = srgb_cube_background = normal_scale_xy = additive = posed_displacement = shader_material = false
     cases = data isa AbstractDict ? get(data, "cases", nothing) : nothing
     cases isa AbstractVector || return _WEB_NO_VIEWER_FEATURES
     for case in cases
@@ -7929,10 +8140,16 @@ function _web_data_viewer_features(data_json::AbstractString)
             obj isa AbstractDict && get(obj, "mode", nothing) == "triangles" &&
                 ((get(obj, "normalTexture", nothing) !== nothing && !haskey(obj, "bumpScale")) ||
                  get(obj, "clearcoatNormalTexture", nothing) !== nothing) && (normal_maps = true)
+            obj isa AbstractDict &&
+                (get(obj, "normalScale", nothing) isa AbstractVector ||
+                 get(obj, "clearcoatNormalScale", nothing) isa AbstractVector) &&
+                (normal_scale_xy = true)
             obj isa AbstractDict && get(obj, "materialType", nothing) == "shadow" &&
                 (shadow_material = true)
             obj isa AbstractDict && get(obj, "materialType", nothing) == "distance" &&
                 (distance_material = true)
+            obj isa AbstractDict && haskey(obj, "displacement") && (posed_displacement = true)
+            obj isa AbstractDict && haskey(obj, "shader") && (shader_material = true)
             obj isa AbstractDict && haskey(obj, "envRotation") && (environment_rotation = true)
             obj isa AbstractDict && haskey(obj, "envIrradiance") && (scene_irradiance = true)
             obj isa AbstractDict && get(obj, "wireframe", false) === true &&
@@ -7956,6 +8173,7 @@ function _web_data_viewer_features(data_json::AbstractString)
         end
         for clip in _web_json_list(case, "animations")
             clip isa AbstractDict || continue
+            additive |= get(clip, "blendMode", nothing) == "additive"
             zero_length |= _web_zero_length_finite_clip(get(clip, "duration", nothing),
                                                         get(clip, "loop", "repeat"),
                                                         get(clip, "repetitions", -1))
@@ -7965,6 +8183,10 @@ function _web_data_viewer_features(data_json::AbstractString)
             for track in _web_json_list(clip, "tracks")
                 track isa AbstractDict && get(track, "interpolation", nothing) == "bezier" &&
                     (bezier = true)
+                track isa AbstractDict &&
+                    get(track, "property", nothing) in ("normalScale", "clearcoatNormalScale") &&
+                    !(get(track, "kind", nothing) == "number" && get(track, "component", 0) == 0) &&
+                    (normal_scale_xy = true)
             end
         end
     end
@@ -7976,7 +8198,9 @@ function _web_data_viewer_features(data_json::AbstractString)
             point_shadows=point_shadows, environment_rotation=environment_rotation,
             background_texture=background_texture, scene_irradiance=scene_irradiance,
             shaded_wireframes=shaded_wireframes, stencil=stencil,
-            srgb_cube_background=srgb_cube_background)
+            srgb_cube_background=srgb_cube_background, normal_scale_xy=normal_scale_xy,
+            additive_clips=additive, posed_displacement=posed_displacement,
+            shader_material=shader_material)
 end
 
 function _web_json_list(dict::AbstractDict, key::String)

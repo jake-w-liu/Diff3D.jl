@@ -712,10 +712,19 @@ const _SD_MAPPED_BACKGROUND = [(30, 24), (24, 50), (40, 40), (30, 10), (20, 20)]
                                                clipping_planes=_SD_MAPPED_PLANES)]; chrome=false)
         @test occursin("if(distanceAlpha<uAlphaTest) discard;", read(path, String))
     end
-    # Displacement on an InstancedMesh is rejected, as for the other materials.
-    inst = Scene()
-    add!(inst, InstancedMesh(PlaneGeometry(), m.material, 2))
-    @test_throws ArgumentError render!(RenderTarget(8, 8), inst, camera)
+    # An instance draws the displaced geometry, as a mesh at the same place does.
+    function drawn(object)
+        s = Scene()
+        object.rotation = m.rotation
+        add!(s, object)
+        target = RenderTarget(24, 24)
+        render!(target, s, camera)
+        return copy(target.color), copy(target.depth)
+    end
+    instance = drawn(InstancedMesh(PlaneGeometry(), m.material, 1))
+    single = drawn(Mesh(PlaneGeometry(), m.material))
+    @test instance[1] ≈ single[1] atol = 1e-12
+    @test count(isfinite, instance[2]) == count(isfinite, single[2]) > 0
 end
 
 @testset "MeshDistanceMaterial reference_position animation" begin

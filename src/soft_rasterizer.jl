@@ -2308,6 +2308,7 @@ function soft_render_scene(scene::Scene, camera::AbstractCamera,
     end
     resize!(instanced, kept)
     resize!(instanced_worlds, kept)
+    _prepare_displaced_instances!(instanced)
     _prepare_scene_environment!(instanced, scene)
     instance_materials = scene_workspace === nothing ? _InstancedMaterialState[] : scene_workspace.instanced_materials
     _prepare_instanced_material_states!(instance_materials, instanced)

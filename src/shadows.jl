@@ -1181,6 +1181,7 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
         _append_skinned_render_meshes!(meshes, scene)
         _prepare_displaced_render_meshes!(meshes)
         instanced = filter!(_object_material_visible, collect_instanced(scene))
+        _prepare_displaced_instances!(instanced)
         primitives = AbstractObject3D[]
         primitive_worlds = Mat4{Float64}[]
         _collect_shadow_primitives!(primitives, primitive_worlds, scene,

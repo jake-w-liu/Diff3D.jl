@@ -63,12 +63,20 @@ transforms morph targets.
 | `soft_render` | Soft triangle rasterization from explicit vertices, faces, face colors, and a view-projection matrix | Soft coverage and depth blending define a different image model from hard rasterization. |
 | `differentiable_render` | Build explicit soft-render inputs from a parameter vector | `setup_fn(params)` must return the documented five values and preserve differentiated scalar types. |
 | `soft_render_scene` | Extract and soft-render visible triangle meshes, posed skins, and triangle instances | Scene extraction stores `Float64` geometry/colors; use explicit inputs for geometry/camera derivatives. |
-| `save_webgl_html` | Standalone interactive browser export | Uses WebGL 1 and built-in exported materials. It does not execute Julia callbacks or support arbitrary `ShaderMaterial` GLSL, WebGPU, or WebXR. |
+| `save_webgl_html` | Standalone interactive browser export | Uses WebGL 1 with the built-in materials and `ShaderMaterial` GLSL ES 1.00 sources. It does not execute Julia callbacks or support WebGPU or WebXR. |
 
-`ShaderMaterial(program=...)` executes a Julia CPU fragment callback. Its GLSL
-string fields do not constitute a browser shader implementation. Export rejects
-this material instead of replacing its effect. Browser export is a scene export,
-not a live connection to subsequent Julia scene mutations.
+`ShaderMaterial(program=...)` executes a Julia CPU fragment callback, and the
+browser export compiles the material's `vertex_shader` and `fragment_shader`
+instead, with the uniforms and attributes three.js declares for a
+`ShaderMaterial` (`modelMatrix`, `modelViewMatrix`, `projectionMatrix`,
+`viewMatrix`, `normalMatrix`, `cameraPosition`, `isOrthographic`, `position`,
+`normal`, `uv`) and the geometry's other attributes by name. Nothing checks
+that the two produce the same image. Export rejects a material without both
+GLSL sources, and sources with `#include` chunks or a `#version` line. Meshes
+are posed before the shader runs. As in three.js, such a material gets no fog,
+lights, clipping planes, tone mapping or output encoding; its output is written
+as it is. Browser export is a scene export, not a live connection to
+subsequent Julia scene mutations.
 
 Exported fragment shaders request `highp` float precision when the browser's
 context reports it and fall back to `mediump` otherwise. WebGL 1 only guarantees
@@ -99,9 +107,8 @@ export requests a stencil buffer when any exported material enables it.
 `soft_render_scene` raises `ArgumentError` for a stencil-enabled material.
 
 The browser export raises `ArgumentError` for scene content its viewer cannot
-represent rather than dropping it: `ShaderMaterial`, a displacement map on a
-skinned or morphed mesh, a `normal_scale` whose two components differ, and
-additive animation clips. The viewer decodes sRGB textures before filtering,
+represent rather than dropping it, such as a `ShaderMaterial` without GLSL
+sources. The viewer decodes sRGB textures before filtering,
 as the CPU renderers and WebGL 2 do, when the browser provides `EXT_sRGB`;
 without that extension it decodes after filtering. It requires
 `OES_standard_derivatives`, and its `tone_mapping=:aces` is the Narkowicz
@@ -250,10 +257,13 @@ Markdown.parse(join(["- `" * name * "`" for name in
 ```
 
 Meshopt geometry compression (`EXT_meshopt_compression` and
-`KHR_meshopt_compression`) is decoded. Draco geometry compression and Basis
-textures are outside this loader's supported subset. Three.js delegates both to
-third-party WebAssembly codecs. Standalone KTX2 loading accepts the documented
-uncompressed 2D formats, including ZLIB and Zstandard supercompression.
+`KHR_meshopt_compression`), Draco geometry compression
+(`KHR_draco_mesh_compression`) and Basis Universal textures
+(`KHR_texture_basisu`) are decoded in Julia. Draco k-d tree point clouds older
+than bitstream 2.3 are rejected. Standalone KTX2 loading accepts the documented
+uncompressed 2D formats, including ZLIB and Zstandard supercompression, and
+Basis Universal ETC1S and UASTC LDR 4x4; it rejects GPU block formats, UASTC HDR,
+cube maps, arrays and video.
 `load_ktx2` returns the base level and `TextureLoader` also loads the authored
 mip levels. See the loader docstrings for format and orientation rules.
 

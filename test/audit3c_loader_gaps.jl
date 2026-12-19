@@ -570,7 +570,7 @@ end
     # under it is not a Zstandard frame.
     @test_throws "KTX2 Zstandard level 0 data is invalid: Zstandard: unknown frame magic number" Diff3D._decode_ktx2(
         _a3c_ktx2(3, 2, z, 24; scheme=2))
-    @test_throws "scheme 1 (BasisLZ) is not supported" Diff3D._decode_ktx2(
+    @test_throws "BasisLZ supercompression needs vkFormat 0" Diff3D._decode_ktx2(
         _a3c_ktx2(3, 2, z, 24; scheme=1))
     @test_throws "scheme 7 is not supported" Diff3D._decode_ktx2(_a3c_ktx2(3, 2, z, 24; scheme=7))
     # Random corruptions of the ZLIB file fail with an error, never a crash.

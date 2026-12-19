@@ -1,17 +1,13 @@
 # Changelog
 
-## Unreleased
-
-- Diff3D now requires Julia 1.13.x for the package, documentation, and CI.
-  Release validation still covers Linux, macOS, and Windows.
-
 ## 2.1.0
 
 A feature and performance release. 2.1 adds most of the three.js r186 example
 loaders, exporters, addons and core members that 2.0 lacked, follows three.js
 in several more shading details, and reworks how the CPU renderer compiles and
 schedules a frame. Exported 2.0 names and signatures still work. The changes
-that alter rendered pixels are listed under *Behavior changes*.
+that alter rendered pixels are listed under *Behavior changes*. Diff3D 2.1
+requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
 
 ### Performance
 
@@ -24,7 +20,7 @@ that alter rendered pixels are listed under *Behavior changes*.
 - PrecompileTools caches the common render paths (Basic, Lambert, Phong,
   Standard and Physical materials, with and without a colour map, flat and
   smooth, cached and not). The first `render!` of a Lambert plane after
-  `using Diff3D` takes under a second on Julia 1.10 and 1.13; precompiling the
+  `using Diff3D` takes under a second on Julia 1.13; precompiling the
   package takes longer. Set the PrecompileTools preference
   `precompile_workload = false` to skip the workload.
 - With more than one Julia thread, `render!` draws its opaque per-pixel meshes
@@ -52,6 +48,8 @@ that alter rendered pixels are listed under *Behavior changes*.
   environment.
 - `render_pooled!` and `render_tiled!` honour material clipping planes and
   draw opaque meshes in `render!`'s sorted order.
+- A glTF texture with `KHR_texture_basisu` loads its KTX2 image instead of the
+  fallback `source`, as GLTFLoader does.
 - The exported viewer applies fog after tone mapping and output encoding and
   decodes sRGB textures before filtering when the browser has `EXT_sRGB`.
 
@@ -72,6 +70,15 @@ that alter rendered pixels are listed under *Behavior changes*.
 - Cineon, ACES Filmic, AgX and Neutral tone mappings; the ColorManagement
   colour-space registry; `SphericalHarmonics3` and SH9 `LightProbe` lighting.
 
+### Browser export
+
+- `ShaderMaterial` with GLSL sources exports with its uniforms, textures and
+  custom geometry attributes.
+- Additive animation clips play on top of the normal ones, displacement maps
+  follow skinned and morphed meshes, and `normal_scale` and
+  `clearcoat_normal_scale` may differ per axis. A track on one axis of a normal
+  scale no longer changes both.
+
 ### Loaders and exporters
 
 - New loaders ported from three.js r186: FBX, Collada (with kinematics), USD
@@ -79,6 +86,10 @@ that alter rendered pixels are listed under *Behavior changes*.
   MD2, MDD, BVH, PDB, VOX, G-code, LDraw, VRML, TIFF, KTX, KTX2 mip chains with
   Zstandard supercompression, Ultra HDR, cube textures and HDR cube textures,
   and multi-part, deep, luminance-chroma and DWA OpenEXR files; `save_exr`.
+- glTF: `KHR_draco_mesh_compression` and `KHR_texture_basisu` with pure-Julia
+  Draco and Basis Universal decoders, whose output equals that of the decoders
+  three.js ships. `load_ktx2` and `TextureLoader` read ETC1S (BasisLZ) and UASTC
+  LDR 4x4 files with their mip chains, and glTF KTX2 textures keep theirs.
 - glTF: `EXT_meshopt_compression`/`KHR_meshopt_compression` with pure-Julia
   meshopt decoders, `structure=:threejs` for GLTFLoader's node structure,
   extra UV sets, and an `ArgumentError` naming the JSON path of a wrongly typed

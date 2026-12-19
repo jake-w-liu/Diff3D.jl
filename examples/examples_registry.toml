@@ -516,7 +516,7 @@ status = "partial"
 prerequisites = ["HemisphereLight", "DirectionalLight", "HemisphereLightHelper", "DirectionalLightHelper", "Fog", "SphereGeometry vertex colors", "MeshLambertMaterial", "MeshPhongMaterial", "browser light export", "browser animation playback"]
 known_deviations = [
   "Uses a procedural animated flamingo proxy instead of loading upstream models/gltf/Flamingo.glb and AnimationMixer clip data",
-  "Bakes the upstream sky ShaderMaterial gradient into SphereGeometry vertex colors because Diff3D.jl WebGL export does not support custom ShaderMaterial",
+  "Bakes the upstream sky ShaderMaterial gradient into SphereGeometry vertex colors instead of exporting its GLSL",
   "Uses Diff3D.jl helper line geometry and explicit keyframe wing animation instead of upstream GUI toggles, Timer, Stats, and runtime mixer updates",
   "Uses compact Diff3D.jl WebGL export rather than upstream WebGLRenderer shadow-map internals"
 ]

@@ -171,6 +171,80 @@ function stencil_cases()
 end
 save_webgl_html(joinpath(output, "stencil.html"), stencil_cases())
 
+# ShaderMaterial GLSL, additive clips and per-axis normal scales. browser_rendering.py holds the
+# colours: each case fills the quadrants of the canvas.
+function user_content_cases()
+    camera() = begin
+        view = OrthographicCamera(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+        view.position = Vec3(0.0, 0.0, 3.0)
+        view.target = Vec3(0.0, 0.0, 0.0)
+        view
+    end
+    quad() = PlaneGeometry(width=2.0, height=2.0)
+    function case(id, object; clips=AnimationClip[], lit=false)
+        scene = Scene(background=Color3(0.0, 0.0, 0.0))
+        add!(scene, object)
+        lit && add!(scene, DirectionalLight(position=Vec3(2.0, 1.0, 1.0), intensity=2.0))
+        WebGLExportCase(id, id, "", scene; camera=camera(), animations=clips)
+    end
+    vertex = "varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }"
+    uniforms = ShaderMaterial(vertex_shader=vertex, fragment_shader="""
+        uniform vec3 tint; uniform float gain; uniform bool on; uniform int n; uniform vec2 pair[2]; varying vec2 vUv;
+        void main(){ gl_FragColor=vec4(on?tint*gain:vec3(0.0),0.25);
+          if(n!=3||pair[1].y!=4.0) gl_FragColor=vec4(1.0,0.0,0.0,1.0); if(vUv.x>0.5) gl_FragColor.b=1.0; }""",
+        uniforms=Dict{String,Any}("tint" => Color3(0.2, 0.4, 0.6), "gain" => 0.5, "on" => true,
+                                  "n" => 3, "pair" => [Vec2(1.0, 2.0), Vec2(3.0, 4.0)]))
+    image = DataTexture(cat([1.0 0.0; 0.0 0.0], [0.0 1.0; 0.0 1.0], [0.0 0.0; 1.0 1.0]; dims=3);
+                        filter=:nearest, colorspace=:linear)
+    texture = ShaderMaterial(vertex_shader=vertex,
+        fragment_shader="uniform sampler2D image; varying vec2 vUv; void main(){ gl_FragColor=texture2D(image,vUv); }",
+        uniforms=Dict{String,Any}("image" => Dict("value" => image)))
+    heated = quad()
+    set_attribute!(heated, :heat, fill(0.5, heated.n_vertices), 1)
+    attribute = ShaderMaterial(vertex_shader="""attribute float heat; varying float h; varying vec3 n;
+        void main(){ h=heat; n=normalMatrix*normal; gl_Position=projectionMatrix*viewMatrix*modelMatrix*vec4(position,1.0); }""",
+        fragment_shader="varying float h; varying vec3 n; void main(){ gl_FragColor=vec4(h,n.z,cameraPosition.z/6.0,1.0); }")
+    instances = InstancedMesh(quad(), ShaderMaterial(vertex_shader=vertex,
+        fragment_shader="void main(){ gl_FragColor=vec4(1.0,1.0,0.0,1.0); }"),
+        [mat4_translation(-0.5, 0.5, 0.0) * mat4_scaling(0.5, 0.5, 1.0),
+         mat4_translation(0.5, -0.5, 0.0) * mat4_scaling(0.5, 0.5, 1.0)])
+    moving = Mesh(quad(), MeshBasicMaterial(color=Color3(1.0, 1.0, 1.0)))
+    moving.scale = Vec3(0.5, 0.5, 1.0)
+    hold(x, y) = AbstractKeyframeTrack[KeyframeTrack(moving, :position, [0.0, 100.0],
+                                                     [Vec3(x, y, 0.0), Vec3(x, y, 0.0)])]
+    clips = [AnimationClip("base", hold(-0.5, 0.0)),
+             AnimationClip("up", hold(0.0, 0.5); blend_mode=:additive)]
+    # Displacement follows the pose: both quads end in the upper right quadrant. The morph lifts
+    # the first; the bone moves the second right and turns its normal from +x to +y.
+    function displaced_quad()
+        geometry = PlaneGeometry(width=1.0, height=1.0)
+        geometry.normals .= repeat([1.0, 0.0, 0.0], geometry.n_vertices)
+        geometry
+    end
+    displaced = MeshLambertMaterial(color=Color3(0.0, 0.0, 0.0), emissive=Color3(1.0, 1.0, 1.0), side=:double,
+        displacement_map=DataTexture(ones(2, 2, 3); colorspace=:linear), displacement_scale=0.5)
+    lifted = displaced_quad()
+    set_attribute!(lifted, :morphPosition0, repeat([0.0, 1.0, 0.0], lifted.n_vertices), 3)
+    bone = Bone()
+    bone.position = Vec3(0.5, 0.0, 0.0)
+    bone.rotation = Euler(0.0, 0.0, pi / 2)
+    turned = displaced_quad()
+    skinned = SkinnedMesh(turned, displaced, Skeleton([bone], [Mat4()]),
+                          fill((1, 1, 1, 1), turned.n_vertices), fill((1.0, 0.0, 0.0, 0.0), turned.n_vertices))
+    normal_map(x, y) = DataTexture(ones(2, 2, 1) .* reshape([x, y, 1.0], 1, 1, 3); colorspace=:linear)
+    mapped(map, scale) = Mesh(quad(), MeshLambertMaterial(normal_map=map, normal_scale=scale))
+    return [case("normal-actual", Mesh(quad(), uniforms)), case("shader-texture", Mesh(quad(), texture)),
+            case("shader-attribute", Mesh(heated, attribute)), case("shader-instances", instances),
+            case("additive-clip", moving; clips=clips),
+            case("displaced-morph", Mesh(lifted, displaced; morph_target_influences=[0.5])),
+            case("displaced-skin", skinned),
+            case("normal-scale-x", mapped(normal_map(0.8, 0.8), Vec2(1.0, 0.0)); lit=true),
+            case("normal-scale-x-reference", mapped(normal_map(0.8, 0.5), 1.0); lit=true),
+            case("normal-scale-y", mapped(normal_map(0.8, 0.8), Vec2(0.0, -1.0)); lit=true),
+            case("normal-scale-y-reference", mapped(normal_map(0.5, 0.2), 1.0); lit=true)]
+end
+save_webgl_html(joinpath(output, "user_content.html"), user_content_cases())
+
 function lighting_energy_cases()
     result=WebGLExportCase[]
     view_camera=camera_at(0.0,5.0)

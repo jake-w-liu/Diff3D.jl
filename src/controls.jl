@@ -9117,8 +9117,9 @@ defaults an [`AnimationMixer`](@ref) plays the clip with.
 `blend_mode` is three.js `AnimationClip.blendMode`: `:normal` clips set the
 animated properties, `:additive` clips (see [`clip_make_additive`](@ref)) add
 offsets to them. An [`AnimationActionMixer`](@ref) action plays a clip with
-the clip's blend mode by default; `AnimationMixer`, `save_gltf` and the WebGL
-export apply clip values directly and reject additive clips.
+the clip's blend mode by default, and [`save_webgl_html`](@ref) plays additive
+clips on top of the normal ones; `AnimationMixer` and `save_gltf` apply clip
+values directly and reject additive clips.
 """
 struct AnimationClip <: _AbstractAnimationClip
     name::String
@@ -9848,11 +9849,10 @@ end
 
 _clip_has_named_tracks(clip::AnimationClip) = any(tr -> tr isa NamedKeyframeTrack, clip.tracks)
 
-# The checks the WebGL export makes on a clip: a normal clip of tracks bound
-# to scene objects, none of them on one material of several (the exported
-# page has no per-material animation target).
+# The checks the WebGL export makes on a clip: tracks bound to scene objects,
+# none of them on one material of several (the exported page has no
+# per-material animation target).
 function _require_web_exportable_clip(clip::AnimationClip)
-    _require_normal_blend_clip(clip, "the WebGL export")
     _require_bound_clip(clip, "the WebGL export")
     for tr in clip.tracks
         tr.target isa MaterialSlot && throw(ArgumentError(

@@ -2752,6 +2752,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
     _filter_object_layers!(meshes, mesh_worlds, layer_mask)
     _filter_object_layers!(instanced, instanced_worlds, layer_mask)
     _filter_object_layers!(primitives, primitive_worlds, layer_mask)
+    _prepare_displaced_instances!(instanced)
     _prepare_scene_environment!(instanced, scene)
     cache === nothing || _prepare_instanced_material_states!(cache.instanced_materials, instanced)
     if cache === nothing
@@ -3534,13 +3535,10 @@ end
 @noinline _throw_flat_bump() = throw(ArgumentError(
     "bump_map and alpha_hash are evaluated per pixel; a mesh with flat_shading = true cannot use them"))
 
-# InstancedMesh draws are shaded per face, which cannot evaluate a bump map,
-# and share one undisplaced geometry across their instances.
+# InstancedMesh draws are shaded per face, which cannot evaluate a bump map.
 @inline function _check_instanced_bump(material, context::String)
     _material_bump_active(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply bump_map"))
-    _material_displacement_active(material) && throw(ArgumentError(
-        "$context cannot apply displacement_map to an InstancedMesh; use Mesh objects"))
     _material_alpha_hash(material) && throw(ArgumentError(
         "$context shades InstancedMesh per face and cannot apply alpha_hash"))
     return nothing
@@ -3564,30 +3562,39 @@ end
 # normal (zero vector) stays in place where GLSL normalize would give NaN.
 # Normals and tangents are left unchanged, as in three.js.
 function _displaced_geometry(geo::BufferGeometry, material)
-    map = getfield(material, :displacement_map)::Texture
-    scale = getfield(material, :displacement_scale)::Float64
-    bias = getfield(material, :displacement_bias)::Float64
     n = geo.n_vertices
     positions = copy(geo.positions)
     has_normals = length(geo.normals) >= 3n
-    uv2_attr = _uv2_attribute(geo)
-    use_uv2 = _texture_uv_set(map) == 1 && uv2_attr !== nothing
-    has_uvs = length(geo.uvs) >= 2n
+    heights = has_normals ? _displacement_heights(geo, material) : Float64[]
     @inbounds for i in 1:n
         has_normals || break
         nx = geo.normals[3i-2]; ny = geo.normals[3i-1]; nz = geo.normals[3i]
         len2 = nx * nx + ny * ny + nz * nz
         len2 > 0 || continue
-        u, v = use_uv2 ? _vertex_uv_attr(uv2_attr, i) :
-               has_uvs ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
-        height = _sample_texture_auto(map, u, v, 0.0, false).r
-        d = (height * scale + bias) / sqrt(len2)
+        d = heights[i] / sqrt(len2)
         positions[3i-2] += nx * d
         positions[3i-1] += ny * d
         positions[3i] += nz * d
     end
     return BufferGeometry(positions, geo.normals, geo.uvs, geo.indices, n, geo.n_faces,
                           geo.attributes, geo.groups, geo.draw_range)
+end
+
+# The distance each vertex moves along its unit normal.
+function _displacement_heights(geo::BufferGeometry, material)
+    map = getfield(material, :displacement_map)::Texture
+    scale = getfield(material, :displacement_scale)::Float64
+    bias = getfield(material, :displacement_bias)::Float64
+    uv2_attr = _uv2_attribute(geo)
+    use_uv2 = _texture_uv_set(map) == 1 && uv2_attr !== nothing
+    has_uvs = length(geo.uvs) >= 2 * geo.n_vertices
+    heights = Vector{Float64}(undef, geo.n_vertices)
+    @inbounds for i in eachindex(heights)
+        u, v = use_uv2 ? _vertex_uv_attr(uv2_attr, i) :
+               has_uvs ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
+        heights[i] = _sample_texture_auto(map, u, v, 0.0, false).r * scale + bias
+    end
+    return heights
 end
 
 # Replace each displacement-mapped mesh (after morph and skin posing) by a
@@ -3610,6 +3617,27 @@ function _prepare_displaced_render_meshes!(meshes::Vector{Mesh})
                          getfield(mesh, :_object3d))
     end
     return meshes
+end
+
+# The instances of a mesh share its geometry, and displacementmap_vertex runs
+# before the instance matrix (project_vertex.glsl.js), so one displaced copy
+# serves them all: shadows and colour both draw the proxy.
+function _prepare_displaced_instances!(instanced::AbstractVector)
+    for i in eachindex(instanced)
+        im = instanced[i]
+        material = im.material
+        (material isa AbstractMaterial && _material_displacement_active(material)) || continue
+        _instanced_triangle_drawable(im) || throw(ArgumentError(
+            "displacement_map needs an InstancedMesh with draw_mode = :triangles"))
+        _validate_material_parameters(material)
+        instanced[i] = InstancedMesh(im.position, im.rotation, im.scale, im.parent,
+                                     im.children, im.visible, im.name, im.id,
+                                     _displaced_geometry(_instanced_geometry(im), material),
+                                     material, im.cast_shadow, im.receive_shadow,
+                                     im.instance_matrices, im.instance_colors, im.draw_mode,
+                                     im.render_order, im.layers, getfield(im, :_object3d, :monotonic))
+    end
+    return instanced
 end
 
 # alphahash_fragment.glsl.js hashes vPosition, the undeformed `position`

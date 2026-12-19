@@ -875,19 +875,47 @@ end
                                                           camera=camera))) ==
           positions(Diff3D._web_case_json(WebGLExportCase("d", "D", "", manual;
                                                           camera=camera)))
+    # A morphed mesh exports undisplaced positions and the height of each vertex.
     morphed = Scene()
     add!(morphed, Mesh(PlaneGeometry(), material; morph_target_influences=[0.0]))
-    @test_throws ArgumentError Diff3D._web_case_json(
-        WebGLExportCase("d", "D", "", morphed; camera=camera))
-    instanced = Scene()
-    add!(instanced, InstancedMesh(PlaneGeometry(), material, 2))
-    @test_throws ArgumentError render!(RenderTarget(8, 8), instanced, camera)
-    @test_throws ArgumentError render_pooled!(RenderTarget(8, 8), instanced, camera,
-                                              RenderCache())
-    @test_throws ArgumentError render_tiled!(RenderTarget(8, 8), instanced, camera)
-    @test_throws ArgumentError soft_render_scene(instanced, camera, 8, 8)
-    @test_throws ArgumentError Diff3D._web_case_json(
-        WebGLExportCase("d", "D", "", instanced; camera=camera))
+    @test occursin("\"displacement\":[", Diff3D._web_case_json(
+        WebGLExportCase("d", "D", "", morphed; camera=camera)))
+
+    # Instances draw the displaced geometry: the same pixels as instances of the
+    # plane displaced by hand, in colour, shadows and the export.
+    function instances(geometry, mat)
+        scene = Scene()
+        mesh = InstancedMesh(geometry, mat, [mat4_translation(-0.4, 0.1, 0.0) * mat4_scaling(0.6, 0.6, 0.6),
+                                             mat4_translation(0.5, -0.2, 0.3) * mat4_scaling(0.5, 0.5, 0.5)];
+                             cast_shadow=true, receive_shadow=true)
+        add!(scene, mesh)
+        light = DirectionalLight(position=Vec3(1.0, 2.0, 3.0), cast_shadow=true)
+        add!(scene, light)
+        return scene, light
+    end
+    plane = PlaneGeometry(width=2.0, height=2.0, width_segments=2, height_segments=2)
+    mapped, light = instances(plane, material)
+    manual, manual_light = instances(_manually_displaced_plane(0.8, -0.1), MeshLambertMaterial())
+    original = copy(plane.positions)
+    draw(f, scene) = (target = RenderTarget(48, 48); f(target, scene); (copy(target.color), copy(target.depth)))
+    for f in ((t, s) -> render!(t, s, camera; shadows=true),
+              (t, s) -> render!(t, s, camera; cache=RenderCache()),
+              (t, s) -> render_pooled!(t, s, camera, RenderCache()),
+              (t, s) -> render_tiled!(t, s, camera; tiles=2))
+        @test draw(f, mapped) == draw(f, manual)
+    end
+    flat, _ = instances(plane, MeshLambertMaterial())
+    plain = (t, s) -> render!(t, s, camera)
+    @test draw(plain, mapped) != draw(plain, flat)
+    @test soft_render_scene(mapped, camera, 16, 16) == soft_render_scene(manual, camera, 16, 16)
+    @test compute_shadow_map(mapped, light; resolution=64).depth ==
+          compute_shadow_map(manual, manual_light; resolution=64).depth
+    web(scene) = positions(Diff3D._web_case_json(WebGLExportCase("d", "D", "", scene; camera=camera)))
+    @test web(mapped) == web(manual)
+    @test plane.positions == original
+    points = Scene()
+    add!(points, InstancedMesh(PlaneGeometry(), material, 2; draw_mode=:points))
+    @test_throws ArgumentError render!(RenderTarget(8, 8), points, camera)
 end
 
 # ---------------------------------------------------------------------------

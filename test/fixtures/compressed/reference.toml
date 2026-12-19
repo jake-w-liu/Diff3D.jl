@@ -1,0 +1,21 @@
+# SHA-256 of what three.js r186's WebAssembly decoders (examples/jsm/libs/draco and
+# examples/jsm/libs/basis) return for each file, in the layout test/compressed_assets.jl writes.
+# The files come from Google's draco3d and the Basis Universal encoder, except the legacy_*
+# bitstreams, which are from github.com/google/draco/testdata (Apache-2.0).
+"etc1s_alpha_37x21.ktx2" = "f3f17785c08a79c422cb0868af64ed3110dd6f4197b2489f98483b70b1f1e2de"
+"etc1s_gradient_64x64.ktx2" = "95efe778b78c6bb3c0abc69e38a146cec8c701163c4b7ab2eeb6d2daad7c56db"
+"legacy_edgebreaker_1_1.drc" = "cc2872ef7da09b5aa60e206de7ef1504687f6b9abe90910d4b927782fe7c70e6"
+"legacy_sequential_2_0.drc" = "b61665e999c3310655271b4b64333597d6591428016f82e065a31f0ae7fbeb5c"
+"open_eb_s0_q11.drc" = "ac8e3108be6a0102cf64f48d101e0e4e15b7e4b2d7851956186e3255ca460dd7"
+"open_eb_s10_q0.drc" = "8f23322f9a9a6ee575652b7b677d8b57e9b64eac474661a725becef87f64a68d"
+"open_eb_s3_q11.drc" = "b6ecd11fa8025fb2581ce4ee5c529ff6d458bf947b04e35e57b3327e70dba655"
+"soup_eb_s0_q14.drc" = "6b6616f49603737eacb0927080e12e7b170f5c9c909679289aae29ce181e6bcf"
+"soup_pkd_s0_q8.drc" = "466c69ecb757e5a51c9cb17bbd79db558facbbacda30d442f4cb61f1a2f6fe86"
+"soup_pkd_s10_q8.drc" = "c74ec29c847d653a2e85ec60e70e65a443249965df8e96c548b8ac6a5f4f717a"
+"soup_pkd_s4_q14.drc" = "75871894bfeb1f6549c3feca7c479549545901384911329199e564531b0b3d9c"
+"tiny_pseq_s5_q14.drc" = "ea25d27ac53e8e4728cf51a5e3f8dc47088410cbd060724be64ad5f04d492e3a"
+"tiny_seq_s0_q11.drc" = "8de6e6b2374c6193dbcb22c1fdd0e71ab06170aa7bac1a8f5c5dddbac727cec8"
+"tiny_seq_s10_q0.drc" = "f4cbf9eb0790f6eb16f709bad02f87cf7a7c3f43a7145cee43a0b74748ffd566"
+"torus_eb_s6_q11.drc" = "8e0f89d72ad7f55dd5421536fe4c692a343dd90d02c61778c0681c656e405280"
+"uastc_gray_37x21.ktx2" = "a76e26a99116c03c866c71bdc8587e57b25b74e2866124dbb33f641c4f9a1d59"
+"uastc_modes.ktx2" = "d5ea5551e2fd7c17b966ca63c0e61e39d0582e9b794c1afb5764e38b9a612a02"

@@ -1023,8 +1023,8 @@ end
 load_jpeg(path::String) = _decode_jpeg(read(path); label="JPEG image")
 
 # ===== KTX2 (Khronos texture container) — uncompressed, Zstandard- and zlib-supercompressed decode =====
-# Basis Universal (vkFormat 0) and BasisLZ payloads need a transcoder and fail
-# clearly rather than being silently approximated.
+# Basis Universal payloads (vkFormat 0: ETC1S with BasisLZ, and UASTC) are
+# decoded to the RGBA32 pixels of the reference transcoder (basis_universal.jl).
 const _KTX2_IDENTIFIER = UInt8[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB,
                                0x0D, 0x0A, 0x1A, 0x0A]
 
@@ -1129,12 +1129,11 @@ function _ktx2_decode(bytes::AbstractVector{UInt8}, all_levels::Bool)
     kvdLength   = _rd_le32(bytes, 61)
 
     # KTX 2.0 supercompressionScheme values: 0 none, 1 BasisLZ, 2 Zstandard, 3 ZLIB.
+    superScheme in (0, 1, 2, 3) ||
+        error("KTX2 supercompression scheme $superScheme is not supported; only none (0), BasisLZ (1), Zstandard (2) and ZLIB (3) are implemented")
+    vkFormat == 0 && return _ktx2_decode_basis(Vector{UInt8}(bytes), all_levels)
     superScheme == 1 &&
-        error("KTX2 supercompression scheme 1 (BasisLZ) is not supported; Basis Universal transcoding is not implemented")
-    superScheme in (0, 2, 3) ||
-        error("KTX2 supercompression scheme $superScheme is not supported; only none (0), Zstandard (2) and ZLIB (3) are implemented")
-    vkFormat != 0 ||
-        error("KTX2 vkFormat 0 (Basis Universal) is not supported; Basis transcoding is not implemented")
+        error("KTX2 BasisLZ supercompression needs vkFormat 0, got $vkFormat")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
         error("KTX2 vkFormat $vkFormat is not supported; only uncompressed 8-bit UNORM/SRGB, 16-bit UNORM (RGBA), 16/32-bit SFLOAT R/RG/RGB/RGBA and packed B10G11R11/E5B9G9R9 UFLOAT formats are implemented")
     channels, kind, _ = _KTX2_VKFORMATS[vkFormat]
@@ -1235,6 +1234,81 @@ function _ktx2_decode(bytes::AbstractVector{UInt8}, all_levels::Bool)
     return images
 end
 
+# The payload the data format descriptor of a vkFormat 0 file declares (Khronos Data Format,
+# basic descriptor block): :etc1s or :uastc, whether it holds alpha, and its color space.
+function _ktx2_basis_format(bytes::AbstractVector{UInt8})
+    offset, len = _rd_le32(bytes, 49), _rd_le32(bytes, 53)
+    (len >= 44 && offset <= length(bytes) && len <= length(bytes) - offset) ||
+        error("KTX2 data format descriptor is truncated")
+    model = Int(bytes[offset + 13])
+    samples = (_rd_le16(bytes, offset + 11) - 24) ÷ 16
+    channel = Int(bytes[offset + 32] & 0x0f)
+    colorspace = bytes[offset + 15] == 0x02 ? :srgb : :linear
+    model == 163 && return :etc1s, samples >= 2, colorspace
+    model == 166 && return :uastc, channel == 3, colorspace
+    error("KTX2 vkFormat 0 color model $model is not supported; only Basis Universal ETC1S (163) and UASTC LDR 4x4 (166) are implemented")
+end
+
+# The levels of a Basis Universal file, as `_ktx2_decode` returns them: RGB, or RGBA when the
+# descriptor declares alpha.
+function _ktx2_decode_basis(bytes::Vector{UInt8}, all_levels::Bool)
+    kind, alpha, _ = _ktx2_basis_format(bytes)
+    width, height, depth, layers, faces, level_count, scheme =
+        ntuple(i -> _rd_le32(bytes, 21 + 4 * (i - 1)), 7)
+    (width > 0 && height > 0) ||
+        error("KTX2 image has non-positive dimensions $(width)x$(height)")
+    depth == 0 || error("KTX2 3D textures (pixelDepth=$depth) are not supported")
+    faces == 1 || error("KTX2 cube maps (faceCount=$faces) are not supported")
+    layers == 0 || error("KTX2 texture arrays (layerCount=$layers) are not supported")
+    (scheme == 1) == (kind === :etc1s) ||
+        error("KTX2 supercompression scheme $scheme does not apply to Basis Universal $(uppercase(String(kind))) data")
+    nlevels = max(level_count, 1)
+    nlevels <= (length(bytes) - 80) ÷ 24 || error("KTX2 level index is truncated")
+    nlevels <= 8 * sizeof(Int) - leading_zeros(max(width, height)) ||
+        error("KTX2 levelCount $level_count exceeds the mip chain of a $(width)x$(height) image")
+    # UASTC stores a byte per pixel; runs in ETC1S data have no fixed limit, so a file may
+    # describe 2^17 pixels for each of its bytes.
+    ratio = scheme == 0 ? 1 : scheme == 1 ? 1 << 17 : scheme == 2 ? _KTX2_MAX_ZSTD_RATIO :
+            _KTX2_MAX_DEFLATE_RATIO
+    limit = _checked_mul_int(length(bytes), ratio, "KTX2 file")
+    (width <= limit && height <= limit && width <= limit ÷ height) ||
+        error("KTX2 dimensions $(width)x$(height) exceed the $(length(bytes))-byte file")
+    channels = alpha ? 4 : 3
+    flips = _ktx2_flips(bytes, _rd_le32(bytes, 57), _rd_le32(bytes, 61))
+    codebook = kind === :etc1s ?
+        _basis_etc1s_global(bytes, _rd_le64(bytes, 65), _rd_le64(bytes, 73), nlevels, alpha) : nothing
+    images = Array{Float64,3}[]
+    for level in 0:(nlevels - 1)
+        w, h = max(1, width >> level), max(1, height >> level)
+        offset, len, full = ntuple(i -> _rd_le64(bytes, 81 + 24 * level + 8 * (i - 1)), 3)
+        (0 <= offset <= length(bytes) && 0 <= len <= length(bytes) - offset) ||
+            error("KTX2 level $level data range exceeds the file length $(length(bytes))")
+        expected = 16 * cld(w, 4) * cld(h, 4)
+        kind === :etc1s || (scheme == 0 ? len : full) == expected ||
+            error("KTX2 level $level holds $(scheme == 0 ? len : full) bytes, expected $expected for $(w)x$(h) UASTC pixels")
+        (all_levels || level == 0) || continue
+        pixels = if codebook !== nothing
+            models, slices = codebook
+            _basis_etc1s_image(bytes, (offset, len), slices[level + 1], models, w, h, alpha)
+        elseif scheme == 0
+            _basis_uastc_image(bytes, offset, w, h, channels)
+        else
+            stream = @view bytes[(offset + 1):(offset + len)]
+            data = scheme == 2 ? _zstd_decompress(stream, expected) :
+                   _zlib_inflate(stream, expected, nothing)
+            length(data) == expected ||
+                error("KTX2 level $level decodes to $(length(data)) bytes, expected $expected")
+            _basis_uastc_image(Vector{UInt8}(data), 0, w, h, channels)
+        end
+        push!(images, _ktx2_level_image(pixels, 0, w, h, channels, :unorm8, 1, flips...))
+    end
+    return images
+end
+
+# The color space a KTX2 file declares: its vkFormat's, or the descriptor's for Basis data.
+_ktx2_colorspace(bytes::AbstractVector{UInt8}) =
+    _rd_le32(bytes, 13) == 0 ? _ktx2_basis_format(bytes)[3] : _KTX2_VKFORMATS[_rd_le32(bytes, 13)][3]
+
 # Unsigned 11- and 10-bit floats (Vulkan "Unsigned 11-Bit/10-Bit
 # Floating-Point Numbers"): a 5-bit exponent with bias 15 and a 6- or 5-bit
 # mantissa, no sign; exponent 0 is denormal (m / 2^bits * 2^-14), exponent 31
@@ -1331,9 +1405,10 @@ linear unclamped HDR values, as the GPU decodes what three.js `KTX2Loader`
 uploads), stored without supercompression, with Zstandard supercompression (scheme 2, decoded by
 [`zstd_decompress`](@ref) as three.js `KTX2Loader` decodes it), or with ZLIB
 supercompression (scheme 3, which three.js `KTX2Loader` does not read), and
-honors the `KTXorientation` metadata. Basis Universal (`vkFormat` 0, BasisLZ)
-payloads need a transcoder Diff3D does not have and raise a clear error
-instead of guessing. Corrupt Zstandard level data raises an `ArgumentError`.
+honors the `KTXorientation` metadata. Basis Universal files (`vkFormat` 0), both
+ETC1S with BasisLZ supercompression and UASTC LDR 4x4, decode to the 8-bit RGB
+or RGBA pixels of the reference transcoder; video and UASTC HDR files raise an
+error. Corrupt Zstandard level data raises an `ArgumentError`.
 
 A file with a mip chain (`levelCount` above 1) is read: `load_ktx2`
 returns its base level (the first of three.js's `texture.mipmaps`), and
@@ -1346,13 +1421,13 @@ function _decode_image_bytes(bytes::AbstractVector{UInt8}, path::String)
     _is_png_bytes(bytes) && return _decode_png(bytes)
     _is_jpeg_bytes(bytes) && return _decode_jpeg(bytes; label="JPEG image")
     _is_ktx2_bytes(bytes) && return _decode_ktx2(bytes)
-    error("unsupported image format for $path; TextureLoader supports PNG, JPEG/JPG, and uncompressed KTX2")
+    error("unsupported image format for $path; TextureLoader supports PNG, JPEG/JPG, and KTX2")
 end
 
 """
     load_image(path) -> Array{Float64,3}
 
-Decode a PNG, JPEG/JPG, or uncompressed KTX2 image by inspecting the file bytes.
+Decode a PNG, JPEG/JPG, or KTX2 image by inspecting the file bytes.
 Use [`load_rgbe`](@ref) / [`RGBELoader`](@ref) for Radiance HDR files.
 """
 function load_image(path::String)
@@ -1393,7 +1468,7 @@ function _ktx2_texture_data(image::Array{Float64,3},
     return expanded
 end
 
-"""Load a PNG, JPEG/JPG, or uncompressed KTX2 image into a [`Texture`].
+"""Load a PNG, JPEG/JPG, or KTX2 image (see [`load_ktx2`]) into a [`Texture`].
 
 PNG and JPEG textures default to sRGB. KTX2 textures infer linear or sRGB from
 their Vulkan format. Single-channel and two-channel KTX2 images are expanded
@@ -1457,12 +1532,14 @@ function TextureLoader(path::String; kwargs...)
         # A mip chain is sampled as KTX2Loader sets it up for an uncompressed
         # format (KTX2Loader.js:1222-1224): the nearest texel of the nearest
         # level. Any filter keyword replaces all three.
+        # A Basis texture is filtered as a compressed one (KTX2Loader.js
+        # createRawTexture): trilinear over its mip chain.
         if length(levels) > 1 && !any(k -> haskey(kwargs, k), (:filter, :min_filter, :mag_filter))
-            kw = (; filter=:nearest, min_filter=:nearest_mipmap_nearest, mag_filter=:nearest, kw...)
+            kw = _rd_le32(bytes, 13) == 0 ? (; min_filter=:linear_mipmap_linear, kw...) :
+                 (; filter=:nearest, min_filter=:nearest_mipmap_nearest, mag_filter=:nearest, kw...)
         end
         if !haskey(kwargs, :colorspace)
-            _, _, colorspace = _KTX2_VKFORMATS[_rd_le32(bytes, 13)]
-            return Texture(levels[1]; colorspace=colorspace, kw...)
+            return Texture(levels[1]; colorspace=_ktx2_colorspace(bytes), kw...)
         end
         return Texture(levels[1]; kw...)
     end
@@ -14131,6 +14208,8 @@ const _GLTF_SUPPORTED_EXTENSIONS = Set([
     "KHR_mesh_quantization",
     "EXT_meshopt_compression",
     "KHR_meshopt_compression",
+    "KHR_draco_mesh_compression",
+    "KHR_texture_basisu",
 ])
 
 # Accessor component types (unnormalized, normalized) accepted for vertex and
@@ -14369,6 +14448,11 @@ function _gltf_image_bytes_and_mime(gltf, buffers, dir::String, imgdef,
     error("glTF image is missing uri and bufferView")
 end
 
+# An image and, for KTX2, its authored mip levels.
+_gltf_decode_image_levels(bytes::AbstractVector{UInt8}, mime::AbstractString) =
+    lowercase(strip(String(mime))) == "image/ktx2" ? _decode_ktx2_levels(bytes) :
+    [_gltf_decode_image(bytes, mime)]
+
 function _gltf_decode_image(bytes::AbstractVector{UInt8}, mime::AbstractString)
     image_mime = lowercase(strip(String(mime)))
     if image_mime == "" || image_mime == "image/png"
@@ -14382,7 +14466,7 @@ function _gltf_decode_image(bytes::AbstractVector{UInt8}, mime::AbstractString)
     elseif image_mime == "image/ktx2"
         return _decode_ktx2(bytes)
     end
-    error("glTF image MIME $image_mime is not supported; image/png and image/jpeg are supported")
+    error("glTF image MIME $image_mime is not supported; image/png, image/jpeg and image/ktx2 are supported")
 end
 
 function _decode_jpeg(bytes::AbstractVector{UInt8}; label::AbstractString="glTF image MIME image/jpeg")
@@ -14401,17 +14485,20 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
     ti = _gltf_checked_index(_gltf_required(texinfo, "index", "textureInfo"),
                              length(textures), "texture")
     texdef = _gltf_entry(textures, ti, "textures")
-    if !haskey(texdef, "source")
-        basisu = _gltf_get_optional_object(
-            _gltf_get_object(texdef, "extensions", "textures[$ti]"),
-            "KHR_texture_basisu", "textures[$ti].extensions")
-        basisu === nothing && error("glTF texture $ti has no supported image source")
+    # GLTFTextureBasisUExtension (GLTFLoader.js): the KTX2 image is used instead of the
+    # texture's fallback `source`.
+    basisu = haskey(texdef, "extensions") ? _gltf_get_optional_object(
+        _gltf_get_object(texdef, "extensions", "textures[$ti]"),
+        "KHR_texture_basisu", "textures[$ti].extensions") : nothing
+    if basisu !== nothing
         haskey(basisu, "source") ||
             error("glTF KHR_texture_basisu texture requires a source image index")
-        error("glTF KHR_texture_basisu textures are not supported; KTX2/Basis texture loading is not implemented")
+    elseif !haskey(texdef, "source")
+        error("glTF texture $ti has no supported image source")
     end
     images = _gltf_list(gltf, "images")
-    source_idx = _gltf_checked_index(texdef["source"], length(images), "texture source")
+    source_idx = _gltf_checked_index((basisu === nothing ? texdef : basisu)["source"],
+                                     length(images), "texture source")
     imgdef = _gltf_entry(images, source_idx, "images")
     image_what = "images[$source_idx]"
     sampler = if haskey(texdef, "sampler")
@@ -14448,13 +14535,15 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
         end
     end
     bytes, mime = _gltf_image_bytes_and_mime(gltf, buffers, dir, imgdef, image_what)
-    data = _gltf_decode_image(bytes, mime)
+    levels = _gltf_decode_image_levels(bytes, mime)
+    data = levels[1]
     # glTF UV (0,0) is the TOP-left corner, but the engine samples with a
     # bottom-left origin (the 1-v flip in `sample_texture`). Reverse the rows so
     # raw glTF UVs sample correctly — the flipY=false equivalent of three.js
     # GLTFLoader. Texture transforms then operate on the untouched glTF UVs.
-    reverse!(data; dims=1)
+    foreach(level -> reverse!(level; dims=1), levels)
     tex = Texture(data;
+                  mipmaps=levels[2:end],
                   wrap_s=wrap_s,
                   wrap_t=wrap_t,
                   filter=filter,
@@ -16723,8 +16812,8 @@ function load_gltf(path::String; custom_attributes::Bool=false, missing_textures
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
-                                          for (i, b) in enumerate(_gltf_document_buffers(gltf))])
+    buffers = _gltf_decompress_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
+                                             for (i, b) in enumerate(_gltf_document_buffers(gltf))])
     return _gltf_build_scene(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
                              structure=structure)
 end
@@ -16750,8 +16839,8 @@ function load_gltf_asset(path::String; custom_attributes::Bool=false, missing_te
     gltf = _json_parse(_strip_utf8_bom(read(path)))
     _gltf_validate_document(gltf)
     dir = dirname(path)
-    buffers = _gltf_meshopt_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
-                                          for (i, b) in enumerate(_gltf_document_buffers(gltf))])
+    buffers = _gltf_decompress_buffers(gltf, [_gltf_read_buffer(b, dir, "buffers[$(i - 1)]")
+                                             for (i, b) in enumerate(_gltf_document_buffers(gltf))])
     return _gltf_build_asset(gltf, buffers; dir=dir, custom_attributes=custom_attributes, missing=missing,
                              structure=structure)
 end
@@ -16827,7 +16916,7 @@ function _parse_glb(path::String)
     dir = dirname(path)
     buffers = [_glb_read_buffer(buffer, dir, bin_bytes, index - 1, have_bin)
                for (index, buffer) in enumerate(_gltf_document_buffers(gltf))]
-    return gltf, _gltf_meshopt_buffers(gltf, buffers), dir
+    return gltf, _gltf_decompress_buffers(gltf, buffers), dir
 end
 
 """

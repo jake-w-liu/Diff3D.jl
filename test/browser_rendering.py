@@ -1259,6 +1259,45 @@ def verify_stencil(page) -> None:
     check("normal-actual")
 
 
+def verify_user_content(page) -> None:
+    """ShaderMaterial GLSL, additive clips and per-axis normal scales, by canvas quadrant."""
+    def quadrants(case_id):
+        select_render_case(page, case_id)
+        result = page.evaluate("""() => {
+            const {width,height}=canvas, rgba=new Uint8Array(4);
+            const pixels=[[.25,.75],[.75,.75],[.25,.25],[.75,.25]].map(([x,y])=>{
+                gl.readPixels(Math.floor(width*x),Math.floor(height*y),1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+                return Array.from(rgba);
+            });
+            return {pixels, error:gl.getError()};
+        }""")
+        if result["error"]:
+            raise AssertionError(f"{case_id}: WebGL error {result['error']}")
+        return result["pixels"]
+
+    def check(case_id, actual, expected, tolerance):
+        if any(abs(a - b) > tolerance for pixel, reference in zip(actual, expected)
+               for a, b in zip(pixel, reference)):
+            raise AssertionError(f"{case_id}: {actual}, expected {expected}")
+
+    left, right, black, yellow = [26, 51, 77, 255], [26, 51, 255, 255], [0, 0, 0], [255, 255, 0, 255]
+    for case_id, expected in {
+        "normal-actual": [left, right, left, right],
+        "shader-texture": [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 255, 255, 255]],
+        "shader-attribute": [[128, 255, 128, 255]] * 4,
+        "shader-instances": [yellow, black, black, yellow],
+        "additive-clip": [[255, 255, 255, 255], black, black, black],
+        "displaced-morph": [black, [255, 255, 255, 255], black, black],
+        "displaced-skin": [black, [255, 255, 255, 255], black, black],
+    }.items():
+        check(case_id, quadrants(case_id), expected, 1)
+    x, y = quadrants("normal-scale-x"), quadrants("normal-scale-y")
+    check("normal-scale-x", x, quadrants("normal-scale-x-reference"), 2)
+    check("normal-scale-y", y, quadrants("normal-scale-y-reference"), 2)
+    if abs(x[0][0] - y[0][0]) < 15:
+        raise AssertionError(f"Per-axis normal scales shade alike: {x[0]} and {y[0]}")
+
+
 def verify_opaque_output_and_uniform_reuse(page) -> None:
     """Opaque draws keep the canvas opaque, and a warmed frame re-sends almost no uniforms.
 
@@ -1356,7 +1395,7 @@ def main() -> None:
                 "skin_wireframe_detached", "wireframe_morph", "instanced_wireframe",
                 "sprite_orthographic", "sprite_perspective", "blend_order", "unlit_colors", "point_texture", "point_attenuation",
                 "gltf_texture_uv0", "gltf_texture_uv1", "gltf_texture_mirrored",
-                "fog_linear", "fog_exponential", "fog_transparent", "lighting_energy", "textured_background", "stencil",
+                "fog_linear", "fog_exponential", "fog_transparent", "lighting_energy", "textured_background", "stencil", "user_content",
                 "iridescence_range_ascending", "iridescence_range_descending",
                 "matcap_normal_tangent", "matcap_normal_derivative", "toon_normal_tangent", "toon_normal_derivative",
                 "gltf_view_camera", "gltf_view_lights", "gltf_view_pole",
@@ -1374,7 +1413,7 @@ def main() -> None:
                 "matcap_normal_tangent", "matcap_normal_derivative", "toon_normal_tangent", "toon_normal_derivative",
                 "gltf_view_camera", "gltf_view_lights", "gltf_view_pole"}
     controlled_fixtures = baked_fixtures | {"unlit_colors", "point_texture", "point_attenuation",
-                                            "lighting_energy", "textured_background", "stencil"}
+                                            "lighting_energy", "textured_background", "stencil", "user_content"}
     if args.only and set(args.only) - set(fixtures):
         parser.error("unknown fixture: " + ", ".join(sorted(set(args.only) - set(fixtures))))
     cases = [(name, enabled) for name in fixtures if not args.only or name in args.only
@@ -1482,7 +1521,7 @@ def main() -> None:
                             verify_vertex_attribute_state(page, name, instancing_enabled)
                         if instancing_enabled and name in ("orbit_zoom_limits", "layered_shadows", "skin_normals_texture",
                                                            "gltf_texture_uv1", "instanced_triangles", "point_texture",
-                                                           "textured_background", "stencil"):
+                                                           "textured_background", "stencil", "user_content"):
                             verify_context_loss_recovery(browser, Path(directory) / f"{name}.html",
                                                          startup=name == "orbit_zoom_limits",
                                                          case_id="cube-srgb" if name == "textured_background" else None)
@@ -1535,6 +1574,8 @@ def main() -> None:
                                 correct = True
                             elif name == "textured_background":
                                 verify_textured_background(page)
+                            elif name == "user_content":
+                                verify_user_content(page)
                                 correct = True
                             elif name == "lighting_energy":
                                 # Ambient light 0.5 on albedo (0.4,0.6,0.8) through three.js BRDF_Lambert

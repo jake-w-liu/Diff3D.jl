@@ -374,8 +374,8 @@ end
               normal_mapped_pixel(clearcoat(1.0, 0.25); shading=shading) atol = 1e-12
     end
 
-    # Exporters with a single scale factor take equal components and refuse
-    # different ones instead of dropping the y axis.
+    # The browser export writes one number for equal components and a pair
+    # otherwise; glTF has a single scale factor and refuses different ones.
     function export_json(material)
         scene = Scene()
         add!(scene, Mesh(PlaneGeometry(), material))
@@ -383,9 +383,10 @@ end
                                                      camera=depth_plane_camera(:perspective)))
     end
     @test occursin("\"normalScale\":0.5", export_json(lambert(Vec2(0.5, 0.5), 0.75)))
-    @test_throws ArgumentError export_json(lambert(flip, 0.75))
-    @test_throws ArgumentError export_json(MeshPhysicalMaterial(clearcoat=1.0,
-                                                                clearcoat_normal_scale=flip))
+    exported(material) = only(Diff3D._json_parse(export_json(material))["objects"])
+    @test exported(lambert(flip, 0.75))["normalScale"] == [1.0, -1.0]
+    @test exported(MeshPhysicalMaterial(clearcoat=1.0, clearcoat_normal_scale=flip))[
+        "clearcoatNormalScale"] == [1.0, -1.0]
     mktempdir() do dir
         gltf_scene(material) = (scene = Scene(); add!(scene, Mesh(PlaneGeometry(), material)); scene)
         standard(ns) = MeshStandardMaterial(normal_map=normal_map_texture(0.75), normal_scale=ns)

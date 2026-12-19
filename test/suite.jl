@@ -13913,15 +13913,9 @@ end
                     "materials"=>Any[Dict{String,Any}(
                         "pbrMetallicRoughness"=>Dict{String,Any}(
                             "baseColorTexture"=>Dict{String,Any}("index"=>0.0)))])
-                basisu_err = try
-                    Diff3D._gltf_material(basisu, [UInt8[]], dir, 0.0)
-                    nothing
-                catch e
-                    e
-                end
-                basisu_msg = sprint(showerror, basisu_err)
-                @test occursin("KHR_texture_basisu", basisu_msg)
-                @test occursin("KTX2/Basis", basisu_msg)
+                basisu_mat = Diff3D._gltf_material(basisu, [UInt8[]], dir, 0.0)
+                @test basisu_mat.map isa Texture
+                @test basisu_mat.map.data == mat.map.data
 
                 r_swizzle_path = joinpath(dir, "r-swizzle.ktx2")
                 write(r_swizzle_path, build_ktx2(
@@ -16165,7 +16159,7 @@ end
             unsupported = joinpath(dir, "unsupported_required.gltf")
             write(unsupported, """
             {"asset":{"version":"2.0"},"scene":0,
-             "extensionsRequired":["KHR_draco_mesh_compression"],
+             "extensionsRequired":["EXT_texture_webp"],
              "scenes":[{"nodes":[]}],
              "buffers":[{"byteLength":1,"uri":"missing.bin"}]}
             """)
@@ -16176,7 +16170,7 @@ end
                 e
             end
             @test err isa ErrorException
-            @test occursin("glTF requires unsupported extension KHR_draco_mesh_compression",
+            @test occursin("glTF requires unsupported extension EXT_texture_webp",
                            sprint(showerror, err))
             err_asset = try
                 load_gltf_asset(unsupported)
@@ -16185,7 +16179,7 @@ end
                 e
             end
             @test err_asset isa ErrorException
-            @test occursin("glTF requires unsupported extension KHR_draco_mesh_compression",
+            @test occursin("glTF requires unsupported extension EXT_texture_webp",
                            sprint(showerror, err_asset))
 
             supported = joinpath(dir, "supported_required.gltf")
@@ -34341,6 +34335,8 @@ include("web_export_atomicity.jl")
 include("standard_direct_lights.jl")
 
 include("web_uniform_writes.jl")
+include("web_posed_animation.jl")
+include("compressed_assets.jl")
 
 include("jpeg_decoder.jl")
 include("loaders_audit.jl")
