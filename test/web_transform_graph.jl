@@ -39,3 +39,23 @@ using Diff3D
         end
     end
 end
+
+@testset "Animated ancestors connect nested scenes and external cameras" begin
+    outside, scene, rig, camera = Group(), Scene(), Group(), PerspectiveCamera()
+    outside.rotation = Euler(0.1, 0.2, 0.3)
+    scene.position = Vec3(1.0, -2.0, 0.5)
+    rig.scale = Vec3(0.75, 0.8, 1.0)
+    add!(outside, scene)
+    add!(outside, rig)
+    add!(rig, camera)
+    for parented in (true, false)
+        root = parented ? scene : add!(Scene(), outside)
+        graph = Diff3D._json_parse.(Diff3D._web_collect_transform_nodes(root, Set([outside.id]), camera))
+        for object in (scene, rig, camera)
+            node = only(filter(n -> n["id"] == object.id, graph))
+            @test node["parentId"] == get_parent(object).id
+            @test node["matrix"] ≈ collect(compute_world_matrix(object).e)
+            @test node["parentMatrix"] ≈ collect(compute_world_matrix(get_parent(object)).e)
+        end
+    end
+end

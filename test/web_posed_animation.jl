@@ -100,6 +100,52 @@ const _POSED_ADDITIVE = ["quatMul", "orderedClips", "offsetAnim", "cameraAnimVal
     end
 end
 
+@testset "Every skin follows its shared bone's animated ancestry" begin
+    for in_scene in (true, false)
+        scene, rig, joint, tip = Scene(), Group(), Bone(), Bone()
+        in_scene && add!(scene, rig)
+        add!(rig, joint)
+        add!(joint, tip)
+        joint.position = Vec3(0.25, 0.0, 0.0)
+        tip.position = Vec3(0.5, 0.0, 0.0)
+        geometry = PlaneGeometry()
+        count = geometry.n_vertices
+        # The second skin has a different inverse bind matrix for the same tip.
+        for shift in (0.0, -0.75)
+            skeleton = Skeleton([tip, joint], [mat4_translation(shift, 0.0, 0.0), Mat4()])
+            add!(scene, SkinnedMesh(geometry, MeshBasicMaterial(), skeleton,
+                                   fill((1, 1, 1, 1), count), fill((1.0, 0.0, 0.0, 0.0), count);
+                                   cast_shadow=true))
+        end
+        clips = [AnimationClip("move", [KeyframeTrack(rig, :position,
+                    [0.0, 1.0], [Vec3(), Vec3(2.0, 0.0, 0.0)])])]
+        @test Diff3D._web_has_animated_shadow_drawable(scene, clips)
+        html = _posed_page(scene, clips)
+        data = match(r"const DATA = (\{.*\});\n", html).captures[1]
+        nodes = Diff3D._json_parse(String(data))["cases"][1]["nodes"]
+        @test length(filter(n -> n["id"] == rig.id, nodes)) == 1
+        source = _posed_source(html, [_POSED_PLAYER; "buildNode"; "animationTargets";
+                                      "updateTransformGraph"; "updateBoneGraph"; "skinMatrices"])
+        matrices = match(r"(?s)  const M4 = \{.*?\n  \};", html).match
+        body = """
+        $matrices
+        const c=($data).cases[0], MAX_BONES=2, eachCamera=()=>{}, updateViewAndLightPoses=()=>{},
+              updateMorph=()=>{}, updateSkin=()=>{};
+        c.nodes.forEach(buildNode);
+        for(const o of c.objects){ buildNode(o); o.skin.bones.forEach(buildNode); o.shaderSkin=true; }
+        c.materialAnimationMarked=true;
+        c.animationTargets=animationTargets(c);
+        console.log(JSON.stringify([0.25,0.75,1].map(t=>{
+          applyAnimations(c,t);
+          return c.objects.map(o=>skinMatrices(o)[12]);
+        })));
+        """
+        got = _posed_node(source, body)
+        got === nothing ? (@test_skip "node is not installed") :
+            (@test got == [[1.25, 0.5], [2.25, 1.5], [0.75, 0.0]])
+    end
+end
+
 @testset "per-axis normal scales switch the viewer's uniforms" begin
     map = DataTexture(fill(0.5, 2, 2, 3); colorspace=:linear)
     function page(scale; wireframe=false, clips=m -> AnimationClip[])

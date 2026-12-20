@@ -554,6 +554,27 @@ end
     @test length(mixer.bindings) == nbindings
 end
 
+@testset "A rejected binding leaves no pending weights in the next frame" begin
+    mesh = Mesh(BoxGeometry(), MeshPhongMaterial())
+    mixer = AnimationActionMixer()
+    clip = AnimationClip("surface", AbstractKeyframeTrack[
+        NumberKeyframeTrack(mesh, "material.shininess", [0.0, 1.0], [-1.0, 1.0]),
+        KeyframeTrack(mesh, :position, [0.0, 1.0], [Vec3(), Vec3(8.0, 0.0, 0.0)]),
+        StringKeyframeTrack(mesh, :name, [0.0], ["posed"])])
+    offset = AnimationClip("offset", [KeyframeTrack(mesh, :position,
+        [0.0], [Vec3(2.0, 0.0, 0.0)])]; blend_mode=:additive)
+    action_play!(mixer_clip_action(mixer, clip))
+    action_play!(mixer_clip_action(mixer, offset))
+    for _ in 1:2
+        @test_throws ArgumentError mixer_set_time!(mixer, 0.25)
+        @test mesh.position == Vec3() && mesh.name == "Mesh"
+    end
+    mixer_set_time!(mixer, 0.75)
+    @test mesh.material.shininess == 0.5
+    @test mesh.position == Vec3(8.0, 0.0, 0.0)
+    @test mesh.name == "posed"
+end
+
 function _mixing_frames!(mixer, n)
     for _ in 1:n
         mixer_update!(mixer, 1 / 60)

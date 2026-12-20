@@ -3006,6 +3006,7 @@ function _web_for_each_transform_node(f, root::AbstractObject3D, force_ids::Set{
     collect_forced_subtrees!(root)
     num_buf = _web_num_buffer()
     emitted_ids = Set{Int}()
+    skeletons = Skeleton[]
     lod_path = Tuple{Int,Int}[]
     ancestor_ids = Int[]
     ancestor_visibility = Bool[]
@@ -3018,12 +3019,16 @@ function _web_for_each_transform_node(f, root::AbstractObject3D, force_ids::Set{
         # under such ancestors require their transform nodes to exist.
         (visible || forced || obj.id in forced_subtree_ids) || return
         world = parent_world * compute_local_matrix(obj)
-        if (!(obj isa Scene) || obj.id in force_ids) &&
+        # A nested scene connects its children to animated ancestors, even
+        # when no track targets the scene itself.
+        if (!(obj isa Scene) || get_parent(obj) !== nothing || obj.id in force_ids) &&
            !_web_is_drawable(obj)
             context = (lod_path=lod_path, visibility_target_ids=ancestor_ids,
                        visibility_values=ancestor_visibility, visibility_extra_value=visible)
             f(obj, world, parent_world, num_buf, context)
             push!(emitted_ids, obj.id)
+        elseif obj isa SkinnedMesh && !isempty(force_ids)
+            push!(skeletons, obj.skeleton)
         end
         push!(ancestor_ids, obj.id)
         push!(ancestor_visibility, visible)
@@ -3059,10 +3064,17 @@ function _web_for_each_transform_node(f, root::AbstractObject3D, force_ids::Set{
             push!(chain, node)
             node = get_parent(node)
         end
+        # Carry the world matrix down the chain. Recomputing each node and
+        # its parent from the root would walk a deep camera rig quadratically.
+        parent_world = Mat4()
         for node in Iterators.reverse(chain)
-            node.id in emitted_ids && continue
-            f(node, compute_world_matrix(node), _render_parent_world(node), num_buf, (;))
-            push!(emitted_ids, node.id)
+            local_matrix = compute_local_matrix(node)
+            world = get_parent(node) === nothing ? local_matrix : parent_world * local_matrix
+            if !(node.id in emitted_ids)
+                f(node, world, parent_world, num_buf, (;))
+                push!(emitted_ids, node.id)
+            end
+            parent_world = world
         end
     end
     root_parent = get_parent(root)
@@ -3078,6 +3090,23 @@ function _web_for_each_transform_node(f, root::AbstractObject3D, force_ids::Set{
         end
     end
     append_camera(camera)
+    # A rig can live outside the scene or below an invisible group. Its bone
+    # records carry their direct parent matrix, but animation needs the whole
+    # chain of local transforms, including joints omitted from the skeleton.
+    if !isempty(skeletons)
+        worlds = IdDict{AbstractObject3D,Mat4{Float64}}()
+        for skeleton in skeletons, bone in skeleton.bones
+            node = get_parent(bone)
+            while node !== nothing && !(node.id in emitted_ids)
+                world = _web_memo_world_matrix!(worlds, node)
+                parent = get_parent(node)
+                parent_world = parent === nothing ? Mat4() : worlds[parent]
+                f(node, world, parent_world, num_buf, (;))
+                push!(emitted_ids, node.id)
+                node = parent
+            end
+        end
+    end
     return nothing
 end
 
@@ -3648,22 +3677,36 @@ function _web_object_or_ancestor_targeted(obj::AbstractObject3D, target_ids::Set
     return false
 end
 
-function _web_shadow_drawable_targeted(obj::AbstractObject3D, target_ids::Set{Int})
+function _web_shadow_drawable_targeted(obj::AbstractObject3D, target_ids::Set{Int},
+                                       checked::Set{Int}=Set{Int}())
     _web_object_or_ancestor_targeted(obj, target_ids) && return true
     obj isa SkinnedMesh || return false
-    return any(bone -> bone.id in target_ids, obj.skeleton.bones)
+    # A bone's world pose also changes when a non-joint ancestor moves.
+    # Stop at previously checked branches so a joint chain is scanned once.
+    for bone in obj.skeleton.bones
+        node = bone
+        while node !== nothing
+            id = node.id
+            id in target_ids && return true
+            id in checked && break
+            push!(checked, id)
+            node = get_parent(node)
+        end
+    end
+    return false
 end
 
 function _web_has_animated_shadow_drawable(scene::Scene,
                                            animations::AbstractVector{AnimationClip})
     target_ids = _web_shadow_drawable_animation_target_ids(animations)
     isempty(target_ids) && return false
+    checked = Set{Int}()
     found = Ref(false)
     traverse(scene, obj -> begin
         found[] && return
         _web_is_drawable(obj) || return
         (object_casts_shadow(obj) || object_receives_shadow(obj)) || return
-        _web_shadow_drawable_targeted(obj, target_ids) || return
+        _web_shadow_drawable_targeted(obj, target_ids, checked) || return
         found[] = true
     end)
     return found[]
@@ -6113,7 +6156,29 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
       }else refreshLightDerived(light);
     }
   }
-  function updateBoneGraph(c){ const graph=c.nodeMap||new Map(), bones=new Map(), state=new Map(); for(const o of c.objects) if(o.skin&&o.skin.bones) for(const b of o.skin.bones) bones.set(b.id,b); const resolve=b=>{ const st=state.get(b.id); if(st===2) return b.matrix; if(st===1) return b.baseMatrix; state.set(b.id,1); let parent=b.parentMatrix||M4.ident(); if(b.parentId){ if(bones.has(b.parentId)) parent=resolve(bones.get(b.parentId)); else if(graph.has(b.parentId)){ const p=graph.get(b.parentId); parent=p.transformMatrix||p.matrix; } } b.parentMatrix=parent; b.matrix=M4.mul(parent,M4.trs(b.animPos,b.animQuat,b.animScale)); state.set(b.id,2); return b.matrix; }; for(const b of bones.values()) resolve(b); }
+  function updateBoneGraph(c){
+    const graph=c.nodeMap||new Map(), bones=new Map(), state=new Map();
+    for(const o of c.objects) if(o.skin&&o.skin.bones) for(const b of o.skin.bones) bones.set(b.id,b);
+    const resolve=b=>{
+      const st=state.get(b.id);
+      if(st===2) return b.matrix;
+      if(st===1) return b.baseMatrix;
+      state.set(b.id,1);
+      let parent=b.parentMatrix||M4.ident();
+      if(b.parentId){ if(bones.has(b.parentId)) parent=resolve(bones.get(b.parentId)); else if(graph.has(b.parentId)){ const p=graph.get(b.parentId); parent=p.transformMatrix||p.matrix; } }
+      b.parentMatrix=parent;
+      b.matrix=M4.mul(parent,M4.trs(b.animPos,b.animQuat,b.animScale));
+      state.set(b.id,2);
+      return b.matrix;
+    };
+    // Each skin has its own copy of a shared bone. Resolve the world pose
+    // once per id and give every copy that pose before applying bind inverses.
+    for(const o of c.objects) if(o.skin&&o.skin.bones) for(const b of o.skin.bones){
+      const source=bones.get(b.id);
+      b.matrix=resolve(source);
+      b.parentMatrix=source.parentMatrix;
+    }
+  }
   // The animated TRS arrays are only written in place (assignComponent) or replaced by fresh
   // arrays (norm4, eulerToQuat), never shared with keyframe data, so a frame resets them by copy.
   function copyInto(dst,src){ if(!dst||dst.length!==src.length) return src.slice(); for(let i=0;i<src.length;i++) dst[i]=src[i]; return dst; }

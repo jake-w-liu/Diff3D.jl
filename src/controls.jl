@@ -1496,6 +1496,9 @@ end
 
 function _orbit_touch_start!(oc::OrbitControls, pointer_id::Int, x, y)
     oc.pointer_positions[pointer_id] = (x, y)
+    # A disabled replacement gesture must not keep the previous gesture's
+    # pointer count (in particular, a pinch after one finger was lifted).
+    oc.state = :none
     n = length(oc.pointers)
     if n == 1
         action = oc.touches.one
@@ -1613,8 +1616,14 @@ end
 function _orbit_touch_move_dolly!(oc::OrbitControls, pointer_id::Int, x, y)
     px, py = _orbit_second_pointer(oc, pointer_id)
     distance = _orbit_touch_distance(oc, pointer_id, x, y)
-    _orbit_dolly_out!(oc, (distance / oc.dolly_start[2])^oc.zoom_speed)
+    previous = oc.dolly_start[2]
     oc.dolly_start = (0.0, distance)
+    # Coincident touches cannot define a pinch ratio. Keep tracking the
+    # midpoint and resume zoom once both distance samples are positive.
+    (distance > 0 && previous > 0) || return oc
+    factor = (distance / previous)^oc.zoom_speed
+    (isfinite(factor) && factor > 0) || return oc
+    _orbit_dolly_out!(oc, factor)
     _orbit_update_zoom_parameters!(oc, (x + px) * 0.5, (y + py) * 0.5)
     return oc
 end
@@ -1670,6 +1679,10 @@ function orbit_pointer_down!(oc::OrbitControls, x, y; button::Integer=0,
     _validate_orbit_input(oc)
     id = Int(pointer_id)
     id in oc.pointers && return oc
+    # Only touch pointers have positions for a pinch. Leave an active
+    # gesture in control when a different input device joins it.
+    !isempty(oc.pointers) && touch != haskey(oc.pointer_positions, first(oc.pointers)) &&
+        return oc
     push!(oc.pointers, id)
     touch && return _orbit_touch_start!(oc, id, px, py)
     return _orbit_mouse_down!(oc, px, py, button, ctrl_key || meta_key || shift_key)
@@ -1693,7 +1706,9 @@ function orbit_pointer_move!(oc::OrbitControls, x, y; pointer_type::Symbol=:mous
     touch = _checked_pointer_type(pointer_type) === :touch
     oc.enabled || return oc
     _validate_orbit_input(oc)
-    touch && return _orbit_touch_move!(oc, Int(pointer_id), px, py)
+    id = Int(pointer_id)
+    id in oc.pointers && touch == haskey(oc.pointer_positions, id) || return oc
+    touch && return _orbit_touch_move!(oc, id, px, py)
     return _orbit_mouse_move!(oc, px, py)
 end
 
@@ -1707,13 +1722,13 @@ restarts the one-finger gesture.
 function orbit_pointer_up!(oc::OrbitControls; pointer_id::Integer=1)
     id = Int(pointer_id)
     # three.js listens for pointerup only while a pointer is down.
-    tracking = !isempty(oc.pointers)
-    delete!(oc.pointer_positions, id)
     index = findfirst(==(id), oc.pointers)
-    index === nothing || deleteat!(oc.pointers, index)
+    index === nothing && return oc
+    delete!(oc.pointer_positions, id)
+    deleteat!(oc.pointers, index)
     if isempty(oc.pointers)
         # OrbitControls.js onPointerUp: :end, then the state becomes NONE.
-        tracking && _emit!(oc, :end)
+        _emit!(oc, :end)
         oc.state = :none
     elseif length(oc.pointers) == 1
         remaining = oc.pointers[1]
@@ -2234,11 +2249,13 @@ function trackball_pointer_down!(tc::TrackballControls, x, y; button::Integer=0,
     _checked_pointer_type(pointer_type)
     _validate_trackball_input(tc)
     px, py = _trackball_point(x, y, "TrackballControls pointer")
-    push!(tc.pointers, Int(pointer_id))
+    id = Int(pointer_id)
+    id in tc.pointers && return tc
+    push!(tc.pointers, id)
     push!(tc.pointer_types, pointer_type)
     push!(tc.pointer_down_positions, (px, py))
     if pointer_type === :touch
-        tc.pointer_positions[Int(pointer_id)] = (px, py)
+        tc.pointer_positions[id] = (px, py)
         if length(tc.pointers) == 1
             tc.state = :touch_rotate
             tc.move_curr = _trackball_on_circle(tc, tc.pointer_down_positions[1]...)
@@ -2293,8 +2310,9 @@ function trackball_pointer_move!(tc::TrackballControls, x, y;
     isempty(tc.pointers) && return tc
     _validate_trackball_input(tc)
     px, py = _trackball_point(x, y, "TrackballControls pointer")
+    id = Int(pointer_id)
+    id in tc.pointers || return tc
     if pointer_type === :touch
-        id = Int(pointer_id)
         tc.pointer_positions[id] = (px, py)
         if length(tc.pointers) == 1
             tc.move_curr = _trackball_on_circle(tc, px, py)
@@ -2342,12 +2360,13 @@ Inertia (unless `static_moving`) continues in later
 """
 function trackball_pointer_up!(tc::TrackballControls, x, y;
                                pointer_type::Symbol=:mouse, pointer_id::Integer=1)
-    tc.enabled || return tc
+    tc.enabled || return _trackball_remove_pointer!(tc, Int(pointer_id))
     _checked_pointer_type(pointer_type)
     isempty(tc.pointers) && return tc
     _validate_trackball_input(tc)
     px, py = _trackball_point(x, y, "TrackballControls pointer")
     id = Int(pointer_id)
+    id in tc.pointers || return tc
     if pointer_type === :touch
         # TrackballControls onTouchEnd runs before the pointer is removed.
         n = length(tc.pointers)
@@ -13067,6 +13086,24 @@ end
     "an event listener uncached actions that this AnimationActionMixer update had " *
     "still to step; uncache them after the update instead"))
 
+# A failed sample or write must not contribute weight to a later frame. The
+# next step compares against this frame's accumulator, so retain the last
+# applied value there for each binding whose write did not complete.
+@noinline function _discard_pending_mix!(mixer::AnimationActionMixer, first::Int,
+                                         accu_index::Int)
+    for i in first:mixer.n_active_bindings
+        b = mixer.bindings[i]
+        b.cumulative_weight = 0.0
+        b.cumulative_weight_additive = 0.0
+        s = b.stride
+        dest = (1 + accu_index) * s + 1
+        src = (2 - accu_index) * s + 1
+        copyto!(b.buffer, dest, b.buffer, src, s)
+        b.kind == _BINDING_STRING && (b.strings[dest] = b.strings[src])
+    end
+    return nothing
+end
+
 function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     for i in 1:mixer.n_active_actions
         _validate_action_settings(mixer.actions[i])
@@ -13076,16 +13113,22 @@ function _mixer_actions_step!(mixer::AnimationActionMixer, delta::Float64)
     direction = sign(delta)
     accu_index = mixer.accu_index = xor(mixer.accu_index, 1)
     actions = mixer.actions
-    # As in three.js, the actions active when the step starts are stepped by
-    # slot; a listener's mixer_uncache_* call can shrink the list below the
-    # slots still to step (three.js then fails reading the missing action).
-    for i in 1:mixer.n_active_actions
-        i > length(actions) && _throw_uncached_during_update()
-        _action_update!(actions[i], time, delta, direction, accu_index)
-    end
-    bindings = mixer.bindings
-    for i in 1:mixer.n_active_bindings
-        _binding_apply!(bindings[i], accu_index)
+    pending = 1
+    try
+        # A listener's mixer_uncache_* call can shrink the list below the
+        # slots still to step (three.js then fails reading the missing action).
+        for i in 1:mixer.n_active_actions
+            i > length(actions) && _throw_uncached_during_update()
+            _action_update!(actions[i], time, delta, direction, accu_index)
+        end
+        bindings = mixer.bindings
+        for i in 1:mixer.n_active_bindings
+            pending = i
+            _binding_apply!(bindings[i], accu_index)
+        end
+    catch
+        _discard_pending_mix!(mixer, pending, accu_index)
+        rethrow()
     end
     return mixer
 end

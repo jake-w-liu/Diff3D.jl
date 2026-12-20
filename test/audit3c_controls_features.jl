@@ -400,6 +400,54 @@ const _C3_ORBIT_EXPECTED = Dict(
     @test old.zoom_speed == 1.0 && old.state === :none
 end
 
+@testset "Pointer gestures track only their active pointers" begin
+    for ctor in (OrbitControls, MapControls)
+        oc = ctor(PerspectiveCamera(); _C3_ELEMENT...,
+                  enable_rotate=ctor === MapControls, enable_pan=ctor === OrbitControls)
+        # The one-finger gesture is disabled. Lifting one finger must end the
+        # two-finger dolly before the remaining finger moves again.
+        Diff3D.orbit_pointer_down!(oc, 100, 100; pointer_type=:touch, pointer_id=1)
+        Diff3D.orbit_pointer_down!(oc, 150, 100; pointer_type=:touch, pointer_id=2)
+        Diff3D.orbit_pointer_up!(oc; pointer_id=2)
+        @test oc.state === :none
+        position = oc.camera.position
+        Diff3D.orbit_pointer_move!(oc, 110, 100; pointer_type=:touch, pointer_id=1)
+        @test oc.camera.position == position
+        Diff3D.orbit_pointer_up!(oc)
+        Diff3D.orbit_pointer_move!(oc, 120, 100; pointer_type=:touch, pointer_id=1)
+        @test isempty(oc.pointer_positions)
+    end
+    for cam in (PerspectiveCamera(), OrthographicCamera())
+        oc = OrbitControls(cam; _C3_ELEMENT..., enable_pan=false)
+        Diff3D.orbit_pointer_down!(oc, 100, 100)
+        Diff3D.orbit_pointer_down!(oc, 120, 100; pointer_type=:touch, pointer_id=2)
+        Diff3D.orbit_pointer_up!(oc; pointer_id=2)
+        @test oc.state === :rotate && oc.pointers == [1]
+        Diff3D.orbit_pointer_up!(oc)
+        # A pinch from or through zero separation resumes with the first
+        # valid ratio. It cannot collapse the orbit or poison the next zoom.
+        for id in 1:2
+            Diff3D.orbit_pointer_down!(oc, 100, 100; pointer_type=:touch, pointer_id=id)
+        end
+        for x in (110, 100, 110, 120)
+            Diff3D.orbit_pointer_move!(oc, x, 100; pointer_type=:touch, pointer_id=2)
+            ratio = x == 120 ? 2.0 : 1.0
+            @test cam.zoom ≈ (cam isa OrthographicCamera ? ratio : 1.0)
+            @test Diff3D.orbit_distance(oc) ≈ (cam isa PerspectiveCamera ? 5.0 / ratio : 5.0)
+        end
+    end
+    tc = TrackballControls(PerspectiveCamera(); _C3_ELEMENT...)
+    for _ in 1:2
+        Diff3D.trackball_pointer_down!(tc, 100, 100; pointer_type=:touch)
+    end
+    Diff3D.trackball_pointer_move!(tc, 150, 100; pointer_type=:touch, pointer_id=2)
+    Diff3D.trackball_pointer_up!(tc, 150, 100; pointer_type=:touch, pointer_id=2)
+    @test tc.pointers == [1] && length(tc.pointer_positions) == 1
+    tc.enabled = false
+    Diff3D.trackball_pointer_up!(tc, 100, 100; pointer_type=:touch)
+    @test isempty(tc.pointers) && isempty(tc.pointer_positions)
+end
+
 @testset "OrbitControls polar, azimuthal angle and distance getters" begin
     # three.js getPolarAngle/getAzimuthalAngle/getDistance after update():
     # offset (2.5, 4, 5.5) from the target, Spherical.setFromVector3.
