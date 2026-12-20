@@ -853,6 +853,11 @@ for `ForwardDiff.Dual`/`ADVar` `duv`.
 """
 sample_texture_auto(tex::Texture, u, v, duv) = _sample_texture_auto(tex, u, v, duv, false)
 
+# Integer footprints can overflow both at abs(typemin(Int)) and when scaled
+# by the texture dimension. Keep differentiable scalars in their original type.
+@inline _footprint_magnitude(x::Integer) = abs(float(x))
+@inline _footprint_magnitude(x) = abs(x)
+
 function _sample_texture_auto(tex::Texture, u, v, duv, decode::Bool)
     # isfinite/comparison work directly on Float64/Dual/ADVar; Float64(::Dual) is
     # undefined and would crash the differentiable path the docstring promises.
@@ -865,7 +870,7 @@ function _sample_texture_auto(tex::Texture, u, v, duv, decode::Bool)
     # the blended element type so the call has one concrete return type.
     weight_type = typeof(float(duv))
     sz = max(W, H)
-    span_raw = abs(duv) * sz
+    span_raw = _footprint_magnitude(duv) * sz
     # Filter and level choices compare primal values (see sample_texture_aniso).
     if _primal_value(span_raw) <= 1.0
         return _texture_filtered_color(
@@ -937,7 +942,7 @@ function sample_texture_aniso(tex::Texture, u, v, du, dv; max_aniso::Int=8)
     (isfinite(du) && isfinite(dv)) ||
         throw(ArgumentError("texture anisotropic footprint (du, dv) must be finite"))
     # Footprint extents along each UV axis (keep AD type for the live path).
-    adu, adv = promote(abs(du), abs(dv))
+    adu, adv = promote(_footprint_magnitude(du), _footprint_magnitude(dv))
     # Discrete decisions use primal magnitudes: ForwardDiff orders tied values
     # by their partials (`Dual(0, 1) <= 0` is false), which would otherwise make
     # the selected probes, and so the primal result, depend on the AD type.

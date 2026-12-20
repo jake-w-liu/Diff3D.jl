@@ -158,6 +158,25 @@ function _audit3_point_shadow_scene()
     return scene, boxes
 end
 
+@testset "Empty point-light shadow maps retain their six face cameras" begin
+    light = PointLight(position=Vec3(1.0, 2.0, 3.0))
+    sm = compute_shadow_map(Scene(), light; resolution=4)
+    @test size(sm.depth) == (4, 24)
+    @test all(isinf, sm.depth)
+    @test sm.cube !== nothing
+    @test sm.light_vp == sm.cube.face_vps[1]
+    for (index, direction) in enumerate(Diff3D._POINT_SHADOW_DIRECTIONS)
+        p = light.position + 0.5 * direction
+        projected = mat4_transform_point(sm.cube.face_vps[index], p)
+        @test abs(projected.x) < 1e-12 && abs(projected.y) < 1e-12
+        @test -1 < projected.z < 1
+        @test shadow_visibility(sm, p) == 1.0
+    end
+    @test_throws ArgumentError compute_shadow_map(Scene(), light; resolution=typemax(Int))
+    @test_throws ArgumentError compute_shadow_map(Scene(), light;
+                                                  resolution=isqrt(typemax(Int)))
+end
+
 @testset "Point-light shadows cover every direction (cube map)" begin
     # three.js renders point-light shadows into a six-face cube
     # (WebGLShadowMap.js:246-249 WebGLCubeRenderTarget, faces from

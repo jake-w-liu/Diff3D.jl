@@ -312,10 +312,25 @@ function _with_fragment_ops(rt::RenderTarget{T}, ops::_FragmentOps) where {T}
                             ops.polygon_offset, ops.offset_factor, ops.offset_units,
                             scale, ops.alpha_to_coverage, ops.stencil))
     new_state = state === nothing ?
-        _RenderViewState(nothing, Mat4{Float64}(), 0.0, ops) :
-        _RenderViewState{_FragmentOps}(state.model, state.view, state.inv_log_far,
-                                       state.pixel_scale, ops)
+        _fragment_view_state(nothing, Mat4{Float64}(), 0.0, 1.0, ops) :
+        _fragment_view_state(state.model, state.view, state.inv_log_far, state.pixel_scale, ops)
     return RenderTarget{T}(rt.width, rt.height, rt.color, rt.depth, new_state, rt.stencil)
+end
+
+# Adjacent draws (and every band replaying them) often use the same non-default
+# fragment state. Remember one wrapper in the worker's task-local call table.
+# Never change a wrapper in place: an enclosing draw can still be using it.
+function _fragment_view_state(model, view, inv_log_far, pixel_scale, ops)
+    slot = _material_call_slot(Tuple{_RenderViewState{_FragmentOps}})
+    if isdefined(slot, :args)
+        prior = slot.args[1]
+        prior.ops === ops && prior.model === model && prior.view === view &&
+            prior.inv_log_far === inv_log_far && prior.pixel_scale === pixel_scale &&
+            return prior
+    end
+    state = _RenderViewState{_FragmentOps}(model, view, inv_log_far, pixel_scale, ops)
+    slot.args = (state,)
+    return state
 end
 
 @noinline _throw_missing_stencil_buffer() = throw(ArgumentError(
@@ -2074,12 +2089,12 @@ function _render_smooth_mesh_loop!(rt::RenderTarget, geo::BufferGeometry,
     return nothing
 end
 
-# Rows of the view-space depth, clip-space y and clip-space w of a vertex, for
-# `_tri_outside_rows`: the modelview matrix and the projection applied to it.
+# View-space depth, clip-space y and clip-space w for the row-band test.
 struct _RowCull
     z::NTuple{4,Float64}
     y::NTuple{4,Float64}
     w::NTuple{4,Float64}
+    error_scale::Float64
 end
 
 @inline _mat4_row4(m::Mat4, r::Int) =
@@ -2088,7 +2103,14 @@ end
 
 function _RowCull(modelview::Mat4, proj::Mat4)
     mvp = proj * modelview
-    return _RowCull(_mat4_row4(modelview, 3), _mat4_row4(mvp, 2), _mat4_row4(mvp, 4))
+    # The actual vertex path applies modelview then projection. Precombining
+    # them can move vertices many pixels when large coordinates cancel. Bound
+    # the absolute rounding error in either order by the product of the two
+    # matrix norms and the vertex norm, allowing for both four-term dot products.
+    scale = max(1.0, sum(abs, modelview.e)) *
+            max(1.0, sum(abs, _mat4_row4(proj, 2)), sum(abs, _mat4_row4(proj, 4)))
+    return _RowCull(_mat4_row4(modelview, 3), _mat4_row4(mvp, 2), _mat4_row4(mvp, 4),
+                    64eps(Float64) * scale)
 end
 
 @inline _affine_mat4(m::Mat4) =
@@ -2098,26 +2120,27 @@ end
 @inline _row_dot(r::NTuple{4,Float64}, p::Vec3) =
     muladd(r[1], p.x, muladd(r[2], p.y, muladd(r[3], p.z, r[4])))
 
-# Whether triangle `(i1, i2, i3)` covers none of rows `ylo:yhi` (for an affine
-# modelview matrix, which makes `rows` exact up to rounding). The rasterizer
-# visits rows `floor(min sy):ceil(max sy)`; the test keeps two rows of margin,
-# so rounding never drops a triangle that reaches the rows. A triangle crossing
-# the near plane is never skipped, since clipping moves its vertices, nor is one
-# with a non-finite projected vertex (every comparison with NaN is false).
+# Test the expanded band edges directly in clip space. Cull only when all
+# three vertices clear the same edge by more than its rounding uncertainty.
+# Triangles crossing the near plane still need clipping.
 @inline function _tri_outside_rows(geo::BufferGeometry, i1::Int, i2::Int, i3::Int,
                                    rows::_RowCull, near, H::Int, ylo::Int, yhi::Int)
-    top = Float64(ylo - 2)
-    bottom = Float64(yhi + 2)
+    top = 1 - 2.0 * (ylo - 2) / H
+    bottom = 1 - 2.0 * (yhi + 2) / H
+    edge_error = rows.error_scale * (1 + max(abs(top), abs(bottom)))
     above = true
     below = true
     for i in (i1, i2, i3)
         p = get_vertex(geo, i)
-        _row_dot(rows.z, p) <= -near || return false
+        margin = edge_error * (abs(p.x) + abs(p.y) + abs(p.z) + 1.0)
+        z = _row_dot(rows.z, p)
+        isfinite(z) && z < -near - margin || return false
         w = _row_dot(rows.w, p)
-        w > 0 || return false
-        y = (1 - _row_dot(rows.y, p) / w) * 0.5 * H
-        above &= y < top
-        below &= y > bottom
+        isfinite(w) && w > margin || return false
+        y = _row_dot(rows.y, p)
+        isfinite(y) || return false
+        above &= y > top * w + margin
+        below &= y < bottom * w - margin
     end
     return above | below
 end
@@ -3422,7 +3445,7 @@ Empty or fully off-target viewports are skipped.
 """
 function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
                  scissor::Union{Nothing,NTuple{4,Int}}=nothing,
-                 scissor_test::Bool=false, kwargs...)
+                 scissor_test::Bool=false, cache=nothing, kwargs...)
     length(camera.cameras) == length(camera.viewports) ||
         throw(ArgumentError("ArrayCamera cameras and viewports lengths must match"))
     outer_scissor = scissor_test && scissor !== nothing
@@ -3431,6 +3454,7 @@ function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
     else
         clear!(rt, _scene_clear_color(scene))
     end
+    drew_view = false
     for (subcamera, viewport) in zip(camera.cameras, camera.viewports)
         sx, sy, sw, sh = viewport
         sw > 0 && sh > 0 || continue
@@ -3441,7 +3465,13 @@ function render!(rt::RenderTarget, scene::Scene, camera::ArrayCamera;
          _saturating_add_int(sx, sw) > 0 &&
          _saturating_add_int(sy, sh) > 0) || continue
         _render_camera!(rt, scene, subcamera, viewport;
-                        kwargs..., scissor=view_scissor, scissor_test=true)
+                        kwargs..., cache, scissor=view_scissor, scissor_test=true)
+        drew_view = true
+    end
+    # With no active viewport, no subcamera has started a new cache frame.
+    if !drew_view && cache !== nothing
+        _reset_render_cache_without_meshes!(cache)
+        _end_material_frame!(_begin_material_frame!(cache.material_calls))
     end
     return rt
 end

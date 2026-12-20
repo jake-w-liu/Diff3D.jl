@@ -132,6 +132,53 @@ end
     end
 end
 
+@noinline function seed_tiled_workers!(caches)
+    scene = Scene()
+    geometry = PlaneGeometry()
+    for _ in 1:2
+        add!(scene, Mesh(geometry, MeshBasicMaterial(depth_func=:always)))
+    end
+    render_tiled!(RenderTarget(12, 12), scene, PerspectiveCamera(); tiles=2, cache=caches)
+    # Inspect the slots here so the test expression itself cannot keep
+    # their argument vector alive through the collection check.
+    return (WeakRef(scene), WeakRef(geometry)), !isempty(only(caches[1].tiled_worker_calls).slots)
+end
+
+@testset "A smaller tiled frame releases the previous workers' draws" begin
+    if Threads.nthreads() > 1
+        caches = [RenderCache(), RenderCache()]
+        refs, has_draws = seed_tiled_workers!(caches)
+        @test has_draws
+        @test isempty(caches[2].material_calls.slots)
+        idle_generation = caches[2].material_calls.generation
+        render_tiled!(RenderTarget(12, 12), Scene(), PerspectiveCamera(); tiles=1, cache=caches)
+        @test caches[2].material_calls.generation == idle_generation
+        @test isempty(only(caches[1].tiled_worker_calls).slots)
+        collected = GC.@preserve caches lifetime_collected(refs)
+        @test all(collected)
+    end
+end
+
+@testset "Passes without a mesh traversal release previous scene references" begin
+    target = RenderTarget(2, 2)
+    camera = PerspectiveCamera()
+    for (mode, kind) in ((:array, :morph), (:lines, :instance), (:points, :skin),
+                         (:sprites, :transparent))
+        cache = RenderCache()
+        refs = lifetime_seed!(:hard, cache, kind; shadows=true, frustum=true)
+        if mode === :array
+            offscreen = ArrayCamera([camera], [(3, 0, 1, 1)])
+            render!(target, Scene(), offscreen; cache)
+        else
+            draw = mode === :lines ? render_lines! :
+                   mode === :points ? render_points! : render_sprites!
+            draw(target, Scene(), camera; cache)
+        end
+        collected = GC.@preserve cache lifetime_collected(refs)
+        @test all(collected)
+    end
+end
+
 function instance_state_prepare_allocations(states, objects)
     Diff3D._prepare_instanced_material_states!(states, objects)
     return @allocated Diff3D._prepare_instanced_material_states!(states, objects)
@@ -174,6 +221,43 @@ end
         scene_reset_allocations(cache)
         @test scene_reset_allocations(cache) == 0
     end
+end
+
+function repeated_fragment_frame_bytes(target, scene, camera, cache)
+    render!(target, scene, camera; cache)
+    return @allocated render!(target, scene, camera; cache)
+end
+
+@testset "Repeated fragment state reuses storage and tracks changes" begin
+    scene = Scene()
+    camera = PerspectiveCamera()
+    camera.position = Vec3(0.0, 0.0, 2.0)
+    target = RenderTarget(16, 16)
+    cache = RenderCache()
+    geometry = PlaneGeometry()
+    for _ in 1:32
+        add!(scene, Mesh(geometry, MeshBasicMaterial(depth_func=:always)))
+    end
+    repeated_fragment_frame_bytes(target, scene, camera, cache)
+    if Base.JLOptions().opt_level > 0
+        @test repeated_fragment_frame_bytes(target, scene, camera, cache) <= 256
+    end
+    @test all(isone, target.color[8, 8, :])
+    scene.fog = Fog(color=Color3(0.0, 1.0, 0.0), near=0.1, far=1.0)
+    render!(target, scene, camera; cache)
+    @test target.color[8, 8, :] == [0.0, 1.0, 0.0]
+    for mesh in scene.children
+        mesh.material = MeshBasicMaterial(color_write=false)
+    end
+    render!(target, scene, camera; cache)
+    @test all(iszero, target.color)
+    primitives = Scene()
+    add!(primitives, Sprite(SpriteMaterial(depth_func=:always)))
+    render_sprites!(target, primitives, camera; cache)
+    @test any(!iszero, target.color)
+    @test !isempty(cache.material_calls.slots)
+    render_sprites!(target, Scene(), camera; cache)
+    @test isempty(cache.material_calls.slots)
 end
 
 function concurrent_cube_cache_reads(f::F) where {F}

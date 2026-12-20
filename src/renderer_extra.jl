@@ -14,6 +14,7 @@
 end
 
 function tone_map_reinhard(img::AbstractArray)
+    Base.require_one_based_indexing(img)
     out = Array{Float64}(undef, size(img))
     @inbounds for i in eachindex(img)
         out[i] = _tone_map_reinhard_value(img[i])
@@ -39,6 +40,7 @@ end
 end
 
 function tone_map_aces(img::AbstractArray)
+    Base.require_one_based_indexing(img)
     out = Array{Float64}(undef, size(img))
     @inbounds for i in eachindex(img)
         # Clamp unphysical negative radiance to black first (the ACES rational is
@@ -53,6 +55,7 @@ srgb_to_linear(c) = c <= 0.04045 ? c/12.92 : ((c + 0.055)/1.055)^2.4
 
 """Encode a linear-light image to sRGB for display/output."""
 function srgb_encode(img::AbstractArray)
+    Base.require_one_based_indexing(img)
     out = Array{Float64}(undef, size(img))
     @inbounds for i in eachindex(img)
         out[i] = clamp(linear_to_srgb(clamp(Float64(img[i]), 0.0, 1.0)), 0.0, 1.0)
@@ -318,6 +321,7 @@ end
 
 function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int,
                              out_stencil=nothing, stencil=nothing)
+    Base.require_one_based_indexing(out, depth)
     ss > 0 || throw(ArgumentError("depth resolve scale must be positive"))
     Hb, Wb = size(depth)
     (Hb % ss == 0 && Wb % ss == 0) ||
@@ -328,6 +332,7 @@ function _resolve_min_depth!(out::AbstractMatrix, depth::AbstractMatrix, ss::Int
     if out_stencil !== nothing
         stencil !== nothing && size(out_stencil) == (H, W) && size(stencil) == (Hb, Wb) ||
             throw(ArgumentError("stencil dimensions must match the corresponding depth buffers"))
+        Base.require_one_based_indexing(out_stencil, stencil)
     end
     @inbounds for j in 1:W, i in 1:H
         d = eltype(out)(Inf)
@@ -625,6 +630,10 @@ mutable struct RenderCache
     tiled_job_weights::Vector{Int}
     tiled_worker_starts::Vector{Int}
     tiled_steps::Vector{Tuple{UInt8,Int}}
+    # Secondary workers' dispatch arguments belong to the shared scene.
+    # Keeping them on the first cache lets a smaller frame retire them
+    # without touching any cache outside its active prefix.
+    tiled_worker_calls::Vector{_MaterialCallTable}
     # Argument slots of the per-draw material dispatch (`_dispatch_material`),
     # reused by every frame rendered with this cache.
     material_calls::_MaterialCallTable
@@ -654,11 +663,15 @@ function RenderCache()
                 Matrix{Float64}[], IdDict{AbstractLight,ShadowMap}(),
                 Float64[], _TransparentRenderItem[], Mat4{Float64}[],
                 Vec3{Float64}[], _TiledTri[], _TiledAttrTri[], _TiledFlatDraw[],
-                NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[],
+                NTuple{2,Int}[], Int[], Int[], Tuple{UInt8,Int}[], _MaterialCallTable[],
                 _MaterialCallTable(), _SmoothBandScratch[], Threads.Atomic{Int}(0), Any[])
 end
 
-function _reset_render_cache_scene_refs!(cache::RenderCache; keep_band_slots::Bool=false)
+@inline _tiled_worker_calls(shared::RenderCache, worker::Int) =
+    worker == 1 ? shared.material_calls : shared.tiled_worker_calls[worker - 1]
+
+function _reset_render_cache_scene_refs!(cache::RenderCache; keep_band_slots::Bool=false,
+                                         keep_tiled_slots::Bool=false)
     # Render entry points use different subsets of these lists. Release prior
     # scene owners even when the next path does not use that list or feature.
     empty!(cache.meshes)
@@ -681,6 +694,7 @@ function _reset_render_cache_scene_refs!(cache::RenderCache; keep_band_slots::Bo
     isempty(cache.shadow_maps) || empty!(cache.shadow_maps)
     # Draw records reference material planes and textures.
     empty!(cache.tiled_draws)
+    keep_tiled_slots || empty!(cache.tiled_worker_calls)
     # Only render! gives smooth workers a new frame of their own. On a
     # switch to pooled or tiled rendering, retire their previous draw
     # arguments while retaining the numeric scratch and table storage.
@@ -689,6 +703,17 @@ function _reset_render_cache_scene_refs!(cache::RenderCache; keep_band_slots::Bo
             _end_material_frame!(_begin_material_frame!(band.calls))
         end
     end
+    return cache
+end
+
+# The full render paths refresh these owners during mesh preparation. A
+# primitive-only pass, a worker without its own meshes, or an empty array
+# camera skips that step entirely.
+function _reset_render_cache_without_meshes!(cache::RenderCache)
+    _reset_render_cache_scene_refs!(cache)
+    empty!(cache.morph_meshes)
+    empty!(cache.skinned_meshes)
+    empty!(cache.instanced_materials)
     return cache
 end
 
@@ -2252,6 +2277,7 @@ function render_lines!(rt::RenderTarget, scene::AbstractObject3D, camera::Abstra
                        ylo::Int=1, yhi::Int=rt.height,
                        cache::Union{Nothing,RenderCache}=nothing,
                        assume_drawable::Bool=false, logarithmic_depth::Bool=false)
+    cache === nothing || _reset_render_cache_without_meshes!(cache)
     calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
     previous_calls = _begin_material_calls!(calls)
     try
@@ -2930,6 +2956,7 @@ function render_sprites!(rt::RenderTarget, scene::AbstractObject3D, camera::Abst
                          ylo::Int=1, yhi::Int=rt.height,
                          cache::Union{Nothing,RenderCache}=nothing,
                          assume_drawable::Bool=false, logarithmic_depth::Bool=false)
+    cache === nothing || _reset_render_cache_without_meshes!(cache)
     calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
     previous_calls = _begin_material_calls!(calls)
     try
@@ -3190,6 +3217,7 @@ function render_points!(rt::RenderTarget, scene::AbstractObject3D, camera::Abstr
                         ylo::Int=1, yhi::Int=rt.height,
                         cache::Union{Nothing,RenderCache}=nothing,
                         assume_drawable::Bool=false, logarithmic_depth::Bool=false)
+    cache === nothing || _reset_render_cache_without_meshes!(cache)
     calls = cache === nothing ? _MaterialCallTable() : cache.material_calls
     previous_calls = _begin_material_calls!(calls)
     try
@@ -3277,6 +3305,7 @@ srgb_pass(img) = srgb_encode(img)
 @inline _luma(img, i, j) = @inbounds 0.299*img[i,j,1] + 0.587*img[i,j,2] + 0.114*img[i,j,3]
 
 function _rgb_image_size(img::AbstractArray, label::AbstractString)
+    Base.require_one_based_indexing(img)
     (ndims(img) == 3 && size(img, 3) == 3) ||
         throw(ArgumentError("$label expects an H×W×3 image"))
     H, W = size(img, 1), size(img, 2)
@@ -3285,6 +3314,7 @@ function _rgb_image_size(img::AbstractArray, label::AbstractString)
 end
 
 function _check_depth_size(depth::AbstractMatrix, H::Int, W::Int, label::AbstractString)
+    Base.require_one_based_indexing(depth)
     size(depth) == (H, W) || throw(ArgumentError("$label depth dimensions must match image"))
     return nothing
 end
@@ -3635,7 +3665,15 @@ function bokeh_pass(; focus_depth::Real, aperture::Real=0.02, depth::AbstractMat
         out = Array{Float64}(undef, H, W, 3)
         @inbounds for j in 1:W, i in 1:H
             dC = depth[i,j]
-            coc = isfinite(dC) ? abs(Float64(dC) - fd) * ap : Float64(maxr)
+            coc = if isfinite(dC)
+                # Opposite finite depths can overflow their difference before
+                # a small aperture rescales it, even yielding Inf * 0.
+                delta = abs(Float64(dC) - fd)
+                isfinite(delta) ? delta * ap :
+                    iszero(ap) ? 0.0 : abs(Float64(dC)) * ap + abs(fd) * ap
+            else
+                Float64(maxr)
+            end
             # Clamp the float CoC into [0, maxr] BEFORE the Int conversion: a large
             # finite coc (extreme depth or aperture) would overflow round(Int, …).
             r = round(Int, clamp(coc, 0.0, Float64(maxr)))
@@ -4169,7 +4207,7 @@ function _record_tiled_window!(shared::RenderCache, thread_caches::Vector{Render
     else
         # Each iteration owns its cache even if a CPU shader yields.
         Threads.@threads for worker in 1:workers
-            previous_calls = _install_material_calls!(thread_caches[worker].material_calls)
+            previous_calls = _install_material_calls!(_tiled_worker_calls(shared, worker))
             try
                 _record_tiled_jobs!(shared, thread_caches, worker, starts[worker],
                                     starts[worker + 1] - 1, draw_offset, rt, meshes,
@@ -4308,7 +4346,7 @@ function _run_tiled_window_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
     Threads.@threads for cache_idx in 1:thread_count
         first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
         last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
-        previous_calls = _install_material_calls!(thread_caches[cache_idx].material_calls)
+        previous_calls = _install_material_calls!(_tiled_worker_calls(thread_caches[1], cache_idx))
         try
             for t in first_band:last_band
                 _render_tiled_band_steps!(
@@ -4356,7 +4394,7 @@ function _run_tiled_direct_bands!(rt::RenderTarget, H::Int, active_tiles::Int,
     Threads.@threads for cache_idx in 1:thread_count
         first_band = (cache_idx-1)*bands_per_work + min(cache_idx-1, extra_bands) + 1
         last_band = first_band + bands_per_work - 1 + (cache_idx <= extra_bands)
-        previous_calls = _install_material_calls!(thread_caches[cache_idx].material_calls)
+        previous_calls = _install_material_calls!(_tiled_worker_calls(thread_caches[1], cache_idx))
         try
             for t in first_band:last_band
                 _render_tiled_band!(rt, meshes, mesh_worlds, instanced, instanced_worlds,
@@ -4585,26 +4623,10 @@ function _tiled_transparent_wireframe_items!(items::Vector{_TransparentRenderIte
     return items
 end
 
-function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
-                       tiles::Int=max(Threads.nthreads(), 1), shading::Symbol=:flat,
-                       cache::Union{Nothing, Vector{RenderCache}}=nothing,
-                       logarithmic_depth::Bool=false)
-    shading === :flat || throw(ArgumentError("render_tiled! supports only :flat shading"))
-    tiles > 0 || throw(ArgumentError("render_tiled! tiles must be positive"))
+function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCamera,
+                              active_tiles::Int, thread_count::Int, thread_caches,
+                              record::Bool, logarithmic_depth::Bool)
     H = rt.height
-    active_tiles = min(tiles, H)
-    thread_count = min(active_tiles, max(Threads.nthreads(), 1))
-    thread_caches = if cache === nothing
-        [RenderCache() for _ in 1:thread_count]
-    else
-        length(cache) >= thread_count ||
-            throw(ArgumentError("render_tiled! cache must have at least $(thread_count) entries"))
-        for index in 2:thread_count, previous in 1:(index-1)
-            cache[index] === cache[previous] &&
-                throw(ArgumentError("render_tiled! active cache entries must be distinct"))
-        end
-        cache
-    end
     clear!(rt, _scene_clear_color(scene))
     proj = projection_matrix(camera)
     camera_position, camera_target, camera_up = _camera_world_pose(camera)
@@ -4626,16 +4648,10 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
     mesh_worlds = shared_cache.mesh_worlds
     instanced = shared_cache.instanced
     instanced_worlds = shared_cache.instanced_worlds
-    for index in 1:thread_count
-        scratch = thread_caches[index]
-        _reset_render_cache_scene_refs!(scratch)
-        if index > 1
-            # Worker caches own numeric scratch only; the first cache owns the
-            # scene extraction and material states shared by all workers.
-            empty!(scratch.morph_meshes)
-            empty!(scratch.skinned_meshes)
-            empty!(scratch.instanced_materials)
-        end
+    _reset_render_cache_scene_refs!(shared_cache; keep_tiled_slots=true)
+    for index in 2:thread_count
+        scratch = _reset_render_cache_without_meshes!(thread_caches[index])
+        _end_material_frame!(_begin_material_frame!(scratch.material_calls))
     end
     _update_scene_lods!(scene, camera)
     group_orders = _collect_render_drawables_worlds_into!(meshes, mesh_worlds, instanced,
@@ -4657,6 +4673,16 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     Base.inferencebarrier(_check_tiled_fragment_state)(meshes, instanced, rt.stencil !== nothing)
+    # Both record and replay workers can sample the same map. Finish lazy
+    # matrix writes before starting either phase, as in the smooth band pass.
+    if thread_count > 1
+        for mesh in meshes
+            _refresh_material_texture_matrices!(_mesh_material(mesh))
+        end
+        for im in instanced
+            _refresh_material_texture_matrices!(_instanced_material(im))
+        end
+    end
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
         _check_instanced_per_face(_instanced_material(im), "render_tiled!")
@@ -4676,7 +4702,7 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
                                                     instanced, (), group_orders)
     try
         _arm_light_world_cache!(lights)
-        if active_tiles == 1 || cache === nothing
+        if !record
             # Each band rasterizes directly, as `render_pooled!` does. Caches
             # created for this call alone would pay the record storage on every
             # call, so only caller-supplied caches take the recorded path.
@@ -4722,25 +4748,45 @@ function render_tiled!(rt::RenderTarget, scene::Scene, camera::AbstractCamera;
                        tiles::Int=max(Threads.nthreads(), 1), shading::Symbol=:flat,
                        cache::Union{Nothing, Vector{RenderCache}}=nothing,
                        logarithmic_depth::Bool=false)
-    # Every worker cache starts a frame, so each drops the slots this frame does
-    # not use (an idle worker's cache too).
-    calls = cache === nothing || isempty(cache) ? _MaterialCallTable() :
-        cache[1].material_calls
-    if cache !== nothing
-        for entry in cache
-            _begin_material_frame!(entry.material_calls)
+    shading === :flat || throw(ArgumentError("render_tiled! supports only :flat shading"))
+    tiles > 0 || throw(ArgumentError("render_tiled! tiles must be positive"))
+    active_tiles = min(tiles, rt.height)
+    thread_count = min(active_tiles, max(Threads.nthreads(), 1))
+    thread_caches = if cache === nothing
+        [RenderCache() for _ in 1:thread_count]
+    else
+        length(cache) >= thread_count ||
+            throw(ArgumentError("render_tiled! cache must have at least $(thread_count) entries"))
+        for index in 1:thread_count
+            isassigned(cache, index) ||
+                throw(ArgumentError("render_tiled! active cache entries must be initialized"))
+            for previous in 1:(index-1)
+                cache[index] === cache[previous] &&
+                    throw(ArgumentError("render_tiled! active cache entries must be distinct"))
+            end
         end
+        cache
     end
+    shared = thread_caches[1]
+    workers = shared.tiled_worker_calls
+    while length(workers) < thread_count - 1
+        push!(workers, _MaterialCallTable())
+    end
+    # Include previously active workers so the end-of-frame pass empties
+    # their slots even when a narrower frame gives them no work.
+    for table in workers
+        _begin_material_frame!(table)
+    end
+    calls = shared.material_calls
     previous_calls = _begin_material_calls!(calls)
     try
-        return _render_tiled_frame!(rt, scene, camera; tiles=tiles, shading=shading,
-                                    cache=cache, logarithmic_depth=logarithmic_depth)
+        return _render_tiled_frame!(rt, scene, camera, active_tiles, thread_count,
+                                    thread_caches, active_tiles > 1 && cache !== nothing,
+                                    logarithmic_depth)
     finally
         _end_material_calls!(calls, previous_calls)
-        if cache !== nothing
-            for entry in cache
-                _end_material_frame!(entry.material_calls)
-            end
+        for table in workers
+            _end_material_frame!(table)
         end
     end
 end

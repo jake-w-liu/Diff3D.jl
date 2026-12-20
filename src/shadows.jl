@@ -700,8 +700,12 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
 end
 
 # Columns of a light's depth matrix: a point-light cube stores six square faces.
-@inline _shadow_depth_columns(light, res::Int, cube::Bool) =
-    cube && light isa PointLight ? 6res : res
+@inline function _shadow_depth_columns(light, res::Int, cube::Bool)
+    columns = cube && light isa PointLight ?
+        _render_checked_mul(res, 6, "shadow cube width") : res
+    _render_checked_mul(res, columns, "shadow depth element count")
+    return columns
+end
 
 # Rendering every view of the light (one map, or the six cube faces stored side
 # by side in `depth`) behind one call per drawable keeps the cube from
@@ -1147,9 +1151,16 @@ function _compute_shadow_map_from_drawables(meshes, mesh_worlds, instanced,
                            object_casts_shadow(im), instanced) || primitive_caster
     intensity = _light_shadow_intensity(light)
     normal_bias = _light_shadow_normal_bias(light)
-    has_caster ||
+    if !has_caster
+        if point_cube
+            # Preserve the six face cameras even when every texel is empty.
+            # Without casters a unit sphere at the light suffices for the fit.
+            faces = _point_shadow_cube(light, _light_world_position(light), 1.0)
+            return ShadowMap(depth, faces, shadow_bias, pcf, intensity, normal_bias, Val(:cube))
+        end
         return ShadowMap(depth, Mat4{Float64}(), shadow_bias, pcf;
                          intensity=intensity, normal_bias=normal_bias)
+    end
     center, radius = _scene_bounds(meshes, mesh_worlds, instanced, instanced_worlds,
                                    primitives, primitive_worlds, morph_scratch)
     caster_distance = light isa DirectionalLight ? 0.0 :

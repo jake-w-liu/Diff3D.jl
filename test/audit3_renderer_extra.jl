@@ -1,5 +1,31 @@
 using Test, Diff3D, ForwardDiff
 
+struct _OffsetPostFXInput{N} <: AbstractArray{Float64,N} end
+Base.size(::_OffsetPostFXInput{N}) where {N} = ntuple(_ -> 3, N)
+Base.axes(::_OffsetPostFXInput{N}) where {N} = ntuple(_ -> 0:2, N)
+Base.getindex(::_OffsetPostFXInput, indices...) = error("read before validating axes")
+
+@testset "Post-processing checks axes before indexing image and depth" begin
+    offset = _OffsetPostFXInput{3}()
+    image = zeros(3, 3, 3)
+    for operation in (tone_map_reinhard, tone_map_aces, srgb_encode, grayscale_pass)
+        @test_throws ArgumentError operation(offset)
+    end
+    @test_throws ArgumentError downsample(offset, 1)
+    @test_throws ArgumentError bokeh_pass(_OffsetPostFXInput{2}(); focus_depth=0.0)(image)
+end
+
+@testset "Bokeh rescales an overflowing finite depth gap" begin
+    extreme = floatmax(Float64)
+    image = zeros(9, 9, 3)
+    image[5, 5, :] .= 1.0
+    depth = fill(extreme, 9, 9)
+    @test bokeh_pass(depth; focus_depth=-extreme, aperture=0.0)(image) == image
+    actual = bokeh_pass(depth; focus_depth=-extreme, aperture=inv(extreme))(image)
+    reference = bokeh_pass(fill(1.0, 9, 9); focus_depth=-1.0, aperture=1.0)(image)
+    @test actual == reference
+end
+
 # Oracle values below come from a Float64 evaluation of three.js r186
 # src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js run in
 # Node (each operator transcribed from that chunk; GLSL mat3 arguments are

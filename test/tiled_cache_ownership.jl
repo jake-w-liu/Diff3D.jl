@@ -17,6 +17,44 @@ using Test, Diff3D
     one=RenderCache()
     @test render_tiled!(target,scene,camera;cache=[one,one],tiles=1)===target
     @test all(iszero,target.color)
+    slots=Vector{RenderCache}(undef,2)
+    @test_throws ArgumentError render_tiled!(target,scene,camera;cache=slots,tiles=1)
+    slots[1]=one
+    @test render_tiled!(target,scene,camera;cache=slots,tiles=1)===target
+    @test !isassigned(slots,2)
+    # A populated idle slot may be owned by a different caller. Neither it
+    # nor a duplicate of the first cache should advance another frame.
+    idle=RenderCache()
+    generation=one.material_calls.generation
+    render_tiled!(target,scene,camera;cache=[one,idle,one],tiles=1)
+    @test idle.material_calls.generation==0
+    @test one.material_calls.generation==generation+1
+end
+
+@testset "Tiled workers see current UV matrices before drawing" begin
+    if Threads.nthreads()>1
+        tex=Texture(fill(0.4,2,2,3))
+        tex.rotation=0.2
+        calls=Threads.Atomic{Int}(0)
+        stale=Threads.Atomic{Int}(0)
+        # The sole recorded flat job runs before the textured smooth bands.
+        # The bands must have no lazy writes left to race over.
+        function inspect_uv(normal,view_dir,position,uniforms)
+            Threads.atomic_add!(calls,1)
+            tex.matrix_cache_key==Diff3D._texture_matrix_key(tex) ||
+                Threads.atomic_add!(stale,1)
+            return Color3(1.0,0.0,0.0)
+        end
+        scene=Scene()
+        add!(scene,Mesh(PlaneGeometry(),ShaderMaterial(program=inspect_uv)))
+        add!(scene,Mesh(PlaneGeometry(),MeshBasicMaterial(map=tex);flat_shading=false))
+        camera=PerspectiveCamera()
+        camera.position=Vec3(0.0,0.0,2.0)
+        render_tiled!(RenderTarget(32,48),scene,camera;tiles=2,
+                      cache=[RenderCache(),RenderCache()])
+        @test calls[]>0
+        @test stale[]==0
+    end
 end
 
 function yielding_tile_color(normal,view_dir,position,uniforms)

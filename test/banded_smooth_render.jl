@@ -73,3 +73,35 @@ end
     serial = render!(RenderTarget(64, 64), scene, camera; shading=:smooth, threaded=false)
     @test banded.color == serial.color && banded.depth == serial.depth
 end
+
+@testset "Band and scissor culling survive a cancelling translation" begin
+    # In view space the triangle spans y = -2 to +2 exactly. Applying the
+    # projection before cancelling the translation can move it by many rows.
+    y = 1e16
+    positions = [-0.7, y-2, 0.0, 0.7, y-2, 0.0, 0.0, y+2, 0.0]
+    geometry = BufferGeometry(positions, Float64[], Float64[], [1, 2, 3], 3, 1)
+    mesh = Mesh(geometry, MeshBasicMaterial(side=:double))
+    mesh.position = Vec3(0.0, -y, 0.0)
+    scene = Scene()
+    add!(scene, mesh)
+    for scale in (2.1, 7.5)
+        camera = OrthographicCamera(left=-1.0, right=1.0, bottom=-scale, top=scale,
+                                    near=0.1, far=10.0)
+        camera.position = Vec3(0.0, 0.0, 2.0)
+        serial = render!(RenderTarget(64, 128), scene, camera;
+                         shading=:smooth, threaded=false, frustum_cull=false)
+        @test any(isfinite, serial.depth)
+        banded = render!(RenderTarget(64, 128), scene, camera;
+                         shading=:smooth, threaded=true, frustum_cull=false)
+        @test banded.depth == serial.depth
+        @test banded.color == serial.color
+        # Exercise the same cull on a single Julia thread.
+        cropped = RenderTarget(64, 128)
+        for top in 0:16:112
+            render!(cropped, scene, camera; shading=:smooth, threaded=false,
+                    frustum_cull=false, scissor=(0, top, 64, 16), scissor_test=true)
+        end
+        @test cropped.depth == serial.depth
+        @test cropped.color == serial.color
+    end
+end

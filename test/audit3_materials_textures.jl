@@ -1,5 +1,14 @@
 using Test, Diff3D, ForwardDiff
 
+@testset "Large integer texture footprints select the coarsest mip" begin
+    texture = Texture(zeros(4, 4, 3); min_filter=:linear_mipmap_linear,
+                      mipmaps=[ones(2, 2, 3), fill(0.75, 1, 1, 3)])
+    for span in (typemax(Int), typemin(Int), typemax(UInt), typemin(Int32))
+        @test sample_texture_auto(texture, 0.5, 0.5, span).r == 0.75
+        @test sample_texture_aniso(texture, 0.5, 0.5, span, span).r == 0.75
+    end
+end
+
 # Reference NEAREST texel lookup from GLES 3.0 §3.8.10 (the sampling rule of
 # WebGL 2, which three.js r186 targets): i = wrap(floor(s * W)),
 # j = wrap(floor(t * H)), with j counted from the bottom image row because
