@@ -1108,6 +1108,30 @@ function _mat4_determinant_affine(m::Mat4)
            n13 * (n21 * n32 - n22 * n31)
 end
 
+# Only finite columns can trigger the singular fallback. Non-finite entries
+# should propagate through the arithmetic, even if the orientation is unknown.
+@inline _mat4_finite_linear(e) =
+    all(i -> isfinite(_primal_value(e[i])), (1, 2, 3, 5, 6, 7, 9, 10, 11))
+
+# Keep the usual reciprocal multiply, except where the reciprocal would
+# overflow or a subnormal length would lose the column's direction.
+@inline function _mat4_unit_column(x, y, z, scale)
+    if _normal_length_needs_scaling(scale)
+        v = normalize(Vec3(x, y, z))
+        return scale < 0 ? -v : v
+    end
+    factor = one(scale) / scale
+    return Vec3(x * factor, y * factor, z * factor)
+end
+
+function _mat4_remove_scale(e, sx, sy, sz)
+    a = _mat4_unit_column(e[1], e[2], e[3], sx)
+    b = _mat4_unit_column(e[5], e[6], e[7], sy)
+    c = _mat4_unit_column(e[9], e[10], e[11], sz)
+    z = zero(a.x)
+    return Mat4((a.x, a.y, a.z, z, b.x, b.y, b.z, z, c.x, c.y, c.z, z, z, z, z, one(z)))
+end
+
 """
     mat4_decompose(m) -> (position, quaternion, scale)
 
@@ -1121,22 +1145,19 @@ function mat4_decompose(m::Mat4)
     position = Vec3(e[13], e[14], e[15])
     # three.js r186 Matrix4.decompose (src/math/Matrix4.js:1079) tests the
     # affine 3×3 determinant, so a projective bottom row cannot flip or zero it.
-    det = _mat4_determinant_affine(m)
-    if iszero(det)
+    # The determinant itself may underflow or overflow for an invertible TRS.
+    orientation = _mat4_linear_orientation_sign(m)
+    if iszero(orientation) && _mat4_finite_linear(e)
         # Divide so integer input yields the floating type of the general path.
-        o = one(det) / one(det)
-        z = zero(det) / one(det)
+        o = one(e[1]) / one(e[1])
+        z = zero(o)
         return position, Quaternion(z, z, z, o), Vec3(o, o, o)
     end
     sx = _norm3(e[1], e[2], e[3])
     sy = _norm3(e[5], e[6], e[7])
     sz = _norm3(e[9], e[10], e[11])
-    det < 0 && (sx = -sx)
-    ix, iy, iz = 1 / sx, 1 / sy, 1 / sz
-    rotation = Mat4((e[1] * ix, e[2] * ix, e[3] * ix, zero(ix),
-                     e[5] * iy, e[6] * iy, e[7] * iy, zero(ix),
-                     e[9] * iz, e[10] * iz, e[11] * iz, zero(ix),
-                     zero(ix), zero(ix), zero(ix), one(ix)))
+    orientation < 0 && (sx = -sx)
+    rotation = _mat4_remove_scale(e, sx, sy, sz)
     return position, quat_from_rotation_matrix(rotation), Vec3(sx, sy, sz)
 end
 
@@ -2698,19 +2719,13 @@ function mat4_extract_rotation(m::Mat4)
     e = m.e
     # three.js Matrix4.extractRotation returns the identity when
     # determinantAffine() === 0 (src/math/Matrix4.js:289-295).
-    if iszero(_primal_value(_mat4_determinant_affine(m)))
+    if iszero(_mat4_linear_orientation_sign(m)) && _mat4_finite_linear(e)
         z = zero(one(e[1]) / one(e[1]))
         l = one(z)
         return Mat4((l, z, z, z, z, l, z, z, z, z, l, z, z, z, z, l))
     end
-    sx = one(e[1]) / _mat4_linear_column_norm(m, 1)
-    sy = one(e[1]) / _mat4_linear_column_norm(m, 2)
-    sz = one(e[1]) / _mat4_linear_column_norm(m, 3)
-    z = zero(sx)
-    return Mat4((e[1] * sx, e[2] * sx, e[3] * sx, z,
-                 e[5] * sy, e[6] * sy, e[7] * sy, z,
-                 e[9] * sz, e[10] * sz, e[11] * sz, z,
-                 z, z, z, one(sx)))
+    return _mat4_remove_scale(e, _mat4_linear_column_norm(m, 1),
+                              _mat4_linear_column_norm(m, 2), _mat4_linear_column_norm(m, 3))
 end
 
 """

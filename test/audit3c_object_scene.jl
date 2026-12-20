@@ -134,6 +134,30 @@ end
     @test lod_select(lod, 2) === newcomer
 end
 
+@testset "attach! commits the local pose only if linking succeeds" begin
+    for redirect in (false, true)
+        parent, destination, other = Group(), Group(), Group()
+        child = Object3D()
+        child.position = Vec3(2.0, 0.0, 0.0)
+        destination.position = Vec3(9.0, 0.0, 0.0)
+        destination.rotation = Euler(0.0, 0.5, 0.0)
+        destination.scale = Vec3(2.0, 2.0, 2.0)
+        add!(parent, child)
+        pose = (child.position, child.rotation, child.scale)
+        if redirect
+            add_event_listener!(parent, :childremoved, event -> add!(other, event.child))
+            @test_throws ArgumentError attach!(destination, child)
+            @test child.parent === other
+        else
+            add_event_listener!(child, :removed, _ -> error("removal failed"))
+            @test_throws "removal failed" attach!(destination, child)
+            @test child.parent === nothing
+        end
+        @test isempty(destination.children)
+        @test (child.position, child.rotation, child.scale) == pose
+    end
+end
+
 const _OS_MINI_FBX = """
 ; FBX 7.4.0 project file
 FBXHeaderExtension:  {

@@ -7,6 +7,24 @@ using Test, Diff3D, ForwardDiff
 _audit3_quat_vector(q::Quaternion) = (q.x, q.y, q.z, q.w)
 _audit3_vec_vector(v::Vec3) = (v.x, v.y, v.z)
 
+@testset "Affine decomposition retains extreme scales and reflections" begin
+    for s in (1e-310, 1e-160, 1e160)
+        m = mat4_scaling(-s, s, s)
+        p, q, scale = @inferred mat4_decompose(m)
+        @test scale == Vec3(-s, s, s)
+        @test mat4_compose(p, q, scale) == m
+        @test mat4_extract_rotation(m) == mat4_scaling(-1, 1, 1)
+        @test mat4_decompose(mat4_scaling(0.0, s, s))[3] == Vec3(1.0, 1.0, 1.0)
+    end
+    for s in (1e-160, 1e160)
+        parent, child = Group(), Object3D()
+        parent.scale = Vec3(s, s, s)
+        parent.rotation = Euler(0.2, -0.7, 0.3)
+        attach!(parent, child)
+        @test collect(compute_world_matrix(child).e) ≈ collect(Mat4().e)
+    end
+end
+
 @testset "audit3 math-core: mat4_decompose ignores the projective bottom row" begin
     # three.js Matrix4.decompose (src/math/Matrix4.js:1079) uses
     # determinantAffine(), the upper-left 3x3 determinant, for both the

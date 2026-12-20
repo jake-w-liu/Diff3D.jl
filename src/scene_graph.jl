@@ -1683,10 +1683,13 @@ again after decomposition, as in [`apply_matrix4!`](@ref).
 """
 function attach!(parent::AbstractObject3D, child::AbstractObject3D)
     position, rotation, scale = _attached_object_trs(parent, child)
+    # A removal callback may throw or move the child elsewhere. Commit the
+    # new local transform only after linking, before notifying addition listeners.
+    linked = _link_child!(parent, child)
     child.position = position
     child.rotation = rotation
     child.scale = scale
-    add!(parent, child)
+    linked && _emit_child_added!(parent, child)
     return parent
 end
 
@@ -1695,8 +1698,7 @@ function _attached_object_trs(parent::AbstractObject3D, child::AbstractObject3D)
     _validate_object_transform(child)
     old_parent = get_parent(child)
     parent_world = compute_world_matrix(parent)
-    determinant = mat4_determinant(parent_world)
-    isfinite(determinant) && !iszero(determinant) ||
+    !iszero(_mat4_linear_orientation_sign(parent_world)) ||
         throw(ArgumentError("attach! parent world matrix must be invertible"))
     to_new = mat4_inverse(parent_world)
     old_parent === nothing || (to_new = to_new * compute_world_matrix(old_parent))
