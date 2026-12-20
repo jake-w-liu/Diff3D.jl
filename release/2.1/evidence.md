@@ -1,54 +1,111 @@
 # Diff3D 2.1 release evidence
 
-This file records observed results for the 2.1.0 candidate. A planned command
-is not a passed check; results still to come are marked *pending*.
+## Native tests and integration
+
+The Windows x86-64 run used [`310173c`](https://github.com/jake-w-liu/Diff3D.jl/commit/310173c8440e5bf0444c35b73b3a5959354bae07),
+Julia 1.13.5 and ForwardDiff 1.5.1. The tests used the extra glTF, VRML and
+LDraw models from three.js r186. The suite checks the files against its
+fixture hashes.
+
+- All six optimized shards passed with allocation checks enabled.
+  `test/check_shards.py` verified that the six reports cover all 602 test
+  units exactly once. There were 201,304 passing assertions and four
+  skips for specific macOS font files.
+- The four-thread run passed 163 assertions in `tiled_cache_ownership.jl`,
+  `render_cache_lifetimes.jl` and `banded_smooth_render.jl`. This included
+  serial image comparisons, error propagation and collection of the old
+  scene when switching from threaded rendering to pooled or tiled rendering.
+- The installed package passed 38 checks in a temporary consumer environment.
+  Chromium, Firefox and WebKit rendered the exported triangle with center
+  RGBA (51, 102, 153, 255) and an opaque black corner.
+- Documenter built the manual with exported-name checks, doctests and
+  warnings treated as errors.
+- On ForwardDiff 1.4.6, eight edge-gradient checks initially returned NaN
+  for subnormal softness. After the fix all 20 checks passed on that
+  version, including both windings and whole-image derivatives. The VRML
+  test also distinguishes a missing image from a present unsupported GIF.
+
+The [release workflow](https://github.com/jake-w-liu/Diff3D.jl/actions/workflows/release-validation.yml)
+checks all 18 native shard reports across Linux, macOS and Windows. It also
+checks installed consumers, the pinned three.js comparison and the 108
+registered examples in Chromium, Firefox and WebKit on Linux.
 
 ## Compressed glTF assets
 
-The Draco and Basis Universal decoders (`src/draco.jl`,
-`src/basis_universal.jl`) were compared with the WebAssembly decoders three.js
-r186 ships (`examples/jsm/libs/draco`, `examples/jsm/libs/basis`), run under
-Node 24:
+The reference decoders came from three.js r186
+([`9b4a2ac`](https://github.com/mrdoob/three.js/tree/9b4a2ac29c63ccb43fd51c5661f2f873ac2c39b8/examples/jsm/libs))
+and ran under Node 24.21.0. The broader comparison used external files
+and generated test data. A smaller set is checked into the package.
 
-- Draco: 422 files, 0 differences in point counts, face indices, attribute
-  headers or attribute values (compared as 32-bit floats, signed zeros
-  included). 26 files come from `google/draco` and three.js, with bitstreams 1.1
-  to 2.3; 396 were made with the `draco3d` encoder at speeds 0 to 10 in both
-  mesh encodings and both point cloud encodings, with attribute seams, open and
-  non-manifold meshes, integer attributes and several quantizations.
-- Basis Universal: 72 files, 212 images, 0 differing bytes against the RGBA32
-  target. They cover ETC1S and UASTC with and without alpha, mip chains, sizes
-  that are not multiples of four, and 1024 random blocks for each of the 19
-  UASTC modes.
-- `test/compressed_assets.jl` keeps 13 Draco and 4 Basis files with the SHA-256
-  of the reference output, and decodes 40 corrupted variants of each, which
-  raise `ArgumentError` or `ErrorException` and nothing else.
-- Public loaders: `CarbonFrameBike.glb` (314 Draco primitives, 11 KTX2 images),
-  `coffeemat.glb`, `facecap.glb`, `Box_Draco.glb` and `BoxMetaDraco.gltf` load,
-  and every Draco primitive's bounds match its accessor's `min` and `max`.
+- Draco matched on 422 files. Comparisons covered point counts, face indices,
+  attribute headers and Float32 attribute values including signed zero. There
+  were 26 models from google/draco and three.js, plus 396 generated files
+  across encoder speeds 0–10, mesh and point cloud modes, seams, open and
+  non-manifold meshes, integer attributes and multiple quantization settings.
+- Basis Universal matched the RGBA32 reference for all 212 images in 72 files,
+  including ETC1S, UASTC, alpha, partial blocks and mip chains. The corpus
+  includes 1,024 random blocks for each of the 19 UASTC modes. A separate
+  public-loader comparison passed 712 checks on the same files, accounting
+  for the texture coordinate convention.
+- The public loaders passed 325 additional checks on `CarbonFrameBike.glb`,
+  `coffeemat.glb`, `facecap.glb`, `Box_Draco.glb`, `BoxMetaDraco.gltf` and
+  two KTX2 textures. The 316 Draco primitive bounds matched their accessor
+  bounds within 0.2% of the longest box dimension.
+- [Compressed asset tests](../../test/compressed_assets.jl) retain 13 Draco
+  and four Basis files with reference SHA-256 digests. Of 680 mutations,
+  some still decode. No mutation raised an exception outside
+  `ArgumentError` and `ErrorException`.
 
-Not covered by a reference file: the Draco texture-coordinate and
-multi-parallelogram schemes of bitstreams before 2.2 beyond what the samples
-above use.
+The samples do not establish coverage of every pre-2.2 Draco texture-coordinate
+or multi-parallelogram predictor. See the [format limits](../../docs/src/compatibility.md)
+for unsupported inputs.
 
 ## Browser export
 
-Headless Chromium (SwiftShader) on Windows showed the expected pixels and no
-console error for `ShaderMaterial` uniforms, textures and custom attributes, an
-additive clip, and per-axis normal scales against equivalent normal maps. The
-`user_content` fixture of `test/browser_rendering.py` keeps these checks and adds
-instanced shaders, displaced morphed and skinned meshes and recovery from a lost
-context: *pending*.
+The full local rendering run passed 76 cases in Chromium 153.0.8010.12
+with Playwright 1.63.0 and SwiftShader on Windows. It covered instancing
+fallback, animated transforms, displaced skins and morphs, shadows and
+context restoration. The `user_content` fixture also passed in Firefox
+and WebKit. It checks custom shader inputs, per-axis normal scales,
+isolation of animated cases, additive clips and recovery from a context lost
+during shader setup. One Windows WebKit run missed repeated context-loss
+events. A separate three-cycle probe and the full fixture rerun passed.
 
-`test/web_posed_animation.jl` runs the exported player's functions under Node
-and compares additive clips with `AnimationActionMixer` to 1e-9.
+[Player tests](../../test/web_posed_animation.jl) ran the exported JavaScript
+under Node and compared additive playback with Julia's `AnimationActionMixer`.
 
-## Suite
+## Measurements
 
-- Full optimized suite, Windows x86_64, Julia 1.13.5, six shards: *pending*.
-- Release validation workflow (Linux, macOS, Windows; Chromium, Firefox,
-  WebKit; installed consumers; pinned three.js comparison): *pending*.
+Decoder tests ran sequentially on an Intel Core Ultra 7 265K with one Julia
+thread and no other Diff3D job running. Other applications shared the machine.
+Times are the minimum of repeated warmed calls over four seconds per file.
+They exclude reading files and converting textures into Julia Float64 arrays.
+Julia allocation figures count bytes per warmed call in decimal MB.
 
-## Decoder timings
+| Input | Julia ms | Julia MB | WebAssembly ms |
+| --- | ---: | ---: | ---: |
+| three.js `bunny.drc` | 2.798 | 5.20 | 3.376 |
+| Draco `bunny_gltf.drc` | 11.732 | 12.64 | 11.929 |
+| Draco `car.drc` | 0.015 | 0.09 | 0.066 |
+| ETC1S 512×512 | 0.614 | 1.01 | 0.968 |
+| UASTC 512×512 | 1.856 | 1.05 | 1.681 |
 
-*Pending*: measured with no other Diff3D process running.
+The WebAssembly mesh timings stop before copying attributes to JavaScript.
+The texture timings include the first mip level only. ETC1S produced RGB
+in Julia and RGBA in WebAssembly. These measurements describe the specific
+decoder calls and do not predict end-to-end loading time.
+
+Separate warmed probes during the audit measured the following changes.
+
+- Flattening 6,000 `Vec3` shader uniforms went from 433 MB to 0.42 MB allocated.
+- Displacing 66,049 vertices went from 11.63 MB to 1.59 MB allocated with
+  bounds checks enabled. The output positions still need their own buffer.
+- The median of 50 calls to decode the 512×512 UASTC sample to RGBA fell
+  from 2.745 ms to 1.904 ms. The original and revised decoders returned
+  identical bytes.
+
+The [pinned comparison](../../benchmarks/threejs/README.md) passed in both
+execution orders on the clean Windows checkout with Node 24.21.0, three.js
+0.186.0, esbuild 0.28.2 and Chromium. The summary verified 42 raw files and
+covered 32 numerical records and 18 browser comparisons. These local checks
+use different runtime versions from the Linux comparison workflow.
