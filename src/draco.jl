@@ -1956,6 +1956,7 @@ function _gltf_draco_buffers(gltf, buffers::AbstractVector)
     meshes = get(gltf, "meshes", nothing)
     meshes isa AbstractVector || return buffers
     out = nothing
+    nviews = naccessors = 0
     cache = Dict{Int,_DracoGeometry}()
     for (i, mesh) in enumerate(meshes)
         mesh isa AbstractDict || continue
@@ -1968,38 +1969,62 @@ function _gltf_draco_buffers(gltf, buffers::AbstractVector)
             what = "meshes[$(i - 1)].primitives[$(j - 1)].extensions"
             definition = _gltf_object(extensions[_GLTF_DRACO_EXTENSION], what, _GLTF_DRACO_EXTENSION)
             what = "$what.$_GLTF_DRACO_EXTENSION"
-            out === nothing && (out = AbstractVector{UInt8}[b for b in buffers])
-            primitives[j] = _gltf_draco_primitive!(gltf, out, cache, primitive, definition, what)
+            if out === nothing
+                out = AbstractVector{UInt8}[b for b in buffers]
+                # A source index must never resolve to a view or accessor appended by decoding.
+                nviews = length(_gltf_list(gltf, "bufferViews"))
+                naccessors = length(_gltf_list(gltf, "accessors"))
+            end
+            primitives[j] = _gltf_draco_primitive!(gltf, out, cache, primitive, definition,
+                                                   what, nviews, naccessors)
         end
     end
     return out === nothing ? buffers : out
 end
 
 function _gltf_draco_primitive!(gltf, buffers::Vector{AbstractVector{UInt8}},
-                                cache::Dict{Int,_DracoGeometry}, primitive, definition, what)
+                                cache::Dict{Int,_DracoGeometry}, primitive, definition, what,
+                                nviews::Int, naccessors::Int)
     view_index = _gltf_checked_index(_gltf_required(definition, "bufferView", what),
-                                     length(_gltf_list(gltf, "bufferViews")), "Draco bufferView")
+                                     nviews, "Draco bufferView")
     geometry = get!(cache, view_index) do
         _draco_decode(_gltf_buffer_view_bytes(gltf, buffers, view_index, "glTF Draco bufferView"))
     end
     ids = _gltf_object(_gltf_required(definition, "attributes", what), what, "attributes")
     accessors = _gltf_list(gltf, "accessors")
+    mode = _gltf_checked_integer(get(primitive, "mode", 4), "primitive mode")
+    (isempty(geometry.faces) ? mode == 0 : mode in (4, 5)) ||
+        error("glTF primitive mode $mode does not match the Draco geometry")
+    if haskey(primitive, "indices")
+        index = _gltf_checked_index(primitive["indices"], naccessors, "primitive indices accessor")
+        source = _gltf_entry(accessors, index, "accessors")
+        _, count = _gltf_indices_header(source, "accessors[$index]")
+        # A strip's index count may differ from the expanded triangle list.
+        mode == 4 && count != length(geometry.faces) &&
+            error("glTF indices accessor count $count does not match the $(length(geometry.faces)) Draco indices")
+    end
     attributes = Dict{String,Any}(_gltf_object(_gltf_required(primitive, "attributes", what),
                                                what, "attributes"))
     for (name, raw_id) in ids
-        haskey(attributes, name) || continue
+        haskey(attributes, name) || error("glTF $what has no accessor for Draco attribute $name")
         id = _gltf_checked_nonnegative_integer(raw_id, "Draco attribute id")
         k = findfirst(a -> a.unique_id == id, geometry.attributes)
         k === nothing && error("glTF $what has no Draco attribute $id for $name")
         a = geometry.attributes[k]
-        index = _gltf_checked_index(attributes[name], length(accessors), "$name accessor")
+        index = _gltf_checked_index(attributes[name], naccessors, "$name accessor")
         source = _gltf_entry(accessors, index, "accessors")
         label = "accessors[$index]"
         type = _gltf_string(_gltf_required(source, "type", label), label, "type")
         get(_GLTF_COMP_SIZE, type, 0) == a.ncomp ||
             error("glTF $label type $type does not match the $(a.ncomp) components of its Draco attribute")
-        T = _GLTF_DRACO_COMPONENT_TYPES[_gltf_checked_component_type(
-            _gltf_required(source, "componentType", label), "Draco $name accessor")]
+        count = _gltf_checked_nonnegative_integer(_gltf_required(source, "count", label),
+                                                  "Draco $name accessor count")
+        count == geometry.npoints ||
+            error("glTF $label count $count does not match the $(geometry.npoints) Draco points")
+        ctype = _gltf_checked_component_type(_gltf_required(source, "componentType", label),
+                                              "Draco $name accessor")
+        T = get(_GLTF_DRACO_COMPONENT_TYPES, ctype, nothing)
+        T === nothing && error("glTF $label componentType $ctype is not supported for Draco")
         values = _gltf_draco_convert(T, _draco_point_values(a, geometry.npoints), a.normalized, name)
         attributes[name] = _gltf_draco_accessor!(gltf, buffers, source, values, geometry.npoints)
     end

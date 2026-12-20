@@ -51,6 +51,34 @@ end
     @test size(load_ktx2(path)) == (64, 64, 3) && length(texture.mipmaps) == 6
     @test texture.colorspace === :srgb && texture.min_filter === :linear_mipmap_linear
     @test size(load_ktx2(joinpath(_COMPRESSED, "etc1s_alpha_37x21.ktx2"))) == (21, 37, 4)
+    # The same luminance and alpha blocks with a UASTC RRRG descriptor.
+    # The three.js transcoder returns identical RGBA32 bytes for both tags.
+    name = "uastc_gray_37x21.ktx2"
+    bytes = read(joinpath(_COMPRESSED, name))
+    dfd = Diff3D._rd_le32(bytes, 49)
+    bytes[dfd + 32] = 5
+    @test bytes2hex(sha256(_basis_reference_bytes(bytes))) == _COMPRESSED_REFERENCE[name]
+end
+
+@testset "Basis Universal header and descriptor validation" begin
+    for name in ("uastc_gray_37x21.ktx2", "etc1s_alpha_37x21.ktx2")
+        bytes = read(joinpath(_COMPRESSED, name))
+        dfd = Diff3D._rd_le32(bytes, 49)
+        for (i, value, msg) in ((17, 2, "typeSize"), (dfd + 1, 8, "descriptor size"),
+                                (dfd + 11, 8, "descriptor size"), (dfd + 15, 0, "transfer function"))
+            bad = copy(bytes)
+            bad[i] = value
+            @test_throws msg Diff3D._decode_ktx2(bad)
+        end
+        bad = copy(bytes)
+        bad[81:88] .= 0
+        @test_throws "level 0 data range" Diff3D._decode_ktx2(bad)
+        if startswith(name, "etc1s")
+            bad = copy(bytes)
+            bad[97] = 7
+            @test_throws "uncompressedByteLength" Diff3D._decode_ktx2(bad)
+        end
+    end
 end
 
 # A glTF document whose only primitive is the Draco file `name`.
@@ -85,6 +113,16 @@ end
         position = g.attributes[findfirst(a -> a.type == 0, g.attributes)]
         @test geometry.positions == Diff3D._draco_point_values(position, g.npoints)
         @test length(geometry.normals) == 3 * g.npoints && length(geometry.uvs) == 2 * g.npoints
+        # Decoding a compressed attribute still requires a valid glTF accessor.
+        for (from, to, msg) in (
+                ("\"componentType\":5126", "\"componentType\":9999", "componentType 9999"),
+                ("\"count\":$(g.npoints)", "\"count\":1", "count 1"),
+                ("\"indices\":3", "\"indices\":99", "indices accessor"),
+                ("\"count\":$(length(g.faces))", "\"count\":1", "indices accessor count"),
+                ("\"indices\":3", "\"mode\":1,\"indices\":3", "primitive mode 1"))
+            write(path, replace(text, from => to; count=1))
+            @test_throws msg load_gltf(path)
+        end
         # The compressed attribute must exist and match its accessor.
         for (from, to) in (r"(KHR_draco_mesh_compression\":\{\"bufferView\":0,\"attributes\":\{\"\w+\":)\d+" => s"\g<1>77",
                            "\"bufferView\":0,\"attributes\"" => "\"bufferView\":9,\"attributes\"",
@@ -92,6 +130,28 @@ end
             write(path, replace(text, from => to; count=1))
             @test_throws Union{ArgumentError,ErrorException} load_gltf(path)
         end
+    end
+end
+
+@testset "glTF KHR_texture_basisu retains the authored mip chain" begin
+    mktempdir() do dir
+        path = joinpath(dir, "textured.gltf")
+        image = joinpath(_COMPRESSED, "etc1s_gradient_64x64.ktx2")
+        _, mesh = _draco_gltf("torus_eb_s6_q11.drc")
+        # KHR_texture_basisu wins over the fallback, and the default sampler
+        # must use the stored levels instead of averaging the base image.
+        defs = """"images":[{"uri":"unused.png"},{"uri":"data:image/ktx2;base64,$(base64encode(read(image)))"}],
+                  "textures":[{"source":0,"extensions":{"KHR_texture_basisu":{"source":1}}}],
+                  "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"""
+        write(path, replace(mesh, "\"meshes\":" => defs * "\"meshes\":",
+                            "\"primitives\":[{" => "\"primitives\":[{\"material\":0,"))
+        meshes = Mesh[]
+        traverse(load_gltf(path), o -> o isa Mesh && push!(meshes, o))
+        tex = only(meshes).material.map
+        reference = TextureLoader(image)
+        @test tex.data == reference.data
+        @test tex.min_filter === :linear_mipmap_linear
+        @test all(isequal.(tex.mipmaps, reference.mipmaps))
     end
 end
 

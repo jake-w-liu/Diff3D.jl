@@ -495,6 +495,13 @@ const _UASTC_RANGE_BASE = ntuple(r -> !haskey(_UASTC_RANGE_TABLE, r) ? 0 :
 @inline _uastc_bits(block::UInt128, at::Int, n::Int) =
     Int((block >> at) % UInt64 & ((UInt64(1) << n) - UInt64(1)))
 
+# ASTC interpolates 16-bit endpoints obtained by replicating each byte.
+@inline function _uastc_channel(ends, offset, w)
+    @inbounds low = UInt32(ends[offset + 1])
+    @inbounds high = UInt32(ends[offset + 2])
+    return ((low * (0x00000040 - w) + high * w) * 0x00000101 + 0x00000020) >> 14
+end
+
 # unpack_uastc: the 16 RGBA pixels of one block, as little-endian words in raster order.
 function _uastc_block!(pixels::Vector{UInt32}, ends::Vector{Int}, block::UInt128)
     mode = Int(_UASTC_MODES[_uastc_bits(block, 0, 7) + 1])
@@ -535,7 +542,7 @@ function _uastc_block!(pixels::Vector{UInt32}, ends::Vector{Int}, block::UInt128
             packed = _uastc_bits(block, at, width)
             at += width
             for _ in 1:n
-                packed, high = divrem(packed, base)
+                packed, high = base == 3 ? divrem(packed, 3) : divrem(packed, 5)
                 ends[i += 1] = high << bits
             end
         end
@@ -559,23 +566,24 @@ function _uastc_block!(pixels::Vector{UInt32}, ends::Vector{Int}, block::UInt128
             at += n
         end
         first_value = 2 * comps * Int((pattern.subsets >> (2i)) & 3)
-        color = comps == 3 ? 0xff000000 : 0x00000000
-        for c in 0:(comps - 1)
-            # A luminance-alpha block holds L and A.
-            channel = comps == 2 && c == 1 ? 3 : c
-            w = channel == second && planes == 2 ? w2 : w1
-            low = UInt32(ends[first_value + 2c + 1]) * 0x00000101
-            high = UInt32(ends[first_value + 2c + 2]) * 0x00000101
-            v = ((low * (0x00000040 - w) + high * w + 0x00000020) >> 14) & 0x000000ff
-            color |= comps == 2 && c == 0 ? v * 0x00010101 : v << (8channel)
+        r = _uastc_channel(ends, first_value, second == 0 ? w2 : w1)
+        if comps == 2
+            # Luminance-alpha stores a single endpoint pair for RGB.
+            a = _uastc_channel(ends, first_value + 2, w2)
+            pixels[i + 1] = r * 0x00010101 | (a << 24)
+        else
+            g = _uastc_channel(ends, first_value + 2, second == 1 ? w2 : w1)
+            b = _uastc_channel(ends, first_value + 4, second == 2 ? w2 : w1)
+            a = comps == 3 ? 0x000000ff : _uastc_channel(ends, first_value + 6, second == 3 ? w2 : w1)
+            pixels[i + 1] = r | (g << 8) | (b << 16) | (a << 24)
         end
-        pixels[i + 1] = color
     end
     return nothing
 end
 
 # An image of UASTC blocks in raster order at byte `start`, as `channels` bytes per pixel.
 function _basis_uastc_image(d::Vector{UInt8}, start::Int, w::Int, h::Int, channels::Int)
+    channels in (3, 4) || _basis_error("expected RGB or RGBA output")
     bw, bh = (w + 3) ÷ 4, (h + 3) ÷ 4
     (start >= 0 && 16 * bw * bh <= length(d) - start) || _basis_error("data is truncated")
     out = Vector{UInt8}(undef, channels * w * h)
@@ -591,9 +599,10 @@ function _basis_uastc_image(d::Vector{UInt8}, start::Int, w::Int, h::Int, channe
         @inbounds for y in 0:(min(4, h - 4by) - 1), x in 0:(min(4, w - 4bx) - 1)
             color = pixels[4y + x + 1]
             to = channels * ((4by + y) * w + 4bx + x)
-            for c in 1:channels
-                out[to + c] = (color >> (8 * (c - 1))) % UInt8
-            end
+            out[to + 1] = color % UInt8
+            out[to + 2] = (color >> 8) % UInt8
+            out[to + 3] = (color >> 16) % UInt8
+            channels == 4 && (out[to + 4] = (color >> 24) % UInt8)
         end
     end
     return out

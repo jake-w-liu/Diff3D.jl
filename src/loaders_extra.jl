@@ -1131,7 +1131,10 @@ function _ktx2_decode(bytes::AbstractVector{UInt8}, all_levels::Bool)
     # KTX 2.0 supercompressionScheme values: 0 none, 1 BasisLZ, 2 Zstandard, 3 ZLIB.
     superScheme in (0, 1, 2, 3) ||
         error("KTX2 supercompression scheme $superScheme is not supported; only none (0), BasisLZ (1), Zstandard (2) and ZLIB (3) are implemented")
-    vkFormat == 0 && return _ktx2_decode_basis(Vector{UInt8}(bytes), all_levels)
+    if vkFormat == 0
+        typeSize == 1 || error("KTX2 typeSize must be 1 for vkFormat 0")
+        return _ktx2_decode_basis(convert(Vector{UInt8}, bytes), all_levels)
+    end
     superScheme == 1 &&
         error("KTX2 BasisLZ supercompression needs vkFormat 0, got $vkFormat")
     haskey(_KTX2_VKFORMATS, vkFormat) ||
@@ -1238,14 +1241,18 @@ end
 # basic descriptor block): :etc1s or :uastc, whether it holds alpha, and its color space.
 function _ktx2_basis_format(bytes::AbstractVector{UInt8})
     offset, len = _rd_le32(bytes, 49), _rd_le32(bytes, 53)
-    (len >= 44 && offset <= length(bytes) && len <= length(bytes) - offset) ||
+    (len >= 44 && 80 <= offset <= length(bytes) && len <= length(bytes) - offset) ||
         error("KTX2 data format descriptor is truncated")
     model = Int(bytes[offset + 13])
-    samples = (_rd_le16(bytes, offset + 11) - 24) ÷ 16
+    blocksize = _rd_le16(bytes, offset + 11)
+    (_rd_le32(bytes, offset + 1) == len && blocksize in (40, 56) && blocksize + 4 == len) ||
+        error("KTX2 Basis data format descriptor size is invalid")
     channel = Int(bytes[offset + 32] & 0x0f)
+    bytes[offset + 15] in (0x01, 0x02) || error("KTX2 Basis transfer function is invalid")
     colorspace = bytes[offset + 15] == 0x02 ? :srgb : :linear
-    model == 163 && return :etc1s, samples >= 2, colorspace
-    model == 166 && return :uastc, channel == 3, colorspace
+    model == 163 && return :etc1s, blocksize == 56, colorspace
+    # Both RGBA (3) and RRRG (5) store data in the transcoder's alpha channel.
+    model == 166 && return :uastc, channel in (3, 5), colorspace
     error("KTX2 vkFormat 0 color model $model is not supported; only Basis Universal ETC1S (163) and UASTC LDR 4x4 (166) are implemented")
 end
 
@@ -1281,8 +1288,10 @@ function _ktx2_decode_basis(bytes::Vector{UInt8}, all_levels::Bool)
     for level in 0:(nlevels - 1)
         w, h = max(1, width >> level), max(1, height >> level)
         offset, len, full = ntuple(i -> _rd_le64(bytes, 81 + 24 * level + 8 * (i - 1)), 3)
-        (0 <= offset <= length(bytes) && 0 <= len <= length(bytes) - offset) ||
+        (80 + 24nlevels <= offset <= length(bytes) && 0 < len <= length(bytes) - offset) ||
             error("KTX2 level $level data range exceeds the file length $(length(bytes))")
+        kind === :etc1s && full != 0 &&
+            error("KTX2 BasisLZ level $level uncompressedByteLength must be 0")
         expected = 16 * cld(w, 4) * cld(h, 4)
         kind === :etc1s || (scheme == 0 ? len : full) == expected ||
             error("KTX2 level $level holds $(scheme == 0 ? len : full) bytes, expected $expected for $(w)x$(h) UASTC pixels")
@@ -1298,7 +1307,7 @@ function _ktx2_decode_basis(bytes::Vector{UInt8}, all_levels::Bool)
                    _zlib_inflate(stream, expected, nothing)
             length(data) == expected ||
                 error("KTX2 level $level decodes to $(length(data)) bytes, expected $expected")
-            _basis_uastc_image(Vector{UInt8}(data), 0, w, h, channels)
+            _basis_uastc_image(data, 0, w, h, channels)
         end
         push!(images, _ktx2_level_image(pixels, 0, w, h, channels, :unorm8, 1, flips...))
     end
@@ -1471,7 +1480,8 @@ end
 """Load a PNG, JPEG/JPG, or KTX2 image (see [`load_ktx2`]) into a [`Texture`].
 
 PNG and JPEG textures default to sRGB. KTX2 textures infer linear or sRGB from
-their Vulkan format. Single-channel and two-channel KTX2 images are expanded
+their Vulkan format or the Basis data format descriptor. Single-channel and
+two-channel KTX2 images are expanded
 to RGB using Vulkan's zero defaults for missing color components, and
 `KTXswizzle` component mappings are honored. An explicit `colorspace` keyword
 overrides the default.
@@ -1486,10 +1496,10 @@ without `KTXorientation` upside down relative to three.js.
 
 A KTX2 mip chain (`levelCount` above 1) becomes the texture's `mipmaps` (the
 levels after the base, as three.js `KTX2Loader` gives them in
-`texture.mipmaps`), unless a `mipmaps` keyword is given, and is sampled as
-`KTX2Loader` sets up an uncompressed texture: `min_filter=:nearest_mipmap_nearest`
-and `mag_filter=:nearest` (`filter=:nearest`), unless a `filter`, `min_filter`
-or `mag_filter` keyword is given, which then sets the filters as for
+`texture.mipmaps`), unless a `mipmaps` keyword is given. Basis textures use
+`min_filter=:linear_mipmap_linear` and `mag_filter=:linear`. Uncompressed textures
+use `min_filter=:nearest_mipmap_nearest` and `mag_filter=:nearest` (`filter=:nearest`).
+A `filter`, `min_filter` or `mag_filter` keyword sets the filters as for
 [`Texture`](@ref). A single-level KTX2 texture keeps the `Texture` default
 bilinear filter of Diff3D 2.0, where `KTX2Loader` uses `NearestFilter`.
 The levels are read by [`sample_texture_lod`](@ref),
@@ -14565,7 +14575,7 @@ function _gltf_texture(gltf, buffers, dir::String, texinfo; colorspace::Symbol=:
             -scale.x*sine, scale.y*cosine, offset.y,
             0.0, 0.0, 1.0))
     end
-    _gltf_uses_mipmaps(min_filter) && generate_mipmaps!(tex)
+    isempty(tex.mipmaps) && _gltf_uses_mipmaps(min_filter) && generate_mipmaps!(tex)
     texture_cache !== nothing && (texture_cache[cache_key] = tex)
     return tex
 end
@@ -15053,12 +15063,7 @@ function _gltf_checked_accessor_index(gltf, raw, label::String)
                                          "$label accessor")
 end
 
-function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int)
-    accessors = _gltf_list(gltf, "accessors")
-    0 <= accessor_index < length(accessors) ||
-        error("glTF primitive indices accessor index $accessor_index out of bounds")
-    acc = _gltf_entry(accessors, accessor_index, "accessors")
-    what = "accessors[$accessor_index]"
+function _gltf_indices_header(acc, what)
     _gltf_required(acc, "type", what) == "SCALAR" ||
         error("glTF primitive indices accessor must be SCALAR")
     ctype::Int = _gltf_checked_component_type(_gltf_required(acc, "componentType", what),
@@ -15073,6 +15078,16 @@ function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int
                                                   "primitive indices accessor count")
     _checked_mul_int(count, sizeof(Int), "glTF primitive indices output byte size")
     _gltf_check_accessor_allocation(count, 1, _gltf_component_bytes(ctype), what)
+    return ctype, count
+end
+
+function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int)
+    accessors = _gltf_list(gltf, "accessors")
+    0 <= accessor_index < length(accessors) ||
+        error("glTF primitive indices accessor index $accessor_index out of bounds")
+    acc = _gltf_entry(accessors, accessor_index, "accessors")
+    what = "accessors[$accessor_index]"
+    ctype, count = _gltf_indices_header(acc, what)
     dense_payload = haskey(acc, "bufferView")
     dense_layout = if dense_payload
         _gltf_accessor_buffer_layout(
