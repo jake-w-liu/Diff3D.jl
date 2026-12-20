@@ -92,12 +92,14 @@ function _max_face_vertex_index(faces)
 end
 
 """
-    vertex_render_fn(faces, face_colors, vp, W, H; sigma, gamma)
+    vertex_render_fn(faces, face_colors, vp, W, H; sigma, gamma, bg, workspace)
 
 Return a closure `p -> image` where `p` is a flat vector of vertex positions
 `[x1,y1,z1, x2,...]`. Differentiable w.r.t. `p` (vertex-position gradients).
-Pass `workspace=SoftRenderWorkspace{T}()` or `workspace=:auto` only when the
-returned image may be overwritten by the next closure call.
+The one-based input must contain three coordinates per vertex through the
+largest face index. Keep the topology fixed. Pass `workspace=:auto` to reuse
+an image matching the promoted rendering type, or supply a matching
+`SoftRenderWorkspace{T}()`. The next call may overwrite the returned image.
 """
 function vertex_render_fn(faces, face_colors, vp::Mat4, W::Int, H::Int;
                           sigma=1.0, gamma=1.0, bg=Color3(0.0,0.0,0.0),
@@ -105,45 +107,54 @@ function vertex_render_fn(faces, face_colors, vp::Mat4, W::Int, H::Int;
     expected_vertices = _max_face_vertex_index(faces)
     length(face_colors) == length(faces) ||
         throw(ArgumentError("vertex_render_fn face_colors length must match faces length"))
-    expected_params = 3 * expected_vertices
+    expected_params = _render_checked_mul(3, expected_vertices, "vertex_render_fn parameter count")
     workspace_cache = Ref{Any}(nothing)
     return function (p)
         length(p) == expected_params ||
             throw(ArgumentError("vertex_render_fn parameter length must be 3 * maximum face index ($expected_params); got $(length(p))"))
+        Base.require_one_based_indexing(p)
         T = eltype(p)
         verts = _FlatVec3Params{T,typeof(p)}(p, expected_vertices)
-        cols = _promote_color_source(face_colors, T)
         cfg = SoftRasterizerConfig(sigma=sigma, gamma=gamma, bg_color=bg)
-        soft_render(verts, faces, cols, _promote_mat4(vp, T), W, H, cfg;
-                    workspace=_render_workspace_for_type(workspace, workspace_cache, T))
+        R = promote_type(T, typeof(cfg.sigma))
+        cols = _promote_color_source(face_colors, R)
+        soft_render(verts, faces, cols, _promote_mat4(vp, R), W, H, cfg;
+                    workspace=_render_workspace_for_type(workspace, workspace_cache, R))
     end
 end
 
 """
-    color_render_fn(vertices, faces, vp, W, H; sigma, gamma)
+    color_render_fn(vertices, faces, vp, W, H; sigma, gamma, bg, workspace)
 
 Return a closure `p -> image` where `p` is a flat vector of per-face RGB colors
 `[r1,g1,b1, r2,...]`. Differentiable w.r.t. `p` (a differentiable texture/colour
 field over the surface).
-Pass `workspace=SoftRenderWorkspace{T}()` or `workspace=:auto` only when the
-returned image may be overwritten by the next closure call.
+The one-based input must contain three values for each original face. Keep
+the topology fixed. Pass `workspace=:auto` to reuse an image matching the
+promoted rendering type, or supply a matching `SoftRenderWorkspace{T}()`.
+The next call may overwrite the returned image.
 """
 function color_render_fn(vertices, faces, vp::Mat4, W::Int, H::Int;
                          sigma=1.0, gamma=1.0, bg=Color3(0.0,0.0,0.0),
                          workspace=nothing)
     _max_face_vertex_index(faces) <= length(vertices) ||
         throw(ArgumentError("color_render_fn faces must reference vertices"))
-    expected_params = 3 * length(faces)
+    n_faces = length(faces)
+    expected_params = _render_checked_mul(3, n_faces, "color_render_fn parameter count")
     workspace_cache = Ref{Any}(nothing)
     return function (p)
         length(p) == expected_params ||
             throw(ArgumentError("color_render_fn parameter length must be 3 * number of faces ($expected_params); got $(length(p))"))
+        Base.require_one_based_indexing(p)
+        # The flat view must match the checked parameter count even if the
+        # caller has resized the original face vector since construction.
         T = eltype(p)
-        cols = _FlatColorParams{T,typeof(p)}(p, length(faces))
-        verts = _promote_vec3_source(vertices, T)
+        cols = _FlatColorParams{T,typeof(p)}(p, n_faces)
         cfg = SoftRasterizerConfig(sigma=sigma, gamma=gamma, bg_color=bg)
-        soft_render(verts, faces, cols, _promote_mat4(vp, T), W, H, cfg;
-                    workspace=_render_workspace_for_type(workspace, workspace_cache, T))
+        R = promote_type(T, typeof(cfg.sigma))
+        verts = _promote_vec3_source(vertices, R)
+        soft_render(verts, faces, cols, _promote_mat4(vp, R), W, H, cfg;
+                    workspace=_render_workspace_for_type(workspace, workspace_cache, R))
     end
 end
 
@@ -1183,3 +1194,83 @@ loss_l1(image::Array{S,3}, target::Array{ADVar,3}) where {S<:_ADPlainScalar} =
     _ad_image_loss(image, target, false)
 loss_l1(image::Array{ADVar,3}, target::Array{ADVar,3}) =
     _ad_image_loss(image, target, false)
+
+# An overlapping SSIM window reads each pixel twice. Recording all those
+# operations on the reverse tape can consume more memory than the image by
+# several orders of magnitude. Accumulate the two partial images once and
+# snapshot the input nodes, since a later render can reuse either array.
+struct _ADSSIMPullback{I,T}
+    image::I
+    target::T
+    windows::Int
+    output::Int
+end
+
+@inline _ad_ssim_input(::Nothing, values) = nothing
+@inline _ad_ssim_input(partials, values) = (partials, _ad_loss_nodes(values))
+
+function (pullback::_ADSSIMPullback)(tape::Vector{ADVar}, range::_ADRangeState)
+    seed = _ad_adjoint(range, tape[pullback.output])
+    iszero(seed) && return nothing
+    scale = _ad_divided(seed, Float64(pullback.windows))
+    for input in (pullback.image, pullback.target)
+        input === nothing && continue
+        partials, nodes = input
+        @inbounds for k in eachindex(nodes)
+            _ad_add_adjoint!(range, nodes[k], _ad_times(scale, partials[k]))
+        end
+    end
+    return nothing
+end
+
+# Keep ample exponent headroom for products, ratios and their derivatives
+# in Float64. Outside this range retain the general, range-aware tape path.
+@inline _ad_ssim_ordinary(x) = iszero(x) || floatmin(Float32) <= abs(x) <= floatmax(Float32)
+
+function _ad_ssim_loss(image::Array{T,3}, target::Array{S,3}, hw, C1, C2) where {T,S}
+    _ad_ssim_ordinary(C1) && _ad_ssim_ordinary(C2) || return nothing
+    x = _ad_loss_primal(image)
+    y = image === target ? x : _ad_loss_primal(target)
+    all(_ad_ssim_ordinary, x) && all(_ad_ssim_ordinary, y) || return nothing
+    H, W, C = size(x)
+    n = (2hw + 1)^2
+    count = (H - 2hw) * (W - 2hw) * C
+    recording = _ad_recording()
+    gx = recording && T === ADVar ? zeros(Float64, size(x)) : nothing
+    gy = recording && S === ADVar ? zeros(Float64, size(y)) : nothing
+    total = 0.0
+    for c in 1:C, j in (hw + 1):(W - hw)
+        column = 0.0
+        for i in (hw + 1):(H - hw)
+            (; x0, y0, dp, dm, p, m, lp, lm, sp, sm) =
+                _ssim_centered_moments(x, y, i, j, c, hw, C1, C2)
+            column += _ssim_loss(lp, lm, sp, sm)
+            recording || continue
+
+            # Loss = 1 - L*S, with L = (lp-lm)/(lp+lm) and S analogously.
+            # Differentiate in the x+y and x-y coordinates. The means have
+            # derivative 1/n and the sample variances 2*(z-mean(z))/(n-1).
+            l, s = lp + lm, sp + sm
+            mean_factor = -4 * ((sp - sm) / s) / l / n
+            var_factor = -4 * ((lp - lm) / l) / s / (n - 1)
+            mean_p, mean_m = mean_factor * (lm / l) * p, -mean_factor * (lp / l) * m
+            var_p, var_m = var_factor * (sm / s), -var_factor * (sp / s)
+            @inbounds for col in (j - hw):(j + hw), row in (i - hw):(i + hw)
+                dx = Float64(x[row, col, c]) - Float64(x0)
+                dy = Float64(y[row, col, c]) - Float64(y0)
+                plus = mean_p + var_p * ((dx + dy) - dp)
+                minus = mean_m + var_m * ((dx - dy) - dm)
+                gx === nothing || (gx[row, col, c] += plus + minus)
+                gy === nothing || (gy[row, col, c] += plus - minus)
+            end
+        end
+        total += column
+    end
+    output = _ad_dependent_leaf(total / count)
+    if recording
+        _ad_record_pullback!(_ADSSIMPullback(
+            _ad_ssim_input(gx, image), _ad_ssim_input(gy, target),
+            count, length(_ad_tape_stack()[end])))
+    end
+    return output
+end

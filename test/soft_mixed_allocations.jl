@@ -2,6 +2,33 @@ using Test
 using Diff3D
 using ForwardDiff
 
+@testset "Parameter views respect promotion and fixed topology" begin
+    positions = Float32[-0.6, -0.5, 0, 0.5, -0.4, 0, 0.1, 0.6, 0]
+    vertices = [Vec3(Float64.(positions[i:i+2])...) for i in 1:3:9]
+    colors = [Color3(0.8, 0.2, 0.1)]
+    rgb = Float32[0.8, 0.2, 0.1]
+    faces = [(1, 2, 3)]
+    for (make, args, params) in ((vertex_render_fn, (faces, colors), positions),
+                                 (color_render_fn, (vertices, faces), rgb))
+        render = make(args..., Mat4(), 8, 8; workspace=:auto)
+        reference = make(args..., Mat4(), 8, 8)
+        image = render(params)
+        @test eltype(image) === Float64
+        @test image == reference(Float64.(params))
+        @test image === render(params)
+        gradient = ForwardDiff.gradient(p -> sum(render(p)), params)
+        @test all(isfinite, gradient)
+        @test gradient ≈ ForwardDiff.gradient(p -> sum(reference(p)), Float64.(params)) rtol=1e-6
+        @test render(params) == reference(params)
+    end
+    render = color_render_fn(vertices, faces, Mat4(), 8, 8)
+    push!(faces, (3, 1, 2))
+    @test_throws ArgumentError render(Float64.(rgb))
+    empty!(faces)
+    @test_throws ArgumentError render(Float64.(rgb))
+    @test_throws ArgumentError vertex_render_fn([(1, 2, typemax(Int))], colors, Mat4(), 8, 8)
+end
+
 function mixed_soft_allocations(vertices, faces, colors, view_projection, config, workspace)
     soft_render(vertices, faces, colors, view_projection, 2, 2, config; workspace)
     return @allocated soft_render(vertices, faces, colors, view_projection, 2, 2, config; workspace)

@@ -131,6 +131,10 @@ With several Julia threads, at least 1024 windows and an isbits accumulator
 (`Float32`, `Float64`, ForwardDiff duals), windows are evaluated in parallel
 and summed in the serial order, so the result does not depend on the thread
 count. That path stores one partial sum per window column and channel.
+
+For floating-point images with fixed floating-point stabilizers and ordinary
+pixel magnitudes, reverse mode accumulates gradients in image-sized buffers.
+Differentiated stabilizers and extreme values use the scalar tape.
 """
 function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
                    window_size=7, C1=0.01^2, C2=0.03^2) where {T, S}
@@ -142,12 +146,18 @@ function loss_ssim(image::Array{T, 3}, target::Array{S, 3};
     C2 = _checked_ssim_constant(C2, "C2")
     R = promote_type(Float32, float(promote_type(T, S, typeof(C1), typeof(C2))))
     A = _loss_computation_type(R)
-    C1 = convert(A, C1)
-    C2 = convert(A, C2)
     if min(H, W) < window_size
         throw(ArgumentError("loss_ssim: image of size $(H)x$(W) is smaller than the SSIM window (window_size=$(window_size))"))
     end
     hw = Int(window_size) ÷ 2
+    if A === ADVar && (T === ADVar || S === ADVar) &&
+       T <: Union{ADVar,Base.IEEEFloat} && S <: Union{ADVar,Base.IEEEFloat} &&
+       C1 isa Base.IEEEFloat && C2 isa Base.IEEEFloat
+        result = _ad_ssim_loss(image, target, hw, Float64(C1), Float64(C2))
+        result === nothing || return result
+    end
+    C1 = convert(A, C1)
+    C2 = convert(A, C2)
     constant_scales = (sqrt(C1), sqrt(C2))
     windows_i = (hw + 1):(H - hw)
     windows_j = (hw + 1):(W - hw)
@@ -211,7 +221,7 @@ end
 # each image's own center sample. That keeps the variance accurate
 # for a small signal on a large constant background. Use a second pass
 # for the centered variances to avoid subtracting nearly equal squares.
-function _ssim_centered_window(image, target, i, j, c, hw, C1::R, C2::R) where {R}
+function _ssim_centered_moments(image, target, i, j, c, hw, C1::R, C2::R) where {R}
     rows = (i - hw):(i + hw)
     cols = (j - hw):(j + hw)
     n = length(rows) * length(cols)
@@ -237,8 +247,14 @@ function _ssim_centered_window(image, target, i, j, c, hw, C1::R, C2::R) where {
             vm += ((dx - dy) - dm)^2
         end
     end
-    lp, lm = (p0 + dp)^2 + 2C1, (m0 + dm)^2
+    p, m = p0 + dp, m0 + dm
+    lp, lm = p^2 + 2C1, m^2
     sp, sm = vp / (n - 1) + 2C2, vm / (n - 1)
+    return (; x0, y0, dp, dm, p, m, lp, lm, sp, sm)
+end
+
+function _ssim_centered_window(image, target, i, j, c, hw, C1, C2)
+    (; lp, lm, sp, sm) = _ssim_centered_moments(image, target, i, j, c, hw, C1, C2)
     # If any intermediate exceeded Float64 range, use the scaled path.
     isfinite(_primal_value(lp) + _primal_value(lm) + _primal_value(sp) + _primal_value(sm)) ||
         return nothing

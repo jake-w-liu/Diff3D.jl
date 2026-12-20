@@ -410,6 +410,45 @@ end
     end
 end
 
+function audit_ssim_reverse_bytes(image, target)
+    objective(p) = loss_ssim(reshape(p, size(image)), target)
+    params = vec(image)
+    reverse_gradient(objective, params)
+    return @allocated reverse_gradient(objective, params)
+end
+
+@testset "Reverse SSIM reuses contributions across overlapping windows" begin
+    x = reshape(sin.(0.17 .* (1:126)), 7, 9, 2)
+    y = reshape(cos.(0.31 .* (1:126)), size(x))
+    p = [0.2, 0.5, 0.4]
+    for k in (3, 5, 7), active in (:image, :target, :both)
+        objective = q -> begin
+            a = active === :target ? x : x .* q[1] .+ q[3]
+            b = active === :image ? y : y .* q[2] .- q[3]
+            loss_ssim(a, b; window_size=k, C1=0.003, C2=0.005)
+        end
+        value, grad = reverse_value_gradient(objective, p)
+        @test value == objective(p)
+        @test grad ≈ ForwardDiff.gradient(objective, p) rtol=1e-10 atol=1e-12
+        @test grad ≈ numerical_gradient(objective, p) rtol=1e-6 atol=1e-8
+    end
+    function reused(q)
+        a = x .* q[1]
+        first = loss_ssim(a, y) + loss_ssim(a, a)
+        a .= q[2] .* y
+        return first + q[3] * loss_ssim(x, a)
+    end
+    @test reverse_gradient(reused, p) ≈ ForwardDiff.gradient(reused, p)
+    # Active stabilizers must retain their own derivatives.
+    tuned(q) = loss_ssim(x .* q[1], y; C1=q[2], C2=q[3])
+    @test reverse_gradient(tuned, p) ≈ ForwardDiff.gradient(tuned, p)
+    if Base.JLOptions().opt_level > 0
+        # Recording the scalar operations in every window used over 19 MB.
+        image = reshape(sin.(1:768), 16, 16, 3)
+        @test audit_ssim_reverse_bytes(image, cos.(image)) < 512_000
+    end
+end
+
 @testset "Task-local scratch slots are private to the loaded module" begin
     # Simulate the bindings left by a separately loaded copy of the package.
     # The dynamic scope restores any prior bindings even if a test fails.
