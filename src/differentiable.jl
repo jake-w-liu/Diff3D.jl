@@ -1059,14 +1059,24 @@ function _soft_ad_effective_pixel_pullback!(acc, scalars, faces, xs,
     return nothing
 end
 
+@inline _soft_depends(x::Real) = x isa ADVar && x.dep
+@inline _soft_depends(c::Color3{ADVar}) = c.r.dep || c.g.dep || c.b.dep
+@inline _soft_depends(p::Vec3{ADVar}) = p.x.dep || p.y.dep || p.z.dep
+@inline _soft_depends(t::_SoftScreenTriangle{ADVar}) =
+    _soft_depends(t.s1) || _soft_depends(t.s2) || _soft_depends(t.s3) ||
+    _soft_depends(t.color) || t.depth.dep || t.area.dep || t.logit.dep
+
 function _soft_render_screen(::Type{ADVar}, screen_tris, n_screen_tris::Int,
                              W::Int, H::Int, σ, γ, bg::Color3{ADVar}, eps::ADVar,
                              use_relative_depth::Bool, workspace)
-    recording = _ad_recording()
+    active = _soft_depends(σ) || _soft_depends(γ) || eps.dep || _soft_depends(bg)
     primal = Vector{_SoftScreenTriangle{Float64}}(undef, n_screen_tris)
     @inbounds for fi in 1:n_screen_tris
         primal[fi] = _soft_primal_triangle(screen_tris[fi])
+        active = active || _soft_depends(screen_tris[fi])
     end
+    recording = active && _ad_recording()
+    leaf = active ? _ad_dependent_leaf : _ad_constant
     tiles = n_screen_tris <= _SOFT_DIRECT_SCAN_MAX ? nothing :
         _soft_build_tiles(primal, n_screen_tris, W, H, nothing)
     # Recorded before the image leaves so the sweep reaches it after the pullback.
@@ -1091,9 +1101,9 @@ function _soft_render_screen(::Type{ADVar}, screen_tris, n_screen_tris::Int,
             n_screen_tris, W, H, σ_value, γ_value, bg_value, eps_value,
             use_relative_depth, background_value, 0.0, zero_color)
         @inbounds for py in 1:H, px in 1:W
-            image[py, px, 1] = _ad_dependent_leaf(values[py, px, 1])
-            image[py, px, 2] = _ad_dependent_leaf(values[py, px, 2])
-            image[py, px, 3] = _ad_dependent_leaf(values[py, px, 3])
+            image[py, px, 1] = leaf(values[py, px, 1])
+            image[py, px, 2] = leaf(values[py, px, 2])
+            image[py, px, 3] = leaf(values[py, px, 3])
         end
     else
         for py in 1:H
@@ -1102,9 +1112,9 @@ function _soft_render_screen(::Type{ADVar}, screen_tris, n_screen_tris::Int,
                     _soft_pixel_center(Float64, px), _soft_pixel_center(Float64, py),
                     σ_value, γ_value, bg_value, eps_value, use_relative_depth,
                     background_value, 0.0, zero_color)
-                image[py, px, 1] = _ad_dependent_leaf(color.r)
-                image[py, px, 2] = _ad_dependent_leaf(color.g)
-                image[py, px, 3] = _ad_dependent_leaf(color.b)
+                image[py, px, 1] = leaf(color.r)
+                image[py, px, 2] = leaf(color.g)
+                image[py, px, 3] = leaf(color.b)
             end
         end
     end
@@ -1159,12 +1169,16 @@ end
 @inline _ad_loss_primal(values::Array) = values
 @inline _ad_loss_nodes(values::Array{ADVar,3}) = vec(copy(values))
 @inline _ad_loss_nodes(::Array) = nothing
+@inline _ad_loss_active(values::Array{ADVar,3}) = any(v -> v.dep, values)
+@inline _ad_loss_active(::Array) = false
 
 function _ad_image_loss(image::Array, target::Array, squared::Bool)
     image_values = _ad_loss_primal(image)
     target_values = image === target ? image_values : _ad_loss_primal(target)
     value = squared ? loss_mse(image_values, target_values) :
         loss_l1(image_values, target_values)
+    # A constant ADVar image must keep iszero/isone branch semantics.
+    _ad_loss_active(image) || _ad_loss_active(target) || return _ad_constant(value)
     output = _ad_dependent_leaf(Float64(value))
     if _ad_recording()
         # At least one input holds ADVar nodes. Its private primal copy is
@@ -1235,9 +1249,11 @@ function _ad_ssim_loss(image::Array{T,3}, target::Array{S,3}, hw, C1, C2) where 
     H, W, C = size(x)
     n = (2hw + 1)^2
     count = (H - 2hw) * (W - 2hw) * C
-    recording = _ad_recording()
-    gx = recording && T === ADVar ? zeros(Float64, size(x)) : nothing
-    gy = recording && S === ADVar ? zeros(Float64, size(y)) : nothing
+    active_x = _ad_loss_active(image)
+    active_y = _ad_loss_active(target)
+    recording = _ad_recording() && (active_x || active_y)
+    gx = recording && active_x ? zeros(Float64, size(x)) : nothing
+    gy = recording && active_y ? zeros(Float64, size(y)) : nothing
     total = 0.0
     for c in 1:C, j in (hw + 1):(W - hw)
         column = 0.0
@@ -1266,6 +1282,7 @@ function _ad_ssim_loss(image::Array{T,3}, target::Array{S,3}, hw, C1, C2) where 
         end
         total += column
     end
+    active_x || active_y || return _ad_constant(total / count)
     output = _ad_dependent_leaf(total / count)
     if recording
         _ad_record_pullback!(_ADSSIMPullback(

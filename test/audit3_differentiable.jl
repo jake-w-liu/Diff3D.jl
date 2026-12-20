@@ -410,6 +410,23 @@ end
     end
 end
 
+@testset "Fused operations distinguish constants from active zeros" begin
+    ones_ad = fill(ADVar(1.), 3, 3, 1)
+    plain = ones(3, 3, 1)
+    for f in (loss_mse, loss_l1, (a, b) -> loss_ssim(a, b; window_size=3))
+        @test iszero(f(ones_ad, plain)) && iszero(f(plain, ones_ad))
+        @test reverse_value_gradient(p -> iszero(f(ones_ad, plain)) ? p[1] : 2p[1],
+                                     [3.]) == (3., [1.])
+        @test reverse_gradient(p -> iszero(f(fill(p[1], 3, 3, 1), plain)) ?
+                                   2p[1] : p[1], [1.]) == [1.]
+    end
+    vertices = [Vec3(-0.6,-0.5,0.), Vec3(0.6,-0.5,0.), Vec3(0.,0.6,0.)]
+    render = color_render_fn(vertices, [(1,2,3)], Mat4(), 4, 4)
+    @test all(iszero, render(fill(ADVar(0.), 3)))
+    @test reverse_gradient(p -> sum(render(p)), zeros(3)) ≈
+          ForwardDiff.gradient(p -> sum(render(p)), zeros(3))
+end
+
 function audit_ssim_reverse_bytes(image, target)
     objective(p) = loss_ssim(reshape(p, size(image)), target)
     params = vec(image)
