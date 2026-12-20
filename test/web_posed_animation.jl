@@ -77,7 +77,8 @@ const _POSED_ADDITIVE = ["quatMul", "orderedClips", "offsetAnim", "cameraAnimVal
       glossinessFromShininess=noop, shininessFromGlossiness=noop, M4={ident:()=>null,trs:()=>null,mul:()=>null};
     const o={id:$(mesh.id),opacity:0.5,basePosition:[1,2,3],baseEuler:[0,0,0],baseScale:[1,1.5,2],baseQuaternion:[0,0,0,1],visibilityStates:[],materialAnimated:true};
     const resetRenderableAnim=x=>{ x.opacity=0.5; }, objectById=new Map([[o.id,[o]]]), morphById=new Map(), lightById=new Map(), cameraById=new Map(), nodeById=new Map(), visibilityById=new Map();
-    const c={materialAnimationMarked:true,animations:[$json],objects:[o]};
+    const c={materialAnimationMarked:true,animations:[$json],objects:[o],
+      animationTargets:{objectById,morphById,lightById,cameraById,nodeById,visibilityById}};
     console.log(JSON.stringify($(repr(times)).map(t=>{ applyAnimations(c,t); return [...o.animPos,...o.animQuat,...o.animScale,o.opacity]; })));
     """
     player = _posed_node(_posed_source(html, [_POSED_PLAYER; _POSED_ADDITIVE]), body)
@@ -118,6 +119,46 @@ end
     for html in (page(0.5), page(Vec2(0.5, 0.5)))
         @test !occursin("scalePair", html) && occursin("\"normalScale\":0.5", html)
     end
+end
+
+@testset "normal-scale tracks preserve the two axes and the original representation" begin
+    for scale in (0.5, Vec2(0.5, 0.5), Vec2(0.25, -0.75))
+        mesh = Mesh(BoxGeometry(), MeshPhysicalMaterial(normal_scale=scale,
+                                                       clearcoat_normal_scale=scale))
+        sx, sy = scale isa Vec2 ? (scale.x, scale.y) : (scale, scale)
+        tracks = AbstractKeyframeTrack[
+            Diff3D.NamedKeyframeTrack(".material.normalScale", :vector,
+                [0.0, 1.0], [0.0, 0.0, 1.0, -0.5]),
+            Diff3D.NamedKeyframeTrack(".material.clearcoatNormalScale[y]", :number,
+                [0.0, 1.0], [0.0, 1.0])]
+        clip = Diff3D.clip_bind(AnimationClip("scale", tracks), mesh)
+        simple = AnimationMixer(clip)
+        mixer_set_time!(simple, 0.5)
+        @test mesh.material.normal_scale == Vec2(0.5, -0.25)
+        @test mesh.material.clearcoat_normal_scale == Vec2(sx, 0.5)
+        Diff3D.mixer_stop!(simple)
+        @test mesh.material.normal_scale === scale
+        @test mesh.material.clearcoat_normal_scale === scale
+
+        offsets = clip_make_additive(clip)
+        mixer = AnimationActionMixer()
+        action_play!(mixer_clip_action(mixer, offsets))
+        mixer_set_time!(mixer, 0.5)
+        @test mesh.material.normal_scale == Vec2(sx + 0.5, sy - 0.25)
+        @test mesh.material.clearcoat_normal_scale == Vec2(sx, sy + 0.5)
+        mixer_stop_all_action!(mixer)
+        @test mesh.material.normal_scale === scale
+        @test mesh.material.clearcoat_normal_scale === scale
+    end
+end
+
+@testset "array uniforms flatten in element order" begin
+    numbers = Diff3D._web_shader_numbers
+    @test numbers("weights", (1, (Vec2(2.0, 3.0), [4, 5]))) == Float64.(1:5)
+    data = fill(Vec3(1.0, 2.0, 3.0), 1000)
+    @test numbers("colors", data) == repeat([1.0, 2.0, 3.0], 1000)
+    @test_throws ArgumentError numbers("weights", (1, ()))
+    @test_throws ArgumentError numbers("colors", [nothing])
 end
 
 @testset "exported displacement maps follow the pose" begin

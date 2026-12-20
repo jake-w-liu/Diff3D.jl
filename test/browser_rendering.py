@@ -1007,6 +1007,9 @@ def verify_context_loss_recovery(browser, fixture_path: Path, startup: bool = Fa
     print("BROWSER_CONTEXT_LOSS_OK", fixture_path.stem, flush=True)
     if startup:
         verify_context_loss_at_startup(browser, fixture_path, result["baseline"])
+    if fixture_path.stem == "user_content":
+        # A partial startup has already cached a custom program on the lost context.
+        verify_context_loss_during_startup(browser, fixture_path, result["baseline"])
 
 
 # Both start-up checks inject their fault into createProgram, which the viewer first calls from
@@ -1045,7 +1048,8 @@ def verify_context_loss_during_startup(browser, fixture_path: Path, baseline) ->
         const create=WebGLRenderingContext.prototype.createProgram; let armed=true;
         WebGLRenderingContext.prototype.createProgram=function(){
             // A lost context answers getExtension with null, so the test keeps this object to restore it.
-            if(armed){ armed=false; const ext=this.getExtension('WEBGL_lose_context'); window.__loseContextExtension=ext;
+            if(armed&&(typeof shaderPrograms==='undefined'||shaderPrograms.size>0)){
+                armed=false; const ext=this.getExtension('WEBGL_lose_context'); window.__loseContextExtension=ext;
                 if(ext) ext.loseContext(); throw new Error('injected fault on a lost context'); }
             return create.call(this);
         };
@@ -1293,6 +1297,9 @@ def verify_user_content(page) -> None:
         check(case_id, quadrants(case_id), expected, 1)
     x, y = quadrants("normal-scale-x"), quadrants("normal-scale-y")
     check("normal-scale-x", x, quadrants("normal-scale-x-reference"), 2)
+    still = quadrants("normal-scale-still")
+    check("normal-scale-additive", quadrants("normal-scale-additive"), x, 1)
+    check("shared scene after animation", quadrants("normal-scale-still"), still, 1)
     check("normal-scale-y", y, quadrants("normal-scale-y-reference"), 2)
     if abs(x[0][0] - y[0][0]) < 15:
         raise AssertionError(f"Per-axis normal scales shade alike: {x[0]} and {y[0]}")

@@ -5942,12 +5942,18 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // A context lost while starting up is rebuilt once the browser restores it. As in render(), an
   // error raised while the context is lost is the loss, whatever a dead call made it throw.
   try{ initGLResources(); }catch(err){ if(!(err&&err.contextLost)&&!gl.isContextLost()) throw err; needsGLRebuild=true; }
-  const objectById = new Map(); for(const c of DATA.cases) for(const o of c.objects) if(!objectById.has(o.id)) objectById.set(o.id,[]); for(const c of DATA.cases) for(const o of c.objects) objectById.get(o.id).push(o);
-  const lightById = new Map(); for(const c of DATA.cases) for(const l of c.lights||[]){ if(!lightById.has(l.id)) lightById.set(l.id,[]); lightById.get(l.id).push(l); }
-  const cameraById = new Map(); for(const c of DATA.cases) eachCamera(c.camera,cam=>{ if(cam.id==null) return; if(!cameraById.has(cam.id)) cameraById.set(cam.id,[]); cameraById.get(cam.id).push(cam); });
-  const morphById = new Map(); for(const c of DATA.cases) for(const o of c.objects) for(const id of (o.morphTargetIds||[o.id])){ if(!morphById.has(id)) morphById.set(id,[]); morphById.get(id).push(o); }
-  const visibilityById = new Map(); for(const c of DATA.cases) for(const o of c.objects) for(const s of (o.visibilityStates||[])){ if(!visibilityById.has(s.id)) visibilityById.set(s.id,[]); visibilityById.get(s.id).push(s); } for(const c of DATA.cases) for(const l of c.lights||[]) for(const s of (l.visibilityStates||[])){ if(!visibilityById.has(s.id)) visibilityById.set(s.id,[]); visibilityById.get(s.id).push(s); } for(const c of DATA.cases) for(const n of c.nodes||[]) for(const state of n.visibilityStates||[]){ if(!visibilityById.has(state.id)) visibilityById.set(state.id,[]); visibilityById.get(state.id).push(state); }
-  const nodeById = new Map(); for(const c of DATA.cases) for(const n of c.nodes||[]){ if(!nodeById.has(n.id)) nodeById.set(n.id,[]); nodeById.get(n.id).push(n); } for(const c of DATA.cases) for(const o of c.objects) if(o.skin) for(const b of o.skin.bones){ if(!nodeById.has(b.id)) nodeById.set(b.id,[]); nodeById.get(b.id).push(b); }
+  // Export cases may reuse the same Julia scene or mesh. A track only
+  // updates the copies in its own case, including split draws and bones.
+  function animationTargets(c){
+    const objectById = new Map(); for(const o of c.objects) if(!objectById.has(o.id)) objectById.set(o.id,[]); for(const o of c.objects) objectById.get(o.id).push(o);
+    const lightById = new Map(); for(const l of c.lights||[]){ if(!lightById.has(l.id)) lightById.set(l.id,[]); lightById.get(l.id).push(l); }
+    const cameraById = new Map(); eachCamera(c.camera,cam=>{ if(cam.id==null) return; if(!cameraById.has(cam.id)) cameraById.set(cam.id,[]); cameraById.get(cam.id).push(cam); });
+    const morphById = new Map(); for(const o of c.objects) for(const id of (o.morphTargetIds||[o.id])){ if(!morphById.has(id)) morphById.set(id,[]); morphById.get(id).push(o); }
+    const visibilityById = new Map(); for(const o of c.objects) for(const s of (o.visibilityStates||[])){ if(!visibilityById.has(s.id)) visibilityById.set(s.id,[]); visibilityById.get(s.id).push(s); } for(const l of c.lights||[]) for(const s of (l.visibilityStates||[])){ if(!visibilityById.has(s.id)) visibilityById.set(s.id,[]); visibilityById.get(s.id).push(s); } for(const n of c.nodes||[]) for(const state of n.visibilityStates||[]){ if(!visibilityById.has(state.id)) visibilityById.set(state.id,[]); visibilityById.get(state.id).push(state); }
+    const nodeById = new Map(); for(const n of c.nodes||[]){ if(!nodeById.has(n.id)) nodeById.set(n.id,[]); nodeById.get(n.id).push(n); } for(const o of c.objects) if(o.skin) for(const b of o.skin.bones){ if(!nodeById.has(b.id)) nodeById.set(b.id,[]); nodeById.get(b.id).push(b); }
+    return {objectById,lightById,cameraById,morphById,visibilityById,nodeById};
+  }
+  for(const c of DATA.cases) c.animationTargets=animationTargets(c);
   // Constant values of disabled attribute arrays are context state per location, kept like
   // three.js keeps its attribute state (WebGLBindingStates); resetGLState forgets them.
   const genericAttribs=[];
@@ -6015,6 +6021,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // material values, so it skips that reset and keeps its recorded material uniforms.
   const NON_MATERIAL_TRACKS=new Set(["position","scale","quaternion","rotation","morph_target_influences","visible"]);
   function markMaterialAnimation(c){
+    const {objectById}=c.animationTargets;
     const animated=new Set(), textures=new Set();
     for(const clip of c.animations) for(const tr of clip.tracks){ if(NON_MATERIAL_TRACKS.has(tr.property)) continue; for(const o of (objectById.get(tr.target)||[])){ animated.add(o); const hit=textureAnimTarget(o,tr.property); if(hit&&hit[0]) textures.add(hit[0]); } }
     for(const o of c.objects) o.materialAnimated=animated.has(o)||o.textureList.some(t=>textures.has(t));
@@ -6110,7 +6117,7 @@ function _web_write_webgl_html(io::IO, data_json::String, title::String;
   // The animated TRS arrays are only written in place (assignComponent) or replaced by fresh
   // arrays (norm4, eulerToQuat), never shared with keyframe data, so a frame resets them by copy.
   function copyInto(dst,src){ if(!dst||dst.length!==src.length) return src.slice(); for(let i=0;i<src.length;i++) dst[i]=src[i]; return dst; }
-  function applyAnimations(c,t){ if(!c.materialAnimationMarked) markMaterialAnimation(c); if(c.camera) resetCameraAnim(c.camera); for(const l of c.lights||[]) resetLightAnim(l); for(const n of c.nodes||[]){ for(const state of n.visibilityStates||[]) state.visible=state.baseVisible; n.animPos=copyInto(n.animPos,n.basePosition); n.animEuler=copyInto(n.animEuler,n.baseEuler); n.animScale=copyInto(n.animScale,n.baseScale); n.animQuat=copyInto(n.animQuat,n.baseQuaternion); n.matrix=n.baseMatrix; } for(const o of c.objects){ o.animPos=copyInto(o.animPos,o.basePosition); o.animEuler=copyInto(o.animEuler,o.baseEuler); o.animScale=copyInto(o.animScale,o.baseScale); o.animQuat=copyInto(o.animQuat,o.baseQuaternion); o.matrix=o.baseMatrix; if(o.materialAnimated){ o.materialStamp=(o.materialStamp||0)+1; resetRenderableAnim(o); } else for(const s of o.visibilityStates) s.visible=s.baseVisible; if(o.hasMorphTargets){ o.morphWeights=o.baseMorphWeights.slice(); o.morphDirty=true; } if(o.skin){ o.skinDirty=true; for(const b of o.skin.bones){ b.animPos=copyInto(b.animPos,b.basePosition); b.animEuler=copyInto(b.animEuler,b.baseEuler); b.animScale=copyInto(b.animScale,b.baseScale); b.animQuat=copyInto(b.animQuat,b.baseQuaternion); b.matrix=b.baseMatrix; } } } for(const clip of c.animations){ const ct=clipTime(clip,t), ends=cubicEndings(clip,t); if(ct===null) continue; for(const tr of clip.tracks){ const v=sampleTrack(tr,ct,ends); if(v==null) continue; if(tr.property==="morph_target_influences"){ for(const o of (morphById.get(tr.target)||[])){ const k=tr.morphComponents?(tr.morphComponents[o.id]||0):(tr.component||0); if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice(); o.morphDirty=true; } continue; } const lights=lightById.get(tr.target)||[]; if(tr.property==="visible"){ for(const s of (visibilityById.get(tr.target)||[])) s.visible=v[0]>=.5; for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0); } } updateTransformGraph(c); updateBoneGraph(c); updateViewAndLightPoses(c); for(const o of c.objects){ updateMorph(o); updateSkin(o); } }
+  function applyAnimations(c,t){ const {objectById,lightById,cameraById,morphById,visibilityById,nodeById}=c.animationTargets; if(!c.materialAnimationMarked) markMaterialAnimation(c); if(c.camera) resetCameraAnim(c.camera); for(const l of c.lights||[]) resetLightAnim(l); for(const n of c.nodes||[]){ for(const state of n.visibilityStates||[]) state.visible=state.baseVisible; n.animPos=copyInto(n.animPos,n.basePosition); n.animEuler=copyInto(n.animEuler,n.baseEuler); n.animScale=copyInto(n.animScale,n.baseScale); n.animQuat=copyInto(n.animQuat,n.baseQuaternion); n.matrix=n.baseMatrix; } for(const o of c.objects){ o.animPos=copyInto(o.animPos,o.basePosition); o.animEuler=copyInto(o.animEuler,o.baseEuler); o.animScale=copyInto(o.animScale,o.baseScale); o.animQuat=copyInto(o.animQuat,o.baseQuaternion); o.matrix=o.baseMatrix; if(o.materialAnimated){ o.materialStamp=(o.materialStamp||0)+1; resetRenderableAnim(o); } else for(const s of o.visibilityStates) s.visible=s.baseVisible; if(o.hasMorphTargets){ o.morphWeights=o.baseMorphWeights.slice(); o.morphDirty=true; } if(o.skin){ o.skinDirty=true; for(const b of o.skin.bones){ b.animPos=copyInto(b.animPos,b.basePosition); b.animEuler=copyInto(b.animEuler,b.baseEuler); b.animScale=copyInto(b.animScale,b.baseScale); b.animQuat=copyInto(b.animQuat,b.baseQuaternion); b.matrix=b.baseMatrix; } } } for(const clip of c.animations){ const ct=clipTime(clip,t), ends=cubicEndings(clip,t); if(ct===null) continue; for(const tr of clip.tracks){ const v=sampleTrack(tr,ct,ends); if(v==null) continue; if(tr.property==="morph_target_influences"){ for(const o of (morphById.get(tr.target)||[])){ const k=tr.morphComponents?(tr.morphComponents[o.id]||0):(tr.component||0); if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice(); o.morphDirty=true; } continue; } const lights=lightById.get(tr.target)||[]; if(tr.property==="visible"){ for(const s of (visibilityById.get(tr.target)||[])) s.visible=v[0]>=.5; for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0); } } updateTransformGraph(c); updateBoneGraph(c); updateViewAndLightPoses(c); for(const o of c.objects){ updateMorph(o); updateSkin(o); } }
   const MAX_DIR=4, MAX_POINT=4, MAX_SPOT=4, MAX_HEMI=4, MAX_RECT=4;
   // lighting() runs once per view, and its result is uploaded before the next call; the padded
   // uniform arrays it builds come from lighting.pool, which it rewinds on entry, so the
@@ -7463,7 +7470,7 @@ const _WEB_NORMAL_SCALE_XY_REWRITES = (
     "clearcoatNormalScale:o.clearcoatNormalScale," =>
         "clearcoatNormalScale:cloneAnimValue(o.clearcoatNormalScale),",
     "if(Array.isArray(o[prop])) assignComponent(o[prop],component,v);" =>
-        "if((prop===\"normalScale\"||prop===\"clearcoatNormalScale\")&&!Array.isArray(o[prop])&&(component>0||v.length>1)) o[prop]=scalePair(o[prop]); if(Array.isArray(o[prop])) assignComponent(o[prop],component,v);",
+        "if(prop===\"normalScale\"||prop===\"clearcoatNormalScale\"){ if(component===0&&v.length===1){ o[prop]=v[0]; return true; } o[prop]=scalePair(o[prop]); } if(Array.isArray(o[prop])) assignComponent(o[prop],component,v);",
 )
 
 _web_per_axis_normal_scale(mat) =
@@ -7599,11 +7606,46 @@ const _WEB_PINGPONG_FINISH_REWRITES = (
 # before they reach the shader, as the CPU renderers pose them before `program` runs.
 const _WEB_SHADER_MATERIAL_REWRITES = (
     "  function uploadObjectGPU(o){\n" =>
-        "  // ShaderMaterial (three.js WebGLProgram.js prefix): the material's GLSL after the uniforms and\n  // attributes three.js declares for it. #extension lines move to the top, as GLSL requires, and\n  // an opaque material writes alpha 1.\n  const SHADER_PRECISION=\"#ifdef GL_FRAGMENT_PRECISION_HIGH\\nprecision highp float; precision highp int;\\n#else\\nprecision mediump float; precision mediump int;\\n#endif\\n\";\n  function shaderStage(source,prefix,wrap){ const ext=[]; const body=source.replace(/^[ \\t]*#extension[^\\n]*\$/gm,m=>{ ext.push(m.trim()); return \"\"; }); if(wrap!==null&&/\\b(dFdx|dFdy|fwidth)\\b/.test(body)&&!ext.some(e=>e.includes(\"GL_OES_standard_derivatives\"))) ext.push(\"#extension GL_OES_standard_derivatives : enable\"); return ext.map(e=>e+\"\\n\").join(\"\")+prefix+(wrap?\"#define main shaderMain\\n\"+body+\"\\n#undef main\\nvoid main(){ shaderMain(); gl_FragColor.a=1.0; }\\n\":body); }\n  let shaderPrograms=new Map(), shaderProgramsBuild=-1;\n  function uploadShader(o){ if(shaderProgramsBuild!==glRebuildCount){ shaderPrograms=new Map(); shaderProgramsBuild=glRebuildCount; }\n    const vs=shaderStage(o.shader.vertex,\"precision highp float; precision highp int;\\nuniform mat4 modelMatrix,modelViewMatrix,projectionMatrix,viewMatrix; uniform mat3 normalMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\\nattribute vec3 position; attribute vec3 normal; attribute vec2 uv;\\n\",null), fs=shaderStage(o.shader.fragment,SHADER_PRECISION+\"uniform mat4 viewMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\\n\",!objectIsTransparent(o)), key=vs+\"\\u0000\"+fs;\n    if(!shaderPrograms.has(key)) shaderPrograms.set(key,program(vs,fs)); o.shaderProgram=shaderPrograms.get(key);\n    o.shaderBuffers=o.shader.attributes.map(a=>({name:a.name,size:a.size,buf:buf(a.data)})); let unit=0;\n    o.shaderTextures=o.shader.uniforms.filter(u=>u.texture).map(u=>({name:u.name,unit:unit++,tex:makeTexture(u.texture)}));\n    if(unit>maxTextureUnits) throw new Error(\"a ShaderMaterial uses \"+unit+\" textures; this device has \"+maxTextureUnits+\" texture units\"); }\n  const SHADER_UNIFORM_KINDS=()=>[UNIFORM_FLOAT,UNIFORM_INT,UNIFORM_VEC2,UNIFORM_VEC3,UNIFORM_VEC4,UNIFORM_MAT3,UNIFORM_MAT4];\n  function writeShaderUniform(p,name,value){ const entry=uniformEntry(p,name); if(!entry) return; const kind=SHADER_UNIFORM_KINDS().find(k=>k.types.includes(entry.type)); if(!kind) throw new Error(\"ShaderMaterial uniform \"+name+\" has an unsupported GLSL type\"); writeUniform(p,name,kind,value.length===1&&kind.one?value[0]:value); }\n  const shaderNormalScratch=new Array(9);\n  function drawShader(o,state){ const p=o.shaderProgram; useProgram(p); initAttribs();\n    attrib(p,\"position\",o.posBuf); attrib(p,\"normal\",o.nrmBuf); attrib(p,\"uv\",o.uvBuf,2); for(const a of o.shaderBuffers) attrib(p,a.name,a.buf,a.size);\n    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.idxBuf); disableUnusedAttribs();\n    writeShaderUniform(p,\"viewMatrix\",state.view); writeShaderUniform(p,\"projectionMatrix\",state.proj); writeShaderUniform(p,\"cameraPosition\",state.eye); writeShaderUniform(p,\"isOrthographic\",[currentDrawCamera&&currentDrawCamera.type===\"orthographic\"?1:0]);\n    for(const u of o.shader.uniforms) if(!u.texture) writeShaderUniform(p,u.name,u.value);\n    for(const t of o.shaderTextures){ bindTextureUnit(t.unit,gl.TEXTURE_2D,t.tex); writeShaderUniform(p,t.name,[t.unit]); }\n    for(const im of (o.instanceMatrices||[null])){ const model=im?M4.mul(o.matrix,im):o.matrix, view=M4.mul(state.view,model); writeShaderUniform(p,\"modelMatrix\",model); writeShaderUniform(p,\"modelViewMatrix\",view); writeShaderUniform(p,\"normalMatrix\",M4.normal3(view,shaderNormalScratch)); gl.drawElements(gl.TRIANGLES,o.count,o.indexType,drawOffset(o)); } }\n  function uploadObjectGPU(o){\n",
+        raw"""
+          // ShaderMaterial (three.js WebGLProgram.js prefix): the material's GLSL after the uniforms and
+          // attributes three.js declares for it. #extension lines move to the top, as GLSL requires, and
+          // an opaque material writes alpha 1.
+          const SHADER_PRECISION="#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float; precision highp int;\n#else\nprecision mediump float; precision mediump int;\n#endif\n";
+          function shaderStage(source,prefix,wrap){ const ext=[]; const body=source.replace(/^[ \t]*#extension[^\n]*$/gm,m=>{ ext.push(m.trim()); return ""; }); if(wrap!==null&&/\b(dFdx|dFdy|fwidth)\b/.test(body)&&!ext.some(e=>e.includes("GL_OES_standard_derivatives"))) ext.push("#extension GL_OES_standard_derivatives : enable"); return ext.map(e=>e+"\n").join("")+prefix+(wrap?"#define main shaderMain\n"+body+"\n#undef main\nvoid main(){ shaderMain(); gl_FragColor.a=1.0; }\n":body); }
+          const shaderPrograms=new Map();
+          function uploadShader(o){
+            const vs=shaderStage(o.shader.vertex,"precision highp float; precision highp int;\nuniform mat4 modelMatrix,modelViewMatrix,projectionMatrix,viewMatrix; uniform mat3 normalMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\nattribute vec3 position; attribute vec3 normal; attribute vec2 uv;\n",null), fs=shaderStage(o.shader.fragment,SHADER_PRECISION+"uniform mat4 viewMatrix; uniform vec3 cameraPosition; uniform bool isOrthographic;\n",!objectIsTransparent(o)), key=vs+"\u0000"+fs;
+            if(!shaderPrograms.has(key)) shaderPrograms.set(key,program(vs,fs,"position")); o.shaderProgram=shaderPrograms.get(key);
+            o.shaderBuffers=o.shader.attributes.map(a=>({name:a.name,size:a.size,buf:buf(a.data)})); let unit=0;
+            o.shaderTextures=o.shader.uniforms.filter(u=>u.texture).map(u=>({name:u.name,unit:unit++,tex:makeTexture(u.texture)}));
+            if(unit>maxTextureUnits) throw new Error("a ShaderMaterial uses "+unit+" textures; this device has "+maxTextureUnits+" texture units"); }
+          const SHADER_UNIFORM_KINDS=[UNIFORM_FLOAT,UNIFORM_INT,UNIFORM_VEC2,UNIFORM_VEC3,UNIFORM_VEC4,UNIFORM_MAT3,UNIFORM_MAT4,
+            {label:"ivec2",width:2,integer:true,types:[gl.INT_VEC2],many:(l,v)=>gl.uniform2iv(l,v)},
+            {label:"ivec3",width:3,integer:true,types:[gl.INT_VEC3],many:(l,v)=>gl.uniform3iv(l,v)},
+            {label:"ivec4",width:4,integer:true,types:[gl.INT_VEC4],many:(l,v)=>gl.uniform4iv(l,v)},
+            {label:"mat2",width:4,integer:false,types:[gl.FLOAT_MAT2],many:(l,v)=>gl.uniformMatrix2fv(l,false,v)}];
+          function writeShaderUniform(p,name,value){ const entry=uniformEntry(p,name); if(!entry) return; const kind=entry.kind||SHADER_UNIFORM_KINDS.find(k=>k.types.includes(entry.type)); if(!kind) throw new Error("ShaderMaterial uniform "+name+" has an unsupported GLSL type"); writeUniform(p,name,kind,value.length===1&&kind.one?value[0]:value); }
+          const shaderNormalScratch=new Array(9);
+          function drawShader(o,state){ const p=o.shaderProgram; useProgram(p); initAttribs();
+            attrib(p,"position",o.posBuf); attrib(p,"normal",o.nrmBuf); attrib(p,"uv",o.uvBuf,2); for(const a of o.shaderBuffers) attrib(p,a.name,a.buf,a.size);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.idxBuf); disableUnusedAttribs();
+            writeShaderUniform(p,"viewMatrix",state.view); writeShaderUniform(p,"projectionMatrix",state.proj); writeShaderUniform(p,"cameraPosition",state.eye); writeShaderUniform(p,"isOrthographic",[currentDrawCamera&&currentDrawCamera.type==="orthographic"?1:0]);
+            for(const u of o.shader.uniforms) if(!u.texture) writeShaderUniform(p,u.name,u.value);
+            for(const t of o.shaderTextures){ bindTextureUnit(t.unit,gl.TEXTURE_2D,t.tex); writeShaderUniform(p,t.name,[t.unit]); }
+            for(const im of (o.instanceMatrices||[null])){ const model=im?M4.mul(o.matrix,im):o.matrix, view=M4.mul(state.view,model); writeShaderUniform(p,"modelMatrix",model); writeShaderUniform(p,"modelViewMatrix",view); writeShaderUniform(p,"normalMatrix",M4.normal3(view,shaderNormalScratch)); gl.drawElements(gl.TRIANGLES,o.count,o.indexType,drawOffset(o)); } }
+          function uploadObjectGPU(o){
+        """,
+    # A context can be lost partway through a rebuild, before glRebuildCount
+    # advances. A program from that attempt belongs to the lost context too.
+    "    for(const c of DATA.cases) resetTextureUploads(c);" =>
+        "    shaderPrograms.clear();\n    for(const c of DATA.cases) resetTextureUploads(c);",
     "    o.instanceBuf=instMats?buf(instMats.flat()):null;" =>
         "    if(o.shader) uploadShader(o);\n    o.instanceBuf=instMats?buf(instMats.flat()):null;",
+    # A custom program can declare its own aPosition alongside the built-in position.
+    "  function program(vs,fs){" =>
+        "  function program(vs,fs,positionName=\"aPosition\"){",
     "    gl.bindAttribLocation(p,0,\"aPosition\");" =>
-        "    gl.bindAttribLocation(p,0,\"aPosition\"); gl.bindAttribLocation(p,0,\"position\");",
+        "    gl.bindAttribLocation(p,0,positionName);",
     "    const p=drawProgram(o), info=linkedProgramInfo(p);" =>
         "    if(o.shader){ drawShader(o,state); return; }\n    const p=drawProgram(o), info=linkedProgramInfo(p);",
     "  function drawProgram(o){ return " =>
@@ -7619,7 +7661,12 @@ const _WEB_SHADER_MATERIAL_REWRITES = (
 # Attributes the viewer always declares; a shader's other attributes come from the geometry.
 const _WEB_SHADER_BUILTIN_ATTRIBUTES = ("position", "normal", "uv")
 const _WEB_SHADER_ATTRIBUTE =
-    r"\battribute\s+(?:(?:lowp|mediump|highp)\s+)?(?:float|vec[234])\s+([A-Za-z_]\w*)"
+    r"\battribute\s+(?:(?:lowp|mediump|highp)\s+)?(?:float|vec[234])\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)"
+
+# Ignore commented declarations and preprocessor directives. Preserve whitespace
+# between tokens, including a newline when a block comment spans lines.
+_web_shader_code(source) = replace(source, r"//[^\n\r]*|/\*.*?\*/"s =>
+    comment -> occursin('\n', comment) ? "\n" : " ")
 
 function _web_validate_shader_material(mat::ShaderMaterial, mode, wireframe::Bool)
     (isempty(strip(mat.vertex_shader)) || isempty(strip(mat.fragment_shader))) &&
@@ -7627,6 +7674,7 @@ function _web_validate_shader_material(mat::ShaderMaterial, mode, wireframe::Boo
     (mode == "triangles" && !wireframe) ||
         throw(ArgumentError("WebGL export draws a ShaderMaterial only on meshes"))
     for (name, source) in (("vertex_shader", mat.vertex_shader), ("fragment_shader", mat.fragment_shader))
+        source = _web_shader_code(source)
         occursin(r"^[ \t]*#include\b"m, source) &&
             throw(ArgumentError("WebGL export cannot resolve three.js #include chunks in the $name of a ShaderMaterial"))
         occursin(r"^[ \t]*#version\b"m, source) &&
@@ -7641,16 +7689,23 @@ _web_shader_uniform(v::AbstractDict) =
     haskey(v, "value") ? v["value"] : haskey(v, :value) ? v[:value] : v
 _web_shader_uniform(v::NamedTuple) = haskey(v, :value) ? v.value : v
 
-_web_shader_numbers(name, v::Real) = Float64[v]
-_web_shader_numbers(name, v::Vec2) = Float64[v.x, v.y]
-_web_shader_numbers(name, v::Vec3) = Float64[v.x, v.y, v.z]
-_web_shader_numbers(name, v::Union{Vec4,Quaternion}) = Float64[v.x, v.y, v.z, v.w]
-_web_shader_numbers(name, v::Color3) = Float64[v.r, v.g, v.b]
-_web_shader_numbers(name, v::Union{Mat3,Mat4}) = collect(Float64, v.e)
-_web_shader_numbers(name, v::Union{AbstractVector,Tuple}) =
-    isempty(v) ? _web_shader_uniform_error(name, v) :
-    reduce(vcat, (_web_shader_numbers(name, x) for x in v))
-_web_shader_numbers(name, v) = _web_shader_uniform_error(name, v)
+# Flatten array uniforms in a single growing buffer. Repeated concatenation
+# copied the entire prefix for every scalar, vector or matrix in an array.
+_web_shader_numbers(name, v) = _web_shader_numbers!(Float64[], name, v)
+_web_shader_numbers!(a, name, v::Real) = push!(a, v)
+_web_shader_numbers!(a, name, v::Vec2) = push!(a, v.x, v.y)
+_web_shader_numbers!(a, name, v::Vec3) = push!(a, v.x, v.y, v.z)
+_web_shader_numbers!(a, name, v::Union{Vec4,Quaternion}) = push!(a, v.x, v.y, v.z, v.w)
+_web_shader_numbers!(a, name, v::Color3) = push!(a, v.r, v.g, v.b)
+_web_shader_numbers!(a, name, v::Union{Mat3,Mat4}) = append!(a, v.e)
+function _web_shader_numbers!(a, name, v::Union{AbstractVector,Tuple})
+    isempty(v) && _web_shader_uniform_error(name, v)
+    for x in v
+        _web_shader_numbers!(a, name, x)
+    end
+    return a
+end
+_web_shader_numbers!(a, name, v) = _web_shader_uniform_error(name, v)
 @noinline _web_shader_uniform_error(name, v) = throw(ArgumentError(
     "WebGL export cannot write the ShaderMaterial uniform $name of type $(typeof(v))"))
 
@@ -7680,7 +7735,9 @@ function _web_write_shader_json(io::IO, mat::ShaderMaterial, geo::BufferGeometry
         write(io, '}')
     end
     write(io, "],\"attributes\":[")
-    names = unique(String(m.captures[1]) for m in eachmatch(_WEB_SHADER_ATTRIBUTE, mat.vertex_shader))
+    code = _web_shader_code(mat.vertex_shader)
+    names = unique(String(strip(name)) for m in eachmatch(_WEB_SHADER_ATTRIBUTE, code)
+                   for name in split(m.captures[1], ','))
     first = true
     for name in names
         name in _WEB_SHADER_BUILTIN_ATTRIBUTES && throw(ArgumentError(
@@ -7734,9 +7791,19 @@ const _WEB_ADDITIVE_CLIP_REWRITES = (
     "if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice();" =>
         "if(additive){ if(k>0) o.morphWeights[k-1]=(o.morphWeights[k-1]||0)+v[0]; else if(!tr.morphComponents) o.morphWeights=v.map((x,i)=>(o.morphWeights[i]||0)+x); o.morphDirty=true; continue; } if(k>0) o.morphWeights[k-1]=v[0]; else if(tr.morphComponents) continue; else o.morphWeights=v.slice();",
     "for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0);" =>
-        "if(additive){ addAnim(tr,v,lights); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0);",
+        "if(additive){ addAnim(tr,v,lights,c.animationTargets); continue; } for(const l of lights) setLightAnim(l,tr.property,v,tr.component||0); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,tr.property,v,tr.component||0); const objs=objectById.get(tr.target)||[]; for(const o of objs) if(!setRenderableAnim(o,tr.property,v,tr.component||0)) setNodeAnim(o,tr.property,v,tr.component||0); for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,tr.property,v,tr.component||0);",
     "  function setNodeAnim(n,prop,v,component=0){" =>
-        "  // Additive clips (AdditiveAnimationBlendMode) play after the normal ones and add their values\n  // to what the target holds (PropertyMixer _lerpAdditive, _slerpAdditive at weight 1); a Bool\n  // track sets its value. A texture several drawables share takes a track's offset once.\n  function quatMul(a,b){ return [a[0]*b[3]+a[3]*b[0]+a[1]*b[2]-a[2]*b[1],a[1]*b[3]+a[3]*b[1]+a[2]*b[0]-a[0]*b[2],a[2]*b[3]+a[3]*b[2]+a[0]*b[1]-a[1]*b[0],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]; }\n  function orderedClips(c){ return c.orderedClips||(c.orderedClips=c.animations.filter(k=>k.blendMode!==\"additive\").concat(c.animations.filter(k=>k.blendMode===\"additive\"))); }\n  function offsetAnim(cur,tr,v){ if(cur==null||typeof cur===\"boolean\") return v; if(tr.kind===\"quat\") return quatMul(cur,v); const k=tr.component||0; if(k>0) return [(Array.isArray(cur)?cur[k-1]:cur)+v[0]]; return Array.isArray(cur)?v.map((x,i)=>(cur[i]||0)+x):[cur+v[0]]; }\n  function cameraAnimValue(cam,prop){ return prop===\"target\"?cam.localTarget:(prop===\"up\"?cam.localUp:cam[prop]); }\n  function nodeAnimValue(n,prop){ return prop===\"position\"?n.animPos:(prop===\"scale\"?n.animScale:(prop===\"quaternion\"?n.animQuat:(prop===\"rotation\"?n.animEuler:null))); }\n  function addAnim(tr,v,lights){ const prop=tr.property, k=tr.component||0, textures=new Set(); for(const l of lights) setLightAnim(l,prop,offsetAnim(l[prop],tr,v),k); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,prop,offsetAnim(cameraAnimValue(cam,prop),tr,v),k); for(const o of (objectById.get(tr.target)||[])){ const hit=textureAnimTarget(o,prop); if(hit&&hit[0]){ if(textures.has(hit[0])) continue; textures.add(hit[0]); } const cur=hit?(hit[0]&&hit[1]!==\"matrix_auto_update\"?hit[0][hit[1]]:null):o[prop]; if(!setRenderableAnim(o,prop,offsetAnim(cur,tr,v),k)) setNodeAnim(o,prop,offsetAnim(nodeAnimValue(o,prop),tr,v),k); } for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,prop,offsetAnim(nodeAnimValue(n,prop),tr,v),k); }\n  function setNodeAnim(n,prop,v,component=0){",
+        raw"""
+          // Additive clips (AdditiveAnimationBlendMode) play after the normal ones and add their values
+          // to what the target holds (PropertyMixer _lerpAdditive, _slerpAdditive at weight 1); a Bool
+          // track sets its value. A texture several drawables share takes a track's offset once.
+          function quatMul(a,b){ return [a[0]*b[3]+a[3]*b[0]+a[1]*b[2]-a[2]*b[1],a[1]*b[3]+a[3]*b[1]+a[2]*b[0]-a[0]*b[2],a[2]*b[3]+a[3]*b[2]+a[0]*b[1]-a[1]*b[0],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]; }
+          function orderedClips(c){ return c.orderedClips||(c.orderedClips=c.animations.filter(k=>k.blendMode!=="additive").concat(c.animations.filter(k=>k.blendMode==="additive"))); }
+          function offsetAnim(cur,tr,v){ if(cur==null||typeof cur==="boolean") return v; if(tr.kind==="quat") return quatMul(cur,v); const k=tr.component||0; if(k===0&&(tr.property==="normalScale"||tr.property==="clearcoatNormalScale")){ const x=Array.isArray(cur)?cur[0]:cur, y=Array.isArray(cur)?cur[1]:cur; return [x+v[0],y+(v.length>1?v[1]:v[0])]; } if(k>0) return [(Array.isArray(cur)?cur[k-1]:cur)+v[0]]; return Array.isArray(cur)?v.map((x,i)=>(cur[i]||0)+x):[cur+v[0]]; }
+          function cameraAnimValue(cam,prop){ return prop==="target"?cam.localTarget:(prop==="up"?cam.localUp:cam[prop]); }
+          function nodeAnimValue(n,prop){ return prop==="position"?n.animPos:(prop==="scale"?n.animScale:(prop==="quaternion"?n.animQuat:(prop==="rotation"?n.animEuler:null))); }
+          function addAnim(tr,v,lights,{cameraById,objectById,nodeById}){ const prop=tr.property, k=tr.component||0, textures=new Set(); for(const l of lights) setLightAnim(l,prop,offsetAnim(l[prop],tr,v),k); for(const cam of (cameraById.get(tr.target)||[])) setCameraAnim(cam,prop,offsetAnim(cameraAnimValue(cam,prop),tr,v),k); for(const o of (objectById.get(tr.target)||[])){ const hit=textureAnimTarget(o,prop); if(hit&&hit[0]){ if(textures.has(hit[0])) continue; textures.add(hit[0]); } const cur=hit?(hit[0]&&hit[1]!=="matrix_auto_update"?hit[0][hit[1]]:null):o[prop]; if(!setRenderableAnim(o,prop,offsetAnim(cur,tr,v),k)) setNodeAnim(o,prop,offsetAnim(nodeAnimValue(o,prop),tr,v),k); } for(const n of (nodeById.get(tr.target)||[])) setNodeAnim(n,prop,offsetAnim(nodeAnimValue(n,prop),tr,v),k); }
+        """ * "  function setNodeAnim(n,prop,v,component=0){",
 )
 
 # A zero-length clip with finite repetitions finishes on its first frame

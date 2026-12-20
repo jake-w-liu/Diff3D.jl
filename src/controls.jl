@@ -9988,6 +9988,11 @@ function _three_component_accessor_ok(value, index::String)
     return false
 end
 
+# A scalar normal scale is shorthand for a Vector2 with equal components.
+_is_normal_scale_track(property::Symbol) = property in (:normal_scale, :clearcoat_normal_scale)
+_track_vector_property(value, property::Symbol) =
+    _is_normal_scale_track(property) && value isa Real ? Vec2(value, value) : value
+
 # The bound track of `tr` under `root`, or the reason it does not bind.
 function _bind_named_track(tr::NamedKeyframeTrack, root::AbstractObject3D)
     parts = parse_track_name(tr.name)
@@ -10020,7 +10025,7 @@ function _bind_named_track(tr::NamedKeyframeTrack, root::AbstractObject3D)
             "the track $(repr(tr.name)) sets one quaternion component: three.js writes it " *
             "without normalizing, which a Diff3D rotation cannot hold"))
         value = _original_property_value(target, property)
-        _three_component_accessor_ok(value, parts.property_index) ||
+        _three_component_accessor_ok(_track_vector_property(value, property), parts.property_index) ||
             return _UnresolvedTrack("$(repr(parts.property_name)) has no element " *
                                     "$(repr(parts.property_index))")
     end
@@ -10080,7 +10085,7 @@ function _named_typed_track(tr::NamedKeyframeTrack, target, property::Symbol,
                                        [Quaternion{Float64}(v[4i - 3], v[4i - 2], v[4i - 1], v[4i])
                                         for i in 1:n], mode)
     end
-    if size == 2 && _original_property_value(target, property) isa Vec2
+    if size == 2 && _track_vector_property(_original_property_value(target, property), property) isa Vec2
         vecs = [Vec3{Float64}(v[2i - 1], v[2i], 0.0) for i in 1:n]
         if mode === :bezier
             ins = _vec2_bezier_tangents(ins, times)
@@ -10349,10 +10354,9 @@ mutable struct _AnimationBinding
     # Whole influence vector a vector binding restores when its width differs
     # from the binding's (empty otherwise).
     original_vector::Vector{Float64}
-    # Euler rotation a quaternion binding restores, so the original angles
-    # come back exactly rather than as the quaternion's canonical Euler
-    # angles (nothing for other bindings).
-    original_rotation::Any
+    # Original Euler angles or scalar normal scale when conversion into
+    # the numeric mixing buffer loses the original representation.
+    original_representation::Any
     # Cached vector tracks protect their keyframe storage from writes.
     # Composite bindings also keep a live name-based source for new members.
     track_sources::Vector{_BindingTrackSource}
@@ -10957,7 +10961,8 @@ function _write_material_component!(target, mat, property::Symbol, component::In
     replacement isa _UnhandledField &&
         return _write_material_replacement!(
             target, mat, property,
-            _with_component(getproperty(mat, property), component, value))
+            _with_component(_track_vector_property(getproperty(mat, property), property),
+                            component, value))
     return _write_material_replacement!(target, mat, property, replacement)
 end
 
@@ -11162,6 +11167,9 @@ function _write_track_value!(target, property::Symbol, v::Vec3)
         setproperty!(target, property,
                      current isa Color3 ? Color3(v.x, v.y, v.z) : v)
     elseif _write_texture_track_value!(target, property, v)
+        return target
+    elseif _is_normal_scale_track(property) &&
+           _write_material_track_value!(target, property, Vec2(v.x, v.y))
         return target
     elseif _write_material_track_value!(target, property, Color3(v.x, v.y, v.z))
         return target
@@ -11437,7 +11445,7 @@ function _original_property_value(target, property::Symbol)
 end
 
 function _original_vec3_property(target, property::Symbol)
-    value = _original_property_value(target, property)
+    value = _track_vector_property(_original_property_value(target, property), property)
     value isa Vec2 && return Vec3{Float64}(value.x, value.y, 0.0)
     value isa Union{Bool,Real} && return Vec3{Float64}(_original_scalar(value), 0.0, 0.0)
     return _original_vec3(value)
@@ -11470,7 +11478,15 @@ end
 function _track_original(target, tr::Union{KeyframeTrack,CubicSplineKeyframeTrack})
     tr.property === :rotation &&
         return hasproperty(target, :rotation) ? getproperty(target, :rotation) : nothing
+    if _is_normal_scale_track(tr.property)
+        scale = _original_property_value(target, tr.property)
+        scale isa Real && return scale
+    end
     return _original_vec3_property(target, tr.property)
+end
+
+struct _ScalarScaleComponent
+    scale::Float64
 end
 
 function _track_original(target, tr::NumberKeyframeTrack)
@@ -11481,8 +11497,9 @@ function _track_original(target, tr::NumberKeyframeTrack)
     elseif tr.component == 0
         return _original_scalar(_original_property_value(target, tr.property))
     end
-    return _original_component(_original_property_value(target, tr.property),
-                               tr.component)
+    value = _original_property_value(target, tr.property)
+    _is_normal_scale_track(tr.property) && value isa Real && return _ScalarScaleComponent(value)
+    return _original_component(value, tr.component)
 end
 
 _track_original(target, tr::BooleanKeyframeTrack) =
@@ -11517,7 +11534,16 @@ end
 
 _restore_track_original!(target, tr::Union{KeyframeTrack,CubicSplineKeyframeTrack}, orig) =
     tr.property === :rotation ? _restore_rotation!(target, orig) :
-    (_write_track_value!(target, tr.property, orig::Vec3{Float64}); nothing)
+    (_write_track_value!(target, tr.property, orig::Union{Float64,Vec3{Float64}}); nothing)
+
+# Another independently playing action may still control the other axis.
+function _restore_scale_component!(target, property, component, scale)
+    current = _track_vector_property(_original_property_value(target, property), property)
+    restored = _with_component(current, component, scale)
+    _write_material_track_value!(target, property,
+                                 isequal(restored.x, restored.y) ? scale : restored)
+    return nothing
+end
 
 function _restore_track_original!(target, tr::NumberKeyframeTrack, orig)
     if tr.property === :morph_target_influences && tr.component != 0
@@ -11529,6 +11555,8 @@ function _restore_track_original!(target, tr::NumberKeyframeTrack, orig)
         _restore_rotation!(target, orig)
     elseif tr.component == 0
         _write_track_value!(target, tr.property, orig::Float64)
+    elseif orig isa _ScalarScaleComponent
+        _restore_scale_component!(target, tr.property, tr.component, orig.scale)
     else
         _write_track_value!(target, tr.property, tr.component, orig::Float64)
     end
@@ -11764,6 +11792,10 @@ function _binding_get!(node, b::_AnimationBinding)
     kind = b.kind
     property = b.property
     if kind == _BINDING_VEC3
+        if _is_normal_scale_track(property)
+            scale = _original_property_value(node, property)
+            b.original_representation = scale isa Real ? scale : nothing
+        end
         v = _original_vec3_property(node, property)
         v === nothing && _throw_unreadable_binding(property)
         buf[o + 1] = v.x
@@ -11786,10 +11818,14 @@ function _binding_get!(node, b::_AnimationBinding)
     elseif kind == _BINDING_COMPONENT
         value = property === :quaternion ? _target_rotation_quaternion(node) :
             _original_property_value(node, property)
+        if _is_normal_scale_track(property)
+            b.original_representation = value isa Real ? value : nothing
+            value = _track_vector_property(value, property)
+        end
         v = _original_component(value, b.component)
         v === nothing && _throw_unreadable_binding(property)
         buf[o + 1] = v
-        property === :quaternion && (b.original_rotation = _binding_original_euler(node))
+        property === :quaternion && (b.original_representation = _binding_original_euler(node))
     elseif kind == _BINDING_MORPH
         values = getproperty(node, :morph_target_influences)
         1 <= b.component <= length(values) || throw(ArgumentError(
@@ -11804,7 +11840,7 @@ function _binding_get!(node, b::_AnimationBinding)
         buf[o + 3] = q.z
         buf[o + 4] = q.w
         _rotation_track_property(property) &&
-            (b.original_rotation = _binding_original_euler(node))
+            (b.original_representation = _binding_original_euler(node))
     else
         values = getproperty(node, property)
         values isa AbstractVector{<:Real} || _throw_unreadable_binding(property)
@@ -11885,9 +11921,14 @@ function _binding_restore_original!(b::_AnimationBinding)
         end
         return nothing
     end
-    rotation = b.original_rotation
-    if rotation isa Euler
-        setproperty!(b.node, :rotation, rotation)
+    original = b.original_representation
+    if original isa Euler
+        setproperty!(b.node, :rotation, original)
+        return nothing
+    elseif original isa Float64
+        b.kind == _BINDING_COMPONENT &&
+            return _restore_scale_component!(b.node, b.property, b.component, original)
+        _write_track_value!(b.node, b.property, original)
         return nothing
     end
     b.apply_offset = 3 * b.stride
@@ -12185,7 +12226,7 @@ function _group_restore_original!(group::AnimationObjectGroup, b::_AnimationBind
     for i in first:length(members), mb in members[i]
         if reference !== nothing
             mb.original_vector = reference.original_vector
-            mb.original_rotation = reference.original_rotation
+            mb.original_representation = reference.original_representation
         end
         _binding_restore_original!(mb)
     end
