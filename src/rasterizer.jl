@@ -2716,7 +2716,7 @@ function _render_camera_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
         _camera_backward_from_view(view) : nothing
 
     layer_mask = _object_layer_mask(camera)
-    cache === nothing || _reset_render_cache_scene_refs!(cache)
+    cache === nothing || _reset_render_cache_scene_refs!(cache; keep_band_slots=true)
     _update_scene_lods!(scene, camera)
 
     if cache === nothing

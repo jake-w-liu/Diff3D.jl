@@ -66,6 +66,28 @@ end
     end
 end
 
+@noinline function seed_smooth_bands!(cache)
+    scene = Scene()
+    geometry = PlaneGeometry()
+    add!(scene, Mesh(geometry, MeshBasicMaterial()))
+    render!(RenderTarget(16, 40), scene, PerspectiveCamera(); cache, shading=:smooth)
+    return (scene=WeakRef(scene), geometry=WeakRef(geometry))
+end
+
+@testset "Switching renderers releases smooth workers' draw arguments" begin
+    for mode in (:pooled, :tiled)
+        cache = RenderCache()
+        refs = seed_smooth_bands!(cache)
+        if Threads.nthreads() > 1
+            @test any(b -> !isempty(b.calls.slots), cache.smooth_bands)
+        end
+        lifetime_render!(mode, cache, Scene())
+        @test all(b -> isempty(b.calls.slots), cache.smooth_bands)
+        collected = GC.@preserve cache lifetime_collected(refs)
+        @test all(collected)
+    end
+end
+
 @testset "Skipped instance batches release the prior slot owner" begin
     for mode in (:soft, :hard, :pooled, :tiled)
         cache = mode === :soft ? SoftRenderSceneWorkspace() : RenderCache()

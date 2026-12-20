@@ -208,7 +208,8 @@ function user_content_cases()
     set_attribute!(heated, :aPosition, fill(0.25, heated.n_vertices), 1)
     attribute = ShaderMaterial(vertex_shader="""// attribute vec3 position; supplied by the viewer
         attribute highp float heat, /* custom attribute */ aPosition; varying float h; varying vec3 n;
-        void main(){ h=heat+aPosition; n=normalMatrix*normal; gl_Position=projectionMatrix*viewMatrix*modelMatrix*vec4(position,1.0); }""",
+        attribute vec3 color; attribute vec2 uv1; // missing arrays default to white and zero
+        void main(){ h=(heat+aPosition)*color.r+uv1.y; n=normalMatrix*normal; gl_Position=projectionMatrix*viewMatrix*modelMatrix*vec4(position,1.0); }""",
         fragment_shader="varying float h; varying vec3 n; void main(){ gl_FragColor=vec4(h,n.z,cameraPosition.z/6.0,1.0); }")
     instances = InstancedMesh(quad(), ShaderMaterial(vertex_shader=vertex,
         fragment_shader="void main(){ gl_FragColor=vec4(1.0,1.0,0.0,1.0); }"),

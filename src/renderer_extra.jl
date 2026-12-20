@@ -658,7 +658,7 @@ function RenderCache()
                 _MaterialCallTable(), _SmoothBandScratch[], Threads.Atomic{Int}(0), Any[])
 end
 
-function _reset_render_cache_scene_refs!(cache::RenderCache)
+function _reset_render_cache_scene_refs!(cache::RenderCache; keep_band_slots::Bool=false)
     # Render entry points use different subsets of these lists. Release prior
     # scene owners even when the next path does not use that list or feature.
     empty!(cache.meshes)
@@ -681,6 +681,14 @@ function _reset_render_cache_scene_refs!(cache::RenderCache)
     isempty(cache.shadow_maps) || empty!(cache.shadow_maps)
     # Draw records reference material planes and textures.
     empty!(cache.tiled_draws)
+    # Only render! gives smooth workers a new frame of their own. On a
+    # switch to pooled or tiled rendering, retire their previous draw
+    # arguments while retaining the numeric scratch and table storage.
+    if !keep_band_slots
+        for band in cache.smooth_bands
+            _end_material_frame!(_begin_material_frame!(band.calls))
+        end
+    end
     return cache
 end
 

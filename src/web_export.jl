@@ -7628,6 +7628,12 @@ const _WEB_SHADER_MATERIAL_REWRITES = (
           const shaderNormalScratch=new Array(9);
           function drawShader(o,state){ const p=o.shaderProgram; useProgram(p); initAttribs();
             attrib(p,"position",o.posBuf); attrib(p,"normal",o.nrmBuf); attrib(p,"uv",o.uvBuf,2); for(const a of o.shaderBuffers) attrib(p,a.name,a.buf,a.size);
+            // Missing arrays read the generic attribute at that location, which another
+            // program may have changed. ShaderMaterial.defaultAttributeValues uses white
+            // for color, zero for the texture coordinates.
+            for(const [name,a] of linkedProgramInfo(p).attributes) if(!newAttribs[a.location]){
+              const v=name==="color"?1:0; genericAttrib3(a.location,v,v,v);
+            }
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.idxBuf); disableUnusedAttribs();
             writeShaderUniform(p,"viewMatrix",state.view); writeShaderUniform(p,"projectionMatrix",state.proj); writeShaderUniform(p,"cameraPosition",state.eye); writeShaderUniform(p,"isOrthographic",[currentDrawCamera&&currentDrawCamera.type==="orthographic"?1:0]);
             for(const u of o.shader.uniforms) if(!u.texture) writeShaderUniform(p,u.name,u.value);
