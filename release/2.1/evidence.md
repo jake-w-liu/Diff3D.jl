@@ -109,3 +109,38 @@ execution orders on the clean Windows checkout with Node 24.21.0, three.js
 0.186.0, esbuild 0.28.2 and Chromium. The summary verified 42 raw files and
 covered 32 numerical records and 18 browser comparisons. These local checks
 use different runtime versions from the Linux comparison workflow.
+
+## Final audit probes
+
+Additional Windows probes used Julia 1.13.5 on the same machine. The table
+compares warmed heap allocations in bytes before and after the corresponding
+fixes in the 2.1 development tree. It measures individual calls. It excludes
+compilation and does not measure peak process memory.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Reverse SSIM gradient, 32×32 RGB, 7×7 windows | 175,845,108 | 320,291 |
+| Split nine coincident triangles from level 10 | 8,111,696 | 2,816 |
+| Split nine distinct overlapping triangles from level 10 | 6,961,728 | 10,976 |
+| Write uncompressed 1024×1024 RGBA Float32 EXR | 67,925,639 | 17,001,767 |
+| Reject a mismatched glTF color count | 96,023,799 | 23,664 |
+| Decode an unknown-size Zstandard frame with 4 MiB of metadata | 8,405,628 | 18,005 |
+
+The [SSIM tests](../../test/audit3_differentiable.jl) compare gradients
+with ForwardDiff and finite differences for each input and both together.
+Additional directional and input-reuse checks passed with ForwardDiff
+0.10.39 and 1.5.1. The octree probe returned all nine candidates and the
+same nearest hit. The EXR output matched the previous bytes for six
+compression and sample-type combinations.
+
+For 64 textured planes with `depth_func=:always` at 64×64, warmed flat,
+serial smooth and pooled frames each went from 16,384 to zero allocated
+bytes. Smooth rendering on four threads went from 68,432 to 2,896 bytes,
+and four-tile rendering from 88,432 to 6,512. The probe reused targets
+and caches, warmed up twice and took the minimum of nine samples. Other
+Julia jobs shared the host. These measurements provide no timing guarantee.
+
+Chromium, Firefox and WebKit reproduced the expected skinning transforms
+for four rig hierarchies at four playback times, including after forced
+context loss. This probe checked transform state and WebGL errors.
+It did not measure physical GPU performance.

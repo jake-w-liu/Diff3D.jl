@@ -34,6 +34,12 @@ Diff3D 2.1 requires Julia 1.13.x. Version 2.0 supports Julia 1.10 and later.
   are flattened in one pass, and displaced instances reuse material state.
 - `render_tiled!` shades and projects flat geometry once per frame for all
   bands, and bounds its record storage by recording in windows.
+- Reverse-mode `loss_ssim` accumulates gradients in image-sized buffers
+  for ordinary floating-point images and fixed stabilizers. Overlapping
+  windows share the same storage.
+- EXR output streams encoded blocks to disk. Zstandard skips metadata before
+  sizing its output, and glTF validates attribute layouts before expanding
+  accessors. Animated cameras reuse world transforms along a parent chain.
 
 ### Behavior changes
 
@@ -58,6 +64,18 @@ Diff3D 2.1 requires Julia 1.13.x. Version 2.0 supports Julia 1.10 and later.
   rebuilds custom shader programs after interrupted WebGL startup.
 - Pooled and tiled draws check mutable triangle buffers before drawing.
   Mirrored instances respect the selected shadow side.
+- Row-band culling accounts for rounding when large translations cancel.
+  Empty camera viewports and smaller tiled frames release old scene references.
+- Soft-render closures select workspaces using the promoted scalar type and
+  reject mismatched parameter counts after a face list changes.
+- The viewer updates every skin sharing a skeleton and follows animated
+  ancestors outside the render root. Failed mixer updates drop pending
+  weights. Pointer controls recover from coincident and interrupted gestures.
+- Octrees stop subdividing coincident copies and repeatedly duplicated
+  groups of overlapping triangles. Queries retain the individual copies.
+- Reverse-mode soft images and losses preserve `iszero` and `isone` for
+  constant inputs. glTF checks related counts before expanding implicit
+  attributes, animation channels and instance data.
 
 ### Materials, lights and rendering
 

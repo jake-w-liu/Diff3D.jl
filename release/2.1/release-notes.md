@@ -44,6 +44,20 @@ The CPU renderer can split opaque draws across several threads. Exported
 - The renderer reuses per-instance materials across displaced draws and
   releases worker references when switching renderers. Custom shader export
   flattens uniform arrays in one pass.
+- Reverse-mode SSIM reuses gradient storage across overlapping windows.
+  EXR export writes encoded blocks directly to disk, and glTF checks
+  accessor types and counts before allocating attribute arrays.
+
+## Correctness fixes
+
+- Threaded rendering keeps triangles near row boundaries when large
+  translations cancel. Octrees limit redundant splits of overlapping faces.
+- Automatic soft-render workspaces handle Float32 parameters with Float64
+  settings. A resized face list can no longer overrun a flat color vector.
+  Constant images keep their zero and unit tests in reverse mode.
+- The viewer follows animated parents of detached rigs and updates every
+  skin sharing a skeleton. Controls handle coincident touches and a mixer
+  can retry after a rejected keyframe without reusing failed weights.
 
 See the [validation results](evidence.md) for workloads and measurements.
 
