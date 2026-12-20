@@ -1,10 +1,9 @@
 # Diff3D.jl 2.1.0
 
-Diff3D 2.1 adds most of the three.js r186 example loaders, exporters, controls,
-addons and core members that 2.0 lacked, decodes every geometry and texture
-compression three.js's glTF loader supports, closes the gaps in the browser
-export, and renders opaque meshes on several threads. Exported 2.0 names and
-signatures still work.
+Diff3D 2.1 loads glTF scenes with Draco, meshopt and Basis Universal data.
+The standalone viewer can play additive clips and run custom WebGL shaders.
+The CPU renderer can split opaque draws across several threads. Exported
+2.0 names and signatures still work.
 
 ## Compatibility
 
@@ -19,10 +18,12 @@ signatures still work.
 
 - glTF Draco geometry (`KHR_draco_mesh_compression`), meshopt buffers and Basis
   Universal textures (`KHR_texture_basisu`, ETC1S and UASTC LDR 4x4), all
-  decoded in Julia. `load_ktx2` and `TextureLoader` read Basis files too.
+  decoded in Julia. `load_ktx2` reads the base image. `TextureLoader` and the
+  glTF loader preserve authored mip levels.
 - Loaders for FBX, Collada, USD, 3MF, AMF, VTK, LWO, 3DS, KMZ, MD2, MDD, BVH,
-  PDB, VOX, G-code, LDraw, VRML, TIFF, KTX, Ultra HDR and more OpenEXR variants;
-  `save_usdz` and `save_exr`.
+  PDB, VOX, G-code, LDraw, VRML, TIFF, KTX, Ultra HDR and more OpenEXR variants.
+  New exporters include `save_usdz` and `save_exr`.
+- SVG `miter-clip` joins for imported paths and generated stroke meshes.
 - Browser export of `ShaderMaterial` GLSL with uniforms, textures and custom
   attributes, additive animation clips, displacement maps on skinned, morphed
   and instanced meshes, and per-axis normal scales.
@@ -40,11 +41,17 @@ signatures still work.
   and the common materials are precompiled.
 - With more than one Julia thread, `render!` draws opaque meshes in row bands
   with images identical to a serial pass.
-- Cached frames allocate nothing for the built-in materials.
+- The renderer reuses per-instance materials across displaced draws and
+  releases worker references when switching renderers. Custom shader export
+  flattens uniform arrays in one pass.
+
+See the [validation results](evidence.md) for workloads and measurements.
 
 ## Not included
 
-Draco k-d tree point clouds older than bitstream 2.3, GPU block-compressed
-textures (BC, ETC, ASTC), UASTC HDR, WebGPU, TSL node materials, WebXR and audio
-playback. `docs/src/compatibility.md` lists the supported subset and the
-deliberate differences from three.js.
+The loaders exclude Draco k-d tree point clouds older than bitstream 2.3,
+shared ETC1S selector codebooks, GPU block formats in KTX2, UASTC HDR and
+required WebP or AVIF extensions in glTF. WebGPU, TSL node materials, WebXR
+and audio playback are outside the package scope. The
+[compatibility contract](../../docs/src/compatibility.md) describes the
+supported subset and differences from three.js.

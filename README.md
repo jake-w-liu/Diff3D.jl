@@ -7,6 +7,11 @@ animation controls, loaders, and self-contained WebGL HTML export.
 
 ## Status
 
+The [2.1 release notes](release/2.1/release-notes.md) describe the new
+loaders, browser features and threaded renderer. The
+[validation results](release/2.1/evidence.md) record the tested revisions,
+platforms and remaining limits.
+
 The [2.x compatibility contract](docs/src/compatibility.md) defines the stable
 public API, the supported behavior of each rendering backend, the deliberate
 differences from three.js r186 and the features not yet implemented. Version 2.0
@@ -197,6 +202,7 @@ python examples/verify_examples_registry.py
 
 ## License
 
-Diff3D.jl is released under the MIT License ([`LICENSE`](LICENSE)). It ports
-algorithms from three.js, earcut, meshoptimizer, opentype.js and UTIF.js; their
-notices are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Diff3D.jl is released under the MIT License ([`LICENSE`](LICENSE)). See
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the notices and license
+terms covering code adapted from three.js, earcut, meshoptimizer, opentype.js,
+UTIF.js, Draco and Basis Universal.

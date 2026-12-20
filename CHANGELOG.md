@@ -28,8 +28,10 @@ requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
   512x512 target with 8 threads, a smooth Lambert sphere renders in 4.6 ms
   instead of 21.3 ms and a Standard sphere with three maps in 11.3 ms instead
   of 40.9 ms. `threaded=false` keeps the serial pass.
-- Cached `render!` frames (`cache=RenderCache()`) allocate nothing for every
-  built-in material with and without maps, flat and smooth.
+- Cached `render!` frames reuse material dispatch storage. Deformed geometry,
+  including displacement maps, can still require a new vertex buffer.
+- UASTC decoding interpolates color channels directly. Shader uniform arrays
+  are flattened in one pass, and displaced instances reuse material state.
 - `render_tiled!` shades and projects flat geometry once per frame for all
   bands, and bounds its record storage by recording in windows.
 
@@ -52,6 +54,10 @@ requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
   fallback `source`, as GLTFLoader does.
 - The exported viewer applies fog after tone mapping and output encoding and
   decodes sRGB textures before filtering when the browser has `EXT_sRGB`.
+- The viewer keeps animation targets local to each exported case and
+  rebuilds custom shader programs after interrupted WebGL startup.
+- Pooled and tiled draws check mutable triangle buffers before drawing.
+  Mirrored instances respect the selected shadow side.
 
 ### Materials, lights and rendering
 
@@ -86,10 +92,12 @@ requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
   MD2, MDD, BVH, PDB, VOX, G-code, LDraw, VRML, TIFF, KTX, KTX2 mip chains with
   Zstandard supercompression, Ultra HDR, cube textures and HDR cube textures,
   and multi-part, deep, luminance-chroma and DWA OpenEXR files; `save_exr`.
-- glTF: `KHR_draco_mesh_compression` and `KHR_texture_basisu` with pure-Julia
-  Draco and Basis Universal decoders, whose output equals that of the decoders
-  three.js ships. `load_ktx2` and `TextureLoader` read ETC1S (BasisLZ) and UASTC
-  LDR 4x4 files with their mip chains, and glTF KTX2 textures keep theirs.
+- The glTF loader decodes `KHR_draco_mesh_compression` and `KHR_texture_basisu`
+  in Julia and validates compressed accessor counts and types. `load_ktx2`
+  reads the base image of ETC1S (BasisLZ) and UASTC LDR 4x4 files.
+  `TextureLoader` and glTF preserve their authored mip chains.
+- SVG strokes support `miter-clip` joins. Use `linejoin=:miter_clip` in
+  `points_to_stroke_geometry`.
 - glTF: `EXT_meshopt_compression`/`KHR_meshopt_compression` with pure-Julia
   meshopt decoders, `structure=:threejs` for GLTFLoader's node structure,
   extra UV sets, and an `ArgumentError` naming the JSON path of a wrongly typed
@@ -98,6 +106,8 @@ requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
 
 ### Scene graph, math and animation
 
+- Matrix decomposition preserves small and large invertible scales.
+  `attach!` applies the new pose only after the parent link succeeds.
 - The `Object3D` members 2.0 lacked: `uuid`, `user_data`, `animations`, `up`,
   `pivot`, layers on lights and cameras, matrix application, and the three.js
   event API on objects and controls.

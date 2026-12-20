@@ -185,12 +185,14 @@ three.js r186 on purpose:
   against the current viewport; crossing or overlapping fill loops are filled
   exactly under the fill rule; and the `<style>` cascade implements a CSS
   subset (unsupported selectors are errors) rather than three.js's class and id
-  matching.
+  matching. For `stroke-linejoin="miter-clip"`, Diff3D applies the r186
+  clipping fraction symmetrically to left and right turns. Both turns
+  retain the three triangles between the segment endpoints and clipped tip.
 - Reverse mode: at kinks of `min`, `max`, `abs`, `mod`, `rem` and `hypot`, an
   `ADVar` returns a one-sided derivative; ties of `min` and `max` select the
   first argument.
 
-## Not implemented
+## Format and platform limits
 
 `alphaHash` is implemented with a hash evaluated in `Float64`, so its per-pixel pattern
 differs from a GPU's. `save_gltf` and `save_glb`
@@ -264,8 +266,10 @@ than bitstream 2.3 are rejected. Standalone KTX2 loading accepts the documented
 uncompressed 2D formats, including ZLIB and Zstandard supercompression, and
 Basis Universal ETC1S and UASTC LDR 4x4; it rejects GPU block formats, UASTC HDR,
 cube maps, arrays and video.
-`load_ktx2` returns the base level and `TextureLoader` also loads the authored
-mip levels. See the loader docstrings for format and orientation rules.
+`load_ktx2` returns the base level. `TextureLoader` and the glTF loader preserve
+authored mip levels. ETC1S files with shared selector codebooks and required
+glTF extensions for WebP or AVIF are unsupported. See the loader docstrings
+for format and orientation rules.
 
 Invalid arguments and unsupported inputs must produce an error rather than a
 successful-looking replacement result. Exception types explicitly documented
