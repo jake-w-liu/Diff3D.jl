@@ -1,5 +1,22 @@
 using Test, Diff3D
 
+@testset "Coincident triangles stay distinct without redundant octree splits" begin
+    a, b, c = Vec3(0.,0.,0.), Vec3(1.,0.,0.), Vec3(0.,1.,0.)
+    tree = Octree()
+    for i in 1:3, t in (Triangle(a,b,c), Triangle(b,c,a), Triangle(a,c,b))
+        octree_add_triangle!(tree, t)
+    end
+    # Limit the recursion even on an implementation without the guard.
+    octree_calc_box!(tree)
+    octree_split!(tree, 10)
+    @test !isempty(tree.sub_trees) && all(sub -> isempty(sub.sub_trees), tree.sub_trees)
+    ray = Ray(Vec3(.1,.2,1.), Vec3(0.,0.,-1.))
+    @test length(octree_ray_triangles(tree, ray)) == 9
+    @test octree_ray_intersect(tree, ray).distance ≈ 1
+    miss = Ray(Vec3(.8,.8,1.), Vec3(0.,0.,-1.))
+    @test octree_ray_intersect(tree, miss) === nothing
+end
+
 # A user-defined node without a `layers` field: its mask lives in the store.
 mutable struct DeepdebugLayerProbe <: Diff3D.AbstractObject3D
     id::Int

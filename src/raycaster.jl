@@ -1425,7 +1425,9 @@ Building sets the cell `box` from the triangle `bounds` (its minimum lowered
 by 0.01) and splits it into eight equal octants per level, keeping the
 non-empty ones as `sub_trees` and splitting again an octant with more than
 `triangles_per_leaf` (8) triangles while its level is below `max_level`
-(16), exactly as three.js does, so the same triangles give the same tree.
+(16). An octant with only coincident copies of one triangle stays a leaf,
+as does an octant whose bounds round to its parent's box. Subdivision
+cannot separate these copies. Queries still consider every copy.
 `layers` selects the meshes `octree_from_graph_node` reads. The fields
 `box`, `bounds`, `layers`, `triangles_per_leaf`, `max_level` and `sub_trees`
 are public; a cell's triangles are internal (three.js marks them private).
@@ -1553,13 +1555,23 @@ function _octree_box_intersects_triangle(box::Box3, t::Triangle)
     return _octree_sat_axis(n.x, n.y, n.z, v0, v1, v2, ext)
 end
 
+# Subdividing nine copies of a plane triangle can create billions of cells
+# without ever separating a pair. Compare the corners in either winding.
+@inline function _octree_same_corners(t::Triangle, u::Triangle)
+    for (a,b,c) in ((u.a,u.b,u.c), (u.b,u.c,u.a), (u.c,u.a,u.b))
+        t.a == a && ((t.b == b && t.c == c) || (t.b == c && t.c == b)) && return true
+    end
+    return false
+end
+
 """
     octree_split!(octree, level) -> octree
 
 Split `octree.box` into its eight octants and move every triangle of the
 cell into each octant whose box it intersects; non-empty octants become
 `sub_trees`, and those holding more than `triangles_per_leaf` triangles are
-split again while `level < max_level` (three.js `Octree.split`). Throws
+split again while `level < max_level` subject to the coincident-triangle
+and rounding limits described under [`Octree`](@ref). Throws
 `ArgumentError` when the cell has no box yet (three.js returns without
 splitting); [`octree_calc_box!`](@ref) gives it one.
 """
@@ -1583,8 +1595,14 @@ function octree_split!(tree::Octree, level::Integer)
     end
     for sub in subs
         n = length(sub.triangles)
-        n > tree.triangles_per_leaf && level < tree.max_level && octree_split!(sub, level + 1)
-        n != 0 && push!(tree.sub_trees, sub)
+        n == 0 && continue
+        if n > tree.triangles_per_leaf && level < tree.max_level && sub.box !== box
+            first_triangle = first(sub.triangles).triangle
+            if n == 1 || !all(ot -> _octree_same_corners(first_triangle, ot.triangle), sub.triangles)
+                octree_split!(sub, level + 1)
+            end
+        end
+        push!(tree.sub_trees, sub)
     end
     return tree
 end

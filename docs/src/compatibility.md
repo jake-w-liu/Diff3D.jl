@@ -161,6 +161,9 @@ three.js r186 on purpose:
   `(0, 1, 0)` (three.js: the origin).
 - Raycasting: point and line thresholds, and a point hit's `distance_to_ray`,
   are measured in world space. Sphere tests treat a negative radius as empty.
+  Octree subdivision stops if all triangles in an octant have the same
+  corners or its bounds round to the parent's box. This can leave a larger
+  candidate cell. Ray intersection still tests the individual triangles.
 - Animation: an `AnimationMixer` drives one clip and uses a single
   `time_scale`; `AnimationActionMixer` plays several actions at once with
   weights, fades, cross-fades, warps and additive clips, as the three.js mixer
