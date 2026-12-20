@@ -21,6 +21,11 @@ Shard indices are source-specific, so compare reports from the same revision.
 The CI coverage job rejects missing/duplicate shards, different test inventories,
 failed runs, and disabled optimization or allocation assertions.
 
+Optional reference-model tests use `DIFF3D_THREEJS_MODELS`. Set it to the
+`examples/models` directory of a [three.js r186 checkout](https://github.com/mrdoob/three.js/tree/9b4a2ac29c63ccb43fd51c5661f2f873ac2c39b8/examples/models)
+to exercise the glTF, LDraw and VRML files. The small [fixtures](fixtures/README.md)
+in this repository run without that checkout.
+
 For focused development work, existing regression files can still run directly:
 
 ```sh
@@ -37,8 +42,9 @@ reports, six per platform. The workflow also runs all registered examples
 and rendering pixel fixtures in Chromium, Firefox,
 and WebKit. These are release gates; routine CI retains Linux and Chromium.
 
-To reproduce a browser check, install `test/requirements-browser.txt`, run
-`python -m playwright install chromium firefox webkit`, then run
+To reproduce a browser check, run
+`python -m pip install -r test/requirements-browser.txt` and
+`python -m playwright install chromium firefox webkit`. Then run
 `python test/browser_rendering.py --browser firefox` (or another listed engine).
 Browser logs include the engine version, operating system, GPU renderer,
 context settings, and texture limits. Chromium's validation launcher explicitly

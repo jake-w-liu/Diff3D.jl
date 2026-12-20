@@ -2532,15 +2532,14 @@ shadows. To clip the caster itself, use material planes with `clip_shadows=true`
 rasterized fragment are clamped to that pixel box, leaving the rest of the target
 untouched. The rectangle uses the same top-left origin as the render target's
 pixel array: `x` is the 0-based left column, `y` is the 0-based top row, and
-`w`/`h` are the box width/height in pixels (this differs from WebGL's bottom-left
-origin and is the natural convention for this row-major top-left image buffer).
+`w`/`h` are the box width/height in pixels. The top-left origin differs from
+WebGL's bottom-left origin. Julia stores the H×W×3 array in column-major order.
 The box is clamped to the buffer, so partially off-screen rectangles are safe.
 
 `sort_objects=true` mirrors `WebGLRenderer.sortObjects`: opaque meshes are drawn
-front-to-back by view-space depth to reduce overdraw work. Because the z-buffer
-makes opaque rendering order-independent, this changes only the draw order, not
-the final pixels. Transparent meshes keep their back-to-front order, which is
-required for correct alpha blending.
+front-to-back by view-space depth to reduce overdraw. Draw order can affect
+equal-depth fragments, stencil operations and materials with depth writes
+disabled. Transparent meshes keep their back-to-front order for alpha blending.
 
 With `sort_objects=true`, each object's `render_order` (three.js
 `Object3D.renderOrder`, default 0) and the `render_order` of its nearest
@@ -2570,8 +2569,8 @@ transparent-pass stamp buffer. Leaving `cache=nothing` preserves the historical
 allocation behavior.
 
 `threaded=true` (default) draws the opaque per-pixel meshes in row bands across
-`Threads.nthreads()` threads when Julia runs with more than one, the target has at
-least 32 rows, and no mesh in the pass uses a `ShaderMaterial` program (caller
+`Threads.nthreads()` threads when Julia runs with more than one, the active region
+has at least 32 rows, and no mesh in the pass uses a `ShaderMaterial` program (caller
 code, not assumed thread-safe). The image is identical to the serial one. Set
 `threaded=false` when the caller already renders frames in parallel.
 """

@@ -25,9 +25,9 @@ fixture hashes.
   version, including both windings and whole-image derivatives. The VRML
   test also distinguishes a missing image from a present unsupported GIF.
 
-The [release workflow](https://github.com/jake-w-liu/Diff3D.jl/actions/workflows/release-validation.yml)
-checks all 18 native shard reports across Linux, macOS and Windows. It also
-checks installed consumers, the pinned three.js comparison and the 108
+All 42 jobs in [release validation on `c711afd`](https://github.com/jake-w-liu/Diff3D.jl/actions/runs/50572231529)
+passed. The workflow checked 18 native shard reports across Linux, macOS and
+Windows, installed consumers, the pinned three.js comparison and the 108
 registered examples in Chromium, Firefox and WebKit on Linux.
 
 ## Compressed glTF assets

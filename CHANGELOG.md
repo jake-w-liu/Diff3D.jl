@@ -2,12 +2,12 @@
 
 ## 2.1.0
 
-A feature and performance release. 2.1 adds most of the three.js r186 example
-loaders, exporters, addons and core members that 2.0 lacked, follows three.js
-in several more shading details, and reworks how the CPU renderer compiles and
-schedules a frame. Exported 2.0 names and signatures still work. The changes
-that alter rendered pixels are listed under *Behavior changes*. Diff3D 2.1
-requires Julia 1.13.x; 2.0 supports Julia 1.10 and later.
+Diff3D 2.1 decodes Draco, meshopt and Basis Universal assets in Julia,
+exports custom GLSL shaders and additive clips, and parallelizes opaque
+per-pixel draws. See the [release notes](release/2.1/release-notes.md) and
+[validation results](release/2.1/evidence.md). Exported 2.0 names and
+signatures still work. See *Behavior changes* for changes to rendered pixels.
+Diff3D 2.1 requires Julia 1.13.x. Version 2.0 supports Julia 1.10 and later.
 
 ### Performance
 

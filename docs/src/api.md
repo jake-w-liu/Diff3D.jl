@@ -16,18 +16,21 @@ documented and checked by Documenter.
 - Materials and lights: unlit, Lambert, Phong, PBR-style, physical, toon,
   matcap, normal, depth, sprite, line, point, shader materials, common light
   types, IES profiles, and shadows.
-- Rendering: render targets, CPU rasterization, tiled/pooled/MSAA rendering,
+- Rendering: render targets, threaded CPU rasterization, tiled/pooled/MSAA rendering,
   post-processing, tone mapping, color-space conversion, and WebGL export.
+- Controls and animation include orbit, trackball and arcball controls,
+  name-based track binding, animation groups, action mixing and additive clips.
 - Differentiable rendering: soft rasterization, losses, finite-difference
   checks, reverse-mode scalar AD helpers, and inverse rendering optimizers.
 - Utilities and modifiers: buffer-geometry, scene, camera and skeleton
   utilities; lookup tables, noise and surface sampling; tessellation, edge
   splitting and simplification; marching cubes, lofting, box selection and
   CCD inverse kinematics.
-- I/O and loaders: image export; PNG, JPEG, TGA, DDS, HDR, EXR and KTX2
-  decoding; OBJ/MTL/STL/PLY/XYZ/PCD, glTF/GLB, VTK, 3MF, Collada, SVG, typeface
-  and TrueType loading; STL, OBJ, PLY, glTF/GLB and EXR writing; and
-  compression helpers.
+- Image loaders cover PNG, JPEG, TGA, DDS, TIFF, HDR, Ultra HDR, EXR, KTX
+  and KTX2. Scene and mesh formats include glTF/GLB, OBJ/MTL, STL, PLY, PCD,
+  VTK, FBX, Collada, USD, 3MF, AMF, 3DS, LDraw, VRML and SVG. Exporters include
+  EXR, STL, OBJ, PLY, glTF/GLB and USDZ. See [Assets and errors](@ref) for
+  Draco, meshopt and Basis Universal support.
 
 ## Reference Pages
 

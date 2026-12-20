@@ -5,6 +5,12 @@ It combines a three.js-inspired scene API with CPU rendering, differentiable
 soft rasterization, asset loaders, animation/control helpers, and standalone
 WebGL HTML export. Diff3D requires Julia 1.13.x.
 
+Install the registered package with `] add Diff3D` in the Julia REPL.
+Version 2.1 adds compressed glTF assets, multi-action animation, custom WebGL
+shaders and threaded CPU rendering. See the [Example Gallery](@ref),
+[API Reference](@ref) and [Compatibility](@ref) for examples, signatures and
+backend limits.
+
 ## Minimal Render
 
 ```@example minimal
@@ -23,9 +29,13 @@ add!(scene, AmbientLight(intensity = 0.35))
 add!(scene, DirectionalLight(intensity = 1.2))
 
 target = RenderTarget(512, 512)
-render!(target, scene, camera)
-save_png("cube.png", target.color)
+cache = RenderCache()
+render!(target, scene, camera; shading=:smooth, cache=cache)
+save_png("cube.png", srgb_encode(tone_map_aces(target.color)))
 ```
+
+The CPU target holds linear light. The last line applies tone mapping and
+sRGB encoding for a display. Keep the linear values for image processing.
 
 ## Subsystems
 
@@ -43,15 +53,14 @@ save_png("cube.png", target.color)
 - Differentiable workflows: soft rasterization, image losses, finite-difference
   checks, ForwardDiff gradients, reverse-mode scalar AD helpers, and inverse
   rendering optimizers.
-- I/O: PNG/PPM/PDF output; PNG, JPEG, HDR, EXR and KTX2 decoding;
-  OBJ/MTL/STL/PLY/XYZ, glTF/GLB, SVG and typeface loading; and STL, OBJ, PLY
-  and glTF writing.
+- The [loader and exporter reference](api_io.md) covers images, triangle
+  meshes, animated scenes, curves and fonts. See [Assets and errors](@ref)
+  for the list of supported glTF extensions.
 
 ## Feature Tour
 
-The snippets below are a hands-on tour of the major subsystems. Each is
-self-contained and runnable as-is; all assume you have already run `using
-Diff3D`. They expose the corresponding graphics concepts through Julia APIs.
+Run `using Diff3D` first. The examples are independent except where a block
+explicitly continues the previous one.
 The [compatibility contract](compatibility.md) describes each backend and the
 supported numerical and differentiation inputs. The Differentiable Rendering &
 Inverse example additionally uses ForwardDiff, which you can add to your project
@@ -523,6 +532,30 @@ println("OK render: rgb8 $(size(rgb8)) $(eltype(rgb8)), img $(size(img)), ",
         "aa $(size(aa)) manual $(size(aa_manual)), srgb roundtrip ≈ $(round(roundtrip, digits = 4))")
 ```
 
+### Reusing frame storage
+
+This example continues the preceding block. Start Julia with `--threads=auto` to let `render!` split eligible opaque
+per-pixel draws into horizontal bands. A pass with a Julia shader callback
+stays serial. When distributing independent frames across tasks yourself,
+use `threaded=false` and give each task its own scene, camera, target and
+cache. A second render overwrites the target buffers.
+
+```@example rendering
+render!(rt, scene, cam; shading=:smooth, cache=cache, threaded=false)
+serial = copy(rt.color)
+render!(rt, scene, cam; shading=:smooth, cache=cache)
+@assert rt.color == serial
+stats = benchmark_render(scene, cam, W, H; shading=:smooth)
+@assert stats.reps == 7 && stats.alloc_bytes >= 0
+nothing # hide
+```
+
+`benchmark_render` warms up
+its own target and cache twice, then measures seven frames by default.
+`stats.median_s` reports the median time in seconds. `stats.alloc_bytes`
+reports Julia heap bytes allocated during the first timed frame. These
+values depend on the scene, thread count and compiler.
+
 ### Post-Processing
 
 Diff3D renders into a `RenderTarget` that keeps both a color image (`rt.color`) and a depth buffer (`rt.depth`). The `EffectComposer` chains post-processing passes over that color image: color-only passes (bloom, FXAA, tone mapping, sRGB, grayscale) and depth-aware passes (outline, SSAO, bokeh) that capture `rt.depth` when built. You register passes with `add_pass!` and run the whole chain with `compose`.
@@ -748,7 +781,10 @@ println("OK raycast")
 
 ### Controls & Animation
 
-Diff3D ships headless counterparts of the three.js `examples/` control rigs, a `Clock`, and a keyframe animation system. All of them mutate a camera or object in place, so you can drive interaction, timing, and animation programmatically and read the resulting state back out.
+Controls update cameras and objects in place. Supply elapsed time yourself
+for `ArcballControls` inertia. Use `AnimationMixer` for the single clip below
+or `AnimationActionMixer` for weighted actions, cross-fades and additive
+clips. See [Controls, Animation and Helpers](api_animation.md).
 
 ```@example animation
 using Diff3D # hide
@@ -881,11 +917,14 @@ println("inverse  adam ", round(hist[1]; sigdigits=3), " -> ", round(hist[end]; 
 
 ### Image & Mesh I/O
 
-Diff3D exports image buffers to PNG, PPM, and PDF, writes and reads STL meshes,
-and loads OBJ/MTL, PLY, and XYZ data. The example creates small input files for
-these loaders. HDR, EXR, JPEG, KTX2, and glTF/GLB loaders accept file paths; JPEG
-decoding is implemented in pure Julia (baseline, extended, and progressive JPEG are supported). Supported format subsets are
-described in the [compatibility contract](compatibility.md).
+Use `load_gltf` or `load_glb` to get a scene. For animation playback,
+`load_gltf_asset` and `load_glb_asset` return both the scene and its clips.
+The loaders decode Draco geometry, meshopt buffers and Basis Universal
+textures in Julia. `load_ktx2` returns the base level of a supported 2D
+image. Use `TextureLoader` to keep authored mipmaps. Check the
+[format limits](compatibility.md) before choosing a delivery format.
+
+The example generates its own images and mesh files in a temporary directory.
 
 ```@example io
 using Diff3D # hide
@@ -960,7 +999,7 @@ disk_cloud = load_xyz(joinpath(dir, "pts.xyz"))
 # env  = load_hdr("studio.hdr")        # Radiance RGBE -> H×W×3 linear HDR
 # exr  = load_exr("render.exr")        # OpenEXR half/float
 # tex  = load_jpeg("albedo.jpg")       # baseline JPEG -> H×W×3 in [0,1]
-# ktx  = load_ktx2("texture.ktx2")     # supported uncompressed 2D formats
+# ktx  = load_ktx2("texture.ktx2")     # base image, including ETC1S or UASTC LDR 4x4
 # scene = load_gltf("model.gltf")      # glTF -> Scene (load_glb for .glb)
 
 println("OK io: png $(size(decoded)), stl faces=$(mesh.n_faces), ",
@@ -1030,7 +1069,12 @@ println("OK tour: glb bytes ", filesize(joinpath(dir, "hand.glb")), ", reloaded 
 
 ### Interactive WebGL HTML Export
 
-Diff3D.jl can serialize a scene into a standalone, interactive WebGL page: wrap a `Scene` (plus optional camera, tone mapping, clipping planes, and animation clips) in a `WebGLExportCase`, then pass a vector of cases to `save_webgl_html` to write a single self-contained `.html` file with a small embedded runtime.
+Wrap each scene in a `WebGLExportCase` and pass the cases to `save_webgl_html`.
+The viewer includes the scene data and plays animations locally. For custom
+`ShaderMaterial` effects, supply `vertex_shader` and `fragment_shader` in
+GLSL ES 1.00. Julia callbacks run only on the CPU. The
+[rendering guide](compatibility.md#Rendering-backends) lists the available
+shader attributes, uniforms and WebGL requirements.
 
 ```@example webgl
 using Diff3D # hide
@@ -1080,37 +1124,6 @@ using Pkg
 Pkg.test("Diff3D")
 ```
 
-The repository also includes a browser smoke test for generated WebGL output:
-
-This requires Python 3.11 or newer plus Playwright and Chromium. Install the
-browser tooling once with the commands below, substituting `python3` when that
-is the name of your Python 3.11+ executable:
-
-```powershell
-python -m pip install playwright
-python -m playwright install chromium
-```
-
-Linux hosts missing Chromium system libraries can instead run
-`python -m playwright install --with-deps chromium`.
-
-```powershell
-python examples/browser_webgl_smoke.py examples/output/live_webgl_showcase.html
-```
-
-To verify every non-planned entry in `examples/examples_registry.toml`, run:
-
-```powershell
-python examples/verify_examples_registry.py
-```
-
-The gallery-style example includes an animated robot, material turntable,
-instancing scene, particle scene, and runtime playback controls:
-
-```powershell
-julia --project=. examples/example_gallery.jl
-python examples/browser_webgl_smoke.py examples/output/example_gallery.html
-```
-
-The published documentation includes the generated gallery on the
-[Example Gallery](@ref) page.
+The [Publication Audit](@ref) lists the commands for generating the gallery,
+checking browser pixels and running the registered examples. Open the live
+[Example Gallery](@ref) to explore the animated robot and playback controls.

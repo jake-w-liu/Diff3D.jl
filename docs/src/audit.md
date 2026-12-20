@@ -1,71 +1,54 @@
 # Publication Audit
 
-This audit page records the technical-readiness checks expected before a public
-release.
+Run these commands from a checkout with Julia 1.13.x, Python 3.11 or newer
+and Node.js available. See the [2.1 validation record](https://github.com/jake-w-liu/Diff3D.jl/blob/main/release/2.1/evidence.md)
+for the environments, fixtures, measurements and limits of the reported runs.
 
-## Correctness Checks
+## Native tests and manual
 
-The Python checks require Python 3.11 or newer; substitute `python3` in the
-commands below when that is the executable name. Before running browser checks,
-install Playwright and Chromium with `python -m pip install playwright` and
-`python -m playwright install chromium`. On Linux hosts missing browser system
-libraries, use `python -m playwright install --with-deps chromium`.
+```sh
+julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+julia --project=docs docs/make.jl
+python test/check_no_local_paths.py
+```
 
-- Run `julia --project=. -e 'using Pkg; Pkg.test()'`.
-- Confirm exported API documentation coverage:
+Keep compiler optimizations and allocation checks enabled. The manual build
+runs the examples, checks all exported names, generates the [Example Gallery](@ref)
+and treats warnings as errors. Inspect `docs/build/index.html` locally.
+The [test guide](https://github.com/jake-w-liu/Diff3D.jl/blob/main/test/README.md)
+explains shard reports, optional three.js fixtures and concurrent rendering.
 
-  ```julia
-  using Diff3D
-  has_doc(mod, name) = isdefined(Base.Docs, :hasdoc) ?
-      getfield(Base.Docs, :hasdoc)(mod, name) :
-      haskey(Base.Docs.meta(mod), Base.Docs.Binding(mod, name))
-  missing = [n for n in names(Diff3D) if
-             isdefined(Diff3D, n) && !has_doc(Diff3D, n)]
-  isempty(missing)
-  ```
+## Browser checks
 
-- Regenerate representative WebGL examples and run the browser smoke test:
+Use the pinned Playwright version in a Python environment. On Linux, add
+`--with-deps` after `install` if browser system libraries are missing.
 
-  ```powershell
-  julia --project=. examples/live_webgl_showcase.jl
-  python examples/browser_webgl_smoke.py examples/output/live_webgl_showcase.html
-  ```
+```sh
+python -m pip install -r test/requirements-browser.txt
+python -m playwright install chromium
+julia --project=. examples/example_gallery.jl
+python examples/browser_webgl_smoke.py examples/output/example_gallery.html
+python test/browser_rendering.py --browser chromium
+python examples/verify_examples_registry.py --browser chromium
+```
 
-- Regenerate and smoke-test every non-planned parity registry entry:
+The smoke test checks a generated page. The pixel suite exercises rendering
+behavior, shader setup, animation and context restoration. The registry
+sweep regenerates and opens every example whose status is beyond planning.
+Check the logged renderer and WebGL capabilities when comparing results.
 
-  ```powershell
-  python examples/verify_examples_registry.py
-  ```
+## Release checks
 
-## Industrial Readiness Notes
-
-- Runtime dependencies should stay limited to packages needed by `src/`.
-  Optional paper/experiment dependencies belong in example scripts or separate
-  environments.
-- The test suite should remain broad enough to cover math, geometry, scene graph
-  transforms, materials, loaders, CPU rendering, WebGL export, differentiable
-  rendering, and regression cases.
-- Generated artifacts should not be required for package loading or tests.
-- Browser smoke tests should fail on JavaScript console errors, missing canvas
-  output, mismatched draw counts, and transparent center pixels.
-
-## Release Blockers To Resolve Outside Code
-
-- Keep the top-level MIT `LICENSE` file present for registry license detection.
-- Keep the top-level `Manifest.toml` untracked. Diff3D is a reusable package,
-  so dependency versions must resolve against the consuming Julia version.
-
-## CI Coverage
-
-- `.github/workflows/ci.yml` runs all six package test shards on Julia 1.13
-  and checks registered examples through `examples/verify_examples_registry.py`.
-  Routine CI covers Linux. Release validation adds macOS and Windows and
-  checks all 18 native shard reports against the same commit.
-- `test/check_no_local_paths.py` rejects machine-specific filesystem paths in
-  every tracked file and inside every tracked evidence archive, because a
-  registered package ships all of them.
-- Browser validation runs Chromium, Firefox and WebKit on Linux, Firefox under
-  Xvfb with Mesa llvmpipe. Every engine runs `test/browser_rendering.py` and the
-  registered-example sweep. The hosted macOS runners have no GPU and give
-  Firefox Apple's software OpenGL renderer, which drops clipped triangles, so
-  the harness records the unsanitised renderer and refuses that one.
+- Routine CI runs six optimized native shards on Linux and checks Chromium.
+  Release validation requires all 18 native shard reports from Linux, macOS
+  and Windows on the same commit. It also runs installed-package checks on
+  each platform, browser tests in Chromium, Firefox and WebKit on Linux, and
+  the [pinned comparison](https://github.com/jake-w-liu/Diff3D.jl/blob/main/benchmarks/threejs/README.md).
+  See [Platform and validation policy](@ref) for software renderer limits.
+- Keep the MIT license in the package root and the root manifest untracked.
+  The published-tree check scans tracked files and evidence archives for
+  local machine paths.
+- Match the package version, tag, validated commit and registered Git tree.
+  The documentation workflow deploys pushes to `main` under `dev/`. A version
+  tag builds the versioned manual and updates the `stable/` link.

@@ -12,7 +12,7 @@ The CPU renderer can split opaque draws across several threads. Exported
 - Some rendered pixels change where 2.0 departed from three.js: normal-map
   tangent frames, `geometryRoughness`, lit wireframes, `MeshDepthMaterial`,
   environment maps on Basic, Lambert and Phong materials, light maps, and fog
-  in the exported viewer. `CHANGELOG.md` lists them under *Behavior changes*.
+  in the exported viewer. See [Behavior changes](../../CHANGELOG.md#behavior-changes).
 
 ## Added
 
@@ -39,8 +39,8 @@ The CPU renderer can split opaque draws across several threads. Exported
 
 - The first `render!` after `using Diff3D` compiles only what the scene draws,
   and the common materials are precompiled.
-- With more than one Julia thread, `render!` draws opaque meshes in row bands
-  with images identical to a serial pass.
+- With multiple Julia threads, `render!` splits eligible opaque per-pixel
+  draws into row bands. Set `threaded=false` to force a serial pass.
 - The renderer reuses per-instance materials across displaced draws and
   releases worker references when switching renderers. Custom shader export
   flattens uniform arrays in one pass.

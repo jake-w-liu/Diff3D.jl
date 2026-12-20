@@ -1,54 +1,24 @@
 # Diff3D.jl
 
-Diff3D.jl is a Julia-native 3D graphics and differentiable rendering package with
-an API shaped after three.js. It includes a CPU rasterizer, soft differentiable
-rasterization, scene graph primitives, geometry generators, materials, lights,
-animation controls, loaders, and self-contained WebGL HTML export.
+Build a scene in Julia, render it to an image on the CPU, or export it as a
+standalone interactive WebGL page. Diff3D also provides a soft rasterizer for
+fitting scene parameters to images with automatic differentiation. The scene
+API follows three.js r186.
 
-## Status
-
-The [2.1 release notes](release/2.1/release-notes.md) describe the new
-loaders, browser features and threaded renderer. The
-[validation results](release/2.1/evidence.md) record the tested revisions,
-platforms and remaining limits.
-
-The [2.x compatibility contract](docs/src/compatibility.md) defines the stable
-public API, the supported behavior of each rendering backend, the deliberate
-differences from three.js r186 and the features not yet implemented. Version 2.0
-changed defaults, vertex orders and color spaces to follow three.js; the
-[migration notes](release/2.0/migration.md) list every change. Use the
-documentation for the package version you install.
-
-The [comparison with three.js measured for version 1.0](release/1.0/comparison.md)
-records native gradient timings, browser frames, startup and artifact sizes from two matched
-runs — a Linux runner with software rendering and a macOS host with a hardware
-GPU — including both execution orders and the raw evidence. Diff3D's advantages
-in those fixtures are Julia differentiation at larger parameter counts and
-smaller compressed standalone exports. Three.js had the lower browser-frame
-median in all 18 measurements of both runs; these results do not establish
-general rendering superiority for either engine.
+[Stable manual](https://jake-w-liu.github.io/Diff3D.jl/stable/) ·
+[Live gallery](https://jake-w-liu.github.io/Diff3D.jl/stable/gallery/) ·
+[Development manual](https://jake-w-liu.github.io/Diff3D.jl/dev/) ·
+[2.1 release notes](release/2.1/release-notes.md) ·
+[Validation results](release/2.1/evidence.md)
 
 ## Installation
 
-Diff3D requires Julia 1.13.x. With Juliaup, launch it with `julia +1.13`.
+Diff3D 2.1 requires **Julia 1.13.x**. In the Julia REPL, press `]` and run
+`add Diff3D`. Press Backspace to leave package mode. For a local checkout,
+run `julia --project=. -e 'using Pkg; Pkg.instantiate()'` from the repository
+root and start Julia with `julia --project=. --threads=auto`.
 
-Install the registered package with:
-
-```julia
-using Pkg
-Pkg.add("Diff3D")
-using Diff3D
-```
-
-To use a local development checkout, use:
-
-```julia
-using Pkg
-Pkg.develop(path = "path/to/Diff3D.jl")
-using Diff3D
-```
-
-## Quick Start
+## Render a cube
 
 ```julia
 using Diff3D
@@ -66,135 +36,86 @@ add!(scene, AmbientLight(color = Color3(0.25, 0.25, 0.25)))
 add!(scene, DirectionalLight(color = Color3(1.0, 1.0, 1.0), intensity = 1.5))
 
 target = RenderTarget(512, 512)
-render!(target, scene, camera)
-save_png("cube.png", target.color)
+cache = RenderCache()
+render!(target, scene, camera; shading=:smooth, cache=cache)
+save_png("cube.png", srgb_encode(tone_map_aces(target.color)))
 ```
 
-## Core Features
+`target.color` holds linear RGB in a height × width × 3 array. The last line
+tone maps the image and converts it to sRGB for display. Reuse the target and
+cache across frames. Copy the image first if you need to keep it.
 
-- Scene graph: `Object3D`, `Scene`, `Group`, `Mesh`, `LineObject`,
-  `PointsObject`, `Sprite`, `LOD`, layers, skeletons, and instancing.
-- Math: `Vec2`, `Vec3`, `Vec4`, `Mat3`, `Mat4`, `Quaternion`, `Euler`,
-  bounding volumes, rays, planes, frustums, and interpolation helpers.
-- Geometry: boxes, spheres, planes, cylinders, cones, torus variants,
-  polyhedra, lathe/tube/extrude/shape/capsule geometries, wireframes, edges,
-  the `Curve`/`Path`/`Shape` hierarchy, and in-place transforms.
-- Materials and lighting: basic, Lambert, Phong, standard/PBR, physical, toon,
-  matcap, normal, depth, line, point, sprite, shader materials, common light
-  types, IES profiles, and shadow maps.
-- Rendering: CPU rasterization, smooth/flat shading, texture maps, clipping,
-  scissor, logarithmic depth, MSAA, tiled rendering, post-processing passes, and
-  self-contained WebGL HTML export.
-- Differentiable workflows: ForwardDiff-compatible soft rendering, image loss
-  functions, numerical/reverse gradients, and inverse-rendering optimizers.
-- I/O and loaders: PPM/PNG/PDF output; PNG, JPEG, HDR, EXR and KTX2 decoding;
-  OBJ/MTL/STL/PLY/XYZ, glTF/GLB, SVG and typeface loading; STL, OBJ, PLY and
-  glTF writing; and base64/DEFLATE helpers.
-
-## Documentation
-
-Julia help mode is available for every exported public name:
+## Explore the same scene in a browser
 
 ```julia
-?RenderTarget
-?render!
-?save_webgl_html
+cube = WebGLExportCase("cube", "Cube", "Drag to orbit.", scene;
+                       camera=camera, tone_mapping=:aces)
+save_webgl_html("cube.html", [cube])
 ```
 
-Full documentation is available on GitHub Pages:
+Open `cube.html` in a browser with WebGL enabled. The file embeds the scene
+and viewer. To keep animation clips when importing a GLB, use
+`load_glb_asset` and pass the asset's `scene` and `animations` to
+`WebGLExportCase`.
 
-```text
-https://jake-w-liu.github.io/Diff3D.jl/stable/
-```
+## Choose a rendering path
 
-The example gallery is published inside the docs at:
+- **CPU images** — `render!` draws meshes, instances, skins, lines, points
+  and sprites. Use `render_msaa!` for multisampling. Julia can split opaque
+  per-pixel draws across threads. Set `threaded=false` on `render!` if you
+  parallelize frames yourself. Give each render its own mutable scene, camera,
+  target and cache.
+- **Inverse rendering** — `soft_render` takes vertices, triangle indices,
+  face colors and a view-projection matrix. Keep topology fixed and preserve
+  scalar types for ForwardDiff. The [manual](docs/src/index.md) fits colors
+  with Adam and checks derivatives against finite differences.
+- **Interactive export** — `save_webgl_html` supports keyframe playback,
+  additive animation, built-in materials and custom GLSL ES 1.00 shaders.
+  Julia fragment callbacks run on the CPU. Supply both GLSL sources to
+  export a `ShaderMaterial`.
 
-```text
-https://jake-w-liu.github.io/Diff3D.jl/stable/gallery/
-```
-
-A Documenter.jl scaffold is provided in `docs/`. To build it locally:
+To measure a scene after warmup, run the following with the cube above.
 
 ```julia
-using Pkg
-Pkg.activate("docs")
-Pkg.instantiate()
-include("docs/make.jl")
+stats = benchmark_render(scene, camera, 512, 512; shading=:smooth)
+@show stats.median_s stats.alloc_bytes
 ```
 
-The documentation environment refers to this checkout by a relative path, so it
-needs no development path of its own. Build it with Julia 1.13.
+`alloc_bytes` counts Julia allocations in bytes for the first measured frame.
+Deformed geometry and worker tasks can still allocate with a cache.
 
-After a successful build, open the local documentation at:
+## Assets and compatibility
 
-```text
-docs/build/index.html
-```
+Diff3D 2.1 decodes glTF/GLB with Draco, meshopt and Basis Universal data in
+Julia. Other loaders include OBJ, STL, PLY, FBX, Collada, USD, 3MF, LDraw,
+VRML, SVG, OpenEXR, TIFF and KTX2. Export options include PNG, PDF, EXR,
+OBJ, STL, PLY, glTF/GLB and USDZ.
 
-## Examples
+See the [API reference](https://jake-w-liu.github.io/Diff3D.jl/stable/api/)
+or type `?render!` in Julia. The [compatibility guide](docs/src/compatibility.md)
+covers backend differences, supported formats and ownership rules. For 1.x
+projects, start with the [2.0 migration notes](release/2.0/migration.md).
 
-Browser verification requires Python 3.11 or newer, Playwright, and its
-Chromium browser. The commands below use `python`; substitute `python3` when
-that is the name of your Python 3.11+ executable. Install the browser tooling
-once from the repository root:
+## Examples, tests and documentation
 
-```powershell
-python -m pip install playwright
-python -m playwright install chromium
-```
+Run these commands from an instantiated checkout. The documentation build
+runs the manual examples and generates the live gallery in `docs/build/`.
 
-On a Linux host that also needs Chromium's system libraries, use
-`python -m playwright install --with-deps chromium`, as CI does.
-
-Generate an interactive WebGL showcase:
-
-```powershell
-julia --project=. examples/live_webgl_showcase.jl
-python examples/browser_webgl_smoke.py examples/output/live_webgl_showcase.html
-```
-
-Generate the example gallery with the animated robot and playback speed control:
-
-```powershell
+```sh
 julia --project=. examples/example_gallery.jl
-python examples/browser_webgl_smoke.py examples/output/example_gallery.html
-```
-
-The example parity registry is maintained in
-`examples/examples_registry.toml`. Generated HTML outputs live under
-`examples/output/` and are ignored by git.
-
-Run the full registered example generation and browser-smoke sweep:
-
-```powershell
-python examples/verify_examples_registry.py
-```
-
-## Verification
-
-Run the Julia test suite:
-
-```powershell
 julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+julia --project=docs docs/make.jl
 ```
 
-Run API documentation coverage:
+Open `examples/output/example_gallery.html` or `docs/build/index.html`.
+See [testing instructions](test/README.md) for optimized shards, optional
+assets and Playwright setup, and the [publication audit](docs/src/audit.md)
+for browser and release checks.
 
-```powershell
-julia --project=. -e 'using Diff3D; has_doc(m,n) = isdefined(Base.Docs,:hasdoc) ? getfield(Base.Docs,:hasdoc)(m,n) : haskey(Base.Docs.meta(m),Base.Docs.Binding(m,n)); missing = [n for n in names(Diff3D) if isdefined(Diff3D,n) && !has_doc(Diff3D,n)]; @show missing'
-```
-
-Run the browser smoke test for a generated HTML export:
-
-```powershell
-python examples/browser_webgl_smoke.py examples/output/live_webgl_showcase.html
-```
-
-Run browser verification for every non-planned parity registry entry:
-
-```powershell
-python examples/verify_examples_registry.py
-```
+The [three.js comparison harness](benchmarks/threejs/README.md) checks
+matched outputs before timing them. The [1.0 results](release/1.0/comparison.md)
+apply to that version and its recorded environments.
 
 ## Contributors
 

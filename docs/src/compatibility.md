@@ -93,6 +93,10 @@ pyramid from the base before uploading the authored levels. Explicit environment
 LOD remains capped at the last authored level; automatic minification can reach
 the generated tail. Supply a complete chain to author every sampled level.
 
+`render!` uses `threaded=true` by default. With multiple Julia threads it
+can split opaque per-pixel draws into row bands. A Julia `ShaderMaterial`
+program keeps that pass serial. Use `threaded=false` to opt out.
+
 Cache call forms are `render!(target, scene, camera; cache=RenderCache())`,
 `render_pooled!(target, scene, camera, RenderCache())`, and
 `render_tiled!(target, scene, camera; tiles=1, cache=[RenderCache()])`.
@@ -130,11 +134,12 @@ three.js r186 on purpose:
   not grouped by material. Each instance of a transparent `InstancedMesh` is
   sorted by its own depth. Lines are sampled at integer pixel positions, and
   point size attenuation scales with the camera-to-target distance.
-  Transparent surfaces and fog blend in linear light, as three.js does when it
+  On the CPU, transparent surfaces and fog blend in linear light, as three.js does when it
   renders to a linear target followed by `OutputPass`; three.js drawing
   straight to an sRGB canvas blends the encoded colours instead (white at
   opacity 0.5 over black stores linear 0.5, which encodes to 188/255, where the
-  canvas shows 127/255).
+  canvas shows 127/255). The exported viewer applies fog after tone mapping
+  and output encoding.
 - Shading: ambient and fill light, the transmission background, anisotropy
   (isotropic broadening) and rect-area lights (a 3x3 quadrature of the
   point-light BRDF rather than LTC) use Diff3D's own models. Direct lighting of
