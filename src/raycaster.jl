@@ -1426,8 +1426,9 @@ by 0.01) and splits it into eight equal octants per level, keeping the
 non-empty ones as `sub_trees` and splitting again an octant with more than
 `triangles_per_leaf` (8) triangles while its level is below `max_level`
 (16). An octant with only coincident copies of one triangle stays a leaf,
-as does an octant whose bounds round to its parent's box. Subdivision
-cannot separate these copies. Queries still consider every copy.
+as does an octant whose bounds round to its parent's box. Two successive
+splits that duplicate the entire triangle set across siblings also stop
+subdivision of those copies. Queries still consider every triangle.
 `layers` selects the meshes `octree_from_graph_node` reads. The fields
 `box`, `bounds`, `layers`, `triangles_per_leaf`, `max_level` and `sub_trees`
 are public; a cell's triangles are internal (three.js marks them private).
@@ -1570,12 +1571,14 @@ end
 Split `octree.box` into its eight octants and move every triangle of the
 cell into each octant whose box it intersects; non-empty octants become
 `sub_trees`, and those holding more than `triangles_per_leaf` triangles are
-split again while `level < max_level` subject to the coincident-triangle
-and rounding limits described under [`Octree`](@ref). Throws
+split again while `level < max_level` subject to the subdivision limits
+described under [`Octree`](@ref). Throws
 `ArgumentError` when the cell has no box yet (three.js returns without
 splitting); [`octree_calc_box!`](@ref) gives it one.
 """
-function octree_split!(tree::Octree, level::Integer)
+octree_split!(tree::Octree, level::Integer) = _octree_split!(tree, level, false)
+
+function _octree_split!(tree::Octree, level::Integer, parent_duplicated::Bool)
     box = tree.box
     box === nothing &&
         _throw_octree("octree_split!: the octree has no box; call octree_calc_box! or octree_build!")
@@ -1585,6 +1588,7 @@ function octree_split!(tree::Octree, level::Integer)
         mn = _octree_add(box.min, Vec3(x * half.x, y * half.y, z * half.z))
         push!(subs, Octree(Box3(mn, _octree_add(mn, half))))
     end
+    n_parent = length(tree.triangles)
     # `while (triangle = this.triangles.pop())`: the last triangle first.
     while !isempty(tree.triangles)
         ot = pop!(tree.triangles)
@@ -1593,13 +1597,19 @@ function octree_split!(tree::Octree, level::Integer)
                 push!(sub.triangles, ot)
         end
     end
+    # Distinct triangles can also cover the same area. Repeatedly copying
+    # the full set into several children grows exponentially. A cluster in
+    # just one child still benefits from finer spatial subdivision.
+    duplicates = count(sub -> length(sub.triangles) == n_parent, subs) > 1
     for sub in subs
         n = length(sub.triangles)
         n == 0 && continue
-        if n > tree.triangles_per_leaf && level < tree.max_level && sub.box !== box
+        copied = duplicates && n == n_parent
+        if n > tree.triangles_per_leaf && level < tree.max_level && sub.box !== box &&
+           !(parent_duplicated && copied)
             first_triangle = first(sub.triangles).triangle
             if n == 1 || !all(ot -> _octree_same_corners(first_triangle, ot.triangle), sub.triangles)
-                octree_split!(sub, level + 1)
+                _octree_split!(sub, level + 1, copied)
             end
         end
         push!(tree.sub_trees, sub)

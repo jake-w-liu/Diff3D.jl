@@ -15,6 +15,19 @@ using Test, Diff3D
     @test octree_ray_intersect(tree, ray).distance ≈ 1
     miss = Ray(Vec3(.8,.8,1.), Vec3(0.,0.,-1.))
     @test octree_ray_intersect(tree, miss) === nothing
+
+    # The same explosion occurs inside the common area of distinct faces.
+    overlap = Octree()
+    for y in range(0.85, 1.0; length=9)
+        octree_add_triangle!(overlap, Triangle(a, b, Vec3(0., y, 0.)))
+    end
+    octree_calc_box!(overlap)
+    octree_split!(overlap, 10)
+    cells(t) = 1 + sum(cells, t.sub_trees; init=0)
+    @test cells(overlap) < 256
+    @test length(octree_ray_triangles(overlap, ray)) == 9
+    @test octree_ray_intersect(overlap, ray).distance ≈ 1
+    @test octree_ray_intersect(overlap, miss) === nothing
 end
 
 # A user-defined node without a `layers` field: its mask lives in the store.
