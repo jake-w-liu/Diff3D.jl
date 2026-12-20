@@ -67,9 +67,9 @@ end
     return gamma <= max(P(2), eps) / -log(floatmin(P))
 end
 
-# ForwardDiff's scalar division multiplies partials by inv(gamma), which can
-# overflow even when each partial divided by gamma is finite. Work recursively
-# on the partials so each nested ForwardDiff level retains its dependence.
+# Some ForwardDiff versions multiply partials by the reciprocal of the
+# divisor. For subnormal gamma or sigma that can overflow even when the
+# quotient is finite. Recurse so nested partials retain their dependence.
 @inline _soft_depth_divide(a, b) = a / b
 
 @inline function _soft_depth_divide(a::ForwardDiff.Dual{Tag,V,N},
@@ -817,7 +817,7 @@ end
 end
 
 @inline _soft_face_coverage(tri::_SoftScreenTriangle, cx, cy, σ, eps) =
-    _soft_sigmoid_coverage(_soft_face_distance(tri, cx, cy) / σ, tri.area, eps)
+    _soft_sigmoid_coverage(_soft_depth_divide(_soft_face_distance(tri, cx, cy), σ), tri.area, eps)
 
 # A depth-only reference can leave every product cᵢ*dᵢ too small to
 # represent accurately. Recompute such pixels with an effective-weight
@@ -842,7 +842,7 @@ end
 end
 
 @inline function _soft_effective_log_coverage(tri::_SoftScreenTriangle, cx, cy, σ, eps)
-    x = _soft_face_distance(tri, cx, cy) / σ
+    x = _soft_depth_divide(_soft_face_distance(tri, cx, cy), σ)
     coverage = _soft_sigmoid_coverage(x, tri.area, eps)
     # Keep the direct renderer's activity convention. A coverage rounded
     # to zero cannot become the depth reference in the effective path.
@@ -1280,7 +1280,7 @@ end
         tri = screen_tris[_soft_pixel_face(tiles, k)]
         _soft_covers(tri, px, py) || continue
         distance = _soft_face_distance(tri, cx, cy)
-        coverage = _soft_sigmoid_coverage(distance / σ, tri.area, eps)
+        coverage = _soft_sigmoid_coverage(_soft_depth_divide(distance, σ), tri.area, eps)
         _soft_zero_tangent(coverage) && continue
         depth = W(tri.depth)
         if !iszero(_primal_value(coverage)) && _primal_value(depth) < _primal_value(reference)

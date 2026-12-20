@@ -596,8 +596,20 @@ end
             @test_skip name
             continue
         end
-        # map.gif of meshWithTexture.wrl is not read: Diff3D decodes PNG and JPEG.
-        asset = Diff3D.load_vrml(path; missing_textures=:skip)
+        # The geometry oracle omits map.gif. A complete three.js checkout
+        # includes it, and :skip only applies to missing files.
+        asset = if name == "meshWithTexture.wrl"
+            if isfile(joinpath(dirname(path), "map.gif"))
+                @test_throws "not a PNG or JPEG" Diff3D.load_vrml(path; missing_textures=:skip)
+            end
+            mktempdir() do empty_dir
+                result = Diff3D.parse_vrml(read(path); base_path=empty_dir * "/", missing_textures=:skip)
+                @test only(result.missing_textures).reference == "map.gif"
+                result
+            end
+        else
+            Diff3D.load_vrml(path; missing_textures=:skip)
+        end
         lines = _vrv_digest_lines!(String[], asset.scene)
         @test length(lines) == want["lines"]
         @test bytes2hex(sha256(join(lines, "\n"))) == want["digest"]
