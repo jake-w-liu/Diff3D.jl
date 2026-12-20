@@ -9134,10 +9134,9 @@ function _svg_linejoin(raw::AbstractString)
     value == "miter" && return :miter
     value == "round" && return :round
     value == "bevel" && return :bevel
-    value == "miter-clip" && error("unsupported SVG stroke-linejoin $raw")
+    value == "miter-clip" && return :miter_clip
     # SVGLoader copies any other value and joins it as a miter, the default
-    # branch of its join switch (SVGLoader.js:2509-2546); miter-clip, which it
-    # draws differently, is not implemented.
+    # branch of its join switch (SVGLoader.js:2509-2546).
     return :miter
 end
 
@@ -12591,8 +12590,8 @@ skips it (SVGLoader.js:243-245), on fill and stroke alike; an unknown
 `stroke-linecap` is butt and an unknown `stroke-linejoin` is miter, the default
 branches of SVGLoader's cap and join code. Differences from `SVGLoader`:
 `currentColor`, `inherit`, `context-fill` and other values that are not a
-colour raise an error (SVGLoader warns and paints white); `miter-clip` joins
-raise an error; `clip-path` is applied and `<clipPath>` contents are not drawn
+colour raise an error (SVGLoader warns and paints white). Diff3D applies
+`clip-path` and skips drawing the contents of `<clipPath>`
 (SVGLoader ignores `clip-path` and draws the contents as ordinary paths);
 lengths in a `style` attribute are read at full precision (SVGLoader reads the
 browser's style object, which keeps six significant digits); `rect`, `circle`,
@@ -13099,12 +13098,27 @@ function _svg_add_miter_join!(positions::Vector{Float64},
                               normals::Vector{Float64}, uvs::Vector{Float64},
                               indices::Vector{Int}, p::Vec2{Float64}, d1, d2,
                               outer1::Vec2{Float64}, outer2::Vec2{Float64},
-                              half_width::Float64, miterlimit::Float64)
+                              half_width::Float64, miterlimit::Float64, clip::Bool)
     miter = _svg_offset_line_intersection(outer1, d1, outer2, d2)
-    if miter === nothing ||
-       hypot(miter.x - p.x, miter.y - p.y) > half_width * miterlimit + 1e-9
-        _svg_add_bevel_join!(positions, normals, uvs, indices, p, outer1, outer2)
+    miter === nothing &&
+        return _svg_add_bevel_join!(positions, normals, uvs, indices, p, outer1, outer2)
+    distance = hypot(miter.x - p.x, miter.y - p.y)
+    limit = half_width * miterlimit
+    if clip && distance > limit && isfinite(distance)
+        # SVGLoader r186 interpolates each outer corner towards the tip
+        # by the same fraction. Keep the complete fan on either turn.
+        fraction = limit / distance
+        left = _svg_lerp_point(outer1, miter, fraction)
+        right = _svg_lerp_point(outer2, miter, fraction)
+        center = _svg_push_stroke_vertex!(positions, normals, uvs, p, 0.5, 0.5)
+        a = _svg_push_stroke_vertex!(positions, normals, uvs, outer1, 0.0, 0.0)
+        l = _svg_push_stroke_vertex!(positions, normals, uvs, left, 0.0, 1.0)
+        r = _svg_push_stroke_vertex!(positions, normals, uvs, right, 1.0, 1.0)
+        b = _svg_push_stroke_vertex!(positions, normals, uvs, outer2, 1.0, 0.0)
+        push!(indices, center, a, l, center, l, r, center, r, b)
         return nothing
+    elseif !isfinite(distance) || distance > limit + 1e-9
+        return _svg_add_bevel_join!(positions, normals, uvs, indices, p, outer1, outer2)
     end
     # The join covers the quadrilateral p-outer1-miter-outer2: the segment
     # quads end on the normals through p, so the triangle p-outer1-outer2
@@ -13171,9 +13185,9 @@ function _svg_add_stroke_join!(positions::Vector{Float64},
     elseif linejoin === :round
         _svg_add_round_join!(positions, normals, uvs, indices, p, outer1, outer2,
                              half_width, turn)
-    elseif linejoin === :miter
+    elseif linejoin === :miter || linejoin === :miter_clip
         _svg_add_miter_join!(positions, normals, uvs, indices, p, d1, d2,
-                             outer1, outer2, half_width, miterlimit)
+                             outer1, outer2, half_width, miterlimit, linejoin === :miter_clip)
     else
         error("unsupported SVG stroke-linejoin $(linejoin)")
     end
@@ -13193,7 +13207,7 @@ function _svg_stroke_outline_geometry(points::Vector{Vec2{Float64}},
     length(work_points) >= 2 && stroke_width > 0.0 || return BufferGeometry()
     linecap in (:butt, :round, :square) ||
         error("unsupported SVG stroke-linecap $(linecap)")
-    linejoin in (:miter, :round, :bevel) ||
+    linejoin in (:miter, :miter_clip, :round, :bevel) ||
         error("unsupported SVG stroke-linejoin $(linejoin)")
     miterlimit >= 1.0 || error("SVG stroke-miterlimit must be at least 1")
     half_width = stroke_width / 2.0
@@ -13266,7 +13280,8 @@ end
 Build triangle geometry for a stroked 2D point loop or polyline, similar to
 three.js `SVGLoader.pointsToStroke`. The tessellator expands each
 non-degenerate segment into quads and supports square/round caps plus
-miter/bevel/round joins.
+miter, clipped miter, bevel and round joins. Use `linejoin=:miter_clip` to
+truncate long miters at a fraction set by `miterlimit`.
 """
 function points_to_stroke_geometry(points::AbstractVector{<:Vec2};
                                    closed::Bool=false,
@@ -13322,7 +13337,7 @@ svg_meshes(path::String; kwargs...) = svg_meshes(load_svg(path; kwargs...))
 
 The outline tessellator emits a quad per non-degenerate path segment, expands
 `stroke-dasharray`/`stroke-dashoffset` into visible stroked subpaths, and adds
-square/round caps plus miter/bevel/round exterior joins. It is useful when a
+square/round caps plus miter, miter-clip, bevel and round exterior joins. It is useful when a
 downstream renderer needs triangle meshes instead of native line primitives.
 """
 function svg_stroke_meshes(svg::SVGDocument)

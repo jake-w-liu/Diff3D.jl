@@ -762,10 +762,29 @@ end
     </svg>""")
     @test doc.paths[1].style.stroke_linecap === :butt && doc.paths[1].style.stroke_linejoin === :miter
     @test doc.paths[2].style.stroke_linecap === :round && doc.paths[2].style.stroke_linejoin === :round
-    # miter-clip, which SVGLoader draws and Diff3D does not, stays an error,
-    # and so does a colour three.js would also not parse outside url().
-    @test_throws ErrorException _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><line x2="1" stroke="#000" stroke-linejoin="miter-clip"/></svg>""")
     @test_throws "unsupported SVG color" _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="notacolor"/></svg>""")
+end
+
+@testset "SVG miter-clip joins" begin
+    doc = _ldf_svg("""<svg xmlns="http://www.w3.org/2000/svg">
+        <g stroke="#000" stroke-width="2" stroke-linejoin="miter-clip" stroke-miterlimit="1">
+          <polyline points="0,0 10,0 10,10"/>
+        </g></svg>""")
+    @test only(doc.paths).style.stroke_linejoin === :miter_clip
+    loaded = only(svg_stroke_meshes(doc)).geometry
+    for side in (1, -1)
+        points = [Vec2(0, 0), Vec2(10, 0), Vec2(10, 10side)]
+        stroke(join, limit) = points_to_stroke_geometry(points; stroke_width=2,
+                                                        linejoin=join, miterlimit=limit)
+        clipped = stroke(:miter_clip, 1)
+        @test clipped.n_faces == 7
+        # For a 90 degree corner the r186 interpolation fraction is 1 / √2.
+        f = inv(sqrt(2.0))
+        @test clipped.positions[end-8:end-3] ≈ [10 + f, -side, 0, 11, -side*f, 0]
+        @test stroke(:miter_clip, sqrt(2.0)).positions == stroke(:miter, 4).positions
+        @test stroke(:miter, 1).positions == stroke(:bevel, 1).positions
+        side == 1 && @test loaded.positions == clipped.positions
+    end
 end
 
 # ------------------------------------------------------------------------
