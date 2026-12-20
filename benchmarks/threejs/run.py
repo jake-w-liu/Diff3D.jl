@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import subprocess
 import sys
@@ -23,11 +23,21 @@ def portable_argument(argument: str, *, root: Path, output: Path) -> str:
     a tool installed elsewhere, such as the interpreter, and is reduced to its
     program name. Relative arguments and plain options are returned unchanged.
     """
-    # The output directory can live inside the repository, so replace it first.
-    text = argument.replace(str(output), "<output>").replace(str(root), "<repo>")
-    if text == argument and Path(argument).is_absolute():
-        return Path(argument).name
-    return text
+    option, sep, value = argument.partition("=") if argument.startswith("--") else ("", "", argument)
+    if option and not sep:
+        return argument
+    # Accept paths from either platform, including Windows drive and UNC paths.
+    path = PureWindowsPath(value)
+    if not path.drive and not value.startswith("\\"):
+        path = PurePosixPath(value)
+    if not path.root:
+        return argument
+    # Check whole path components so a sibling like "results-old" never matches.
+    for directory, placeholder in ((output, "<output>"), (root, "<repo>")):
+        base = type(path)(str(directory))
+        if path.is_relative_to(base):
+            return option + sep + (PurePosixPath(placeholder) / path.relative_to(base).as_posix()).as_posix()
+    return option + sep + path.name
 
 
 def main():

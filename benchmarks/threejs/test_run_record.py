@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -40,9 +40,21 @@ class PortableArgumentTests(unittest.TestCase):
 
     def test_external_absolute_paths_keep_only_the_program_name(self):
         for argument, expected in (("/opt/python-env/bin/python", "python"),
-                                   ("/usr/local/bin/node", "node")):
+                                   ("/usr/local/bin/node", "node"),
+                                   (r"C:\tools\bin\julia.exe", "julia.exe"),
+                                   (r"\\server\share\bin\python.exe", "python.exe")):
             with self.subTest(argument=argument):
                 self.assertEqual(self.portable(argument, self.outside), expected)
+
+    def test_windows_repository_and_output_use_portable_separators(self):
+        root = PureWindowsPath(r"C:\checkout\Diff3D.jl")
+        output = root / "results"
+        for argument, expected in ((r"c:\checkout\Diff3D.jl\results\html\scene.html", "<output>/html/scene.html"),
+                                   (f"--project={root}", "--project=<repo>"),
+                                   (str(root / "results-old/log"), "<repo>/results-old/log"),
+                                   (str(root.parent / "Diff3D.jl-old/tool.exe"), "tool.exe")):
+            with self.subTest(argument=argument):
+                self.assertEqual(portable_argument(argument, root=root, output=output), expected)
 
     def test_relative_arguments_and_options_are_unchanged(self):
         for argument in ("julia", "node", "--startup-file=no", "--browser", "chromium",
