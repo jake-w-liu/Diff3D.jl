@@ -858,6 +858,46 @@ end
     @test Diff3D._render_order_key(proxies[1]) == Diff3D._render_order_key(mesh) == (4.0, -3.0)
 end
 
+@testset "Displacement uses the direction of finite normals and the selected UV buffer" begin
+    plane = PlaneGeometry()
+    texture = _displacement_texture()
+    material = MeshLambertMaterial(displacement_map=texture)
+    plane.normals[3:3:end] .= [1e-300, 1e300, 0.0, -1.0]
+    texture.tex_coord = 1
+    # A UV2 texel with height 1 at every vertex, irrespective of primary UVs.
+    set_attribute!(plane, :uv2, fill(0.5f0, 8), 2)
+    @test Diff3D._displacement_heights(plane, material) == ones(4)
+    @test Diff3D._displaced_geometry(plane, material).positions[3:3:end] ==
+          [1.0, 1.0, 0.0, -1.0]
+    @test all(iszero, plane.positions[3:3:end])
+end
+
+@testset "Renderers validate edited geometry before displacement or smooth draws" begin
+    camera = PerspectiveCamera()
+    target = RenderTarget(8, 8)
+    material = MeshLambertMaterial(displacement_map=_displacement_texture())
+    for object in (Mesh(PlaneGeometry(), material), InstancedMesh(PlaneGeometry(), material, 1))
+        scene = Scene()
+        add!(scene, object)
+        pop!(object.geometry.positions)
+        @test_throws ArgumentError render!(target, scene, camera)
+        @test_throws ArgumentError render_pooled!(target, scene, camera, RenderCache())
+        @test_throws ArgumentError render_tiled!(target, scene, camera; tiles=2)
+        @test_throws ArgumentError soft_render_scene(scene, camera, 8, 8)
+        @test_throws ArgumentError compute_shadow_map(scene, DirectionalLight(); resolution=8)
+    end
+    scene = Scene()
+    plane = PlaneGeometry()
+    add!(scene, Mesh(plane, MeshLambertMaterial(); flat_shading=false))
+    cache = RenderCache()
+    tiles = [RenderCache(), RenderCache()]
+    render_pooled!(target, scene, camera, cache)
+    render_tiled!(target, scene, camera; tiles=2, cache=tiles)
+    plane.indices[1] = plane.n_vertices + 1
+    @test_throws ArgumentError render_pooled!(target, scene, camera, cache)
+    @test_throws ArgumentError render_tiled!(target, scene, camera; tiles=2, cache=tiles)
+end
+
 @testset "displacement_map in the WebGL export and on instances" begin
     texture = _displacement_texture()
     material = MeshLambertMaterial(displacement_map=texture, displacement_scale=0.8,
@@ -913,9 +953,27 @@ end
     web(scene) = positions(Diff3D._web_case_json(WebGLExportCase("d", "D", "", scene; camera=camera)))
     @test web(mapped) == web(manual)
     @test plane.positions == original
+    # A fresh displaced geometry must not discard the cached material for
+    # every instance. In-place colour edits still need to affect the image.
+    cache = RenderCache()
+    cached = (t, s) -> render!(t, s, camera; cache)
+    before = draw(cached, mapped)
+    materials = only(cache.instanced_materials).materials
+    batch = only(collect_instanced(mapped))
+    set_instance_color!(batch, 1, Color3(0.25, 0.5, 0.75))
+    after = draw(cached, mapped)
+    @test after != before
+    @test after == draw(plain, mapped)
+    @test only(cache.instanced_materials).materials === materials
     points = Scene()
     add!(points, InstancedMesh(PlaneGeometry(), material, 2; draw_mode=:points))
     @test_throws ArgumentError render!(RenderTarget(8, 8), points, camera)
+    # The same unsupported draw mode in a hidden subtree has no caster.
+    hidden = Group()
+    hidden.visible = false
+    add!(hidden, only(collect_instanced(points)))
+    add!(points, hidden)
+    @test all(isinf, compute_shadow_map(points, light; resolution=8).depth)
 end
 
 # ---------------------------------------------------------------------------

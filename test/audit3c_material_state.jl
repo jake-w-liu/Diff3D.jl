@@ -420,6 +420,22 @@ end
         scene, light = caster_scene(shadow_side=side, side=:double)
         @test any(isfinite, compute_shadow_map(scene, light; resolution=32).depth) == casts
     end
+    # Only the object matrix determines frontFace. Reflection in an instance
+    # matrix alone reverses the plane's facing in both the colour and depth pass.
+    for object_x in (-1.0, 1.0), instance_x in (-1.0, 1.0), side in (:front, :back, :double)
+        scene = Scene()
+        material = MeshLambertMaterial(side=side, shadow_side=side)
+        plane = InstancedMesh(PlaneGeometry(), material, [mat4_scaling(instance_x, 1.0, 1.0)];
+                              cast_shadow=true)
+        plane.scale = Vec3(object_x, 1.0, 1.0)
+        add!(scene, plane)
+        light = DirectionalLight(position=Vec3(0.0, 0.0, 5.0), cast_shadow=true)
+        target = RenderTarget(16, 16)
+        render!(target, scene, PerspectiveCamera())
+        casts = side === :double || (side === :front) == (instance_x > 0)
+        @test any(isfinite, target.depth) == casts
+        @test any(isfinite, compute_shadow_map(scene, light; resolution=16).depth) == casts
+    end
     # WebGLShadowMap.js:443 and :496: local planes clip the caster only with
     # clipShadows.
     planes = [Plane(Vec3(1.0, 0.0, 0.0), 0.0)]

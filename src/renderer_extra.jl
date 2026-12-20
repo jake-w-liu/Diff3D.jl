@@ -756,6 +756,17 @@ function _prepare_instanced_material_states!(states::Vector{_InstancedMaterialSt
     for slot in eachindex(states)
         state = states[slot]
         object = objects[slot]
+        # A displaced batch gets a fresh geometry proxy every frame. Its
+        # per-instance materials depend only on the base material and colours.
+        # Transfer the cache to the new proxy. _instanced_materials! still
+        # compares the saved colours to pick up any in-place changes.
+        previous = state.mesh
+        if previous !== object && previous !== nothing &&
+           previous.instance_colors === object.instance_colors &&
+           state.base_material === object.material
+            state.mesh = object
+            continue
+        end
         if state.mesh !== object ||
            (state.base_material !== nothing &&
             !_same_instanced_base_material(state.base_material, object.material))
@@ -1539,6 +1550,7 @@ function _render_pooled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                           cache.skinned_matrices, cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(cache.meshes, scene)
     _prepare_scene_environment!(cache.meshes, scene)
+    _validate_render_triangles!(cache.meshes, cache.instanced, "render_pooled!")
     _collect_lights_into!(cache.lights, scene, layer_mask)
     try
         _arm_light_world_cache!(cache.lights)
@@ -1562,8 +1574,6 @@ function _render_pooled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractC
                                                        cache.smooth_iw)
             end
             for (instanced_slot, im) in pairs(cache.instanced)
-                _validate_instanced_mesh(im, "render_pooled!")
-                _check_instanced_bump(_instanced_material(im), "render_pooled!")
                 _check_instanced_per_face(_instanced_material(im), "render_pooled!")
                 _in_render_order_bucket(im, order_keys, order_bucket, order_count) ||
                     continue
@@ -4635,13 +4645,12 @@ function _render_tiled_frame!(rt::RenderTarget, scene::Scene, camera::AbstractCa
                                           shared_cache.morph_positions; layer_mask=layer_mask)
     _prepare_displaced_render_meshes!(meshes, scene)
     _prepare_scene_environment!(meshes, scene)
+    _validate_render_triangles!(meshes, instanced, "render_tiled!")
     lights = shared_cache.lights
     _collect_lights_into!(lights, scene, layer_mask)
     Base.inferencebarrier(_check_tiled_fragment_state)(meshes, instanced, rt.stencil !== nothing)
     instanced_material_states = shared_cache.instanced_materials
     for (instanced_slot, im) in pairs(instanced)
-        _validate_instanced_mesh(im, "render_tiled!")
-        _check_instanced_bump(_instanced_material(im), "render_tiled!")
         _check_instanced_per_face(_instanced_material(im), "render_tiled!")
         (_visible_in_tree(im) && _instanced_triangle_drawable(im)) || continue
         mat = _instanced_material(im)

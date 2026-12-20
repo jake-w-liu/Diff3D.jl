@@ -600,11 +600,11 @@ _raster_shadow_geometry!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                          geo, world_mat::Mat4, mvp::Mat4, mat;
                          clipping_planes=_NO_PLANES) =
     _raster_shadow_geometry_planes!(depth, W, H, geo, world_mat, mvp, mat,
-                                    clipping_planes)
+                                    clipping_planes, _world_mirrors_faces(world_mat))
 
 function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                                          geo, world_mat::Mat4, mvp::Mat4, mat,
-                                         clipping_planes)
+                                         clipping_planes, mirrored::Bool)
     has_uvs = _has_texture_uvs(geo)
     # Material map fields are untyped, and only a `Texture` contributes alpha
     # (`_texture_alpha_channel`, `_has_alpha_map`). Branching on that gives the
@@ -615,22 +615,22 @@ function _raster_shadow_geometry_planes!(depth::AbstractMatrix{Float64}, W::Int,
         if alpha_field isa Texture
             return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
                                          clipping_planes, albedo_field,
-                                         alpha_field)
+                                         alpha_field, mirrored)
         end
         return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                     clipping_planes, albedo_field, nothing)
+                                     clipping_planes, albedo_field, nothing, mirrored)
     elseif alpha_field isa Texture
         return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                     clipping_planes, nothing, alpha_field)
+                                     clipping_planes, nothing, alpha_field, mirrored)
     end
     return _raster_shadow_faces!(depth, W, H, geo, world_mat, mvp, mat,
-                                 clipping_planes, nothing, nothing)
+                                 clipping_planes, nothing, nothing, mirrored)
 end
 
 function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
                                geo, world_mat::Mat4, mvp::Mat4, mat, clipping_planes,
                                albedo_map::Union{Nothing,Texture},
-                               alpha_map::Union{Nothing,Texture})
+                               alpha_map::Union{Nothing,Texture}, mirrored::Bool)
     # three.js approximates alphaToCoverage in the shadow pass by alphaTest 0.5
     # on its depth material, whose opacity is 1 (WebGLShadowMap.js:447,493).
     a2c = _material_alpha_to_coverage(mat)
@@ -643,7 +643,6 @@ function _raster_shadow_faces!(depth::AbstractMatrix{Float64}, W::Int, H::Int,
     # as seen from the light; `nothing` and :double draw both.
     shadow_side = material_state(mat).shadow_side
     cull_side = shadow_side === :front ? 1 : shadow_side === :back ? 2 : 0
-    mirrored = cull_side != 0 && _world_mirrors_faces(world_mat)
     for fi in _draw_face_range(geo)
         i1, i2, i3 = get_face(geo, fi)
         v1 = get_vertex(geo, i1); v2 = get_vertex(geo, i2); v3 = get_vertex(geo, i3)
@@ -730,9 +729,12 @@ function _raster_shadow_casters!(depth::Matrix{Float64}, res::Int, meshes, mesh_
         base = _drawable_world(instanced_worlds, instanced, index)
         geo = _instanced_geometry(im)
         material = im.material
+        # Match the colour pass. Only the object's world matrix flips
+        # frontFace. A mirrored instance reverses its projected winding.
+        mirrored = _world_mirrors_faces(base)
         for M in im.instance_matrices
             _raster_shadow_drawable!(depth, res, vps, geo, base * M, material,
-                                     clipping_planes)
+                                     clipping_planes, mirrored)
         end
     end
     return depth
@@ -741,21 +743,22 @@ end
 # Material fields are untyped: `_dispatch_material` compiles the caster pass only
 # for the materials drawn, without boxing the world matrix.
 function _raster_shadow_views_material_kernel!(mat, args)
-    (depth, res, vps, geo, world, clipping_planes) = args
-    _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes)
+    (depth, res, vps, geo, world, clipping_planes, mirrored) = args
+    _raster_shadow_views!(depth, res, vps, geo, world, mat, clipping_planes, mirrored)
     return nothing
 end
 
 @inline function _raster_shadow_drawable!(depth::Matrix{Float64}, res::Int,
                                           vps::Vector{Mat4{Float64}}, geo::BufferGeometry,
-                                          world::Mat4{Float64}, mat, clipping_planes)
+                                          world::Mat4{Float64}, mat, clipping_planes,
+                                          mirrored::Bool=_world_mirrors_faces(world))
     _dispatch_material(_raster_shadow_views_material_kernel!, mat,
-                       (depth, res, vps, geo, world, clipping_planes))
+                       (depth, res, vps, geo, world, clipping_planes, mirrored))
     return nothing
 end
 
 function _raster_shadow_views!(depth::Matrix{Float64}, res::Int, vps::Vector{Mat4{Float64}},
-                               geo, world::Mat4{Float64}, mat, clipping_planes)
+                               geo, world::Mat4{Float64}, mat, clipping_planes, mirrored::Bool)
     # MaterialState.clip_shadows: whether the material planes clip the caster
     # (WebGLShadowMap.getDepthMaterial copies clipShadows and clipIntersection).
     mesh_clipping_planes = _combined_clipping_planes(clipping_planes,
@@ -763,20 +766,20 @@ function _raster_shadow_views!(depth::Matrix{Float64}, res::Int, vps::Vector{Mat
                                                      _material_clip_intersection(mat))
     # Resolve the plane list type once per drawable to keep per-view calls static.
     if mesh_clipping_planes isa Vector{Plane{Float64}}
-        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes)
+        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes, mirrored)
     else
-        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes)
+        _raster_shadow_views_planes!(depth, res, vps, geo, world, mat, mesh_clipping_planes, mirrored)
     end
     return nothing
 end
 
 function _raster_shadow_views_planes!(depth::Matrix{Float64}, res::Int,
                                       vps::Vector{Mat4{Float64}}, geo,
-                                      world::Mat4{Float64}, mat, clipping_planes)
+                                      world::Mat4{Float64}, mat, clipping_planes, mirrored::Bool)
     for (view_index, vp) in enumerate(vps)
         columns = ((view_index - 1) * res + 1):(view_index * res)
         _raster_shadow_geometry_planes!(view(depth, :, columns), res, res, geo, world,
-                                        vp * world, mat, clipping_planes)
+                                        vp * world, mat, clipping_planes, mirrored)
     end
     return nothing
 end
@@ -1180,7 +1183,10 @@ function _compute_scene_shadow_map(scene, light, cube::Bool; resolution::Int=512
         _prepare_morph_render_meshes!(meshes)
         _append_skinned_render_meshes!(meshes, scene)
         _prepare_displaced_render_meshes!(meshes)
-        instanced = filter!(_object_material_visible, collect_instanced(scene))
+        # Prune hidden subtrees before preparing displacement, as in render!.
+        instanced = InstancedMesh[]
+        _collect_instanced_into_visit!(instanced, scene)
+        filter!(_object_material_visible, instanced)
         _prepare_displaced_instances!(instanced)
         primitives = AbstractObject3D[]
         primitive_worlds = Mat4{Float64}[]

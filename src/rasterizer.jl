@@ -2641,7 +2641,7 @@ const _UNUSED_SHADE_IW = Float64[]
     return Vector{ShadeVtx}(undef, 3), buffer, Vector{Float64}(undef, 8)
 end
 
-@noinline function _validate_render_triangles!(meshes, instanced)
+@noinline function _validate_render_triangles!(meshes, instanced, context::String="render!")
     # Within this validation pass, successive drawables that share the same
     # geometry also share its index check. Keep no validation between frames
     # because the geometry's public buffers can be edited in place.
@@ -2649,17 +2649,17 @@ end
     for mesh in meshes
         geometry = _mesh_geometry(mesh)
         if geometry !== last_geometry
-            _validate_triangle_geometry_indices(geometry, "render!")
+            _validate_triangle_geometry_indices(geometry, context)
             last_geometry = geometry
         end
     end
     for mesh in instanced
-        _validate_instanced_mesh(mesh, "render!")
-        _check_instanced_bump(_instanced_material(mesh), "render!")
+        _validate_instanced_mesh(mesh, context)
+        _check_instanced_bump(_instanced_material(mesh), context)
         _instanced_triangle_drawable(mesh) || continue
         geometry = _instanced_geometry(mesh)
         if geometry !== last_geometry
-            _validate_triangle_geometry_indices(geometry, "render!")
+            _validate_triangle_geometry_indices(geometry, context)
             last_geometry = geometry
         end
     end
@@ -3562,37 +3562,47 @@ end
 # normal (zero vector) stays in place where GLSL normalize would give NaN.
 # Normals and tangents are left unchanged, as in three.js.
 function _displaced_geometry(geo::BufferGeometry, material)
+    # Displacement precedes the frame's index validation. A mutable geometry
+    # may have had its position buffer shortened since the previous frame.
+    _validate_geometry_vertices(geo, "displacement_map")
     n = geo.n_vertices
     positions = copy(geo.positions)
-    has_normals = length(geo.normals) >= 3n
-    heights = has_normals ? _displacement_heights(geo, material) : Float64[]
-    @inbounds for i in 1:n
-        has_normals || break
-        nx = geo.normals[3i-2]; ny = geo.normals[3i-1]; nz = geo.normals[3i]
-        len2 = nx * nx + ny * ny + nz * nz
-        len2 > 0 || continue
-        d = heights[i] / sqrt(len2)
-        positions[3i-2] += nx * d
-        positions[3i-1] += ny * d
-        positions[3i] += nz * d
+    if length(geo.normals) >= 3n
+        _foreach_displacement(geo, material) do i, height
+            @inbounds begin
+                normal = normalize(Vec3(geo.normals[3i-2], geo.normals[3i-1], geo.normals[3i]))
+                positions[3i-2] += normal.x * height
+                positions[3i-1] += normal.y * height
+                positions[3i] += normal.z * height
+            end
+        end
     end
     return BufferGeometry(positions, geo.normals, geo.uvs, geo.indices, n, geo.n_faces,
                           geo.attributes, geo.groups, geo.draw_range)
 end
 
-# The distance each vertex moves along its unit normal.
-function _displacement_heights(geo::BufferGeometry, material)
+# Specialize the sampling loop once for the selected UV buffer. CPU draws
+# consume each sample directly. Animated exports retain the heights instead.
+function _foreach_displacement(f, geo::BufferGeometry, material)
     map = getfield(material, :displacement_map)::Texture
     scale = getfield(material, :displacement_scale)::Float64
     bias = getfield(material, :displacement_bias)::Float64
-    uv2_attr = _uv2_attribute(geo)
-    use_uv2 = _texture_uv_set(map) == 1 && uv2_attr !== nothing
-    has_uvs = length(geo.uvs) >= 2 * geo.n_vertices
+    uv2 = _texture_uv_set(map) == 1 ? _uv2_attribute(geo) : nothing
+    return _foreach_displacement(f, geo, map, scale, bias, uv2)
+end
+
+function _foreach_displacement(f, geo, map, scale, bias, uv2)
+    @inbounds for i in 1:geo.n_vertices
+        u, v = uv2 === nothing ? _vertex_uv(geo, i) : _vertex_uv_attr(uv2, i)
+        f(i, _sample_texture_auto(map, u, v, 0.0, false).r * scale + bias)
+    end
+    return nothing
+end
+
+function _displacement_heights(geo::BufferGeometry, material)
     heights = Vector{Float64}(undef, geo.n_vertices)
-    @inbounds for i in eachindex(heights)
-        u, v = use_uv2 ? _vertex_uv_attr(uv2_attr, i) :
-               has_uvs ? (geo.uvs[2i-1], geo.uvs[2i]) : (0.0, 0.0)
-        heights[i] = _sample_texture_auto(map, u, v, 0.0, false).r * scale + bias
+    _foreach_displacement(geo, material) do i, height
+        @inbounds heights[i] = height
     end
     return heights
 end
