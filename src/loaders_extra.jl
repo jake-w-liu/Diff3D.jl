@@ -15094,6 +15094,37 @@ function _gltf_checked_accessor_index(gltf, raw, label::String)
                                          "$label accessor")
 end
 
+# Compare related declarations before expanding any implicit zero arrays.
+function _gltf_declared_count(gltf, index::Int)
+    acc = _gltf_entry(_gltf_list(gltf, "accessors"), index, "accessors")
+    return _gltf_checked_nonnegative_integer(
+        _gltf_required(acc, "count", "accessors[$index]"), "accessor count")
+end
+
+function _gltf_check_implicit_position_counts(gltf, position_index::Int, attrs, targets,
+                                              custom_attributes::Bool)
+    position = _gltf_entry(_gltf_list(gltf, "accessors"), position_index, "accessors")
+    haskey(position, "bufferView") && return
+    count = _gltf_declared_count(gltf, position_index)
+    for (name, raw) in attrs
+        name in ("NORMAL", "TANGENT", "COLOR_0", "JOINTS_0", "WEIGHTS_0") ||
+            occursin(r"^TEXCOORD_(0|[1-9][0-9]{0,8})$", name) ||
+            (custom_attributes && startswith(name, "_")) || continue
+        index = _gltf_checked_accessor_index(gltf, raw, name)
+        _gltf_declared_count(gltf, index) == count ||
+            error("glTF $name count does not match POSITION")
+    end
+    for target in targets
+        target isa AbstractDict || continue # reported with its JSON path by build_primitive
+        for name in ("POSITION", "NORMAL", "TANGENT")
+            haskey(target, name) || continue
+            index = _gltf_checked_accessor_index(gltf, target[name], "morph target $name")
+            _gltf_declared_count(gltf, index) == count ||
+                error("glTF morph target $name count does not match POSITION")
+        end
+    end
+end
+
 function _gltf_indices_header(acc, what)
     _gltf_required(acc, "type", what) == "SCALAR" ||
         error("glTF primitive indices accessor must be SCALAR")
@@ -15304,9 +15335,9 @@ function _gltf_instance_attribute(gltf, buffers, attrs, name::String, ncomp::Int
             gltf, accessor_index,
             "EXT_mesh_gpu_instancing $name", (5126,), ())
     end
-    data, _, count = _gltf_accessor(gltf, buffers, accessor_index;
+    data, _, _ = _gltf_accessor(gltf, buffers, accessor_index;
         name="EXT_mesh_gpu_instancing $name", types=(ncomp == 3 ? "VEC3" : "VEC4",))
-    return data, count
+    return data
 end
 
 function _gltf_instance_matrices(gltf, buffers, node, what="node")
@@ -15316,26 +15347,27 @@ function _gltf_instance_matrices(gltf, buffers, node, what="node")
     attrs = get(ext, "attributes", nothing)
     attrs isa AbstractDict || error("EXT_mesh_gpu_instancing requires an attributes object")
     isempty(attrs) && error("EXT_mesh_gpu_instancing attributes must not be empty")
+    count = nothing
+    for name in ("TRANSLATION", "ROTATION", "SCALE", "_COLOR_0")
+        haskey(attrs, name) || continue
+        index = _gltf_checked_accessor_index(gltf, attrs[name], "EXT_mesh_gpu_instancing $name")
+        declared = _gltf_declared_count(gltf, index)
+        count === nothing || count == declared ||
+            error("EXT_mesh_gpu_instancing attribute accessors must have matching counts")
+        name == "_COLOR_0" || (count = declared)
+    end
+    count === nothing && error("EXT_mesh_gpu_instancing must define TRANSLATION, ROTATION, or SCALE")
     translation = _gltf_instance_attribute(gltf, buffers, attrs, "TRANSLATION", 3)
     rotation = _gltf_instance_attribute(gltf, buffers, attrs, "ROTATION", 4)
     scale = _gltf_instance_attribute(gltf, buffers, attrs, "SCALE", 3)
-    counts = Int[]
-    translation !== nothing && push!(counts, translation[2])
-    rotation !== nothing && push!(counts, rotation[2])
-    scale !== nothing && push!(counts, scale[2])
-    isempty(counts) && error("EXT_mesh_gpu_instancing must define TRANSLATION, ROTATION, or SCALE")
-    all(==(counts[1]), counts) ||
-        error("EXT_mesh_gpu_instancing attribute accessors must have matching counts")
-    count = counts[1]
     matrices = Vector{Mat4{Float64}}(undef, count)
     for i in 1:count
         ti = translation === nothing ? (0.0, 0.0, 0.0) :
-             (translation[1][3i - 2], translation[1][3i - 1], translation[1][3i])
+             (translation[3i - 2], translation[3i - 1], translation[3i])
         ri = rotation === nothing ? (0.0, 0.0, 0.0, 1.0) :
-             (rotation[1][4i - 3], rotation[1][4i - 2],
-              rotation[1][4i - 1], rotation[1][4i])
+             (rotation[4i - 3], rotation[4i - 2], rotation[4i - 1], rotation[4i])
         si = scale === nothing ? (1.0, 1.0, 1.0) :
-             (scale[1][3i - 2], scale[1][3i - 1], scale[1][3i])
+             (scale[3i - 2], scale[3i - 1], scale[3i])
         q = quat_normalize(Quaternion(ri[1], ri[2], ri[3], ri[4]))
         matrices[i] = mat4_translation(ti[1], ti[2], ti[3]) *
                       quat_to_mat4(q) *
@@ -15358,10 +15390,8 @@ function _gltf_instance_colors(gltf, buffers, node, count::Int, what="node")
     _gltf_validate_attribute_format(
         gltf, accessor_index, "EXT_mesh_gpu_instancing _COLOR_0",
         (5126,), (5121, 5123))
-    data, ncomp, color_count = _gltf_accessor(gltf, buffers, accessor_index;
+    data, ncomp, _ = _gltf_accessor(gltf, buffers, accessor_index;
         name="EXT_mesh_gpu_instancing _COLOR_0", types=("VEC3", "VEC4"))
-    color_count == count ||
-        error("EXT_mesh_gpu_instancing attribute accessors must have matching counts")
     return [Color3(data[ncomp * (i - 1) + 1], data[ncomp * (i - 1) + 2],
                    data[ncomp * (i - 1) + 3]) for i in 1:count]
 end
@@ -15591,10 +15621,10 @@ function _gltf_inverse_bind_matrices(gltf, buffers, skin, joint_count::Int)
         "inverseBindMatrices accessor")
     _gltf_validate_attribute_format(
         gltf, accessor_index, "inverseBindMatrices", (5126,), ())
-    data, _, count = _gltf_accessor(gltf, buffers, accessor_index;
-        name="inverseBindMatrices", types=("MAT4",))
-    count >= joint_count ||
+    _gltf_declared_count(gltf, accessor_index) >= joint_count ||
         error("glTF inverseBindMatrices count must be at least the joint count")
+    data, _, _ = _gltf_accessor(gltf, buffers, accessor_index;
+        name="inverseBindMatrices", types=("MAT4",))
     matrices = Vector{Mat4{Float64}}(undef,joint_count)
     for i in 1:joint_count
         matrix = Mat4{Float64}(ntuple(k -> data[(i-1)*16+k],16))
@@ -15974,6 +16004,9 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         _gltf_validate_attribute_format(
             gltf, position_accessor, "POSITION",
             _gltf_attribute_types(quantized, :position)...)
+        targets = _gltf_get_array(prim, "targets", what)
+        _gltf_check_implicit_position_counts(gltf, position_accessor, attrs, targets,
+                                             custom_attributes)
         # The mode constrains the vertex count for non-indexed primitives
         # and the index count for indexed ones.
         pos, _, nverts = _gltf_accessor(gltf, buffers, position_accessor;
@@ -16062,7 +16095,6 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                 set_attribute!(geo, Symbol(lowercase(gltf_name)), data, item_size)
             end
         end
-        targets = _gltf_get_array(prim, "targets", what)
         for ti in eachindex(targets)
             target = targets[ti]
             target isa AbstractDict ||
@@ -16610,19 +16642,18 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                                                           "animation input")
             _gltf_validate_attribute_format(
                 gltf, input_accessor, "animation input", (5126,), ())
-            times, _, tcount = _gltf_accessor(gltf, buffers, input_accessor;
-                name="animation input", types=("SCALAR",))
-            runs = _gltf_equal_time_runs(times)
-            key_times = runs === nothing ? times : times[runs[2]]
             output_accessor = _gltf_checked_accessor_index(
                 gltf, _gltf_required(sampler, "output", "$what sampler"),
                                                            "animation output")
             _gltf_validate_attribute_format(
                 gltf, output_accessor, "animation output", (5126,),
                 path in ("rotation", "weights") ? (5120, 5121, 5122, 5123) : ())
-            output_type = path == "rotation" ? "VEC4" : path == "weights" ? "SCALAR" : "VEC3"
-            out, ncomp, count = _gltf_accessor(gltf, buffers, output_accessor;
-                name="$path animation", types=(output_type,))
+            # Compare the original key counts, before decoding either payload
+            # or coalescing equal timestamps. Each cubic key has three entries.
+            tcount = _gltf_declared_count(gltf, input_accessor)
+            count = _gltf_declared_count(gltf, output_accessor)
+            entries = interpolation === :cubicspline ?
+                _checked_mul_int(tcount, 3, "glTF CUBICSPLINE output count") : tcount
             obj = node_objects[node_idx]
             if path == "weights"
                 # structure=:threejs: the node's primitives wherever its mesh
@@ -16634,6 +16665,24 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                                      if _gltf_has_morph_targets(p)]
                 isempty(morph_targets) &&
                     error("glTF weights animation targets node $node_idx, which has no morph-target primitives")
+                for target in morph_targets
+                    width = length(target.morph_target_influences)
+                    count == _checked_mul_int(entries, width, "glTF weights output count") ||
+                        error("glTF weights animation input/output keyframe counts differ for $width morph targets")
+                end
+            elseif count != entries
+                interpolation === :cubicspline &&
+                    error("glTF CUBICSPLINE output count must be 3x input count")
+                error("glTF animation input/output keyframe counts differ")
+            end
+            times, _, _ = _gltf_accessor(gltf, buffers, input_accessor;
+                name="animation input", types=("SCALAR",))
+            output_type = path == "rotation" ? "VEC4" : path == "weights" ? "SCALAR" : "VEC3"
+            out, ncomp, _ = _gltf_accessor(gltf, buffers, output_accessor;
+                name="$path animation", types=(output_type,))
+            runs = _gltf_equal_time_runs(times)
+            key_times = runs === nothing ? times : times[runs[2]]
+            if path == "weights"
                 if interpolation === :cubicspline
                     ins, vals, outs = _gltf_cubic_weight_values(out, ncomp, tcount)
                     if runs !== nothing
@@ -16680,7 +16729,6 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
             end
             vals = _gltf_track_values(out, ncomp, count, path)
             vals === nothing && continue
-            length(times) == length(vals) || error("glTF animation input/output keyframe counts differ")
             runs === nothing || (vals = vals[runs[2]])
             times = key_times
             if path == "rotation"

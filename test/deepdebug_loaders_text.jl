@@ -255,6 +255,68 @@ end
     end
 end
 
+@testset "glTF related accessor counts are checked before decoding either array" begin
+    function rejected_cheaply(f, diagnostic)
+        @test_throws diagnostic f()
+        bytes = @allocated try
+            f()
+        catch
+        end
+        @test bytes < 1_000_000
+    end
+    acc(n, type="VEC3") = """{"componentType":5126,"count":$n,"type":"$type"}"""
+    huge = 250_002 # whole triangles, with no bufferView to bound the expansion
+    attrs = "$(acc(3)),$(acc(huge))"
+    for (mesh, msg) in (
+        ("""{"primitives":[{"attributes":{"POSITION":1,"NORMAL":0}}]}""", "NORMAL"),
+        ("""{"primitives":[{"attributes":{"POSITION":1},"targets":[{"POSITION":0}]}]}""",
+         "morph target POSITION"))
+        rejected_cheaply(() -> _ddlt_load(_ddlt_doc(acc=attrs, mesh=mesh)),
+                         "$msg count does not match POSITION")
+    end
+    for (a, b, attr) in ((0, 1, "SCALE"), (1, 0, "SCALE"), (0, 1, "_COLOR_0"),
+                         (1, 0, "_COLOR_0"), (0, 1, "ROTATION"))
+        accessors = attr == "ROTATION" ? "$(acc(3)),$(acc(huge, "VEC4"))" : attrs
+        doc = replace(_ddlt_doc(acc=accessors), """{"mesh":0}""" =>
+            """{"mesh":0,"extensions":{"EXT_mesh_gpu_instancing":{
+               "attributes":{"TRANSLATION":$a,"$attr":$b}}}}""")
+        rejected_cheaply(() -> _ddlt_load(doc), "attribute accessors must have matching counts")
+    end
+    function animated(path, interpolation, inputs, outputs)
+        type = path == "weights" ? "SCALAR" : path == "rotation" ? "VEC4" : "VEC3"
+        _ddlt_doc(acc="$(acc(3)),$(acc(inputs, "SCALAR")),$(acc(outputs, type))",
+            mesh="""{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0},{"POSITION":0}]}]}""",
+            extra=""","animations":[{"samplers":[{"input":1,"output":2,"interpolation":"$interpolation"}],
+                      "channels":[{"sampler":0,"target":{"node":0,"path":"$path"}}]}]""")
+    end
+    for (path, interpolation) in (("translation", "LINEAR"), ("scale", "STEP"),
+                                  ("rotation", "CUBICSPLINE"), ("weights", "LINEAR"),
+                                  ("weights", "CUBICSPLINE"))
+        msg = path != "weights" && interpolation == "CUBICSPLINE" ?
+            "CUBICSPLINE output count" : "input/output keyframe counts differ"
+        for (inputs, outputs) in ((1, huge), (huge, 1))
+            doc = animated(path, interpolation, inputs, outputs)
+            rejected_cheaply(() -> _ddlt_load(doc), msg)
+        end
+    end
+    for (interpolation, stride) in (("LINEAR", 1), ("STEP", 1), ("CUBICSPLINE", 3))
+        # A two-target primitive needs two scalars per value or tangent.
+        doc = animated("weights", interpolation, 1, 2stride)
+        @test length(only(only(_ddlt_load(doc).animations).tracks).values[1]) == 2
+        @test_throws "keyframe counts differ" _ddlt_load(animated("weights", interpolation, 1, stride))
+    end
+    skin = Dict("inverseBindMatrices" => 0)
+    doc = Dict("accessors" => [Dict("componentType"=>5126, "count"=>huge, "type"=>"MAT4")])
+    rejected_cheaply(() -> Diff3D._gltf_inverse_bind_matrices(doc, [], skin, huge + 1),
+                     "count must be at least the joint count")
+    # Additional inverse bind matrices are permitted and left unused.
+    matrices = collect(reinterpret(UInt8, htol.(repeat(Float32[Mat4().e...], 2))))
+    extra = Dict("accessors" => [Dict("componentType"=>5126, "count"=>2, "type"=>"MAT4",
+                                      "bufferView"=>0)],
+                 "bufferViews" => [Dict("buffer"=>0, "byteLength"=>length(matrices))])
+    @test Diff3D._gltf_inverse_bind_matrices(extra, [matrices], skin, 1) == [Mat4()]
+end
+
 # RP-8: OBJLoader.js joins a line ending in a backslash with the next one
 # (text.replace(/\\\n/g, '')). Joining used to re-copy the accumulated text for
 # every physical line, so one face continued over n lines allocated O(n^2).
