@@ -213,6 +213,48 @@ end
     @test_throws ArgumentError check(2^35, 1, 1, "indices")
 end
 
+@testset "glTF validates the declared shape before expanding accessor data" begin
+    # MAT2 and VEC4 both provide four numbers, but a matrix cannot supply a
+    # tangent, color or quaternion. Check these through the public loader.
+    point = """{"componentType":5126,"count":3,"type":"VEC3"}"""
+    matrix = """{"componentType":5126,"count":3,"type":"MAT2"}"""
+    colors = _ddlt_doc(acc="$point,$matrix",
+        mesh="""{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":1}}]}""")
+    @test _ddlt_load(replace(colors, "MAT2" => "VEC4")) isa GLTFAsset
+    @test_throws "COLOR_0 accessor must be VEC3 or VEC4" _ddlt_load(colors)
+    @test_throws "TANGENT accessor must be VEC4" _ddlt_load(replace(colors, "COLOR_0" => "TANGENT"))
+    instanced = replace(_ddlt_doc(acc="$point,$matrix"), """{"mesh":0}""" =>
+        """{"mesh":0,"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"ROTATION":1}}}}""")
+    @test_throws "ROTATION accessor must be VEC4" _ddlt_load(instanced)
+    time = """{"componentType":5126,"count":3,"type":"SCALAR"}"""
+    animated = _ddlt_doc(acc="$point,$matrix,$time",
+        extra=""","animations":[{"samplers":[{"input":2,"output":1}],
+                  "channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}]""")
+    @test_throws "rotation animation accessor must be VEC4" _ddlt_load(animated)
+
+    # An invalid declaration used to allocate the entire output array
+    # (32 MB here for either the vertex colors or the primitive indices).
+    bad_colors = replace(colors, matrix => """{"componentType":5126,"count":1000000,"type":"VEC4"}""")
+    bad_indices = _ddlt_doc(acc="""$point,{"componentType":5121,"count":4000000,"type":"SCALAR"}""",
+        mesh="""{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}""")
+    for (doc, diagnostic) in ((bad_colors, "COLOR_0 count does not match POSITION"),
+                              (bad_indices, "TRIANGLES index count must be divisible by 3"))
+        @test_throws diagnostic _ddlt_load(doc)
+        bytes = @allocated try
+            _ddlt_load(doc)
+        catch
+        end
+        @test bytes < 5_000_000
+    end
+end
+
+@testset "glTF version strings must end after the minor number" begin
+    for version in ("""{"version":"2.0\\n"}""", """{"version":"2.0","minVersion":"2.0\\n"}""")
+        @test_throws "major.minor version string" _ddlt_load(
+            replace(_ddlt_doc(), """{"version":"2.0"}""" => version))
+    end
+end
+
 # RP-8: OBJLoader.js joins a line ending in a backslash with the next one
 # (text.replace(/\\\n/g, '')). Joining used to re-copy the accumulated text for
 # every physical line, so one face continued over n lines allocated O(n^2).

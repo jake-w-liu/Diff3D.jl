@@ -756,6 +756,32 @@ end
     return v
 end
 
+# Estimate only the first frame's output. Without a declared size, walk its
+# block headers so that trailing skippable metadata cannot size the buffer.
+# Raw blocks give their output size exactly. For the others, use twice the
+# encoded length as a hint and grow on demand as in the decoder.
+function _zstd_output_hint(d, p, last, content_size, block_max, limit)
+    n = last - p + 1
+    hint = n > typemax(Int) ÷ 2 ? typemax(Int) : max(_ZSTD_MIN_SIZEHINT, 2n)
+    limit >= 0 && (hint = min(hint, limit))
+    content_size >= 0 && return min(hint, content_size)
+    hint <= _ZSTD_MIN_SIZEHINT && return hint
+    estimate = 0
+    while p + 2 <= last
+        bh = Int(_zstd_le(d, p, 3))
+        kind, size = (bh >> 1) & 3, bh >> 3
+        (kind == 3 || size > block_max) && return 0
+        span = 3 + (kind == 1 ? 1 : size)
+        span <= last - p + 1 || return 0
+        extra = kind == 0 ? size : 2span
+        extra >= hint - estimate && return hint
+        estimate += extra
+        bh & 1 == 1 && return max(_ZSTD_MIN_SIZEHINT, estimate)
+        p += span
+    end
+    return 0
+end
+
 # Decode the frame whose header starts at `d[p]` (after the magic number);
 # returns `(output length, position after the frame)`.
 function _zstd_frame!(dec::_ZstdDecoder, out::Vector{UInt8}, olen::Int, limit::Int,
@@ -804,6 +830,7 @@ function _zstd_frame!(dec::_ZstdDecoder, out::Vector{UInt8}, olen::Int, limit::I
         limit >= 0 && content_size > limit - olen && _zstd_output_limit()
     end
     block_max = min(window, _ZSTD_BLOCK_SIZE_MAX)
+    isempty(out) && resize!(out, _zstd_output_hint(d, p, last, content_size, block_max, limit))
     frame_start = olen
     while true
         p + 2 <= last || _zstd_truncated("block header")
@@ -862,10 +889,7 @@ function _zstd_decompress(d::AbstractVector{UInt8}, max_output::Union{Nothing,In
     first = firstindex(d)
     last = lastindex(d)
     last >= first || _zstd_error("data is empty")
-    n = last - first + 1
-    hint = n > typemax(Int) ÷ 2 ? typemax(Int) : 2n
-    out = Vector{UInt8}(undef, limit < 0 ? max(_ZSTD_MIN_SIZEHINT, hint) :
-                                    min(limit, max(_ZSTD_MIN_SIZEHINT, hint)))
+    out = UInt8[]
     olen = 0
     dec = _ZstdDecoder()
     p = first

@@ -322,6 +322,29 @@ end
     @test_throws "max_output must be non-negative" Diff3D.zstd_decompress(tiny; max_output=-1)
 end
 
+@testset "Zstandard skippable metadata and raw frame allocations" begin
+    n = 1 << 20
+    skip = vcat(_zs_le(0x184d2a50, 4), _zs_le(n, 4), zeros(UInt8, n))
+    tiny = _zs_b64(only(v[3] for v in _ZS_CLI_VECTORS if v[1] == "tiny"))
+    unsized = _zs_frame(_zs_block(b"a", 0, false), _zs_block(b"b", 1, true; size=4))
+    for (frame, expected) in ((skip, b""), (vcat(skip, tiny), b"a"),
+                              (vcat(tiny, skip), b"a"), (vcat(unsized, skip), b"abbbb"))
+        @test zstd_decompress(frame) == expected
+        if Base.JLOptions().opt_level > 0
+            @test (@allocated zstd_decompress(frame)) < 64 * 1024
+        end
+    end
+    # A single-segment frame of eight raw 128 KiB blocks declares its
+    # output size exactly. Reserve only that size plus decoder workspace.
+    raw = fill(UInt8('x'), n ÷ 8)
+    frame = vcat(_zs_le(0xfd2fb528, 4), UInt8[0xa0], _zs_le(n, 4),
+                 (_zs_block(raw, 0, i == 8) for i in 1:8)...)
+    @test zstd_decompress(frame) == fill(UInt8('x'), n)
+    if Base.JLOptions().opt_level > 0
+        @test (@allocated zstd_decompress(frame)) < n + 64 * 1024
+    end
+end
+
 @testset "Zstandard mutation fuzz never crashes, hangs or over-allocates" begin
     # Fixed-seed mutations (byte replacement, bit flips, truncation, byte
     # insertion) of real frames. Every outcome is a decoded vector or an
@@ -1337,6 +1360,20 @@ end
         # Any real array is accepted, integers included.
         Diff3D.save_exr(p, fill(2, 3, 2, 3); compression=:zip, type=:float)
         @test load_exr(p) == fill(2.0, 3, 2, 3)
+        for channels in (3, 4), compression in (:none, :zips, :zip), type in (:half, :float)
+            img = _sv_image(5, 19, channels, 11)
+            shifted = _CodecShiftedImage(img, (-3, 6, 11))
+            save_exr(p, img; compression, type)
+            save_exr(p * "2", shifted; compression, type)
+            @test read(p) == read(p * "2")
+        end
+        if Base.JLOptions().opt_level > 0
+            # One set of raw scanline chunks, plus small headers and offsets.
+            img = zeros(256, 512, 4)
+            save_exr(p, img; compression=:none, type=:float)
+            bytes = @allocated save_exr(p, img; compression=:none, type=:float)
+            @test bytes < filesize(p) + 256 * 1024
+        end
         # Argument errors.
         @test_throws ArgumentError("save_exr needs an H×W×3 or H×W×4 array, got 2 channels") Diff3D.save_exr(p, zeros(2, 2, 2))
         @test_throws ArgumentError("save_exr needs a non-empty image, got 0×2") Diff3D.save_exr(p, zeros(0, 2, 3))

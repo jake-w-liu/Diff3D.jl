@@ -318,7 +318,7 @@ end
 # Decode one Huffman-coded block into `out[olen+1:end]`; returns the new
 # output length. Bit-reader state lives in locals for the duration of the block.
 function _inflate_codes!(out::Vector{UInt8}, olen::Int, br::_BitReader,
-                         lit::_Huff, dist::_Huff, limit::Int)
+                         lit::_Huff, dist::_Huff, limit::Int, window::Int=32768)
     data = br.data
     stop = lastindex(data)
     pos = br.pos
@@ -358,6 +358,7 @@ function _inflate_codes!(out::Vector{UInt8}, olen::Int, br::_BitReader,
             bitbuf >>= de
             bitcnt -= de
             d <= olen || _inflate_far_distance()
+            d <= window || error("DEFLATE back-reference distance exceeds the zlib window size")
             olen + n > length(out) && _inflate_grow!(out, olen + n, limit)
             src = olen - d
             if d == 1
@@ -408,7 +409,8 @@ end
 # Dynamic blocks rebuild their tables in `tables`; a caller decoding many
 # streams (EXR blocks) passes one to reuse, otherwise it is made on demand.
 function _inflate_stream!(br::_BitReader, max_output::Union{Nothing,Int},
-                          tables::Union{Nothing,_InflateTables}=nothing)
+                          tables::Union{Nothing,_InflateTables}=nothing,
+                          window::Int=32768)
     max_output === nothing || max_output >= 0 ||
         throw(ArgumentError("max_output must be non-negative"))
     limit = max_output === nothing ? -1 : max_output
@@ -421,11 +423,11 @@ function _inflate_stream!(br::_BitReader, max_output::Union{Nothing,Int},
             olen = _inflate_stored!(out, olen, br, limit)
         elseif btype == 1
             olen = _inflate_codes!(out, olen, br, _FIXED_LITLEN_HUFF,
-                                   _FIXED_DIST_HUFF, limit)
+                                   _FIXED_DIST_HUFF, limit, window)
         elseif btype == 2
             tables === nothing && (tables = _InflateTables())
             lit, dist = _read_dynamic!(tables, br)
-            olen = _inflate_codes!(out, olen, br, lit, dist, limit)
+            olen = _inflate_codes!(out, olen, br, lit, dist, limit, window)
         else
             error("invalid DEFLATE block type 3")
         end
@@ -473,7 +475,9 @@ function _zlib_inflate(data::AbstractVector{UInt8}, max_output::Union{Nothing,In
 
     br = _BitReader(data)
     br.pos = first + 2
-    out = _inflate_stream!(br, max_output, tables)
+    # RFC 1950 CINFO is the base-2 logarithm of the window size minus 8.
+    window = 1 << (8 + (cmf >> 4))
+    out = _inflate_stream!(br, max_output, tables, window)
     _bitreader_align!(br)
     p = br.pos
     p + 3 <= lastindex(data) || error("zlib Adler-32 checksum is truncated")
@@ -4585,13 +4589,14 @@ function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
     chunks = Vector{Vector{UInt8}}(undef, nblocks)
     ws = comp == 0 ? nothing : _DeflateWorkspace()
     t = UInt8[]                                       # ZIP pre-pass buffer, reused
+    first_row, first_channel = firstindex(image, 1), firstindex(image, 3)
     for b in 1:nblocks
         y0 = (b - 1) * lines
         nl = min(lines, H - y0)
         raw = Vector{UInt8}(undef, nl * 4 * W * ssize)
         o = 0
-        for y in (y0 + 1):(y0 + nl), c in (4, 3, 2, 1), x in 1:W
-            v = c == 4 ? (C == 4 ? Float64(image[y, x, 4]) : 1.0) : Float64(image[y, x, c])
+        for y in y0:(y0 + nl - 1), c in (3, 2, 1, 0), x in axes(image, 2)
+            v = c == 3 && C == 3 ? 1.0 : Float64(image[first_row + y, x, first_channel + c])
             if dtype == 1
                 h = _three_to_half(v)
                 raw[o + 1] = UInt8(h & 0xff); raw[o + 2] = UInt8(h >> 8)
@@ -4623,18 +4628,22 @@ function save_exr(path::AbstractString, image::AbstractArray{<:Real,3};
             z = _zlib_deflate(t, ws)
             length(z) < n ? z : raw
         end
+        length(chunks[b]) <= typemax(UInt32) ||
+            throw(ArgumentError("save_exr scanline block exceeds the OpenEXR size field"))
     end
-    out = copy(hdr)
-    pos = length(hdr) + 8 * nblocks
-    for b in 1:nblocks
-        append!(out, reinterpret(UInt8, [htol(UInt64(pos))]))
-        pos += 8 + length(chunks[b])
+    # The encoded blocks are already in file order. Write their offsets and
+    # then the blocks directly, without building a second image-sized buffer.
+    open(path, "w") do io
+        write(io, hdr)
+        pos = length(hdr) + 8 * nblocks
+        for chunk in chunks
+            write(io, htol(UInt64(pos)))
+            pos += 8 + length(chunk)
+        end
+        for (b, chunk) in enumerate(chunks)
+            write(io, htol(UInt32((b - 1) * lines)), htol(UInt32(length(chunk))), chunk)
+        end
     end
-    for b in 1:nblocks
-        u32!(out, (b - 1) * lines); u32!(out, length(chunks[b]))
-        append!(out, chunks[b])
-    end
-    write(path, out)
     return path
 end
 
@@ -13803,7 +13812,9 @@ function _gltf_checked_component_type(raw, label::String)
 end
 
 # Read accessor `ai` (0-based) as flat Float64 components and its shape.
-function _gltf_accessor(gltf, buffers, ai::Int)
+function _gltf_accessor(gltf, buffers, ai::Int; name::String="", types::Tuple=(),
+                        position_count::Union{Nothing,Int}=nothing,
+                        primitive_mode::Union{Nothing,Int}=nothing)
     accessors = _gltf_list(gltf, "accessors")
     0 <= ai < length(accessors) || error("glTF accessor index $ai out of bounds")
     acc = _gltf_entry(accessors, ai, "accessors")
@@ -13821,6 +13832,11 @@ function _gltf_accessor(gltf, buffers, ai::Int)
     out_len = _checked_mul_int(count, ncomp, "glTF accessor output length")
     _checked_mul_int(out_len, sizeof(Float64), "glTF accessor output byte size")
     _gltf_check_accessor_allocation(count, ncomp, compbytes, what)
+    # A MAT2 and a VEC4 both flatten to four components. Check the declared
+    # type and count before losing that distinction or expanding a zero base.
+    _gltf_validate_attribute_shape(name, typ, count, something(position_count, count), types)
+    primitive_mode === nothing ||
+        _gltf_validate_primitive_cardinality(primitive_mode, count, "vertex")
     element = _gltf_accessor_element_layout(typ, ncomp, compbytes)
 
     dense_layout = if dense_payload
@@ -14283,7 +14299,7 @@ function _gltf_check_required_extensions(gltf)
 end
 
 const _GLTF_ASSET_VERSION_PATTERN =
-    r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$"
+    r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z"
 const _GLTF_SUPPORTED_VERSION = (2, 0)
 
 function _gltf_asset_version(value, label::String)
@@ -15096,13 +15112,15 @@ function _gltf_indices_header(acc, what)
     return ctype, count
 end
 
-function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int)
+function _gltf_primitive_indices(gltf, buffers, accessor_index::Int, nverts::Int;
+                                  mode::Union{Nothing,Int}=nothing)
     accessors = _gltf_list(gltf, "accessors")
     0 <= accessor_index < length(accessors) ||
         error("glTF primitive indices accessor index $accessor_index out of bounds")
     acc = _gltf_entry(accessors, accessor_index, "accessors")
     what = "accessors[$accessor_index]"
     ctype, count = _gltf_indices_header(acc, what)
+    mode === nothing || _gltf_validate_primitive_cardinality(mode, count, "index")
     dense_payload = haskey(acc, "bufferView")
     dense_layout = if dense_payload
         _gltf_accessor_buffer_layout(
@@ -15286,8 +15304,8 @@ function _gltf_instance_attribute(gltf, buffers, attrs, name::String, ncomp::Int
             gltf, accessor_index,
             "EXT_mesh_gpu_instancing $name", (5126,), ())
     end
-    data, item_size, count = _gltf_accessor(gltf, buffers, accessor_index)
-    item_size == ncomp || error("EXT_mesh_gpu_instancing $name accessor must be $(ncomp == 3 ? "VEC3" : "VEC4")")
+    data, _, count = _gltf_accessor(gltf, buffers, accessor_index;
+        name="EXT_mesh_gpu_instancing $name", types=(ncomp == 3 ? "VEC3" : "VEC4",))
     return data, count
 end
 
@@ -15340,9 +15358,8 @@ function _gltf_instance_colors(gltf, buffers, node, count::Int, what="node")
     _gltf_validate_attribute_format(
         gltf, accessor_index, "EXT_mesh_gpu_instancing _COLOR_0",
         (5126,), (5121, 5123))
-    data, ncomp, color_count = _gltf_accessor(gltf, buffers, accessor_index)
-    ncomp in (3, 4) ||
-        error("EXT_mesh_gpu_instancing _COLOR_0 accessor must be VEC3 or VEC4")
+    data, ncomp, color_count = _gltf_accessor(gltf, buffers, accessor_index;
+        name="EXT_mesh_gpu_instancing _COLOR_0", types=("VEC3", "VEC4"))
     color_count == count ||
         error("EXT_mesh_gpu_instancing attribute accessors must have matching counts")
     return [Color3(data[ncomp * (i - 1) + 1], data[ncomp * (i - 1) + 2],
@@ -15574,8 +15591,8 @@ function _gltf_inverse_bind_matrices(gltf, buffers, skin, joint_count::Int)
         "inverseBindMatrices accessor")
     _gltf_validate_attribute_format(
         gltf, accessor_index, "inverseBindMatrices", (5126,), ())
-    data, ncomp, count = _gltf_accessor(gltf, buffers, accessor_index)
-    ncomp == 16 || error("glTF inverseBindMatrices accessor must be MAT4")
+    data, _, count = _gltf_accessor(gltf, buffers, accessor_index;
+        name="inverseBindMatrices", types=("MAT4",))
     count >= joint_count ||
         error("glTF inverseBindMatrices count must be at least the joint count")
     matrices = Vector{Mat4{Float64}}(undef,joint_count)
@@ -15588,12 +15605,13 @@ function _gltf_inverse_bind_matrices(gltf, buffers, skin, joint_count::Int)
     return matrices
 end
 
-function _gltf_validate_attribute_shape(name::String, item_size::Int,
+function _gltf_validate_attribute_shape(name::String, actual,
                                         count::Int, position_count::Int,
-                                        valid_sizes::Tuple,
-                                        expected_type::String)
-    item_size in valid_sizes ||
-        error("glTF $name accessor must be $expected_type")
+                                        valid_types::Tuple, expected_type=nothing)
+    if !isempty(valid_types) && !(actual in valid_types)
+        expected = expected_type === nothing ? join(valid_types, " or ") : expected_type
+        error("glTF $name accessor must be $expected")
+    end
     count == position_count ||
         error("glTF $name count does not match POSITION")
     return nothing
@@ -15956,26 +15974,11 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
         _gltf_validate_attribute_format(
             gltf, position_accessor, "POSITION",
             _gltf_attribute_types(quantized, :position)...)
-        if !haskey(prim, "indices")
-            # The vertex count fixes a non-indexed primitive's topology, so a
-            # count the mode cannot use is rejected from the declaration,
-            # before any attribute (possibly a bufferView-less run of zeros)
-            # is materialised.
-            position_what = "accessors[$position_accessor]"
-            position_def = _gltf_entry(_gltf_list(gltf, "accessors"), position_accessor,
-                                       "accessors")
-            declared = _gltf_checked_nonnegative_integer(
-                _gltf_required(position_def, "count", position_what), "accessor count")
-            _gltf_check_accessor_allocation(
-                declared, get(_GLTF_COMP_SIZE, get(position_def, "type", "SCALAR"), 1),
-                _gltf_component_bytes(_gltf_checked_component_type(
-                    _gltf_required(position_def, "componentType", position_what),
-                    "POSITION accessor")), position_what)
-            _gltf_validate_primitive_cardinality(mode, declared, "vertex")
-        end
-        pos, position_size, nverts = _gltf_accessor(
-            gltf, buffers, position_accessor)
-        position_size == 3 || error("glTF POSITION accessor must be VEC3")
+        # The mode constrains the vertex count for non-indexed primitives
+        # and the index count for indexed ones.
+        pos, _, nverts = _gltf_accessor(gltf, buffers, position_accessor;
+            name="POSITION", types=("VEC3",),
+            primitive_mode=haskey(prim, "indices") ? nothing : mode)
         normals = Float64[]
         if haskey(attrs, "NORMAL")
             normal_accessor = _gltf_checked_accessor_index(gltf, attrs["NORMAL"],
@@ -15983,11 +15986,8 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             _gltf_validate_attribute_format(
                 gltf, normal_accessor, "NORMAL",
                 _gltf_attribute_types(quantized, :normal)...)
-            normals, normal_size, normal_count = _gltf_accessor(
-                gltf, buffers, normal_accessor)
-            _gltf_validate_attribute_shape(
-                "NORMAL", normal_size, normal_count, nverts,
-                (3,), "VEC3")
+            normals, _, _ = _gltf_accessor(gltf, buffers, normal_accessor;
+                name="NORMAL", types=("VEC3",), position_count=nverts)
         end
         uvs = Float64[]
         if haskey(attrs, "TEXCOORD_0")
@@ -15996,31 +15996,26 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             _gltf_validate_attribute_format(
                 gltf, uv_accessor, "TEXCOORD_0",
                 _gltf_attribute_types(quantized, :texcoord)...)
-            uvs, uv_size, uv_count = _gltf_accessor(
-                gltf, buffers, uv_accessor)
-            _gltf_validate_attribute_shape(
-                "TEXCOORD_0", uv_size, uv_count, nverts,
-                (2,), "VEC2")
+            uvs, _, _ = _gltf_accessor(gltf, buffers, uv_accessor;
+                name="TEXCOORD_0", types=("VEC2",), position_count=nverts)
         end
         if haskey(prim, "indices")
             indices_accessor = _gltf_checked_zero_based_index(
                 prim["indices"], length(_gltf_list(gltf, "accessors")), "primitive indices accessor")
-            indices = _gltf_primitive_indices(gltf, buffers, indices_accessor, nverts)
+            indices = _gltf_primitive_indices(gltf, buffers, indices_accessor, nverts; mode)
         else
             indices = collect(1:nverts)
         end
-        source = haskey(prim, "indices") ? "index" : "vertex"
-        _gltf_validate_primitive_cardinality(mode, length(indices), source)
         tri_indices = mode == 5 || mode == 6 ? _gltf_triangulate_indices(indices, mode) : indices
         geo_indices = mode in (0, 1, 2, 3) ? Int[] : tri_indices
         geo = BufferGeometry(pos, normals, uvs, geo_indices, nverts,
                              mode in (0, 1, 2, 3) ? 0 : length(geo_indices) ÷ 3)
-        for (gltf_name, local_name, valid_sizes, expected_type) in (
-            ("TEXCOORD_1", :uv2, (2,), "VEC2"),
-            ("COLOR_0", :color, (3, 4), "VEC3 or VEC4"),
-            ("TANGENT", :tangent, (4,), "VEC4"),
-            ("JOINTS_0", :skinIndex, (4,), "VEC4"),
-            ("WEIGHTS_0", :skinWeight, (4,), "VEC4"),
+        for (gltf_name, local_name, types) in (
+            ("TEXCOORD_1", :uv2, ("VEC2",)),
+            ("COLOR_0", :color, ("VEC3", "VEC4")),
+            ("TANGENT", :tangent, ("VEC4",)),
+            ("JOINTS_0", :skinIndex, ("VEC4",)),
+            ("WEIGHTS_0", :skinWeight, ("VEC4",)),
         )
             haskey(attrs, gltf_name) || continue
             attr_accessor = _gltf_checked_zero_based_index(
@@ -16033,10 +16028,8 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             _gltf_validate_attribute_format(
                 gltf, attr_accessor, gltf_name,
                 unnormalized_types, normalized_types)
-            data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
-            _gltf_validate_attribute_shape(
-                gltf_name, item_size, attr_count, nverts,
-                valid_sizes, expected_type)
+            data, item_size, _ = _gltf_accessor(gltf, buffers, attr_accessor;
+                name=gltf_name, types, position_count=nverts)
             set_attribute!(geo, local_name, data, item_size)
         end
         # Texture coordinate sets after TEXCOORD_1. GLTFLoader keeps every
@@ -16054,8 +16047,8 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                 attrs[gltf_name], length(_gltf_list(gltf, "accessors")), "$gltf_name accessor")
             _gltf_validate_attribute_format(
                 gltf, attr_accessor, gltf_name, _gltf_attribute_types(quantized, :texcoord)...)
-            data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
-            _gltf_validate_attribute_shape(gltf_name, item_size, attr_count, nverts, (2,), "VEC2")
+            data, item_size, _ = _gltf_accessor(gltf, buffers, attr_accessor;
+                name=gltf_name, types=("VEC2",), position_count=nverts)
             set_attribute!(geo, local_name, data, item_size)
         end
         if custom_attributes
@@ -16064,8 +16057,8 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
             for gltf_name in sort!([String(k) for k in keys(attrs)])
                 startswith(gltf_name, "_") || continue
                 attr_accessor = _gltf_checked_accessor_index(gltf, attrs[gltf_name], gltf_name)
-                data, item_size, attr_count = _gltf_accessor(gltf, buffers, attr_accessor)
-                attr_count == nverts || error("glTF $gltf_name count does not match POSITION")
+                data, item_size, _ = _gltf_accessor(gltf, buffers, attr_accessor;
+                    name=gltf_name, position_count=nverts)
                 set_attribute!(geo, Symbol(lowercase(gltf_name)), data, item_size)
             end
         end
@@ -16086,10 +16079,8 @@ function _gltf_build_scene(gltf, buffers; return_nodes::Bool=false, dir::String=
                     gltf, target_accessor, "morph target $gltf_name",
                     _gltf_attribute_types(
                         quantized, gltf_name == "POSITION" ? :morph_position : :morph)...)
-                data, item_size, attr_count = _gltf_accessor(gltf, buffers, target_accessor)
-                _gltf_validate_attribute_shape(
-                    "morph target $gltf_name", item_size, attr_count,
-                    nverts, (3,), "VEC3")
+                data, item_size, _ = _gltf_accessor(gltf, buffers, target_accessor;
+                    name="morph target $gltf_name", types=("VEC3",), position_count=nverts)
                 local_name = local_kind === :position ? _morph_position_symbol(ti) :
                              local_kind === :normal ? _morph_normal_symbol(ti) :
                              _morph_tangent_symbol(ti)
@@ -16619,8 +16610,8 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
                                                           "animation input")
             _gltf_validate_attribute_format(
                 gltf, input_accessor, "animation input", (5126,), ())
-            times, tncomp, tcount = _gltf_accessor(gltf, buffers, input_accessor)
-            tncomp == 1 || error("glTF animation input accessor must be SCALAR")
+            times, _, tcount = _gltf_accessor(gltf, buffers, input_accessor;
+                name="animation input", types=("SCALAR",))
             runs = _gltf_equal_time_runs(times)
             key_times = runs === nothing ? times : times[runs[2]]
             output_accessor = _gltf_checked_accessor_index(
@@ -16629,7 +16620,9 @@ function _gltf_animation_clips(gltf, buffers, node_objects;
             _gltf_validate_attribute_format(
                 gltf, output_accessor, "animation output", (5126,),
                 path in ("rotation", "weights") ? (5120, 5121, 5122, 5123) : ())
-            out, ncomp, count = _gltf_accessor(gltf, buffers, output_accessor)
+            output_type = path == "rotation" ? "VEC4" : path == "weights" ? "SCALAR" : "VEC3"
+            out, ncomp, count = _gltf_accessor(gltf, buffers, output_accessor;
+                name="$path animation", types=(output_type,))
             obj = node_objects[node_idx]
             if path == "weights"
                 # structure=:threejs: the node's primitives wherever its mesh

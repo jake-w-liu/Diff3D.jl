@@ -234,6 +234,27 @@ end
     end
 end
 
+@testset "zlib_inflate enforces the advertised history window" begin
+    lit = zeros(Int, 258)
+    lit[Int('A') + 1] = 1
+    lit[257] = lit[258] = 2  # end of block and length 3
+    dist = zeros(Int, 17)
+    dist[16] = dist[17] = 1  # distance codes for 256 and 257
+    expected = fill(UInt8('A'), 260)
+    for distance in (256, 257)
+        raw = audit3_dynamic_stream(lit, dist, Any[fill(Int('A'), 257)..., (3, distance)])
+        stream = audit3_zlib_wrap(raw, expected)
+        @test inflate(raw) == expected
+        @test zlib_inflate(stream) == expected
+        stream[1:2] = UInt8[0x08, 0x1d] # valid header, CINFO = 0 (256 bytes)
+        if distance == 256
+            @test zlib_inflate(stream) == expected
+        else
+            @test_throws "exceeds the zlib window" zlib_inflate(stream)
+        end
+    end
+end
+
 @testset "zlib_inflate reads the Adler-32 right after the DEFLATE stream" begin
     # RFC 1950 §2.2: ADLER32 immediately follows the compressed data. Bytes
     # between the final block and the checksum were silently skipped before.
